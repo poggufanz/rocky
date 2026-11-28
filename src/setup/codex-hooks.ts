@@ -21,7 +21,7 @@ export function defaultCodexHooksTarget(
   const configured = env.CODEX_HOME;
   if (configured === "") return { status: "refused", reason: "empty" };
   const usable = configured === undefined
-    ? hostPath.isAbsolute(home)
+    ? isCanonicalAbsoluteDirectory(home, hostPath)
     : isCanonicalAbsoluteDirectory(configured, hostPath) && configured.normalize("NFC") === configured;
   if (!usable) return { status: "refused", reason: "unusable" };
 

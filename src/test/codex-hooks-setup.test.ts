@@ -57,6 +57,20 @@ test("defaultCodexHooksTarget resolves the default and canonical absolute overri
   assert.deepEqual(defaultCodexHooksTarget("relative", {}), { status: "refused", reason: "unusable" });
 });
 
+test("defaultCodexHooksTarget requires a drive or UNC share for the Windows fallback", {
+  skip: process.platform !== "win32",
+}, () => {
+  for (const unqualifiedHome of ["\\Users\\demo", "/Users/demo", "C:Users\\demo"]) {
+    assert.deepEqual(defaultCodexHooksTarget(unqualifiedHome, {}), { status: "refused", reason: "unusable" });
+  }
+  const uncHome = "\\\\server\\share\\demo";
+  const codexHome = join(uncHome, ".codex");
+  assert.deepEqual(defaultCodexHooksTarget(uncHome, {}), {
+    status: "resolved",
+    target: { codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml") },
+  });
+});
+
 test("validateCodexHooksRoot rejects unknown top-level keys and malformed hooks", () => {
   assert.deepEqual(validateCodexHooksRoot({ description: "user hooks", hooks: {} }), {});
   assert.equal(validateCodexHooksRoot({ description: "user hooks" }), undefined);
@@ -75,6 +89,27 @@ test("inspectCodexInlineHooksConflict detects inline hooks and leaves config.tom
     writeFileSync(toml, inlineHooks, "utf8");
     assert.equal(inspectCodexInlineHooksConflict(toml), "conflict");
     assert.equal(readFileSync(toml, "utf8"), inlineHooks);
+  }
+});
+
+test("inspectCodexInlineHooksConflict decodes escapes in TOML basic-string keys", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-codex-toml-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const toml = join(dir, "config.toml");
+  const cases = [
+    ['["h\\u006foks"]', "conflict"],
+    ['[["\\U00000068ooks".PostToolUse]]', "conflict"],
+    ['"h\\u006Foks" = { Stop = [] }', "conflict"],
+    ['"\\x68ooks".Stop = []', "conflict"],
+    ["['h\\u006foks']", "clear"],
+    ['["h\\\\u006foks"]', "clear"],
+    ['["h\\tooks"]', "clear"],
+    ['["\\U00110000"]', "clear"],
+    ['["\\uD800"]', "clear"],
+  ] as const;
+  for (const [config, expected] of cases) {
+    writeFileSync(toml, config, "utf8");
+    assert.equal(inspectCodexInlineHooksConflict(toml), expected, config);
   }
 });
 

@@ -2,9 +2,34 @@ const KEY = String.raw`(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')`;
 const TABLE = new RegExp(String.raw`^\s*(\[\[?)\s*(${KEY})(?:\s*\.\s*${KEY})*\s*(\]\]?)\s*(?:#.*)?$`, "u");
 const ROOT_KEY = new RegExp(String.raw`^\s*(${KEY})(?:\s*\.\s*${KEY})*\s*=`, "u");
 const TOKENS = /"""|'''|"(?:[^"\\]|\\.)*"|'[^']*'|#.*$|[\[\]{}]/gu;
+const BASIC_KEY_ESCAPE = /\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|.)/gu;
+const BASIC_KEY_ESCAPE_CHARACTERS: Readonly<Record<string, string | undefined>> = {
+  b: "\b",
+  t: "\t",
+  n: "\n",
+  f: "\f",
+  r: "\r",
+  e: "\u001b",
+  '"': '"',
+  "\\": "\\",
+};
 
 function isHooksKey(key: string | undefined): boolean {
-  return key === "hooks" || key === '"hooks"' || key === "'hooks'";
+  if (!key?.startsWith('"')) return key === "hooks" || key === "'hooks'";
+  const decoded = key.slice(1, -1).replace(BASIC_KEY_ESCAPE, (
+    escape,
+    byte: string | undefined,
+    short: string | undefined,
+    long: string | undefined,
+  ) => {
+    const hex = byte ?? short ?? long;
+    if (hex === undefined) return BASIC_KEY_ESCAPE_CHARACTERS[escape[1]] ?? escape;
+    const codePoint = Number.parseInt(hex, 16);
+    // Retain malformed escapes so they cannot compare equal to "hooks".
+    if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return escape;
+    return String.fromCodePoint(codePoint);
+  });
+  return decoded === "hooks";
 }
 
 /** Read-only check for a root hooks table, array of tables, or assignment. */
