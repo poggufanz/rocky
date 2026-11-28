@@ -657,20 +657,21 @@ async function runCodexAgentHooksAction(
       printCodexAgentHooks(command);
       return 0;
     }
-    if (!explicit && action === "uninstall" && (target === undefined || !detected
-      || lstatSync(target.hooksPath, { throwIfNoEntry: false }) === undefined)) {
-      say("codex agent hooks: absent");
-      return 0;
-    }
     if (resolution.status === "refused") {
       return refuse(resolution.reason === "empty"
         ? "CODEX_HOME is set but empty. Unset it or set an absolute directory path."
         : "CODEX_HOME must be a normalized absolute directory path (no trailing separator, no . or .. segments, native path separators).");
     }
-    if (!detected && (explicit || home !== undefined)) {
-      return refuse(home === undefined
-        ? "The CODEX_HOME directory does not exist. Create it as a private directory, then rerun setup."
-        : "CODEX_HOME must name a directory without a symbolic link at that path.");
+    if (home === undefined) {
+      if (explicit) {
+        return refuse("The CODEX_HOME directory does not exist. Create it as a private directory, then rerun setup.");
+      }
+      if (action === "uninstall") {
+        say("codex agent hooks: absent");
+        return 0;
+      }
+    } else if (action !== "uninstall" && !detected) {
+      return refuse("CODEX_HOME must name a directory without a symbolic link at that path.");
     }
 
     if (action === "status") {
@@ -680,6 +681,8 @@ async function runCodexAgentHooksAction(
     }
     say(`Codex hooks file: ${resolution.target.hooksPath}`);
     const options = { command, confirmation: dependencies.confirmation, detail };
+    // Removal checks the profile's topology and inline TOML hooks even when
+    // hooks.json is missing.
     const result = action === "install"
       ? await installCodexAgentHooks(resolution.target, options)
       : await uninstallCodexAgentHooks(resolution.target, options);
@@ -701,10 +704,6 @@ async function runAgentHooksAction(
   const explicit = harnesses.length > 0;
   const includeClaude = !explicit || harnesses.includes("claude-code");
   const includeCodex = !explicit || harnesses.includes("codex");
-  if (!includeClaude && !includeCodex) {
-    say("Setup stopped: Agent hook setup supports Claude Code and Codex.");
-    return 2;
-  }
   const nodeCandidate = dependencies.nodePath ?? process.execPath;
   const entryCandidate = dependencies.entryPath ?? defaultAgentHooksEntryPath();
   try {
@@ -926,6 +925,14 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
       return 2;
     }
     throw error;
+  }
+
+  if (options.agentHooksAction !== undefined) {
+    const unsupported = options.harnesses.filter((harness) => harness !== "claude-code" && harness !== "codex");
+    if (unsupported.length > 0) {
+      say(`Agent hook setup does not support these harnesses: ${unsupported.join(", ")}. Select claude-code or codex.`);
+      return 2;
+    }
   }
 
   // Explicit test doubles carry isTTY; legacy doubles omit it and default to

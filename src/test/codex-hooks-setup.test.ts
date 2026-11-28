@@ -279,6 +279,57 @@ test("setup removes only Rocky's Codex hooks and preserves config.toml bytes", a
   assert.equal(readFileSync(settingsPath, "utf8"), settings);
 });
 
+test("unscoped removal reports inline Codex hooks even without hooks.json", async (t) => {
+  const { target, dependencies } = setupFixture(t);
+  const toml = Buffer.from("[[hooks.Stop]]\r\n");
+  writeFileSync(target.configTomlPath, toml);
+
+  const { code, stderr } = await captureSetup(["--remove-agent-hooks"], dependencies);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /codex agent hooks: error/);
+  assert.match(stderr, /Codex config\.toml contains inline hooks/);
+  assert.equal(existsSync(target.hooksPath), false);
+  assert.deepEqual(readFileSync(target.configTomlPath), toml);
+});
+
+test("unscoped removal skips a missing Codex home and inspects an existing empty one", async (t) => {
+  const { root, target, dependencies } = setupFixture(t);
+  const missing = join(root, "missing");
+  dependencies.env = { CODEX_HOME: missing };
+  const absent = await captureSetup(["--remove-agent-hooks"], dependencies);
+  assert.equal(absent.code, 0, absent.stderr);
+  assert.match(absent.stderr, /codex agent hooks: absent/);
+  assert.equal(existsSync(missing), false);
+
+  dependencies.env = { CODEX_HOME: target.codexHome };
+  const empty = await captureSetup(["--remove-agent-hooks"], dependencies);
+  assert.equal(empty.code, 0, empty.stderr);
+  assert.match(empty.stderr, /codex agent hooks: unchanged/);
+  assert.equal(existsSync(target.hooksPath), false);
+});
+
+test("unscoped removal reports a refused Codex home", async (t) => {
+  const { dependencies } = setupFixture(t);
+  dependencies.env = { CODEX_HOME: "" };
+  const { code, stderr } = await captureSetup(["--remove-agent-hooks"], dependencies);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /rocky: Setup stopped: CODEX_HOME is set but empty/);
+  assert.doesNotMatch(stderr, /codex agent hooks: absent/);
+});
+
+test("unscoped removal reports a symlinked Codex home as an error", async (t) => {
+  if (process.platform !== "win32" && skipIfSymlinkUnavailable(t, "dir")) return;
+  const { root, target, dependencies } = setupFixture(t);
+  const link = join(root, "codex-link");
+  symlinkSync(target.codexHome, link, process.platform === "win32" ? "junction" : "dir");
+  dependencies.env = { CODEX_HOME: link };
+
+  const { code, stderr } = await captureSetup(["--remove-agent-hooks"], dependencies);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /codex agent hooks: error/);
+  assert.equal(existsSync(target.hooksPath), false);
+});
+
 test("setup reports current Codex hooks after install and absent after uninstall", async (t) => {
   const { dependencies } = setupFixture(t);
   const scoped = ["--harness", "codex"];
@@ -295,6 +346,22 @@ test("setup reports current Codex hooks after install and absent after uninstall
   assert.equal(absent.code, 0, absent.stderr);
   assert.match(absent.stderr, /codex agent hooks: absent/);
 });
+
+for (const action of ["--agent-hooks-status", "--agent-hooks", "--remove-agent-hooks"]) {
+  test(`setup ${action} rejects a mixed supported and unsupported harness selection`, async (t) => {
+    const { target, settingsPath, settings, dependencies } = setupFixture(t);
+    const toml = Buffer.from('notify = ["keep"]\r\n');
+    writeFileSync(target.configTomlPath, toml);
+    const { code, stderr } = await captureSetup([action, "--harness", "codex", "--harness", "opencode"], dependencies);
+
+    assert.equal(code, 2, stderr);
+    assert.match(stderr, /rocky: .*\bopencode\b/);
+    assert.doesNotMatch(stderr, /codex agent hooks:|Codex hooks file:|claude-code settings:/);
+    assert.equal(existsSync(target.hooksPath), false);
+    assert.deepEqual(readFileSync(target.configTomlPath), toml);
+    assert.equal(readFileSync(settingsPath, "utf8"), settings);
+  });
+}
 
 test("setup scoped to Claude Code leaves Codex hooks alone for every action", async (t) => {
   const { target, dependencies } = setupFixture(t);
