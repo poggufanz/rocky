@@ -69,7 +69,7 @@ rocky setup --uninstall-agent-hooks
 rocky setup --status
 ```
 
-`rocky setup` configures detected hosts with sanitized MCP exposure after consent. By itself it never edits `.bashrc`, installs or pulls an Ollama model, or enables local AI. Shell integration is a separate `rocky hook install` step. While desk consent is approved, `rocky setup --remove`, `--uninstall-agent-hooks`, and `--uninstall-desk-hooks` refuse; use the desktop app's Settings or Remove Rocky instead.
+`rocky setup` configures detected hosts with sanitized MCP exposure after consent. By itself it never edits `.bashrc`, installs or pulls an Ollama model, or enables local AI. Shell integration is a separate `rocky hook install` step. While desk consent is approved, `rocky setup --remove`, `--uninstall-agent-hooks`, and `--uninstall-desk-hooks` refuse. Use the desktop app's Settings or Remove Rocky for Desk-managed settings. See the [Codex agent hooks section](#codex-agent-hooks) for Codex hook removal.
 
 Codex registration is capability-gated, not a name-only mutation: Rocky proves the existing Rocky entry originates from the base user config layer through Codex's official app-server config protocol, then writes with a version-checked compare-and-swap. Whenever provenance, capability, or version cannot be proven, Rocky falls back to manual instructions.
 
@@ -93,7 +93,9 @@ Rocky installs `UserPromptSubmit`, `PostToolUse` for `apply_patch`, and `Stop` c
 
 Rocky expects strict JSON with only `hooks` and an optional string `description` at the top level. It refuses updates if the file contains comments, trailing commas, or unknown top-level keys. For agent-hook install, status, and removal, Rocky opens `$CODEX_HOME/config.toml` in read-only mode to check for inline hook tables such as `[hooks]` or `[[hooks.UserPromptSubmit]]`. Resolve inline hook conflicts before installing or removing Rocky’s hooks. After writing the hooks, Rocky prints a manual Codex TOML entry for the optional `notify` callback. To enable it, add the printed `notify = [...]` entry at the top level of `config.toml`.
 
-`--status` is an alias for `--agent-hooks-status` and `--uninstall-agent-hooks` is an alias for `--remove-agent-hooks`. Scoped removal takes out only Rocky’s entries in the Codex hook file. If you added Rocky’s `notify` entry, remove it manually to disable the callback. While desk consent is approved, use Settings or Remove Rocky in the desktop app to remove agent hooks.
+`--status` is an alias for `--agent-hooks-status` and `--uninstall-agent-hooks` is an alias for `--remove-agent-hooks`. Scoped removal takes out only Rocky’s entries in the Codex hook file. If you added Rocky’s `notify` entry, remove it manually to disable the callback.
+
+Disabling Codex in Rocky Desk Settings removes Rocky’s MCP registration. That action and **Remove Rocky** leave `$CODEX_HOME/hooks.json` installed, so Codex can still run trusted hooks. If Desk consent is still approved, use **Remove Rocky** to clear it first. Then run `rocky setup --remove-agent-hooks --harness codex` and verify that `rocky setup --agent-hooks-status --harness codex` reports `absent`.
 
 ## Nervous System (v0.5.0)
 
