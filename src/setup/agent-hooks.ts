@@ -299,7 +299,7 @@ export function parseQuotedCommandPath(
   throw new Error("hook command has unterminated path");
 }
 
-function parseCodexHookCommand(command: string): HookCommandPaths {
+export function parseCodexHookCommand(command: string): HookCommandPaths {
   if (typeof command !== "string" || command.length === 0 || hasControl(command)) {
     throw new Error("hook command is invalid");
   }
@@ -317,6 +317,16 @@ function parseCodexHookCommand(command: string): HookCommandPaths {
     throw new Error("hook command is not canonical");
   }
   return { executable, script };
+}
+
+/** Recognize the exact Codex agent-event command Rocky writes. */
+export function isRockyCodexHookCommand(command: string): boolean {
+  try {
+    parseCodexHookCommand(command);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
