@@ -1,0 +1,10 @@
+{
+  "session_id": "session-demo-0171",
+  "turn_id": "turn-demo-0171",
+  "transcript_path": null,
+  "cwd": "/work/demo",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-6.2-sol",
+  "permission_mode": "bypassPermissions",
+  "prompt": "Edit sample.txt to say hello, then stop."
+}
