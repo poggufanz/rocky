@@ -16,6 +16,10 @@ test("every harness declares 3-dimension capability metadata with verified facts
     assert.ok(["verified", "probe-required", "documented", "unverified"].includes(def.matrix.rockyStatus));
   }
   assert.equal(getHarnessDefinition("claude-code").matrix.rockyStatus, "verified");
-  assert.equal(getHarnessDefinition("codex").matrix.rockyStatus, "probe-required");
+  const codex = getHarnessDefinition("codex").matrix;
+  assert.equal(codex.configFormat, "json");
+  assert.equal(codex.rockyStatus, "verified");
+  assert.equal(codex.verifiedVersion, "0.171.0");
+  assert.equal(codex.syncResponse, "supported");
   assert.equal(getHarnessDefinition("opencode").matrix.rockyStatus, "unverified");
 });

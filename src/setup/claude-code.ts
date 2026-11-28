@@ -998,6 +998,7 @@ export function resolveClaudeCodeUserConfig(
 
 export function isCanonicalAbsoluteDirectory(path: string, pathApi: PlatformPath): boolean {
   if (!pathApi.isAbsolute(path) || pathApi.normalize(path) !== path) return false;
+  if (pathApi.sep === "\\" && /^\\\\[?.]\\/.test(path)) return false;
   const root = pathApi.parse(path).root;
   if (root.length === 0 || (path !== root && /[\\/]$/.test(path))) return false;
   if (path === root) {
@@ -1008,7 +1009,7 @@ export function isCanonicalAbsoluteDirectory(path: string, pathApi: PlatformPath
   const parts = suffix.split(/[\\/]/);
   if (parts.some((part) => part.length === 0 || part === "." || part === "..")) return false;
   if (pathApi.sep === "\\") {
-    if (path.includes("/") || root === "\\" || /^\\\\[?.]\\/.test(path)) return false;
+    if (path.includes("/") || root === "\\") return false;
     return /^[A-Za-z]:\\$/.test(root) || /^\\\\[^\\]+\\[^\\]+\\$/.test(root);
   }
   return !path.includes("\\");

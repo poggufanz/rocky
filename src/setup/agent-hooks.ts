@@ -299,7 +299,7 @@ export function parseQuotedCommandPath(
   throw new Error("hook command has unterminated path");
 }
 
-function parseCodexHookCommand(command: string): HookCommandPaths {
+export function parseCodexHookCommand(command: string): HookCommandPaths {
   if (typeof command !== "string" || command.length === 0 || hasControl(command)) {
     throw new Error("hook command is invalid");
   }
@@ -317,6 +317,16 @@ function parseCodexHookCommand(command: string): HookCommandPaths {
     throw new Error("hook command is not canonical");
   }
   return { executable, script };
+}
+
+/** Recognize the exact Codex agent-event command Rocky writes. */
+export function isRockyCodexHookCommand(command: string): boolean {
+  try {
+    parseCodexHookCommand(command);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -717,9 +727,31 @@ export function operationDetail(error: unknown, noun: HookErrorNoun): string {
     : genericError(noun);
 }
 
-function inspectTopology(path: string): Topology {
+export function inspectHookDirectories(path: string): Pick<Topology, "directories" | "missing"> {
   const directories: PathIdentity[] = [];
   const missing: string[] = [];
+  const ancestors: string[] = [];
+  for (let current = dirname(path); ; current = dirname(current)) {
+    ancestors.push(current);
+    if (dirname(current) === current) break;
+  }
+  for (const ancestor of ancestors.reverse()) {
+    const metadata = lstatSync(ancestor, { throwIfNoEntry: false });
+    if (metadata === undefined) {
+      if (directories.length === 0) throw new Error(GENERIC_ERROR);
+      missing.push(ancestor);
+    } else {
+      if (!metadata.isDirectory() || metadata.isSymbolicLink() || missing.length > 0) {
+        throw new Error(GENERIC_ERROR);
+      }
+      directories.push({ path: ancestor, dev: metadata.dev, ino: metadata.ino });
+    }
+  }
+  return { directories, missing };
+}
+
+function inspectTopology(path: string): Topology {
+  const { directories, missing } = inspectHookDirectories(path);
   let targetExists = false;
   let targetIdentity: { dev: number; ino: number } | undefined;
   try {
@@ -732,28 +764,10 @@ function inspectTopology(path: string): Topology {
     if (errorCode(error) !== "ENOENT") throw new Error(GENERIC_ERROR);
   }
 
-  let current = dirname(path);
-  while (true) {
-    try {
-      const metadata = lstatSync(current);
-      if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new Error(GENERIC_ERROR);
-      directories.push({ path: current, dev: metadata.dev, ino: metadata.ino });
-      const parent = dirname(current);
-      if (parent === current) break;
-      current = parent;
-    } catch (error) {
-      if (error instanceof Error && error.message === GENERIC_ERROR) throw error;
-      if (errorCode(error) !== "ENOENT") throw new Error(GENERIC_ERROR);
-      missing.push(current);
-      const parent = dirname(current);
-      if (parent === current) throw new Error(GENERIC_ERROR);
-      current = parent;
-    }
-  }
-  return { targetExists, targetIdentity, directories, missing: missing.reverse() };
+  return { targetExists, targetIdentity, directories, missing };
 }
 
-function topologyGuard(topology: Topology): JsonMutationGuard {
+export function topologyGuard(topology: Pick<Topology, "directories">): JsonMutationGuard {
   return Object.freeze({
     unchanged() {
       try {

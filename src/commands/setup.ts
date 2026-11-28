@@ -51,6 +51,12 @@ import {
   type AgentHooksTarget,
 } from "../setup/agent-hooks.js";
 import type { AgentHooksAction, HarnessId, RepoCaptureAction } from "../setup/clients.js";
+import {
+  codexAgentHooksStatus,
+  defaultCodexHooksTarget,
+  installCodexAgentHooks,
+  uninstallCodexAgentHooks,
+} from "../setup/codex-hooks.js";
 import { isAgentHooksRetiredAt, installDeskHooks, uninstallDeskHooks } from "../setup/desk-hooks.js";
 import {
   checkLegacyVoiceSkill,
@@ -595,6 +601,99 @@ function resolveClaudeSettingsTarget(dependencies: SetupDependencies): AgentHook
 export const HOOK_INSTALL_YES_NOTE =
   "--yes does not answer the hook install question. Run this command in a terminal to confirm.";
 
+async function runClaudeAgentHooksAction(
+  action: AgentHooksAction,
+  nodePath: string,
+  entryPath: string,
+  dependencies: SetupDependencies,
+  rationaleGate: boolean,
+): Promise<number> {
+  const target = resolveClaudeSettingsTarget(dependencies);
+  if (target === undefined) return 1;
+  const options = {
+    command: rockyHookCommand("claude-code", nodePath, entryPath),
+    sessionCommand: rockySessionStartHookCommand(nodePath, entryPath),
+    toolResultCommand: rockyToolResultHookCommand(nodePath, entryPath),
+    // Status recognizes both installed shapes. Only install needs to honor
+    // the --no-rationale-gate switch.
+    gateCommand: action === "install" && !rationaleGate ? undefined : rockyGateHookCommand(nodePath, entryPath),
+    confirmation: dependencies.confirmation,
+    detail,
+  };
+  if (action === "install" || action === "status") detail(CLAUDE_CAPTURE_CAPABILITY_NOTICE);
+  if (action === "status") {
+    const result = agentHooksStatus(target, options);
+    const retired = result.claudeCode === "absent" && isAgentHooksRetiredAt(target.settingsPath);
+    detail(retired
+      ? "claude-code agent hooks: retired (desk hooks installed)"
+      : `claude-code agent hooks: ${result.claudeCode}`);
+    return result.claudeCode === "unreadable" ? 1 : 0;
+  }
+  const result = action === "install"
+    ? await installClaudeAgentHooks(target, options)
+    : await uninstallClaudeAgentHooks(target, options);
+  detail(`claude-code agent hooks: ${result.status}`);
+  if (result.detail !== undefined) detail(safeTerminalBlock(result.detail));
+  return result.status === "written" || result.status === "unchanged" ? 0 : 1;
+}
+
+async function runCodexAgentHooksAction(
+  action: AgentHooksAction,
+  command: string,
+  dependencies: SetupDependencies,
+  explicit: boolean,
+): Promise<number> {
+  const refuse = (reason: string): number => {
+    if (action === "status") say("codex agent hooks: unreadable");
+    say(`Setup stopped: ${reason}`);
+    return 1;
+  };
+  const resolution = defaultCodexHooksTarget(dependencies.platform.home, dependencies.env ?? process.env);
+  const target = resolution.status === "resolved" ? resolution.target : undefined;
+  try {
+    const home = target === undefined ? undefined : lstatSync(target.codexHome, { throwIfNoEntry: false });
+    const detected = home?.isDirectory() === true;
+    if (!explicit && action === "install" && !detected) {
+      printCodexAgentHooks(command);
+      return 0;
+    }
+    if (resolution.status === "refused") {
+      return refuse(resolution.reason === "empty"
+        ? "CODEX_HOME is set but empty. Unset it or set an absolute directory path."
+        : "CODEX_HOME must be a normalized absolute directory path (no trailing separator, no . or .. segments, native path separators).");
+    }
+    if (home === undefined) {
+      if (explicit) {
+        return refuse("The CODEX_HOME directory does not exist. Create it as a private directory, then rerun setup.");
+      }
+      if (action === "uninstall") {
+        say("codex agent hooks: absent");
+        return 0;
+      }
+    } else if (action !== "uninstall" && !detected) {
+      return refuse("CODEX_HOME must name a directory without a symbolic link at that path.");
+    }
+
+    if (action === "status") {
+      const status = codexAgentHooksStatus(resolution.target, { command });
+      say(`codex agent hooks: ${status}`);
+      return status === "unreadable" ? 1 : 0;
+    }
+    say(`Codex hooks file: ${resolution.target.hooksPath}`);
+    const options = { command, confirmation: dependencies.confirmation, detail };
+    // Removal checks the profile's topology and inline TOML hooks even when
+    // hooks.json is missing.
+    const result = action === "install"
+      ? await installCodexAgentHooks(resolution.target, options)
+      : await uninstallCodexAgentHooks(resolution.target, options);
+    say(`codex agent hooks: ${result.status}`);
+    if (result.detail !== undefined) say(result.detail);
+    return result.status === "written" || result.status === "unchanged" ? 0 : 1;
+  } catch {
+    return refuse("Unable to inspect CODEX_HOME or its hooks.json file.");
+  }
+}
+
 async function runAgentHooksAction(
   action: AgentHooksAction,
   yes: boolean,
@@ -602,6 +701,9 @@ async function runAgentHooksAction(
   rationaleGate: boolean,
   harnesses: readonly HarnessId[],
 ): Promise<number> {
+  const explicit = harnesses.length > 0;
+  const includeClaude = !explicit || harnesses.includes("claude-code");
+  const includeCodex = !explicit || harnesses.includes("codex");
   const nodeCandidate = dependencies.nodePath ?? process.execPath;
   const entryCandidate = dependencies.entryPath ?? defaultAgentHooksEntryPath();
   try {
@@ -611,7 +713,7 @@ async function runAgentHooksAction(
     // Validate the spelling before realpath resolution. Otherwise an
     // existing relative candidate could become absolute and evade the pure
     // command builder's path boundary.
-    rockyHookCommand("claude-code", nodeCandidate, entryCandidate);
+    rockyHookCommand(includeClaude ? "claude-code" : "codex", nodeCandidate, entryCandidate);
     const resolveInstalledPath = (candidate: string): string => {
       if (!posix.isAbsolute(candidate) && !win32.isAbsolute(candidate)) {
         throw new Error("path must be absolute");
@@ -625,54 +727,20 @@ async function runAgentHooksAction(
     };
     const nodePath = resolveInstalledPath(nodeCandidate);
     const entryPath = resolveInstalledPath(entryCandidate);
-    const command = rockyHookCommand("claude-code", nodePath, entryPath);
-    const codexCommand = rockyHookCommand("codex", nodePath, entryPath);
-    const sessionCommand = rockySessionStartHookCommand(nodePath, entryPath);
-    const toolResultCommand = rockyToolResultHookCommand(nodePath, entryPath);
-    const gateCommand = rockyGateHookCommand(nodePath, entryPath);
-    const target = resolveClaudeSettingsTarget(dependencies);
-    if (target === undefined) return 1;
-    const options = {
-      command,
-      sessionCommand,
-      toolResultCommand,
-      // Install treats this as an explicit on/off switch (--no-rationale-gate
-      // omits it); uninstall ignores it; status always validates against the
-      // canonical gate command regardless of this run's install choice,
-      // since it must recognize both installed shapes as current.
-      gateCommand: action === "install" && !rationaleGate ? undefined : gateCommand,
-      confirmation: dependencies.confirmation,
-      detail,
-    };
-    if (action === "install" || action === "status") {
-      detail(CLAUDE_CAPTURE_CAPABILITY_NOTICE);
+    if (action === "install" && yes) say(HOOK_INSTALL_YES_NOTE);
+    if (action === "status") {
+      detail("Setup status scope: host/MCP registration via rocky setup --check and agent-hook state/capability; spool and Ollama/model health are not checked.");
     }
-    if (action === "install") {
-      if (yes) detail(HOOK_INSTALL_YES_NOTE);
-      const result = await installClaudeAgentHooks(target, options);
-      detail(`claude-code agent hooks: ${result.status}`);
-      if (result.detail !== undefined) detail(safeTerminalBlock(result.detail));
-      printCodexAgentHooks(codexCommand);
-      return result.status === "written" || result.status === "unchanged" ? 0 : 1;
-    }
-    if (action === "uninstall") {
-      const result = await uninstallClaudeAgentHooks(target, options);
-      detail(`claude-code agent hooks: ${result.status}`);
-      if (result.detail !== undefined) detail(safeTerminalBlock(result.detail));
-      detail("codex agent hooks: manual (config.toml unchanged)");
-      return result.status === "written" || result.status === "unchanged" ? 0 : 1;
-    }
-    const result = agentHooksStatus(target, options);
-    detail("Setup status scope: host/MCP registration via rocky setup --check and agent-hook state/capability; spool and Ollama/model health are not checked.");
-    const retired = result.claudeCode === "absent" && isAgentHooksRetiredAt(target.settingsPath);
-    detail(retired
-      ? "claude-code agent hooks: retired (desk hooks installed)"
-      : `claude-code agent hooks: ${result.claudeCode}`);
-    detail("codex agent hooks: manual");
-    await reportLegacyVoiceSkill(harnesses, dependencies);
-    return result.claudeCode === "unreadable" ? 1 : 0;
+    const claudeCode = includeClaude
+      ? await runClaudeAgentHooksAction(action, nodePath, entryPath, dependencies, rationaleGate)
+      : 0;
+    const codexCode = includeCodex
+      ? await runCodexAgentHooksAction(action, rockyHookCommand("codex", nodePath, entryPath), dependencies, explicit)
+      : 0;
+    if (action === "status") await reportLegacyVoiceSkill(harnesses, dependencies);
+    return claudeCode || codexCode;
   } catch {
-    say("Setup stopped: the Claude Code agent hook paths are not usable.");
+    say("Setup stopped: The agent hook paths are not usable.");
     return 1;
   }
 }
@@ -859,6 +927,14 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
     throw error;
   }
 
+  if (options.agentHooksAction !== undefined) {
+    const unsupported = options.harnesses.filter((harness) => harness !== "claude-code" && harness !== "codex");
+    if (unsupported.length > 0) {
+      say(`Agent hook setup does not support these harnesses: ${unsupported.join(", ")}. Select claude-code or codex.`);
+      return 2;
+    }
+  }
+
   // Explicit test doubles carry isTTY; legacy doubles omit it and default to
   // interactive (deviation from plan line 909: plan-form `?? process.stdin...`
   // breaks 40 legacy setup-command tests written for the TTY-true default).
@@ -869,7 +945,14 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
   const rockyHome = dependencies.rockyHome ?? resolveRockyPaths(process.env, dependencies.platform.home).home;
   if (isLegacyRemoval(options) && consentApproved(rockyHome)) {
     say("Rocky manages these entries from the desk app.");
-    detail("Turn the harness off in Settings, or remove everything with Remove Rocky.");
+    if (options.agentHooksAction === "uninstall"
+      && (options.harnesses.length === 0 || options.harnesses.includes("codex"))) {
+      detail("Use Remove Rocky in the desk app to clear Desk consent.");
+      detail("Then run rocky setup --remove-agent-hooks --harness codex.");
+      detail("Verify that rocky setup --agent-hooks-status --harness codex reports absent.");
+    } else {
+      detail("Turn the harness off in Settings, or remove everything with Remove Rocky.");
+    }
     return 1;
   }
   if (options.repoAction !== undefined && options.repo !== undefined) {

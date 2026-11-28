@@ -215,3 +215,32 @@ hooks = {}
 `), false);
   assert.equal(codexNotifySnippet(["rocky", "hook", "agent-event", "codex"]), 'notify = ["rocky", "hook", "agent-event", "codex"]');
 });
+
+test("Codex distinguishes hook trust state from inline event declarations", () => {
+  for (const config of [
+    '[hooks.state]\n"stop:0:0" = { enabled = true }',
+    '[hooks.state."stop:0:0"]\ntrusted_hash = "sha256:example"',
+    'hooks.state = { "stop:0:0" = { enabled = false } }',
+    'hooks.state."stop:0:0".enabled = true',
+    '["hooks"."state"]',
+    '["h\\u006foks"."st\\u0061te"."stop:0:0"]\nenabled = false',
+    '"h\\u006foks"."st\\u0061te"."stop:0:0".enabled = true',
+    '[hooks]\nstate = { "stop:0:0" = { enabled = false } }',
+    '[hooks]\n[hooks.state]\n"stop:0:0".enabled = true',
+    'hooks = { "st\\u0061te" = { "stop:0:0" = { trusted_hash = "quoted, }" } } }',
+  ]) {
+    assert.equal(detectCodexInlineHooksConflict(config), false, config);
+  }
+  for (const config of [
+    '[hooks.state]\n"stop:0:0".enabled = true\n[[hooks.PostToolUse]]',
+    '[hooks.PostToolUse]\n[hooks.state]',
+    '[hooks]\nstate = {}\nStop = []',
+    'hooks.state = {}\n"hooks"."PostToolUse" = []',
+    'hooks = { state = {}, "PostToolUse" = [] }',
+    'hooks = { PostToolUse = [], state = {} }',
+    'hooks = { state = {\n"stop:0:0" = { enabled = true }\n},\nPostToolUse = []\n}',
+    'hooks."state.stop" = []',
+  ]) {
+    assert.equal(detectCodexInlineHooksConflict(config), true, config);
+  }
+});

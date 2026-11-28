@@ -313,9 +313,10 @@ function makeFixture(t: test.TestContext): Fixture {
 for (const argv of [
   ["--remove", "--harness", "codex", "--yes"],
   ["--uninstall-agent-hooks", "--yes"],
+  ["--uninstall-agent-hooks", "--harness", "claude-code", "--yes"],
   ["--uninstall-desk-hooks", "--yes"],
 ]) {
-  test(`setup ${argv[0]} refuses and writes nothing while consent is approved`, async (t) => {
+  test(`setup ${argv.join(" ")} refuses and writes nothing while consent is approved`, async (t) => {
     const f = makeFixture(t);
     seedConsent(f.rh, "approved");
     const beforeRh = snapshotTree(f.rh);
@@ -329,7 +330,11 @@ for (const argv of [
     assert.deepEqual(snapshotTree(f.rh), beforeRh);
     assert.deepEqual(snapshotTree(f.root), beforeRoot);
     assert.match(output.stderr, /Rocky manages these entries from the desk app\./);
-    assert.match(output.stderr, /Turn the harness off in Settings, or remove everything with Remove Rocky\./);
+    if (argv[0] === "--uninstall-agent-hooks" && !argv.includes("--harness")) {
+      assert.match(output.stderr, /Then run rocky setup --remove-agent-hooks --harness codex\./);
+    } else {
+      assert.match(output.stderr, /Turn the harness off in Settings, or remove everything with Remove Rocky\./);
+    }
   });
 }
 
@@ -436,7 +441,7 @@ test("setup refuses using resolveRockyPaths().home when deps.rockyHome is omitte
     assert.equal(output.code, 1, output.stderr);
     assert.deepEqual(snapshotTree(f.root), beforeRoot);
     assert.match(output.stderr, /Rocky manages these entries from the desk app\./);
-    assert.match(output.stderr, /Turn the harness off in Settings, or remove everything with Remove Rocky\./);
+    assert.match(output.stderr, /Then run rocky setup --remove-agent-hooks --harness codex\./);
   } finally {
     if (previous === undefined) delete process.env.ROCKY_HOME;
     else process.env.ROCKY_HOME = previous;

@@ -2,15 +2,35 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { loadHarnessDecoder } from "../../harnesses/index.js";
 import { projectToAgent } from "../../harnesses/projections/to-agent.js";
 import type { NormalizedToolOutcome } from "../../harnesses/types.js";
+
+const packageRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
 test("the Claude Code and Codex decoder entry modules stay below 200 lines", () => {
   for (const name of ["claude-code", "codex"]) {
     const source = readFileSync(new URL(`../../../src/harnesses/decoders/${name}.ts`, import.meta.url), "utf8");
     assert.ok(source.trimEnd().split("\n").length < 200, name);
   }
+});
+
+test("codex decoder parses live 0.171.0 hooks.json payloads for prompt, apply_patch, and stop", async () => {
+  const codexDecoder = await loadHarnessDecoder("codex");
+  assert.ok(codexDecoder);
+  const load = (name: string) =>
+    JSON.parse(readFileSync(join(packageRoot, "src", "test", "fixtures", "codex-hooks", name), "utf8"));
+  const prompt = codexDecoder.decodeHook(load("live-0171-user-prompt-submit.json"), 100);
+  assert.equal(prompt?.agent?.action, "append");
+  assert.equal(prompt?.agent?.event.kind, "intent");
+
+  const edit = codexDecoder.decodeHook(load("live-0171-post-tool-use.json"), 101);
+  assert.equal(edit?.agent?.action, "append");
+  assert.equal(edit?.agent?.event.kind, "mechanism");
+
+  const stop = codexDecoder.decodeHook(load("live-0171-stop.json"), 102);
+  assert.equal(stop?.agent?.action, "close");
 });
 
 test("Codex resolves hook and rollout tool cwd against the session before applying workdir", async () => {

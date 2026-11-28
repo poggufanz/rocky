@@ -1,0 +1,15 @@
+{
+  "session_id": "session-demo-0171",
+  "turn_id": "turn-demo-0171",
+  "transcript_path": null,
+  "cwd": "/work/demo",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-6.2-sol",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "apply_patch",
+  "tool_input": {
+    "command": "*** Begin Patch\n*** Update File: sample.txt\n@@\n-before\n+hello\n*** End Patch"
+  },
+  "tool_response": "Exit code: 0\nWall time: 0.3 seconds\nOutput:\nSuccess. Updated the following files:\nM sample.txt\n",
+  "tool_use_id": "tool-use-demo-0171"
+}

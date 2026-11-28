@@ -225,18 +225,28 @@ function jsonLines(result, label) {
 }
 
 function installedSetupInTerminal(installedEntry, setupArguments, options) {
-  // The production prompt intentionally refuses piped stdin unless it is a
-  // TTY, and a non-interactive setup without --harness refuses to run at all.
-  // For deterministic tarball dogfood, this tiny Node-only runner marks its
-  // pipe as the terminal, then imports the installed entry with the given
-  // setup arguments. There is no shell or command-string interpolation here.
+  // Unscoped setup and its prompts require a TTY. Mark stdin as a terminal
+  // so the tarball smoke test can exercise the installed CLI from a subprocess.
   const entryUrl = pathToFileURL(installedEntry).href;
+  const { input, ...childOptions } = options;
+  // Each question opens its own readline interface. Feed one answer when it resumes input.
+  const scriptedInput = input === undefined ? "" : `
+    const { PassThrough } = await import("node:stream");
+    const terminal = new PassThrough();
+    const answers = ${JSON.stringify(input.match(/[^\n]*\n/g) ?? [])};
+    Object.defineProperty(process, "stdin", { value: terminal });
+    terminal.on("resume", () => {
+      const answer = answers.shift();
+      if (answer !== undefined) terminal.write(answer);
+    });
+  `;
   const runner = [
+    scriptedInput,
     "Object.defineProperty(process.stdin, \"isTTY\", { value: true });",
     `process.argv = [process.execPath, ${JSON.stringify(installedEntry)}, "setup", ...${JSON.stringify(setupArguments)}];`,
     `await import(${JSON.stringify(entryUrl)});`,
   ].join("\n");
-  return childResult(process.execPath, ["--input-type=module", "-e", runner], options);
+  return childResult(process.execPath, ["--input-type=module", "-e", runner], childOptions);
 }
 
 // What an old `rocky setup --voice-skill` left behind: a skill folder plus the
@@ -876,7 +886,7 @@ async function main() {
   const agentSetup = installedSetupInTerminal(
     installedEntry,
     ["--agent-hooks"],
-    { env, cwd: isolatedHome, input: "y\n" },
+    { env, cwd: isolatedHome, input: "y\ny\n" },
   );
   assertStatus(agentSetup, 0, "installed agent-hook setup with explicit consent");
   assert.equal(agentSetup.stdout, "", "agent-hook setup keeps stdout clean");
@@ -891,8 +901,15 @@ async function main() {
     /[\\/]claude-config[\\/]settings\.json$/u,
     `agent-hook setup must print the settings file under CLAUDE_CONFIG_DIR: ${agentSetup.stderr}`,
   );
+  assert.match(agentSetup.stderr, /Install agent hooks for Codex now\?/);
+  assert.match(agentSetup.stderr, /codex agent hooks: written/);
   assert.match(agentSetup.stderr, /notify = \[/);
-  assert.match(agentSetup.stderr, /\/\/hooks|\/hooks/);
+  assert.match(agentSetup.stderr, /Review and trust Rocky's command hooks through Codex \/hooks before they run\./);
+  const codexHooks = JSON.parse(readFileSync(join(codexHome, "hooks.json"), "utf8"));
+  for (const event of ["UserPromptSubmit", "PostToolUse", "Stop"]) {
+    const groups = codexHooks.hooks?.[event];
+    assert.ok(Array.isArray(groups) && groups.length > 0, `Codex hooks.json must contain ${event}`);
+  }
   const claudeSettings = JSON.parse(readFileSync(claudeSettingsPath, "utf8"));
   assert.ok(claudeSettings.hooks?.UserPromptSubmit);
   assert.equal(

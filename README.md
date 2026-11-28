@@ -108,6 +108,10 @@ rocky setup --uninstall-agent-hooks
 rocky setup --status
 ```
 
+For Codex, run `rocky setup --agent-hooks --harness codex` in a terminal. Rocky asks for confirmation before writing `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), even with `--yes`. Open `/hooks` in Codex to review and trust Rocky’s command hooks before they run.
+
+Rocky treats Codex `config.toml` as read-only during hook setup and checks it for inline hook tables. To enable Codex’s optional `notify` callback, add the printed `notify = [...]` entry at the top level of `config.toml`. For status and removal commands, see the [Codex agent hooks reference](docs/reference.md#codex-agent-hooks).
+
 While desk consent is approved, `rocky setup --remove`, `--uninstall-agent-hooks`, and `--uninstall-desk-hooks` refuse; use Settings or Remove Rocky in the desktop app instead.
 
 For optional local ranking, install and manage Ollama yourself, then opt in:
@@ -131,7 +135,7 @@ Stated-rationale evidence arrives through four lanes, ranked by fidelity:
 | `notify` | Any agent calling `rocky hook agent-event <adapter> --rationale "<text>"` | summary |
 | `human` | You, via `rocky why --add "<text>" [--files a.ts,b.ts]` | summary |
 
-An unlinked file has no rationale evidence yet; that is a first-class honest state, not a gap Rocky papers over. The DSH log adapter needs Node 22.15 or newer at runtime for built-in zstd support — on an older Node it feature-detects the gap, skips DSH logs, and discloses that instead of guessing. `rocky setup --agent-hooks` installs the advisory PreToolUse hook by default (`rocky hook gate-event claude-code`): it prints `{}` or an `additionalContext` note (prompt clarity or failure-cycle) and never denies an edit. Opt out at install with `--no-rationale-gate`. Codex and other non-Claude-Code agents use the `notify` lane.
+An unlinked file has no rationale evidence yet; that is a first-class honest state, not a gap Rocky papers over. The DSH log adapter needs Node 22.15 or newer at runtime for built-in zstd support — on an older Node it feature-detects the gap, skips DSH logs, and discloses that instead of guessing. For Claude Code, `rocky setup --agent-hooks` installs the advisory PreToolUse hook by default (`rocky hook gate-event claude-code`): it prints `{}` or an `additionalContext` note (prompt clarity or failure-cycle) and never denies an edit. Opt out at install with `--no-rationale-gate`.
 
 Change cards record one summary per agent turn or subagent (`file › symbol` blocks, logic labels, the agent's own words, and a step timeline), shown in the desktop app's "Done" list, `rocky why`, and MCP `why_file`. Labels come from AST/syntax-tree and file analysis, not AI; the stated "why" is always a quote of the agent, recorded and not verified; and code appears only in the desktop app for repositories with capture consent. Turn change cards off anytime with the **Change cards** switch in desk Settings.
 

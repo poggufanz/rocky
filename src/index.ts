@@ -148,17 +148,18 @@ usage:
                             opencode, gemini-cli, and copilot-cli have MCP adapters.
   rocky setup --mcp-exposure sanitized|raw
                             choose the projected-memory exposure during configure.
-  rocky setup --agent-hooks
-                            install Claude Code hooks after explicit consent and
-                            print the Codex TOML. This installs the advisory
-                            PreToolUse hook too, unless you pass --no-rationale-gate.
-                            The hook never blocks an edit. Codex uses the notify lane.
-  rocky setup --uninstall-agent-hooks
-                            remove rocky's Claude Code hooks; Codex config stays untouched.
+  rocky setup --agent-hooks [--harness claude-code|codex]
+                            install hooks after explicit consent. Without a harness,
+                            setup offers Claude Code and any detected Codex profile.
+                            Use --no-rationale-gate to omit the advisory Claude Code
+                            PreToolUse hook. Add Codex notify manually if wanted.
+  rocky setup --uninstall-agent-hooks [--harness claude-code|codex]
+                            remove Rocky's agent hooks. Alias: --remove-agent-hooks.
                             Refuses while desk consent is approved.
-  rocky setup --status      report host/MCP registration via rocky setup --check and
+  rocky setup --status [--harness claude-code|codex]
+                            report host/MCP registration via rocky setup --check and
                             agent-hook state/capability; spool and Ollama/model health
-                            are not checked.
+                            are not checked. Alias: --agent-hooks-status.
   rocky setup --repo <path> --allow-capture|--revoke-capture|--check-capture|--purge-capture
                             listening consent for one git repo. The disk budget is
                             160 MiB per repo, with the oldest data pruned first.
