@@ -83,8 +83,9 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
       configFormat: "json",
       vendorDocumented: "$CODEX_HOME/hooks.json & .codex/hooks.json (JSON; trust via /hooks, sandbox --dangerously-bypass-hook-trust); inline [hooks] & notify in config.toml",
       versionSurface: "CLI (0.171.0)",
-      syncResponse: "probe-required",
-      rockyStatus: "probe-required",
+      syncResponse: "supported",
+      rockyStatus: "verified",
+      verifiedVersion: "0.171.0",
     },
   },
   {

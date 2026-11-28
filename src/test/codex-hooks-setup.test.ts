@@ -5,7 +5,8 @@ import {
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import test, { type TestContext } from "node:test";
-import { isRockyCodexHookCommand, rockyHookCommand } from "../setup/agent-hooks.js";
+import { HOOK_INSTALL_YES_NOTE, setup, type SetupDependencies } from "../commands/setup.js";
+import { CLAUDE_CAPTURE_CAPABILITY_NOTICE, isRockyCodexHookCommand, rockyHookCommand } from "../setup/agent-hooks.js";
 import {
   buildCodexHookEntries,
   CODEX_HOOK_TRUST_NOTICE,
@@ -16,6 +17,8 @@ import {
   uninstallCodexAgentHooks,
   validateCodexHooksRoot,
 } from "../setup/codex-hooks.js";
+import { createPlatformServices } from "../setup/platform.js";
+import { processRunner } from "../setup/process.js";
 import { skipIfSymlinkUnavailable } from "./symlink-capability.js";
 
 const home = process.platform === "win32" ? "C:\\Users\\demo" : "/home/demo";
@@ -189,6 +192,137 @@ function expectNoPrompt(t: TestContext) {
 const [, nodePath, entryPath] = /^"([^"]+)" "([^"]+)"/.exec(command)!;
 const staleCommand = rockyHookCommand("codex", nodePath, join(home, "old", "index.js"));
 const foreignHook = { type: "command", command: "user-hook" };
+
+function setupFixture(t: TestContext) {
+  const root = hooksFixture(t).codexHome;
+  const target = hooksTarget(join(root, "codex-profile"));
+  mkdirSync(target.codexHome, { mode: 0o700 });
+  const claudeHome = join(root, ".claude");
+  mkdirSync(claudeHome, { mode: 0o700 });
+  const settingsPath = join(claudeHome, "settings.json");
+  const settings = '{"userSetting":true}\n';
+  writeFileSync(settingsPath, settings);
+
+  const env = { CODEX_HOME: target.codexHome };
+  const dependencies: SetupDependencies = {
+    runner: processRunner,
+    platform: createPlatformServices({ home: root, env }),
+    adapters: [],
+    confirmation: confirmInstall,
+    nodePath: process.execPath,
+    entryPath: process.execPath,
+    rockyHome: join(root, "rocky-state"),
+    env,
+    isTTY: true,
+  };
+  return { root, target, settingsPath, settings, dependencies };
+}
+
+async function captureSetup(argv: readonly string[], dependencies: SetupDependencies) {
+  let stderr = "";
+  const write = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr += String(chunk);
+    return true;
+  }) as typeof write;
+  try {
+    return { code: await setup(argv, dependencies), stderr };
+  } finally {
+    process.stderr.write = write;
+  }
+}
+
+test("setup installs only Codex hooks even when CLAUDE_CONFIG_DIR is refused", async (t) => {
+  const { root, target, settingsPath, settings, dependencies } = setupFixture(t);
+  dependencies.env = { ...dependencies.env, CLAUDE_CONFIG_DIR: "" };
+
+  const { code, stderr } = await captureSetup(["--agent-hooks", "--harness", "codex"], dependencies);
+  assert.equal(code, 0, stderr);
+  assert.match(stderr, /codex agent hooks: written/);
+  assert.ok(stderr.includes(CODEX_HOOK_TRUST_NOTICE), stderr);
+  assert.ok(!stderr.includes(CLAUDE_CAPTURE_CAPABILITY_NOTICE), stderr);
+  assert.doesNotMatch(stderr, /claude-code settings|CLAUDE_CONFIG_DIR/);
+  const { hooks } = JSON.parse(readFileSync(target.hooksPath, "utf8"));
+  assert.deepEqual(Object.keys(hooks), ["UserPromptSubmit", "PostToolUse", "Stop"]);
+  assert.match(hooks.Stop[0].hooks[0].command, / hook agent-event codex$/);
+  assert.equal(readFileSync(settingsPath, "utf8"), settings);
+  assert.equal(existsSync(join(root, ".codex")), false);
+});
+
+test("setup Codex install with --yes still honors withheld consent", async (t) => {
+  const { target, dependencies } = setupFixture(t);
+  const prompts: string[] = [];
+  dependencies.confirmation = { async confirm(message) { prompts.push(message); return false; } };
+
+  const { code, stderr } = await captureSetup(["--agent-hooks", "--harness", "codex", "--yes"], dependencies);
+  assert.deepEqual(prompts, ["Install agent hooks for Codex now?"]);
+  assert.equal(stderr.split(HOOK_INSTALL_YES_NOTE).length - 1, 1, stderr);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /codex agent hooks: declined/);
+  assert.equal(existsSync(target.hooksPath), false);
+});
+
+test("setup removes only Rocky's Codex hooks and preserves config.toml bytes", async (t) => {
+  const { target, settingsPath, settings, dependencies } = setupFixture(t);
+  const toml = Buffer.from('notify = ["keep"]\r\n');
+  const hooks = { Stop: [{ hooks: [foreignHook, { type: "command", command }] }] };
+  writeFileSync(target.configTomlPath, toml);
+  writeFileSync(target.hooksPath, JSON.stringify({ hooks }));
+
+  const { code, stderr } = await captureSetup(["--remove-agent-hooks", "--harness", "codex"], dependencies);
+  assert.equal(code, 0, stderr);
+  assert.match(stderr, /codex agent hooks: written/);
+  assert.deepEqual(JSON.parse(readFileSync(target.hooksPath, "utf8")), {
+    hooks: { Stop: [{ hooks: [foreignHook] }] },
+  });
+  assert.deepEqual(readFileSync(target.configTomlPath), toml);
+  assert.equal(readFileSync(settingsPath, "utf8"), settings);
+});
+
+test("setup reports current Codex hooks after install and absent after uninstall", async (t) => {
+  const { dependencies } = setupFixture(t);
+  const scoped = ["--harness", "codex"];
+  const install = await captureSetup(["--agent-hooks", ...scoped], dependencies);
+  assert.equal(install.code, 0, install.stderr);
+  const current = await captureSetup(["--agent-hooks-status", ...scoped], dependencies);
+  assert.equal(current.code, 0, current.stderr);
+  assert.match(current.stderr, /codex agent hooks: current/);
+  assert.ok(!current.stderr.includes(CLAUDE_CAPTURE_CAPABILITY_NOTICE), current.stderr);
+
+  const uninstall = await captureSetup(["--remove-agent-hooks", ...scoped], dependencies);
+  assert.equal(uninstall.code, 0, uninstall.stderr);
+  const absent = await captureSetup(["--agent-hooks-status", ...scoped], dependencies);
+  assert.equal(absent.code, 0, absent.stderr);
+  assert.match(absent.stderr, /codex agent hooks: absent/);
+});
+
+test("setup scoped to Claude Code leaves Codex hooks alone for every action", async (t) => {
+  const { target, dependencies } = setupFixture(t);
+  const hooks = JSON.stringify({ hooks: buildCodexHookEntries(command) });
+  writeFileSync(target.hooksPath, hooks);
+
+  for (const action of ["--agent-hooks", "--agent-hooks-status", "--remove-agent-hooks"]) {
+    const { code, stderr } = await captureSetup([action, "--harness", "claude-code"], dependencies);
+    assert.equal(code, 0, stderr);
+    assert.doesNotMatch(stderr, /codex agent hooks|codex hooks file|codex config is toml/i);
+    assert.equal(readFileSync(target.hooksPath, "utf8"), hooks);
+  }
+});
+
+test("setup refuses an empty, noncanonical, or missing explicit Codex home before prompting", async (t) => {
+  const { root, dependencies } = setupFixture(t);
+  dependencies.confirmation = expectNoPrompt(t);
+  for (const [CODEX_HOME, message] of [
+    ["", /rocky: Setup stopped: CODEX_HOME is set but empty/],
+    ["relative", /rocky: Setup stopped: CODEX_HOME must be a normalized absolute directory path/],
+    [join(root, "missing"), /rocky: Setup stopped: The CODEX_HOME directory does not exist/],
+  ] as const) {
+    dependencies.env = { CODEX_HOME };
+    const { code, stderr } = await captureSetup(["--agent-hooks", "--harness", "codex"], dependencies);
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, message);
+  }
+});
 
 test("Codex install, reinstall, status, and uninstall preserve foreign config", async (t) => {
   const target = hooksFixture(t);

@@ -2,6 +2,14 @@ import { isHarnessId, type HarnessId } from "./harness-registry.js";
  import type { Exposure } from "../core/config-read.js";
  import type { AgentHooksAction, RepoCaptureAction, SetupMode, SetupOptions } from "./clients.js";
 
+const agentHooksActions = new Map<string, AgentHooksAction>([
+  ["--agent-hooks", "install"],
+  ["--uninstall-agent-hooks", "uninstall"],
+  ["--remove-agent-hooks", "uninstall"],
+  ["--status", "status"],
+  ["--agent-hooks-status", "status"],
+]);
+
 export class SetupUsageError extends Error {
   readonly exitCode = 2;
 
@@ -54,16 +62,12 @@ export function parseSetupArgs(argv: readonly string[]): SetupOptions {
       rationaleGateProvided = true;
       continue;
     }
-    if (argument === "--agent-hooks" || argument === "--uninstall-agent-hooks" || argument === "--status") {
-      const selected: AgentHooksAction = argument === "--agent-hooks"
-        ? "install"
-        : argument === "--uninstall-agent-hooks"
-          ? "uninstall"
-          : "status";
+    const selectedAgentHooks = agentHooksActions.get(argument);
+    if (selectedAgentHooks !== undefined) {
       if (agentHooksAction !== undefined) {
         throw new SetupUsageError("agent hook actions are mutually exclusive");
       }
-      agentHooksAction = selected;
+      agentHooksAction = selectedAgentHooks;
       continue;
     }
     if (argument === "--desk-hooks") {

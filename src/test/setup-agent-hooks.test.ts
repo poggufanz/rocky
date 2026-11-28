@@ -945,7 +945,7 @@ test("agent-hook capability notice precedes consent and remains visible in statu
     assert.match(output, /Claude Code capture requires hook payload field `prompt_id`/);
     assert.match(output, /Setup status scope: host\/MCP registration via rocky setup --check and agent-hook state\/capability; spool and Ollama\/model health are not checked\./);
     assert.match(output, /claude-code agent hooks: installed/);
-    assert.match(output, /codex agent hooks: manual/);
+    assert.match(output, /codex agent hooks: absent/);
   } finally {
     process.stderr.write = originalStderr;
   }
@@ -1095,7 +1095,7 @@ function setupDependenciesFor(root: string, confirmation = true): SetupDependenc
   };
 }
 
-test("setup agent-hooks prints Codex manual TOML and never touches Codex config", async (t) => {
+test("setup offers Claude Code hooks first, then Codex hooks when detected", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rocky-agent-hooks-codex-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, ".claude"), { mode: 0o700 });
@@ -1105,15 +1105,19 @@ test("setup agent-hooks prints Codex manual TOML and never touches Codex config"
   const before = "# user config\nnotify = [\"other\"]\n";
   writeFileSync(configPath, before);
 
-  const output = await captureStderr(() => setup(["--agent-hooks"], setupDependenciesFor(root)));
+  const prompts: string[] = [];
+  const dependencies = setupDependenciesFor(root);
+  dependencies.confirmation = { async confirm(message) { prompts.push(message); return true; } };
+  const output = await captureStderr(() => setup(["--agent-hooks", "--yes"], dependencies));
   assert.equal(output.code, 0);
+  assert.deepEqual(prompts, ["Install agent hooks for Claude Code now?", "Install agent hooks for Codex now?"]);
+  assert.equal(output.stderr.split("--yes does not answer the hook install question.").length - 1, 1);
   assert.match(output.stderr, /notify = \[\"/);
-  assert.match(output.stderr, /\[\[hooks\.UserPromptSubmit\]\]/);
-  assert.match(output.stderr, /matcher = \"\^apply_patch\$\"/);
-  assert.match(output.stderr, /Codex config is TOML, and rocky does not edit it\. Paste the snippet above into your Codex config yourself\./);
+  assert.match(output.stderr, /codex agent hooks: written/);
   assert.match(output.stderr, /\/hooks/);
   assert.equal(readFileSync(configPath, "utf8"), before);
   assert.equal(existsSync(join(root, ".claude", "settings.json")), true);
+  assert.equal(existsSync(join(codexHome, "hooks.json")), true);
 });
 
 test("setup agent-hooks prints Codex guidance but preserves Claude error exit", async (t) => {
@@ -1126,7 +1130,7 @@ test("setup agent-hooks prints Codex guidance but preserves Claude error exit", 
   assert.equal(existsSync(join(root, ".codex", "config.toml")), false);
 });
 
-test("setup status reports Codex manual and uninstall leaves TOML untouched", async (t) => {
+test("setup status reports installed Codex hooks and uninstall removes them", async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rocky-agent-hooks-codex-status-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, ".claude"), { mode: 0o700 });
@@ -1140,11 +1144,14 @@ test("setup status reports Codex manual and uninstall leaves TOML untouched", as
 
   const status = await captureStderr(() => setup(["--status"], dependencies));
   assert.equal(status.code, 0);
-  assert.match(status.stderr, /codex agent hooks: manual/);
+  assert.match(status.stderr, /codex agent hooks: current/);
 
   const uninstall = await captureStderr(() => setup(["--uninstall-agent-hooks"], dependencies));
   assert.equal(uninstall.code, 0);
-  assert.match(uninstall.stderr, /codex agent hooks: manual/);
+  assert.match(uninstall.stderr, /codex agent hooks: written/);
+  const after = await captureStderr(() => setup(["--status"], dependencies));
+  assert.equal(after.code, 0);
+  assert.match(after.stderr, /codex agent hooks: absent/);
   assert.equal(readFileSync(configPath, "utf8"), before);
 });
 
