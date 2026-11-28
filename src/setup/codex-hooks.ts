@@ -71,6 +71,9 @@ export function validateCodexHooksRoot(root: Record<string, unknown>): Record<st
   for (const key of Object.keys(root)) {
     if (key !== "hooks" && key !== "description") throw new Error("unsupported top-level key in Codex hooks.json");
   }
+  if (root.description !== undefined && typeof root.description !== "string") {
+    throw new Error("Codex hooks.json description must be a string");
+  }
   return validateHooks(root);
 }
 
@@ -118,7 +121,7 @@ function resolveCodexHookCommand(options: CodexHookCommandOptions): string {
 
 function inlineHooksError(configTomlPath: string): string | undefined {
   switch (inspectCodexInlineHooksConflict(configTomlPath)) {
-    case "conflict": return "Codex config.toml contains inline hooks. Resolve the conflict before installing agent hooks.";
+    case "conflict": return "Codex config.toml contains inline hooks. Resolve the conflict before updating Rocky's agent hooks.";
     case "unreadable": return "Unable to inspect Codex config.toml for inline hooks.";
     case "clear": return undefined;
   }
@@ -141,7 +144,7 @@ function mergeCodexHooks(existing: JsonObject, entries: Record<string, unknown[]
 }
 
 function writeCodexHooks(
-  path: string,
+  target: CodexHooksTarget,
   current: CurrentConfig,
   value: JsonObject,
   options: AgentHooksRuntimeOptions,
@@ -151,11 +154,11 @@ function writeCodexHooks(
       return current.topology.directories.every(({ path, dev, ino }) => {
         const directory = lstatSync(path, { throwIfNoEntry: false });
         return directory?.isDirectory() === true && directory.dev === dev && directory.ino === ino;
-      });
+      }) && inspectCodexInlineHooksConflict(target.configTomlPath) === "clear";
     },
   };
   options.beforeWrite?.();
-  const result = atomicWriteJsonIfUnchanged(path, value, current.read, guard);
+  const result = atomicWriteJsonIfUnchanged(target.hooksPath, value, current.read, guard);
   const recoveryPath = result.recoveryPath;
   if (result.status !== "written") {
     return {
@@ -198,7 +201,7 @@ export async function installCodexAgentHooks(
     validateCodexHooksRoot(current.read.value);
     const merged = mergeCodexHooks(current.read.value, entries);
     if (isDeepStrictEqual(current.read.value, merged)) return { status: "unchanged" };
-    const result = writeCodexHooks(target.hooksPath, current, merged, options);
+    const result = writeCodexHooks(target, current, merged, options);
     if (result.status === "written") {
       options.detail?.(CODEX_HOOK_TRUST_NOTICE);
       options.detail?.("Add the following notify entry to Codex config.toml manually.");
@@ -215,11 +218,13 @@ export async function uninstallCodexAgentHooks(
   options: AgentHooksRuntimeOptions,
 ): Promise<AgentHooksOperationResult> {
   try {
+    const inlineError = inlineHooksError(target.configTomlPath);
+    if (inlineError !== undefined) return { status: "error", detail: inlineError };
     const current = inspectCodexHooks(target);
     if (current.read.status === "missing") return { status: "unchanged" };
     const removed = removeOwnedHooks(current.read.value, isRockyCodexHook);
     if (isDeepStrictEqual(current.read.value.hooks ?? {}, removed.hooks ?? {})) return { status: "unchanged" };
-    return writeCodexHooks(target.hooksPath, current, removed, options);
+    return writeCodexHooks(target, current, removed, options);
   } catch {
     return { status: "error", detail: UPDATE_ERROR };
   }

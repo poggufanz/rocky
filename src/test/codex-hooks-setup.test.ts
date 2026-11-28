@@ -81,6 +81,7 @@ test("defaultCodexHooksTarget requires a drive or UNC share for the Windows fall
 test("validateCodexHooksRoot rejects unknown top-level keys and malformed hooks", () => {
   assert.deepEqual(validateCodexHooksRoot({ description: "user hooks", hooks: {} }), {});
   assert.equal(validateCodexHooksRoot({ description: "user hooks" }), undefined);
+  assert.throws(() => validateCodexHooksRoot({ description: 42, hooks: {} }), /description must be a string/i);
   assert.throws(() => validateCodexHooksRoot({ _managed: true, hooks: {} }), /unsupported top-level/i);
   assert.throws(() => validateCodexHooksRoot({ hooks: { Stop: {} } }), /hook event must be an array/i);
 });
@@ -259,7 +260,7 @@ test("Codex status distinguishes stale, partial, mismatched, and stray hooks", a
   assert.deepEqual(JSON.parse(readFileSync(target.hooksPath, "utf8")), { hooks: canonical });
 });
 
-test("Codex inline hooks block install and status while uninstall can remove Rocky's JSON hooks", async (t) => {
+test("Codex inline hooks block install and uninstall and show as a status conflict", async (t) => {
   const target = hooksFixture(t);
   const toml = "[[hooks.Stop]]\n";
   writeFileSync(target.configTomlPath, toml);
@@ -269,12 +270,16 @@ test("Codex inline hooks block install and status while uninstall can remove Roc
   assert.equal(existsSync(target.hooksPath), false);
   assert.equal(codexAgentHooksStatus(target, { command }), "conflict");
 
-  writeFileSync(target.hooksPath, JSON.stringify({ hooks: buildCodexHookEntries(command) }));
-  assert.equal((await uninstallCodexAgentHooks(target, {})).status, "written");
+  const original = JSON.stringify({ hooks: buildCodexHookEntries(command) });
+  writeFileSync(target.hooksPath, original);
+  const removed = await uninstallCodexAgentHooks(target, {});
+  assert.equal(removed.status, "error");
+  assert.match(removed.detail ?? "", /config\.toml/);
+  assert.equal(readFileSync(target.hooksPath, "utf8"), original);
   assert.equal(readFileSync(target.configTomlPath, "utf8"), toml);
 });
 
-test("Unreadable Codex config.toml blocks install and status", async (t) => {
+test("Unreadable Codex config.toml blocks install, uninstall, and status", async (t) => {
   const target = hooksFixture(t);
   mkdirSync(target.configTomlPath);
   const result = await installCodexAgentHooks(target, { command, confirmation: expectNoPrompt(t) });
@@ -282,6 +287,13 @@ test("Unreadable Codex config.toml blocks install and status", async (t) => {
   assert.match(result.detail ?? "", /config\.toml/);
   assert.equal(codexAgentHooksStatus(target, { command }), "unreadable");
   assert.equal(existsSync(target.hooksPath), false);
+
+  const original = JSON.stringify({ hooks: buildCodexHookEntries(command) });
+  writeFileSync(target.hooksPath, original);
+  const removed = await uninstallCodexAgentHooks(target, {});
+  assert.equal(removed.status, "error");
+  assert.match(removed.detail ?? "", /config\.toml/);
+  assert.equal(readFileSync(target.hooksPath, "utf8"), original);
 });
 
 test("Declining Codex hook installation leaves hooks.json absent", async (t) => {
@@ -294,7 +306,12 @@ test("Declining Codex hook installation leaves hooks.json absent", async (t) => 
 test("Codex setup leaves invalid or unsupported hooks.json intact", async (t) => {
   const target = hooksFixture(t);
   const confirmation = expectNoPrompt(t);
-  for (const text of ['{"_custom": 1, "hooks": {}}', '{/* comment */"hooks": {}}', '{"hooks": {},}']) {
+  for (const text of [
+    '{"_custom": 1, "hooks": {}}',
+    '{"description":42,"hooks":{}}',
+    '{/* comment */"hooks": {}}',
+    '{"hooks": {},}',
+  ]) {
     writeFileSync(target.hooksPath, text);
     assert.equal((await installCodexAgentHooks(target, { command, confirmation })).status, "error");
     assert.equal(codexAgentHooksStatus(target, { command }), "unreadable");
@@ -380,3 +397,21 @@ test("Codex install rereads valid edits after consent and refuses a late concurr
   assert.equal(removed.status, "error");
   assert.equal(readFileSync(target.hooksPath, "utf8"), concurrent);
 });
+
+for (const [action, mutate] of [["install", installCodexAgentHooks], ["uninstall", uninstallCodexAgentHooks]] as const) {
+  test(`Codex ${action} preserves hooks.json if inline hooks appear before the transaction`, async (t) => {
+    const target = hooksFixture(t);
+    const original = JSON.stringify({ hooks: buildCodexHookEntries(staleCommand) });
+    const inline = "[[hooks.Stop]]\n";
+    writeFileSync(target.hooksPath, original);
+    const result = await mutate(target, {
+      command,
+      confirmation: confirmInstall,
+      beforeWrite: () => writeFileSync(target.configTomlPath, inline),
+    });
+    assert.equal(result.status, "error");
+    assert.equal(readFileSync(target.hooksPath, "utf8"), original);
+    assert.equal(readFileSync(target.configTomlPath, "utf8"), inline);
+    assert.equal(codexAgentHooksStatus(target, { command }), "conflict");
+  });
+}
