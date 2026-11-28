@@ -7,6 +7,7 @@ import { join, sep } from "node:path";
 import test, { type TestContext } from "node:test";
 import { HOOK_INSTALL_YES_NOTE, setup, type SetupDependencies } from "../commands/setup.js";
 import { CLAUDE_CAPTURE_CAPABILITY_NOTICE, isRockyCodexHookCommand, rockyHookCommand } from "../setup/agent-hooks.js";
+import { writeConsentRecord } from "../setup/auto/state.js";
 import {
   buildCodexHookEntries,
   CODEX_HOOK_TRUST_NOTICE,
@@ -81,6 +82,12 @@ test("defaultCodexHooksTarget requires a drive or UNC share for the Windows fall
   });
 });
 
+test("defaultCodexHooksTarget refuses Windows device namespace roots", () => {
+  for (const CODEX_HOME of ["\\\\.\\pipe\\", "\\\\?\\GLOBALROOT\\"]) {
+    assert.deepEqual(defaultCodexHooksTarget(home, { CODEX_HOME }), { status: "refused", reason: "unusable" });
+  }
+});
+
 test("validateCodexHooksRoot rejects unknown top-level keys and malformed hooks", () => {
   assert.deepEqual(validateCodexHooksRoot({ description: "user hooks", hooks: {} }), {});
   assert.equal(validateCodexHooksRoot({ description: "user hooks" }), undefined);
@@ -90,9 +97,7 @@ test("validateCodexHooksRoot rejects unknown top-level keys and malformed hooks"
 });
 
 test("inspectCodexInlineHooksConflict detects inline hooks and leaves config.toml intact", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rocky-codex-toml-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const toml = join(dir, "config.toml");
+  const toml = hooksFixture(t).configTomlPath;
   assert.equal(inspectCodexInlineHooksConflict(toml), "clear");
   writeFileSync(toml, 'model = "gpt-6.2-astra"\n', "utf8");
   assert.equal(inspectCodexInlineHooksConflict(toml), "clear");
@@ -104,9 +109,7 @@ test("inspectCodexInlineHooksConflict detects inline hooks and leaves config.tom
 });
 
 test("inspectCodexInlineHooksConflict decodes escapes in TOML basic-string keys", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rocky-codex-toml-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const toml = join(dir, "config.toml");
+  const toml = hooksFixture(t).configTomlPath;
   const cases = [
     ['["h\\u006foks"]', "conflict"],
     ['[["\\U00000068ooks".PostToolUse]]', "conflict"],
@@ -125,10 +128,8 @@ test("inspectCodexInlineHooksConflict decodes escapes in TOML basic-string keys"
 });
 
 test("inspectCodexInlineHooksConflict refuses non-regular files and files above 1 MiB", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rocky-codex-toml-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  assert.equal(inspectCodexInlineHooksConflict(dir), "unreadable");
-  const toml = join(dir, "config.toml");
+  const { codexHome, configTomlPath: toml } = hooksFixture(t);
+  assert.equal(inspectCodexInlineHooksConflict(codexHome), "unreadable");
   const inlineHooks = "\n[hooks]\n";
   const text = "#".repeat(1024 * 1024 - inlineHooks.length) + inlineHooks;
   writeFileSync(toml, text, "utf8");
@@ -138,10 +139,8 @@ test("inspectCodexInlineHooksConflict refuses non-regular files and files above 
 });
 
 test("inspectCodexInlineHooksConflict refuses a symlink to config.toml", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "rocky-codex-toml-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const toml = join(dir, "linked.toml");
-  const link = join(dir, "config.toml");
+  const { codexHome, configTomlPath: link } = hooksFixture(t);
+  const toml = join(codexHome, "linked.toml");
   writeFileSync(toml, "[hooks]\n", "utf8");
   try {
     symlinkSync(toml, link, "file");
@@ -277,6 +276,31 @@ test("setup removes only Rocky's Codex hooks and preserves config.toml bytes", a
   });
   assert.deepEqual(readFileSync(target.configTomlPath), toml);
   assert.equal(readFileSync(settingsPath, "utf8"), settings);
+});
+
+test("Desk consent refusal explains how to remove and verify Codex hooks", async (t) => {
+  const { target, dependencies } = setupFixture(t);
+  writeConsentRecord(dependencies.rockyHome!, {
+    v: 1, scope: 1, state: "approved", at: 1, harness_off: [], shell_hook: true, config_dirs: {},
+  });
+  const original = JSON.stringify({ hooks: buildCodexHookEntries(command) });
+  writeFileSync(target.hooksPath, original);
+  dependencies.confirmation = expectNoPrompt(t);
+
+  for (const flags of [["--harness", "codex"], []]) {
+    const { code, stderr } = await captureSetup(["--remove-agent-hooks", ...flags], dependencies);
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, /Use Remove Rocky in the desk app to clear Desk consent\./);
+    assert.match(stderr, /Then run rocky setup --remove-agent-hooks --harness codex\./);
+    assert.match(stderr, /rocky setup --agent-hooks-status --harness codex reports absent\./);
+    assert.doesNotMatch(stderr, /Settings/);
+    assert.equal(readFileSync(target.hooksPath, "utf8"), original);
+  }
+
+  const claude = await captureSetup(["--remove-agent-hooks", "--harness", "claude-code"], dependencies);
+  assert.equal(claude.code, 1, claude.stderr);
+  assert.match(claude.stderr, /Turn the harness off in Settings, or remove everything with Remove Rocky\./);
+  assert.doesNotMatch(claude.stderr, /--harness codex/);
 });
 
 test("unscoped removal reports inline Codex hooks even without hooks.json", async (t) => {
@@ -442,6 +466,53 @@ test("Codex install, reinstall, status, and uninstall preserve foreign config", 
   assert.deepEqual(prompts, ["Install agent hooks for Codex now?"]);
 });
 
+test("Codex reinstall preserves a foreign Stop group following Rocky's current group", async (t) => {
+  const target = hooksFixture(t);
+  const hooks = buildCodexHookEntries(command);
+  hooks.Stop.push({ matcher: "later", hooks: [foreignHook] });
+  const original = Buffer.from(JSON.stringify({ hooks }, null, "\t") + "\r\n");
+  writeFileSync(target.hooksPath, original);
+
+  assert.equal(codexAgentHooksStatus(target, { command }), "current");
+  assert.deepEqual(await installCodexAgentHooks(target, { command, confirmation: expectNoPrompt(t) }), { status: "unchanged" });
+  assert.deepEqual(readFileSync(target.hooksPath), original);
+});
+
+test("Codex updates a stale Rocky group in its original Stop slot", async (t) => {
+  const target = hooksFixture(t);
+  const hooks = buildCodexHookEntries(staleCommand);
+  const before = { matcher: "before", hooks: [foreignHook] };
+  const after = { matcher: "after", hooks: [foreignHook] };
+  hooks.Stop = [before, ...hooks.Stop, after];
+  writeFileSync(target.hooksPath, JSON.stringify({ hooks }));
+
+  assert.equal(codexAgentHooksStatus(target, { command }), "outdated");
+  assert.deepEqual(await installCodexAgentHooks(target, { command, confirmation: confirmInstall }), { status: "written" });
+  const expected = buildCodexHookEntries(command);
+  expected.Stop = [before, ...expected.Stop, after];
+  assert.deepEqual(JSON.parse(readFileSync(target.hooksPath, "utf8")), { hooks: expected });
+  assert.equal(codexAgentHooksStatus(target, { command }), "current");
+});
+
+for (const spelling of ["commandWindows", "command_windows"]) {
+  test("Codex keeps foreign Stop handlers with the " + spelling + " override", async (t) => {
+    const target = hooksFixture(t);
+    const foreign = { hooks: [{ type: "command", command, [spelling]: "my Windows command" }] };
+    writeFileSync(target.hooksPath, JSON.stringify({ hooks: { Stop: [foreign] } }));
+
+    assert.equal(codexAgentHooksStatus(target, { command }), "absent");
+    assert.deepEqual(await installCodexAgentHooks(target, { command, confirmation: confirmInstall }), { status: "written" });
+    assert.equal(codexAgentHooksStatus(target, { command }), "current");
+    const expected = buildCodexHookEntries(command);
+    expected.Stop.unshift(foreign);
+    assert.deepEqual(JSON.parse(readFileSync(target.hooksPath, "utf8")), { hooks: expected });
+
+    assert.deepEqual(await uninstallCodexAgentHooks(target, {}), { status: "written" });
+    assert.equal(codexAgentHooksStatus(target, { command }), "absent");
+    assert.deepEqual(JSON.parse(readFileSync(target.hooksPath, "utf8")), { hooks: { Stop: [foreign] } });
+  });
+}
+
 test("Codex status distinguishes stale, partial, mismatched, and stray hooks", async (t) => {
   const target = hooksFixture(t);
   assert.equal(codexAgentHooksStatus(target, { command }), "absent");
@@ -461,9 +532,27 @@ test("Codex status distinguishes stale, partial, mismatched, and stray hooks", a
   assert.deepEqual(JSON.parse(readFileSync(target.hooksPath, "utf8")), { hooks: canonical });
 });
 
-test("Codex inline hooks block install and uninstall and show as a status conflict", async (t) => {
+const codexTrustState = '[hooks.state]\r\n"stop:0:0" = { trusted_hash = "sha256:example", enabled = true }\r\n';
+
+test("Codex trust state allows status, unchanged reinstall, and removal", async (t) => {
   const target = hooksFixture(t);
-  const toml = "[[hooks.Stop]]\n";
+  assert.deepEqual(await installCodexAgentHooks(target, { command, confirmation: confirmInstall }), { status: "written" });
+  const hooks = readFileSync(target.hooksPath);
+  const toml = Buffer.from(codexTrustState);
+  writeFileSync(target.configTomlPath, toml);
+  const options = { command, confirmation: expectNoPrompt(t) };
+
+  assert.equal(codexAgentHooksStatus(target, options), "current");
+  assert.deepEqual(await installCodexAgentHooks(target, options), { status: "unchanged" });
+  assert.deepEqual(readFileSync(target.hooksPath), hooks);
+  assert.deepEqual(await uninstallCodexAgentHooks(target, {}), { status: "written" });
+  assert.equal(codexAgentHooksStatus(target, options), "absent");
+  assert.deepEqual(readFileSync(target.configTomlPath), toml);
+});
+
+test("Inline hooks alongside Codex trust state block status, reinstall, and removal", async (t) => {
+  const target = hooksFixture(t);
+  const toml = codexTrustState + '[[hooks.PostToolUse]]\r\nmatcher = "^apply_patch$"\r\n';
   writeFileSync(target.configTomlPath, toml);
   const blocked = await installCodexAgentHooks(target, { command, confirmation: expectNoPrompt(t) });
   assert.equal(blocked.status, "error");
@@ -473,6 +562,10 @@ test("Codex inline hooks block install and uninstall and show as a status confli
 
   const original = JSON.stringify({ hooks: buildCodexHookEntries(command) });
   writeFileSync(target.hooksPath, original);
+  assert.equal(codexAgentHooksStatus(target, { command }), "conflict");
+  const reinstall = await installCodexAgentHooks(target, { command, confirmation: expectNoPrompt(t) });
+  assert.equal(reinstall.status, "error");
+  assert.match(reinstall.detail ?? "", /config\.toml contains inline hooks/);
   const removed = await uninstallCodexAgentHooks(target, {});
   assert.equal(removed.status, "error");
   assert.match(removed.detail ?? "", /config\.toml/);
@@ -521,6 +614,46 @@ test("Codex setup leaves invalid or unsupported hooks.json intact", async (t) =>
   }
 });
 
+test("Codex refuses invalid command handlers and missing or invalid handler types before consent", async (t) => {
+  const target = hooksFixture(t);
+  const confirmation = expectNoPrompt(t);
+  for (const handler of [
+    { type: "command" },
+    { type: "command", command: "" },
+    { type: "command", commandWindows: "missing required command" },
+    { command: "missing type" },
+    { type: 42, command: "invalid type" },
+    { type: "unknown", command: "unsupported type" },
+  ]) {
+    const original = JSON.stringify({ hooks: { Stop: [{ hooks: [handler] }] } });
+    writeFileSync(target.hooksPath, original);
+    assert.equal((await installCodexAgentHooks(target, { command, confirmation })).status, "error", original);
+    assert.equal(codexAgentHooksStatus(target, { command }), "unreadable", original);
+    assert.equal((await uninstallCodexAgentHooks(target, {})).status, "error", original);
+    assert.equal(readFileSync(target.hooksPath, "utf8"), original);
+  }
+});
+
+test("Codex install and removal refuse to round foreign MCP hook input numbers", async (t) => {
+  const target = hooksFixture(t);
+  const confirmation = expectNoPrompt(t);
+  const mcpGroup = '{"hooks":[{"type":"mcp_tool","server":"mine","tool":"lookup","input":{"id":9007199254740993}}]}';
+  const stale = buildCodexHookEntries(staleCommand);
+  const original = JSON.stringify({ hooks: { ...stale, Stop: [...stale.Stop, "mcpGroup"] } })
+    .replace('"mcpGroup"', mcpGroup);
+  writeFileSync(target.hooksPath, original);
+
+  assert.equal(codexAgentHooksStatus(target, { command }), "outdated");
+  for (const result of [
+    await installCodexAgentHooks(target, { command, confirmation }),
+    await uninstallCodexAgentHooks(target, {}),
+  ]) {
+    assert.equal(result.status, "error");
+    assert.match(result.detail ?? "", /changing an existing JSON number/);
+  }
+  assert.equal(readFileSync(target.hooksPath, "utf8"), original);
+});
+
 test("Codex setup refuses a symlinked hooks.json", async (t) => {
   if (skipIfSymlinkUnavailable(t)) return;
   const target = hooksFixture(t);
@@ -534,17 +667,25 @@ test("Codex setup refuses a symlinked hooks.json", async (t) => {
   assert.equal(readFileSync(original, "utf8"), '{"hooks":{}}');
 });
 
-test("Codex setup refuses a symlinked parent directory", async (t) => {
+test("Codex setup refuses a symlinked ancestor before inspecting config.toml", async (t) => {
   if (process.platform !== "win32" && skipIfSymlinkUnavailable(t, "dir")) return;
   const root = hooksFixture(t).codexHome;
-  const real = hooksTarget(join(root, "real"));
-  mkdirSync(real.codexHome);
-  const target = hooksTarget(join(root, "link"));
-  symlinkSync(real.codexHome, target.codexHome, process.platform === "win32" ? "junction" : "dir");
-  assert.equal((await installCodexAgentHooks(target, { command, confirmation: expectNoPrompt(t) })).status, "error");
+  const real = hooksTarget(join(root, "real", "profile"));
+  const target = hooksTarget(join(root, "link", "profile"));
+  mkdirSync(real.codexHome, { recursive: true });
+  symlinkSync(join(root, "real"), join(root, "link"), process.platform === "win32" ? "junction" : "dir");
+  const inline = "[[hooks.PostToolUse]]\n";
+  writeFileSync(real.configTomlPath, inline);
+
+  assert.equal(inspectCodexInlineHooksConflict(real.configTomlPath), "conflict");
+  assert.equal(inspectCodexInlineHooksConflict(target.configTomlPath), "unreadable");
+  const installed = await installCodexAgentHooks(target, { command, confirmation: expectNoPrompt(t) });
+  assert.equal(installed.status, "error");
+  assert.match(installed.detail ?? "", /Unable to inspect Codex config\.toml/);
   assert.equal(codexAgentHooksStatus(target, { command }), "unreadable");
   assert.equal((await uninstallCodexAgentHooks(target, {})).status, "error");
   assert.equal(existsSync(real.hooksPath), false);
+  assert.equal(readFileSync(real.configTomlPath, "utf8"), inline);
 });
 
 test("Codex install requires an existing private parent directory", async (t) => {

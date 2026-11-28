@@ -945,7 +945,14 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
   const rockyHome = dependencies.rockyHome ?? resolveRockyPaths(process.env, dependencies.platform.home).home;
   if (isLegacyRemoval(options) && consentApproved(rockyHome)) {
     say("Rocky manages these entries from the desk app.");
-    detail("Turn the harness off in Settings, or remove everything with Remove Rocky.");
+    if (options.agentHooksAction === "uninstall"
+      && (options.harnesses.length === 0 || options.harnesses.includes("codex"))) {
+      detail("Use Remove Rocky in the desk app to clear Desk consent.");
+      detail("Then run rocky setup --remove-agent-hooks --harness codex.");
+      detail("Verify that rocky setup --agent-hooks-status --harness codex reports absent.");
+    } else {
+      detail("Turn the harness off in Settings, or remove everything with Remove Rocky.");
+    }
     return 1;
   }
   if (options.repoAction !== undefined && options.repo !== undefined) {

@@ -6,12 +6,13 @@ import { codexNotifySnippet, detectCodexInlineHooksConflict } from "../harnesses
 import {
   defaultConfirmation,
   inspectCurrent,
+  inspectHookDirectories,
   isRockyCodexHookCommand,
   parseCodexHookCommand,
-  prepareMutation,
   removeOwnedHooks,
   retainedCopyMatches,
   rockyHookCommand,
+  topologyGuard,
   validateHooks,
   withHookArrays,
 } from "./agent-hooks.js";
@@ -21,6 +22,7 @@ import { atomicWriteJsonIfUnchanged } from "./json-config.js";
 
 const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
 const UPDATE_ERROR = "Unable to update Codex hooks.json.";
+const UNSAFE_NUMBER_ERROR = "Unable to update Codex hooks.json without changing an existing JSON number.";
 const MISSING_PARENT_PROTECTION = process.platform === "win32" ? "a private ACL" : "mode 0700";
 const MISSING_PARENT_ERROR = `Create the Codex home as a private directory with ${MISSING_PARENT_PROTECTION}, then rerun setup.`;
 
@@ -29,6 +31,8 @@ export const CODEX_HOOK_TRUST_NOTICE =
 
 export type CodexHooksStatus = "current" | "outdated" | "absent" | "conflict" | "unreadable";
 type CodexHookCommandOptions = Pick<AgentHooksRuntimeOptions, "command" | "nodePath" | "entryPath">;
+type CodexHookArrays = Record<string, { hooks: JsonObject[] }[]>;
+type CodexHooksConfig = CurrentConfig & { hooks: CodexHookArrays };
 
 export type CodexHooksTarget = { codexHome: string; hooksPath: string; configTomlPath: string };
 
@@ -67,18 +71,52 @@ export function buildCodexHookEntries(command: string): Record<string, unknown[]
   };
 }
 
-export function validateCodexHooksRoot(root: Record<string, unknown>): Record<string, unknown> | undefined {
+export function validateCodexHooksRoot(root: JsonObject): CodexHookArrays | undefined {
   for (const key of Object.keys(root)) {
     if (key !== "hooks" && key !== "description") throw new Error("unsupported top-level key in Codex hooks.json");
   }
   if (root.description !== undefined && typeof root.description !== "string") {
     throw new Error("Codex hooks.json description must be a string");
   }
-  return validateHooks(root);
+  const hooks = validateHooks(root) as CodexHookArrays | undefined;
+  for (const groups of Object.values(hooks ?? {})) {
+    for (const group of groups) {
+      for (const handler of group.hooks) validateCodexHandler(handler);
+    }
+  }
+  return hooks;
+}
+
+function validateCodexHandler(handler: JsonObject): void {
+  switch (handler.type) {
+    case "command":
+      // Codex requires command even when commandWindows supplies the Windows command.
+      if (typeof handler.command !== "string" || handler.command.trim().length === 0) {
+        throw new Error("Codex command hook must have a command");
+      }
+      if ((Object.hasOwn(handler, "commandWindows") && Object.hasOwn(handler, "command_windows"))
+        || [handler.commandWindows, handler.command_windows].some((value) => value != null && typeof value !== "string")) {
+        throw new Error("Invalid Codex Windows command override");
+      }
+      return;
+    case "mcp_tool":
+      if (typeof handler.server !== "string" || typeof handler.tool !== "string"
+        || (handler.input !== undefined && (handler.input === null
+          || typeof handler.input !== "object" || Array.isArray(handler.input)))) {
+        throw new Error("Invalid Codex MCP hook");
+      }
+      return;
+    case "prompt":
+    case "agent":
+      return;
+    default:
+      throw new Error("Invalid Codex hook type");
+  }
 }
 
 export function inspectCodexInlineHooksConflict(configTomlPath: string): "clear" | "conflict" | "unreadable" {
   try {
+    if (inspectHookDirectories(configTomlPath).missing.length > 0) return "clear";
     const before = lstatSync(configTomlPath, { bigint: true, throwIfNoEntry: false });
     if (before === undefined) return "clear";
     if (!before.isFile() || before.size > MAX_CODEX_CONFIG_BYTES) return "unreadable";
@@ -112,7 +150,9 @@ export function inspectCodexInlineHooksConflict(configTomlPath: string): "clear"
 }
 
 function isRockyCodexHook(hook: JsonObject): boolean {
-  return typeof hook.command === "string" && isRockyCodexHookCommand(hook.command);
+  return hook.type === "command"
+    && !Object.hasOwn(hook, "commandWindows") && !Object.hasOwn(hook, "command_windows")
+    && typeof hook.command === "string" && isRockyCodexHookCommand(hook.command);
 }
 
 function resolveCodexHookCommand(options: CodexHookCommandOptions): string {
@@ -127,20 +167,64 @@ function inlineHooksError(configTomlPath: string): string | undefined {
   }
 }
 
-function inspectCodexHooks(target: CodexHooksTarget): CurrentConfig {
-  const current = inspectCurrent(target.hooksPath);
-  validateCodexHooksRoot(current.read.value);
-  return current;
+function inspectCodexHooks(target: CodexHooksTarget, requireParent = false): CodexHooksConfig {
+  const current = inspectCurrent(target.hooksPath, requireParent);
+  return { ...current, hooks: validateCodexHooksRoot(current.read.value) ?? {} };
 }
 
-function mergeCodexHooks(existing: JsonObject, entries: Record<string, unknown[]>): JsonObject {
-  const foreign = removeOwnedHooks(existing, isRockyCodexHook);
+function ownedCodexHookGroups(hooks: CodexHookArrays): CodexHookArrays {
+  return Object.fromEntries(Object.entries(hooks).flatMap(([event, groups]) => {
+    const matches = groups.filter((group) => group.hooks.some(isRockyCodexHook));
+    return matches.length > 0 ? [[event, matches]] : [];
+  }));
+}
+
+function hasCurrentCodexHooks(owned: CodexHookArrays, entries: Record<string, unknown[]>): boolean {
+  return isDeepStrictEqual(owned, entries);
+}
+
+function mergeCodexHooks(current: CodexHooksConfig, entries: Record<string, unknown[]>): JsonObject {
+  const foreign = removeOwnedHooks(current.read.value, isRockyCodexHook);
   return withHookArrays(foreign, (hooks) => {
     for (const [event, groups] of Object.entries(entries)) {
-      const existingGroups = hooks[event] as unknown[] | undefined;
-      hooks[event] = [...(existingGroups ?? []), ...groups];
+      const existingGroups = (hooks[event] as unknown[] | undefined) ?? [];
+      // The first wholly owned group is the first removed slot. Reuse it so
+      // subsequent groups keep the indices Codex uses to look up hook trust.
+      const ownedIndex = current.hooks[event]?.findIndex((group) =>
+        group.hooks.length > 0 && group.hooks.every(isRockyCodexHook)) ?? -1;
+      const index = ownedIndex === -1 ? existingGroups.length : ownedIndex;
+      hooks[event] = [...existingGroups.slice(0, index), ...groups, ...existingGroups.slice(index)];
     }
   });
+}
+
+function decimalValue(token: string): string {
+  const negative = token.startsWith("-");
+  const [mantissa, exponent = "0"] = (negative ? token.slice(1) : token).split(/[eE]/u);
+  const [integer, fraction = ""] = mantissa.split(".");
+  const digits = (integer + fraction).replace(/^0+/u, "");
+  const significant = digits.replace(/0+$/u, "");
+  const sign = negative ? "-" : "";
+  if (significant.length === 0) return sign + "0";
+  const power = Number(exponent) - fraction.length + digits.length - significant.length;
+  return sign + significant + "e" + power;
+}
+
+async function canRewriteCodexNumbers(read: CurrentConfig["read"]): Promise<boolean> {
+  if (read.status === "missing") return true;
+  const { createScanner, SyntaxKind } = await import("jsonc-parser");
+  const scanner = createScanner(read.bytes.toString("utf8"), true);
+  for (let token = scanner.scan(); token !== SyntaxKind.EOF; token = scanner.scan()) {
+    if (token !== SyntaxKind.NumericLiteral) continue;
+    const original = scanner.getTokenValue();
+    const value = Number(original);
+    if (!Number.isFinite(value)) return false;
+    const serialized = String(value);
+    // Codex distinguishes integers and floats in MCP input and hook trust hashes.
+    if (original !== serialized && (/[.eE]/u.test(original) !== /[.eE]/u.test(serialized)
+      || decimalValue(original) !== decimalValue(serialized))) return false;
+  }
+  return true;
 }
 
 function writeCodexHooks(
@@ -149,12 +233,10 @@ function writeCodexHooks(
   value: JsonObject,
   options: AgentHooksRuntimeOptions,
 ): AgentHooksOperationResult {
+  const directories = topologyGuard(current.topology);
   const guard = {
     unchanged() {
-      return current.topology.directories.every(({ path, dev, ino }) => {
-        const directory = lstatSync(path, { throwIfNoEntry: false });
-        return directory?.isDirectory() === true && directory.dev === dev && directory.ino === ino;
-      }) && inspectCodexInlineHooksConflict(target.configTomlPath) === "clear";
+      return directories.unchanged() && inspectCodexInlineHooksConflict(target.configTomlPath) === "clear";
     },
   };
   options.beforeWrite?.();
@@ -187,9 +269,10 @@ export async function installCodexAgentHooks(
     const command = resolveCodexHookCommand(options);
     const { executable, script } = parseCodexHookCommand(command);
     const entries = buildCodexHookEntries(command);
-    if (isDeepStrictEqual(initial.read.value, mergeCodexHooks(initial.read.value, entries))) {
+    if (hasCurrentCodexHooks(ownedCodexHookGroups(initial.hooks), entries)) {
       return { status: "unchanged" };
     }
+    if (!await canRewriteCodexNumbers(initial.read)) return { status: "error", detail: UNSAFE_NUMBER_ERROR };
 
     const confirmation = options.confirmation ?? defaultConfirmation();
     if (!await confirmation.confirm("Install agent hooks for Codex now?")) return { status: "declined" };
@@ -197,11 +280,10 @@ export async function installCodexAgentHooks(
     // Consent can outlive either file's initial snapshot.
     const latestInlineError = inlineHooksError(target.configTomlPath);
     if (latestInlineError !== undefined) return { status: "error", detail: latestInlineError };
-    const current = prepareMutation(target.hooksPath);
-    validateCodexHooksRoot(current.read.value);
-    const merged = mergeCodexHooks(current.read.value, entries);
-    if (isDeepStrictEqual(current.read.value, merged)) return { status: "unchanged" };
-    const result = writeCodexHooks(target, current, merged, options);
+    const current = inspectCodexHooks(target, true);
+    if (hasCurrentCodexHooks(ownedCodexHookGroups(current.hooks), entries)) return { status: "unchanged" };
+    if (!await canRewriteCodexNumbers(current.read)) return { status: "error", detail: UNSAFE_NUMBER_ERROR };
+    const result = writeCodexHooks(target, current, mergeCodexHooks(current, entries), options);
     if (result.status === "written") {
       options.detail?.(CODEX_HOOK_TRUST_NOTICE);
       options.detail?.("Add the following notify entry to Codex config.toml manually.");
@@ -224,6 +306,7 @@ export async function uninstallCodexAgentHooks(
     if (current.read.status === "missing") return { status: "unchanged" };
     const removed = removeOwnedHooks(current.read.value, isRockyCodexHook);
     if (isDeepStrictEqual(current.read.value.hooks ?? {}, removed.hooks ?? {})) return { status: "unchanged" };
+    if (!await canRewriteCodexNumbers(current.read)) return { status: "error", detail: UNSAFE_NUMBER_ERROR };
     return writeCodexHooks(target, current, removed, options);
   } catch {
     return { status: "error", detail: UPDATE_ERROR };
@@ -234,18 +317,14 @@ export function codexAgentHooksStatus(
   target: CodexHooksTarget,
   options: CodexHookCommandOptions = {},
 ): CodexHooksStatus {
-  const inline = inspectCodexInlineHooksConflict(target.configTomlPath);
-  if (inline !== "clear") return inline;
   try {
-    const { read } = inspectCodexHooks(target);
-    const hooks = read.value.hooks as Record<string, { hooks: JsonObject[] }[]> | undefined;
-    const owned = Object.fromEntries(Object.entries(hooks ?? {}).flatMap(([event, groups]) => {
-      const matches = groups.filter((group) => group.hooks.some(isRockyCodexHook));
-      return matches.length > 0 ? [[event, matches]] : [];
-    }));
+    const inline = inspectCodexInlineHooksConflict(target.configTomlPath);
+    if (inline !== "clear") return inline;
+    const { hooks } = inspectCodexHooks(target);
+    const owned = ownedCodexHookGroups(hooks);
     if (Object.keys(owned).length === 0) return "absent";
     const command = resolveCodexHookCommand(options);
-    return isDeepStrictEqual(owned, buildCodexHookEntries(command)) ? "current" : "outdated";
+    return hasCurrentCodexHooks(owned, buildCodexHookEntries(command)) ? "current" : "outdated";
   } catch {
     return "unreadable";
   }
