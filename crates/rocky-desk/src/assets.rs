@@ -6,8 +6,9 @@ use gpui::{AssetSource, SharedString};
 
 const CLAUDE_SVG: &[u8] = include_bytes!("../assets/icons/claude.svg");
 const CODEX_SVG: &[u8] = include_bytes!("../assets/icons/codex.svg");
+const GEMINI_SVG: &[u8] = include_bytes!("../assets/icons/gemini.svg");
 
-const ICON_PATHS: [&str; 2] = ["icons/claude.svg", "icons/codex.svg"];
+const ICON_PATHS: [&str; 3] = ["icons/claude.svg", "icons/codex.svg", "icons/gemini.svg"];
 
 /// Serves the SVG icons compiled into the desk binary.
 pub struct DeskAssets;
@@ -17,6 +18,7 @@ impl AssetSource for DeskAssets {
         Ok(match path {
             "icons/claude.svg" => Some(Cow::Borrowed(CLAUDE_SVG)),
             "icons/codex.svg" => Some(Cow::Borrowed(CODEX_SVG)),
+            "icons/gemini.svg" => Some(Cow::Borrowed(GEMINI_SVG)),
             _ => None,
         })
     }
@@ -36,12 +38,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desk_assets_serve_both_harness_icons() {
-        for path in ["icons/claude.svg", "icons/codex.svg"] {
+    fn desk_assets_serve_harness_icons() {
+        for path in ICON_PATHS {
             let bytes = DeskAssets.load(path).unwrap().expect(path);
             assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
         }
         assert!(DeskAssets.load("icons/missing.svg").unwrap().is_none());
-        assert_eq!(DeskAssets.list("icons").unwrap().len(), 2);
+        assert_eq!(DeskAssets.list("icons").unwrap().len(), ICON_PATHS.len());
     }
 }

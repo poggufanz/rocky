@@ -74,6 +74,55 @@ fn valid_payload_writes_one_record() {
 }
 
 #[test]
+fn live_gemini_hooks_round_trip_through_the_desk_spool() {
+    let fixture = include_str!("../../../src/test/fixtures/harnesses/gemini-cli/live-hooks.jsonl");
+    let expected = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd",
+    ];
+    assert_eq!(fixture.lines().count(), expected.len());
+
+    for (line, name) in fixture.lines().zip(expected) {
+        let home = tempfile::tempdir().unwrap();
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let payload = serde_json::to_vec(&row["stdin"]).unwrap();
+        assert_eq!(
+            run_with_env(
+                &["desk-hook", "gemini-cli"],
+                &payload,
+                &[("GEMINI_SETTINGS", "settings.json")],
+                home.path(),
+            ),
+            (0, vec![], vec![])
+        );
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let wire = fs::read_to_string(&files[0]).unwrap();
+        let record: SpoolRecord = serde_json::from_str(&wire).unwrap();
+        assert_eq!(record.harness, "gemini-cli");
+        assert_eq!(record.config_dir.as_deref(), Some("settings.json"));
+        let SpoolBody::Event { event } = record.body else {
+            panic!("expected a live Gemini event");
+        };
+        assert_eq!(event.hook_event_name, name);
+        assert_eq!(
+            event.session_id,
+            row["stdin"]["session_id"].as_str().unwrap()
+        );
+        if matches!(name, "PreToolUse" | "PostToolUse") {
+            assert_eq!(event.tool_name.as_deref(), Some("read_file"));
+            assert_eq!(event.target_path.as_deref(), Some("sample.txt"));
+        }
+        assert!(!wire.contains("Rocky hook fixture"));
+        assert!(!wire.contains("Read the sample."));
+    }
+}
+
+#[test]
 fn generic_spools_wrap_lifecycle_events() {
     for name in ["SessionStart", "Stop"] {
         let home = tempfile::tempdir().unwrap();

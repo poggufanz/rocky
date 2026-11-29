@@ -263,7 +263,7 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
     label: "Gemini CLI",
     family: "gemini-json",
     surfaces: ["cli"],
-    deskSupported: false,
+    deskSupported: true,
     envVars: ["GEMINI_SETTINGS"],
     mcpConfigPathHints: ["~/.gemini/settings.json", "%APPDATA%\\gemini\\settings.json"],
     evidenceHints: ["gemini CLI"],
@@ -274,7 +274,8 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
       vendorDocumented: "JSON ~/.gemini/settings.json (BeforeTool, AfterTool, BeforeAgent, AfterAgent, SessionStart; timeout in ms)",
       versionSurface: "CLI",
       syncResponse: "supported",
-      rockyStatus: "documented",
+      rockyStatus: "verified",
+      verifiedVersion: "0.49.0",
     },
   },
   {

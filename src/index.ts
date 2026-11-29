@@ -184,7 +184,7 @@ usage:
                             commands.
   rocky hook uninstall      remove the shell hook. Memory stays.
   rocky hook status         report whether the shell hook is installed.
-  rocky hook agent-event claude-code|codex
+  rocky hook agent-event claude-code|codex|gemini-cli
                             private fail-open agent hook endpoint; stdout is always {}.
   rocky hook agent-event generic --rationale "<text>" [--files a.ts,b.ts]
                             any agent can record why here, in one line. No vendor
@@ -239,7 +239,7 @@ type HookRequest =
   | { kind: "install" | "uninstall" | "status" }
   | {
     kind: "agent-event";
-    adapter: "claude-code" | "codex" | "generic";
+    adapter: "claude-code" | "codex" | "gemini-cli" | "generic";
     argvPayload?: string;
     rationale?: string;
     explainCode?: string;
@@ -334,6 +334,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   if (subcommand === "agent-event") {
     const [adapter, ...flagArgs] = rest;
+    if (adapter === "gemini-cli" && flagArgs.length === 0) return { kind: "agent-event", adapter };
     if (adapter === "generic" || adapter === "claude-code") {
       const { rationale, explainCode, explainBusiness, files, positionals } = parseNotifyFlags(flagArgs);
       if (positionals.length === 0) {
@@ -396,7 +397,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
   );
 }
 
@@ -551,14 +552,14 @@ function runSessionStart(): Promise<number> {
 }
 
 /** `rocky hook tool-result claude-code`: read stdin, record unwrapped agent failure or fix, print {} or hook context, always exit 0. */
-function runToolResult(): Promise<number> {
+function runToolResult(vendor: "claude-code" | "gemini-cli" = "claude-code"): Promise<number> {
   const startedAt = performance.now();
   return runJsonStdinHook({
     load: async () => {
       const { TOOL_RESULT_STDIN_CAP_BYTES, toolResultHook } = await import("./commands/tool-result-hook.js");
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
-        handle: (bytes) => toolResultHook(bytes, startedAt),
+        handle: (bytes) => toolResultHook(bytes, startedAt, vendor),
       };
     },
     onReadError: "drop",
@@ -686,6 +687,7 @@ async function main(): Promise<number> {
             return (await import("./commands/hook.js")).hookStatus();
           case "agent-event":
             if (parsed.kind === "agent-event") {
+              if (parsed.adapter === "gemini-cli") return runToolResult("gemini-cli");
               const { agentEvent } = await import("./commands/agent-hook.js");
               return agentEvent(parsed.adapter, {
                 ...(parsed.argvPayload === undefined ? {} : { argvPayload: parsed.argvPayload }),

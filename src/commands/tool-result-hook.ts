@@ -53,17 +53,17 @@ function appendSkipRow(
 }
 
 /**
- * Private Claude Code PostToolUse / PostToolUseFailure hook handler.
- * Records unwrapped Bash/PowerShell failures as agent-origin failures, links
+ * Private Claude Code and Gemini CLI tool completion hook handler.
+ * Records unwrapped shell failures as agent-origin failures, links
  * fixes on pass when a pending marker exists, and returns a prior-attempts
  * additionalContext payload when eligible and delivered. Fail-open and never throws.
  */
-export async function toolResultHook(stdin: Uint8Array, startedAt?: number): Promise<string> {
+export async function toolResultHook(stdin: Uint8Array, startedAt?: number, vendor: "claude-code" | "gemini-cli" = "claude-code"): Promise<string> {
   const started = startedAt ?? performance.now();
   try {
     if (stdin.byteLength > TOOL_RESULT_STDIN_CAP_BYTES) return EMPTY_RESPONSE;
     const payload: unknown = JSON.parse(DECODER.decode(stdin));
-    const decoder = await loadHarnessDecoder("claude-code");
+    const decoder = await loadHarnessDecoder(vendor);
     const decoded = decoder?.decodeHook(payload);
     if (decoder === undefined || decoded === undefined) return EMPTY_RESPONSE;
     const event = projectToToolResult(decoded);

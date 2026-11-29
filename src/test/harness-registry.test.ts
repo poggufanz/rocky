@@ -36,7 +36,7 @@ test("all harnesses declare their family and Desk support", () => {
     assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.family === family).map((def) => def.id), ids);
   }
   assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.deskSupported).map((def) => def.id), [
-    "claude-code", "codex", "generic",
+    "claude-code", "codex", "gemini-cli", "generic",
   ]);
 });
 

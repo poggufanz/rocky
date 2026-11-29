@@ -11,6 +11,7 @@ import {
   ownedHookProjection,
   parseQuotedCommandPath,
   prepareMutation,
+  quoteGeminiHookPath,
   quotePath,
   removeAgentEventHooks,
   requireSafeAbsolutePath,
@@ -79,6 +80,10 @@ export function deskHookCommandFor(
   const name = process.platform === "win32" ? basename(bin).toLowerCase() : basename(bin);
   if (name !== "rocky-hook" && name !== "rocky-hook.exe") {
     throw new Error("desk hook path must be the rocky-hook binary");
+  }
+  if (harness === "gemini-cli") {
+    const prefix = win32.isAbsolute(bin) && !posix.isAbsolute(bin) ? "& " : "";
+    return `${prefix}${quoteGeminiHookPath(bin)} desk-hook gemini-cli`;
   }
   return `${quotePath(bin)} desk-hook ${harness}`;
 }

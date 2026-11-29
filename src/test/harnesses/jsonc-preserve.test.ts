@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import test, { type TestContext } from "node:test";
-import { editJsoncPathAtomic, inspectJsonTransaction } from "../../setup/json-config.js";
+import { editJsoncPathAtomic, editJsoncPathsAtomicSync, inspectJsonTransaction } from "../../setup/json-config.js";
 
 function fixture(t: TestContext, original?: string): string {
   const dir = mkdtempSync(join(tmpdir(), "rocky-jsonc-"));
@@ -168,6 +168,16 @@ test("editing malformed JSONC refuses to replace the original bytes", async (t) 
   const original = '{"theme": /* unfinished';
   const target = fixture(t, original);
   await assert.rejects(editJsoncPathAtomic(target, ["theme"], "light"), /JSON config is invalid/);
+  assert.equal(readFileSync(target, "utf8"), original);
+});
+
+test("a rejected path edit leaves the whole batch unpublished", (t) => {
+  const original = '{"mcpServers": {} /* keep */, "hooks": {"BeforeTool": [], "BeforeTool": []}}\n';
+  const target = fixture(t, original);
+  assert.throws(() => editJsoncPathsAtomicSync(target, [
+    { path: ["hooks", "SessionStart"], value: [], insert: true },
+    { path: ["hooks", "BeforeTool", 0], value: {}, insert: true },
+  ]), /duplicate key/u);
   assert.equal(readFileSync(target, "utf8"), original);
 });
 

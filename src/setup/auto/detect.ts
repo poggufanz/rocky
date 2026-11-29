@@ -83,7 +83,8 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   "gemini-cli": {
     binary: "gemini",
-    configPresent: (d) => d.fileExists(dirname(resolveGeminiSettingsPath(resolverInput(d)))),
+    configPresent: (d) => d.fileExists(dirname(resolveGeminiSettingsPath(resolverInput(d))))
+      || d.fileExists(join(d.home, ".gemini")),
   },
   "copilot-cli": {
     binary: "copilot",

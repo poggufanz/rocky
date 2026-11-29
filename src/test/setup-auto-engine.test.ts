@@ -15,6 +15,9 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { applyAll, inspectAll, removeAll, removeCardData, type AutoContext } from "../setup/auto/engine.js";
+import { deskHookCommandFor } from "../setup/desk-hooks.js";
+import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
+import { readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
@@ -87,7 +90,7 @@ function hookFixture(t: test.TestContext) {
 
 test("registered hook adapters plan and apply in detection order, and remove even when disabled", async (t) => {
   const { ctx, home, record, settings, hooks } = hookFixture(t);
-  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex"]);
+  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex", "gemini-cli"]);
   const orderedTargets = [
     ["claude-code", "agent-hooks", settings],
     ["claude-code", "desk-hooks", settings],
@@ -304,7 +307,67 @@ test("the harness gets its target once its config folder appears", (t) => {
 
   const gemini = inspectAll(f.ctx, undefined).filter((report) => report.harness === "gemini-cli");
 
-  assert.deepEqual(gemini.map((report) => [report.path, report.state]), [[geminiPath, "missing"]]);
+  assert.deepEqual(gemini.map(({ kind, path, state }) => [kind, path, state]), [
+    ["agent-hooks", geminiPath, "missing"], ["mcp", geminiPath, "missing"],
+  ]);
+});
+
+test("Gemini CLI, Desk and removal preserve user settings and comments inside mixed hook groups", async (t) => {
+  const { root, home, ctx } = fixture(t);
+  const path = join(home, ".gemini", "settings.json");
+  mkdirSync(dirname(path));
+  const original = '{\n'
+    + '  "mcpServers": { /* keep server */ "user": { "command" : "local-server" } },\n'
+    + '  "hooks": {\n'
+    + '    "BeforeTool": [{ "matcher": "read_file", "hooks": [\n'
+    + `      { "type": "command", "command": ${JSON.stringify(geminiCliHookCommand(ctx.paths.nodePath, join(root, "older.js")))} },\n`
+    + '      /* keep foreign hook */ { "type" : "command", "command" : "user-hook" },\n'
+    + '    ] }],\n'
+    + '    "SessionEnd": [ /* keep event */ { "hooks": [{"command":"bye"}] } ],\n'
+    + '  },\n'
+    + '  "theme"  : "dark", // keep theme\n'
+    + '}\n';
+  writeFileSync(path, original);
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  const preserved = [
+    '/* keep server */ "user": { "command" : "local-server" }',
+    '/* keep foreign hook */ { "type" : "command", "command" : "user-hook" }',
+    '"SessionEnd": [ /* keep event */ { "hooks": [{"command":"bye"}] } ]',
+    '"theme"  : "dark", // keep theme',
+  ];
+  const commands = () => {
+    const raw = readFileSync(path, "utf8");
+    for (const fragment of preserved) assert.ok(raw.includes(fragment), fragment);
+    const parsed = readJsoncObject(path);
+    assert.equal(parsed.status, "valid");
+    const hooks = parsed.value.hooks as Record<string, { hooks: { command: string; timeout: number }[] }[]>;
+    return Object.entries(hooks).flatMap(([event, groups]) => groups.flatMap(({ hooks }) =>
+      hooks.filter(({ command }) => command.endsWith(" gemini-cli")).map((hook) => ({ event, ...hook }))));
+  };
+  const events = ["AfterAgent", "AfterTool", "BeforeAgent", "BeforeTool", "SessionStart"];
+  const cli = geminiCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
+  const cliReport = (await applyAll(ctx, record)).find(({ kind }) => kind === "agent-hooks");
+  assert.equal(cliReport?.state, "written", JSON.stringify(cliReport));
+  assert.deepEqual(commands().map(({ event }) => event).sort(), events);
+  assert.ok(commands().every(({ command, timeout }) => command === cli && timeout === 5000));
+  assert.ok(readExpected(ctx.rockyHome).files.find((file) => file.path === path)?.snippets.includes(JSON.stringify(cli)));
+
+  ctx.paths.deskHookBin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
+  writeFileSync(ctx.paths.deskHookBin, "");
+  const desk = deskHookCommandFor(ctx.paths.deskHookBin, "gemini-cli");
+  const deskReport = (await applyAll(ctx, record)).find(({ kind }) => kind === "desk-hooks");
+  assert.equal(deskReport?.state, "written", JSON.stringify(deskReport));
+  assert.deepEqual(commands().map(({ event }) => event).sort(), events);
+  assert.ok(commands().every(({ command, timeout }) => command === desk && timeout === 5000));
+  const installed = readFileSync(path, "utf8");
+  assert.ok((await applyAll(ctx, record)).every(({ state }) => state === "ok"));
+  assert.equal(readFileSync(path, "utf8"), installed);
+
+  record.harness_off = ["gemini-cli"];
+  assert.ok((await removeAll(ctx, record)).some(({ kind, state }) => kind === "desk-hooks" && state === "written"));
+  assert.deepEqual(commands(), []);
 });
 
 test("removeCardData returns zero counts when desk is absent", (t) => {

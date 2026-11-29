@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { handleListenEvent, LISTEN_INGRESS_MAX_BYTES } from "../listening/hook-ingress.js";
 import { loadHostEvents } from "../listening/event-log-read.js";
+import { hostEventsPath } from "../listening/store-paths.js";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const entry = join(packageRoot, "dist", "index.js");
@@ -98,6 +99,28 @@ test("duplicate nativeId is idempotent", async () => {
   assert.equal(first.appended, true);
   assert.equal(again.appended, true);
   assert.equal(loadHostEvents("gemini-cli", home).events.length, 1);
+});
+
+test("Gemini Listening stores only metadata and no write edge for BeforeTool targets", async (t) => {
+  const home = freshHome();
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const args = ["listen-event", "gemini-cli", "--surface", "cli"];
+  for (const hook_event_name of ["BeforeAgent", "BeforeTool", "AfterTool", "AfterAgent"]) {
+    const event = payload({
+      hook_event_name, session_id: "test-session", tool_name: "write_file",
+      prompt: "private-prompt", args: { content: "private-args" }, response: "private-response",
+      transcript: "private-transcript", transcript_path: "private-log-path", thinking: "private-thinking",
+      targetPaths: ["private-target"], tool_input: { file_path: "private-file", content: "private-content" },
+      tool_response: { llmContent: "private-tool-response" },
+    });
+    assert.equal((await handleListenEvent(args, event, { hostConsent: true }, home)).appended, true);
+  }
+  const { events } = loadHostEvents("gemini-cli", home);
+  assert.equal(events.length, 4);
+  assert.deepEqual(events[1].refs, { session: "test-session" });
+  // Inspect the persisted bytes so the read-side projection cannot hide a leak.
+  const wire = readFileSync(hostEventsPath("gemini-cli", home), "utf8");
+  assert.doesNotMatch(wire, /private-|"(?:prompt|args|response|transcript|thinking|targetPaths|direct|wrote_version)"/u);
 });
 
 test("process: rocky hook listen-event rejects oversized stdin whose prefix is valid JSON", (t) => {

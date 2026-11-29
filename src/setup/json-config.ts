@@ -312,12 +312,30 @@ export function editJsoncPathAtomicSync(
   filePath: string,
   jsonPath: readonly (string | number)[],
   value: unknown,
-  { mutationGuard, prior, backup }: { mutationGuard?: JsonMutationGuard; prior?: BytesReadResult; backup?: boolean } = {},
+  options: JsoncEditOptions = {},
+): ConditionalBytesWriteResult {
+  return editJsoncPathsAtomicSync(filePath, [{ path: jsonPath, value }], options);
+}
+
+interface JsoncEditOptions {
+  mutationGuard?: JsonMutationGuard;
+  prior?: BytesReadResult;
+  backup?: boolean;
+}
+
+export interface JsoncPathEdit {
+  path: readonly (string | number)[];
+  value: unknown;
+  insert?: boolean;
+}
+
+/** Publish related edits together or leave the original snapshot in place. */
+export function editJsoncPathsAtomicSync(
+  filePath: string,
+  edits: readonly JsoncPathEdit[],
+  { mutationGuard, prior, backup }: JsoncEditOptions = {},
 ): ConditionalBytesWriteResult {
   const path = resolve(filePath);
-  const {
-    modify, applyEdits, format, parse, parseTree, findNodeAtLocation, findNodeAtOffset, createScanner, SyntaxKind,
-  } = loadJsoncParser();
   let snapshot: ReturnType<typeof readConfigBytes>;
   for (;;) {
     if (!mutationGuardUnchanged(mutationGuard)) return { status: "recovery-required" };
@@ -343,6 +361,18 @@ export function editJsoncPathAtomicSync(
   }
   const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
   let text = original.slice(bom.length);
+  const parser = loadJsoncParser();
+  for (const edit of edits) text = applyJsoncPathEdit(text, edit, parser);
+  if (snapshot.status === "valid" && bom + text === original) return { status: "written" };
+  if (backup && snapshot.status === "valid") backupFile(path, undefined, mutationGuard);
+  return writeConfigBytesIfUnchanged(path, Buffer.from(bom + text, "utf8"), snapshot, mutationGuard);
+}
+
+function applyJsoncPathEdit(
+  text: string,
+  { path: jsonPath, value, insert }: JsoncPathEdit,
+  { modify, applyEdits, format, parse, parseTree, findNodeAtLocation, findNodeAtOffset, createScanner, SyntaxKind }: typeof import("jsonc-parser"),
+): string {
   const errors: NonNullable<Parameters<typeof parse>[1]> = [];
   const root = parseTree(text, errors, JSONC_OPTIONS);
   if (errors.length > 0 || root?.type !== "object") throw new Error("JSON config is invalid");
@@ -367,19 +397,22 @@ export function editJsoncPathAtomicSync(
   let edits: ReturnType<typeof modify> | undefined;
   if (value === undefined && segments.length > 0) {
     const node = findNodeAtLocation(root, segments);
-    if (node === undefined) return { status: "written" };
+    if (node === undefined) return text;
     const parent = findNodeAtLocation(root, segments.slice(0, -1));
     const siblings = parent?.children ?? [];
     const scanner = createScanner(text, true);
     const sibling = parent?.type === "object" ? node.parent : node;
-    if (parent?.type === "object" && siblings.length === 1) {
-      // jsonc-parser leaves a dangling comma when removing the sole property.
+    if (sibling && siblings.length === 1) {
+      // Removing the only item must remove its trailing comma as well.
       scanner.setPosition(node.offset + node.length);
-      if (scanner.scan() === SyntaxKind.CommaToken) {
+      const hasComma = scanner.scan() === SyntaxKind.CommaToken;
+      if (parent?.type === "array") {
+        edits = [{ offset: node.offset, length: node.length, content: "" }];
+        if (hasComma) edits.push({ offset: scanner.getTokenOffset(), length: 1, content: "" });
+      } else if (hasComma) {
         text = applyEdits(text, [{ offset: scanner.getTokenOffset(), length: 1, content: "" }]);
       }
-    } else if (sibling && siblings.length > 1
-      && (parent?.type === "object" || siblings.at(-1) === sibling)) {
+    } else if (sibling && siblings.length > 1) {
       // A comment can sit between the separator and the neighboring item.
       const last = siblings.at(-1) === sibling;
       const beforeComma = last ? siblings[siblings.length - 2] : sibling;
@@ -394,7 +427,10 @@ export function editJsoncPathAtomicSync(
 
   let edited: string;
   try {
-    const pathEdits = edits ?? modify(text, segments, value, {});
+    const pathEdits = edits ?? modify(text, segments, value, {
+      isArrayInsertion: insert,
+      getInsertionIndex: insert ? () => 0 : undefined,
+    });
     edited = applyEdits(text, pathEdits);
     const [edit] = pathEdits;
     if (value !== undefined && edit !== undefined) {
@@ -414,9 +450,7 @@ export function editJsoncPathAtomicSync(
   } catch {
     throw new Error("Unable to write JSON config");
   }
-  if (snapshot.status === "valid" && bom + edited === original) return { status: "written" };
-  if (backup && snapshot.status === "valid") backupFile(path, undefined, mutationGuard);
-  return writeConfigBytesIfUnchanged(path, Buffer.from(bom + edited, "utf8"), snapshot, mutationGuard);
+  return edited;
 }
 
 export type JsonTransactionRecoveryResult = FileTransactionRecoveryResult;
