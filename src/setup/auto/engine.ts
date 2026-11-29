@@ -101,13 +101,15 @@ export function harnessAllowsNewTargets(harness: McpHarnessId, record: ConsentRe
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): Scope {
   const harnesses: McpHarnessId[] = [];
   const mcp: McpTarget[] = [];
+  const entrySnippet = JSON.stringify(ctx.registration.args[0]);
   for (const { id } of detectHarnesses(ctx.detect)) {
     const enabled = harnessAllowsNewTargets(id, record);
     if (record?.harness_off.includes(id) || (!enabled && record?.state !== "approved")) continue;
     const targets = readyMcpTargets(id, ctx.detect, locationsOf(record, id)).filter((target) => {
       if (enabled && !target.existingOnly) return true;
-      // Monitoring follows the path even when the runtime command changes.
-      if (expected.files.some((file) => file.path === target.path)) return true;
+      // The Rocky entrypoint identifies the registration independently of the Node launcher.
+      if (entrySnippet !== undefined && expected.files.some((file) =>
+        file.path === target.path && file.snippets.includes(entrySnippet))) return true;
       const { state } = inspectMcp(target, ctx.registration, expected.history[target.path] ?? []);
       return state === "ok" || state === "stale";
     });

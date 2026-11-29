@@ -25,7 +25,7 @@ import { deskHookBinFor, runAutoCommand, runAutoSetup } from "../setup/auto/comm
 import type { AutoContext } from "../setup/auto/engine.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
-import { consentFile, hookBinPath, readConsentRecord, readExpected, writeConsentRecord } from "../setup/auto/state.js";
+import { consentFile, hookBinPath, readConsentRecord, readExpected, writeConsentRecord, writeExpected } from "../setup/auto/state.js";
 import { claudeCodeMcpConfigPath } from "../setup/harness-claude-code.js";
 import { toOpencodeEntry } from "../setup/harness-opencode.js";
 import { isRepoCaptureAllowed, normalizeRepoRoot, readRepoDecision } from "../listening/repo-consent-read.js";
@@ -717,6 +717,22 @@ test("existing Desk approval requires an explicit opt-in for each unverified har
   await run(f, ["harness", "cursor", "off", "--json"]);
   assert.deepEqual(harnesses(await run(f, ["apply", "--json"])), verified);
   assert.equal(existsSync(join(f.home, ".vscode", "hooks.json")), false);
+});
+
+test("a bare Node expectation from a removed foreign entry does not opt into OpenCode", async (t) => {
+  const f = fixture(t);
+  const [{ path }] = mcpTargets("opencode", f.ctx.detect, []);
+  mkdirSync(dirname(path), { recursive: true });
+  const config = JSON.stringify({ mcp: { other: { type: "local", command: ["other"] } } });
+  writeFileSync(path, config);
+  writeConsentRecord(f.rh, { v: 1, scope: 1, state: "approved", at: 1, harness_off: [], shell_hook: false, config_dirs: {} });
+  writeExpected(f.rh, { v: 1, files: [{ path, snippets: [JSON.stringify(f.ctx.registration.command)] }], history: {} });
+
+  const result = await run(f, ["apply", "--json"]);
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.json.targets, []);
+  assert.equal(readFileSync(path, "utf8"), config);
+  assert.deepEqual((await run(f, ["plan", "--json"])).json.harness_off, ["opencode"]);
 });
 
 test("older Desk approval keeps OpenCode monitored through a Node upgrade and malformed config", async (t) => {
