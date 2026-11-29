@@ -7,8 +7,14 @@ use gpui::{AssetSource, SharedString};
 const CLAUDE_SVG: &[u8] = include_bytes!("../assets/icons/claude.svg");
 const CODEX_SVG: &[u8] = include_bytes!("../assets/icons/codex.svg");
 const GEMINI_SVG: &[u8] = include_bytes!("../assets/icons/gemini.svg");
+const CURSOR_SVG: &[u8] = include_bytes!("../assets/icons/cursor.svg");
 
-const ICON_PATHS: [&str; 3] = ["icons/claude.svg", "icons/codex.svg", "icons/gemini.svg"];
+const ICON_PATHS: [&str; 4] = [
+    "icons/claude.svg",
+    "icons/codex.svg",
+    "icons/gemini.svg",
+    "icons/cursor.svg",
+];
 
 /// Serves the SVG icons compiled into the desk binary.
 pub struct DeskAssets;
@@ -19,6 +25,7 @@ impl AssetSource for DeskAssets {
             "icons/claude.svg" => Some(Cow::Borrowed(CLAUDE_SVG)),
             "icons/codex.svg" => Some(Cow::Borrowed(CODEX_SVG)),
             "icons/gemini.svg" => Some(Cow::Borrowed(GEMINI_SVG)),
+            "icons/cursor.svg" => Some(Cow::Borrowed(CURSOR_SVG)),
             _ => None,
         })
     }

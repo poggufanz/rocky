@@ -14,8 +14,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { applyAll, inspectAll, removeAll, removeCardData, type AutoContext } from "../setup/auto/engine.js";
+import { applyAll, inspectAll, removeAll, removeCardData, removeHarness, type AutoContext } from "../setup/auto/engine.js";
 import { deskHookCommandFor } from "../setup/desk-hooks.js";
+import { cursorCliHookCommand } from "../setup/cursor-hooks.js";
 import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
 import { editJsoncPathAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
@@ -90,7 +91,7 @@ function hookFixture(t: test.TestContext) {
 
 test("registered hook adapters plan and apply in detection order, and remove even when disabled", async (t) => {
   const { ctx, home, record, settings, hooks } = hookFixture(t);
-  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex", "gemini-cli"]);
+  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex", "gemini-cli", "cursor"]);
   const orderedTargets = [
     ["claude-code", "agent-hooks", settings],
     ["claude-code", "desk-hooks", settings],
@@ -377,6 +378,67 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
   record.harness_off = ["gemini-cli"];
   assert.ok((await removeAll(ctx, record)).some(({ kind, state }) => kind === "desk-hooks" && state === "written"));
   assert.deepEqual(commands(), []);
+});
+
+test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreign JSONC", async (t) => {
+  const { root, home, ctx } = fixture(t);
+  const dir = join(home, ".cursor");
+  const path = join(dir, "hooks.json");
+  mkdirSync(dir);
+  const cli = cursorCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
+  writeFileSync(path, `{
+    // user root comment
+    "hooks": {
+      "stop": [
+        { "command": "user-stop" },
+        { "command": ${JSON.stringify(cli)} /* preserve command comment */, "timeout": 7 }
+      ],
+      "afterFileEdit": [{ "command": "user-edit" }] // user event comment
+    }
+  }`);
+  const mcp = join(dir, "mcp.json");
+  writeFileSync(mcp, '{ "mcpServers": { /* keep MCP */ "other": { "url": "https://example.invalid" } } }');
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  assert.deepEqual(inspectAll(ctx, record).map(({ harness, kind, state }) => [harness, kind, state]), [
+    ["cursor", "agent-hooks", "stale"], ["cursor", "mcp", "missing"],
+  ]);
+  assert.ok((await applyAll(ctx, record)).every(({ state }) => state === "written"));
+  const readHooks = () => {
+    const parsed = readJsoncObject(path);
+    assert.equal(parsed.status, "valid");
+    assert.equal(parsed.value.version, 1);
+    return JSON.parse(JSON.stringify(parsed.value.hooks)) as Record<string, { command: string; timeout?: number }[]>;
+  };
+  const cliHooks = readHooks();
+  assert.deepEqual(cliHooks.stop[0], { command: "user-stop" });
+  assert.ok(cliHooks.beforeSubmitPrompt[0].command.endsWith(" hook agent-event cursor beforeSubmitPrompt"));
+  ctx.paths.deskHookBin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
+  writeFileSync(ctx.paths.deskHookBin, "");
+  const desk = deskHookCommandFor(ctx.paths.deskHookBin, "cursor");
+  const applied = await applyAll(ctx, record);
+  assert.equal(applied.find(({ kind }) => kind === "desk-hooks")?.state, "written", JSON.stringify(applied));
+  assert.deepEqual(readHooks(), {
+    stop: [{ command: "user-stop" }, { command: desk, timeout: 7 }],
+    afterFileEdit: [{ command: "user-edit" }],
+    beforeSubmitPrompt: [{ command: `${desk} beforeSubmitPrompt` }],
+    afterShellExecution: [{ command: desk }],
+    postToolUse: [{ command: desk }],
+    postToolUseFailure: [{ command: desk }],
+  });
+  const installed = readFileSync(path, "utf8");
+  for (const comment of ["user root comment", "user event comment", "preserve command comment"]) {
+    assert.ok(installed.includes(comment));
+  }
+  assert.ok(readFileSync(mcp, "utf8").includes("/* keep MCP */"));
+  assert.ok((await applyAll(ctx, record)).every(({ state }) => state === "ok"));
+  assert.equal(readFileSync(path, "utf8"), installed);
+  const removed = await removeHarness(ctx, record, "cursor");
+  assert.deepEqual(removed.map(({ kind, state }) => [kind, state]), [["desk-hooks", "written"], ["mcp", "written"]]);
+  assert.deepEqual(readHooks().stop, [{ command: "user-stop" }]);
+  assert.deepEqual(readHooks().afterFileEdit, [{ command: "user-edit" }]);
+  assert.ok(readFileSync(path, "utf8").includes("// user event comment"));
 });
 
 test("a disabled Gemini CLI hook stays disabled when Desk becomes available", async (t) => {

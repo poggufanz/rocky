@@ -149,7 +149,7 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
     label: "Cursor",
     family: "flat-json",
     surfaces: ["cli", "ide"],
-    deskSupported: false,
+    deskSupported: true,
     envVars: ["CURSOR_HOME"],
     mcpConfigPathHints: ["~/.cursor/mcp.json"],
     evidenceHints: ["agent CLI provenance", "IDE config"],

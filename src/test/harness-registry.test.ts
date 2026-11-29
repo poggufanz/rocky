@@ -36,8 +36,9 @@ test("all harnesses declare their family and Desk support", () => {
     assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.family === family).map((def) => def.id), ids);
   }
   assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.deskSupported).map((def) => def.id), [
-    "claude-code", "codex", "gemini-cli", "generic",
+    "claude-code", "codex", "cursor", "gemini-cli", "generic",
   ]);
+  assert.equal(getHarnessDefinition("cursor").matrix.rockyStatus, "documented");
 });
 
 test("registry exposes literal MCP configuration hints", () => {

@@ -12,6 +12,7 @@ import {
   parseQuotedCommandPath,
   prepareMutation,
   quoteGeminiHookPath,
+  quotePowerShellOrPosixPath,
   quotePath,
   removeAgentEventHooks,
   requireSafeAbsolutePath,
@@ -84,6 +85,10 @@ export function deskHookCommandFor(
   if (harness === "gemini-cli") {
     const prefix = win32.isAbsolute(bin) && !posix.isAbsolute(bin) ? "& " : "";
     return `${prefix}${quoteGeminiHookPath(bin)} desk-hook gemini-cli`;
+  }
+  if (harness === "cursor") {
+    const prefix = win32.isAbsolute(bin) && !posix.isAbsolute(bin) ? "& " : "";
+    return `${prefix}${quotePowerShellOrPosixPath(bin)} desk-hook cursor`;
   }
   return `${quotePath(bin)} desk-hook ${harness}`;
 }

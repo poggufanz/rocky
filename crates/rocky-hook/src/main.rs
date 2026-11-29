@@ -4,12 +4,13 @@
 //! shell, always exit 0.
 //!
 //! Claude Code treats a non-zero exit as "block", so every failure path —
-//! including panics — ends here with exit 0 and empty stdout/stderr.
+//! including panics — ends here with exit 0. Cursor prompt hooks also return an
+//! explicit allow response.
 
 mod write;
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,10 @@ fn run() {
 }
 
 fn desk_hook(harness: String, event: Option<&str>) {
+    let cursor_prompt = harness == "cursor" && event == Some("beforeSubmitPrompt");
+    if cursor_prompt {
+        allow_cursor_prompt();
+    }
     let (data, oversize) = read_stdin();
     let home = rocky_home();
     let capture = Capture {
@@ -65,6 +70,12 @@ fn desk_hook(harness: String, event: Option<&str>) {
             },
         },
     };
+    if harness == "cursor"
+        && !cursor_prompt
+        && matches!(&body, SpoolBody::Event { event } if event.hook_event_name == "UserPromptSubmit")
+    {
+        allow_cursor_prompt();
+    }
     let config_dir = SHELL_ENV_VARS
         .iter()
         .find(|&&(_, h)| h == harness)
@@ -79,8 +90,12 @@ fn desk_hook(harness: String, event: Option<&str>) {
     let _ = write::write_record(&spool_dir(&home), &rec);
 }
 
+fn allow_cursor_prompt() {
+    let _ = std::io::stdout().write_all(b"{\"continue\":true}\n");
+}
+
 /// Spools the shell's config-directory variables. Reads no stdin, and writes
-/// nothing when none of the five is set.
+/// nothing when none of the allowlisted variables is set.
 fn shell_env() {
     let env: BTreeMap<String, String> = SHELL_ENV_VARS
         .iter()

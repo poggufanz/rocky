@@ -433,7 +433,7 @@ fn shell_env_map(rec: SpoolRecord) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn shell_env_writes_one_record_with_only_the_five_names() {
+fn shell_env_writes_one_record_with_only_allowlisted_names() {
     let home = tempfile::tempdir().unwrap();
     let (code, out, err) = run_with_env(
         &["shell-env"],
@@ -441,6 +441,7 @@ fn shell_env_writes_one_record_with_only_the_five_names() {
         &[
             ("CLAUDE_CONFIG_DIR", "/a"),
             ("CODEX_HOME", "/b"),
+            ("CURSOR_HOME", "/cursor"),
             ("PATH", "/usr/bin"),
             ("SECRET_TOKEN", "x"),
         ],
@@ -457,8 +458,40 @@ fn shell_env_writes_one_record_with_only_the_five_names() {
         BTreeMap::from([
             ("CLAUDE_CONFIG_DIR".to_owned(), "/a".to_owned()),
             ("CODEX_HOME".to_owned(), "/b".to_owned()),
+            ("CURSOR_HOME".to_owned(), "/cursor".to_owned()),
         ])
     );
+}
+
+#[test]
+fn cursor_prompt_continues_even_if_the_payload_is_invalid() {
+    for (args, payload) in [
+        (
+            &["desk-hook", "cursor"][..],
+            &br#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"session"}"#[..],
+        ),
+        (
+            &["desk-hook", "cursor", "beforeSubmitPrompt"][..],
+            &b"invalid"[..],
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (code, out, err) =
+            run_with_env(args, payload, &[("CURSOR_HOME", "/cursor")], home.path());
+        assert_eq!(code, 0);
+        assert_eq!(out, b"{\"continue\":true}\n");
+        assert!(err.is_empty());
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let record = read_record(&files[0]);
+        assert_eq!(record.config_dir.as_deref(), Some("/cursor"));
+        if let SpoolBody::Event { event } = record.body {
+            assert_eq!(event.hook_event_name, "UserPromptSubmit");
+            assert_eq!(event.session_id, "session");
+        } else {
+            assert_eq!(payload, b"invalid");
+        }
+    }
 }
 
 #[test]

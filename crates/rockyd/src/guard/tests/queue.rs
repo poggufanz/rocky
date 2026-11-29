@@ -109,7 +109,7 @@ fn discovery_ignores_empty_and_unknown_input() {
     guard.discovered("", "/x/.codex");
     guard.discovered("codex", "");
     assert_eq!(guard.next_job(0), None);
-    guard.discovered("cursor", "/x/.cursor");
+    guard.discovered("devin", "/x/.devin");
     assert_eq!(guard.next_job(0), None);
 }
 
@@ -375,14 +375,14 @@ fn purge_and_shell_acks_keep_cached_health_targets() {
 #[test]
 fn unknown_harness_is_refused_without_node() {
     let mut guard = settled(approved(&[]));
-    let cursor = SetupAction::HarnessOn {
-        harness: "cursor".to_string(),
+    let unknown = SetupAction::HarnessOn {
+        harness: "devin".to_string(),
     };
-    let refused = guard.setup_request(3, 9, cursor);
+    let refused = guard.setup_request(3, 9, unknown);
     let msg = ServerMsg::Ack {
         id: 9,
         ok: false,
-        error: Some("unknown harness cursor".to_string()),
+        error: Some("unknown harness devin".to_string()),
         cleanup_errors: 0,
         notes: Vec::new(),
     };

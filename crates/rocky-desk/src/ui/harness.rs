@@ -16,6 +16,7 @@ pub enum HarnessKind {
     ClaudeCode,
     Codex,
     GeminiCli,
+    Cursor,
     Other(String),
 }
 
@@ -25,6 +26,7 @@ impl HarnessKind {
             Some("claude-code") => HarnessKind::ClaudeCode,
             Some("codex") => HarnessKind::Codex,
             Some("gemini-cli") => HarnessKind::GeminiCli,
+            Some("cursor") => HarnessKind::Cursor,
             other => HarnessKind::Other(other.unwrap_or_default().to_string()),
         }
     }
@@ -34,6 +36,7 @@ impl HarnessKind {
             HarnessKind::ClaudeCode => "Claude Code".to_string(),
             HarnessKind::Codex => "Codex".to_string(),
             HarnessKind::GeminiCli => "Gemini CLI".to_string(),
+            HarnessKind::Cursor => "Cursor".to_string(),
             HarnessKind::Other(id) if id == "generic" => "Generic CLI".to_string(),
             HarnessKind::Other(id) if id.is_empty() => "Agent".to_string(),
             HarnessKind::Other(id) => id.clone(),
@@ -58,6 +61,12 @@ pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
             .into_any_element(),
         HarnessKind::GeminiCli => svg()
             .path("icons/gemini.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(TEXT_DARK))
+            .into_any_element(),
+        HarnessKind::Cursor => svg()
+            .path("icons/cursor.svg")
             .size(size)
             .flex_shrink_0()
             .text_color(rgb(TEXT_DARK))
@@ -123,6 +132,8 @@ mod tests {
         assert_eq!(HarnessKind::from_id(None).display_name(), "Agent");
         assert_eq!(HarnessKind::ClaudeCode.display_name(), "Claude Code");
         assert_eq!(HarnessKind::Codex.display_name(), "Codex");
+        assert_eq!(HarnessKind::from_id(Some("cursor")), HarnessKind::Cursor);
+        assert_eq!(HarnessKind::Cursor.display_name(), "Cursor");
         assert_eq!(
             HarnessKind::from_id(Some("gemini-cli")).display_name(),
             "Gemini CLI"

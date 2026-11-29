@@ -1,0 +1,118 @@
+import { statSync } from "node:fs";
+import { inspectHookDirectories, retainedCopyMatches, topologyGuard, type JsonObject } from "../agent-hooks.js";
+import { deskHookCommandFor } from "../desk-hooks.js";
+import { editJsoncPathsAtomicSync, inspectJsonTransaction, readJsoncObject, recoverJsonTransaction, type JsoncPathEdit } from "../json-config.js";
+import type { AutoHookAdapter, AutoHookContext } from "./hook-adapters.js";
+import type { McpTarget } from "./mcp.js";
+import type { AutoTargetReport } from "./types.js";
+
+interface JsonHookAdapterOptions {
+  harness: AutoHookAdapter["harness"];
+  label: string;
+  settings: string;
+  targets(ctx: AutoHookContext, locations: readonly string[]): McpTarget[];
+  cliCommand(node: string, entry: string): string;
+  edits(root: JsonObject, command?: string): { edits: JsoncPathEdit[]; owned: boolean; disabled: boolean };
+}
+
+function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "inspect" | "apply" | "remove", options: JsonHookAdapterOptions) {
+  const { harness, label, settings } = options;
+  const desk = ctx.paths.deskHookBin;
+  const report: AutoTargetReport = {
+    harness, kind: desk === undefined ? "agent-hooks" : "desk-hooks", path, state: "refused",
+  };
+  if (refusal !== undefined) return { report: { ...report, detail: refusal } };
+
+  try {
+    const command = action === "remove" ? undefined : desk === undefined
+      ? options.cliCommand(ctx.paths.nodePath, ctx.paths.entryPath)
+      : deskHookCommandFor(desk, harness, (bin) => statSync(bin, { throwIfNoEntry: false })?.isFile() === true);
+    const topology = inspectHookDirectories(path);
+    if (topology.missing.length > 0) return { report: { ...report, detail: "parent directory is missing" } };
+    const guard = topologyGuard(topology);
+    if (action === "inspect") {
+      if (inspectJsonTransaction(path).status === "pending") {
+        return { report: { ...report, state: "error" as const, detail: `A ${settings} transaction is pending.` } };
+      }
+    } else {
+      const recovery = recoverJsonTransaction(path, guard);
+      if (recovery.status === "manual") {
+        const detail = recovery.recoveryPath === undefined ? `${settings} need manual recovery.`
+          : `${settings} need manual recovery at ${recovery.recoveryPath}`;
+        return { report: { ...report, state: "error" as const, detail } };
+      }
+    }
+
+    const prior = readJsoncObject(path);
+    if (prior.status === "invalid" || !guard.unchanged()) {
+      return { report: { ...report, detail: `Unable to read ${settings} safely.` } };
+    }
+    const { edits, owned, disabled } = options.edits(prior.value, command);
+    if (command !== undefined && disabled) {
+      return { report: { ...report, detail: `${settings} disable this hook.` } };
+    }
+    if (edits.length === 0) report.state = "ok";
+    else if (action === "inspect") report.state = owned ? "stale" : "missing";
+    else {
+      const result = editJsoncPathsAtomicSync(path, edits, { mutationGuard: guard, prior });
+      report.state = result.status === "recovery-required" ? "error" : result.status;
+      if (result.recoveryPath !== undefined && (result.status !== "written"
+        || prior.status !== "valid" || !retainedCopyMatches(result.recoveryPath, prior.bytes))) {
+        report.detail = `Previous ${settings} retained at ${result.recoveryPath}`;
+      }
+    }
+    return { report, command, guard };
+  } catch {
+    return { report: { ...report, detail: `Unable to configure ${label} hooks safely.` } };
+  }
+}
+
+export function createJsonHookAdapter(options: JsonHookAdapterOptions): AutoHookAdapter {
+  return {
+    harness: options.harness,
+    plan(ctx, locations) {
+      return {
+        inspect: () => locations === undefined ? [] : options.targets(ctx, locations).map((target) => operate(ctx, target, "inspect", options).report),
+        prepareApply: (run) => ({
+          apply() {
+            if (locations === undefined) return;
+            for (const target of options.targets(ctx, locations)) {
+              const { report, command, guard } = operate(ctx, target, "apply", options);
+              run.reports.push(report);
+              if ((report.state !== "written" && report.state !== "ok") || command === undefined) continue;
+              run.candidates.push({
+                path: target.path,
+                snippets: [JSON.stringify(command)],
+                verification: {
+                  readBytes() {
+                    try {
+                      if (!guard?.unchanged()) return undefined;
+                      const after = readJsoncObject(target.path);
+                      if (after.status === "valid" && guard.unchanged()) {
+                        const { disabled, edits } = options.edits(after.value, command);
+                        if (!disabled && edits.length === 0) return after.bytes.toString("utf8");
+                      }
+                    } catch {
+                      // A concurrent settings edit can invalidate the hook layout.
+                    }
+                    return undefined;
+                  },
+                  failureDetail: `Unable to verify ${options.label} hook events after apply.`,
+                },
+              });
+            }
+          },
+        }),
+      };
+    },
+    prepareRemoval(ctx, locations, run) {
+      return () => {
+        for (const target of options.targets(ctx, locations)) {
+          const { report } = operate(ctx, target, "remove", options);
+          run.reports.push(report);
+          if (report.state === "written" || report.state === "ok") run.touched.add(target.path);
+        }
+      };
+    },
+  };
+}

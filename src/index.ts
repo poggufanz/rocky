@@ -148,7 +148,7 @@ usage:
   rocky setup --harness     open a checkbox picker (Up/Down, Space, Enter) for hosts.
   rocky setup --harness <id> [--harness <id>] [--yes]
                             configure only the named hosts: claude-code, codex,
-                            opencode, gemini-cli, and copilot-cli have MCP adapters.
+                            opencode, gemini-cli, copilot-cli, and cursor have MCP adapters.
   rocky setup --harness generic
                             print MCP and AGENTS.md instructions for manual setup.
   rocky setup --mcp-exposure sanitized|raw
@@ -188,6 +188,8 @@ usage:
                             private fail-open agent hook endpoint; stdout is always {}.
   rocky hook agent-event gemini-cli
                             captures local hook evidence and may return AfterTool context.
+  rocky hook agent-event cursor [beforeSubmitPrompt]
+                            captures local hook evidence and allows prompt submission.
   rocky hook agent-event generic --rationale "<text>" [--files a.ts,b.ts]
                             any agent can record why here, in one line. No vendor
                             log needed.
@@ -239,6 +241,7 @@ function printHelp(view: HelpView): number {
 
 type HookRequest =
   | { kind: "install" | "uninstall" | "status" }
+  | { kind: "cursor-agent-event"; promptHook: boolean }
   | {
     kind: "agent-event";
     adapter: "claude-code" | "codex" | "gemini-cli" | "generic";
@@ -336,6 +339,10 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   if (subcommand === "agent-event") {
     const [adapter, ...flagArgs] = rest;
+    if (adapter === "cursor" && (flagArgs.length === 0
+      || (flagArgs.length === 1 && flagArgs[0] === "beforeSubmitPrompt"))) {
+      return { kind: "cursor-agent-event", promptHook: flagArgs.length === 1 };
+    }
     if (adapter === "gemini-cli" && flagArgs.length === 0) return { kind: "agent-event", adapter };
     if (adapter === "generic" || adapter === "claude-code") {
       const { rationale, explainCode, explainBusiness, files, positionals } = parseNotifyFlags(flagArgs);
@@ -399,7 +406,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|cursor|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
   );
 }
 
@@ -454,9 +461,9 @@ async function readHookStdin(maxBytes: number): Promise<HookStdinResult> {
 }
 
 /** Host-consent probe for the listen lane: explicit opt-in only, never PATH/config guessing. */
-function listenHostConsent(): boolean {
+function listenHostConsent(harness?: string): boolean {
   const raw = process.env.ROCKY_LISTEN_HOSTS ?? "";
-  return raw.split(",").some((entry) => entry.trim().length > 0);
+  return raw.split(",").some((entry) => harness === undefined ? entry.trim().length > 0 : entry.trim() === harness);
 }
 
 /** `rocky hook listen-event <harnessId> --surface <surface>`: static argv, stdin JSON, fail-open, empty stdout. */
@@ -502,6 +509,7 @@ async function runGateEvent(vendor: string): Promise<number> {
 }
 
 interface JsonStdinHookSpec {
+  fallback?: string;
   /** Load the hook module lazily and return its stdin byte cap and handler. */
   load: () => Promise<{
     maxBytes: number;
@@ -519,7 +527,7 @@ interface JsonStdinHookSpec {
 async function runJsonStdinHook(spec: JsonStdinHookSpec): Promise<number> {
   // Broken stdout pipes can emit async errors (for example EPIPE) after write() returns.
   process.stdout.on("error", () => {});
-  let stdout = "{}";
+  let stdout = spec.fallback ?? "{}";
   try {
     const { maxBytes, handle } = await spec.load();
     const stdinRead = await readHookStdin(maxBytes);
@@ -528,8 +536,7 @@ async function runJsonStdinHook(spec: JsonStdinHookSpec): Promise<number> {
       stdout = await handle(stdinRead.bytes);
     }
   } catch {
-    // Handlers never throw, but module loading or awaiting can fail. The hook
-    // must stay fail-open and still print {}.
+    // Module loading or awaiting can fail. Keep the hook's fail-open response.
   }
   try {
     process.stdout.write(stdout, () => {});
@@ -574,6 +581,21 @@ function runGeminiAgentEvent(): Promise<number> {
     load: async () => {
       const { GEMINI_AGENT_STDIN_CAP_BYTES, geminiAgentHook } = await import("./commands/gemini-agent-hook.js");
       return { maxBytes: GEMINI_AGENT_STDIN_CAP_BYTES, handle: (bytes) => geminiAgentHook(bytes, startedAt) };
+    },
+    onReadError: "drop",
+  });
+}
+
+function runCursorAgentEvent(promptHook: boolean): Promise<number> {
+  const started = performance.now();
+  return runJsonStdinHook({
+    fallback: promptHook ? '{"continue":true}' : "{}",
+    load: async () => {
+      const { TOOL_RESULT_STDIN_CAP_BYTES, cursorAgentHook } = await import("./commands/cursor-agent-hook.js");
+      return {
+        maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
+        handle: (bytes) => cursorAgentHook(bytes, promptHook, listenHostConsent("cursor"), started),
+      };
     },
     onReadError: "drop",
   });
@@ -699,6 +721,7 @@ async function main(): Promise<number> {
           case "status":
             return (await import("./commands/hook.js")).hookStatus();
           case "agent-event":
+            if (parsed.kind === "cursor-agent-event") return runCursorAgentEvent(parsed.promptHook);
             if (parsed.kind === "agent-event") {
               if (parsed.adapter === "gemini-cli") return runGeminiAgentEvent();
               const { agentEvent } = await import("./commands/agent-hook.js");

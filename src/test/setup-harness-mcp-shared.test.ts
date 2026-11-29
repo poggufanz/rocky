@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHarnessCursorAdapter } from "../setup/harness-cursor.js";
 import {
   createJsonMcpAdapter,
   parseVersionOutput,
@@ -22,6 +23,38 @@ const REGISTRATION: McpRegistration = {
   args: ["/home/user/.rocky/dist/index.js", "mcp"],
   env: { ROCKY_HOME: "/home/user/.rocky", ROCKY_MCP_EXPOSURE: "sanitized" },
 };
+
+test("Cursor's MCP adapter registers Rocky in the global JSONC config", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-cursor-mcp-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, ".cursor");
+  const config = join(dir, "mcp.json");
+  const binary = join(home, "cursor-agent");
+  mkdirSync(dir);
+  writeFileSync(binary, "");
+  writeFileSync(config, '{ "mcpServers": { /* keep server */ "other": { "url": "https://example.invalid" } } }');
+  const adapter = createHarnessCursorAdapter({
+    runner: {
+      async run(command, args) {
+        assert.equal(command, binary);
+        assert.deepEqual(args, ["--version"]);
+        return { status: 0, stdout: "1.2.3", stderr: "" };
+      },
+      openSession: processRunner.openSession,
+    },
+    platform: { ...createPlatformServices({ home }), resolveExecutable: (name) => name === "cursor-agent" ? binary : undefined },
+  });
+  const registration: McpRegistration = {
+    ...REGISTRATION,
+    command: process.execPath,
+    args: [fileURLToPath(new URL("../../dist/index.js", import.meta.url)), "mcp"],
+    env: { ...REGISTRATION.env, ROCKY_HOME: home },
+  };
+  assert.deepEqual(await adapter.configure(registration, false), { client: "cursor", status: "configured" });
+  assert.deepEqual(await adapter.inspect(registration), { state: "identical" });
+  assert.deepEqual(await adapter.remove(registration), { client: "cursor", status: "removed" });
+  assert.match(readFileSync(config, "utf8"), /\/\* keep server \*\/ "other"/);
+});
 
 function stdioEntry(r: McpRegistration): Record<string, unknown> {
   return { type: "stdio", command: r.command, args: [...r.args], env: { ...r.env } };

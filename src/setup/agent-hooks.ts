@@ -189,6 +189,10 @@ export function quoteGeminiHookPath(value: string): string {
   if (/\$(?:GEMINI_(?:PROJECT_DIR|CWD|PLANS_DIR|SESSION_ID)|CLAUDE_PROJECT_DIR)/u.test(path)) {
     throw new Error("Gemini hook path contains a vendor placeholder");
   }
+  return quotePowerShellOrPosixPath(path);
+}
+
+export function quotePowerShellOrPosixPath(path: string): string {
   return win32.isAbsolute(path) && !posix.isAbsolute(path)
     ? `'${path.replace(/['\u2018-\u201b]/gu, "$&$&")}'`
     : quotePath(path);

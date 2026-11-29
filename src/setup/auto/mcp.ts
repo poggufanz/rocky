@@ -24,6 +24,7 @@ import {
 } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
+import { resolveCursorMcpPath, toCursorEntry } from "../harness-cursor.js";
 import {
   fromOpencodeEntry,
   resolveOpencodeConfigPath,
@@ -94,6 +95,8 @@ function jsonHarnessFor(harness: McpHarnessId): {
       return { containerKey: "mcpServers", toEntry: toCopilotEntry, fromEntry: entryToStoredRegistration };
     case "gemini-cli":
       return { containerKey: "mcpServers", toEntry: toGeminiEntry, fromEntry: entryToStoredRegistration };
+    case "cursor":
+      return { containerKey: "mcpServers", toEntry: toCursorEntry, fromEntry: entryToStoredRegistration };
     case "opencode":
       return { containerKey: "mcp", toEntry: toOpencodeEntry, fromEntry: fromOpencodeEntry };
     case "codex":
@@ -114,11 +117,14 @@ function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
       return resolveOpencodeConfigPath(input);
     case "gemini-cli":
       return resolveGeminiSettingsPath(input);
+    case "cursor":
+      return resolveCursorMcpPath(d.home);
   }
 }
 
 /** The environment value that relocates a default target, when one is set. */
 function envConfigLocation(harness: McpHarnessId, d: DetectEnv): string | undefined {
+  if (harness === "cursor") return undefined;
   const value = harness === "claude-code"
     ? d.env.CLAUDE_CONFIG_DIR
     : harness === "codex"
@@ -147,6 +153,7 @@ function refusalOf(t: McpTarget, d: DetectEnv): string | undefined {
 function locationTargetPath(harness: McpHarnessId, location: string): string {
   if (harness === "codex") return join(location, "config.toml");
   if (harness === "copilot-cli") return join(location, COPILOT_MCP_CONFIG);
+  if (harness === "cursor") return join(location, "mcp.json");
   return location;
 }
 
@@ -188,6 +195,8 @@ export function mcpTargets(
     }
     return targets;
   }
+  const cursorHome = harness === "cursor" ? d.env.CURSOR_HOME : undefined;
+  if (cursorHome) push(locationTargetPath(harness, cursorHome), { source: cursorHome });
   for (const location of locations) push(locationTargetPath(harness, location), { source: location });
   return targets;
 }

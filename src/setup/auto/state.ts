@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { atomicWriteJson } from "../json-config.js";
 
 /** Setup hosts with an MCP adapter; the setup engine writes records for these only. */
-export type McpHarnessId = "claude-code" | "codex" | "opencode" | "gemini-cli" | "copilot-cli";
+export type McpHarnessId = "claude-code" | "codex" | "opencode" | "gemini-cli" | "copilot-cli" | "cursor";
 
 export type ConsentState = "approved" | "later" | "removed";
 
@@ -45,6 +45,7 @@ const MCP_HARNESS_IDS: Record<McpHarnessId, true> = {
   opencode: true,
   "gemini-cli": true,
   "copilot-cli": true,
+  cursor: true,
 };
 
 export function consentFile(rockyHome: string): string {
