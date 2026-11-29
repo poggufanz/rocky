@@ -5,6 +5,299 @@ use rocky_proto::cards::{
 use rocky_proto::pipe::ClientMsg;
 
 use super::*;
+
+#[test]
+fn workspace_round_three_search_hides_grace_replaced_by_saved_history() {
+    use rocky_proto::pipe::{PromptText, StatusOp};
+
+    let mut agent = workspace_agent("/work/rocky");
+    agent.prompt = Some(PromptText {
+        text: "Investigate the transient handoff".into(),
+        truncated: false,
+    });
+    let previous = [(agent.key.clone(), agent.clone())].into_iter().collect();
+    agent.status = Status::Done;
+    agent.last_event_ms = 2_000;
+    let mut linger = crate::now_model::SessionLinger::default();
+    linger.observe(
+        &ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent,
+        },
+        &previous,
+        2_000,
+    );
+    let mut cards = WorkspaceCards::default();
+    assert!(cards.search("transient handoff".into(), None, 1).is_some());
+    cards
+        .search
+        .as_mut()
+        .unwrap()
+        .on_cards(1, Vec::new(), None, Vec::new());
+    let activity = |cards: &WorkspaceCards| {
+        cards.activity(
+            UiLang::En,
+            (None, None),
+            &Default::default(),
+            &linger,
+            2_100,
+        )
+    };
+    let rows = activity(&cards);
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].id, ActivityId::Live(..)));
+    assert!(rows[0].grace.is_some());
+    let saved = sample_card("saved", 1_000, Some(2_000));
+    let push = ServerMsg::Card {
+        item: saved.clone(),
+    };
+    cards.listing_for(&push).on_push(saved);
+    assert!(cards.activity_list().items().is_empty());
+    assert_eq!(cards.history.items()[0].card_id, "saved");
+    assert!(activity(&cards).is_empty());
+    assert!(cards.search(String::new(), None, 2).is_none());
+    let rows = activity(&cards);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ActivityId::Card("saved".into()));
+}
+
+#[test]
+fn workspace_round_two_saved_turn_replaces_offline_grace_after_remove_or_snapshot() {
+    use rocky_proto::pipe::{Health, ServerMsg, StatusOp};
+
+    let live = workspace_agent("/work/rocky");
+    let previous = [(live.key.clone(), live.clone())].into_iter().collect();
+    let events = [
+        ServerMsg::Status {
+            op: StatusOp::Remove,
+            agent: live,
+        },
+        ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Health::default(),
+            settings: Default::default(),
+            repo_pending: Vec::new(),
+            translate: Default::default(),
+        },
+    ];
+    for event in events {
+        let mut linger = crate::now_model::SessionLinger::default();
+        linger.observe(&event, &previous, 3_000);
+        let mut cards = CardsModel::new();
+        cards.on_push(sample_card("earlier", 100, Some(900)));
+        let mut other = sample_card("other-project", 1_000, Some(2_000));
+        other.root = "/work/other".into();
+        other.main_root = None;
+        cards.on_push(other);
+        let rows = cards.activity(
+            UiLang::En,
+            (None, None),
+            &Default::default(),
+            &linger,
+            3_200,
+        );
+        assert_eq!(rows.iter().filter(|row| row.grace.is_some()).count(), 1);
+
+        let mut open = sample_card("saved", 1_000, None);
+        open.status = CardStatus::Open;
+        cards.on_push(open);
+        let mut saved = sample_card("saved", 1_000, Some(2_000));
+        saved.rev = 2;
+        cards.on_push(saved);
+        for at in [3_500, 15_000] {
+            let rows = cards.activity(UiLang::En, (None, None), &Default::default(), &linger, at);
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| matches!(row.id, ActivityId::Card(_))));
+        }
+    }
+}
+
+fn workspace_agent(root: &str) -> rocky_proto::pipe::AgentStatus {
+    use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo};
+    AgentStatus {
+        key: AgentKey {
+            session_id: "sess-1".into(),
+            agent_id: String::new(),
+        },
+        agent_type: None,
+        status: Status::Working,
+        action: None,
+        summary: None,
+        description: None,
+        failures: 0,
+        last_event_ms: 1_500,
+        quiet_10m: false,
+        repo: RepoInfo {
+            root: Some(root.into()),
+            main_root: None,
+            name: root.into(),
+            branch: None,
+        },
+        prompt: None,
+        harness: Some("codex".into()),
+    }
+}
+
+#[test]
+fn workspace_review_an_open_card_does_not_claim_another_projects_live_agent() {
+    let mut cards = CardsModel::new();
+    let mut card = sample_card("old", 1_000, None);
+    card.status = CardStatus::Open;
+    cards.on_push(card);
+    let agent = workspace_agent("/work/other");
+    let agents = [(agent.key.clone(), agent)].into_iter().collect();
+    let rows = cards.activity(
+        UiLang::En,
+        (None, None),
+        &agents,
+        &Default::default(),
+        2_000,
+    );
+    assert_eq!(rows.len(), 2);
+    let history = rows
+        .iter()
+        .find(|row| row.id == ActivityId::Card("old".into()))
+        .unwrap();
+    assert_eq!(history.summary.status, Status::Idle);
+    assert_eq!(history.harness, None);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.summary.status == Status::Working)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn workspace_review_activity_groups_share_counts_with_every_filter() {
+    let mut cards = CardsModel::new();
+    cards.on_push(sample_card("completed", 10, Some(20)));
+    let mut failed = sample_card("failed", 20, Some(30));
+    failed.status = CardStatus::Failed;
+    cards.on_push(failed);
+    let running = workspace_agent("/work/rocky");
+    let mut waiting = workspace_agent("/work/other");
+    waiting.key.session_id = "waiting".into();
+    waiting.status = Status::NeedsYou;
+    let agents = [
+        (running.key.clone(), running),
+        (waiting.key.clone(), waiting),
+    ]
+    .into_iter()
+    .collect();
+    let groups = ActivityGroups::new(cards.activity(
+        UiLang::En,
+        (None, None),
+        &agents,
+        &Default::default(),
+        2_000,
+    ));
+    let counts: Vec<_> = groups.counts().collect();
+    assert_eq!(
+        counts,
+        [
+            (StatusFilter::All, 4),
+            (StatusFilter::Running, 1),
+            (StatusFilter::NeedsYou, 1),
+            (StatusFilter::Done, 2)
+        ]
+    );
+    for (filter, count) in counts {
+        let visible: Vec<_> = groups.visible(filter).flat_map(|(_, rows)| rows).collect();
+        assert_eq!(visible.len(), count);
+        assert!(visible.iter().all(|row| filter.matches(row.summary.status)));
+    }
+    let done: Vec<_> = groups
+        .visible(StatusFilter::Done)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| &row.id)
+        .collect();
+    assert_eq!(
+        done,
+        [
+            &ActivityId::Card("failed".into()),
+            &ActivityId::Card("completed".into())
+        ]
+    );
+}
+
+#[test]
+fn workspace_review_a_saved_turn_replaces_its_grace_row_and_keeps_other_turns() {
+    use rocky_proto::pipe::{ServerMsg, StatusOp};
+
+    let mut cards = CardsModel::new();
+    cards.on_push(sample_card("earlier", 100, Some(900)));
+    let mut live = workspace_agent("/work/rocky");
+    let previous = [(live.key.clone(), live.clone())].into_iter().collect();
+    let mut linger = crate::now_model::SessionLinger::default();
+    live.status = Status::Done;
+    live.last_event_ms = 2_000;
+    linger.observe(
+        &ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent: live.clone(),
+        },
+        &previous,
+        2_150,
+    );
+    let agents = [(live.key.clone(), live.clone())].into_iter().collect();
+    let rows = cards.activity(UiLang::En, (None, None), &agents, &linger, 2_200);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].grace,
+        Some(crate::now_model::GraceState::JustFinished)
+    );
+
+    let mut other = sample_card("other-project", 1_000, Some(2_000));
+    other.root = "/work/other".into();
+    other.main_root = None;
+    cards.on_push(other);
+    let rows = cards.activity(UiLang::En, (None, None), &agents, &linger, 2_250);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().filter(|row| row.grace.is_some()).count(), 1);
+
+    cards.on_push(sample_card("finished", 1_000, Some(2_000)));
+    let rows = cards.activity(UiLang::En, (None, None), &agents, &linger, 2_300);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| matches!(row.id, ActivityId::Card(_))));
+}
+
+#[test]
+fn workspace_filters_running_waiting_and_closed_cards() {
+    let statuses = [
+        Status::Working,
+        Status::NeedsYou,
+        Status::Failed,
+        Status::Done,
+    ];
+    let matching = |filter: StatusFilter| {
+        statuses
+            .into_iter()
+            .filter(|&status| filter.matches(status))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(matching(StatusFilter::All), statuses);
+    assert_eq!(matching(StatusFilter::Running), [Status::Working]);
+    assert_eq!(matching(StatusFilter::NeedsYou), [Status::NeedsYou]);
+    assert_eq!(matching(StatusFilter::Done), [Status::Failed, Status::Done]);
+}
+
+#[test]
+fn workspace_inspector_splits_at_1020_and_keeps_full_diff_in_overlay() {
+    assert_eq!(
+        InspectorPlacement::for_window(1019.99, false),
+        InspectorPlacement::Overlay
+    );
+    assert_eq!(
+        InspectorPlacement::for_window(1020.0, false),
+        InspectorPlacement::Side
+    );
+    assert_eq!(
+        InspectorPlacement::for_window(1500.0, true),
+        InspectorPlacement::Overlay
+    );
+}
 use crate::i18n::UiLang;
 
 pub(super) fn sample_card(id: &str, started_ms: u64, ended_ms: Option<u64>) -> Card {
@@ -520,8 +813,8 @@ fn unrecorded_and_outside_repo_chips() {
 
     let id_rows = model.rows(UiLang::Id);
     assert_eq!(id_rows[0].edits[0].chip, "tidak direkam");
-    assert_eq!(id_rows[0].edits[1].chip, "di luar repo");
-    assert_eq!(id_rows[0].edits[2].chip, "di luar repo");
+    assert_eq!(id_rows[0].edits[1].chip, "File lain");
+    assert_eq!(id_rows[0].edits[2].chip, "File lain");
     assert!(
         id_rows[0].edits[0]
             .tooltip
@@ -531,8 +824,8 @@ fn unrecorded_and_outside_repo_chips() {
 
     let en_rows = model.rows(UiLang::En);
     assert_eq!(en_rows[0].edits[0].chip, "not recorded");
-    assert_eq!(en_rows[0].edits[1].chip, "outside repo");
-    assert_eq!(en_rows[0].edits[2].chip, "outside repo");
+    assert_eq!(en_rows[0].edits[1].chip, "Other files");
+    assert_eq!(en_rows[0].edits[2].chip, "Other files");
     assert!(
         en_rows[0].edits[0]
             .tooltip
@@ -775,7 +1068,7 @@ fn symbol_kinds_single_format_only_and_windows_paths() {
     assert_eq!(rows[0].edits[0].chip, "1 files changed formatting only");
     assert_eq!(rows[0].edits[1].symbol.as_deref(), Some("Config"));
     assert_eq!(rows[0].edits[1].chip, "body changed");
-    assert_eq!(rows[0].edits[2].chip, "outside repo");
+    assert_eq!(rows[0].edits[2].chip, "Other files");
     assert_eq!(rows[0].more.as_deref(), Some("+1 more edits"));
 
     // First-page refresh (e.g. reconnect) keeps current rows while loading, then replaces them.
@@ -864,6 +1157,20 @@ fn meta_splits_high_importance_part_cleanly() {
 }
 
 #[test]
+fn row_titles_clean_forwarded_prompts_without_rewriting_cards() {
+    let mut model = CardsModel::new();
+    let mut card = sample_card("c-forwarded", 1_000, Some(2_000));
+    card.prompt = r#"[T3 Code: the agent in T3 thread "802a7903-f216-4b4b-92a6-6ca2b1c0cad5" sent this message, not the user.]
+<user_request>Fix the cart total. Check rounding too.</user_request>"#
+        .to_string();
+    let original = card.prompt.clone();
+    model.on_push(card);
+
+    assert_eq!(model.rows(UiLang::En)[0].title, "Fix the cart total.");
+    assert_eq!(model.items()[0].prompt, original);
+}
+
+#[test]
 fn row_titles_format_harness_envelopes_and_plain_prompts() {
     let mut model = CardsModel::new();
     let _ = model.request_first_page(1);
@@ -934,23 +1241,23 @@ fn chip_row(seq: u32, chip: &str, high: bool) -> EditRow {
 #[test]
 fn shared_plain_chip_moves_to_the_card_once() {
     let mut rows = vec![
-        chip_row(1, "outside repo", false),
-        chip_row(2, "outside repo", false),
+        chip_row(1, "Other files", false),
+        chip_row(2, "Other files", false),
     ];
     assert_eq!(
         rows::hoist_shared_chip(&mut rows),
-        Some("outside repo".to_string())
+        Some("Other files".to_string())
     );
     assert!(rows.iter().all(|r| r.chip.is_empty()));
 }
 
 #[test]
 fn mixed_single_or_important_chips_stay_on_rows() {
-    let mut mixed = vec![chip_row(1, "outside repo", false), chip_row(2, "", false)];
+    let mut mixed = vec![chip_row(1, "Other files", false), chip_row(2, "", false)];
     assert_eq!(rows::hoist_shared_chip(&mut mixed), None);
-    assert_eq!(mixed[0].chip, "outside repo");
+    assert_eq!(mixed[0].chip, "Other files");
 
-    let mut single = vec![chip_row(1, "outside repo", false)];
+    let mut single = vec![chip_row(1, "Other files", false)];
     assert_eq!(rows::hoist_shared_chip(&mut single), None);
 
     let mut high = vec![
@@ -959,6 +1266,45 @@ fn mixed_single_or_important_chips_stay_on_rows() {
     ];
     assert_eq!(rows::hoist_shared_chip(&mut high), None);
     assert_eq!(high[1].chip, "public API");
+}
+
+#[test]
+fn final_review_activity_chip_carries_recorded_command_attribution() {
+    let mut card = sample_card("c1", 1_000, Some(2_000));
+    let bash = Block {
+        via: BlockVia::Bash,
+        bash: Some(BashInfo {
+            cmd: "generate files".into(),
+            candidates: 2,
+        }),
+        ..sample_block(2, "src/mixed.rs", vec![])
+    };
+    card.blocks = vec![
+        sample_block(1, "src/mixed.rs", vec![]),
+        bash.clone(),
+        sample_block(3, "src/direct.rs", vec![]),
+        Block {
+            seq: 4,
+            path: "src/unrecorded.rs".into(),
+            recorded: false,
+            ..bash
+        },
+    ];
+    let mut model = CardsModel::new();
+    model.on_push(card);
+    let rows = model.rows(UiLang::En);
+    assert_eq!(
+        rows[0]
+            .files
+            .iter()
+            .map(|chip| (chip.name.as_str(), chip.command_edit))
+            .collect::<Vec<_>>(),
+        [
+            ("mixed.rs", true),
+            ("direct.rs", false),
+            ("unrecorded.rs", false)
+        ]
+    );
 }
 
 #[test]

@@ -14,12 +14,14 @@ impl DeskView {
     pub(super) fn on_inbox(&mut self, cx: &mut Context<Self>, window_active: bool) {
         self.drain_notice_errors();
         let mut changed = self.ctl.on_worker();
+        let now = now_ms();
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut outcomes = Vec::new();
         let mut open_consent = false;
         let mut health_seen = false;
         let mut pending_lang = None;
+        let mut live_handoff = None;
         let mut quit = false;
         if let Some(inbox) = self.ctl.inbox.take() {
             let mut alive = true;
@@ -59,15 +61,34 @@ impl DeskView {
                         let card_lang = pending_lang
                             .map(|setting| resolve_lang(setting, self.ctl.detected))
                             .unwrap_or(self.ctl.ui_lang);
+                        let previous_view = self.ctl.view;
                         cards_nav::route_card_msg(
                             &for_notify,
                             &mut self.ctl.view,
-                            &mut self.cards,
+                            self.cards.listing_for(&for_notify),
                             &mut self.card_detail,
                             &mut self.block_diff,
                             card_lang,
                         );
+                        self.workspace_state
+                            .close_inspector_if_selection_lost(previous_view, self.ctl.view);
+                        self.linger.observe_inbox(
+                            &msg,
+                            self.ctl.model.agents(),
+                            now,
+                            self.ctl.cmd_id,
+                        );
+                        if let Some(live) = self.live_detail.as_mut() {
+                            live.track_grace(&self.linger, &self.ctl.model, now, Some(&msg));
+                        }
                         let legacy_requests = self.ctl.model.apply(msg);
+                        if self.ctl.view == View::CardDetail {
+                            cards_nav::remember_live_handoff(
+                                &mut live_handoff,
+                                self.live_detail.as_ref(),
+                                &self.cards,
+                            );
+                        }
                         for key in self.ctl.collect_timeline_requests(
                             &for_notify,
                             legacy_requests,
@@ -150,6 +171,50 @@ impl DeskView {
         }
         if self.sync_translate_target() {
             changed = true;
+        }
+        if let Some(detail) = self.card_detail.as_mut()
+            && let Some(msg) = detail.refresh_revision(|| self.ctl.next_id())
+        {
+            self.send_card_msg(msg);
+            changed = true;
+        }
+        if self.ctl.view == View::CardDetail && self.live_detail.is_some() {
+            cards_nav::remember_live_handoff(
+                &mut live_handoff,
+                self.live_detail.as_ref(),
+                &self.cards,
+            );
+            let target = self.translate_target();
+            if let Some(msg) = cards_nav::promote_live_detail(
+                &mut self.live_detail,
+                &mut self.card_detail,
+                live_handoff,
+                target,
+                || self.ctl.next_id(),
+            ) {
+                self.ctl.set_inspected_timeline(None, now);
+                self.send_card_msg(msg);
+                changed = true;
+            }
+        }
+        changed |= self.linger.expire(now);
+        if self.live_detail.as_ref().is_some_and(|live| {
+            self.ctl.view != View::CardDetail || !live.is_visible(&self.ctl.model, now)
+        }) {
+            self.clear_live_detail();
+            let previous_view = self.ctl.view;
+            if previous_view == View::CardDetail {
+                self.ctl.view = View::Agents;
+            }
+            self.workspace_state
+                .close_inspector_if_selection_lost(previous_view, self.ctl.view);
+            changed = true;
+        }
+        let minute = now / 60_000;
+        if minute != self.last_clock_minute {
+            self.last_clock_minute = minute;
+            changed |=
+                !self.ctl.model.agents().is_empty() || !self.cards.history.items().is_empty();
         }
         if changed {
             cx.notify();

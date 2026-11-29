@@ -660,6 +660,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::OtherRepo
         | CardMsg::FormatCollapse { .. }
         | CardMsg::ViaBash
+        | CardMsg::CommandLinkedEdit
         | CardMsg::BashGroupBefore { .. }
         | CardMsg::BashGroupAfter
         | CardMsg::BashUncertain
@@ -669,6 +670,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::SequenceFixAfterFail { .. }
         | CardMsg::TimelineMoreSteps { .. }
         | CardMsg::RelatedHeading
+        | CardMsg::RelatedEmpty
         | CardMsg::RelatedFooter
         | CardMsg::AttemptOutcomeLabel { .. }
         | CardMsg::RelatedMoreFiles { .. }
@@ -677,9 +679,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::NoticeConsent
         | CardMsg::TaskNoticePrompt
         | CardMsg::CrossSessionPrompt
-        | CardMsg::SetupNotes { .. }
-        | CardMsg::Show
-        | CardMsg::Hide
+        | CardMsg::AgentSession
         | CardMsg::FailuresChip { .. }
         | CardMsg::FlowCaption { .. }
         | CardMsg::FlowLegendRead

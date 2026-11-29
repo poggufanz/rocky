@@ -7,7 +7,7 @@ use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px, rgb};
 
 use crate::atlas_model::sky::{RowKind, SkyBand, SkyChart, Turn};
 use crate::atlas_model::time_scale::BREAK_W;
-use crate::ui::tooltip::{BORDER_SUBTLE, STATUS_WORKING, TEXT_DARK, TEXT_DIM, TEXT_MUTED};
+use crate::ui::theme::ThemePalette;
 
 pub const ROW_H: f32 = 35.0;
 /// Title strip above a band with stars: turn titles and the earlier note.
@@ -118,32 +118,47 @@ pub(super) fn line(from: (f32, f32), to: (f32, f32), width: f32, color: u32) -> 
 }
 
 /// Tick lines, row guides, and band separators, drawn under everything else.
-fn grid_segs(chart: &SkyChart, tops: &[f32], (d, height): (f32, f32)) -> Vec<Seg> {
+fn grid_segs(
+    theme: &ThemePalette,
+    chart: &SkyChart,
+    tops: &[f32],
+    (d, height): (f32, f32),
+) -> Vec<Seg> {
     let mut out: Vec<Seg> = chart
         .scale
         .ticks(d)
         .iter()
-        .map(|t| faint(seg(pt(t.x, 0.0), pt(t.x, height), 1.0, BORDER_SUBTLE), 0.5))
+        .map(|t| {
+            faint(
+                seg(pt(t.x, 0.0), pt(t.x, height), 1.0, theme.border_subtle),
+                0.5,
+            )
+        })
         .collect();
     for (band, top) in chart.bands.iter().zip(tops) {
         if band.quiet.is_none() {
             for i in 0..PRIMARY_ROWS + band.subs.len() {
                 let y = top + TITLE_H + (i as f32 + 0.5) * ROW_H;
-                out.push(dashed(seg(pt(0.0, y), pt(d, y), 1.0, BORDER_SUBTLE)));
+                out.push(dashed(seg(pt(0.0, y), pt(d, y), 1.0, theme.border_subtle)));
             }
         }
         let bottom = top + band_height(band);
-        out.push(seg(pt(0.0, bottom), pt(d, bottom), 1.0, BORDER_SUBTLE));
+        out.push(seg(
+            pt(0.0, bottom),
+            pt(d, bottom),
+            1.0,
+            theme.border_subtle,
+        ));
     }
     out
 }
 
 /// Width and color of a turn's line: blue and heavier while the turn is live.
-fn turn_line(live: bool) -> (f32, u32) {
+fn turn_line(theme: &ThemePalette, live: bool) -> (f32, u32) {
     if live {
-        (1.5, STATUS_WORKING)
+        (1.5, theme.status_running.fg)
     } else {
-        (1.0, TEXT_DIM)
+        (1.0, theme.text_muted)
     }
 }
 
@@ -159,7 +174,7 @@ fn spawn_turn_live(band: &SkyBand, spawn_ms: u64) -> bool {
 }
 
 /// Constellation lines of each turn and the spawn links of subagents.
-fn link_segs(chart: &SkyChart, tops: &[f32], d: f32) -> Vec<Seg> {
+fn link_segs(theme: &ThemePalette, chart: &SkyChart, tops: &[f32], d: f32) -> Vec<Seg> {
     let mut out = Vec::new();
     let x_of = |ms: u64| chart.scale.x(ms, d);
     for (band, &top) in chart.bands.iter().zip(tops) {
@@ -168,7 +183,7 @@ fn link_segs(chart: &SkyChart, tops: &[f32], d: f32) -> Vec<Seg> {
             pt(x_of(star.step.ms), row_y(top, star.row))
         };
         for turn in &band.turns {
-            let (width, color) = turn_line(turn.live);
+            let (width, color) = turn_line(theme, turn.live);
             out.extend(
                 turn.stars
                     .windows(2)
@@ -184,7 +199,7 @@ fn link_segs(chart: &SkyChart, tops: &[f32], d: f32) -> Vec<Seg> {
                 x_of(band.stars[first].step.ms),
                 row_y(top, RowKind::Sub(lane_idx)),
             );
-            let (_, color) = turn_line(spawn_turn_live(band, spawn_ms));
+            let (_, color) = turn_line(theme, spawn_turn_live(band, spawn_ms));
             out.push(dashed(seg(from, to, 1.0, color)));
         }
     }
@@ -192,7 +207,7 @@ fn link_segs(chart: &SkyChart, tops: &[f32], d: f32) -> Vec<Seg> {
 }
 
 /// The `//` mark centered in each break, at the top of the plot.
-fn break_segs(chart: &SkyChart, d: f32) -> Vec<Seg> {
+fn break_segs(theme: &ThemePalette, chart: &SkyChart, d: f32) -> Vec<Seg> {
     chart
         .scale
         .breaks(d)
@@ -202,20 +217,25 @@ fn break_segs(chart: &SkyChart, d: f32) -> Vec<Seg> {
             [-BREAK_SLASH_W, 0.0].map(|dx| {
                 let from = pt(center + dx, BREAK_H + 2.0);
                 let to = pt(center + dx + BREAK_SLASH_W, 2.0);
-                seg(from, to, 1.2, TEXT_MUTED)
+                seg(from, to, 1.2, theme.text_secondary)
             })
         })
         .collect()
 }
 
 /// Every line of the chart, in paint order.
-pub(super) fn sky_segments(chart: &SkyChart, d: f32) -> Vec<Seg> {
+pub(super) fn sky_segments(theme: &ThemePalette, chart: &SkyChart, d: f32) -> Vec<Seg> {
     let tops = band_tops(chart);
     let height = plot_height(chart);
-    let mut out = grid_segs(chart, &tops, (d, height));
-    out.push(seg(pt(d, 0.0), pt(d, height), MERIDIAN_W, TEXT_DARK));
-    out.extend(link_segs(chart, &tops, d));
-    out.extend(break_segs(chart, d));
+    let mut out = grid_segs(theme, chart, &tops, (d, height));
+    out.push(seg(
+        pt(d, 0.0),
+        pt(d, height),
+        MERIDIAN_W,
+        theme.text_primary,
+    ));
+    out.extend(link_segs(theme, chart, &tops, d));
+    out.extend(break_segs(theme, chart, d));
     out
 }
 
@@ -249,7 +269,9 @@ mod tests {
     use crate::atlas_model::StepRef;
     use crate::atlas_model::sky::{RowKind, SkyBand, SkyChart, Star, StarKind, SubLane, Turn};
     use crate::atlas_model::time_scale::TimeScale;
-    use crate::ui::tooltip::{STATUS_WORKING, TEXT_DIM};
+    use crate::ui::theme::ThemePalette;
+
+    const THEME: &ThemePalette = &ThemePalette::dark();
 
     fn key(agent: &str) -> AgentKey {
         AgentKey {
@@ -314,7 +336,7 @@ mod tests {
 
     fn spawn_link(chart: &SkyChart) -> Seg {
         let tops = super::band_tops(chart);
-        *link_segs(chart, &tops, 400.0)
+        *link_segs(THEME, chart, &tops, 400.0)
             .iter()
             .find(|s| s.dashed)
             .expect("spawn link")
@@ -322,7 +344,7 @@ mod tests {
 
     #[test]
     fn spawn_link_follows_the_parent_turns_line_color() {
-        assert_eq!(spawn_link(&chart(true)).color, STATUS_WORKING);
-        assert_eq!(spawn_link(&chart(false)).color, TEXT_DIM);
+        assert_eq!(spawn_link(&chart(true)).color, THEME.status_running.fg);
+        assert_eq!(spawn_link(&chart(false)).color, THEME.text_muted);
     }
 }

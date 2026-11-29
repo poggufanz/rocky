@@ -9,13 +9,10 @@ use crate::atlas_model::detail::{StepDetail, StepOutcome};
 use crate::card_detail_model::format_step_dur;
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
-use crate::ui::harness::{HarnessKind, harness_icon};
+use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::status_pill;
-use crate::ui::tooltip::{
-    BORDER_LIGHT, CARD_BG, CHIP_BG, CHIP_FG, CHIP_HIGH_BG, CHIP_HIGH_FG, CHIP_NEEDS_YOU_BG,
-    CHIP_NEEDS_YOU_FG, CHIP_WORKING_BG, CHIP_WORKING_FG, SURFACE_SUBTLE, TEXT_DARK, TEXT_MUTED,
-    TEXT_SUBTLE, TIMER_NEEDS_YOU, TIMER_WORKING, mono_font,
-};
+use crate::ui::theme::{StatusColors, ThemePalette};
+use crate::ui::tooltip::mono_font;
 use crate::view::{age_secs, short8};
 use rocky_proto::pipe::{Outcome, Status};
 
@@ -73,25 +70,25 @@ fn outcome_text(lang: UiLang, outcome: &StepOutcome, now_ms: u64) -> String {
     }
 }
 
-fn outcome_chip(lang: UiLang, outcome: &StepOutcome, now_ms: u64) -> Div {
-    let (bg, fg) = match outcome {
-        StepOutcome::Failed { .. } => (CHIP_HIGH_BG, CHIP_HIGH_FG),
-        StepOutcome::Running { .. } => (CHIP_WORKING_BG, CHIP_WORKING_FG),
-        StepOutcome::Waiting { .. } => (CHIP_NEEDS_YOU_BG, CHIP_NEEDS_YOU_FG),
-        StepOutcome::Done { .. } => (CHIP_BG, CHIP_FG),
+fn outcome_chip(theme: &ThemePalette, lang: UiLang, outcome: &StepOutcome, now_ms: u64) -> Div {
+    let StatusColors { bg, fg } = match outcome {
+        StepOutcome::Failed { .. } => theme.status_failed,
+        StepOutcome::Running { .. } => theme.status_running,
+        StepOutcome::Waiting { .. } => theme.status_attention,
+        StepOutcome::Done { .. } => theme.status_done,
     };
     chip(outcome_text(lang, outcome, now_ms), bg, fg)
 }
 
-fn field_label(text: String) -> Div {
+fn field_label(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_SUBTLE))
+        .text_color(rgb(theme.text_secondary))
         .child(text)
 }
 
-fn small_button(id: &'static str, label: String) -> Stateful<Div> {
+fn small_button(theme: &ThemePalette, id: &'static str, label: String) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
         .flex_shrink_0()
@@ -100,16 +97,17 @@ fn small_button(id: &'static str, label: String) -> Stateful<Div> {
         .px(px(9.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgb(BORDER_LIGHT))
-        .bg(rgb(CARD_BG))
+        .border_color(rgb(theme.border_strong))
+        .bg(rgb(theme.bg_surface))
         .cursor_pointer()
         .text_size(px(12.0))
-        .text_color(rgb(TEXT_DARK))
-        .hover(|s| s.bg(rgb(SURFACE_SUBTLE)))
+        .text_color(rgb(theme.text_primary))
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .child(label)
 }
 
 fn step_column<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     d: &StepDetail,
     now_ms: u64,
@@ -117,13 +115,16 @@ fn step_column<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     let button = |id: &'static str, label: String, action: AtlasAction, cx: &mut Context<T>| {
-        small_button(id, label).on_click(cx.listener(move |this, _, window, cx| {
+        small_button(theme, id, label).on_click(cx.listener(move |this, _, window, cx| {
             on(this, action.clone(), window, cx);
         }))
     };
     let controls = div()
         .flex()
+        .flex_wrap()
         .items_center()
+        .min_w_0()
+        .max_w_full()
         .gap(px(6.0))
         .child(button(
             "atlas-step-prev",
@@ -147,33 +148,34 @@ fn step_column<T: 'static>(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .flex_1()
-        .min_w(px(0.0))
-        .child(field_label(atlas_text(
-            lang,
-            &AtlasMsg::SelectedStep { n: d.n, of: d.of },
-        )))
+        .min_w_0()
+        .overflow_hidden()
+        .child(field_label(
+            theme,
+            atlas_text(lang, &AtlasMsg::SelectedStep { n: d.n, of: d.of }),
+        ))
         .child(
             div()
+                .min_w_0()
                 .truncate()
-                .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(d.text.clone()),
         )
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(outcome_chip(lang, &d.outcome, now_ms))
+                .child(outcome_chip(theme, lang, &d.outcome, now_ms))
                 .child(controls),
         )
 }
 
-fn session_row(d: &StepDetail) -> Div {
+fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
     let kind = HarnessKind::from_id(d.harness.as_deref());
     let tail = match &d.branch {
         Some(branch) => format!("@ {branch} {}", short8(&d.session_id)),
@@ -183,61 +185,58 @@ fn session_row(d: &StepDetail) -> Div {
         .flex()
         .items_center()
         .gap(px(6.0))
-        .min_w(px(0.0))
-        .child(harness_icon(&kind, px(HARNESS_ICON)))
+        .min_w_0()
+        .overflow_hidden()
+        .child(harness_icon_with_theme(theme, &kind, px(HARNESS_ICON)))
         .child(
             div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
                 .text_size(px(12.5))
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
         .child(
             div()
+                .min_w_0()
                 .truncate()
-                .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(11.5))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(tail),
         )
 }
 
-fn mono_value(text: String) -> Div {
+fn mono_value(theme: &ThemePalette, text: String) -> Div {
     div()
-        .whitespace_nowrap()
+        .truncate()
         .font_family(mono_font())
         .text_size(px(12.5))
-        .text_color(rgb(TEXT_DARK))
+        .text_color(rgb(theme.text_primary))
         .child(text)
 }
 
-fn when_column(lang: UiLang, d: &StepDetail) -> Div {
+fn when_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .flex_1()
-        .min_w(px(0.0))
-        .child(field_label(atlas_text(lang, &AtlasMsg::RanAt)))
-        .child(mono_value(local_hhmmss(d.step.ms)))
-        .child(field_label(atlas_text(lang, &AtlasMsg::Session)))
-        .child(session_row(d))
+        .min_w_0()
+        .overflow_hidden()
+        .child(field_label(theme, atlas_text(lang, &AtlasMsg::RanAt)))
+        .child(mono_value(theme, local_hhmmss(d.step.ms)))
+        .child(field_label(theme, atlas_text(lang, &AtlasMsg::Session)))
+        .child(session_row(theme, d))
 }
 
-fn turn_column(lang: UiLang, d: &StepDetail, now_ms: u64) -> Div {
-    let timer_color = if d.status == Status::NeedsYou {
-        TIMER_NEEDS_YOU
-    } else {
-        TIMER_WORKING
-    };
+fn turn_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail, now_ms: u64) -> Div {
     let mut row = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .child(mono_value(local_hhmm(d.turn_start_ms)))
-        .child(status_pill(lang, d.status));
+        .child(mono_value(theme, local_hhmm(d.turn_start_ms)))
+        .child(status_pill(theme, lang, d.status));
     if matches!(d.status, Status::Working | Status::NeedsYou) {
         let secs = age_secs(now_ms, d.turn_start_ms);
         row = row.child(
@@ -245,7 +244,7 @@ fn turn_column(lang: UiLang, d: &StepDetail, now_ms: u64) -> Div {
                 .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(11.5))
-                .text_color(rgb(timer_color))
+                .text_color(rgb(theme.timer_color(d.status)))
                 .child(tr(lang, &Msg::Age { secs })),
         );
     }
@@ -253,15 +252,16 @@ fn turn_column(lang: UiLang, d: &StepDetail, now_ms: u64) -> Div {
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .flex_1()
-        .min_w(px(0.0))
-        .child(field_label(atlas_text(lang, &AtlasMsg::Turn)))
+        .min_w_0()
+        .overflow_hidden()
+        .child(field_label(theme, atlas_text(lang, &AtlasMsg::Turn)))
         .child(row)
 }
 
 /// The selected step: what it was, how it ended, and where it ran. Three
 /// columns, or one when `narrow`. `None` shows a hint to click a star.
 pub fn detail_card<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     detail: Option<&StepDetail>,
     now_ms: u64,
@@ -270,28 +270,34 @@ pub fn detail_card<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     let Some(d) = detail else {
-        return card_shell().child(
+        return card_shell(theme).child(
             div()
                 .text_size(px(12.5))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(atlas_text(lang, &AtlasMsg::ClickStar)),
         );
     };
-    let mut columns = div().flex().gap(px(16.0));
+    let mut columns = div().flex().w_full().min_w_0().gap(px(16.0));
     columns = if narrow {
         columns.flex_col()
     } else {
         columns.items_start()
     };
-    card_shell().child(
-        columns
-            .child(step_column(lang, d, now_ms, cx, on))
-            .child(when_column(lang, d))
-            .child(turn_column(lang, d, now_ms)),
+    let fields = [
+        step_column(theme, lang, d, now_ms, cx, on),
+        when_column(theme, lang, d),
+        turn_column(theme, lang, d, now_ms),
+    ];
+    card_shell(theme).child(
+        columns.children(
+            fields
+                .into_iter()
+                .map(|field| field.when(!narrow, |field| field.flex_1())),
+        ),
     )
 }
 
-fn hint(keys: &'static str, label: String) -> Div {
+fn hint(theme: &ThemePalette, keys: &'static str, label: String) -> Div {
     div()
         .flex()
         .items_center()
@@ -301,14 +307,14 @@ fn hint(keys: &'static str, label: String) -> Div {
             div()
                 .font_family(mono_font())
                 .text_size(px(11.0))
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(keys),
         )
         .child(label)
 }
 
 /// The bottom bar: newest event time of the project and the key hints.
-pub fn status_bar(lang: UiLang, last_event_ms: Option<u64>) -> Div {
+pub fn status_bar(theme: &ThemePalette, lang: UiLang, last_event_ms: Option<u64>) -> Div {
     let mut bar = div()
         .flex()
         .items_center()
@@ -316,7 +322,7 @@ pub fn status_bar(lang: UiLang, last_event_ms: Option<u64>) -> Div {
         .px(px(12.0))
         .py(px(6.0))
         .text_size(px(11.5))
-        .text_color(rgb(TEXT_MUTED));
+        .text_color(rgb(theme.text_secondary));
     if let Some(ms) = last_event_ms {
         bar = bar.child(div().flex_grow().truncate().child(atlas_text(
             lang,
@@ -327,9 +333,9 @@ pub fn status_bar(lang: UiLang, last_event_ms: Option<u64>) -> Div {
     } else {
         bar = bar.child(div().flex_grow());
     }
-    bar.child(hint("j k", atlas_text(lang, &AtlasMsg::KeyStep)))
-        .child(hint("1 2", atlas_text(lang, &AtlasMsg::KeyLayout)))
-        .child(hint("/", atlas_text(lang, &AtlasMsg::KeyFind)))
+    bar.child(hint(theme, "j k", atlas_text(lang, &AtlasMsg::KeyStep)))
+        .child(hint(theme, "1 2", atlas_text(lang, &AtlasMsg::KeyLayout)))
+        .child(hint(theme, "/", atlas_text(lang, &AtlasMsg::KeyFind)))
 }
 
 #[cfg(test)]

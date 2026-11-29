@@ -34,6 +34,7 @@ pub mod toast;
 pub mod translate_model;
 pub mod ui;
 pub mod view;
+mod workspace_model;
 
 #[cfg(windows)]
 pub mod winreg;

@@ -3,6 +3,7 @@ use rocky_proto::settings::Settings;
 use rocky_proto::translate::{TranslatePair, TranslateStatus};
 
 use super::*;
+use crate::cards_model::CardsModel;
 use crate::requests::RequestKind;
 
 fn test_controller() -> (Controller, Receiver<ClientMsg>) {
@@ -92,6 +93,189 @@ fn working_snapshot(agents: Vec<AgentStatus>) -> ServerMsg {
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
     }
+}
+
+#[test]
+fn final_review_selected_child_timeline_is_requested_and_retained() {
+    use crate::atlas_model::{ProjectId, SkyWindow};
+    let (mut ctl, rx) = test_controller();
+    let primary = test_agent("session", Status::Working, 900);
+    let child = test_agent_with_id("session", "child", Status::Working, 950);
+    let key = child.key.clone();
+    apply_at(
+        &mut ctl,
+        working_snapshot(vec![primary.clone(), child]),
+        1_000,
+    );
+    assert_eq!(drain_timelines(&rx), vec![primary.key]);
+    assert!(ctl.model.timeline(&key).is_none());
+
+    ctl.set_inspected_timeline(Some(key.clone()), 1_050);
+    assert_eq!(drain_timelines(&rx), vec![key.clone()]);
+    assert!(ctl.model.timeline(&key).is_none());
+    apply_at(
+        &mut ctl,
+        ServerMsg::Timeline {
+            id: 2,
+            key: key.clone(),
+            entries: vec![],
+        },
+        1_100,
+    );
+    assert_eq!(ctl.model.timeline(&key), Some([].as_slice()));
+    let step = tool_step(1_125);
+    apply_at(
+        &mut ctl,
+        ServerMsg::Timeline {
+            id: 3,
+            key: key.clone(),
+            entries: vec![step.clone()],
+        },
+        1_150,
+    );
+    ctl.sync_atlas_timelines(
+        &ProjectId("/other".into()),
+        Some(SkyWindow::Min10),
+        1_175,
+        None,
+    );
+    assert_eq!(ctl.model.timeline(&key), Some([step].as_slice()));
+    assert!(drain_timelines(&rx).is_empty());
+
+    ctl.set_inspected_timeline(None, 1_200);
+    assert!(ctl.model.timeline(&key).is_none());
+}
+
+#[test]
+fn final_review_child_only_session_has_a_live_timeline_tab() {
+    use crate::atlas_model::AtlasState;
+    use crate::flow_model::{session_tabs, workspace_projects};
+    let (mut ctl, _) = test_controller();
+    let child = test_agent_with_id("child-session", "child", Status::Working, 950);
+    let key = child.key.clone();
+    ctl.model.apply(working_snapshot(vec![child]));
+    ctl.model.apply(ServerMsg::Timeline {
+        id: 1,
+        key: key.clone(),
+        entries: vec![tool_step(940)],
+    });
+    let projects = workspace_projects(
+        &[],
+        &ctl.model,
+        &SessionLinger::default(),
+        1_000,
+        UiLang::En,
+    );
+    let [project] = projects.as_slice() else {
+        panic!("expected the child's live project");
+    };
+    let tabs = session_tabs(&project.sessions, None, 1_000);
+    let selected = tabs.selected.expect("child-only session has a live tab");
+    assert_eq!(selected.id, "child-session");
+    assert_eq!(selected.status, Status::Working);
+    assert_eq!(selected.last_step_ms, Some(940));
+    let state = AtlasState {
+        session: Some((project.id.clone(), selected.id.clone())),
+        ..AtlasState::default()
+    };
+    assert_eq!(
+        atlas_wiring::resolve_detail(&state, &ctl.model, None)
+            .unwrap()
+            .step,
+        step_at(&key, 940)
+    );
+    let turn = (key.clone(), 940);
+    let raw_project = crate::atlas_model::project_id(&ctl.model.agents()[&key].repo);
+    assert!(crate::atlas_model::constellation::turn_exists(
+        &ctl.model,
+        &raw_project,
+        &turn
+    ));
+    let chart = crate::atlas_model::constellation::constellation_for_turn(
+        &ctl.model,
+        &CardsModel::new(),
+        &turn,
+        None,
+        UiLang::En,
+    )
+    .unwrap();
+    assert_eq!(chart.stars[0].step, step_at(&key, 940));
+    assert!(chart.subs.is_empty());
+}
+
+#[test]
+fn residual_review_sky_plots_a_child_only_sessions_step_once() {
+    use crate::atlas_model::SkyWindow;
+    use crate::atlas_model::sky::sky_chart_from;
+    use crate::atlas_model::test_support::model_with;
+    use crate::flow_model::session_agent;
+
+    let child = test_agent_with_id("child-session", "child", Status::Working, 950);
+    let key = child.key.clone();
+    let project = crate::cards_model::workspace_project(&child);
+    let model = model_with(vec![child], vec![(key.clone(), vec![tool_step(940)])], true);
+    let agent = session_agent(&model, &project, &key.session_id).unwrap();
+    let chart = sky_chart_from(
+        &model,
+        &CardsModel::new(),
+        [agent],
+        SkyWindow::Min10,
+        1_000,
+        UiLang::En,
+    );
+    let band = &chart.bands[0];
+    assert_eq!(band.stars.len(), 1);
+    assert_eq!(band.stars[0].step, step_at(&key, 940));
+    assert!(band.subs.is_empty());
+}
+
+#[test]
+fn residual_review_working_child_supplies_the_session_tab_and_timeline() {
+    use crate::atlas_model::AtlasState;
+    use crate::flow_model::{session_tabs, workspace_projects};
+
+    let (mut ctl, rx) = test_controller();
+    let idle = test_agent_with_id("child-session", "a-idle", Status::Idle, 980);
+    let older = test_agent_with_id("child-session", "b-older", Status::Working, 900);
+    let working = test_agent_with_id("child-session", "c-working", Status::Working, 950);
+    let tied = test_agent_with_id("child-session", "d-tied", Status::NeedsYou, 950);
+    let key = working.key.clone();
+    apply_at(
+        &mut ctl,
+        working_snapshot(vec![idle, older, working, tied]),
+        1_000,
+    );
+    ctl.model.apply(ServerMsg::Timeline {
+        id: 1,
+        key: key.clone(),
+        entries: vec![tool_step(940)],
+    });
+    let projects = workspace_projects(
+        &[],
+        &ctl.model,
+        &SessionLinger::default(),
+        1_000,
+        UiLang::En,
+    );
+    let project = &projects[0];
+    let tabs = session_tabs(&project.sessions, None, 1_000);
+    let [session] = project.sessions.as_slice() else {
+        panic!("expected one tab for the session");
+    };
+    assert_eq!(session.status, Status::Working);
+    assert_eq!(session.last_step_ms, Some(940));
+    assert_eq!(drain_timelines(&rx), vec![key.clone()]);
+    let selected = tabs.selected.unwrap();
+    let state = AtlasState {
+        session: Some((project.id.clone(), selected.id.clone())),
+        ..AtlasState::default()
+    };
+    assert_eq!(
+        atlas_wiring::resolve_detail(&state, &ctl.model, None)
+            .unwrap()
+            .step,
+        step_at(&key, 940)
+    );
 }
 
 fn upsert(agent: AgentStatus) -> ServerMsg {
@@ -245,7 +429,7 @@ fn constellation_asks_for_the_timeline_of_a_session_idle_past_the_sky_window() {
             layout,
             ..AtlasState::default()
         };
-        ctl.sync_atlas_timelines(&atlas_project(), state.wanted_window(), now);
+        ctl.sync_atlas_timelines(&atlas_project(), state.wanted_window(), now, None);
         asked.push(drain_timelines(&rx));
     }
     assert!(asked[0].is_empty(), "the Sky chart does not draw it");
@@ -330,6 +514,30 @@ fn atlas_step_by_moves_inside_the_turn() {
 }
 
 #[test]
+fn atlas_shortcuts_are_blocked_only_by_the_inspector_overlay() {
+    use crate::atlas_model::AtlasLayout;
+    use crate::ui::atlas::AtlasAction;
+
+    let mut workspace = WorkspaceState::default();
+    workspace.set_inspector_open(true);
+    for (key, action) in [
+        ("1", AtlasAction::SetLayout(AtlasLayout::Sky)),
+        ("2", AtlasAction::SetLayout(AtlasLayout::Constellation)),
+        ("j", AtlasAction::StepBy(true)),
+        ("k", AtlasAction::StepBy(false)),
+    ] {
+        let overlay = workspace.inspector_placement(1019.0, View::Agents);
+        let side = workspace.inspector_placement(1020.0, View::Agents);
+        assert_eq!(atlas_wiring::atlas_key_action(key, overlay), None, "{key}");
+        assert_eq!(
+            atlas_wiring::atlas_key_action(key, side),
+            Some(action.clone())
+        );
+        assert_eq!(atlas_wiring::atlas_key_action(key, None), Some(action));
+    }
+}
+
+#[test]
 fn atlas_sync_requests_idle_session_timelines_once() {
     use crate::atlas_model::SkyWindow;
     let (mut ctl, rx) = test_controller();
@@ -349,10 +557,10 @@ fn atlas_sync_requests_idle_session_timelines_once() {
     );
     drain_timelines(&rx);
 
-    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000);
+    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000, None);
     assert_eq!(drain_timelines(&rx), vec![key]);
 
-    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_500);
+    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_500, None);
     assert!(drain_timelines(&rx).is_empty());
 }
 
@@ -373,7 +581,7 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
     };
     ctl.outbox = None;
     ctl.model.apply(snapshot.clone());
-    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000);
+    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000, None);
     assert!(drain_timelines(&rx).is_empty());
 
     ctl.outbox = Some(late_tx);
@@ -387,19 +595,22 @@ fn sky_plot_fits_the_card_in_a_narrow_window() {
     use crate::ui::atlas::sky_view::{BAND_LABEL_W, plot_width};
     // A 455 px window is narrow: no sidebar column, 12 px page padding, 14 px
     // card padding and a 1 px border on each side.
-    let avail = atlas_wiring::sky_avail_width(455.0, true);
+    let avail = atlas_wiring::sky_avail_width(render::workspace_content_width(455.0, true, false));
     assert_eq!(avail, 455.0 - 24.0 - 30.0);
     assert!(plot_width(avail) + BAND_LABEL_W <= avail);
 }
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: the sidebar takes 224 + 24 px; the column caps at 1200.
+    // Wide: the sidebar takes 240 px, with a 380 px inspector beside the center column.
     assert_eq!(
-        atlas_wiring::sky_avail_width(1400.0, false),
-        1400.0 - 248.0 - 24.0 - 30.0
+        atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
+        1400.0 - 240.0 - 380.0 - 24.0 - 30.0
     );
-    assert_eq!(atlas_wiring::sky_avail_width(2400.0, false), 1200.0 - 30.0);
+    assert_eq!(
+        atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),
+        1200.0 - 30.0
+    );
 }
 
 fn turn_start_entry(ms: u64) -> TimelineEntry {

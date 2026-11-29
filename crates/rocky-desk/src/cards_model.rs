@@ -4,21 +4,66 @@ use std::collections::{HashMap, HashSet};
 
 use rocky_proto::cards::Card;
 use rocky_proto::paths::canonical_path;
-use rocky_proto::pipe::ClientMsg;
+use rocky_proto::pipe::{ClientMsg, ServerMsg, Status};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
 use crate::atlas_model::ProjectId;
 use crate::i18n::{CardMsg, UiLang};
 pub(crate) use rows::{
-    block_kind, block_status, cut_to_limit, first_non_empty_line, format_symbol, last_path_segment,
-    prompt_display, repo_name, sanitize_single_line, status_chip,
+    block_kind, block_status, cut_to_limit, format_symbol, last_path_segment, prompt_display,
+    prompt_title, repo_name, sanitize_single_line, status_chip,
 };
 use rows::{build_card_row, card_matches_query, card_sort_key};
 
+mod activity;
 mod rows;
+pub(crate) use activity::{ActivityGroups, card_project, harness_for, workspace_project};
+pub use activity::{ActivityId, ActivityRow, ActivitySummary};
 
 /// Number of cards requested per page from the daemon.
 pub const PAGE_LIMIT: u32 = 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Running,
+    NeedsYou,
+    Done,
+}
+
+impl StatusFilter {
+    pub const GROUPS: [Self; 3] = [Self::Running, Self::NeedsYou, Self::Done];
+    pub const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsYou, Self::Done];
+
+    pub fn matches(self, status: Status) -> bool {
+        self == Self::All || self == Self::group(status)
+    }
+
+    pub fn group(status: Status) -> Self {
+        match status {
+            Status::Working => Self::Running,
+            Status::NeedsYou => Self::NeedsYou,
+            _ => Self::Done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorPlacement {
+    Side,
+    Overlay,
+}
+
+impl InspectorPlacement {
+    pub fn for_window(width: f32, full_diff: bool) -> Self {
+        if width >= 1020.0 && !full_diff {
+            Self::Side
+        } else {
+            Self::Overlay
+        }
+    }
+}
 
 /// Separate text and command parts for a Bash group row so the command renders in monospace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,12 +127,12 @@ pub struct CardRow {
     pub files_more: usize,
 }
 
-/// One changed file in the compact Done list: name, how many edits, and
-/// whether any of them is important or matches the search.
+/// One changed file in Activity with the evidence from its displayed edit blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChip {
     pub name: String,
     pub edits: u32,
+    pub command_edit: bool,
     pub high: bool,
     pub matched: bool,
     /// Full path first, then the labels and words of its edits.
@@ -107,6 +152,61 @@ pub struct CardsModel {
     requested: bool,
     target: Option<QuoteLang>,
     translations: HashMap<String, HashMap<String, QuoteTranslation>>,
+}
+
+/// The unfiltered inventory and the temporary Activity search page have their own cursors.
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceCards {
+    pub history: CardsModel,
+    pub search: Option<CardsModel>,
+}
+
+impl WorkspaceCards {
+    pub(crate) fn activity_list(&self) -> &CardsModel {
+        self.search.as_ref().unwrap_or(&self.history)
+    }
+
+    pub(crate) fn search(
+        &mut self,
+        query: String,
+        target: Option<QuoteLang>,
+        id: u64,
+    ) -> Option<ClientMsg> {
+        if query.is_empty() {
+            self.search = None;
+            return None;
+        }
+        let mut list = CardsModel {
+            query,
+            target,
+            ..CardsModel::default()
+        };
+        let request = list.request_first_page(id);
+        self.search = Some(list);
+        Some(request)
+    }
+
+    pub(crate) fn listing_for(&mut self, msg: &ServerMsg) -> &mut CardsModel {
+        if let Some(search) = self.search.as_mut() {
+            match msg {
+                ServerMsg::Cards { id, .. } | ServerMsg::Ack { id, .. }
+                    if search.pending_id == Some(*id) =>
+                {
+                    return search;
+                }
+                ServerMsg::Card { item } => search.on_push(item.clone()),
+                _ => {}
+            }
+        }
+        &mut self.history
+    }
+
+    pub(crate) fn request_more(&mut self, flow: bool, id: u64) -> Option<ClientMsg> {
+        if !flow && let Some(search) = self.search.as_mut() {
+            return search.request_more(id);
+        }
+        self.history.request_more(id)
+    }
 }
 
 impl CardsModel {
@@ -209,16 +309,16 @@ impl CardsModel {
         true
     }
 
-    /// Applies a `ServerMsg::Cards` reply if its `id` matches the latest pending request.
+    /// Applies a matching list reply and returns whether it was accepted.
     pub fn on_cards(
         &mut self,
         id: u64,
         items: Vec<Card>,
         next: Option<String>,
         translations: Vec<QuoteTranslation>,
-    ) {
+    ) -> bool {
         if self.pending_id != Some(id) {
-            return;
+            return false;
         }
         self.pending_id = None;
         self.loading = false;
@@ -274,6 +374,7 @@ impl CardsModel {
         for pushed in pending_pushes {
             self.apply_push(pushed);
         }
+        true
     }
 
     /// Applies a pushed card: updates a known card in place on higher `rev`, or inserts matching new cards.

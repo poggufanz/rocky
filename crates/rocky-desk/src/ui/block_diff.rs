@@ -8,13 +8,15 @@ use crate::card_detail_model::{BlockView, DetailModel, DetailState, DiffModel, D
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
+use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{
-    BORDER_SUBTLE, DiffLineTone, LINK, ROW_HOVER_BG, TEXT_DIM, TEXT_MUTED, back_button,
-    card_container, card_header, code_block_container, diff_code_line, path_symbol_text,
+    DiffLineTone, back_button, card_container, card_header, code_block_container, diff_code_line,
+    path_symbol_text,
 };
 
 /// Renders the paged unified diff view inside a change card shell.
 pub fn block_diff_view<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
@@ -27,6 +29,7 @@ pub fn block_diff_view<T: 'static>(
     let mut out = div().flex().flex_col().gap_2();
 
     out = out.child(back_button(
+        theme,
         "diff-back",
         card_text(lang, &CardMsg::BackDone),
         move |this, window, cx| on_action(this, CardAction::BackFromDiff, window, cx),
@@ -37,7 +40,7 @@ pub fn block_diff_view<T: 'static>(
         None | Some(DiffState::Loading) => {
             let loading = div()
                 .text_sm()
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::Loading));
             out = out.child(motion::pulse(
                 loading,
@@ -48,7 +51,7 @@ pub fn block_diff_view<T: 'static>(
             out = out.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(card_text(lang, &CardMsg::DiffNotStored)),
             );
         }
@@ -56,13 +59,13 @@ pub fn block_diff_view<T: 'static>(
             out = out.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(card_text(lang, &CardMsg::CardNotFound)),
             );
         }
         Some(DiffState::Page { lines, page, pages }) => {
             out = out.child(diff_card(
-                detail, diff, lines, *page, *pages, lang, cx, on_action,
+                theme, detail, diff, lines, *page, *pages, lang, cx, on_action,
             ));
         }
     }
@@ -75,6 +78,7 @@ pub fn block_diff_view<T: 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn diff_card<T: 'static>(
+    theme: &ThemePalette,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
     lines: &[DiffLine],
@@ -84,22 +88,22 @@ fn diff_card<T: 'static>(
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> Div {
-    let mut card = card_container();
+    let mut card = card_container(theme);
 
     let block = find_block(detail, diff);
     if let Some(block) = block {
         card = card.child(
             card_header()
-                .child(path_symbol_text(&block.path, block.symbol.as_deref()).max_w_full()),
+                .child(path_symbol_text(theme, &block.path, block.symbol.as_deref()).max_w_full()),
         );
     }
 
-    let mut code = code_block_container();
+    let mut code = code_block_container(theme);
     if block.is_some() {
-        code = code.border_t_1().border_color(rgb(BORDER_SUBTLE));
+        code = code.border_t_1().border_color(rgb(theme.border_subtle));
     }
     for line in lines {
-        code = code.child(diff_line_view(line));
+        code = code.child(diff_line_view(theme, line));
     }
     card = card.child(code);
 
@@ -109,10 +113,10 @@ fn diff_card<T: 'static>(
             .justify_end()
             .items_center()
             .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(theme.border_subtle))
             .py(px(8.0))
             .px(px(12.0))
-            .child(pager(page, pages, lang, cx, on_action)),
+            .child(pager(theme, page, pages, lang, cx, on_action)),
     )
 }
 
@@ -131,6 +135,7 @@ fn find_block<'a>(
 }
 
 fn pager<T: 'static>(
+    theme: &ThemePalette,
     page: u32,
     pages: u32,
     lang: UiLang,
@@ -148,6 +153,7 @@ fn pager<T: 'static>(
     );
 
     let prev = page_arrow(
+        theme,
         "diff-prev",
         "\u{2039}",
         can_prev,
@@ -156,6 +162,7 @@ fn pager<T: 'static>(
         on_action,
     );
     let next = page_arrow(
+        theme,
         "diff-next",
         "\u{203a}",
         can_next,
@@ -173,7 +180,7 @@ fn pager<T: 'static>(
         .child(
             div()
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .whitespace_nowrap()
                 .child(label),
         )
@@ -181,6 +188,7 @@ fn pager<T: 'static>(
 }
 
 fn page_arrow<T: 'static>(
+    theme: &ThemePalette,
     id: &'static str,
     symbol: &'static str,
     enabled: bool,
@@ -195,12 +203,16 @@ fn page_arrow<T: 'static>(
         .rounded(px(4.0))
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(if enabled { LINK } else { TEXT_DIM }))
+        .text_color(rgb(if enabled {
+            theme.accent
+        } else {
+            theme.text_muted
+        }))
         .child(symbol);
     if enabled {
         btn = btn
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_action(this, CardAction::DiffPage(target_page), window, cx);
             }));
@@ -208,11 +220,11 @@ fn page_arrow<T: 'static>(
     btn
 }
 
-fn diff_line_view(line: &DiffLine) -> Div {
+fn diff_line_view(theme: &ThemePalette, line: &DiffLine) -> Div {
     let tone = match line.kind {
         DiffLineKind::Added => DiffLineTone::Added,
         DiffLineKind::Removed => DiffLineTone::Removed,
         DiffLineKind::Context => DiffLineTone::Context,
     };
-    diff_code_line(tone, line.text.clone())
+    diff_code_line(theme, tone, line.text.clone())
 }

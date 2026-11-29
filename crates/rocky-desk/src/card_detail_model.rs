@@ -3,15 +3,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rocky_proto::cards::{Block, Card, CoverageState, FlowKind, FlowStep, Importance, Sequence};
+use rocky_proto::cards::{
+    Block, BlockVia, Card, CoverageState, FlowKind, FlowStep, Importance, Sequence,
+};
 use rocky_proto::pipe::{BlockSnippet, ClientMsg, RelatedAttempt, SnippetLine};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
 use crate::cards_model::{
-    block_kind, block_status, cut_to_limit, format_symbol, last_path_segment, prompt_display,
-    repo_name, sanitize_single_line, status_chip,
+    ActivitySummary, block_kind, block_status, cut_to_limit, format_symbol, last_path_segment,
+    prompt_display, prompt_title, repo_name, sanitize_single_line, status_chip,
 };
-use crate::i18n::{CardMsg, UiLang, card_text, label_chip};
+use crate::i18n::{CardMsg, UiLang, card_text, label_chip, workspace_text};
 
 mod diff;
 mod related;
@@ -27,7 +29,7 @@ const SEQUENCE_CMD_MAX_CHARS: usize = 80;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailState {
     Loading,
-    Ready(DetailView),
+    Ready(Box<DetailView>),
     NotFound,
 }
 
@@ -39,6 +41,8 @@ pub struct DetailModel {
     reopened: bool,
     state: DetailState,
     rev: Option<u32>,
+    refresh_rev: Option<u32>,
+    revision_pending: bool,
     related: Vec<RelatedAttempt>,
     related_early: Option<(u32, Vec<RelatedAttempt>)>,
     target: Option<QuoteLang>,
@@ -62,6 +66,8 @@ impl DetailModel {
             reopened: false,
             state: DetailState::Loading,
             rev: None,
+            refresh_rev: None,
+            revision_pending: false,
             related: Vec::new(),
             related_early: None,
             target,
@@ -76,6 +82,7 @@ impl DetailModel {
     /// Resets to `Loading`, re-requests the open card after reconnect with `target`, and marks `NotFound` to close the view.
     pub fn reopen(&mut self, id: u64, target: Option<QuoteLang>) -> ClientMsg {
         self.pending_id = Some(id);
+        self.revision_pending = false;
         self.reopened = true;
         self.state = DetailState::Loading;
         self.related.clear();
@@ -106,7 +113,7 @@ impl DetailModel {
         self.shown_original.clear();
         match target {
             None => {
-                if !matches!(self.state, DetailState::Loading) {
+                if !self.revision_pending && !matches!(self.state, DetailState::Loading) {
                     self.pending_id = None;
                 }
                 None
@@ -125,6 +132,42 @@ impl DetailModel {
     /// Pending request id awaiting a `CardDetail` or `Ack` reply.
     pub fn pending_id(&self) -> Option<u64> {
         self.pending_id
+    }
+
+    pub(crate) fn observe_revision(&mut self, card: &Card) -> bool {
+        if card.card_id == self.card_id && self.rev.is_none_or(|rev| card.rev > rev) {
+            self.refresh_rev = self.refresh_rev.max(Some(card.rev));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn revision(&self) -> Option<u32> {
+        self.rev
+    }
+
+    pub(crate) fn revision_is_stale(&self) -> bool {
+        self.revision_pending || self.refresh_rev > self.rev
+    }
+
+    /// Coalesce pushes arriving while a detail request is in flight.
+    pub(crate) fn refresh_revision(&mut self, next_id: impl FnOnce() -> u64) -> Option<ClientMsg> {
+        if self.pending_id.is_some() {
+            return None;
+        }
+        let rev = self.refresh_rev.take()?;
+        if self.rev.is_some_and(|loaded| loaded >= rev) {
+            return None;
+        }
+        let id = next_id();
+        self.pending_id = Some(id);
+        self.revision_pending = true;
+        self.reopened = false;
+        Some(ClientMsg::CardDetail {
+            id,
+            card_id: self.card_id.clone(),
+            translate_to: self.target,
+        })
     }
 
     /// True if a reconnect re-open ended with `DetailState::NotFound`.
@@ -155,8 +198,9 @@ impl DetailModel {
             self.related = items;
         }
         self.pending_id = None;
+        self.revision_pending = false;
         self.reopened = false;
-        self.state = DetailState::Ready(build_detail_view(&card, &snippets, lang));
+        self.state = DetailState::Ready(Box::new(build_detail_view(&card, &snippets, lang)));
         if self.target.is_some() {
             for item in translations {
                 if Some(item.from.other()) == self.target {
@@ -256,6 +300,7 @@ impl DetailModel {
     /// Applies an `Ack` reply for the pending detail request; failures transition to `NotFound`.
     pub fn on_ack(&mut self, id: u64, ok: bool) {
         if handle_ack(&mut self.pending_id, id, ok) {
+            self.revision_pending = false;
             self.state = DetailState::NotFound;
         }
     }
@@ -285,15 +330,67 @@ pub struct QuoteDisplay {
 /// Rendered data for a loaded change card detail view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailView {
+    pub summary: ActivitySummary,
     pub prompt: String,
     pub prompt_is_notice: bool,
     pub meta: String,
     pub groups: Vec<QuoteGroup>,
+    omitted_edits: u32,
     pub sequence_line: Option<String>,
     pub timeline: Vec<Step>,
     pub timeline_more: Option<String>,
     pub coverage: String,
     pub outside: Option<String>,
+}
+
+impl DetailView {
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = &BlockView> {
+        self.groups.iter().flat_map(|group| &group.blocks)
+    }
+
+    fn file_count(&self) -> usize {
+        self.blocks()
+            .map(|block| block.path.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub(crate) fn file_count_text(&self, lang: UiLang) -> String {
+        let n = self.file_count();
+        let file = if n == 1 || lang == UiLang::Id {
+            "file"
+        } else {
+            "files"
+        };
+        let status = if self.omitted_edits == 0 {
+            workspace_text(lang, "edited", "diubah")
+        } else {
+            workspace_text(lang, "shown", "ditampilkan")
+        };
+        format!("{n} {file} {status}")
+    }
+
+    pub(crate) fn file_empty_text(&self, lang: UiLang) -> Option<String> {
+        self.groups
+            .is_empty()
+            .then(|| match (self.omitted_edits, lang) {
+                (0, _) => workspace_text(
+                    lang,
+                    "No file edits recorded",
+                    "Perubahan file tidak tercatat",
+                )
+                .into(),
+                (1, UiLang::En) => "1 recorded edit omitted".into(),
+                (n, UiLang::En) => format!("{n} recorded edits omitted"),
+                (n, UiLang::Id) => format!("{n} edit tercatat tidak ditampilkan"),
+            })
+    }
+
+    pub(crate) fn first_diff_seq(&self) -> Option<u32> {
+        self.blocks()
+            .find(|block| block.diffable)
+            .map(|block| block.seq)
+    }
 }
 
 /// Consecutive change blocks sharing one agent explanation quote (or missing quote).
@@ -337,6 +434,7 @@ pub enum CodeLine {
 pub struct Step {
     pub ok: bool,
     pub kind: FlowKind,
+    pub command_edit: bool,
     pub title: String,
     pub dur: String,
     pub exit: Option<String>,
@@ -360,19 +458,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
     let block_by_seq: HashMap<u32, &Block> = card.blocks.iter().map(|b| (b.seq, b)).collect();
 
     let groups = build_quote_groups(card, &snippet_by_seq, lang);
-    let timeline = card
-        .flow
-        .iter()
-        .take(MAX_TIMELINE_STEPS)
-        .map(|step| build_step(step, &card.root, &block_by_seq, lang))
-        .collect();
-    let overflow = card
-        .flow
-        .len()
-        .saturating_sub(MAX_TIMELINE_STEPS)
-        .saturating_add(card.flow_more as usize);
-    let timeline_more =
-        (overflow > 0).then(|| card_text(lang, &CardMsg::TimelineMoreSteps { n: overflow }));
+    let (timeline, timeline_more) = recorded_timeline(card, lang);
 
     let coverage = match card.coverage.state {
         CoverageState::Full => card_text(lang, &CardMsg::CoverageFull),
@@ -396,16 +482,31 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
     let sequence_line = build_sequence_line(card, &block_by_seq, lang);
 
     DetailView {
+        summary: ActivitySummary::card(card, prompt_title(&card.prompt, lang)),
         prompt,
         prompt_is_notice,
         meta: build_meta(card, lang),
         groups,
+        omitted_edits: card.more_count,
         sequence_line,
         timeline,
         timeline_more,
         coverage,
         outside,
     }
+}
+
+pub(crate) fn recorded_timeline(card: &Card, lang: UiLang) -> (Vec<Step>, Option<String>) {
+    let block_by_seq = card.blocks.iter().map(|b| (b.seq, b)).collect();
+    let steps = card
+        .flow
+        .iter()
+        .take(MAX_TIMELINE_STEPS)
+        .map(|step| build_step(step, &card.root, &block_by_seq, lang))
+        .collect();
+    let overflow = card.flow.len().saturating_sub(MAX_TIMELINE_STEPS) + card.flow_more as usize;
+    let more = (overflow > 0).then(|| card_text(lang, &CardMsg::TimelineMoreSteps { n: overflow }));
+    (steps, more)
 }
 
 fn build_sequence_line(
@@ -643,6 +744,17 @@ fn build_step(
     Step {
         ok: step.ok,
         kind: step.kind,
+        command_edit: step.kind == FlowKind::Cmd
+            && block_by_seq.values().any(|block| {
+                block.recorded
+                    && block.via == BlockVia::Bash
+                    && block.bash.as_ref().is_none_or(|bash| bash.candidates <= 1)
+                    && (step.seqs.contains(&block.seq)
+                        || step
+                            .tool_use_id
+                            .as_ref()
+                            .is_some_and(|id| !id.is_empty() && block.tool_use_ids.contains(id)))
+            }),
         title: build_step_title(step, block_by_seq),
         dur: format_step_dur(step.dur_ms),
         exit,

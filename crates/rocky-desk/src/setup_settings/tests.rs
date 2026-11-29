@@ -2,6 +2,149 @@ use super::*;
 use crate::i18n::SetupMsg;
 use rocky_proto::pipe::{TargetHealth, WorktreeEntry};
 
+#[test]
+fn final_review_connection_picker_covers_global_and_unassigned_notices() {
+    use crate::view::{Conn, Model};
+    use rocky_proto::pipe::Health;
+
+    let mut model = Model::new();
+    model.set_conn(Conn::Disconnected);
+    let warnings = model.warnings(&hhmm);
+    assert_eq!(
+        unassigned_connection_notices(&[], &warnings),
+        [Msg::ConnDisconnected]
+    );
+
+    let mut health = setup_with(vec![
+        live("codex", TargetState::Error, None),
+        live("", TargetState::Changed, None),
+    ]);
+    health.cli_found = true;
+    health.version_mismatch = true;
+    model.apply(ServerMsg::Health {
+        health: Health {
+            setup: health,
+            ..Health::default()
+        },
+    });
+    let warnings = model.warnings(&hhmm);
+    let rows = SetupSettings::default().connection_rows(&model.health().setup);
+    let unassigned = unassigned_connection_notices(&rows, &warnings);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].harness, "codex");
+    assert_eq!(
+        unassigned,
+        [
+            Msg::Setup(SetupMsg::NewVersion),
+            Msg::Setup(SetupMsg::Changed {
+                path: "C:/h/.json".into()
+            }),
+            Msg::ConnDisconnected,
+        ]
+    );
+    assert_eq!(unassigned.len() + rows[0].diagnostics.len(), warnings.len());
+}
+
+#[test]
+fn workspace_review_approval_routes_the_codex_trust_note() {
+    let mut setup = SetupSettings::default();
+    let trust = "Review and trust Rocky's command hooks through Codex /hooks before they run.";
+    setup.route(
+        RequestKind::Approve,
+        Outcome::Done {
+            ok: true,
+            error: None,
+            cleanup_errors: 0,
+            notes: vec![trust.into()],
+        },
+        "late",
+    );
+    assert_eq!(setup.harness_notes("codex"), [trust]);
+}
+
+#[test]
+fn workspace_review_harness_version_projection_names_the_daemon_limit() {
+    let rows = harness_rows(
+        &[
+            plan_target("codex", TargetState::Ok),
+            plan_target(SHELL_HARNESS, TargetState::Ok),
+        ],
+        &[],
+        &SetupHealth::default(),
+        &crate::clock::utc_hhmm,
+    );
+    let codex = rows.iter().find(|row| row.harness == "codex").unwrap();
+    assert_eq!(
+        codex.version_notice(UiLang::En),
+        Some("Not reported by daemon")
+    );
+    assert_eq!(
+        codex.version_notice(UiLang::Id),
+        Some("Tidak dilaporkan oleh daemon")
+    );
+    let shell = rows
+        .iter()
+        .find(|row| row.harness == SHELL_HARNESS)
+        .unwrap();
+    assert_eq!(shell.version_notice(UiLang::En), None);
+}
+
+#[test]
+fn workspace_picker_groups_live_harnesses_with_their_own_notes() {
+    let mut targets = (0..27)
+        .map(|n| live(&format!("harness-{n}"), TargetState::Ok, None))
+        .collect::<Vec<_>>();
+    targets[1].state = TargetState::Missing;
+    targets[2].state = TargetState::Error;
+    let error_path = targets[2].path.clone();
+    let health = setup_with(targets);
+    let off = ["harness-3".to_string()];
+    let rows = harness_rows(&[], &off, &health, &crate::clock::utc_hhmm);
+    assert_eq!(rows.len(), 27);
+    let get = |name| rows.iter().find(|row| row.harness == name).unwrap();
+    assert_eq!(get("harness-0").connection(), HarnessConnection::Connected);
+    assert_eq!(get("harness-1").connection(), HarnessConnection::Detected);
+    assert_eq!(
+        get("harness-2").connection(),
+        HarnessConnection::NeedsAttention
+    );
+    assert_eq!(get("harness-3").connection(), HarnessConnection::Off);
+    assert_eq!(get("harness-2").paths, std::slice::from_ref(&error_path));
+    assert_eq!(
+        get("harness-2").diagnostics,
+        [Msg::Setup(SetupMsg::RepairFailed {
+            path: error_path,
+            error: String::new()
+        })]
+    );
+    assert!(get("harness-0").diagnostics.is_empty());
+}
+
+#[test]
+fn workspace_setup_notes_follow_the_affected_harness() {
+    let mut setup = SetupSettings::default();
+    let trust = "Review and trust Rocky's command hooks through Codex /hooks before they run.";
+    let done = |notes: Vec<String>| Outcome::Done {
+        ok: true,
+        error: None,
+        cleanup_errors: 0,
+        notes,
+    };
+    setup.route(
+        RequestKind::HarnessOn("claude-code".into()),
+        done(vec![trust.into()]),
+        "late",
+    );
+    setup.route(
+        RequestKind::HarnessOff("claude-code".into()),
+        done(vec!["Claude config note.".into()]),
+        "late",
+    );
+    assert_eq!(setup.harness_notes("codex"), [trust]);
+    assert_eq!(setup.harness_notes("claude-code"), ["Claude config note."]);
+    assert!(setup.notes().is_empty());
+}
+
 fn plan_target(harness: &str, state: TargetState) -> SetupTarget {
     SetupTarget {
         harness: harness.into(),

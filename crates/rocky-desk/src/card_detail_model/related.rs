@@ -28,7 +28,9 @@ impl DetailModel {
                 self.related = items.to_vec();
                 true
             }
-            (DetailState::Loading, _) => {
+            (_, current)
+                if self.pending_id.is_some() && current.is_none_or(|loaded| rev >= loaded) =>
+            {
                 self.related_early = Some((rev, items.to_vec()));
                 false
             }

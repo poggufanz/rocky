@@ -7,12 +7,10 @@ use rocky_proto::pipe::{AgentKey, Status};
 use crate::atlas_model::projects::NeedsYouBar;
 use crate::atlas_model::{AtlasLayout, ProjectId, SkyWindow, StepRef};
 use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
-use crate::ui::harness::{HarnessKind, harness_icon};
+use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::{dot_el, status_pill};
-use crate::ui::tooltip::{
-    BORDER_LIGHT, BORDER_NEEDS_YOU, CARD_BG, CHIP_NEEDS_YOU_BG, CHIP_NEEDS_YOU_FG,
-    STATUS_NEEDS_YOU, SURFACE_SUBTLE, TEXT_DARK, TEXT_MUTED, TIMER_NEEDS_YOU, mono_font,
-};
+use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::mono_font;
 
 pub mod constellation_view;
 pub mod detail_view;
@@ -43,6 +41,7 @@ const BAR_ICON: f32 = 16.0;
 
 /// A full-width bar for an agent that waits on the user in another project.
 pub fn needs_you_bar<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     bar: &NeedsYouBar,
     cx: &mut Context<T>,
@@ -64,8 +63,8 @@ pub fn needs_you_bar<T: 'static>(
         .cursor_pointer()
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgb(CHIP_NEEDS_YOU_BG))
-        .text_color(rgb(CHIP_NEEDS_YOU_FG))
+        .bg(rgb(theme.status_attention.bg))
+        .text_color(rgb(theme.status_attention.fg))
         .hover(|s| s.opacity(0.85))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
@@ -95,17 +94,17 @@ pub fn needs_you_bar<T: 'static>(
                         .truncate()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(TEXT_DARK))
+                        .text_color(rgb(theme.text_primary))
                         .child(name),
                 )
-                .child(status_pill(lang, Status::NeedsYou))
+                .child(status_pill(theme, lang, Status::NeedsYou))
                 .child(
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .font_family(mono_font())
                         .text_size(px(11.5))
-                        .text_color(rgb(TIMER_NEEDS_YOU))
+                        .text_color(rgb(theme.status_attention.fg))
                         .child(tr(
                             lang,
                             &Msg::Age {
@@ -121,7 +120,7 @@ pub fn needs_you_bar<T: 'static>(
                 .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(action.clone()),
         );
     }
@@ -132,17 +131,18 @@ pub fn needs_you_bar<T: 'static>(
         .py(px(8.0))
         .px(px(12.0))
         .rounded(px(10.0))
-        .bg(rgb(CARD_BG))
+        .bg(rgb(theme.bg_surface))
         .border_1()
-        .border_color(rgb(BORDER_NEEDS_YOU))
-        .child(dot_el(STATUS_NEEDS_YOU))
-        .child(harness_icon(&kind, px(BAR_ICON)))
+        .border_color(rgb(theme.status_attention.fg))
+        .child(dot_el(theme.status_attention.fg))
+        .child(harness_icon_with_theme(theme, &kind, px(BAR_ICON)))
         .child(text)
         .child(open)
 }
 
 /// The project title with the Sky chart / Constellation switch.
 pub fn project_header<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     name: &str,
     layout: AtlasLayout,
@@ -150,7 +150,7 @@ pub fn project_header<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     let segment = |target: AtlasLayout, msg: AtlasMsg, key: &'static str, cx: &mut Context<T>| {
-        layout_segment(lang, layout == target, target, msg, key, cx, on)
+        layout_segment(theme, lang, layout == target, target, (msg, key), cx, on)
     };
     let switch = div()
         .flex()
@@ -158,7 +158,7 @@ pub fn project_header<T: 'static>(
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(rgb(SURFACE_SUBTLE))
+        .bg(rgb(theme.bg_sidebar))
         .child(segment(AtlasLayout::Sky, AtlasMsg::SkyChart, "1", cx))
         .child(segment(
             AtlasLayout::Constellation,
@@ -177,18 +177,18 @@ pub fn project_header<T: 'static>(
                 .truncate()
                 .text_size(px(22.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(name.to_string()),
         )
         .child(switch)
 }
 
 fn layout_segment<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     selected: bool,
     target: AtlasLayout,
-    msg: AtlasMsg,
-    key: &'static str,
+    (msg, key): (AtlasMsg, &'static str),
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Stateful<Div> {
@@ -208,20 +208,20 @@ fn layout_segment<T: 'static>(
             on(this, AtlasAction::SetLayout(target), window, cx);
         }));
     seg = if selected {
-        seg.bg(rgb(CARD_BG))
-            .border_color(rgb(BORDER_LIGHT))
-            .text_color(rgb(TEXT_DARK))
+        seg.bg(rgb(theme.bg_selected))
+            .border_color(rgb(theme.border_strong))
+            .text_color(rgb(theme.text_primary))
             .font_weight(FontWeight::SEMIBOLD)
     } else {
         seg.border_color(gpui::transparent_black())
-            .text_color(rgb(TEXT_MUTED))
-            .hover(|s| s.text_color(rgb(TEXT_DARK)))
+            .text_color(rgb(theme.text_secondary))
+            .hover(|s| s.text_color(rgb(theme.text_primary)))
     };
     seg.child(atlas_text(lang, &msg)).child(
         div()
             .font_family(mono_font())
             .text_size(px(10.5))
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(theme.text_secondary))
             .child(key),
     )
 }

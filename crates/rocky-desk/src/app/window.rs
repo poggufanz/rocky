@@ -17,7 +17,6 @@ use rocky_proto::pipe::{ClientMsg, CmdName, Status};
 
 use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, daemon_exe};
 use crate::autostart::RunOptions;
-use crate::cards_model::CardsModel;
 use crate::conn::{ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
 use crate::consent_view::ConsentModel;
@@ -229,19 +228,29 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 setup: SetupSettings::default(),
                 translate: TranslateFlow::default(),
                 last_target: None,
-                cards: CardsModel::new(),
+                cards: Default::default(),
+                linger: Default::default(),
                 card_detail: None,
+                live_detail: None,
                 block_diff: None,
-                notices_open: false,
                 search: SearchInput::default(),
                 search_debounce: Debounce::default(),
                 search_focus: cx.focus_handle(),
-                main_tab: Default::default(),
+                activity_scroll: Default::default(),
+                workspace_state: Default::default(),
+                flow_project: None,
+                activity_filter: Default::default(),
+                expanded_projects: Default::default(),
+                compact_projects_open: false,
+                earlier_open: false,
+                harness_modal: Default::default(),
+                last_clock_minute: super::now_ms() / 60_000,
+                theme_mode: Default::default(),
                 flow_hover: None,
                 atlas: Default::default(),
                 modal_focus: cx.focus_handle(),
                 // Ordered before every control (they use 0) and never a stop
-                // itself, so the first Tab lands on the first title bar tab.
+                // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
@@ -268,7 +277,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                         }),
                         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                             None,
-                            size(px(440.), px(560.)),
+                            size(px(1120.), px(720.)),
                             cx,
                         ))),
                         ..Default::default()
@@ -327,14 +336,12 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                     }
                 })
                 .build(cx);
-            #[cfg(windows)]
-            let tray = Some(tray.expect("build tray"));
-            #[cfg(not(windows))]
             let tray = match tray {
                 Ok(tray) => Some(tray),
                 Err(e) => {
-                    // A bus-less session has no tray; the rest of the desk works
-                    // without one (`self.tray = None` is handled everywhere).
+                    // A bus-less session or a stale Windows Explorer tray entry
+                    // after an unclean exit has no tray; the rest of the desk
+                    // works without one (`self.tray = None` is handled everywhere).
                     view.update(cx, |v, _| {
                         v.log.once("tray", &e);
                     });

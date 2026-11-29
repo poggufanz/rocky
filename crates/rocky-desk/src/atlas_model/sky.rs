@@ -3,9 +3,9 @@
 use super::constellation::step_label;
 use super::time_scale::TimeScale;
 use super::{ProjectId, SkyWindow, StepRef, project_id};
-use crate::cards_model::{CardsModel, first_non_empty_line, prompt_display, sanitize_single_line};
+use crate::cards_model::{CardsModel, prompt_title};
 use crate::i18n::UiLang;
-use crate::now_model::tool_label;
+use crate::now_model::{session_title, tool_label};
 use crate::view::{Model, action_target, short8};
 use rocky_proto::pipe::{AgentKey, AgentStatus, Outcome, Status, TimelineEntry, TimelineKind};
 
@@ -173,28 +173,26 @@ pub(crate) fn is_live_status(status: Status) -> bool {
     matches!(status, Status::Working | Status::NeedsYou)
 }
 
-fn one_line(text: &str, lang: UiLang) -> Option<String> {
-    let (display, _) = prompt_display(text, lang);
-    let clean = sanitize_single_line(first_non_empty_line(&display))
-        .trim()
-        .to_string();
-    (!clean.is_empty()).then_some(clean)
-}
-
-fn card_title(cards: &CardsModel, session_id: &str, start_ms: u64, lang: UiLang) -> Option<String> {
+fn card_title(
+    cards: &CardsModel,
+    agent: &AgentStatus,
+    start_ms: u64,
+    lang: UiLang,
+) -> Option<String> {
+    let project = crate::cards_model::workspace_project(agent);
     cards
         .items()
         .iter()
         .find(|c| {
-            c.session_id == session_id
+            c.session_id == agent.key.session_id
                 && c.agent_id.is_empty()
                 && c.started_ms.abs_diff(start_ms) <= TITLE_MATCH_MS
+                && crate::cards_model::card_project(c) == project
         })
-        .and_then(|c| one_line(&c.prompt, lang))
+        .map(|c| prompt_title(&c.prompt, lang))
 }
 
-/// Title of one turn: the live turn uses the agent's current prompt, a titled
-/// past turn looks up its prompt card, an untitled turn has none.
+/// The live turn uses the session title. A titled past turn looks up its prompt card.
 pub(crate) fn turn_title(
     agent: &AgentStatus,
     cards: &CardsModel,
@@ -204,9 +202,9 @@ pub(crate) fn turn_title(
     lang: UiLang,
 ) -> Option<String> {
     if is_live {
-        agent.prompt.as_ref().and_then(|p| one_line(&p.text, lang))
+        Some(session_title(agent, lang))
     } else if titled {
-        card_title(cards, &agent.key.session_id, start_ms, lang)
+        card_title(cards, agent, start_ms, lang)
     } else {
         None
     }
@@ -359,11 +357,11 @@ fn sub_lanes(
         return Vec::new();
     }
     let mut lanes = Vec::new();
-    for child in model
-        .agents()
-        .values()
-        .filter(|a| a.key.session_id == parent.key.session_id && !a.key.agent_id.is_empty())
-    {
+    for child in model.agents().values().filter(|a| {
+        a.key.session_id == parent.key.session_id
+            && !a.key.agent_id.is_empty()
+            && a.key != parent.key
+    }) {
         let entries = model.timeline(&child.key).unwrap_or(&[]);
         let steps: Vec<&TimelineEntry> = split_turns(entries)
             .into_iter()
@@ -467,7 +465,25 @@ pub fn sky_chart(
     now_ms: u64,
     lang: UiLang,
 ) -> SkyChart {
-    let bands: Vec<SkyBand> = band_agents(model, project)
+    sky_chart_from(
+        model,
+        cards,
+        band_agents(model, project),
+        window,
+        now_ms,
+        lang,
+    )
+}
+
+pub(crate) fn sky_chart_from<'a>(
+    model: &Model,
+    cards: &CardsModel,
+    agents: impl IntoIterator<Item = &'a AgentStatus>,
+    window: SkyWindow,
+    now_ms: u64,
+    lang: UiLang,
+) -> SkyChart {
+    let bands: Vec<SkyBand> = agents
         .into_iter()
         .map(|agent| {
             build_band(
