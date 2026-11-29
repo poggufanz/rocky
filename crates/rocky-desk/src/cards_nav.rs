@@ -7,9 +7,9 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::ProjectId;
 use crate::card_detail_model::{DetailModel, DetailState, DiffModel};
-use crate::cards_model::{ActivityId, CardsModel, WorkspaceCards, workspace_project};
+use crate::cards_model::{ActivityId, CardsModel, WorkspaceCards};
 use crate::i18n::UiLang;
-use crate::now_model::SessionLinger;
+use crate::now_model::LiveSelection;
 use crate::search_input::{Key, SearchInput};
 use crate::settings_view::View;
 
@@ -199,8 +199,10 @@ pub fn route_card_msg(
         }
         ServerMsg::Card { item } => {
             cards.on_push(item.clone());
-            if let Some(detail) = detail.as_mut() {
-                detail.observe_revision(item);
+            if detail.as_mut().is_some_and(|d| d.observe_revision(item)) && *view == View::BlockDiff
+            {
+                // The same sequence can point at a different block after a revision.
+                back_from_diff(view, diff);
             }
             true
         }
@@ -214,6 +216,9 @@ pub fn route_card_msg(
             if let Some(d) = detail.as_mut()
                 && d.pending_id() == Some(*id)
             {
+                if *view == View::BlockDiff && d.revision().is_some_and(|rev| rev != card.rev) {
+                    back_from_diff(view, diff);
+                }
                 d.on_detail(
                     *id,
                     card.clone(),
@@ -325,7 +330,8 @@ pub fn open_diff(
     seq: u32,
     id: u64,
 ) -> Option<ClientMsg> {
-    let card_id = detail?.card_id().to_string();
+    let detail = detail.filter(|d| !d.revision_is_stale())?;
+    let card_id = detail.card_id().to_string();
     let (m, msg) = DiffModel::open(card_id, seq, id);
     *diff = Some(m);
     *view = View::BlockDiff;
@@ -352,14 +358,11 @@ pub fn back_from_detail(
 /// Keeps the match even if a later message starts another turn on the same agent.
 pub(crate) fn remember_live_handoff(
     handoff: &mut Option<String>,
-    live: Option<&(ProjectId, AgentKey)>,
+    live: Option<&LiveSelection>,
     cards: &WorkspaceCards,
-    linger: &SessionLinger,
 ) {
     if handoff.is_none()
-        && let Some((project, key)) = live
-        && let Some(entry) = linger.retained_entry(key)
-        && workspace_project(&entry.agent) == *project
+        && let Some(entry) = live.and_then(LiveSelection::grace)
         && let Some(card) = cards.saved_turn(entry)
     {
         *handoff = Some(card.card_id.clone());
@@ -368,7 +371,7 @@ pub(crate) fn remember_live_handoff(
 
 /// Opens the same saved turn that replaces the selected live row in Activity.
 pub(crate) fn promote_live_detail(
-    live: &mut Option<(ProjectId, AgentKey)>,
+    live: &mut Option<LiveSelection>,
     detail: &mut Option<DetailModel>,
     handoff: Option<String>,
     target: Option<QuoteLang>,

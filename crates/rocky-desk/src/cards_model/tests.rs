@@ -1269,6 +1269,45 @@ fn mixed_single_or_important_chips_stay_on_rows() {
 }
 
 #[test]
+fn final_review_activity_chip_carries_recorded_command_attribution() {
+    let mut card = sample_card("c1", 1_000, Some(2_000));
+    let bash = Block {
+        via: BlockVia::Bash,
+        bash: Some(BashInfo {
+            cmd: "generate files".into(),
+            candidates: 2,
+        }),
+        ..sample_block(2, "src/mixed.rs", vec![])
+    };
+    card.blocks = vec![
+        sample_block(1, "src/mixed.rs", vec![]),
+        bash.clone(),
+        sample_block(3, "src/direct.rs", vec![]),
+        Block {
+            seq: 4,
+            path: "src/unrecorded.rs".into(),
+            recorded: false,
+            ..bash
+        },
+    ];
+    let mut model = CardsModel::new();
+    model.on_push(card);
+    let rows = model.rows(UiLang::En);
+    assert_eq!(
+        rows[0]
+            .files
+            .iter()
+            .map(|chip| (chip.name.as_str(), chip.command_edit))
+            .collect::<Vec<_>>(),
+        [
+            ("mixed.rs", true),
+            ("direct.rs", false),
+            ("unrecorded.rs", false)
+        ]
+    );
+}
+
+#[test]
 fn file_chips_merge_repeat_edits_and_cap_at_four() {
     let mut card = sample_card("c1", 1_000, Some(2_000));
     card.blocks = vec![

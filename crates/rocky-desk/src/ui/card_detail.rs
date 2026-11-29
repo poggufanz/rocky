@@ -95,6 +95,15 @@ fn ready_card<T: 'static>(
             theme, lang, idx, display, group, cx, on_action,
         ));
     }
+    if let Some(empty) = view.file_empty_text(lang) {
+        card = card.child(
+            div()
+                .px_3()
+                .text_xs()
+                .text_color(rgb(theme.text_secondary))
+                .child(empty),
+        );
+    }
 
     if view.sequence_line.is_some() || !view.timeline.is_empty() || view.timeline_more.is_some() {
         card = card.child(timeline_section(
@@ -377,7 +386,7 @@ pub(super) fn timeline_section(
     for (idx, step) in steps.iter().enumerate() {
         let has_line = idx < last_idx || more.is_some();
         section = section.child(motion::timeline_enter(
-            timeline_step_row(theme, step, has_line),
+            timeline_step_row(theme, lang, step, has_line),
             SharedString::from(format!("timeline-step:{card_id}:{idx}")),
             idx,
         ));
@@ -485,7 +494,7 @@ pub(super) fn related_section(
     )
 }
 
-fn timeline_step_row(theme: &ThemePalette, step: &Step, has_line_below: bool) -> Div {
+fn timeline_step_row(theme: &ThemePalette, lang: UiLang, step: &Step, has_line_below: bool) -> Div {
     let (mark, colors) = if step.ok {
         ("\u{2713}", theme.status_done)
     } else {
@@ -541,6 +550,13 @@ fn timeline_step_row(theme: &ThemePalette, step: &Step, has_line_below: bool) ->
         .text_size(px(11.0))
         .font_family(mono_font())
         .whitespace_nowrap();
+    if step.command_edit {
+        meta = meta.child(chip_badge(
+            theme,
+            card_text(lang, &CardMsg::CommandLinkedEdit),
+            false,
+        ));
+    }
     if let Some(exit) = &step.exit {
         meta = meta.child(div().text_color(rgb(theme.diff_del_fg)).child(exit.clone()));
     }

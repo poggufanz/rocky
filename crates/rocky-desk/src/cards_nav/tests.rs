@@ -2,6 +2,8 @@ use rocky_proto::cards::{Block, BlockVia, Card, CardStatus, Coverage, CoverageSt
 use rocky_proto::pipe::{BlockSnippet, DiffLine, DiffLineKind, SnippetLine};
 
 use super::*;
+use crate::now_model::{GraceState, SessionLinger};
+use crate::view::Model;
 
 fn working_for_card(card: &Card) -> rocky_proto::pipe::AgentStatus {
     use rocky_proto::pipe::{AgentStatus, RepoInfo, Status};
@@ -30,31 +32,70 @@ fn working_for_card(card: &Card) -> rocky_proto::pipe::AgentStatus {
 }
 
 #[test]
-fn workspace_round_three_a_saved_turn_wins_before_the_next_turn_in_the_same_drain() {
-    use crate::view::Model;
-    use rocky_proto::pipe::{Status, StatusOp};
+fn final_review_saved_turn_before_next_working_turn_promotes_the_selection() {
+    assert_selected_turn_handoff(true);
+}
+
+#[test]
+fn final_review_saved_turn_after_next_working_turn_promotes_the_selection() {
+    assert_selected_turn_handoff(false);
+}
+
+fn assert_selected_turn_handoff(saved_first: bool) {
+    use rocky_proto::pipe::{PromptText, Status, StatusOp, TimelineEntry, TimelineKind};
 
     let a = sample_card("turn-a");
-    let mut b = working_for_card(&a);
-    let key = b.key.clone();
-    let mut live = Some((crate::cards_model::workspace_project(&b), key.clone()));
+    let mut working = working_for_card(&a);
+    let prompt = |text: &str| {
+        Some(PromptText {
+            text: text.into(),
+            truncated: false,
+        })
+    };
+    working.prompt = prompt("Selected turn A");
+    let key = working.key.clone();
+    let mut live = Some(LiveSelection::new(
+        crate::cards_model::workspace_project(&working),
+        key.clone(),
+    ));
     let upsert = |agent| ServerMsg::Status {
         op: StatusOp::Upsert,
         agent,
     };
     let mut model = Model::new();
-    model.apply(upsert(b.clone()));
-    let mut stopped = b.clone();
+    model.apply(upsert(working.clone()));
+    let timeline = |ms, path: &str| ServerMsg::Timeline {
+        id: 1,
+        key: key.clone(),
+        entries: vec![TimelineEntry {
+            ms,
+            kind: TimelineKind::Tool,
+            tool_name: Some("Read".into()),
+            text: Some(path.into()),
+            outcome: None,
+            dur_ms: None,
+        }],
+    };
+    model.apply(timeline(1_650, "src/turn-a.rs"));
+    let mut stopped = working.clone();
     stopped.status = Status::Done;
     stopped.last_event_ms = 2_000;
-    b.last_event_ms = 2_100;
+    let next = rocky_proto::pipe::AgentStatus {
+        prompt: prompt("Next turn B"),
+        last_event_ms: 2_100,
+        ..working
+    };
     let mut cards = WorkspaceCards::default();
     let mut linger = SessionLinger::default();
     let mut view = View::CardDetail;
     let mut detail = None;
     let mut diff = None;
     let mut handoff = None;
-    for msg in [upsert(stopped), ServerMsg::Card { item: a }, upsert(b)] {
+    let mut messages = [upsert(stopped), ServerMsg::Card { item: a }, upsert(next)];
+    if !saved_first {
+        messages.swap(1, 2);
+    }
+    for msg in messages {
         route_card_msg(
             &msg,
             &mut view,
@@ -64,11 +105,20 @@ fn workspace_round_three_a_saved_turn_wins_before_the_next_turn_in_the_same_drai
             UiLang::En,
         );
         linger.observe(&msg, model.agents(), 2_100);
+        live.as_mut().unwrap().track_grace(&linger, &model, 2_100);
         model.apply(msg);
-        remember_live_handoff(&mut handoff, live.as_ref(), &cards, &linger);
+        remember_live_handoff(&mut handoff, live.as_ref(), &cards);
     }
+    model.apply(timeline(2_101, "src/turn-b.rs"));
     assert_eq!(model.agents()[&key].status, Status::Working);
     assert!(linger.get(&key, 2_100).is_none());
+    let pending = live.as_ref().unwrap();
+    assert!(pending.activity_id(&linger, 2_100).is_none());
+    let displayed = pending.detail(&model, UiLang::En, 2_100).unwrap();
+    assert_eq!(displayed.prompt, "Selected turn A");
+    assert_eq!(displayed.grace, Some(GraceState::JustFinished));
+    assert_eq!(displayed.steps.unwrap()[0].0, 1_650);
+    assert!(!pending.is_visible(&model, 2_100 + crate::now_model::DEAD_HARNESS_LINGER_MS));
     let request = promote_live_detail(&mut live, &mut detail, handoff, None, || 10);
     assert_eq!(
         request,
@@ -80,6 +130,110 @@ fn workspace_round_three_a_saved_turn_wins_before_the_next_turn_in_the_same_drai
     );
     assert_eq!(detail.as_ref().unwrap().card_id(), "turn-a");
     assert!(live.is_none());
+}
+
+#[test]
+fn final_review_card_push_closes_a_diff_when_its_sequence_changes_path() {
+    assert_new_revision_closes_diff(true);
+}
+
+#[test]
+fn final_review_detail_reply_closes_a_diff_when_its_sequence_changes_path() {
+    assert_new_revision_closes_diff(false);
+}
+
+fn assert_new_revision_closes_diff(announce: bool) {
+    let mut view = View::CardDetail;
+    let mut cards = CardsModel::new();
+    let original = sample_card("changed");
+    let seq = original.blocks[0].seq;
+    let (mut loaded, _) = DetailModel::open(original.card_id.clone(), 1, None);
+    loaded.on_detail(1, original.clone(), vec![], vec![], vec![], UiLang::En);
+    let mut detail = Some(loaded);
+    let mut diff = None;
+    assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 2).is_some());
+    let old_page = ServerMsg::BlockDiff {
+        id: 2,
+        lines: vec![DiffLine {
+            kind: DiffLineKind::Added,
+            text: "+original file".into(),
+        }],
+        page: 0,
+        pages: 2,
+        missing: false,
+    };
+    let route = |msg: &ServerMsg,
+                 view: &mut View,
+                 cards: &mut CardsModel,
+                 detail: &mut Option<DetailModel>,
+                 diff: &mut Option<DiffModel>| {
+        route_card_msg(msg, view, cards, detail, diff, UiLang::En)
+    };
+    assert!(route(
+        &old_page,
+        &mut view,
+        &mut cards,
+        &mut detail,
+        &mut diff
+    ));
+    assert!(matches!(
+        diff.as_ref().unwrap().state(),
+        DiffState::Page { .. }
+    ));
+
+    let mut revised = original;
+    revised.rev += 1;
+    revised.blocks[0].path = "src/late.rs".into();
+    if announce {
+        assert!(route(
+            &ServerMsg::Card {
+                item: revised.clone()
+            },
+            &mut view,
+            &mut cards,
+            &mut detail,
+            &mut diff,
+        ));
+        assert_eq!(view, View::CardDetail);
+        assert!(diff.is_none());
+        assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 3).is_none());
+        assert!(detail.as_mut().unwrap().refresh_revision(|| 4).is_some());
+    } else {
+        assert!(
+            detail
+                .as_mut()
+                .unwrap()
+                .retarget(4, Some(QuoteLang::En))
+                .is_some()
+        );
+    }
+    assert!(route(
+        &ServerMsg::CardDetail {
+            id: 4,
+            card: revised,
+            snippets: vec![],
+            translations: vec![],
+            pending: vec![],
+        },
+        &mut view,
+        &mut cards,
+        &mut detail,
+        &mut diff,
+    ));
+    assert_eq!(view, View::CardDetail);
+    assert!(diff.is_none());
+    assert!(!route(
+        &old_page,
+        &mut view,
+        &mut cards,
+        &mut detail,
+        &mut diff
+    ));
+    let DetailState::Ready(ready) = detail.as_ref().unwrap().state() else {
+        panic!("expected refreshed card");
+    };
+    assert_eq!(ready.blocks().next().unwrap().path, "src/late.rs");
+    assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 5).is_some());
 }
 
 #[test]
@@ -161,16 +315,19 @@ fn workspace_round_two_selected_grace_promotes_to_the_matching_saved_detail() {
     for event in events {
         let mut linger = SessionLinger::default();
         linger.observe(&event, &previous, 3_000);
-        let mut live = Some((project.clone(), key.clone()));
+        let mut live = Some(LiveSelection::new(project.clone(), key.clone()));
+        live.as_mut()
+            .unwrap()
+            .track_grace(&linger, &Model::new(), 3_000);
         let mut cards = WorkspaceCards::default();
         cards.history.on_push(older.clone());
         let mut handoff = None;
-        remember_live_handoff(&mut handoff, live.as_ref(), &cards, &linger);
+        remember_live_handoff(&mut handoff, live.as_ref(), &cards);
         assert!(handoff.is_none());
         // The inbox matches a saved card before sweeping grace on the expiry tick.
         assert!(linger.get(&key, 15_000).is_none());
         cards.history.on_push(card.clone());
-        remember_live_handoff(&mut handoff, live.as_ref(), &cards, &linger);
+        remember_live_handoff(&mut handoff, live.as_ref(), &cards);
         let mut detail = None;
         assert_eq!(
             promote_live_detail(&mut live, &mut detail, handoff, Some(QuoteLang::En), || 5),

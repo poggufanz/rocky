@@ -93,6 +93,14 @@ pub fn split_shell(rows: Vec<HarnessRow>) -> (Vec<HarnessRow>, Option<HarnessRow
     (tools, shell.into_iter().next())
 }
 
+pub(crate) fn unassigned_connection_notices(rows: &[HarnessRow], warnings: &[Msg]) -> Vec<Msg> {
+    warnings
+        .iter()
+        .filter(|msg| !rows.iter().any(|row| row.diagnostics.contains(msg)))
+        .cloned()
+        .collect()
+}
+
 /// `path` with the home folder written as `~`. Windows paths compare without
 /// case and with either separator; the rest of the path keeps its spelling.
 pub fn home_short(path: &str, home: Option<&str>) -> String {

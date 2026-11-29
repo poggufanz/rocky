@@ -86,13 +86,20 @@ pub(crate) fn newest_session_turn(model: &Model, key: &AgentKey) -> Option<(Agen
 }
 
 pub(crate) fn turn_exists(model: &Model, project: &ProjectId, pick: &(AgentKey, u64)) -> bool {
-    // Only primary agents have turns to show; a subagent's steps hang off its parent.
-    let in_project = pick.0.agent_id.is_empty()
+    let in_project = model
+        .agents()
+        .get(&pick.0)
+        .is_some_and(|a| project_id(&a.repo) == *project);
+    let has_primary = !pick.0.agent_id.is_empty()
         && model
             .agents()
-            .get(&pick.0)
+            .get(&AgentKey {
+                session_id: pick.0.session_id.clone(),
+                agent_id: String::new(),
+            })
             .is_some_and(|a| project_id(&a.repo) == *project);
     in_project
+        && !has_primary
         && model
             .timeline(&pick.0)
             .is_some_and(|e| split_turns(e).iter().any(|s| s.start_ms == pick.1))
@@ -243,13 +250,17 @@ pub(crate) fn constellation_for_turn(
         title: turn_title(agent, cards, is_live, slice.titled, slice.start_ms, lang),
         start_ms: slice.start_ms,
         failed: stars.iter().filter(|s| s.kind == StarKind::Failed).count(),
-        subs: sub_lanes(
-            model,
-            agent,
-            (slice.start_ms, next_start),
-            &slice.steps,
-            home,
-        ),
+        subs: if agent.key.agent_id.is_empty() {
+            sub_lanes(
+                model,
+                agent,
+                (slice.start_ms, next_start),
+                &slice.steps,
+                home,
+            )
+        } else {
+            Vec::new()
+        },
         stars,
         prev_turn: idx.checked_sub(1).map(|i| slices[i].start_ms),
         next_turn: next_start,

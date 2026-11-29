@@ -41,8 +41,9 @@ pub struct Model {
     settings: Option<Settings>,
     /// Timeline entries last received per agent.
     timelines: BTreeMap<AgentKey, Vec<TimelineEntry>>,
-    /// Keys the chart draws; their timelines are kept.
+    /// Keys the chart draws and the independently selected live inspector key.
     wanted: BTreeSet<AgentKey>,
+    inspected: Option<AgentKey>,
     /// Ids of `set` messages awaiting their ack.
     sent: BTreeSet<u64>,
     /// Error from the last failed `set`, shown until the next settings broadcast.
@@ -76,8 +77,7 @@ impl Model {
                 self.translate = translate;
                 self.retain_timelines();
                 // A snapshot follows every (re)connect, so wanted rows ask again.
-                self.wanted
-                    .iter()
+                self.wanted_timeline_keys()
                     .filter(|k| self.agents.contains_key(*k))
                     .cloned()
                     .collect()
@@ -104,7 +104,7 @@ impl Model {
                     self.agents.insert(key.clone(), agent);
                     self.retain_timelines();
                     // Active rows ask through the debounced fetch scheduler.
-                    if idle && self.wanted.contains(&key) {
+                    if idle && self.wants_timeline(&key) {
                         vec![key]
                     } else {
                         Vec::new()
@@ -157,12 +157,37 @@ impl Model {
         let active = self.active_primary_keys();
         let added = keys
             .iter()
-            .filter(|k| !self.wanted.contains(*k) && !active.contains(*k))
+            .filter(|k| !self.wants_timeline(k) && !active.contains(*k))
             .cloned()
             .collect();
         self.wanted = keys;
         self.retain_timelines();
         added
+    }
+
+    pub(crate) fn set_inspected(&mut self, key: Option<AgentKey>) -> Option<AgentKey> {
+        if self.inspected == key {
+            return None;
+        }
+        let added = key
+            .as_ref()
+            .filter(|k| self.agents.contains_key(*k) && !self.accepts_timeline(k))
+            .cloned();
+        self.inspected = key;
+        self.retain_timelines();
+        added
+    }
+
+    fn wants_timeline(&self, key: &AgentKey) -> bool {
+        self.inspected.as_ref() == Some(key) || self.wanted.contains(key)
+    }
+
+    fn wanted_timeline_keys(&self) -> impl Iterator<Item = &AgentKey> {
+        self.wanted.iter().chain(
+            self.inspected
+                .iter()
+                .filter(|key| !self.wanted.contains(*key)),
+        )
     }
 
     pub fn set_conn(&mut self, c: Conn) {
@@ -207,12 +232,13 @@ impl Model {
 
     fn retain_timelines(&mut self) {
         let active = self.active_primary_keys();
-        self.timelines
-            .retain(|k, _| active.contains(k) || self.wanted.contains(k));
+        self.timelines.retain(|k, _| {
+            active.contains(k) || self.wanted.contains(k) || self.inspected.as_ref() == Some(k)
+        });
     }
 
     pub(crate) fn accepts_timeline(&self, key: &AgentKey) -> bool {
-        self.wanted.contains(key) || self.active_primary_keys().contains(key)
+        self.wants_timeline(key) || self.active_primary_keys().contains(key)
     }
 
     /// Keys whose timeline refreshes on each status event, debounced: active
@@ -220,8 +246,7 @@ impl Model {
     pub(crate) fn active_timeline_keys(&self) -> BTreeSet<AgentKey> {
         let mut keys = self.active_primary_keys();
         keys.extend(
-            self.wanted
-                .iter()
+            self.wanted_timeline_keys()
                 .filter(|k| {
                     self.agents
                         .get(*k)

@@ -22,7 +22,7 @@ use crate::ui::sidebar::{
 };
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::tooltip::{chip_badge, mono_font, tooltip_view};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -296,6 +296,7 @@ pub(crate) fn activity_status(
         .text_size(px(10.5))
         .child(match grace {
             GraceState::JustFinished => workspace_text(lang, "Just finished", "Baru selesai"),
+            GraceState::Stopped => workspace_text(lang, "Stopped", "Berhenti"),
             GraceState::Offline => workspace_text(lang, "Offline", "Luring"),
         })
 }
@@ -385,7 +386,7 @@ fn activity_card<T: 'static>(
             ),
     );
     for (i, chip) in row.files.iter().enumerate() {
-        tags = tags.child(file_chip(theme, row_id, i, chip));
+        tags = tags.child(file_chip(theme, lang, row_id, i, chip));
     }
     if row.files_more > 0 {
         tags = tags.child(
@@ -406,6 +407,7 @@ fn activity_card<T: 'static>(
 /// when an edit is important, and blue-tinted when it matches the search.
 fn file_chip(
     theme: &'static ThemePalette,
+    lang: UiLang,
     card_id: &str,
     idx: usize,
     chip: &FileChip,
@@ -441,6 +443,11 @@ fn file_chip(
             div()
                 .text_color(rgb(theme.text_secondary))
                 .child(format!("\u{00d7}{}", chip.edits)),
+        );
+    }
+    if chip.command_edit {
+        el = el.child(
+            chip_badge(theme, card_text(lang, &CardMsg::CommandLinkedEdit), false).flex_none(),
         );
     }
     if !chip.tooltip.is_empty() {

@@ -6,20 +6,17 @@ use gpui::{
     div, px, rgb,
 };
 
-use rocky_proto::pipe::AgentStatus;
-
 use super::{DeskView, now_ms};
 use crate::card_detail_model::DetailState;
-use crate::cards_model::{
-    ActivityGroups, ActivityId, InspectorPlacement, harness_for, workspace_project,
-};
+use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::{remember_flow_project, workspace_projects};
 use crate::i18n::{Msg, tr};
-use crate::now_model::{GraceState, LiveDetail, live_detail};
+use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
+use crate::setup_settings::unassigned_connection_notices;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
@@ -33,7 +30,6 @@ use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, sidebar};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
-use crate::view::is_active_status;
 
 const COMPACT_BELOW: f32 = 640.0;
 const PAGE_PADDING: f32 = 12.0;
@@ -151,7 +147,7 @@ impl DeskView {
         }
 
         let slash = ev.keystroke.key_char.as_deref() == Some("/");
-        let selected = self.selected_activity();
+        let selected = self.selected_activity(now_ms());
         let action = map_workspace_key(
             if slash { "/" } else { key },
             m.control || m.alt || m.platform || m.function || (m.shift && !slash),
@@ -246,7 +242,7 @@ impl DeskView {
             &self.linger,
             now,
         ));
-        let selected = self.selected_activity();
+        let selected = self.selected_activity(now);
         let warnings = self.ctl.model.warnings(&clock::local_hhmm);
         let connections = setup_status_summary(
             lang,
@@ -339,7 +335,10 @@ impl DeskView {
                 projects: &projects,
                 project: scope.as_ref(),
                 session: if tab == Tab::Flow {
-                    self.atlas.session.as_deref()
+                    self.atlas
+                        .session
+                        .as_ref()
+                        .map(|(_, session)| session.as_str())
                 } else {
                     self.session_scope.as_deref()
                 },
@@ -374,11 +373,7 @@ impl DeskView {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let rows = self.setup.connection_rows(&self.ctl.model.health().setup);
-        let other_warnings: Vec<_> = warnings
-            .iter()
-            .filter(|msg| !rows.iter().any(|row| row.diagnostics.contains(msg)))
-            .cloned()
-            .collect();
+        let other_warnings = unassigned_connection_notices(&rows, warnings);
         let mut page = div()
             .flex()
             .flex_col()
@@ -410,7 +405,7 @@ impl DeskView {
             )))
     }
 
-    fn selected_activity(&self) -> Option<ActivityId> {
+    fn selected_activity(&self, now: u64) -> Option<ActivityId> {
         if !matches!(self.ctl.view, View::CardDetail | View::BlockDiff) {
             return None;
         }
@@ -419,37 +414,15 @@ impl DeskView {
             .map(|d| ActivityId::Card(d.card_id().into()))
             .or_else(|| {
                 self.live_detail
-                    .clone()
-                    .map(|(project, key)| ActivityId::Live(project, key))
-            })
-    }
-
-    pub(super) fn live_selection(&self, now: u64) -> Option<(&AgentStatus, Option<GraceState>)> {
-        let (project, key) = self.live_detail.as_ref()?;
-        self.linger
-            .get(key, now)
-            .filter(|(a, _)| workspace_project(a) == *project)
-            .map(|(a, g)| (a, Some(g)))
-            .or_else(|| {
-                self.ctl
-                    .model
-                    .agents()
-                    .get(key)
-                    .filter(|a| is_active_status(a.status) && workspace_project(a) == *project)
-                    .map(|a| (a, None))
+                    .as_ref()
+                    .and_then(|live| live.activity_id(&self.linger, now))
             })
     }
 
     fn current_live_detail(&self, now: u64) -> Option<LiveDetail> {
-        let (agent, grace) = self.live_selection(now)?;
-        let model = &self.ctl.model;
-        let timeline = model
-            .agents()
-            .get(&agent.key)
-            .filter(|current| workspace_project(current) == workspace_project(agent))
-            .and_then(|_| model.timeline(&agent.key))
-            .unwrap_or_default();
-        Some(live_detail(agent, timeline, self.ctl.ui_lang, grace))
+        self.live_detail
+            .as_ref()?
+            .detail(&self.ctl.model, self.ctl.ui_lang, now)
     }
 
     fn selected_inspector(
@@ -495,8 +468,16 @@ impl DeskView {
 
     fn card_overlay(&self, theme: &ThemePalette, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.ctl.ui_lang;
+        let live = self.current_live_detail(now);
         let key = self
-            .selected_activity()
+            .selected_activity(now)
+            .or_else(|| {
+                let summary = &live.as_ref()?.summary;
+                Some(ActivityId::Live(
+                    summary.project_id.clone(),
+                    summary.key.clone(),
+                ))
+            })
             .map(|id| format!("{id:?}"))
             .unwrap_or_default();
         let body = if self.ctl.view == View::BlockDiff {
@@ -509,7 +490,7 @@ impl DeskView {
                 Self::on_card_action,
             )
             .into_any_element()
-        } else if let Some(live) = self.current_live_detail(now) {
+        } else if let Some(live) = live {
             div()
                 .flex()
                 .flex_col()

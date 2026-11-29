@@ -2,7 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Div, FontWeight, KeyDownEvent, SharedString, Window, div, px};
-use rocky_proto::pipe::{AgentKey, Status};
+use rocky_proto::pipe::Status;
 
 use super::{Controller, DeskView};
 use crate::atlas_model::constellation::{constellation_for_turn, newest_session_turn, turn_exists};
@@ -31,17 +31,14 @@ pub(super) fn sky_avail_width(content_width: f32) -> f32 {
 /// pinned turn that still exists, that turn's step, or none when it has no
 /// steps; never another turn's. Otherwise the project's default step.
 fn fallback_step(state: &AtlasState, model: &Model) -> Option<StepRef> {
-    if let Some(id) = state.session.as_ref() {
-        let key = AgentKey {
-            session_id: id.clone(),
-            agent_id: String::new(),
-        };
+    if let Some((project, session)) = state.session.as_ref() {
+        let key = &flow_model::session_agent(model, project, session)?.key;
         let pick = state
             .turn
             .as_ref()
-            .filter(|(k, _)| state.layout == AtlasLayout::Constellation && k == &key);
-        let (_, start) = pick.cloned().or_else(|| newest_session_turn(model, &key))?;
-        return turn_step(model, &key, start);
+            .filter(|(k, _)| state.layout == AtlasLayout::Constellation && k == key);
+        let (_, start) = pick.cloned().or_else(|| newest_session_turn(model, key))?;
+        return turn_step(model, key, start);
     }
     let project = state.project.as_ref()?;
     if state.layout == AtlasLayout::Constellation
@@ -68,7 +65,7 @@ pub(super) fn resolve_detail(
             state
                 .session
                 .as_ref()
-                .is_none_or(|s| s == &step.key.session_id)
+                .is_none_or(|(_, session)| session == &step.key.session_id)
         })
         .and_then(|s| step_detail(model, s, home));
     picked.or_else(|| step_detail(model, &fallback_step(state, model)?, home))
@@ -83,16 +80,22 @@ fn current_step(state: &AtlasState, model: &Model) -> Option<StepRef> {
             state
                 .session
                 .as_ref()
-                .is_none_or(|s| s == &step.key.session_id)
+                .is_none_or(|(_, session)| session == &step.key.session_id)
         })
         .filter(|s| step_detail(model, s, None).is_some());
     known.cloned().or_else(|| fallback_step(state, model))
 }
 
-/// Shows the turn of the selected step in the Constellation. A subagent's step
-/// leaves the shown turn alone, since its lane hangs off the primary turn.
+/// Pins the turn of the selected step when that agent has its own chart.
 fn pin_turn(state: &mut AtlasState, model: &Model) {
-    let Some(step) = state.step.as_ref().filter(|s| s.key.agent_id.is_empty()) else {
+    let Some(step) = state.step.as_ref().filter(|s| {
+        s.key.agent_id.is_empty()
+            || state
+                .session
+                .as_ref()
+                .and_then(|(project, session)| flow_model::session_agent(model, project, session))
+                .is_some_and(|agent| agent.key == s.key)
+    }) else {
         return;
     };
     if let Some(detail) = step_detail(model, step, None) {
@@ -151,6 +154,11 @@ impl Controller {
         let subagents = self.model.subagent_tree_enabled();
         let mut keys = wanted_keys(self.model.agents(), project, window, now_ms, subagents);
         if let Some(session) = session {
+            if !subagents
+                && let Some(agent) = flow_model::session_agent(&self.model, project, session)
+            {
+                keys.insert(agent.key.clone());
+            }
             keys.extend(
                 self.model
                     .agents()
@@ -228,15 +236,8 @@ impl DeskView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let (now, earlier) = time;
-        let key = AgentKey {
-            session_id: session.id.clone(),
-            agent_id: String::new(),
-        };
         let model = &self.ctl.model;
-        let agent = model
-            .agents()
-            .get(&key)
-            .filter(|a| workspace_project(a) == *project)?;
+        let agent = flow_model::session_agent(model, project, &session.id)?;
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let title = session.title.as_str();
@@ -274,9 +275,9 @@ impl DeskView {
                     .atlas
                     .turn
                     .as_ref()
-                    .filter(|pick| pick.0 == key && turn_exists(model, &raw_project, pick))
+                    .filter(|pick| pick.0 == agent.key && turn_exists(model, &raw_project, pick))
                     .cloned()
-                    .or_else(|| newest_session_turn(model, &key));
+                    .or_else(|| newest_session_turn(model, &agent.key));
                 let view = turn.and_then(|pick| {
                     constellation_for_turn(
                         model,
@@ -346,7 +347,7 @@ impl DeskView {
             self.ctl
                 .sync_atlas_timelines(&project.id, Some(SkyWindow::Min10), now, session);
             let tabs = flow_model::session_tabs(&project.sessions, session, now);
-            let selected = tabs.selected.map(|s| s.id.clone());
+            let selected = tabs.selected.map(|s| (project.id.clone(), s.id.clone()));
             if self.atlas.session != selected {
                 self.atlas.session = selected;
                 self.atlas.step = None;

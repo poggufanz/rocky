@@ -63,6 +63,7 @@ pub enum CardMsg {
     },
     /// Prefix rendered before a Bash command span in tooltips.
     ViaBash,
+    CommandLinkedEdit,
     /// Prefix rendered before a Bash command span in a Bash group row.
     BashGroupBefore {
         n: usize,
@@ -174,6 +175,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::OtherRepo,
         CardMsg::FormatCollapse { n: 3 },
         CardMsg::ViaBash,
+        CardMsg::CommandLinkedEdit,
         CardMsg::BashGroupBefore { n: 2 },
         CardMsg::BashGroupAfter,
         CardMsg::BashUncertain,
@@ -302,6 +304,7 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::OtherRepo => "other repo".to_string(),
         CardMsg::FormatCollapse { n } => format!("{n} files changed formatting only"),
         CardMsg::ViaBash => "via Bash".to_string(),
+        CardMsg::CommandLinkedEdit => "Command-linked edit".into(),
         CardMsg::BashGroupBefore { n } => format!("{n} files changed while"),
         CardMsg::BashGroupAfter => "ran".to_string(),
         CardMsg::BashUncertain => "\u{00b7} agent uncertain".to_string(),
@@ -426,6 +429,7 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::OtherRepo => "repo lain".to_string(),
         CardMsg::FormatCollapse { n } => format!("{n} file hanya berubah format"),
         CardMsg::ViaBash => "lewat Bash".to_string(),
+        CardMsg::CommandLinkedEdit => "Edit terkait perintah".into(),
         CardMsg::BashGroupBefore { n } => format!("{n} file berubah saat"),
         CardMsg::BashGroupAfter => "berjalan".to_string(),
         CardMsg::BashUncertain => "\u{00b7} agent tidak pasti".to_string(),

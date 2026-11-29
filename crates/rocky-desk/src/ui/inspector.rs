@@ -130,7 +130,7 @@ pub(crate) fn inspector<T: 'static>(
         );
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
     if let Some(summary) = summary {
-        let files = ready.map(|(_, view)| view.file_count());
+        let files = ready.map(|(_, view)| view.file_count_text(lang));
         content = content.child(properties(
             theme,
             lang,
@@ -213,15 +213,8 @@ pub(crate) fn inspector<T: 'static>(
             theme,
             workspace_text(lang, "Files changed", "File yang diubah"),
         )
-        .child(if view.file_count() == 0 {
-            empty_text(
-                theme,
-                workspace_text(
-                    lang,
-                    "No file edits recorded",
-                    "Perubahan file tidak tercatat",
-                ),
-            )
+        .child(if let Some(empty) = view.file_empty_text(lang) {
+            empty_text(theme, empty)
         } else {
             files
         });
@@ -298,7 +291,7 @@ fn properties(
     summary: &ActivitySummary,
     harness: Option<&str>,
     grace: Option<GraceState>,
-    files: Option<usize>,
+    files: Option<String>,
     now_ms: u64,
 ) -> Div {
     let agent = HarnessKind::from_id(harness);
@@ -307,12 +300,7 @@ fn properties(
         relative_time(lang, now_ms, summary.updated_ms),
         local_hhmmss(summary.updated_ms)
     );
-    let changes = match (files, lang) {
-        (Some(1), UiLang::En) => "1 file edited".to_string(),
-        (Some(n), UiLang::En) => format!("{n} files edited"),
-        (Some(n), UiLang::Id) => format!("{n} file diubah"),
-        (None, _) => "—".to_string(),
-    };
+    let changes = files.unwrap_or_else(|| "—".to_string());
     let rows: [(&str, AnyElement); 5] = [
         (
             "Status",
@@ -388,7 +376,7 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
         .child(div().text_sm().child(note.clone()))
     });
     let mut timeline = section(theme, workspace_text(lang, "Timeline", "Linimasa"));
-    for (at, step) in &live.steps {
+    for (at, step) in live.steps.iter().flatten() {
         timeline = timeline.child(
             div()
                 .flex()
@@ -404,11 +392,8 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
                 .child(div().min_w_0().child(step.clone())),
         );
     }
-    if live.steps.is_empty() {
-        timeline = timeline.child(empty_text(
-            theme,
-            workspace_text(lang, "No steps recorded", "Langkah tidak tercatat"),
-        ));
+    if let Some(notice) = live.timeline_notice(lang) {
+        timeline = timeline.child(empty_text(theme, notice));
     }
     div()
         .flex()

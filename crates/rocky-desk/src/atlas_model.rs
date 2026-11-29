@@ -69,7 +69,7 @@ pub struct StepRef {
 #[derive(Debug, Clone, Default)]
 pub struct AtlasState {
     pub project: Option<ProjectId>,
-    pub session: Option<String>,
+    pub session: Option<(ProjectId, String)>,
     pub layout: AtlasLayout,
     pub window: SkyWindow,
     pub step: Option<StepRef>,

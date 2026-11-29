@@ -95,6 +95,114 @@ fn working_snapshot(agents: Vec<AgentStatus>) -> ServerMsg {
     }
 }
 
+#[test]
+fn final_review_selected_child_timeline_is_requested_and_retained() {
+    use crate::atlas_model::{ProjectId, SkyWindow};
+    let (mut ctl, rx) = test_controller();
+    let primary = test_agent("session", Status::Working, 900);
+    let child = test_agent_with_id("session", "child", Status::Working, 950);
+    let key = child.key.clone();
+    apply_at(
+        &mut ctl,
+        working_snapshot(vec![primary.clone(), child]),
+        1_000,
+    );
+    assert_eq!(drain_timelines(&rx), vec![primary.key]);
+    assert!(ctl.model.timeline(&key).is_none());
+
+    ctl.set_inspected_timeline(Some(key.clone()), 1_050);
+    assert_eq!(drain_timelines(&rx), vec![key.clone()]);
+    assert!(ctl.model.timeline(&key).is_none());
+    apply_at(
+        &mut ctl,
+        ServerMsg::Timeline {
+            id: 2,
+            key: key.clone(),
+            entries: vec![],
+        },
+        1_100,
+    );
+    assert_eq!(ctl.model.timeline(&key), Some([].as_slice()));
+    let step = tool_step(1_125);
+    apply_at(
+        &mut ctl,
+        ServerMsg::Timeline {
+            id: 3,
+            key: key.clone(),
+            entries: vec![step.clone()],
+        },
+        1_150,
+    );
+    ctl.sync_atlas_timelines(
+        &ProjectId("/other".into()),
+        Some(SkyWindow::Min10),
+        1_175,
+        None,
+    );
+    assert_eq!(ctl.model.timeline(&key), Some([step].as_slice()));
+    assert!(drain_timelines(&rx).is_empty());
+
+    ctl.set_inspected_timeline(None, 1_200);
+    assert!(ctl.model.timeline(&key).is_none());
+}
+
+#[test]
+fn final_review_child_only_session_has_a_live_timeline_tab() {
+    use crate::atlas_model::AtlasState;
+    use crate::flow_model::{session_tabs, workspace_projects};
+    let (mut ctl, _) = test_controller();
+    let child = test_agent_with_id("child-session", "child", Status::Working, 950);
+    let key = child.key.clone();
+    ctl.model.apply(working_snapshot(vec![child]));
+    ctl.model.apply(ServerMsg::Timeline {
+        id: 1,
+        key: key.clone(),
+        entries: vec![tool_step(940)],
+    });
+    let projects = workspace_projects(
+        &[],
+        &ctl.model,
+        &SessionLinger::default(),
+        1_000,
+        UiLang::En,
+    );
+    let [project] = projects.as_slice() else {
+        panic!("expected the child's live project");
+    };
+    let tabs = session_tabs(&project.sessions, None, 1_000);
+    let selected = tabs.selected.expect("child-only session has a live tab");
+    assert_eq!(selected.id, "child-session");
+    assert_eq!(selected.status, Status::Working);
+    assert_eq!(selected.last_step_ms, Some(940));
+    let state = AtlasState {
+        session: Some((project.id.clone(), selected.id.clone())),
+        ..AtlasState::default()
+    };
+    assert_eq!(
+        atlas_wiring::resolve_detail(&state, &ctl.model, None)
+            .unwrap()
+            .step,
+        step_at(&key, 940)
+    );
+    let turn = (key.clone(), 940);
+    let raw_project = crate::atlas_model::project_id(&ctl.model.agents()[&key].repo);
+    assert!(crate::atlas_model::constellation::turn_exists(
+        &ctl.model,
+        &raw_project,
+        &turn
+    ));
+    let chart = crate::atlas_model::constellation::constellation_for_turn(
+        &ctl.model,
+        &CardsModel::new(),
+        &turn,
+        None,
+        UiLang::En,
+    )
+    .unwrap();
+    assert_eq!(chart.stars[0].step, step_at(&key, 940));
+    assert!(chart.subs.is_empty());
+}
+
 fn upsert(agent: AgentStatus) -> ServerMsg {
     ServerMsg::Status {
         op: rocky_proto::pipe::StatusOp::Upsert,

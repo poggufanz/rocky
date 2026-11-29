@@ -5,12 +5,13 @@ use rocky_proto::pipe::{
     AgentKey, AgentStatus, ServerMsg, Status, StatusOp, TimelineEntry, TimelineKind,
 };
 
-use crate::atlas_model::constellation::step_label;
+use crate::atlas_model::{ProjectId, constellation::step_label};
 use crate::cards_model::{
-    ActivitySummary, prompt_display, prompt_title, sanitize_single_line, workspace_project,
+    ActivityId, ActivitySummary, prompt_display, prompt_title, sanitize_single_line,
+    workspace_project,
 };
-use crate::i18n::UiLang;
-use crate::view::is_active_status;
+use crate::i18n::{UiLang, workspace_text};
+use crate::view::{Model, is_active_status};
 
 /// Title shown for the agent's live turn.
 pub(crate) fn session_title(agent: &AgentStatus, lang: UiLang) -> String {
@@ -23,27 +24,59 @@ pub(crate) struct LiveDetail {
     pub grace: Option<GraceState>,
     pub prompt: String,
     pub status_note: Option<String>,
-    pub steps: Vec<(u64, String)>,
+    pub steps: Option<Vec<(u64, String)>>,
 }
 
-pub(crate) fn live_detail(
+impl LiveDetail {
+    pub(crate) fn timeline_notice(&self, lang: UiLang) -> Option<&'static str> {
+        match &self.steps {
+            None if self.grace.is_some() => Some(workspace_text(
+                lang,
+                "Timeline unavailable",
+                "Linimasa tidak tersedia",
+            )),
+            None => Some(workspace_text(
+                lang,
+                "Loading timeline…",
+                "Memuat linimasa…",
+            )),
+            Some(steps) if steps.is_empty() => Some(workspace_text(
+                lang,
+                "No steps recorded",
+                "Langkah tidak tercatat",
+            )),
+            Some(_) => None,
+        }
+    }
+}
+
+fn live_detail(
     agent: &AgentStatus,
-    timeline: &[TimelineEntry],
+    timeline: Option<&[TimelineEntry]>,
     lang: UiLang,
     grace: Option<GraceState>,
 ) -> LiveDetail {
     let prompt = agent.prompt.as_ref().map_or("", |p| p.text.as_str());
-    let start = timeline
-        .iter()
-        .rposition(|e| e.kind == TimelineKind::TurnStart)
-        .unwrap_or(0);
-    let steps = timeline[start..]
-        .iter()
-        .rev()
-        .filter(|e| matches!(e.kind, TimelineKind::Tool | TimelineKind::NeedsYou))
-        .take(12)
-        .map(|e| (e.ms, step_label(e, agent.repo.root.as_deref(), None)))
-        .collect::<Vec<_>>();
+    let steps = timeline.map(|entries| {
+        let start = entries
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e.kind,
+                    TimelineKind::TurnStart | TimelineKind::SubagentStart
+                )
+            })
+            .unwrap_or(0);
+        let mut steps: Vec<_> = entries[start..]
+            .iter()
+            .rev()
+            .filter(|e| matches!(e.kind, TimelineKind::Tool | TimelineKind::NeedsYou))
+            .take(12)
+            .map(|e| (e.ms, step_label(e, agent.repo.root.as_deref(), None)))
+            .collect();
+        steps.reverse();
+        steps
+    });
     LiveDetail {
         summary: ActivitySummary::agent(agent, lang),
         harness: agent.harness.clone(),
@@ -54,7 +87,7 @@ pub(crate) fn live_detail(
             .as_deref()
             .map(sanitize_single_line)
             .filter(|note| !note.trim().is_empty()),
-        steps: steps.into_iter().rev().collect(),
+        steps,
     }
 }
 
@@ -63,6 +96,7 @@ pub const DEAD_HARNESS_LINGER_MS: u64 = 12_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraceState {
     JustFinished,
+    Stopped,
     Offline,
 }
 
@@ -73,12 +107,109 @@ pub struct SessionLinger {
     entries: BTreeMap<AgentKey, GraceEntry>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct GraceEntry {
     pub agent: AgentStatus,
     pub state: GraceState,
     pub finished_ms: Option<u64>,
     until: u64,
+}
+
+impl GraceEntry {
+    fn same_turn(&self, other: &Self) -> bool {
+        self.until == other.until
+            && self.finished_ms == other.finished_ms
+            && self.agent.last_event_ms == other.agent.last_event_ms
+    }
+}
+
+pub(crate) struct LiveSelection {
+    project: ProjectId,
+    key: AgentKey,
+    grace: Option<SelectedGrace>,
+}
+
+struct SelectedGrace {
+    entry: GraceEntry,
+    timeline: Option<Vec<TimelineEntry>>,
+}
+
+impl LiveSelection {
+    pub(crate) fn new(project: ProjectId, key: AgentKey) -> Self {
+        Self {
+            project,
+            key,
+            grace: None,
+        }
+    }
+
+    /// Pin the selected turn before the shared live row can move to another turn.
+    pub(crate) fn track_grace(&mut self, linger: &SessionLinger, model: &Model, now_ms: u64) {
+        let entry = self.list_grace(linger, now_ms);
+        if let Some(grace) = &mut self.grace {
+            if !linger.capture_prompts
+                || entry.is_some_and(|entry| {
+                    entry.same_turn(&grace.entry) && entry.agent.prompt.is_none()
+                })
+            {
+                grace.entry.agent.prompt = None;
+            }
+        } else if let Some(entry) = entry {
+            let timeline = model
+                .agents()
+                .get(&self.key)
+                .filter(|a| workspace_project(a) == self.project)
+                .and_then(|_| model.timeline(&self.key))
+                .map(<[_]>::to_vec);
+            self.grace = Some(SelectedGrace {
+                entry: entry.clone(),
+                timeline,
+            });
+        }
+    }
+
+    fn list_grace<'a>(&self, linger: &'a SessionLinger, now_ms: u64) -> Option<&'a GraceEntry> {
+        linger
+            .entry(&self.key, now_ms)
+            .filter(|entry| workspace_project(&entry.agent) == self.project)
+    }
+
+    pub(crate) fn grace(&self) -> Option<&GraceEntry> {
+        self.grace.as_ref().map(|grace| &grace.entry)
+    }
+
+    pub(crate) fn activity_id(&self, linger: &SessionLinger, now_ms: u64) -> Option<ActivityId> {
+        if let Some(grace) = self.grace()
+            && !self
+                .list_grace(linger, now_ms)
+                .is_some_and(|entry| entry.same_turn(grace))
+        {
+            return None;
+        }
+        Some(ActivityId::Live(self.project.clone(), self.key.clone()))
+    }
+
+    fn agent<'a>(&'a self, model: &'a Model, now_ms: u64) -> Option<&'a AgentStatus> {
+        if let Some(grace) = self.grace() {
+            return (now_ms < grace.until).then_some(&grace.agent);
+        }
+        model.agents().get(&self.key).filter(|agent| {
+            is_active_status(agent.status) && workspace_project(agent) == self.project
+        })
+    }
+
+    pub(crate) fn is_visible(&self, model: &Model, now_ms: u64) -> bool {
+        self.agent(model, now_ms).is_some()
+    }
+
+    pub(crate) fn detail(&self, model: &Model, lang: UiLang, now_ms: u64) -> Option<LiveDetail> {
+        let agent = self.agent(model, now_ms)?;
+        let (timeline, grace) = match &self.grace {
+            Some(grace) => (grace.timeline.as_deref(), Some(grace.entry.state)),
+            None => (model.timeline(&self.key), None),
+        };
+        Some(live_detail(agent, timeline, lang, grace))
+    }
 }
 
 impl Default for SessionLinger {
@@ -156,15 +287,13 @@ impl SessionLinger {
     fn upsert(&mut self, agent: &AgentStatus, old: Option<&AgentStatus>, now_ms: u64) {
         if is_active_status(agent.status) {
             self.entries.remove(&agent.key);
-        } else if matches!(agent.status, Status::Done | Status::Failed | Status::Ended)
-            && let Some(old) = old
-        {
-            self.insert(
-                old,
-                GraceState::JustFinished,
-                Some(agent.last_event_ms),
-                now_ms,
-            );
+        } else if let Some(old) = old {
+            let state = if agent.status == Status::Idle {
+                GraceState::Stopped
+            } else {
+                GraceState::JustFinished
+            };
+            self.insert(old, state, Some(agent.last_event_ms), now_ms);
         }
         self.clear_prompt_if_missing(agent);
     }
@@ -212,13 +341,7 @@ impl SessionLinger {
     }
 
     pub(crate) fn entry(&self, key: &AgentKey, now_ms: u64) -> Option<&GraceEntry> {
-        self.retained_entry(key)
-            .filter(|entry| now_ms < entry.until)
-    }
-
-    /// The inbox reconciles saved cards before sweeping expired grace entries.
-    pub(crate) fn retained_entry(&self, key: &AgentKey) -> Option<&GraceEntry> {
-        self.entries.get(key)
+        self.entries.get(key).filter(|entry| now_ms < entry.until)
     }
 
     pub fn visible(&self, now_ms: u64) -> impl Iterator<Item = (&AgentStatus, GraceState)> {

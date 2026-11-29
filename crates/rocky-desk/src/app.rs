@@ -29,7 +29,7 @@ use crate::desklog::LogOnce;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
-use crate::now_model::{SessionLinger, TimelineFetch};
+use crate::now_model::{LiveSelection, SessionLinger, TimelineFetch};
 use crate::os_notice::OsNotices;
 use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
@@ -116,6 +116,16 @@ impl Controller {
             id: self.cmd_id,
             key,
         });
+    }
+
+    fn set_inspected_timeline(&mut self, key: Option<AgentKey>, now_ms: u64) {
+        if let Some(key) = self.model.set_inspected(key)
+            && self
+                .timeline_fetch
+                .on_wanted(&key, &self.model.active_timeline_keys(), now_ms)
+        {
+            self.request_timeline(key);
+        }
     }
 
     /// Collects due timeline keys after `self.model.apply(msg)`.
@@ -233,7 +243,7 @@ struct DeskView {
     linger: SessionLinger,
     /// Open change card detail view-model, when viewing a card.
     card_detail: Option<DetailModel>,
-    live_detail: Option<(ProjectId, AgentKey)>,
+    live_detail: Option<LiveSelection>,
     /// Open paged unified diff view-model, when viewing a block diff.
     block_diff: Option<DiffModel>,
     /// Current query text inside the change cards search box.
@@ -345,8 +355,14 @@ impl DeskView {
 
     fn clear_detail(&mut self) {
         self.card_detail = None;
-        self.live_detail = None;
+        self.clear_live_detail();
         self.block_diff = None;
+    }
+
+    fn clear_live_detail(&mut self) {
+        if self.live_detail.take().is_some() {
+            self.ctl.set_inspected_timeline(None, now_ms());
+        }
     }
 
     fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {

@@ -108,6 +108,7 @@ fn build_file_chips(
             FileChip {
                 name: name_of(path),
                 edits: u32::try_from(group.len()).unwrap_or(u32::MAX),
+                command_edit: group.iter().any(|b| b.recorded && b.via == BlockVia::Bash),
                 high: group.iter().any(|b| b.importance == Importance::High),
                 matched: !query_lower.is_empty()
                     && group.iter().any(|b| block_matches_query(b, query_lower)),

@@ -3,6 +3,49 @@ use crate::i18n::SetupMsg;
 use rocky_proto::pipe::{TargetHealth, WorktreeEntry};
 
 #[test]
+fn final_review_connection_picker_covers_global_and_unassigned_notices() {
+    use crate::view::{Conn, Model};
+    use rocky_proto::pipe::Health;
+
+    let mut model = Model::new();
+    model.set_conn(Conn::Disconnected);
+    let warnings = model.warnings(&hhmm);
+    assert_eq!(
+        unassigned_connection_notices(&[], &warnings),
+        [Msg::ConnDisconnected]
+    );
+
+    let mut health = setup_with(vec![
+        live("codex", TargetState::Error, None),
+        live("", TargetState::Changed, None),
+    ]);
+    health.cli_found = true;
+    health.version_mismatch = true;
+    model.apply(ServerMsg::Health {
+        health: Health {
+            setup: health,
+            ..Health::default()
+        },
+    });
+    let warnings = model.warnings(&hhmm);
+    let rows = SetupSettings::default().connection_rows(&model.health().setup);
+    let unassigned = unassigned_connection_notices(&rows, &warnings);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].harness, "codex");
+    assert_eq!(
+        unassigned,
+        [
+            Msg::Setup(SetupMsg::NewVersion),
+            Msg::Setup(SetupMsg::Changed {
+                path: "C:/h/.json".into()
+            }),
+            Msg::ConnDisconnected,
+        ]
+    );
+    assert_eq!(unassigned.len() + rows[0].diagnostics.len(), warnings.len());
+}
+
+#[test]
 fn workspace_review_approval_routes_the_codex_trust_note() {
     let mut setup = SetupSettings::default();
     let trust = "Review and trust Rocky's command hooks through Codex /hooks before they run.";

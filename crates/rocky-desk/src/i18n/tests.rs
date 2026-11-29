@@ -660,6 +660,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::OtherRepo
         | CardMsg::FormatCollapse { .. }
         | CardMsg::ViaBash
+        | CardMsg::CommandLinkedEdit
         | CardMsg::BashGroupBefore { .. }
         | CardMsg::BashGroupAfter
         | CardMsg::BashUncertain
@@ -697,7 +698,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    64
+    65
 }
 
 #[test]

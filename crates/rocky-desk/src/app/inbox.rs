@@ -70,13 +70,15 @@ impl DeskView {
                             card_lang,
                         );
                         self.linger.observe(&msg, self.ctl.model.agents(), now);
+                        if let Some(live) = self.live_detail.as_mut() {
+                            live.track_grace(&self.linger, &self.ctl.model, now);
+                        }
                         let legacy_requests = self.ctl.model.apply(msg);
                         if self.ctl.view == View::CardDetail {
                             cards_nav::remember_live_handoff(
                                 &mut live_handoff,
                                 self.live_detail.as_ref(),
                                 &self.cards,
-                                &self.linger,
                             );
                         }
                         for key in self.ctl.collect_timeline_requests(
@@ -173,7 +175,6 @@ impl DeskView {
                 &mut live_handoff,
                 self.live_detail.as_ref(),
                 &self.cards,
-                &self.linger,
             );
             let target = self.translate_target();
             if let Some(msg) = cards_nav::promote_live_detail(
@@ -183,13 +184,16 @@ impl DeskView {
                 target,
                 || self.ctl.next_id(),
             ) {
+                self.ctl.set_inspected_timeline(None, now);
                 self.send_card_msg(msg);
                 changed = true;
             }
         }
         changed |= self.linger.expire(now);
-        if self.live_detail.is_some() && self.live_selection(now).is_none() {
-            self.live_detail = None;
+        if self.live_detail.as_ref().is_some_and(|live| {
+            self.ctl.view != View::CardDetail || !live.is_visible(&self.ctl.model, now)
+        }) {
+            self.clear_live_detail();
             if self.ctl.view == View::CardDetail {
                 self.ctl.view = View::Agents;
             }

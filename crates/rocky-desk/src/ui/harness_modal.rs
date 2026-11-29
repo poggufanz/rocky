@@ -31,6 +31,7 @@ pub(crate) struct HarnessPanel<'a> {
     pub model: &'a SetupSettings,
     pub requests: &'a Requests,
     pub rows: &'a [HarnessRow],
+    pub notices: &'a [Msg],
     pub home: Option<&'a str>,
     pub editable: bool,
 }
@@ -81,7 +82,14 @@ pub(crate) fn harness_modal<T: 'static>(
                 })),
         );
     }
-    if data.rows.is_empty() {
+    if !data.notices.is_empty() {
+        body = body.child(crate::ui::notices::setup_diagnostics(
+            theme,
+            lang,
+            data.notices,
+            data.home,
+        ));
+    } else if data.rows.is_empty() {
         let pending = data.requests.pending(&RequestKind::Plan);
         let label = if pending {
             workspace_text(lang, "Checking connections…", "Memeriksa koneksi…")

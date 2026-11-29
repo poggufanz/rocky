@@ -7,7 +7,7 @@
 //! from the card's Read-tool paths, changes from its blocks.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::pipe::{AgentStatus, Status, TimelineKind};
@@ -122,11 +122,19 @@ pub fn workspace_projects(
         .visible(now_ms)
         .filter(|(a, _)| !model.agents().contains_key(&a.key))
         .map(|(a, _)| (a, Status::Ended));
-    for (agent, status) in live
-        .chain(offline)
-        .filter(|(a, _)| a.key.agent_id.is_empty())
-    {
-        merge_live_session(&mut projects, model, agent, status, lang);
+    let mut seen = BTreeSet::new();
+    for (agent, status) in live.chain(offline) {
+        let project = workspace_project(agent);
+        // Agent keys put each primary first, with a live child available as a fallback.
+        if seen.insert((project.clone(), agent.key.session_id.as_str())) {
+            merge_live_session(
+                projects.entry(project).or_default(),
+                model,
+                agent,
+                status,
+                lang,
+            );
+        }
     }
     let mut rows: Vec<_> = projects
         .into_iter()
@@ -146,14 +154,24 @@ pub fn workspace_projects(
     rows
 }
 
+pub(crate) fn session_agent<'a>(
+    model: &'a Model,
+    project: &ProjectId,
+    session: &str,
+) -> Option<&'a AgentStatus> {
+    model
+        .agents()
+        .values()
+        .find(|a| a.key.session_id == session && workspace_project(a) == *project)
+}
+
 fn merge_live_session(
-    projects: &mut BTreeMap<ProjectId, ProjectSessions>,
+    project: &mut ProjectSessions,
     model: &Model,
     agent: &AgentStatus,
     status: Status,
     lang: UiLang,
 ) {
-    let project = projects.entry(workspace_project(agent)).or_default();
     let id = agent.key.session_id.clone();
     let summary = ActivitySummary::agent(agent, lang);
     project.name = summary.project.or(project.name.take());

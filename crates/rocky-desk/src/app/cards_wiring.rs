@@ -6,6 +6,7 @@ use rocky_proto::pipe::ClientMsg;
 use super::{DeskView, now_ms};
 use crate::cards_model::InspectorPlacement;
 use crate::cards_nav::{self, SearchKeyAction};
+use crate::now_model::LiveSelection;
 use crate::search_input::Key;
 use crate::settings_view::View;
 use crate::ui::cards_view::CardAction;
@@ -63,7 +64,7 @@ impl DeskView {
                 cx.notify();
             }
             CardAction::OpenDetail(card_id) => {
-                self.live_detail = None;
+                self.clear_live_detail();
                 let id = self.next_id();
                 let target = self.translate_target();
                 let msg = cards_nav::open_detail(
@@ -81,8 +82,13 @@ impl DeskView {
                 cx.notify();
             }
             CardAction::OpenLive(project, key) => {
-                self.clear_detail();
-                self.live_detail = Some((project, key));
+                let now = now_ms();
+                let mut live = LiveSelection::new(project, key.clone());
+                live.track_grace(&self.linger, &self.ctl.model, now);
+                self.ctl.set_inspected_timeline(Some(key), now);
+                self.card_detail = None;
+                self.block_diff = None;
+                self.live_detail = Some(live);
                 self.ctl.view = View::CardDetail;
                 self.focus_card(window);
                 cx.notify();
@@ -95,7 +101,7 @@ impl DeskView {
                 }
             }
             CardAction::BackFromDetail => {
-                self.live_detail = None;
+                self.clear_live_detail();
                 cards_nav::back_from_detail(
                     &mut self.ctl.view,
                     &mut self.card_detail,

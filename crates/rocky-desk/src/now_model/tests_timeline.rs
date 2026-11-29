@@ -5,6 +5,68 @@ use super::*;
 use crate::view::Model;
 
 #[test]
+fn final_review_working_to_idle_enters_grace() {
+    let working = agent("interrupted", "", Status::Working, 1_000);
+    let key = working.key.clone();
+    let mut selected = LiveSelection::new(workspace_project(&working), key.clone());
+    let mut model = Model::new();
+    model.apply(snapshot(vec![working.clone()]));
+    let mut linger = SessionLinger::new(50);
+    let idle = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: AgentStatus {
+            status: Status::Idle,
+            last_event_ms: 1_010,
+            ..working
+        },
+    };
+    linger.observe(&idle, model.agents(), 2_000);
+    selected.track_grace(&linger, &model, 2_000);
+    model.apply(idle);
+    assert_eq!(model.agents()[&key].status, Status::Idle);
+    assert_eq!(
+        linger.get(&key, 2_049).map(|(_, state)| state),
+        Some(GraceState::Stopped)
+    );
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_049).unwrap().grace,
+        Some(GraceState::Stopped)
+    );
+    assert!(linger.get(&key, 2_050).is_none());
+    assert!(!selected.is_visible(&model, 2_050));
+}
+
+#[test]
+fn final_review_absent_live_timeline_stays_distinct_from_empty_reply() {
+    let child = agent("session", "child", Status::Working, 1_000);
+    for (lang, loading, empty) in [
+        (UiLang::En, "Loading timeline…", "No steps recorded"),
+        (UiLang::Id, "Memuat linimasa…", "Langkah tidak tercatat"),
+    ] {
+        assert_eq!(
+            live_detail(&child, None, lang, None).timeline_notice(lang),
+            Some(loading)
+        );
+        assert_eq!(
+            live_detail(&child, Some(&[]), lang, None).timeline_notice(lang),
+            Some(empty)
+        );
+        let step = step_entry(
+            900,
+            TimelineKind::Tool,
+            Some("Read"),
+            Some("src/lib.rs"),
+            None,
+            None,
+        );
+        assert_eq!(
+            live_detail(&child, Some(&[step]), lang, None).timeline_notice(lang),
+            None
+        );
+    }
+}
+
+#[test]
 fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
     use rocky_proto::pipe::PromptText;
     use rocky_proto::settings::Settings;
@@ -17,6 +79,7 @@ fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
     });
     model.apply(snapshot(vec![running.clone()]));
     let mut linger = SessionLinger::default();
+    let mut selected = LiveSelection::new(workspace_project(&running), running.key.clone());
     let mut ended = running.clone();
     ended.status = Status::Done;
     let ended = ServerMsg::Status {
@@ -24,6 +87,7 @@ fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
         agent: ended,
     };
     linger.observe(&ended, model.agents(), 2_000);
+    selected.track_grace(&linger, &model, 2_000);
     model.apply(ended);
     assert!(linger.get(&running.key, 2_000).unwrap().0.prompt.is_some());
 
@@ -34,13 +98,21 @@ fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
         },
     };
     linger.observe(&off, model.agents(), 2_100);
+    selected.track_grace(&linger, &model, 2_100);
     model.apply(off);
     let (cached, grace) = linger.get(&running.key, 2_100).unwrap();
     assert_eq!(grace, GraceState::JustFinished);
     assert!(cached.prompt.is_none());
     assert!(model.agents()[&running.key].prompt.is_none());
     assert!(
-        !live_detail(cached, &[], UiLang::En, Some(grace))
+        !selected
+            .detail(&model, UiLang::En, 2_100)
+            .unwrap()
+            .prompt
+            .contains("private live prompt")
+    );
+    assert!(
+        !live_detail(cached, Some(&[]), UiLang::En, Some(grace))
             .prompt
             .contains("private live prompt")
     );
@@ -67,7 +139,7 @@ fn workspace_review_remove_keeps_last_working_status_without_extending_its_grace
 fn workspace_review_permission_tool_is_projected_as_an_activity_note() {
     let mut waiting = agent("waiting", "", Status::NeedsYou, 1_000);
     waiting.summary = Some("Bash".into());
-    let detail = live_detail(&waiting, &[], UiLang::En, None);
+    let detail = live_detail(&waiting, Some(&[]), UiLang::En, None);
     assert_eq!(detail.status_note.as_deref(), Some("Bash"));
     assert_eq!(detail.summary.status, Status::NeedsYou);
 }

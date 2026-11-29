@@ -127,12 +127,12 @@ pub struct CardRow {
     pub files_more: usize,
 }
 
-/// One changed file in the compact Done list: name, how many edits, and
-/// whether any of them is important or matches the search.
+/// One changed file in Activity with the evidence from its displayed edit blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChip {
     pub name: String,
     pub edits: u32,
+    pub command_edit: bool,
     pub high: bool,
     pub matched: bool,
     /// Full path first, then the labels and words of its edits.

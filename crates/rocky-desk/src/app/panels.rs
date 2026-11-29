@@ -82,6 +82,10 @@ impl DeskView {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let rows = self.setup.connection_rows(&self.ctl.model.health().setup);
+        let notices = crate::setup_settings::unassigned_connection_notices(
+            &rows,
+            &self.ctl.model.warnings(&crate::clock::local_hhmm),
+        );
         let body = harness_modal(
             theme,
             HarnessPanel {
@@ -90,6 +94,7 @@ impl DeskView {
                 model: &self.setup,
                 requests: &self.requests,
                 rows: &rows,
+                notices: &notices,
                 home: self.home_dir.as_deref(),
                 editable: self.ctl.model.editable(),
             },

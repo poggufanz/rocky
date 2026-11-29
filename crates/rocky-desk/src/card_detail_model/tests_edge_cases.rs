@@ -5,6 +5,90 @@ use super::tests::{sample_block, sample_card};
 use super::*;
 use crate::i18n::UiLang;
 
+#[test]
+fn final_review_partial_card_labels_only_the_distinct_files_shown() {
+    let mut card = sample_card("partial", 1_000, Some(2_000));
+    card.blocks = vec![
+        sample_block(1, "src/same.rs", vec![]),
+        sample_block(2, "src/same.rs", vec![]),
+    ];
+    card.more_count = 3;
+    let view = build_detail_view(&card, &[], UiLang::En);
+    assert_eq!(view.file_count_text(UiLang::En), "1 file shown");
+    assert_eq!(view.file_count_text(UiLang::Id), "1 file ditampilkan");
+    assert_eq!(view.file_empty_text(UiLang::En), None);
+}
+
+#[test]
+fn final_review_all_trimmed_blocks_disclose_the_omitted_edits() {
+    let mut card = sample_card("all-trimmed", 1_000, Some(2_000));
+    card.more_count = 2;
+    let view = build_detail_view(&card, &[], UiLang::En);
+    assert_eq!(
+        view.file_empty_text(UiLang::En).as_deref(),
+        Some("2 recorded edits omitted")
+    );
+    assert_eq!(
+        view.file_empty_text(UiLang::Id).as_deref(),
+        Some("2 edit tercatat tidak ditampilkan")
+    );
+    assert_eq!(view.file_count_text(UiLang::En), "0 files shown");
+    assert_eq!(view.file_count_text(UiLang::Id), "0 file ditampilkan");
+}
+
+#[test]
+fn final_review_only_evidence_linked_command_steps_carry_the_marker() {
+    use rocky_proto::cards::{BashInfo, BlockVia};
+    let mut card = sample_card("commands", 1_000, Some(2_000));
+    let edit_for = |seq, path, tool_use_ids, candidates| Block {
+        via: BlockVia::Bash,
+        tool_use_ids,
+        bash: Some(BashInfo {
+            cmd: "generate files".into(),
+            candidates,
+        }),
+        ..sample_block(seq, path, vec![])
+    };
+    card.blocks = vec![
+        edit_for(1, "src/id.rs", vec!["linked".into()], 1),
+        edit_for(2, "src/ambiguous.rs", vec![], 2),
+        edit_for(3, "src/seq.rs", vec![], 1),
+        sample_block(4, "src/direct.rs", vec![]),
+    ];
+    let step = |kind, id: Option<&str>, seqs| FlowStep {
+        kind,
+        text: "generate files".into(),
+        ok: false,
+        dur_ms: 50,
+        seqs,
+        exit_code: Some(2),
+        error: None,
+        start_ms: None,
+        end_ms: None,
+        cwd: None,
+        tool_use_id: id.map(str::to_owned),
+        desc: None,
+    };
+    card.flow = vec![
+        step(FlowKind::Cmd, Some("linked"), vec![]),
+        step(FlowKind::Cmd, Some("same-title"), vec![]),
+        step(FlowKind::Cmd, None, vec![2]),
+        step(FlowKind::Cmd, None, vec![3]),
+        step(FlowKind::Cmd, None, vec![4]),
+        step(FlowKind::Edit, Some("linked"), vec![1]),
+    ];
+    let (timeline, _) = recorded_timeline(&card, UiLang::En);
+    assert_eq!(
+        timeline
+            .iter()
+            .map(|step| step.command_edit)
+            .collect::<Vec<_>>(),
+        [true, false, false, true, false, false]
+    );
+    assert_eq!(timeline[0].exit.as_deref(), Some("exit 2"));
+    assert!(!timeline[0].ok);
+}
+
 fn assert_no_control_chars(label: &str, value: &str) {
     assert!(
         !value

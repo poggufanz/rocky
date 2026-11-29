@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rocky_proto::cards::{Block, Card, CoverageState, FlowKind, FlowStep, Importance, Sequence};
+use rocky_proto::cards::{
+    Block, BlockVia, Card, CoverageState, FlowKind, FlowStep, Importance, Sequence,
+};
 use rocky_proto::pipe::{BlockSnippet, ClientMsg, RelatedAttempt, SnippetLine};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
@@ -11,7 +13,7 @@ use crate::cards_model::{
     ActivitySummary, block_kind, block_status, cut_to_limit, format_symbol, last_path_segment,
     prompt_display, prompt_title, repo_name, sanitize_single_line, status_chip,
 };
-use crate::i18n::{CardMsg, UiLang, card_text, label_chip};
+use crate::i18n::{CardMsg, UiLang, card_text, label_chip, workspace_text};
 
 mod diff;
 mod related;
@@ -132,10 +134,20 @@ impl DetailModel {
         self.pending_id
     }
 
-    pub(crate) fn observe_revision(&mut self, card: &Card) {
+    pub(crate) fn observe_revision(&mut self, card: &Card) -> bool {
         if card.card_id == self.card_id && self.rev.is_none_or(|rev| card.rev > rev) {
             self.refresh_rev = self.refresh_rev.max(Some(card.rev));
+            return true;
         }
+        false
+    }
+
+    pub(crate) fn revision(&self) -> Option<u32> {
+        self.rev
+    }
+
+    pub(crate) fn revision_is_stale(&self) -> bool {
+        self.revision_pending || self.refresh_rev > self.rev
     }
 
     /// Coalesce pushes arriving while a detail request is in flight.
@@ -323,6 +335,7 @@ pub struct DetailView {
     pub prompt_is_notice: bool,
     pub meta: String,
     pub groups: Vec<QuoteGroup>,
+    omitted_edits: u32,
     pub sequence_line: Option<String>,
     pub timeline: Vec<Step>,
     pub timeline_more: Option<String>,
@@ -335,11 +348,42 @@ impl DetailView {
         self.groups.iter().flat_map(|group| &group.blocks)
     }
 
-    pub(crate) fn file_count(&self) -> usize {
+    fn file_count(&self) -> usize {
         self.blocks()
             .map(|block| block.path.as_str())
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    pub(crate) fn file_count_text(&self, lang: UiLang) -> String {
+        let n = self.file_count();
+        let file = if n == 1 || lang == UiLang::Id {
+            "file"
+        } else {
+            "files"
+        };
+        let status = if self.omitted_edits == 0 {
+            workspace_text(lang, "edited", "diubah")
+        } else {
+            workspace_text(lang, "shown", "ditampilkan")
+        };
+        format!("{n} {file} {status}")
+    }
+
+    pub(crate) fn file_empty_text(&self, lang: UiLang) -> Option<String> {
+        self.groups
+            .is_empty()
+            .then(|| match (self.omitted_edits, lang) {
+                (0, _) => workspace_text(
+                    lang,
+                    "No file edits recorded",
+                    "Perubahan file tidak tercatat",
+                )
+                .into(),
+                (1, UiLang::En) => "1 recorded edit omitted".into(),
+                (n, UiLang::En) => format!("{n} recorded edits omitted"),
+                (n, UiLang::Id) => format!("{n} edit tercatat tidak ditampilkan"),
+            })
     }
 
     pub(crate) fn first_diff_seq(&self) -> Option<u32> {
@@ -390,6 +434,7 @@ pub enum CodeLine {
 pub struct Step {
     pub ok: bool,
     pub kind: FlowKind,
+    pub command_edit: bool,
     pub title: String,
     pub dur: String,
     pub exit: Option<String>,
@@ -442,6 +487,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
         prompt_is_notice,
         meta: build_meta(card, lang),
         groups,
+        omitted_edits: card.more_count,
         sequence_line,
         timeline,
         timeline_more,
@@ -698,6 +744,17 @@ fn build_step(
     Step {
         ok: step.ok,
         kind: step.kind,
+        command_edit: step.kind == FlowKind::Cmd
+            && block_by_seq.values().any(|block| {
+                block.recorded
+                    && block.via == BlockVia::Bash
+                    && block.bash.as_ref().is_none_or(|bash| bash.candidates <= 1)
+                    && (step.seqs.contains(&block.seq)
+                        || step
+                            .tool_use_id
+                            .as_ref()
+                            .is_some_and(|id| !id.is_empty() && block.tool_use_ids.contains(id)))
+            }),
         title: build_step_title(step, block_by_seq),
         dur: format_step_dur(step.dur_ms),
         exit,
