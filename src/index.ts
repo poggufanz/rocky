@@ -24,6 +24,7 @@
 import { fileURLToPath } from "node:url";
 import { CliUsageError, parseExactCommand, reportCliUsage } from "./commands/cli-args.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/package-info.js";
+import { ANTIGRAVITY_RESPONSES, isAntigravityHookEvent, type AntigravityHookEvent } from "./harnesses/antigravity-events.js";
 import { detail, flushHookSpeech, say } from "./ui/rocky.js";
 
 /**
@@ -148,7 +149,7 @@ usage:
   rocky setup --harness     open a checkbox picker (Up/Down, Space, Enter) for hosts.
   rocky setup --harness <id> [--harness <id>] [--yes]
                             configure only the named hosts: claude-code, codex,
-                            opencode, gemini-cli, copilot-cli, and cursor have MCP adapters.
+                            opencode, gemini-cli, copilot-cli, cursor, and antigravity have MCP adapters.
   rocky setup --harness generic
                             print MCP and AGENTS.md instructions for manual setup.
   rocky setup --mcp-exposure sanitized|raw
@@ -192,6 +193,8 @@ usage:
                             captures local hook evidence and allows prompt submission.
   rocky hook agent-event copilot-cli|vscode [event]
                             captures local hook evidence. The event may come from argv.
+  rocky hook agent-event antigravity PreToolUse|PostToolUse|Stop
+                            ingest one Antigravity hook event from stdin
   rocky hook agent-event generic --rationale "<text>" [--files a.ts,b.ts]
                             any agent can record why here, in one line. No vendor
                             log needed.
@@ -245,6 +248,7 @@ type HookRequest =
   | { kind: "install" | "uninstall" | "status" }
   | { kind: "cursor-agent-event"; promptHook: boolean }
   | { kind: "copilot-agent-event"; harness: "copilot-cli" | "vscode"; event?: string; personal: boolean }
+  | { kind: "antigravity-agent-event"; event: AntigravityHookEvent }
   | {
     kind: "agent-event";
     adapter: "claude-code" | "codex" | "gemini-cli" | "generic";
@@ -350,6 +354,9 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
       || (adapter === "copilot-cli" && flagArgs.length === 2 && flagArgs[1] === "--personal"))) {
       return { kind: "copilot-agent-event", harness: adapter, event: flagArgs[0], personal: flagArgs.length === 2 };
     }
+    if (adapter === "antigravity" && flagArgs.length === 1 && isAntigravityHookEvent(flagArgs[0])) {
+      return { kind: "antigravity-agent-event", event: flagArgs[0] };
+    }
     if (adapter === "gemini-cli" && flagArgs.length === 0) return { kind: "agent-event", adapter };
     if (adapter === "generic" || adapter === "claude-code") {
       const { rationale, explainCode, explainBusiness, files, positionals } = parseNotifyFlags(flagArgs);
@@ -413,7 +420,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|cursor|copilot-cli|vscode|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
   );
 }
 
@@ -593,6 +600,23 @@ function runGeminiAgentEvent(): Promise<number> {
   });
 }
 
+function runAntigravityAgentEvent(event: AntigravityHookEvent): Promise<number> {
+  return runJsonStdinHook({
+    fallback: ANTIGRAVITY_RESPONSES[event],
+    load: async () => {
+      const { antigravityAgentHook } = await import("./commands/antigravity-agent-hook.js");
+      const { LISTEN_INGRESS_MAX_BYTES, recordHookListeningEvent } = await import("./listening/hook-ingress.js");
+      return {
+        maxBytes: LISTEN_INGRESS_MAX_BYTES,
+        handle: (bytes) => antigravityAgentHook(bytes, event, listenHostConsent("antigravity")
+          ? (fields) => { recordHookListeningEvent("antigravity", fields, "local", true); }
+          : undefined),
+      };
+    },
+    onReadError: "drop",
+  });
+}
+
 function runCursorAgentEvent(promptHook: boolean): Promise<number> {
   const started = performance.now();
   return runJsonStdinHook({
@@ -757,6 +781,7 @@ async function main(): Promise<number> {
           case "agent-event":
             if (parsed.kind === "cursor-agent-event") return runCursorAgentEvent(parsed.promptHook);
             if (parsed.kind === "copilot-agent-event") return runCopilotAgentEvent(parsed.harness, parsed.event, parsed.personal);
+            if (parsed.kind === "antigravity-agent-event") return runAntigravityAgentEvent(parsed.event);
             if (parsed.kind === "agent-event") {
               if (parsed.adapter === "gemini-cli") return runGeminiAgentEvent();
               const { agentEvent } = await import("./commands/agent-hook.js");

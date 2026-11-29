@@ -213,7 +213,7 @@ function defaultEntryPath(): string {
 
 /** Build one absolute, safely quoted Rocky hook command. */
 export function rockyHookCommand(
-  adapter: "claude-code" | "codex",
+  adapter: "claude-code" | "codex" | "antigravity",
   execPath = process.execPath,
   scriptPath = defaultEntryPath(),
 ): string {

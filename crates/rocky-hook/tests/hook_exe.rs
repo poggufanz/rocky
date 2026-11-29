@@ -56,6 +56,54 @@ fn spool_files(home: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[test]
+fn antigravity_responses_are_exact_and_desk_projects_native_hooks() {
+    let payload = br#"{
+        "conversationId": "antigravity-session",
+        "workspacePaths": ["/workspace"],
+        "toolCall": {"name": "write_to_file", "args": {"TargetFile": "/workspace/file.ts"}},
+        "stepIdx": 4,
+        "lastUserInput": "private-prompt",
+        "hookEventName": "PostToolUse"
+    }"#;
+    for (event, response) in [
+        ("PreToolUse", b"".as_slice()),
+        ("PostToolUse", b"{}"),
+        ("Stop", br#"{"decision":""}"#),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let args = ["desk-hook", "antigravity", event];
+        assert_eq!(
+            run(&args, payload, home.path()),
+            (0, response.to_vec(), vec![])
+        );
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let record = fs::read_to_string(&files[0]).unwrap();
+        assert!(!record.contains("private-prompt"));
+        let record: SpoolRecord = serde_json::from_str(&record).unwrap();
+        assert_eq!(record.harness, "antigravity");
+        let SpoolBody::Event { event: captured } = record.body else {
+            panic!("expected a native Antigravity event")
+        };
+        assert_eq!(captured.hook_event_name, event);
+        assert_eq!(captured.session_id, "antigravity-session");
+        assert_eq!(captured.cwd.as_deref(), Some("/workspace"));
+        if event != "Stop" {
+            assert_eq!(captured.tool_name.as_deref(), Some("Write"));
+            assert_eq!(captured.tool_use_id.as_deref(), Some("step-4"));
+        }
+        assert_eq!(
+            captured.target_path.as_deref(),
+            (event == "PostToolUse").then_some("/workspace/file.ts")
+        );
+        assert_eq!(
+            run(&args, b"{", home.path()),
+            (0, response.to_vec(), vec![])
+        );
+    }
+}
+
 fn read_record(path: &Path) -> SpoolRecord {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }

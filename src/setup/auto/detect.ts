@@ -3,6 +3,7 @@ import { dirname, join, posix, win32 } from "node:path";
 import * as hostPath from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
+import { resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveCodexHome } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot-cli.js";
 import { CURSOR_EXECUTABLES, isCursorInstallPath, resolveCursorMcpPath } from "../harness-cursor.js";
@@ -97,6 +98,12 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
     acceptBinary: (name, path) => name !== "agent" || isCursorInstallPath(realpath(path, realpathSync.native) ?? ""),
     configPresent: (d) => d.fileExists(dirname(resolveCursorMcpPath(d.home)))
       || (typeof d.env.CURSOR_HOME === "string" && validateConfigLocation("cursor", d.env.CURSOR_HOME, d).ok),
+  },
+  antigravity: {
+    binaries: ["agy"],
+    configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home)))
+      || d.fileExists(join(d.home, ".gemini", "antigravity-cli"))
+      || d.fileExists(join(d.home, ".gemini", "antigravity-ide")),
   },
 };
 

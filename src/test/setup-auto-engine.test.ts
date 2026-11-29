@@ -25,6 +25,7 @@ import { deskHookCommandFor } from "../setup/desk-hooks.js";
 import { copilotCliHookCommand, copilotEventCommand, copilotHookEdits } from "../setup/copilot-hooks.js";
 import { cursorCliHookCommand } from "../setup/cursor-hooks.js";
 import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
+import { antigravityCliHookCommand } from "../setup/antigravity-hooks.js";
 import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
@@ -98,7 +99,7 @@ function hookFixture(t: test.TestContext) {
 
 test("registered hook adapters plan and apply in detection order, and remove even when disabled", async (t) => {
   const { ctx, home, record, settings, hooks } = hookFixture(t);
-  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex", "gemini-cli", "cursor", "copilot-cli"]);
+  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex", "gemini-cli", "cursor", "copilot-cli", "antigravity"]);
   const orderedTargets = [
     ["claude-code", "agent-hooks", settings],
     ["claude-code", "desk-hooks", settings],
@@ -306,6 +307,78 @@ test("a detected harness whose config folder does not exist yet gets no target",
 
   assert.deepEqual(gemini, []);
   assert.equal((await removeAll(f.ctx, undefined)).some((report) => report.path === geminiPath), false);
+});
+
+test("Antigravity migrates hooks to Desk in place and leaves conflicting workspace hooks read-only", async (t) => {
+  const { root, home, ctx } = fixture(t);
+  const configDir = join(home, ".gemini", "config");
+  const path = join(configDir, "hooks.json");
+  const mcpDir = join(home, ".gemini", "antigravity");
+  mkdirSync(mcpDir, { recursive: true });
+  const mcp = join(mcpDir, "mcp_config.json");
+  writeFileSync(mcp, '{ "mcpServers": { /* keep MCP */ "other": { "command": "other" } } }');
+  ctx.paths.entryPath = join(root, "rocky", "dist", "index.js");
+  mkdirSync(dirname(ctx.paths.entryPath), { recursive: true });
+  writeFileSync(ctx.paths.entryPath, "");
+  writeFileSync(join(root, "rocky", "package.json"), JSON.stringify({ name: PACKAGE_NAME }));
+
+  const repo = join(root, "repo");
+  const subdir = join(repo, "subdir");
+  mkdirSync(subdir, { recursive: true });
+  mkdirSync(join(repo, ".git"));
+  mkdirSync(join(repo, ".agents"));
+  const workspace = join(repo, ".agents", "hooks.json");
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  const cli = antigravityCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
+  const conflict = `{ "workspace": { /* keep workspace */ "Stop": [{ "command": ${JSON.stringify(`${cli} Stop`)} }] } }`;
+  const workspaceForeign = '{ "workspace": { "Stop": [{ "command": "foreign" }] } }';
+  const cwd = process.cwd();
+  try {
+    process.chdir(subdir);
+    writeFileSync(workspace, conflict);
+    assert.ok(inspectAll(ctx, record).some((report) => report.path === path && report.state === "refused"));
+    const blocked = (await applyAll(ctx, record)).find((report) => report.path === path);
+    assert.equal(blocked?.state, "refused");
+    assert.ok(blocked?.detail?.includes(workspace));
+    assert.equal(existsSync(path), false);
+    assert.equal(readFileSync(workspace, "utf8"), conflict);
+
+    writeFileSync(workspace, workspaceForeign);
+    assert.ok((await applyAll(ctx, record)).some((report) => report.path === path && report.state === "written"));
+    assert.equal(readFileSync(workspace, "utf8"), workspaceForeign);
+  } finally {
+    process.chdir(cwd);
+  }
+  const foreign = `${antigravityCliHookCommand(ctx.paths.nodePath, join(root, "foreign", "dist", "index.js"))} Stop`;
+  const hookName = process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook";
+  const foreignDeskPath = join(root, "foreign", hookName);
+  const foreignDesk = `${deskHookCommandFor(foreignDeskPath, "antigravity", () => true)} Stop`;
+  const current = readFileSync(path, "utf8")
+    .replace(JSON.stringify(`${cli} Stop`), `${JSON.stringify(`${cli} Stop`)} /* keep command */, "timeout": 11`)
+    .replace(/"Stop":\s*\[/u, `"Stop": [ /* keep foreign */ { "command": ${JSON.stringify(foreign)} }, { "command": ${JSON.stringify(foreignDesk)} },`);
+  writeFileSync(path, current.replace(/\{/, '{\n  "other": { "Stop": [{ "command": "user-hook" }] }, // keep root sibling\n'));
+  ctx.paths.deskHookBin = join(root, hookName);
+  writeFileSync(ctx.paths.deskHookBin, "");
+  const desk = deskHookCommandFor(ctx.paths.deskHookBin, "antigravity");
+  assert.ok((await applyAll(ctx, record)).some((report) => report.path === path && report.kind === "desk-hooks"
+    && report.state === "written"));
+  const installed = readFileSync(path, "utf8");
+  for (const fragment of ["keep command", "keep root sibling", "keep foreign", '"timeout": 11',
+    JSON.stringify(foreign), JSON.stringify(foreignDesk), "user-hook"]) {
+    assert.ok(installed.includes(fragment), fragment);
+  }
+  for (const event of ["PreToolUse", "PostToolUse", "Stop"]) assert.ok(installed.includes(JSON.stringify(`${desk} ${event}`)));
+  assert.ok(readFileSync(mcp, "utf8").includes("/* keep MCP */"));
+  assert.ok((await applyAll(ctx, record)).every(({ state }) => state === "ok"));
+  assert.equal(readFileSync(path, "utf8"), installed);
+  assert.ok((await removeHarness(ctx, record, "antigravity")).some(({ path: target, state }) => target === path && state === "written"));
+  const removed = readFileSync(path, "utf8");
+  assert.ok(removed.includes(JSON.stringify(foreign)));
+  assert.ok(removed.includes(JSON.stringify(foreignDesk)));
+  assert.ok(!removed.includes(JSON.stringify(`${desk} Stop`)));
+  assert.equal(readFileSync(workspace, "utf8"), workspaceForeign);
 });
 
 test("the harness gets its target once its config folder appears", (t) => {

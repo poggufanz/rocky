@@ -23,6 +23,7 @@ import {
   type TomlBlock,
 } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
+import { resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
 import { resolveCursorMcpPath, toCursorEntry } from "../harness-cursor.js";
 import {
@@ -94,6 +95,7 @@ function jsonHarnessFor(harness: McpHarnessId): {
     case "copilot-cli":
       return { containerKey: "mcpServers", toEntry: toCopilotEntry, fromEntry: entryToStoredRegistration };
     case "gemini-cli":
+    case "antigravity":
       return { containerKey: "mcpServers", toEntry: toGeminiEntry, fromEntry: entryToStoredRegistration };
     case "cursor":
       return { containerKey: "mcpServers", toEntry: toCursorEntry, fromEntry: entryToStoredRegistration };
@@ -117,6 +119,8 @@ function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
       return resolveOpencodeConfigPath(input);
     case "gemini-cli":
       return resolveGeminiSettingsPath(input);
+    case "antigravity":
+      return resolveAntigravityMcpPath(d.home);
     case "cursor":
       return resolveCursorMcpPath(d.home);
   }
@@ -124,7 +128,7 @@ function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
 
 /** The environment value that relocates a default target, when one is set. */
 function envConfigLocation(harness: McpHarnessId, d: DetectEnv): string | undefined {
-  if (harness === "cursor") return undefined;
+  if (harness === "cursor" || harness === "antigravity") return undefined;
   const value = harness === "claude-code"
     ? d.env.CLAUDE_CONFIG_DIR
     : harness === "codex"

@@ -191,6 +191,15 @@ test("CLI startup and the hook lanes load harness decoders lazily", () => {
   }
 });
 
+test("Antigravity keeps each stdout contract when the hook module cannot load", (t) => {
+  const root = installStartupClosure(t);
+  for (const [event, stdout] of Object.entries({ PreToolUse: "", PostToolUse: "{}", Stop: '{"decision":""}' })) {
+    const result = runInstalledEntry(root, ["hook", "agent-event", "antigravity", event], "{}");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, stdout);
+  }
+});
+
 test("hook tool-result prints {} and exits 0 when the tool-result module cannot load", (t) => {
   const root = installStartupClosure(t);
   mkdirSync(join(root, "commands"), { recursive: true });

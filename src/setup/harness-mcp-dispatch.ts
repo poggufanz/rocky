@@ -8,6 +8,7 @@ import { createHarnessOpencodeAdapter } from "./harness-opencode.js";
 import { createHarnessGeminiAdapter } from "./harness-gemini-cli.js";
 import { createHarnessCopilotAdapter } from "./harness-copilot-cli.js";
 import { createHarnessCursorAdapter } from "./harness-cursor.js";
+import { createHarnessAntigravityAdapter } from "./harness-antigravity.js";
 
 export interface HarnessMcpDispatchDeps {
   runner: ProcessRunner;
@@ -23,6 +24,7 @@ const adapterFactories: Partial<Record<HarnessId, (deps: HarnessMcpDispatchDeps)
   "gemini-cli": createHarnessGeminiAdapter,
   "copilot-cli": createHarnessCopilotAdapter,
   cursor: createHarnessCursorAdapter,
+  antigravity: createHarnessAntigravityAdapter,
 };
 
 /** Hosts with an MCP adapter; the setup picker offers only these. */

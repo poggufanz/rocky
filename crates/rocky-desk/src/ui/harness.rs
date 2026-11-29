@@ -16,6 +16,7 @@ pub enum HarnessKind {
     ClaudeCode,
     Codex,
     GeminiCli,
+    Antigravity,
     Cursor,
     CopilotCli,
     VsCode,
@@ -28,6 +29,7 @@ impl HarnessKind {
             Some("claude-code") => HarnessKind::ClaudeCode,
             Some("codex") => HarnessKind::Codex,
             Some("gemini-cli") => HarnessKind::GeminiCli,
+            Some("antigravity") => HarnessKind::Antigravity,
             Some("cursor") => HarnessKind::Cursor,
             Some("copilot-cli") => HarnessKind::CopilotCli,
             Some("vscode") => HarnessKind::VsCode,
@@ -40,6 +42,7 @@ impl HarnessKind {
             HarnessKind::ClaudeCode => "Claude Code".to_string(),
             HarnessKind::Codex => "Codex".to_string(),
             HarnessKind::GeminiCli => "Gemini CLI".to_string(),
+            HarnessKind::Antigravity => "Antigravity".to_string(),
             HarnessKind::Cursor => "Cursor".to_string(),
             HarnessKind::CopilotCli => "Copilot CLI".to_string(),
             HarnessKind::VsCode => "VS Code Local".to_string(),
@@ -67,6 +70,12 @@ pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
             .into_any_element(),
         HarnessKind::GeminiCli => svg()
             .path("icons/gemini.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(TEXT_DARK))
+            .into_any_element(),
+        HarnessKind::Antigravity => svg()
+            .path("icons/antigravity.svg")
             .size(size)
             .flex_shrink_0()
             .text_color(rgb(TEXT_DARK))
@@ -157,6 +166,10 @@ mod tests {
         assert_eq!(
             HarnessKind::from_id(Some("gemini-cli")).display_name(),
             "Gemini CLI"
+        );
+        assert_eq!(
+            HarnessKind::from_id(Some("antigravity")).display_name(),
+            "Antigravity"
         );
         assert_eq!(
             HarnessKind::from_id(Some("opencode")).display_name(),

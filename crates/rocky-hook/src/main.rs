@@ -53,6 +53,14 @@ fn run() {
 }
 
 fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
+    if harness == "antigravity" {
+        let response = match event {
+            Some("Stop") => b"{\"decision\":\"\"}".as_slice(),
+            Some("PostToolUse") => b"{}",
+            _ => b"",
+        };
+        let _ = std::io::stdout().write_all(response);
+    }
     let cursor_prompt = harness == "cursor" && event == Some("beforeSubmitPrompt");
     if cursor_prompt {
         allow_cursor_prompt();

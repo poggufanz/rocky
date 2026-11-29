@@ -130,7 +130,7 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
     label: "Antigravity",
     family: "gemini-json",
     surfaces: ["cli", "ide"],
-    deskSupported: false,
+    deskSupported: true,
     envVars: [],
     mcpConfigPathHints: ["~/.gemini/antigravity/mcp_config.json"],
     evidenceHints: ["agy CLI", "IDE config"],

@@ -52,6 +52,7 @@ pub fn harness_name(id: &str) -> String {
         "copilot-cli" => "Copilot CLI",
         "gemini-cli" => "Gemini CLI",
         "cursor" => "Cursor",
+        "antigravity" => "Antigravity",
         other => other,
     }
     .to_string()
