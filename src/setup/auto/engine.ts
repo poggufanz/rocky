@@ -175,12 +175,12 @@ function readText(path: string): string | undefined {
 }
 
 /**
- * Keeps only snippets actually present in the file now, and turns a target
- * whose own bytes are incomplete into an error instead of a false success.
+ * Verify updated expectations and retain the last known snippets for failed targets.
  */
 function expectedFilesAfterWrite(
   candidates: readonly ExpectedCandidate[],
   reports: AutoTargetReport[],
+  previous: readonly ExpectedFile[] = [],
 ): ExpectedFile[] {
   const merged = new Map<string, ExpectedCandidate>();
   for (const candidate of candidates) {
@@ -191,7 +191,7 @@ function expectedFilesAfterWrite(
     }
     merged.set(candidate.path, entry);
   }
-  const files: ExpectedFile[] = [];
+  const files = new Map<string, ExpectedFile>();
   for (const { path, snippets, verification } of merged.values()) {
     const bytes = verification === undefined ? readText(path) : verification.readBytes();
     const present = bytes === undefined
@@ -209,9 +209,13 @@ function expectedFilesAfterWrite(
           : "expected bytes not found after write";
       }
     }
-    if (present.length > 0) files.push({ path, snippets: present });
+    if (present.length > 0) files.set(path, { path, snippets: present });
   }
-  return files;
+  const failedPaths = new Set(reports.filter(({ state }) => state === "error").map(({ path }) => path));
+  for (const file of previous) {
+    if (failedPaths.has(file.path)) files.set(file.path, file);
+  }
+  return [...files.values()];
 }
 
 /** Apply every in-scope target, then publish the bytes a daemon will check. */
@@ -249,7 +253,9 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
     candidates.push(...shellSnippets(ctx.shell));
   }
   for (const hook of hooks) hook.finish?.();
-  writeExpected(ctx.rockyHome, { ...run.expected, files: expectedFilesAfterWrite(candidates, reports) });
+  writeExpected(ctx.rockyHome, {
+    ...run.expected, files: expectedFilesAfterWrite(candidates, reports, run.expected.files),
+  });
   return reports;
 }
 

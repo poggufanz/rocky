@@ -195,10 +195,11 @@ export function createJsonMcpAdapter(
 
   return {
     id: client,
-    async inspect(registration) {
+    async inspect(registration, mode) {
       if (await executablePath() === undefined) return { state: "blocked", detail: missing };
       if (typeof target !== "string") return { state: "unreadable", detail: target.inspectDetail };
-      return inspectTargets(target, registration);
+      return mode === "configure" ? inspectConfig(target, readJsoncObject(target), registration)
+        : inspectTargets(target, registration);
     },
     async configure(registration, replace) {
       const exe = await executablePath();

@@ -345,7 +345,7 @@ async function consentResults(
   const inspectionFailures = new Map<SetupClientAdapter, SetupResult>();
   for (const adapter of adapters) {
     try {
-      inspections.set(adapter, await adapter.inspect(registration));
+      inspections.set(adapter, await adapter.inspect(registration, mode));
     } catch {
       inspectionFailures.set(adapter, failedHostOperation(adapter.id, "Host inspection failed"));
     }

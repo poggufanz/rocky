@@ -88,7 +88,7 @@ function tomlStoredExposure(blockText: string): string | undefined {
 
 function jsonHarnessFor(harness: McpHarnessId): {
   containerKey: string;
-  toEntry(registration: McpRegistration): Record<string, unknown>;
+  toEntry(registration: McpRegistration, existing?: unknown): Record<string, unknown>;
   fromEntry(entry: unknown): McpRegistration | undefined;
 } {
   switch (harness) {
@@ -282,7 +282,7 @@ function entryOwnership(
   }
   return {
     owned: true,
-    identical: JSON.stringify(entry) === JSON.stringify(cfg.toEntry(registration)),
+    identical: JSON.stringify(entry) === JSON.stringify(cfg.toEntry(registration, entry)),
     stored,
   };
 }
@@ -342,8 +342,9 @@ export function applyMcp(
     : reg;
   try {
     const { containerKey, toEntry } = jsonHarnessFor(t.harness);
-    const entry = toEntry(registration);
-    if (read.status === "present" && JSON.stringify(read.container.rocky) === JSON.stringify(entry)) {
+    const existing = read.status === "present" ? read.container.rocky : undefined;
+    const entry = toEntry(registration, existing);
+    if (read.status === "present" && JSON.stringify(existing) === JSON.stringify(entry)) {
       return { report: report(t, "ok") };
     }
     const outcome = writeRockyMcpEntry(t.path, containerKey, entry, read.prior, false);

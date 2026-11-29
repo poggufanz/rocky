@@ -28,6 +28,7 @@ import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
 import { antigravityCliHookCommand } from "../setup/antigravity-hooks.js";
 import { antigravityMcpPaths } from "../setup/harness-antigravity.js";
 import { toGeminiEntry } from "../setup/harness-gemini-cli.js";
+import { toOpencodeEntry } from "../setup/harness-opencode.js";
 import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
@@ -332,6 +333,27 @@ for (const [profile, folder] of [["antigravity-cli", "config"], ["antigravity-id
     assert.deepEqual(mcpReport(await applyAll(ctx, record)), { ...target, state: "written" });
   });
 }
+
+test("auto-apply keeps an owned OpenCode MCP entry disabled through a rewrite", async (t) => {
+  const { ctx } = fixture(t);
+  const { path } = mcpTargets("opencode", ctx.detect, [])[0];
+  mkdirSync(dirname(path), { recursive: true });
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  const disabled = { ...toOpencodeEntry(ctx.registration), enabled: false };
+  const original = JSON.stringify({ mcp: { rocky: disabled } });
+  writeFileSync(path, original);
+
+  assert.deepEqual((await applyAll(ctx, record)).map(({ state }) => state), ["ok"]);
+  assert.equal(readFileSync(path, "utf8"), original);
+  ctx.registration = { ...ctx.registration, env: { ...ctx.registration.env, ROCKY_TEST_UPDATED: "1" } };
+  assert.deepEqual((await applyAll(ctx, record)).map(({ state }) => state), ["written"]);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).mcp.rocky, {
+    ...toOpencodeEntry(ctx.registration), enabled: false,
+  });
+  assert.deepEqual((await applyAll(ctx, record)).map(({ state }) => state), ["ok"]);
+});
 
 test("Antigravity still tracks and removes the CLI MCP registration after the IDE appears", async (t) => {
   const { ctx, home, record } = hookFixture(t);

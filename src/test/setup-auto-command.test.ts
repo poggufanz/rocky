@@ -719,7 +719,7 @@ test("existing Desk approval requires an explicit opt-in for each unverified har
   assert.equal(existsSync(join(f.home, ".vscode", "hooks.json")), false);
 });
 
-test("older Desk approval keeps an owned OpenCode MCP registration active and monitored", async (t) => {
+test("older Desk approval keeps OpenCode monitored through malformed config and repair", async (t) => {
   const f = fixture(t);
   const [{ path }] = mcpTargets("opencode", f.ctx.detect, []);
   mkdirSync(dirname(path), { recursive: true });
@@ -735,7 +735,16 @@ test("older Desk approval keeps an owned OpenCode MCP registration active and mo
     assert.deepEqual(json.targets, [active]);
   }
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), withRocky);
-  assert.ok(readExpected(f.rh).files.some((file) => file.path === path));
+  const prior = readExpected(f.rh).files;
+  assert.ok(prior.some((file) => file.path === path));
+  const malformed = `{"mcp":{"rocky":{"command":[${JSON.stringify(f.ctx.registration.command)},`;
+  writeFileSync(path, malformed);
+  const failed = await run(f, ["apply", "--json"]);
+  assert.deepEqual(failed.json.targets, [{
+    ...active, state: "error", detail: `MCP config is unreadable: ${path}`,
+  }]);
+  assert.deepEqual(readExpected(f.rh).files, prior);
+  assert.equal(readFileSync(path, "utf8"), malformed);
   writeFileSync(path, JSON.stringify({ mcp: { other } }));
   assert.deepEqual((await run(f, ["status", "--json"])).json.targets, [{ ...active, state: "missing" }]);
   assert.deepEqual((await run(f, ["apply", "--json"])).json.targets, [{ ...active, state: "written" }]);
