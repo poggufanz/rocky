@@ -594,7 +594,12 @@ function runCursorAgentEvent(promptHook: boolean): Promise<number> {
       const { TOOL_RESULT_STDIN_CAP_BYTES, cursorAgentHook } = await import("./commands/cursor-agent-hook.js");
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
-        handle: (bytes) => cursorAgentHook(bytes, promptHook, listenHostConsent("cursor"), started),
+        handle: (bytes) => cursorAgentHook(bytes, promptHook, started, listenHostConsent("cursor")
+          ? async (fields) => {
+            const { LISTEN_INGRESS_MAX_BYTES, recordHookListeningEvent } = await import("./listening/hook-ingress.js");
+            if (bytes.byteLength <= LISTEN_INGRESS_MAX_BYTES) recordHookListeningEvent("cursor", fields, "local", true);
+          }
+          : undefined),
       };
     },
     onReadError: "drop",

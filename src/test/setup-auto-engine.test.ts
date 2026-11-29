@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { PACKAGE_NAME } from "../core/package-info.js";
 import { applyAll, inspectAll, removeAll, removeCardData, removeHarness, type AutoContext } from "../setup/auto/engine.js";
 import { deskHookCommandFor } from "../setup/desk-hooks.js";
 import { cursorCliHookCommand } from "../setup/cursor-hooks.js";
@@ -385,12 +386,20 @@ test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreig
   const dir = join(home, ".cursor");
   const path = join(dir, "hooks.json");
   mkdirSync(dir);
-  const cli = cursorCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
+  ctx.paths.entryPath = join(root, "rocky-current", "dist", "index.js");
+  const oldEntry = join(root, "rocky-previous", "dist", "index.js");
+  for (const entry of [ctx.paths.entryPath, oldEntry]) {
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, "");
+    writeFileSync(join(dirname(dirname(entry)), "package.json"), JSON.stringify({ name: PACKAGE_NAME }));
+  }
+  const cli = cursorCliHookCommand(ctx.paths.nodePath, oldEntry);
+  const foreign = { command: '"/usr/bin/node" "/opt/tools/audit.js" hook agent-event cursor' };
   writeFileSync(path, `{
     // user root comment
     "hooks": {
       "stop": [
-        { "command": "user-stop" },
+        ${JSON.stringify(foreign)},
         { "command": ${JSON.stringify(cli)} /* preserve command comment */, "timeout": 7 }
       ],
       "afterFileEdit": [{ "command": "user-edit" }] // user event comment
@@ -412,7 +421,9 @@ test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreig
     return JSON.parse(JSON.stringify(parsed.value.hooks)) as Record<string, { command: string; timeout?: number }[]>;
   };
   const cliHooks = readHooks();
-  assert.deepEqual(cliHooks.stop[0], { command: "user-stop" });
+  assert.deepEqual(cliHooks.stop, [foreign, {
+    command: cursorCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath), timeout: 7,
+  }]);
   assert.ok(cliHooks.beforeSubmitPrompt[0].command.endsWith(" hook agent-event cursor beforeSubmitPrompt"));
   ctx.paths.deskHookBin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
   writeFileSync(ctx.paths.deskHookBin, "");
@@ -420,7 +431,7 @@ test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreig
   const applied = await applyAll(ctx, record);
   assert.equal(applied.find(({ kind }) => kind === "desk-hooks")?.state, "written", JSON.stringify(applied));
   assert.deepEqual(readHooks(), {
-    stop: [{ command: "user-stop" }, { command: desk, timeout: 7 }],
+    stop: [foreign, { command: desk, timeout: 7 }],
     afterFileEdit: [{ command: "user-edit" }],
     beforeSubmitPrompt: [{ command: `${desk} beforeSubmitPrompt` }],
     afterShellExecution: [{ command: desk }],
@@ -436,7 +447,7 @@ test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreig
   assert.equal(readFileSync(path, "utf8"), installed);
   const removed = await removeHarness(ctx, record, "cursor");
   assert.deepEqual(removed.map(({ kind, state }) => [kind, state]), [["desk-hooks", "written"], ["mcp", "written"]]);
-  assert.deepEqual(readHooks().stop, [{ command: "user-stop" }]);
+  assert.deepEqual(readHooks().stop, [foreign]);
   assert.deepEqual(readHooks().afterFileEdit, [{ command: "user-edit" }]);
   assert.ok(readFileSync(path, "utf8").includes("// user event comment"));
 });

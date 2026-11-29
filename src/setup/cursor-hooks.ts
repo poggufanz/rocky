@@ -1,6 +1,7 @@
 import { posix, win32 } from "node:path";
 import {
-  parseQuotedCommandPath, quotePowerShellOrPosixPath, requireSafeAbsolutePath, validateHooks, type JsonObject,
+  isRockyCliHookEntry, parseQuotedCommandPath, quotePowerShellOrPosixPath, requireSafeAbsolutePath, validateHooks,
+  type JsonObject,
 } from "./agent-hooks.js";
 import { deskHookCommandFor } from "./desk-hooks.js";
 import type { JsoncPathEdit } from "./json-config.js";
@@ -35,7 +36,7 @@ function ownsHook({ command, type }: JsonObject): boolean {
       first = parsed.value;
       if (cli) second = parseQuotedCommandPath(base, parsed.next + 1).value;
     }
-    return cli ? second !== undefined && cursorCliHookCommand(first, second) === base
+    return cli ? second !== undefined && cursorCliHookCommand(first, second) === base && isRockyCliHookEntry(first, second)
       : deskHookCommandFor(first, "cursor", () => true) === base;
   } catch {
     return false;

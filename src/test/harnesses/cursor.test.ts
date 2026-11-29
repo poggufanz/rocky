@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { cursorAgentHook } from "../../commands/cursor-agent-hook.js";
 import { TOOL_RESULT_STDIN_CAP_BYTES } from "../../core/tool-result.js";
 import { loadHarnessDecoder } from "../../harnesses/index.js";
 import { projectToListening } from "../../harnesses/projections/to-listening.js";
 import { projectToToolResult, renderSyncResponse } from "../../harnesses/projections/to-tool-result.js";
+import type { ListeningHookFields } from "../../harnesses/types.js";
 import { hostEventsPath } from "../../listening/store-paths.js";
 import { cursorCliHookCommand } from "../../setup/cursor-hooks.js";
 
@@ -31,12 +33,16 @@ test("Cursor decodes native events and only uses observed shell exit codes", asy
     assert.equal(event?.sessionId, session);
   }
 
-  const shell = decoder.decodeHook({
-    ...base, hook_event_name: "afterShellExecution", command: "npm test", output: "plain output",
-  });
-  assert.ok(shell);
-  assert.equal(shell.shellTool, true);
-  assert.deepEqual(projectToToolResult(shell), { kind: "skip", reason: "no-exit-header" });
+  for (const output of ["plain output", '{"exitCode":7}']) {
+    const shell = decoder.decodeHook({
+      ...base, hook_event_name: "afterShellExecution", command: "npm test", output,
+    });
+    assert.ok(shell);
+    assert.equal(shell.shellTool, true);
+    assert.equal(shell.outcome?.output, output);
+    assert.equal(shell.outcome?.exitCode, undefined);
+    assert.deepEqual(projectToToolResult(shell), { kind: "skip", reason: "no-exit-header" });
+  }
 
   const tool = {
     ...base, hook_event_name: "postToolUseFailure", tool_name: "Shell", tool_use_id: "t1",
@@ -65,7 +71,16 @@ test("Cursor prompt stdout stays fail-open, and Listening writes only projected 
     transcript: "private-transcript", thinking: "private-thinking", transcript_path: "private-path",
     targetPaths: ["planned.ts"], tool_input: { file_path: "planned.ts" },
   };
-  const pre = decoder.decodeHook({ ...privateFields, hook_event_name: "preToolUse", tool_name: "Write" });
+  const preTool = { ...privateFields, hook_event_name: "preToolUse", tool_name: "Write" };
+  const received: ListeningHookFields[] = [];
+  await cursorAgentHook(Buffer.from(JSON.stringify(preTool)), false, performance.now(), (fields) => {
+    received.push(fields);
+  });
+  assert.deepEqual(received, [{
+    nativeId: undefined, sessionId: session, toolName: "Write", episode: undefined,
+    fileRel: undefined, summaryRef: undefined, repoRoot: undefined, ts: undefined,
+  }]);
+  const pre = decoder.decodeHook(preTool);
   assert.ok(pre);
   assert.equal(pre.outcome, undefined);
   const projected = projectToListening(pre, { hostConsent: true, repoConsent: true, surface: "ide" });

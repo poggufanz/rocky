@@ -22,7 +22,8 @@ export const cursorDecoder = createFlatJsonDecoder({
     const input = asFields(field(record, "tool_input"));
     const command = textField(input, 32_768, "command") ?? textField(record, 32_768, "command");
     if (command === undefined) return undefined;
-    const rawOutput = field(record, "tool_output") ?? field(record, "output");
+    const nativeEvent = textField(record, 256, "hook_event_name", "hookEventName", "event");
+    const rawOutput = nativeEvent === "afterShellExecution" ? undefined : field(record, "tool_output");
     const text = resultText(rawOutput);
     const output = text === undefined ? asFields(rawOutput) : parseFields(text);
     const failed = event === "PostToolUseFailure";
@@ -32,7 +33,8 @@ export const cursorDecoder = createFlatJsonDecoder({
       toolUseId: textField(record, 256, "tool_use_id"),
       exitCodeSource: "unknown",
       output: resultText(field(output, "stderr")) || resultText(field(record, "error_message"))
-        || resultText(field(output, "stdout")) || (output === undefined ? text : undefined),
+        || resultText(field(output, "stdout")) || (output === undefined ? text : undefined)
+        || resultText(field(record, "output")),
       isError: failed,
       interrupted: field(record, "is_interrupt") === true,
       edits: [],

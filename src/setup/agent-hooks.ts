@@ -385,10 +385,9 @@ function hasRockyCheckoutManifest(script: string): boolean {
   }
 }
 
-/** Verify Rocky's package identity before Desk retires a Codex CLI hook. */
-export function isRetirableCodexCliHookCommand(command: string): boolean {
+/** Verify the Node launcher and Rocky package identity before changing a CLI hook. */
+export function isRockyCliHookEntry(executable: string, script: string): boolean {
   try {
-    const { executable, script } = parseCodexHookCommand(command);
     const node = isWindowsCommandPath(executable)
       ? win32.basename(executable).toLowerCase()
       : posix.basename(executable);
@@ -401,6 +400,15 @@ export function isRetirableCodexCliHookCommand(command: string): boolean {
     if (dist !== "dist" || entry !== "index.js") return false;
     if (parts.at(-5) === "node_modules" && parts.slice(-4, -2).join("/") === PACKAGE_NAME) return true;
     return hasRockyCheckoutManifest(script);
+  } catch {
+    return false;
+  }
+}
+
+export function isRetirableCodexCliHookCommand(command: string): boolean {
+  try {
+    const { executable, script } = parseCodexHookCommand(command);
+    return isRockyCliHookEntry(executable, script);
   } catch {
     return false;
   }

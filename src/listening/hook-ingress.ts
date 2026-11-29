@@ -13,6 +13,8 @@ import { canonicalPath } from "../core/memory-read.js";
 import { loadHarnessDecoder } from "../harnesses/index.js";
 import { projectToListening } from "../harnesses/projections/to-listening.js";
 import { asFields, readListeningFields } from "../harnesses/shared/field-extract.js";
+import type { ListeningHookFields } from "../harnesses/types.js";
+import type { HarnessId } from "../setup/harness-registry.js";
 
 /** PROPOSAL-adjacent stdin cap; fixed so oversized payloads fail closed. */
 export const LISTEN_INGRESS_MAX_BYTES = 64 * 1024;
@@ -24,6 +26,28 @@ export interface IngressResult {
   stdout: "";
   appended: boolean;
   reason: string;
+}
+
+export function recordHookListeningEvent(
+  harnessId: HarnessId,
+  listening: ListeningHookFields,
+  surface: NonNullable<EventEnvelope["surface"]>,
+  hostConsent: boolean,
+  home?: string,
+): IngressResult {
+  const root = canonicalPath(listening.repoRoot ?? "");
+  const envelope = projectToListening({ harnessId, listening }, {
+    hostConsent,
+    repoConsent: hostConsent && root.length > 0 && isRepoCaptureAllowed(root, home),
+    surface,
+  });
+  if (!envelope) return { exit: 0, stdout: "", appended: false, reason: "host-consent-required" };
+  if (envelope.repoRoot !== undefined) {
+    const result = appendListeningEvent(envelope.repoRoot, envelope, undefined, home);
+    return { exit: 0, stdout: "", appended: result.ok, reason: result.ok ? "appended-repo" : result.reason };
+  }
+  const result = appendHostEvent(harnessId, envelope, home, hostConsent);
+  return { exit: 0, stdout: "", appended: result.ok, reason: result.ok ? "appended-host" : result.reason };
 }
 
 /**
@@ -57,22 +81,9 @@ export async function handleListenEvent(
     const decoder = await loadHarnessDecoder(harnessRaw);
     // Registered harnesses without a native hook decoder still accept the
     // original allowlisted envelope fields.
-    const decoded = decoder?.decodeHook(parsed) ?? {
-      harnessId: harnessRaw, listening: readListeningFields(asFields(parsed)),
-    };
-    const root = canonicalPath(decoded.listening.repoRoot ?? "");
-    const envelope = projectToListening(decoded, {
-      hostConsent: ctx.hostConsent,
-      repoConsent: root.length > 0 && isRepoCaptureAllowed(root, home),
-      surface: surfaceRaw as NonNullable<EventEnvelope["surface"]>,
-    });
-    if (!envelope) return { exit: 0, stdout: "", appended: false, reason: "host-consent-required" };
-    if (envelope.repoRoot !== undefined) {
-      const result = appendListeningEvent(envelope.repoRoot, envelope, undefined, home);
-      return { exit: 0, stdout: "", appended: result.ok, reason: result.ok ? "appended-repo" : result.reason };
-    }
-    const result = appendHostEvent(harnessRaw, envelope, home, ctx.hostConsent);
-    return { exit: 0, stdout: "", appended: result.ok, reason: result.ok ? "appended-host" : result.reason };
+    const listening = decoder?.decodeHook(parsed)?.listening ?? readListeningFields(asFields(parsed));
+    return recordHookListeningEvent(harnessRaw, listening, surfaceRaw as NonNullable<EventEnvelope["surface"]>,
+      ctx.hostConsent, home);
   } catch {
     return { exit: 0, stdout: "", appended: false, reason: "ingress-failed" };
   }

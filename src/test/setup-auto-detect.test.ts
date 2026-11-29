@@ -105,6 +105,23 @@ test("detectHarnesses reports nothing when no binary or config hint exists", (t)
   assert.deepEqual(detectHarnesses({ ...envFor(home), env: { PATH: "" } }), []);
 });
 
+test("Cursor auto-detection requires a Cursor installation path for the agent alias", (t) => {
+  const home = tempRoot(t, "rocky-auto-detect-home-");
+  const unrelatedBin = join(home, "other", "bin");
+  writeShim(unrelatedBin, "agent");
+  assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: unrelatedBin } })), []);
+
+  mkdirSync(join(home, ".cursor"));
+  assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: unrelatedBin } })), [
+    { id: "cursor", via: "config-only" },
+  ]);
+  const cursorBin = join(home, ".local", "share", "cursor-agent", "bin");
+  writeShim(cursorBin, "agent");
+  assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: cursorBin } })), [
+    { id: "cursor", via: "binary" },
+  ]);
+});
+
 test("detectHarnesses accepts either claude config hint", (t) => {
   const withDir = tempRoot(t, "rocky-auto-detect-home-");
   mkdirSync(join(withDir, ".claude"));

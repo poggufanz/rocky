@@ -5,7 +5,7 @@ import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
 import { resolveCodexHome } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot-cli.js";
-import { CURSOR_EXECUTABLES, resolveCursorMcpPath } from "../harness-cursor.js";
+import { CURSOR_EXECUTABLES, isCursorInstallPath, resolveCursorMcpPath } from "../harness-cursor.js";
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
 import { resolveOpencodeConfigPath } from "../harness-opencode.js";
@@ -57,6 +57,7 @@ export function findOnPath(name: string, d: DetectEnv): string | undefined {
 
 interface HarnessProbe {
   binaries: readonly string[];
+  acceptBinary?(name: string, path: string): boolean;
   configPresent(d: DetectEnv): boolean;
 }
 
@@ -93,6 +94,7 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   cursor: {
     binaries: CURSOR_EXECUTABLES,
+    acceptBinary: (name, path) => name !== "agent" || isCursorInstallPath(realpath(path, realpathSync.native) ?? ""),
     configPresent: (d) => d.fileExists(dirname(resolveCursorMcpPath(d.home)))
       || (typeof d.env.CURSOR_HOME === "string" && validateConfigLocation("cursor", d.env.CURSOR_HOME, d).ok),
   },
@@ -109,7 +111,10 @@ export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
   const found: DetectedHarness[] = [];
   for (const harness of AUTO_MCP_HARNESSES) {
     const probe = PROBES[harness];
-    if (probe.binaries.some((binary) => findOnPath(binary, d) !== undefined)) {
+    if (probe.binaries.some((binary) => {
+      const path = findOnPath(binary, d);
+      return path !== undefined && probe.acceptBinary?.(binary, path) !== false;
+    })) {
       found.push({ id: harness, via: "binary" });
     } else if (probe.configPresent(d)) {
       found.push({ id: harness, via: "config-only" });

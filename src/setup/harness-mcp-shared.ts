@@ -45,6 +45,7 @@ export async function resolveCanonicalExecutable(options: {
   runner: ProcessRunner;
   platform: PlatformServices;
   names: readonly string[];
+  acceptPath?: (name: string, realPath: string) => boolean;
   versionArgs: readonly string[];
   timeoutMs: number;
 }): Promise<{ executable?: CanonicalExecutable; detail: string }> {
@@ -57,7 +58,7 @@ export async function resolveCanonicalExecutable(options: {
     } catch {
       continue;
     }
-    if (!executableIsPlausible(realPath, options.names)) continue;
+    if (!executableIsPlausible(realPath, options.names) || options.acceptPath?.(name, realPath) === false) continue;
     let version = "unknown";
     try {
       const probed = await options.runner.run(candidate, options.versionArgs, {
@@ -111,6 +112,7 @@ interface JsonMcpAdapterConfig {
   id: HarnessId;
   label: string;
   executableNames: readonly string[];
+  acceptExecutablePath?: (name: string, realPath: string) => boolean;
   target: string | { inspectDetail: string; mutationDetail: string };
   configNoun?: "settings";
   containerKey: string;
@@ -136,6 +138,7 @@ export function createJsonMcpAdapter(
       runner: deps.runner,
       platform: deps.platform,
       names: config.executableNames,
+      acceptPath: config.acceptExecutablePath,
       versionArgs: ["--version"],
       timeoutMs: 5_000,
     });

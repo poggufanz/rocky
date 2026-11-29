@@ -5,6 +5,13 @@ import { createJsonMcpAdapter } from "./harness-mcp-shared.js";
 
 export const CURSOR_EXECUTABLES = ["cursor-agent", "cursor", "agent"] as const;
 
+export function isCursorInstallPath(realPath: string): boolean {
+  const components = realPath.toLowerCase().split(/[\\/]/u);
+  const executable = components.pop()?.replace(/\.(?:exe|cmd|com)$/u, "");
+  return executable === "cursor" || executable === "cursor-agent"
+    || components.some((part) => part === ".cursor" || part === "cursor" || part === "cursor-agent");
+}
+
 export function resolveCursorMcpPath(home: string): string {
   return join(home, ".cursor", "mcp.json");
 }
@@ -18,6 +25,7 @@ export function createHarnessCursorAdapter(deps: HarnessMcpDispatchDeps): SetupC
     id: "cursor",
     label: "Cursor",
     executableNames: CURSOR_EXECUTABLES,
+    acceptExecutablePath: (name, realPath) => name !== "agent" || isCursorInstallPath(realPath),
     target: resolveCursorMcpPath(deps.home ?? deps.platform.home),
     containerKey: "mcpServers",
     toEntry: toCursorEntry,
