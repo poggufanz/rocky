@@ -94,7 +94,10 @@ fn all_codex_events_match(root: &Value, command: &str) -> bool {
             groups.iter().any(|group| {
                 group["hooks"].as_array().is_some_and(|handlers| {
                     handlers.iter().any(|handler| {
-                        handler["type"] == "command" && handler["command"] == command
+                        handler["type"] == "command"
+                            && handler["command"] == command
+                            && handler.get("commandWindows").is_none()
+                            && handler.get("command_windows").is_none()
                     })
                 })
             })
@@ -198,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_hook_drift_requires_every_event_to_have_the_expected_command() {
+    fn codex_hook_drift_requires_every_event_to_have_the_expected_command_without_overrides() {
         let path = PathBuf::from("profile/hooks.json");
         let command = "\"/opt/Rocky Desk/rocky-hook\" desk-hook codex";
         let expected = Expected {
@@ -217,9 +220,18 @@ mod tests {
         partial["hooks"] = serde_json::json!({"Stop": group});
         assert!(missing_paths(&expected, &mut |_| serde_json::to_vec(&complete).ok()).is_empty());
         assert_eq!(
-            missing_paths(&expected, &mut |_| serde_json::to_vec(&partial).ok()),
-            [path]
+            missing_paths(&expected, &mut |_| serde_json::to_vec(&partial).ok()).as_slice(),
+            std::slice::from_ref(&path)
         );
+        for field in ["commandWindows", "command_windows"] {
+            let mut overridden = complete.clone();
+            overridden["hooks"]["PreToolUse"][0]["hooks"][0][field] = serde_json::json!("other");
+            assert_eq!(
+                missing_paths(&expected, &mut |_| serde_json::to_vec(&overridden).ok()).as_slice(),
+                std::slice::from_ref(&path),
+                "{field}"
+            );
+        }
     }
 
     #[test]

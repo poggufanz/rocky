@@ -400,6 +400,64 @@ test("turning Codex off drops the hook expectation when the default home has dis
 });
 
 for (const action of [["remove"], ["harness", "codex", "off"]]) {
+  test(`auto ${action.join(" ")} skips a deleted recorded Codex home`, async (t) => {
+    const { ctx, codexHome, home, auto, hooksPath } = autoFixture(t);
+    const secondaryHome = join(home, "secondary");
+    const secondaryHooks = join(secondaryHome, "hooks.json");
+    mkdirSync(codexHome);
+    mkdirSync(secondaryHome);
+    writeFileSync(secondaryHooks, "{}\n");
+    const applied = await auto("config-dir", "codex", secondaryHome);
+    assert.equal(codexDeskReport(applied, secondaryHooks)?.state, "written");
+    const consent = readConsentRecord(ctx.rockyHome);
+    assert.equal(consent.status, "valid");
+    assert.equal(consent.record.config_dirs.codex?.[0]?.location, secondaryHome);
+    assert.ok(readExpected(ctx.rockyHome).managed_codex_homes?.includes(secondaryHome));
+    rmSync(secondaryHome, { recursive: true });
+
+    const result = await auto(...action);
+    assert.deepEqual(result.targets.filter(({ state }) => state === "refused" || state === "error"), []);
+    assert.equal(codexDeskReport(result, secondaryHooks), undefined);
+    assert.equal(codexDeskReport(result, hooksPath)?.state, "written");
+    assert.deepEqual(readExpected(ctx.rockyHome).managed_codex_homes, []);
+    assert.equal(existsSync(secondaryHome), false);
+  });
+
+  test(`auto apply skips former Codex homes but ${action.join(" ")} still cleans them up`, async (t) => {
+    const { ctx, codexHome, home, auto, hooksPath } = autoFixture(t);
+    const nextHome = join(home, "next");
+    const nextHooks = join(nextHome, "hooks.json");
+    const foreign = { description, hooks: { Stop: [{ hooks: [commandHandler("echo mine")] }] } };
+    const manualEdit = JSON.stringify(foreign);
+    mkdirSync(codexHome);
+    mkdirSync(nextHome);
+    writeFileSync(hooksPath, manualEdit);
+    assert.equal(codexDeskReport(await auto("apply"), hooksPath)?.state, "written");
+    const installed = readFileSync(hooksPath, "utf8");
+
+    ctx.detect.env.CODEX_HOME = nextHome;
+    writeFileSync(hooksPath, manualEdit);
+    const plan = await auto("plan");
+    assert.equal(codexDeskReport(plan, hooksPath), undefined);
+    assert.equal(codexDeskReport(plan, nextHooks)?.state, "missing");
+    const applied = await auto("apply");
+    assert.equal(codexDeskReport(applied, hooksPath), undefined);
+    assert.equal(codexDeskReport(applied, nextHooks)?.state, "written");
+    assert.equal(readFileSync(hooksPath, "utf8"), manualEdit);
+    const expected = readExpected(ctx.rockyHome);
+    assert.deepEqual(expected.managed_codex_homes, [codexHome, nextHome]);
+    assert.deepEqual(expected.files.map(({ path }) => path), [nextHooks]);
+
+    // If the former profile's hook file is restored, opt-out can still find it.
+    writeFileSync(hooksPath, installed);
+    const removed = await auto(...action);
+    assert.equal(codexDeskReport(removed, hooksPath)?.state, "written");
+    assert.equal(codexDeskReport(removed, nextHooks)?.state, "written");
+    assert.deepEqual(JSON.parse(readFileSync(hooksPath, "utf8")), foreign);
+    assert.deepEqual(JSON.parse(readFileSync(nextHooks, "utf8")), {});
+    assert.deepEqual(readExpected(ctx.rockyHome).managed_codex_homes, []);
+  });
+
   test(`auto ${action.join(" ")} removes Desk hooks from a previous Codex home`, async (t) => {
     const { ctx, codexHome, home, auto, hooksPath } = autoFixture(t);
     mkdirSync(codexHome);

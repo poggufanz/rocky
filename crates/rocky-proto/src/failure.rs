@@ -81,7 +81,7 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
     let mut signal: Option<&str> = None;
     let mut assertion: Option<&str> = None;
     for line in first_remaining.into_iter().chain(lines) {
-        if line.is_empty() {
+        if line.is_empty() || (envelope && line.starts_with("Wall time: ")) {
             continue;
         }
         if std::mem::take(&mut envelope) && line == "Output:" {
@@ -230,10 +230,13 @@ mod tests {
 
     #[test]
     fn codex_silent_failure_keeps_only_exit_code() {
-        assert_eq!(
-            parse_command_failure("Exit code: 1\nOutput:\n", true),
-            (Some(1), None)
-        );
+        for text in [
+            "Exit code: 1\nOutput:\n",
+            "Exit code: 1\nWall time: 0.1 seconds\nOutput:\n",
+            "Exit code: 1\n\nWall time: 0.1 seconds\n\nOutput:\n",
+        ] {
+            assert_eq!(parse_command_failure(text, true), (Some(1), None));
+        }
     }
 
     #[test]
@@ -241,7 +244,9 @@ mod tests {
         for text in [
             "Exit code: 1\nOutput:\nOutput:\n",
             "Exit code: 1\n\nOutput:\nOutput:\n",
+            "Exit code: 1\nWall time: 0.1 seconds\nOutput:\nOutput:\n",
             "Exit code 1\nOutput:\n",
+            "Exit code 1\nWall time: 0.1 seconds\nOutput:\n",
             "Exit code: 1\nordinary text\nOutput:\n",
         ] {
             assert_eq!(

@@ -240,7 +240,7 @@ function managedCodexHomes(expected: ExpectedRecord, d: DetectEnv): Map<string, 
   return new Map(homes.map((home) => [canonicalPath(home, { platform: d.platform }), home]));
 }
 
-function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): Scope {
+function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
   const off = record?.harness_off ?? [];
   const harnesses = detectHarnesses(ctx.detect)
     .map((harness) => harness.id)
@@ -252,10 +252,7 @@ function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: 
     harnesses,
     claudeSettings,
     codexHooks: harnesses.includes("codex")
-      ? codexHooksTargets(ctx.detect, [
-        ...locationsOf(record, "codex"),
-        ...[...managedCodexHomes(expected, ctx.detect).values()].filter((home) => safeLstat(home).status !== "missing"),
-      ])
+      ? codexHooksTargets(ctx.detect, locationsOf(record, "codex"))
       : [],
     mcp: harnesses.flatMap((harness) => readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))),
     shell: record === undefined || record.shell_hook,
@@ -264,9 +261,8 @@ function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: 
 
 /** Read-only plan over every in-scope target; writes nothing. */
 export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined): AutoTargetReport[] {
-  const expected = readExpected(ctx.rockyHome);
-  const scope = scopeOf(ctx, record, expected);
-  const { history } = expected;
+  const scope = scopeOf(ctx, record);
+  const { history } = readExpected(ctx.rockyHome);
   const reports: AutoTargetReport[] = [];
   for (const harness of scope.harnesses) {
     if (harness === "claude-code") {
@@ -369,7 +365,7 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
     writeConsentRecord(ctx.rockyHome, { ...record, config_dirs: configDirs });
   }
   let expected: ExpectedRecord = readExpected(ctx.rockyHome);
-  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs }, expected);
+  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs });
   const managedHomes = managedCodexHomes(expected, ctx.detect);
   const legacyPaths = legacyCodexMcpPaths(ctx, record, expected);
   const reports: AutoTargetReport[] = [];
@@ -522,14 +518,18 @@ async function removeCodexTargets(
   ctx: AutoContext, record: ConsentRecord | undefined, managedHomes: Map<string, string>,
 ): Promise<AutoTargetReport[]> {
   const reports: AutoTargetReport[] = [];
-  const locations = [
-    ...locationsOf(record, "codex"),
-    ...[...managedHomes.values()].filter((home) => safeLstat(home).status !== "missing"),
-  ];
-  for (const target of codexHooksTargets(ctx.detect, locations)) {
+  const locations = [...locationsOf(record, "codex"), ...managedHomes.values()];
+  for (const target of codexHooksTargets(ctx.detect, locations, { includeMissingDefault: true })) {
+    const key = canonicalPath(target.codexHome, { platform: ctx.detect.platform });
     const refusal = codexHooksRefusal(target, ctx.detect);
     if (refusal !== undefined) {
-      reports.push(refusal);
+      // Validation also reports unreadable locations as missing. Only ENOENT
+      // means that deletion has already taken care of this home.
+      if (refusal.detail === "missing" && safeLstat(target.codexHome).status === "missing") {
+        managedHomes.delete(key);
+      } else {
+        reports.push(refusal);
+      }
       continue;
     }
     const removed = await removeCodexHooks(target.hooksPath, ctx.paths);
@@ -537,7 +537,7 @@ async function removeCodexTargets(
     if (removed.some((report) => report.state === "ok" || report.state === "written")
       && codexHooksRefusal(target, ctx.detect) === undefined) {
       pruneSupersededTransactions(target.hooksPath);
-      managedHomes.delete(canonicalPath(target.codexHome, { platform: ctx.detect.platform }));
+      managedHomes.delete(key);
     }
   }
   return reports;
