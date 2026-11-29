@@ -88,18 +88,18 @@ impl Drop for KillOnDrop {
 
 fn fixture_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
-    // Git hooks can export repository paths that override the fixture's cwd.
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(name);
+    // Callers can export Git repository paths or inject configuration for child Git processes.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .as_encoded_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_"))
+        {
+            command.env_remove(&key);
+        }
     }
+    command.env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env("GIT_CONFIG_GLOBAL", "NUL");
     command
 }
 
@@ -347,6 +347,7 @@ fn codex_desk_hooks_build_a_card_with_a_redacted_stop_quote() {
     let repo = TempDir::new().unwrap();
     let git = |args: &[&str]| {
         let output = fixture_command("git")
+            .args(["-c", "core.hooksPath=.git/no-hooks"])
             .args(args)
             .current_dir(repo.path())
             .output()
@@ -358,7 +359,7 @@ fn codex_desk_hooks_build_a_card_with_a_redacted_stop_quote() {
         );
     };
     let sample = repo.path().join("sample.txt");
-    git(&["init", "--quiet"]);
+    git(&["init", "--quiet", "--template="]);
     fs::write(&sample, "before\n").unwrap();
     git(&["add", "--", "sample.txt"]);
     git(&[
@@ -368,8 +369,6 @@ fn codex_desk_hooks_build_a_card_with_a_redacted_stop_quote() {
         "user.email=rocky@example.com",
         "-c",
         "commit.gpgsign=false",
-        "-c",
-        "core.hooksPath=.git/no-hooks",
         "commit",
         "--quiet",
         "-m",
