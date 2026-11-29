@@ -5,6 +5,42 @@ use rocky_proto::cards::{
 use rocky_proto::pipe::ClientMsg;
 
 use super::*;
+
+#[test]
+fn workspace_filters_running_waiting_and_closed_cards() {
+    let statuses = [
+        Status::Working,
+        Status::NeedsYou,
+        Status::Failed,
+        Status::Done,
+    ];
+    let matching = |filter: StatusFilter| {
+        statuses
+            .into_iter()
+            .filter(|&status| filter.matches(status))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(matching(StatusFilter::All), statuses);
+    assert_eq!(matching(StatusFilter::Running), [Status::Working]);
+    assert_eq!(matching(StatusFilter::NeedsYou), [Status::NeedsYou]);
+    assert_eq!(matching(StatusFilter::Done), [Status::Failed, Status::Done]);
+}
+
+#[test]
+fn workspace_inspector_splits_at_1020_and_keeps_full_diff_in_overlay() {
+    assert_eq!(
+        InspectorPlacement::for_window(1019.99, false),
+        InspectorPlacement::Overlay
+    );
+    assert_eq!(
+        InspectorPlacement::for_window(1020.0, false),
+        InspectorPlacement::Side
+    );
+    assert_eq!(
+        InspectorPlacement::for_window(1500.0, true),
+        InspectorPlacement::Overlay
+    );
+}
 use crate::i18n::UiLang;
 
 pub(super) fn sample_card(id: &str, started_ms: u64, ended_ms: Option<u64>) -> Card {

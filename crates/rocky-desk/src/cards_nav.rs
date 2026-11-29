@@ -3,7 +3,7 @@
 use rocky_proto::pipe::{ClientMsg, ServerMsg};
 use rocky_proto::translate::QuoteLang;
 
-use crate::card_detail_model::{DetailModel, DiffModel};
+use crate::card_detail_model::{DetailModel, DetailState, DiffModel};
 use crate::cards_model::CardsModel;
 use crate::i18n::UiLang;
 use crate::search_input::{Key, SearchInput};
@@ -190,12 +190,19 @@ pub fn open_detail(
     card_id: String,
     id: u64,
     target: Option<QuoteLang>,
-) -> ClientMsg {
+) -> Option<ClientMsg> {
+    if *view == View::CardDetail
+        && detail
+            .as_ref()
+            .is_some_and(|d| d.card_id() == card_id && !matches!(d.state(), DetailState::NotFound))
+    {
+        return None;
+    }
     *diff = None;
     let (m, msg) = DetailModel::open(card_id, id, target);
     *detail = Some(m);
     *view = View::CardDetail;
-    msg
+    Some(msg)
 }
 
 /// Opens the paged diff view for block `seq` from the currently open detail card.

@@ -7,7 +7,7 @@ use crate::card_detail_model::{
     BlockView, CodeLine, DetailModel, DetailState, DetailView, QuoteDisplay, QuoteGroup,
     RelatedRow, Step,
 };
-use crate::i18n::{CardMsg, UiLang, card_text};
+use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::theme::ThemePalette;
@@ -192,7 +192,7 @@ fn quote_group_view<T: 'static>(
     out
 }
 
-fn quote_label_row<T: 'static>(
+pub(super) fn quote_label_row<T: 'static>(
     theme: &ThemePalette,
     lang: UiLang,
     idx: usize,
@@ -226,6 +226,7 @@ fn quote_label_row<T: 'static>(
             row = row.child(
                 div()
                     .id(SharedString::from(format!("quote-toggle:{idx}")))
+                    .tab_index(0)
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme.accent))
@@ -334,7 +335,7 @@ fn snippet_line_view(theme: &ThemePalette, line: &CodeLine) -> Div {
         .whitespace_nowrap()
 }
 
-fn timeline_section(
+pub(super) fn timeline_section(
     theme: &ThemePalette,
     lang: UiLang,
     card_id: &str,
@@ -357,7 +358,7 @@ fn timeline_section(
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(theme.text_secondary))
-            .child(card_text(lang, &CardMsg::TimelineHeading).to_uppercase()),
+            .child(workspace_text(lang, "Timeline", "Linimasa")),
     );
 
     if let Some(line) = sequence_line {
@@ -418,7 +419,12 @@ fn timeline_section(
     section
 }
 
-fn related_section(theme: &ThemePalette, lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
+pub(super) fn related_section(
+    theme: &ThemePalette,
+    lang: UiLang,
+    card_id: &str,
+    rows: &[RelatedRow],
+) -> Div {
     let mut section = div()
         .flex()
         .flex_col()
@@ -434,7 +440,7 @@ fn related_section(theme: &ThemePalette, lang: UiLang, card_id: &str, rows: &[Re
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_secondary))
-                .child(card_text(lang, &CardMsg::RelatedHeading).to_uppercase()),
+                .child(card_text(lang, &CardMsg::RelatedHeading)),
         );
     for (idx, row) in rows.iter().enumerate() {
         let mut line = div()

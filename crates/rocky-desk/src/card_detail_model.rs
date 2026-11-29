@@ -8,8 +8,8 @@ use rocky_proto::pipe::{BlockSnippet, ClientMsg, RelatedAttempt, SnippetLine};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
 use crate::cards_model::{
-    block_kind, block_status, cut_to_limit, format_symbol, last_path_segment, prompt_display,
-    repo_name, sanitize_single_line, status_chip,
+    ActivitySummary, block_kind, block_status, cut_to_limit, format_symbol, last_path_segment,
+    prompt_display, prompt_title, repo_name, sanitize_single_line, status_chip,
 };
 use crate::i18n::{CardMsg, UiLang, card_text, label_chip};
 
@@ -27,7 +27,7 @@ const SEQUENCE_CMD_MAX_CHARS: usize = 80;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailState {
     Loading,
-    Ready(DetailView),
+    Ready(Box<DetailView>),
     NotFound,
 }
 
@@ -156,7 +156,7 @@ impl DetailModel {
         }
         self.pending_id = None;
         self.reopened = false;
-        self.state = DetailState::Ready(build_detail_view(&card, &snippets, lang));
+        self.state = DetailState::Ready(Box::new(build_detail_view(&card, &snippets, lang)));
         if self.target.is_some() {
             for item in translations {
                 if Some(item.from.other()) == self.target {
@@ -285,6 +285,7 @@ pub struct QuoteDisplay {
 /// Rendered data for a loaded change card detail view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailView {
+    pub summary: ActivitySummary,
     pub prompt: String,
     pub prompt_is_notice: bool,
     pub meta: String,
@@ -294,6 +295,25 @@ pub struct DetailView {
     pub timeline_more: Option<String>,
     pub coverage: String,
     pub outside: Option<String>,
+}
+
+impl DetailView {
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = &BlockView> {
+        self.groups.iter().flat_map(|group| &group.blocks)
+    }
+
+    pub(crate) fn file_count(&self) -> usize {
+        self.blocks()
+            .map(|block| block.path.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub(crate) fn first_diff_seq(&self) -> Option<u32> {
+        self.blocks()
+            .find(|block| block.diffable)
+            .map(|block| block.seq)
+    }
 }
 
 /// Consecutive change blocks sharing one agent explanation quote (or missing quote).
@@ -360,19 +380,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
     let block_by_seq: HashMap<u32, &Block> = card.blocks.iter().map(|b| (b.seq, b)).collect();
 
     let groups = build_quote_groups(card, &snippet_by_seq, lang);
-    let timeline = card
-        .flow
-        .iter()
-        .take(MAX_TIMELINE_STEPS)
-        .map(|step| build_step(step, &card.root, &block_by_seq, lang))
-        .collect();
-    let overflow = card
-        .flow
-        .len()
-        .saturating_sub(MAX_TIMELINE_STEPS)
-        .saturating_add(card.flow_more as usize);
-    let timeline_more =
-        (overflow > 0).then(|| card_text(lang, &CardMsg::TimelineMoreSteps { n: overflow }));
+    let (timeline, timeline_more) = recorded_timeline(card, lang);
 
     let coverage = match card.coverage.state {
         CoverageState::Full => card_text(lang, &CardMsg::CoverageFull),
@@ -396,6 +404,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
     let sequence_line = build_sequence_line(card, &block_by_seq, lang);
 
     DetailView {
+        summary: ActivitySummary::card(card, prompt_title(&card.prompt, lang)),
         prompt,
         prompt_is_notice,
         meta: build_meta(card, lang),
@@ -406,6 +415,19 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
         coverage,
         outside,
     }
+}
+
+pub(crate) fn recorded_timeline(card: &Card, lang: UiLang) -> (Vec<Step>, Option<String>) {
+    let block_by_seq = card.blocks.iter().map(|b| (b.seq, b)).collect();
+    let steps = card
+        .flow
+        .iter()
+        .take(MAX_TIMELINE_STEPS)
+        .map(|step| build_step(step, &card.root, &block_by_seq, lang))
+        .collect();
+    let overflow = card.flow.len().saturating_sub(MAX_TIMELINE_STEPS) + card.flow_more as usize;
+    let more = (overflow > 0).then(|| card_text(lang, &CardMsg::TimelineMoreSteps { n: overflow }));
+    (steps, more)
 }
 
 fn build_sequence_line(

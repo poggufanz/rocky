@@ -29,11 +29,11 @@ fn route_card_msg_routes_quote_translations_and_settled() {
     );
     assert_eq!(
         req,
-        ClientMsg::CardDetail {
+        Some(ClientMsg::CardDetail {
             id: 1,
             card_id: "c1".to_string(),
             translate_to: Some(QuoteLang::En),
-        }
+        })
     );
 
     // Early push while Loading applies to open detail.
@@ -213,11 +213,11 @@ fn open_detail_sends_target() {
     );
     assert_eq!(
         req,
-        ClientMsg::CardDetail {
+        Some(ClientMsg::CardDetail {
             id: 1,
             card_id: "c1".to_string(),
             translate_to: Some(QuoteLang::En),
-        }
+        })
     );
 
     let handled = route_card_msg(

@@ -364,7 +364,7 @@ fn detail_treats_cross_session_prompt_as_notice_in_both_languages() {
         card.prompt = prompt.to_string();
         model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), lang);
         match model.state() {
-            DetailState::Ready(view) => view.clone(),
+            DetailState::Ready(view) => view.as_ref().clone(),
             other => panic!("expected Ready state, got {other:?}"),
         }
     };

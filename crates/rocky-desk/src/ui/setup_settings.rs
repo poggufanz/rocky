@@ -7,17 +7,13 @@ use gpui::{
 };
 use rocky_proto::pipe::Health;
 
-use crate::cards_model::TooltipLine;
-use crate::clock;
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::requests::Requests;
 use crate::setup_settings::{
-    Control, HarnessRow, RemoveFlow, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, harness_name,
-    harness_rows, home_short, repo_rows, split_shell,
+    Control, RemoveFlow, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, home_short, repo_rows,
 };
 use crate::ui::settings_kit::{self as kit, Weight};
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::tooltip_view;
 
 /// What a Settings control asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,114 +127,6 @@ fn name_with_chip(theme: &ThemePalette, name: String, chip: Option<(String, Tone
         head = head.child(kit::chip(theme, label, tone));
     }
     head
-}
-
-/// The first config path, "+N more" for the rest, and every path in a tooltip.
-fn paths_line(id: String, paths: &[String], c: &Ctx<'_, impl Sized>) -> Option<AnyElement> {
-    let first = paths.first()?;
-    let theme = c.theme;
-    let mut line = c.short(first);
-    if paths.len() > 1 {
-        line = format!(
-            "{line}  {}",
-            text(c.lang, SetupMsg::SettingsMorePaths { n: paths.len() - 1 })
-        );
-    }
-    let lines: Vec<TooltipLine> = paths
-        .iter()
-        .map(|p| TooltipLine::text(c.short(p)))
-        .collect();
-    Some(
-        div()
-            .id(SharedString::from(id))
-            .w_full()
-            .min_w_0()
-            .child(kit::mono_line(c.theme, line))
-            .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
-            .into_any_element(),
-    )
-}
-
-/// One agent tool: name and state, its config files, and its switch. The
-/// shell hook uses the same row with the shell switch.
-fn tool_row<T: 'static>(
-    c: &Ctx<'_, T>,
-    name: String,
-    row: Option<&HarnessRow>,
-    on: bool,
-    control: Control,
-    action: SettingsAction,
-    cx: &mut Context<T>,
-) -> AnyElement {
-    let busy = control.busy(c.requests);
-    let chip = if busy {
-        Some((text(c.lang, SetupMsg::SwitchWorking), Tone::Neutral))
-    } else if !on {
-        Some((text(c.lang, SetupMsg::HarnessOff), Tone::Neutral))
-    } else {
-        row.map(|r| {
-            let state = if r.error.is_some() {
-                Msg::Setup(SetupMsg::HarnessFailed {
-                    error: String::new(),
-                })
-            } else {
-                r.state.clone()
-            };
-            (tr(c.lang, &state), r.tone)
-        })
-    };
-    let id = match &control {
-        Control::Harness(h) => format!("harness:{h}"),
-        _ => "shell-hook".to_string(),
-    };
-    let mut label = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(name_with_chip(c.theme, name.clone(), chip));
-    if let Some(r) = row.filter(|_| on) {
-        if let Some(path) = &r.foreign_path {
-            label = label.child(kit::note_line(
-                c.theme,
-                text(
-                    c.lang,
-                    SetupMsg::Foreign {
-                        harness: name.clone(),
-                        path: c.short(path),
-                    },
-                ),
-            ));
-        }
-        if let Some(error) = &r.error {
-            label = label.child(kit::error_text(c.theme, error.clone()));
-        }
-    }
-    if let Some(r) = row
-        && let Some(paths) = paths_line(format!("{id}:paths"), &r.paths, c)
-    {
-        label = label.child(paths);
-    }
-    if let Some(error) = c.model.error(&control) {
-        label = label.child(error_line(c.theme, c.lang, error));
-    }
-    let on_action = c.on_action;
-    let mut out = kit::row(
-        c.theme,
-        label,
-        None,
-        Some(kit::switch(c.theme, on, !busy).into_any_element()),
-    )
-    .id(SharedString::from(id));
-    if !busy {
-        out = out
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(c.theme.bg_surface_hover)))
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| on_action(this, action.clone(), cx)),
-            );
-    }
-    out.into_any_element()
 }
 
 /// Delete history for one root: the quiet button, or its inline question
@@ -521,81 +409,6 @@ pub fn setup_sections<T: 'static>(
         home: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
     };
     let mut out = div().flex().flex_col().gap_2();
-    if model.shows_agent_tools() {
-        let rows = harness_rows(
-            model.targets(),
-            model.harness_off(),
-            &health.setup,
-            &clock::local_hhmm,
-        );
-        let (tools, shell) = split_shell(rows);
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for row in &tools {
-            cards.push(tool_row(
-                &c,
-                harness_name(&row.harness),
-                Some(row),
-                row.on,
-                Control::Harness(row.harness.clone()),
-                SettingsAction::Harness {
-                    harness: row.harness.clone(),
-                    on: row.on,
-                },
-                cx,
-            ));
-        }
-        if let Some(on) = model.shell_hook() {
-            cards.push(tool_row(
-                &c,
-                text(lang, SetupMsg::SettingsShell),
-                shell.as_ref(),
-                on,
-                Control::Shell,
-                SettingsAction::Shell { on },
-                cx,
-            ));
-        }
-        let busy = Control::Reinstall.busy(requests);
-        let label = if busy {
-            SetupMsg::SwitchWorking
-        } else {
-            SetupMsg::ReinstallAll
-        };
-        let mut reinstall = div().flex().flex_col().gap(px(2.0)).child(kit::note_line(
-            theme,
-            text(lang, SetupMsg::SettingsReinstallNote),
-        ));
-        if let Some(error) = model.error(&Control::Reinstall) {
-            reinstall = reinstall.child(error_line(theme, lang, error));
-        }
-        cards.push(
-            kit::row(
-                theme,
-                reinstall,
-                None,
-                Some(
-                    action_button(
-                        theme,
-                        "reinstall".to_string(),
-                        text(lang, label),
-                        !busy,
-                        SettingsAction::Reinstall,
-                        cx,
-                        on_action,
-                    )
-                    .into_any_element(),
-                ),
-            )
-            .into_any_element(),
-        );
-        out = out
-            .child(kit::section(
-                theme,
-                text(lang, SetupMsg::SettingsAgentTools),
-                Some(text(lang, SetupMsg::SettingsToolsNote)),
-            ))
-            .child(kit::group(theme, cards));
-    }
     let repos = repo_rows(model.repos(), model.pending(), &health.capture);
     if !repos.is_empty() {
         let rows: Vec<AnyElement> = repos.iter().map(|r| repo_row(&c, r, cx)).collect();

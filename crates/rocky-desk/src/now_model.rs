@@ -1,14 +1,164 @@
 //! Active timeline fetch scheduling and shared tool-label and path helpers for the desk.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp};
+use rocky_proto::pipe::{
+    AgentKey, AgentStatus, ServerMsg, Status, StatusOp, TimelineEntry, TimelineKind,
+};
 
-use crate::cards_model::{prompt_title, sanitize_single_line};
+use crate::atlas_model::constellation::step_label;
+use crate::cards_model::{ActivitySummary, prompt_display, prompt_title, sanitize_single_line};
 use crate::i18n::UiLang;
+use crate::view::is_active_status;
 
 /// Title shown for the agent's live turn.
 pub(crate) fn session_title(agent: &AgentStatus, lang: UiLang) -> String {
     prompt_title(agent.prompt.as_ref().map_or("", |p| p.text.as_str()), lang)
+}
+
+pub(crate) struct LiveDetail {
+    pub summary: ActivitySummary,
+    pub harness: Option<String>,
+    pub grace: Option<GraceState>,
+    pub prompt: String,
+    pub quote: Option<String>,
+    pub steps: Vec<(u64, String)>,
+}
+
+pub(crate) fn live_detail(
+    agent: &AgentStatus,
+    timeline: &[TimelineEntry],
+    lang: UiLang,
+    grace: Option<GraceState>,
+) -> LiveDetail {
+    let prompt = agent.prompt.as_ref().map_or("", |p| p.text.as_str());
+    let start = timeline
+        .iter()
+        .rposition(|e| e.kind == TimelineKind::TurnStart)
+        .unwrap_or(0);
+    let steps = timeline[start..]
+        .iter()
+        .rev()
+        .filter(|e| matches!(e.kind, TimelineKind::Tool | TimelineKind::NeedsYou))
+        .take(12)
+        .map(|e| (e.ms, step_label(e, agent.repo.root.as_deref(), None)))
+        .collect::<Vec<_>>();
+    LiveDetail {
+        summary: ActivitySummary::agent(agent, lang),
+        harness: agent.harness.clone(),
+        grace,
+        prompt: prompt_display(prompt, lang).0,
+        quote: agent
+            .summary
+            .as_deref()
+            .map(crate::plain_text::plain_quote)
+            .filter(|quote| !quote.trim().is_empty()),
+        steps: steps.into_iter().rev().collect(),
+    }
+}
+
+pub const DEAD_HARNESS_LINGER_MS: u64 = 12_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraceState {
+    JustFinished,
+    Offline,
+}
+
+#[derive(Debug)]
+pub struct SessionLinger {
+    duration_ms: u64,
+    entries: BTreeMap<AgentKey, (AgentStatus, GraceState, u64)>,
+}
+
+impl Default for SessionLinger {
+    fn default() -> Self {
+        Self::new(DEAD_HARNESS_LINGER_MS)
+    }
+}
+
+impl SessionLinger {
+    pub fn new(duration_ms: u64) -> Self {
+        Self {
+            duration_ms,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Observe the transition before the live model replaces or drops the row.
+    pub fn observe(
+        &mut self,
+        msg: &ServerMsg,
+        previous: &BTreeMap<AgentKey, AgentStatus>,
+        now_ms: u64,
+    ) {
+        let active = |key: &AgentKey| previous.get(key).filter(|a| is_active_status(a.status));
+        match msg {
+            ServerMsg::Status {
+                op: StatusOp::Upsert,
+                agent,
+            } => {
+                self.upsert(agent, active(&agent.key), now_ms);
+            }
+            ServerMsg::Status {
+                op: StatusOp::Remove,
+                agent,
+            } => {
+                if let Some(old) = active(&agent.key) {
+                    self.insert(old, GraceState::Offline, now_ms);
+                }
+            }
+            ServerMsg::Snapshot { agents, .. } => {
+                let keys: BTreeSet<_> = agents.iter().map(|a| &a.key).collect();
+                for old in previous.values().filter(|a| is_active_status(a.status)) {
+                    if !keys.contains(&old.key) {
+                        self.insert(old, GraceState::Offline, now_ms);
+                    }
+                }
+                for agent in agents {
+                    self.upsert(agent, active(&agent.key), now_ms);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn upsert(&mut self, agent: &AgentStatus, old: Option<&AgentStatus>, now_ms: u64) {
+        if is_active_status(agent.status) {
+            self.entries.remove(&agent.key);
+        } else if matches!(agent.status, Status::Done | Status::Failed | Status::Ended)
+            && let Some(old) = old
+        {
+            self.insert(old, GraceState::JustFinished, now_ms);
+        }
+    }
+
+    fn insert(&mut self, agent: &AgentStatus, state: GraceState, now_ms: u64) {
+        self.entries.insert(
+            agent.key.clone(),
+            (
+                agent.clone(),
+                state,
+                now_ms.saturating_add(self.duration_ms),
+            ),
+        );
+    }
+
+    pub fn expire(&mut self, now_ms: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|_, (_, _, until)| now_ms < *until);
+        self.entries.len() != before
+    }
+
+    pub fn get(&self, key: &AgentKey, now_ms: u64) -> Option<(&AgentStatus, GraceState)> {
+        let (agent, state, until) = self.entries.get(key)?;
+        (now_ms < *until).then_some((agent, *state))
+    }
+
+    pub fn visible(&self, now_ms: u64) -> impl Iterator<Item = (&AgentStatus, GraceState)> {
+        self.entries
+            .keys()
+            .filter_map(move |key| self.get(key, now_ms))
+    }
 }
 
 /// Minimum interval between timeline fetches for the same active agent key.

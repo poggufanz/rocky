@@ -1,19 +1,15 @@
-//! The desk's own title bar: mark, view tabs, and on Windows the caption
-//! buttons. Windows opens the window without the system bar
-//! (`appears_transparent`), so there this row is also the drag handle and
-//! double-click maximizes. Elsewhere the system bar stays and this row only
-//! carries the tabs.
+//! Window caption controls and the brand controls shared with the sidebar.
 
 use std::sync::{Arc, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Div, FontWeight, Image, ImageFormat, SharedString, Stateful, Window,
+    App, ClickEvent, Div, FontWeight, Image, ImageFormat, SharedString, Stateful, Window,
     WindowControlArea, div, img, px, rgb,
 };
 
 use crate::cards_model::TooltipLine;
-use crate::i18n::{Msg, UiLang, tr};
+use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::tooltip::tooltip_view;
@@ -37,17 +33,14 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Tab; 3] = [Tab::Agents, Tab::Flow, Tab::Settings];
 
-    fn label(self) -> Msg {
+    pub(crate) fn label(self, lang: UiLang) -> String {
         match self {
-            Tab::Agents => Msg::ViewAgents,
-            Tab::Flow => Msg::ViewFlow,
-            Tab::Settings => Msg::ViewSettings,
+            Tab::Agents => workspace_text(lang, "Activity", "Aktivitas").into(),
+            Tab::Flow => tr(lang, &Msg::ViewFlow),
+            Tab::Settings => tr(lang, &Msg::ViewSettings),
         }
     }
 }
-
-/// Called when a tab is chosen.
-pub type OnTab<T> = fn(&mut T, Tab, &mut Window, &mut Context<T>);
 
 /// Whether the desk draws the caption itself (drag area and window buttons).
 pub const fn custom_caption() -> bool {
@@ -66,17 +59,7 @@ fn mark() -> Arc<Image> {
     .clone()
 }
 
-/// Title bar. `active` is `None` on screens without tabs (consent, removed).
-pub fn title_bar<T: 'static>(
-    lang: UiLang,
-    mode: ThemeMode,
-    active: Option<Tab>,
-    window: &Window,
-    cx: &mut Context<T>,
-    on_tab: OnTab<T>,
-    on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Div {
-    let theme = mode.palette();
+pub fn title_bar(theme: &ThemePalette, show_brand: bool, window: &Window) -> Div {
     let caption = custom_caption();
     let mut bar = div()
         .flex()
@@ -88,15 +71,25 @@ pub fn title_bar<T: 'static>(
         .border_b_1()
         .border_color(rgb(theme.border_subtle));
 
-    let brand = div()
-        .id(SharedString::from("title-brand"))
+    if show_brand {
+        bar = bar.child(drag(
+            brand(theme).id("title-brand").h_full().px_3(),
+            caption,
+        ));
+    }
+    bar = bar.child(drag(div().id("title-drag").flex_1().h_full(), caption));
+    if caption {
+        bar = bar.child(caption_buttons(theme, window));
+    }
+    bar
+}
+
+pub(crate) fn brand(theme: &ThemePalette) -> Div {
+    div()
         .flex()
         .flex_none()
         .items_center()
         .gap(px(7.0))
-        .h_full()
-        .pl(px(12.0))
-        .pr(px(12.0))
         .child(img(mark()).size(px(16.0)).flex_none())
         .child(
             div()
@@ -104,48 +97,34 @@ pub fn title_bar<T: 'static>(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
                 .child("rocky"),
-        );
-    bar = bar.child(drag(brand, caption));
+        )
+}
 
-    if let Some(active) = active {
-        let mut tabs = div().flex().flex_none().items_center().gap(px(2.0));
-        for tab in Tab::ALL {
-            tabs = tabs.child(tab_button(theme, lang, tab, tab == active, cx, on_tab));
-        }
-        bar = bar.child(tabs);
-    }
-
-    bar = bar.child(drag(
-        div().id(SharedString::from("title-drag")).flex_1().h_full(),
-        caption,
-    ));
-
+pub(crate) fn theme_toggle(
+    lang: UiLang,
+    mode: ThemeMode,
+    on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let theme = mode.palette();
     let (glyph, label) = match mode {
         ThemeMode::Dark => ("\u{2600}\u{fe0e}", Msg::UseLightTheme),
         ThemeMode::Light => ("\u{263e}", Msg::UseDarkTheme),
     };
     let label = TooltipLine::text(tr(lang, &label));
-    bar = bar.child(
-        kit::button(
-            theme,
-            SharedString::from("theme-toggle"),
-            glyph.to_string(),
-            kit::Weight::Normal,
-            true,
-            on_theme_toggle,
-        )
-        .tab_index(0)
-        .w(px(28.0))
-        .mx_1()
-        .px_0()
-        .text_center()
-        .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx)),
-    );
-
-    if caption {
-        bar = bar.child(caption_buttons(theme, window));
-    }
-    bar
+    kit::button(
+        theme,
+        SharedString::from("theme-toggle"),
+        glyph.to_string(),
+        kit::Weight::Quiet,
+        true,
+        on_theme_toggle,
+    )
+    .tab_index(0)
+    .w(px(28.0))
+    .mx_1()
+    .px_0()
+    .text_center()
+    .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx))
 }
 
 /// Marks a bar segment as the window's drag handle. Only segments without
@@ -156,44 +135,6 @@ fn drag(el: Stateful<Div>, caption: bool) -> Stateful<Div> {
         el.window_control_area(WindowControlArea::Drag)
     } else {
         el
-    }
-}
-
-fn tab_button<T: 'static>(
-    theme: &ThemePalette,
-    lang: UiLang,
-    tab: Tab,
-    selected: bool,
-    cx: &mut Context<T>,
-    on_tab: OnTab<T>,
-) -> Stateful<Div> {
-    let button = div()
-        .id(SharedString::from(format!("tab-{tab:?}")))
-        .tab_index(0)
-        .px(px(10.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .border_1()
-        .text_size(px(12.5))
-        .cursor_pointer()
-        .focus(|s| s.border_color(rgb(theme.accent)))
-        .on_click(cx.listener(move |this, _, window, cx| on_tab(this, tab, window, cx)))
-        .child(tr(lang, &tab.label()));
-    if selected {
-        button
-            .bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_subtle))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme.text_primary))
-    } else {
-        button
-            .border_color(gpui::transparent_black())
-            .text_color(rgb(theme.text_secondary))
-            .hover(|s| {
-                s.bg(rgb(theme.bg_surface_hover))
-                    .text_color(rgb(theme.text_primary))
-            })
-            .active(|s| s.bg(rgb(theme.border_subtle)))
     }
 }
 

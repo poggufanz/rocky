@@ -69,6 +69,7 @@ pub struct StepRef {
 #[derive(Debug, Clone, Default)]
 pub struct AtlasState {
     pub project: Option<ProjectId>,
+    pub session: Option<String>,
     pub layout: AtlasLayout,
     pub window: SkyWindow,
     pub step: Option<StepRef>,
@@ -96,7 +97,9 @@ pub fn wanted_keys(
     agents
         .values()
         .filter(|a| subagents || a.key.agent_id.is_empty())
-        .filter(|a| project_id(&a.repo) == *project)
+        .filter(|a| {
+            project_id(&a.repo) == *project || crate::cards_model::workspace_project(a) == *project
+        })
         .filter(|a| window.is_none_or(|w| a.last_event_ms + w.secs() * 1000 >= now_ms))
         .map(|a| a.key.clone())
         .collect()

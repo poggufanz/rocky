@@ -1,50 +1,48 @@
 //! Star atlas state, actions, keys, and page composition on `DeskView`.
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, ClipboardItem, Context, Div, KeyDownEvent, SharedString, Window, div, px, rgb,
-};
+use gpui::{ClipboardItem, Context, Div, FontWeight, KeyDownEvent, SharedString, Window, div, px};
+use rocky_proto::pipe::{AgentKey, Status};
 
-use super::{Controller, DeskView, now_ms};
-use crate::atlas_model::constellation::{constellation, turn_exists};
+use super::{Controller, DeskView};
+use crate::atlas_model::constellation::{constellation_for_turn, newest_session_turn, turn_exists};
 use crate::atlas_model::detail::{StepDetail, default_step, neighbor, step_detail, turn_step};
-use crate::atlas_model::projects::{ProjectRow, default_project, needs_you_bars, projects};
-use crate::atlas_model::sky::sky_chart;
+use crate::atlas_model::sky::sky_chart_from;
 use crate::atlas_model::{AtlasLayout, AtlasState, ProjectId, SkyWindow, StepRef, wanted_keys};
-use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
+use crate::cards_model::workspace_project;
+use crate::flow_model::{self, SessionTab, WorkspaceProject};
+use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
 use crate::settings_view::View;
 use crate::ui::atlas::constellation_view::constellation_card;
-use crate::ui::atlas::detail_view::{detail_card, status_bar};
-use crate::ui::atlas::sidebar::SIDEBAR_WIDTH;
+use crate::ui::atlas::detail_view::detail_card;
 use crate::ui::atlas::sky_view::{CARD_BORDER, CARD_PAD, sky_card};
-use crate::ui::atlas::{AtlasAction, needs_you_bar, project_header, sidebar};
-use crate::ui::cards_view::{CardAction, cards_section};
-use crate::ui::theme::ThemePalette;
+use crate::ui::atlas::{AtlasAction, project_header};
+use crate::ui::cards_view::CardAction;
+use crate::ui::flow_view::{flow_section, recorded_timeline_section, timeline_tabs};
+use crate::ui::settings_kit as kit;
 use crate::ui::title_bar::Tab;
 use crate::view::Model;
 
-/// Below this window width the sidebar becomes a strip and the detail one column.
-const NARROW_BELOW: f32 = 760.0;
-/// Widest the atlas column grows.
-const MAX_ATLAS_W: f32 = 1200.0;
-/// Padding of the scrolling column and of the sidebar wrapper, per side.
-const PAGE_PAD: f32 = 12.0;
-
-/// Inner width of the Sky chart card for a window `viewport_w` wide.
-pub(super) fn sky_avail_width(viewport_w: f32, narrow: bool) -> f32 {
-    let sidebar = if narrow {
-        0.0
-    } else {
-        SIDEBAR_WIDTH + 2.0 * PAGE_PAD
-    };
-    let column = (viewport_w - sidebar - 2.0 * PAGE_PAD).min(MAX_ATLAS_W);
-    column - 2.0 * (CARD_PAD + CARD_BORDER)
+pub(super) fn sky_avail_width(content_width: f32) -> f32 {
+    content_width - 2.0 * (CARD_PAD + CARD_BORDER)
 }
 
 /// The step to use when none is selected. While the Constellation shows a
 /// pinned turn that still exists, that turn's step, or none when it has no
 /// steps; never another turn's. Otherwise the project's default step.
 fn fallback_step(state: &AtlasState, model: &Model) -> Option<StepRef> {
+    if let Some(id) = state.session.as_ref() {
+        let key = AgentKey {
+            session_id: id.clone(),
+            agent_id: String::new(),
+        };
+        let pick = state
+            .turn
+            .as_ref()
+            .filter(|(k, _)| state.layout == AtlasLayout::Constellation && k == &key);
+        let (_, start) = pick.cloned().or_else(|| newest_session_turn(model, &key))?;
+        return turn_step(model, &key, start);
+    }
     let project = state.project.as_ref()?;
     if state.layout == AtlasLayout::Constellation
         && let Some(pick) = state
@@ -66,6 +64,12 @@ pub(super) fn resolve_detail(
     let picked = state
         .step
         .as_ref()
+        .filter(|step| {
+            state
+                .session
+                .as_ref()
+                .is_none_or(|s| s == &step.key.session_id)
+        })
         .and_then(|s| step_detail(model, s, home));
     picked.or_else(|| step_detail(model, &fallback_step(state, model)?, home))
 }
@@ -75,6 +79,12 @@ fn current_step(state: &AtlasState, model: &Model) -> Option<StepRef> {
     let known = state
         .step
         .as_ref()
+        .filter(|step| {
+            state
+                .session
+                .as_ref()
+                .is_none_or(|s| s == &step.key.session_id)
+        })
         .filter(|s| step_detail(model, s, None).is_some());
     known.cloned().or_else(|| fallback_step(state, model))
 }
@@ -95,6 +105,7 @@ pub(super) fn apply_atlas_action(state: &mut AtlasState, model: &Model, action: 
     match action {
         AtlasAction::SelectProject(id) => {
             state.project = Some(id.clone());
+            state.session = None;
             state.step = None;
             state.turn = None;
         }
@@ -135,9 +146,23 @@ impl Controller {
         project: &ProjectId,
         window: Option<SkyWindow>,
         now_ms: u64,
+        session: Option<&str>,
     ) {
         let subagents = self.model.subagent_tree_enabled();
-        let keys = wanted_keys(self.model.agents(), project, window, now_ms, subagents);
+        let mut keys = wanted_keys(self.model.agents(), project, window, now_ms, subagents);
+        if let Some(session) = session {
+            keys.extend(
+                self.model
+                    .agents()
+                    .values()
+                    .filter(|a| {
+                        a.key.session_id == session
+                            && (subagents || a.key.agent_id.is_empty())
+                            && workspace_project(a) == *project
+                    })
+                    .map(|a| a.key.clone()),
+            );
+        }
         let added = self.model.set_wanted(keys);
         let active = self.model.active_timeline_keys();
         for key in added {
@@ -146,14 +171,6 @@ impl Controller {
             }
         }
     }
-}
-
-/// The selected project while it still exists, else the default one.
-fn resolve_project(current: Option<&ProjectId>, rows: &[ProjectRow]) -> Option<ProjectId> {
-    current
-        .filter(|id| rows.iter().any(|r| &r.id == *id))
-        .cloned()
-        .or_else(|| default_project(rows))
 }
 
 impl DeskView {
@@ -173,7 +190,7 @@ impl DeskView {
         cx.notify();
     }
 
-    /// Atlas keys on the Agents tab. Returns whether the key was taken.
+    /// Search focus on Activity and the existing chart keys on Flow.
     pub(super) fn on_atlas_key(
         &mut self,
         ev: &KeyDownEvent,
@@ -183,10 +200,16 @@ impl DeskView {
         let m = ev.keystroke.modifiers;
         let plain = !(m.control || m.alt || m.platform || m.function);
         if !plain
-            || self.ctl.view != View::Agents
-            || self.main_tab != Tab::Agents
+            || !matches!(self.ctl.view, View::Agents | View::CardDetail)
             || self.search_focus.is_focused(window)
         {
+            return false;
+        }
+        if self.main_tab == Tab::Agents && ev.keystroke.key == "/" {
+            self.on_card_action(CardAction::FocusSearch, window, cx);
+            return true;
+        }
+        if self.main_tab != Tab::Flow || self.atlas.session.is_none() {
             return false;
         }
         let action = match ev.keystroke.key.as_str() {
@@ -194,159 +217,73 @@ impl DeskView {
             "2" => AtlasAction::SetLayout(AtlasLayout::Constellation),
             "j" => AtlasAction::StepBy(true),
             "k" => AtlasAction::StepBy(false),
-            "/" => {
-                self.on_card_action(CardAction::FocusSearch, window, cx);
-                return true;
-            }
             _ => return false,
         };
         self.on_atlas_action(action, window, cx);
         true
     }
 
-    /// The Agents page: sidebar, atlas column around `page`, and status bar.
-    pub(super) fn atlas_page(
-        &mut self,
-        page: Div,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let lang = self.ctl.ui_lang;
-        let theme = self.theme_mode.palette();
-        let now = now_ms();
-        let rows = projects(self.ctl.model.agents(), now);
-        let project = resolve_project(self.atlas.project.as_ref(), &rows);
-        self.atlas.project = project.clone();
-        let viewport_w = f32::from(window.viewport_size().width);
-        let narrow = viewport_w < NARROW_BELOW;
-        let side = sidebar(
-            theme,
-            lang,
-            &rows,
-            project.as_ref(),
-            narrow,
-            cx,
-            Self::on_atlas_action,
-        );
-        let mut column = page;
-        let mut last_event = None;
-        if let Some(project) = &project {
-            self.ctl
-                .sync_atlas_timelines(project, self.atlas.wanted_window(), now);
-            let row = rows.iter().find(|r| &r.id == project);
-            last_event = row.map(|r| r.last_event_ms);
-            let name = row.and_then(|r| r.name.clone());
-            column = self.atlas_body(column, project, name, viewport_w, now, cx);
-        }
-        let column = column.child(cards_section(
-            theme,
-            lang,
-            &self.cards,
-            project.as_ref(),
-            &self.search,
-            &self.search_focus,
-            cx,
-            Self::on_card_action,
-            Self::on_search_key,
-        ));
-        compose(
-            theme,
-            side,
-            column,
-            status_bar(theme, lang, last_event),
-            narrow,
-        )
-    }
-
-    /// Needs-you bars, header, map, and detail for the selected project.
-    fn atlas_body(
-        &mut self,
-        mut column: Div,
-        project: &ProjectId,
-        name: Option<String>,
-        viewport_w: f32,
-        now: u64,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let lang = self.ctl.ui_lang;
-        let theme = self.theme_mode.palette();
-        let narrow = viewport_w < NARROW_BELOW;
-        let avail_w = sky_avail_width(viewport_w, narrow);
-        let (bars, rest) = needs_you_bars(self.ctl.model.agents(), Some(project), now);
-        for bar in &bars {
-            column = column.child(needs_you_bar(theme, lang, bar, cx, Self::on_atlas_action));
-        }
-        if rest > 0 {
-            column = column.child(more_line(theme, lang, rest));
-        }
-        let title = name.unwrap_or_else(|| tr(lang, &Msg::UnknownRepo));
-        column = column.child(project_header(
-            theme,
-            lang,
-            &title,
-            self.atlas.layout,
-            cx,
-            Self::on_atlas_action,
-        ));
-        let home = self.home_dir.as_deref();
-        let detail = resolve_detail(&self.atlas, &self.ctl.model, home);
-        let selected = detail.as_ref().map(|d| d.step.clone());
-        column = column.child(self.map_card(
-            lang,
-            project,
-            &title,
-            selected.as_ref(),
-            (now, avail_w),
-            cx,
-        ));
-        column.child(detail_card(
-            theme,
-            lang,
-            detail.as_ref(),
-            now,
-            narrow,
-            cx,
-            Self::on_atlas_action,
-        ))
-    }
-
-    /// The Sky chart or Constellation card for the current layout.
-    #[allow(clippy::too_many_arguments)]
-    fn map_card(
+    pub(super) fn flow_timeline(
         &self,
-        lang: UiLang,
         project: &ProjectId,
-        title: &str,
-        selected: Option<&StepRef>,
-        (now, avail_w): (u64, f32),
+        session: &SessionTab,
+        time: (u64, bool),
+        content_width: f32,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Option<Div> {
+        let (now, earlier) = time;
+        let key = AgentKey {
+            session_id: session.id.clone(),
+            agent_id: String::new(),
+        };
         let model = &self.ctl.model;
+        let agent = model
+            .agents()
+            .get(&key)
+            .filter(|a| workspace_project(a) == *project)?;
         let theme = self.theme_mode.palette();
-        match self.atlas.layout {
+        let lang = self.ctl.ui_lang;
+        let title = session.title.as_str();
+        let detail = resolve_detail(&self.atlas, model, self.home_dir.as_deref());
+        let selected = detail.as_ref().map(|d| &d.step);
+        let chart = match self.atlas.layout {
             AtlasLayout::Sky => {
-                let chart = sky_chart(model, &self.cards, project, self.atlas.window, now, lang);
+                let anchor = if earlier {
+                    session.last_step_ms.unwrap_or(session.last_ms)
+                } else {
+                    now
+                };
+                let chart =
+                    sky_chart_from(model, &self.cards, [agent], self.atlas.window, anchor, lang);
                 sky_card(
                     theme,
                     lang,
                     &chart,
                     title,
                     selected,
-                    avail_w,
+                    sky_avail_width(content_width),
                     cx,
                     Self::on_atlas_action,
                 )
             }
             AtlasLayout::Constellation => {
-                let view = constellation(
-                    model,
-                    &self.cards,
-                    project,
-                    self.atlas.turn.as_ref(),
-                    now,
-                    self.home_dir.as_deref(),
-                    lang,
-                );
+                let raw_project = crate::atlas_model::project_id(&agent.repo);
+                let turn = self
+                    .atlas
+                    .turn
+                    .as_ref()
+                    .filter(|pick| pick.0 == key && turn_exists(model, &raw_project, pick))
+                    .cloned()
+                    .or_else(|| newest_session_turn(model, &key));
+                let view = turn.and_then(|pick| {
+                    constellation_for_turn(
+                        model,
+                        &self.cards,
+                        &pick,
+                        self.home_dir.as_deref(),
+                        lang,
+                    )
+                });
                 constellation_card(
                     theme,
                     lang,
@@ -357,46 +294,152 @@ impl DeskView {
                     Self::on_atlas_action,
                 )
             }
-        }
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(project_header(
+                    theme,
+                    lang,
+                    title,
+                    self.atlas.layout,
+                    cx,
+                    Self::on_atlas_action,
+                ))
+                .child(chart)
+                .child(detail_card(
+                    theme,
+                    lang,
+                    detail.as_ref(),
+                    now,
+                    content_width < 550.0,
+                    cx,
+                    Self::on_atlas_action,
+                )),
+        )
     }
-}
 
-fn more_line(theme: &ThemePalette, lang: UiLang, n: usize) -> Div {
-    div()
-        .px(px(4.0))
-        .text_size(px(12.0))
-        .text_color(rgb(theme.text_secondary))
-        .child(atlas_text(lang, &AtlasMsg::More { n }))
-}
-
-/// Sidebar beside (or above, when narrow) the scrolling column, status bar below.
-fn compose(theme: &ThemePalette, side: Div, column: Div, bar: Div, narrow: bool) -> AnyElement {
-    let scroller = div()
-        .id(SharedString::from("agents"))
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p(px(PAGE_PAD))
-        .child(column.max_w(px(MAX_ATLAS_W)).mx_auto());
-    let side = div()
-        .id(SharedString::from("atlas-sidebar"))
-        .flex_shrink_0()
-        .bg(rgb(theme.bg_sidebar))
-        .overflow_y_scroll()
-        .p(px(PAGE_PAD))
-        .child(side);
-    let mut body = div().flex().flex_1().min_h_0();
-    body = if narrow {
-        body.flex_col().child(side).child(scroller)
-    } else {
-        body.child(side).child(scroller)
-    };
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(body)
-        .child(bar.flex_shrink_0().bg(rgb(theme.bg_sidebar)))
-        .into_any_element()
+    pub(super) fn flow_content(
+        &mut self,
+        project: Option<&WorkspaceProject>,
+        content_width: f32,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let mut page = div().flex().flex_col().gap_3().child(
+            div()
+                .text_size(px(21.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(workspace_text(lang, "Timeline", "Linimasa")),
+        );
+        if let Some(project) = project {
+            self.ctl.sync_atlas_timelines(
+                &project.id,
+                Some(SkyWindow::Min10),
+                now,
+                self.session_scope.as_deref(),
+            );
+            let tabs =
+                flow_model::session_tabs(&project.sessions, self.session_scope.as_deref(), now);
+            let selected = tabs.selected.map(|s| s.id.clone());
+            if self.atlas.session != selected {
+                self.atlas.session = selected;
+                self.atlas.step = None;
+                self.atlas.turn = None;
+                self.flow_hover = None;
+            }
+            page = page
+                .child(kit::note_line(
+                    theme,
+                    project
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
+                ))
+                .child(timeline_tabs(
+                    theme,
+                    lang,
+                    &project.id,
+                    &tabs,
+                    self.earlier_open,
+                    cx,
+                    Self::on_workspace_action,
+                ));
+            if let Some(session) = tabs.selected {
+                let earlier = tabs.earlier.contains(&session);
+                let chart =
+                    self.flow_timeline(&project.id, session, (now, earlier), content_width, cx);
+                let cards = flow_model::session_cards(self.cards.items(), &project.id, &session.id);
+                if let Some(chart) = chart {
+                    page = page.child(chart);
+                } else if cards.is_empty() {
+                    page = page.child(kit::note_line(
+                        theme,
+                        workspace_text(lang, "No steps recorded", "Langkah tidak tercatat").into(),
+                    ));
+                }
+                if !cards.is_empty() {
+                    let working: Vec<_> = self
+                        .ctl
+                        .model
+                        .agents()
+                        .values()
+                        .filter(|a| {
+                            a.status == Status::Working
+                                && a.key.session_id == session.id
+                                && workspace_project(a) == project.id
+                        })
+                        .map(|a| flow_model::LaneKey {
+                            session_id: a.key.session_id.clone(),
+                            agent_id: a.key.agent_id.clone(),
+                        })
+                        .collect();
+                    let graph = flow_model::build_from(cards.iter().copied(), &working);
+                    if !graph.is_empty() {
+                        page = page.child(flow_section(
+                            theme,
+                            lang,
+                            &graph,
+                            self.cards.loading(),
+                            None,
+                            self.flow_hover,
+                            cx,
+                            Self::on_card_action,
+                            Self::on_flow_hover,
+                        ));
+                    }
+                    page = page.child(recorded_timeline_section(
+                        theme,
+                        lang,
+                        &flow_model::recorded_turns(&cards, lang),
+                        cx,
+                        Self::on_card_action,
+                    ));
+                }
+            }
+        } else {
+            self.atlas.session = None;
+            page = page.child(kit::note_line(
+                theme,
+                card_text(lang, &self.cards.empty_msg_for(self.atlas.project.as_ref())),
+            ));
+        }
+        if self.cards.has_more() {
+            page = page.child(div().flex().child(kit::button(
+                theme,
+                SharedString::from("flow-load-more"),
+                card_text(lang, &CardMsg::LoadMore),
+                kit::Weight::Normal,
+                !self.cards.loading(),
+                cx.listener(|this, _, window, cx| {
+                    this.on_card_action(CardAction::LoadMore, window, cx)
+                }),
+            )));
+        }
+        page
+    }
 }

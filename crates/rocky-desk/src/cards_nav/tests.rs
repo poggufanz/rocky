@@ -2,6 +2,20 @@ use rocky_proto::cards::{Block, BlockVia, Card, CardStatus, Coverage, CoverageSt
 use rocky_proto::pipe::{BlockSnippet, DiffLine, DiffLineKind, SnippetLine};
 
 use super::*;
+
+#[test]
+fn workspace_selecting_a_card_preserves_search_and_an_open_selection() {
+    let mut cards = CardsModel::new();
+    let _ = cards.set_query("cart validation".into(), 1);
+    let mut view = View::Agents;
+    let mut detail = None;
+    let mut diff = None;
+    let _ = open_detail(&mut view, &mut detail, &mut diff, "c1".into(), 2, None);
+    let _ = open_detail(&mut view, &mut detail, &mut diff, "c1".into(), 3, None);
+    assert_eq!(cards.query(), "cart validation");
+    assert_eq!(detail.as_ref().map(DetailModel::card_id), Some("c1"));
+    assert_eq!(detail.as_ref().and_then(DetailModel::pending_id), Some(2));
+}
 use crate::card_detail_model::{DetailState, DiffState};
 use crate::cards_model::PAGE_LIMIT;
 
@@ -348,11 +362,11 @@ fn view_navigation_back_and_forth() {
     let msg = open_detail(&mut view, &mut detail, &mut diff, "c1".to_string(), 1, None);
     assert_eq!(
         msg,
-        ClientMsg::CardDetail {
+        Some(ClientMsg::CardDetail {
             id: 1,
             card_id: "c1".to_string(),
             translate_to: None,
-        }
+        })
     );
     assert_eq!(view, View::CardDetail);
     assert!(detail.is_some());

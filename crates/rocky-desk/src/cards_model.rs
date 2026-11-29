@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rocky_proto::cards::Card;
 use rocky_proto::paths::canonical_path;
-use rocky_proto::pipe::ClientMsg;
+use rocky_proto::pipe::{ClientMsg, Status};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
 use crate::atlas_model::ProjectId;
@@ -15,10 +15,55 @@ pub(crate) use rows::{
 };
 use rows::{build_card_row, card_matches_query, card_sort_key};
 
+mod activity;
 mod rows;
+pub use activity::{ActivityId, ActivityRow, ActivitySummary};
+pub(crate) use activity::{card_project, harness_for, workspace_project};
 
 /// Number of cards requested per page from the daemon.
 pub const PAGE_LIMIT: u32 = 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Running,
+    NeedsYou,
+    Done,
+}
+
+impl StatusFilter {
+    pub const GROUPS: [Self; 3] = [Self::Running, Self::NeedsYou, Self::Done];
+    pub const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsYou, Self::Done];
+
+    pub fn matches(self, status: Status) -> bool {
+        self == Self::All || self == Self::group(status)
+    }
+
+    pub fn group(status: Status) -> Self {
+        match status {
+            Status::Working => Self::Running,
+            Status::NeedsYou => Self::NeedsYou,
+            _ => Self::Done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorPlacement {
+    Side,
+    Overlay,
+}
+
+impl InspectorPlacement {
+    pub fn for_window(width: f32, full_diff: bool) -> Self {
+        if width >= 1020.0 && !full_diff {
+            Self::Side
+        } else {
+            Self::Overlay
+        }
+    }
+}
 
 /// Separate text and command parts for a Bash group row so the command renders in monospace.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -458,7 +458,25 @@ pub fn sky_chart(
     now_ms: u64,
     lang: UiLang,
 ) -> SkyChart {
-    let bands: Vec<SkyBand> = band_agents(model, project)
+    sky_chart_from(
+        model,
+        cards,
+        band_agents(model, project),
+        window,
+        now_ms,
+        lang,
+    )
+}
+
+pub(crate) fn sky_chart_from<'a>(
+    model: &Model,
+    cards: &CardsModel,
+    agents: impl IntoIterator<Item = &'a AgentStatus>,
+    window: SkyWindow,
+    now_ms: u64,
+    lang: UiLang,
+) -> SkyChart {
+    let bands: Vec<SkyBand> = agents
         .into_iter()
         .map(|agent| {
             build_band(

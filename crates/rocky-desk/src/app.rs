@@ -7,19 +7,20 @@
 //! connect/spawn/retry work runs on a background worker thread so the UI never
 //! blocks, and its result comes back through a second channel the pump drains.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, FocusHandle, Window, WindowHandle};
+use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowHandle};
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
 use rocky_proto::settings::Lang;
 use rocky_proto::translate::QuoteLang;
 
-use crate::atlas_model::AtlasState;
+use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::CardsModel;
+use crate::cards_model::{CardsModel, StatusFilter};
 use crate::client::Outbox;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
@@ -28,7 +29,7 @@ use crate::desklog::LogOnce;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
-use crate::now_model::TimelineFetch;
+use crate::now_model::{SessionLinger, TimelineFetch};
 use crate::os_notice::OsNotices;
 use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
@@ -38,6 +39,8 @@ use crate::spawn::daemon_exe_name;
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
 use crate::ui::flow_view::FlowHover;
+use crate::ui::harness_modal::HarnessModal;
+use crate::ui::sidebar::WorkspaceAction;
 use crate::ui::theme::ThemeMode;
 use crate::ui::title_bar::Tab;
 use crate::view::{Conn, Model};
@@ -227,8 +230,10 @@ struct DeskView {
     last_target: Option<QuoteLang>,
     /// Paginated, searchable change cards list state.
     cards: CardsModel,
+    linger: SessionLinger,
     /// Open change card detail view-model, when viewing a card.
     card_detail: Option<DetailModel>,
+    live_detail: Option<AgentKey>,
     /// Open paged unified diff view-model, when viewing a block diff.
     block_diff: Option<DiffModel>,
     /// Current query text inside the change cards search box.
@@ -237,6 +242,7 @@ struct DeskView {
     search_debounce: Debounce,
     /// Keyboard focus handle for the cards search input.
     search_focus: FocusHandle,
+    activity_scroll: ScrollHandle,
     /// When the final screen gives up waiting for the daemon's quit broadcast.
     removed_quit_at: Option<u64>,
     /// User home directory resolved once at startup for atlas step paths.
@@ -248,9 +254,15 @@ struct DeskView {
     /// start's minimize retries. Only that retry reads it.
     #[cfg(not(windows))]
     user_shown: bool,
-    /// Page under `View::Agents`: the agent list or the Flow graph. A card
-    /// modal opens over it and closing returns to it.
+    /// Workspace page underneath the selected card or diff.
     main_tab: Tab,
+    activity_filter: StatusFilter,
+    session_scope: Option<String>,
+    expanded_projects: BTreeSet<ProjectId>,
+    compact_projects_open: bool,
+    earlier_open: bool,
+    harness_modal: HarnessModal,
+    last_clock_minute: u64,
     theme_mode: ThemeMode,
     /// Flow row under the pointer, whose strands are drawn forward.
     flow_hover: Option<FlowHover>,
@@ -308,13 +320,13 @@ impl DeskView {
     fn toggle_view(&mut self, cx: &mut Context<Self>) {
         self.ctl.view = match self.ctl.view {
             View::Agents | View::CardDetail | View::BlockDiff => {
-                self.card_detail = None;
-                self.block_diff = None;
+                self.clear_detail();
                 View::Settings
             }
             View::Settings | View::Consent => View::Agents,
             View::Removed => View::Removed,
         };
+        self.harness_modal = HarnessModal::Closed;
         if self.ctl.view == View::Settings {
             self.read_autostart();
             self.refresh_setup();
@@ -322,7 +334,7 @@ impl DeskView {
         cx.notify();
     }
 
-    /// The tab the title bar shows as current.
+    /// The page the sidebar shows as current.
     fn active_tab(&self) -> Tab {
         match self.ctl.view {
             View::Settings => Tab::Settings,
@@ -330,13 +342,21 @@ impl DeskView {
         }
     }
 
-    /// Title bar tab click: any open card closes, then the page switches.
-    fn select_tab(&mut self, tab: Tab, _window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_detail(&mut self) {
+        self.card_detail = None;
+        self.live_detail = None;
+        self.block_diff = None;
+    }
+
+    fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.ctl.view, View::Consent | View::Removed) {
             return;
         }
-        self.card_detail = None;
-        self.block_diff = None;
+        if self.active_tab() == tab {
+            return;
+        }
+        self.clear_detail();
+        self.harness_modal = HarnessModal::Closed;
         self.flow_hover = None;
         match tab {
             Tab::Agents | Tab::Flow => {
@@ -351,7 +371,65 @@ impl DeskView {
                 }
             }
         }
+        self.root_focus.focus(window);
         cx.notify();
+    }
+
+    fn on_workspace_action(
+        &mut self,
+        action: WorkspaceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WorkspaceAction::Navigate(tab) => self.select_tab(tab, window, cx),
+            WorkspaceAction::Filter(filter) => {
+                self.activity_filter = filter;
+                self.select_tab(Tab::Agents, window, cx);
+            }
+            WorkspaceAction::Project(project) => self.select_scope(project, None, window, cx),
+            WorkspaceAction::Session(project, session) => {
+                self.expanded_projects.insert(project.clone());
+                self.select_scope(Some(project), Some(session), window, cx);
+            }
+            WorkspaceAction::ToggleProject(project) => {
+                if !self.expanded_projects.remove(&project) {
+                    self.expanded_projects.insert(project);
+                }
+            }
+            WorkspaceAction::ToggleProjects => {
+                self.compact_projects_open = !self.compact_projects_open
+            }
+            WorkspaceAction::ToggleEarlier => self.earlier_open = !self.earlier_open,
+            WorkspaceAction::ToggleTheme => self.theme_mode = self.theme_mode.toggle(),
+            WorkspaceAction::Connections => {
+                self.show_harness_modal(HarnessModal::Picker, window, cx)
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_scope(
+        &mut self,
+        project: Option<ProjectId>,
+        session: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ctl.view == View::Settings || project.is_none() {
+            self.select_tab(Tab::Agents, window, cx);
+        }
+        self.clear_detail();
+        self.ctl.view = View::Agents;
+        if self.atlas.project != project {
+            self.earlier_open = false;
+        }
+        self.atlas.project = project;
+        self.atlas.step = None;
+        self.atlas.turn = None;
+        self.session_scope = session;
+        self.flow_hover = None;
+        self.root_focus.focus(window);
     }
 
     /// Escape, the backdrop, or Close: a diff steps back to its card, a card
@@ -363,7 +441,7 @@ impl DeskView {
             CardAction::BackFromDetail
         };
         self.on_card_action(action, window, cx);
-        if self.ctl.view != View::BlockDiff && self.ctl.view != View::CardDetail {
+        if self.ctl.view == View::Agents {
             self.root_focus.focus(window);
         }
     }

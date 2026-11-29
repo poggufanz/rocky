@@ -1,23 +1,118 @@
 //! Autostart banner and settings panel for the desk window.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, SharedString, div, px, rgb};
+use gpui::{AnyElement, Context, Div, SharedString, Window, div, px, rgb};
 use rocky_proto::settings::Lang;
 use rocky_proto::translate::TranslatePair;
 
 use super::DeskView;
 use crate::consent_view::{autostart_banner_hidden, show_install_row};
-use crate::i18n::{Msg, SetupMsg, UiLang, tr};
+use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::requests::RequestKind;
-use crate::settings_view::{SettingId, show_autostart_banner};
+use crate::settings_view::{SettingId, View, show_autostart_banner};
 use crate::translate_model::{
     StatusLine, TranslateAction, TranslateError, quote_lang, status_line,
 };
 use crate::ui::consent::install_row;
+use crate::ui::harness_modal::{HarnessModal, HarnessPanel, harness_modal};
+use crate::ui::modal::card_modal;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
+use crate::ui::title_bar::Tab;
 
 impl DeskView {
+    pub(super) fn show_harness_modal(
+        &mut self,
+        modal: HarnessModal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.ctl.view, View::Consent | View::Removed) {
+            return;
+        }
+        if modal == HarnessModal::Closed {
+            self.root_focus.focus(window);
+        } else {
+            if self.ctl.view != View::Settings {
+                self.select_tab(Tab::Settings, window, cx);
+            } else if self.harness_modal == HarnessModal::Closed {
+                self.start_request(RequestKind::Plan);
+            }
+            self.modal_focus.focus(window);
+        }
+        self.harness_modal = modal;
+        cx.notify();
+    }
+
+    fn close_harness_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_harness_modal(HarnessModal::Closed, window, cx);
+    }
+
+    pub(super) fn connections_panel(&self, summary: String, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        kit::group(
+            theme,
+            vec![
+                kit::row(
+                    theme,
+                    workspace_text(lang, "Connected agents", "Agen terhubung").to_string(),
+                    Some(summary),
+                    Some(
+                        kit::button(
+                            theme,
+                            SharedString::from("settings-manage-harnesses"),
+                            workspace_text(lang, "Manage", "Kelola").to_string(),
+                            kit::Weight::Normal,
+                            true,
+                            cx.listener(|this, _, window, cx| {
+                                this.show_harness_modal(HarnessModal::Picker, window, cx);
+                            }),
+                        )
+                        .tab_index(0)
+                        .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+            ],
+        )
+    }
+
+    pub(super) fn harness_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let rows = self.setup.connection_rows(&self.ctl.model.health().setup);
+        let body = harness_modal(
+            theme,
+            HarnessPanel {
+                lang,
+                selected: &self.harness_modal,
+                model: &self.setup,
+                requests: &self.requests,
+                rows: &rows,
+                home: self.home_dir.as_deref(),
+                editable: self.ctl.model.editable(),
+            },
+            cx,
+            Self::show_harness_modal,
+            Self::handle_setup_action,
+        );
+        let key = match &self.harness_modal {
+            HarnessModal::Detail(id) => format!("connections:{id}"),
+            _ => "connections".to_string(),
+        };
+        card_modal(
+            theme,
+            lang,
+            &key,
+            body,
+            &self.modal_focus,
+            cx,
+            Self::close_harness_modal,
+        )
+        .into_any_element()
+    }
+
     /// The one-time sign-in question, shown while it is unanswered.
     pub(super) fn banner(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         // The consent screen carries the sign-in question itself.

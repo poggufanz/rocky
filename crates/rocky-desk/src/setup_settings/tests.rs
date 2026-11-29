@@ -2,6 +2,62 @@ use super::*;
 use crate::i18n::SetupMsg;
 use rocky_proto::pipe::{TargetHealth, WorktreeEntry};
 
+#[test]
+fn workspace_picker_groups_live_harnesses_with_their_own_notes() {
+    let mut targets = (0..27)
+        .map(|n| live(&format!("harness-{n}"), TargetState::Ok, None))
+        .collect::<Vec<_>>();
+    targets[1].state = TargetState::Missing;
+    targets[2].state = TargetState::Error;
+    let error_path = targets[2].path.clone();
+    let health = setup_with(targets);
+    let off = ["harness-3".to_string()];
+    let rows = harness_rows(&[], &off, &health, &crate::clock::utc_hhmm);
+    assert_eq!(rows.len(), 27);
+    let get = |name| rows.iter().find(|row| row.harness == name).unwrap();
+    assert_eq!(get("harness-0").connection(), HarnessConnection::Connected);
+    assert_eq!(get("harness-1").connection(), HarnessConnection::Detected);
+    assert_eq!(
+        get("harness-2").connection(),
+        HarnessConnection::NeedsAttention
+    );
+    assert_eq!(get("harness-3").connection(), HarnessConnection::Off);
+    assert_eq!(get("harness-2").paths, std::slice::from_ref(&error_path));
+    assert_eq!(
+        get("harness-2").diagnostics,
+        [Msg::Setup(SetupMsg::RepairFailed {
+            path: error_path,
+            error: String::new()
+        })]
+    );
+    assert!(get("harness-0").diagnostics.is_empty());
+}
+
+#[test]
+fn workspace_setup_notes_follow_the_affected_harness() {
+    let mut setup = SetupSettings::default();
+    let trust = "Review and trust Rocky's command hooks through Codex /hooks before they run.";
+    let done = |notes: Vec<String>| Outcome::Done {
+        ok: true,
+        error: None,
+        cleanup_errors: 0,
+        notes,
+    };
+    setup.route(
+        RequestKind::HarnessOn("claude-code".into()),
+        done(vec![trust.into()]),
+        "late",
+    );
+    setup.route(
+        RequestKind::HarnessOff("claude-code".into()),
+        done(vec!["Claude config note.".into()]),
+        "late",
+    );
+    assert_eq!(setup.harness_notes("codex"), [trust]);
+    assert_eq!(setup.harness_notes("claude-code"), ["Claude config note."]);
+    assert!(setup.notes().is_empty());
+}
+
 fn plan_target(harness: &str, state: TargetState) -> SetupTarget {
     SetupTarget {
         harness: harness.into(),

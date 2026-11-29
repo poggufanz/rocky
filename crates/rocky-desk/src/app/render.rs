@@ -1,191 +1,61 @@
-//! Main GPUI render tree for `DeskView`.
-//!
-//! The title bar, focused page and status strip, and the card modal overlay.
+//! Window composition for the workspace and its overlays.
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, IntoElement, KeyDownEvent, Render, SharedString, Window, div, rgb,
+    AnyElement, Context, Div, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Window,
+    div, px, rgb,
 };
 
-use super::DeskView;
+use super::{DeskView, now_ms};
+use crate::card_detail_model::DetailState;
+use crate::cards_model::{ActivityId, ActivityRow, InspectorPlacement, harness_for};
 use crate::clock;
-use crate::flow_model;
+use crate::flow_model::workspace_projects;
 use crate::i18n::{Msg, tr};
+use crate::now_model::{LiveDetail, live_detail};
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
+use crate::ui::cards_view::{Activity, cards_section};
 use crate::ui::consent::consent_screen;
-use crate::ui::flow_view::flow_section;
+use crate::ui::harness_modal::HarnessModal;
+use crate::ui::inspector::{INSPECTOR_WIDTH, Selection, inspector, inspector_column, live_body};
 use crate::ui::modal::card_modal;
-use crate::ui::notices::{setup_diagnostics, setup_status_chip};
+use crate::ui::notices::setup_diagnostics;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
+use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, sidebar};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
-use rocky_proto::pipe::Status;
+use crate::view::is_active_status;
+
+const COMPACT_BELOW: f32 = 640.0;
+const PAGE_PADDING: f32 = 12.0;
+const MAX_CENTER_WIDTH: f32 = 1200.0;
+
+pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
+    (width
+        - if compact { 0.0 } else { SIDEBAR_WIDTH }
+        - if side_inspector { INSPECTOR_WIDTH } else { 0.0 }
+        - 2.0 * PAGE_PADDING)
+        .min(MAX_CENTER_WIDTH)
+}
 
 impl Render for DeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.ctl.ui_lang;
-        let tabs = match self.ctl.view {
-            View::Consent | View::Removed => None,
-            _ => Some(self.active_tab()),
-        };
         let theme = self.theme_mode.palette();
-        let on_theme_toggle = cx.listener(|this, _, _, cx| {
-            this.theme_mode = this.theme_mode.toggle();
-            cx.notify();
-        });
-        let bar = title_bar(
-            lang,
-            self.theme_mode,
-            tabs,
-            window,
-            cx,
-            Self::select_tab,
-            on_theme_toggle,
-        );
-        let warnings = self.ctl.model.warnings(&clock::local_hhmm);
-        let body = self.page(theme, &warnings, window, cx);
-        let page = div()
-            .id(SharedString::from("desk-page"))
-            .track_focus(&self.root_focus)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0();
-        let page = if tabs.is_some() && self.ctl.view != View::Settings {
-            let model = &self.ctl.model;
-            let summary = setup_status_summary(
-                lang,
-                model.editable().then_some(&model.health().setup),
-                self.setup.harness_off(),
-                warnings.len(),
-            );
-            let chip = setup_status_chip(
-                theme,
-                lang,
-                summary,
-                cx.listener(|this, _, window, cx| {
-                    this.select_tab(Tab::Settings, window, cx);
-                    this.root_focus.focus(window);
-                }),
-            );
-            page.child(div().flex().flex_col().flex_1().min_h_0().child(body))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .justify_end()
-                        .border_t_1()
-                        .border_color(rgb(theme.border_subtle))
-                        .bg(rgb(theme.bg_sidebar))
-                        .px_3()
-                        .py_1()
-                        .child(chip),
-                )
-        } else {
-            page.child(body)
-        };
-        // With nothing focused, gpui sends keys to the window root only, past
-        // this view's handler; holding page focus keeps Tab and Escape working.
-        if window.focused(cx).is_none() {
-            self.root_focus.focus(window);
-        }
-
-        // Opaque background: without one, gpui on Windows shows the desktop through.
-        let mut root = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(theme.bg_canvas))
-            .text_color(rgb(theme.text_primary))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                this.on_root_key(ev, window, cx);
-            }))
-            .child(bar)
-            // The focus target is the page, never an ancestor of the title bar:
-            // a focusable element claims mouse-down, and on Windows that would
-            // swallow the caption buttons and the drag area.
-            .child(page);
-
-        if matches!(self.ctl.view, View::CardDetail | View::BlockDiff) {
-            let key = self
-                .card_detail
-                .as_ref()
-                .map(|d| d.card_id().to_string())
-                .unwrap_or_default();
-            let body = if self.ctl.view == View::BlockDiff {
-                block_diff_view(
-                    theme,
-                    lang,
-                    self.card_detail.as_ref(),
-                    self.block_diff.as_ref(),
-                    cx,
-                    Self::on_card_action,
-                )
-                .into_any_element()
-            } else {
-                card_detail_view(
-                    theme,
-                    lang,
-                    self.card_detail.as_ref(),
-                    cx,
-                    Self::on_card_action,
-                )
-                .into_any_element()
-            };
-            root = root.child(card_modal(
-                theme,
-                lang,
-                &key,
-                body,
-                &self.modal_focus,
-                cx,
-                Self::close_modal,
-            ));
-        }
-        root
-    }
-}
-
-impl DeskView {
-    /// Tab moves keyboard focus through the controls in paint order; Escape
-    /// closes an open card even when focus sits outside the modal.
-    fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev.keystroke.key.as_str() {
-            "tab" => {
-                if ev.keystroke.modifiers.shift {
-                    window.focus_prev();
-                } else {
-                    window.focus_next();
-                }
-                cx.notify();
-            }
-            "escape" if matches!(self.ctl.view, View::CardDetail | View::BlockDiff) => {
-                self.close_modal(window, cx);
-            }
-            _ => {
-                if self.on_atlas_key(ev, window, cx) {
-                    cx.stop_propagation();
-                }
-            }
-        }
-    }
-
-    /// The page under the title bar for the current view.
-    fn page(
-        &mut self,
-        theme: &'static ThemePalette,
-        warnings: &[Msg],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
         let lang = self.ctl.ui_lang;
-        if self.ctl.view == View::Consent {
-            return consent_screen(
+        let now = now_ms();
+        let view = self.ctl.view;
+        let width = f32::from(window.viewport_size().width);
+        let placement = InspectorPlacement::for_window(width, view == View::BlockDiff);
+        let workspace = !matches!(view, View::Consent | View::Removed);
+        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let card_overlay = placement == InspectorPlacement::Overlay
+            && matches!(view, View::CardDetail | View::BlockDiff);
+        let body = match view {
+            View::Consent => consent_screen(
                 theme,
                 &self.consent,
                 lang,
@@ -197,111 +67,393 @@ impl DeskView {
                 cx.listener(|this, _, _, cx| this.later_consent(cx)),
                 cx.listener(|this, _, _, cx| this.toggle_view(cx)),
             )
-            .into_any_element();
-        }
-        if self.ctl.view == View::Removed {
-            let home = self.ctl.rocky_home.display().to_string();
-            return removed_screen(
+            .into_any_element(),
+            View::Removed => removed_screen(
                 theme,
                 lang,
-                &home,
+                &self.ctl.rocky_home.display().to_string(),
                 self.setup.removed_cleanup_errors(),
                 self.setup.notes(),
                 Self::finish_removed,
                 cx,
             )
-            .into_any_element();
-        }
-
-        let mut page = div().flex().flex_col().gap_2().w_full();
-        if let Some(banner) = self.banner(cx) {
-            page = page.child(banner);
-        }
-        if self.ctl.view == View::Settings {
-            if !warnings.is_empty() {
-                page = page.child(setup_diagnostics(
-                    theme,
-                    lang,
-                    warnings,
-                    self.home_dir.as_deref(),
-                ));
+            .into_any_element(),
+            _ => self.workspace(width, placement, now, cx).into_any_element(),
+        };
+        let page = div()
+            .id("desk-page")
+            .track_focus(&self.root_focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(body);
+        if card_overlay || harness_open {
+            if !self.modal_focus.contains_focused(window, cx) {
+                self.modal_focus.focus(window);
             }
-            // Outside the panel, which returns early while settings are
-            // unknown: Quit must stay reachable when the daemon is down.
-            let page = page
-                .child(self.settings_panel(cx))
-                .child(self.setup_panel(cx))
-                .child(div().flex().justify_end().pt_1().pb_3().child(kit::button(
-                    theme,
-                    SharedString::from("quit"),
-                    tr(lang, &Msg::MenuQuit),
-                    kit::Weight::Normal,
-                    true,
-                    cx.listener(|this, _, _, cx| this.quit(cx)),
-                )));
-            return scroll_page("settings", page);
+        } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
+            self.root_focus.focus(window);
         }
 
-        let (top_banners, _) = self.repo_banners(&[], cx);
-        for banner in top_banners {
-            page = page.child(banner);
-        }
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme.bg_canvas))
+            .text_color(rgb(theme.text_primary))
+            .on_key_down(
+                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_root_key(ev, window, cx)),
+            )
+            .child(title_bar(theme, !workspace, window))
+            // A focusable ancestor would claim mouse-down from the Windows caption area.
+            .child(page);
 
-        if self.main_tab == Tab::Flow {
-            let working: Vec<flow_model::LaneKey> = self
-                .ctl
-                .model
-                .agents()
-                .values()
-                .filter(|a| a.status == Status::Working)
-                .map(|a| flow_model::LaneKey {
-                    session_id: a.key.session_id.clone(),
-                    agent_id: a.key.agent_id.clone(),
-                })
-                .collect();
-            let graph = flow_model::build(self.cards.items(), &working);
-            let no_cards = self
-                .cards
-                .items()
-                .is_empty()
-                .then(|| self.cards.empty_msg());
-            page = page.child(flow_section(
-                theme,
-                lang,
-                &graph,
-                self.cards.loading(),
-                no_cards,
-                self.flow_hover,
-                cx,
-                Self::on_card_action,
-                Self::on_flow_hover,
-            ));
-            return scroll_page("flow", page);
+        if card_overlay {
+            root = root.child(self.card_overlay(theme, now, cx));
+        } else if harness_open {
+            root = root.child(self.harness_dialog(cx));
         }
-
-        self.atlas_page(page, window, cx)
+        root
     }
 }
 
-/// Widest the content column grows. Past it, lines of a card run so long
-/// that the time, title, and files at either end stop reading as one row.
-const MAX_CONTENT_W: f32 = 880.0;
+impl DeskView {
+    fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "tab" => {
+                if ev.keystroke.modifiers.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                cx.notify();
+            }
+            "escape"
+                if self.ctl.view == View::Settings
+                    && self.harness_modal != HarnessModal::Closed =>
+            {
+                self.show_harness_modal(HarnessModal::Closed, window, cx);
+                cx.stop_propagation();
+            }
+            "escape" if matches!(self.ctl.view, View::CardDetail | View::BlockDiff) => {
+                self.close_modal(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {
+                if self.on_atlas_key(ev, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
 
-/// A scrolling page whose content column stays centered and capped.
-///
-/// The page is a flex column, not a block. In a block page with a capped
-/// child, gpui's layout handed the uncapped page width down to block
-/// containers inside the column, so a maximized window laid Settings rows out
-/// wider than their card and the card clipped the switches.
-fn scroll_page(id: &'static str, content: gpui::Div) -> AnyElement {
-    div()
-        .id(SharedString::from(id))
-        .size_full()
-        .overflow_y_scroll()
-        .p_3()
-        .flex()
-        .flex_col()
-        .items_center()
-        .child(content.flex_none().w_full().max_w(gpui::px(MAX_CONTENT_W)))
+    fn workspace(
+        &mut self,
+        width: f32,
+        placement: InspectorPlacement,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let tab = self.active_tab();
+        let settings = tab == Tab::Settings;
+        let side_inspector = placement == InspectorPlacement::Side && !settings;
+        let compact = width < COMPACT_BELOW;
+        let content_width = workspace_content_width(width, compact, side_inspector);
+        let projects =
+            workspace_projects(self.cards.items(), &self.ctl.model, &self.linger, now, lang);
+        let scope = self.atlas.project.clone().or_else(|| {
+            (tab == Tab::Flow)
+                .then(|| projects.first().map(|p| p.id.clone()))
+                .flatten()
+        });
+        let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
+        let rows = self.cards.activity(
+            lang,
+            (scope.as_ref(), self.session_scope.as_deref()),
+            self.ctl.model.agents(),
+            &self.linger,
+            now,
+        );
+        let selected = self.selected_activity();
+        let warnings = self.ctl.model.warnings(&clock::local_hhmm);
+        let connections = setup_status_summary(
+            lang,
+            self.ctl
+                .model
+                .editable()
+                .then_some(&self.ctl.model.health().setup),
+            self.setup.harness_off(),
+            warnings.len(),
+        );
+
+        let mut page = div().flex().flex_col().gap_3().w_full();
+        if let Some(banner) = self.banner(cx) {
+            page = page.child(banner);
+        }
+        page = if settings {
+            page.child(self.settings_content(&warnings, connections.clone(), cx))
+        } else {
+            let (banners, _) = self.repo_banners(&[], cx);
+            page = page.children(banners);
+            if tab == Tab::Flow {
+                page.child(self.flow_content(project, content_width, now, cx))
+            } else {
+                let title = project
+                    .and_then(|p| {
+                        p.sessions
+                            .iter()
+                            .find(|s| Some(s.id.as_str()) == self.session_scope.as_deref())
+                            .map(|s| s.title.clone())
+                            .or_else(|| p.name.clone())
+                    })
+                    .or_else(|| {
+                        scope
+                            .as_ref()
+                            .map(|id| crate::cards_model::last_path_segment(&id.0))
+                    })
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| Tab::Agents.label(lang));
+                page.child(cards_section(
+                    theme,
+                    Activity {
+                        lang,
+                        title,
+                        rows: &rows,
+                        selected: selected.as_ref(),
+                        filter: self.activity_filter,
+                        search: &self.search,
+                        search_focus: &self.search_focus,
+                        loading: self.cards.loading(),
+                        empty: self.cards.empty_msg_for(scope.as_ref()),
+                        has_more: self.cards.has_more(),
+                        now_ms: now,
+                    },
+                    cx,
+                    Self::on_card_action,
+                    Self::on_search_key,
+                    Self::on_workspace_action,
+                ))
+            }
+        };
+        let mut center = div()
+            .id(SharedString::from(format!("workspace:{tab:?}")))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(PAGE_PADDING))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                page.flex_none()
+                    .max_w(px(if settings { 880.0 } else { MAX_CENTER_WIDTH })),
+            );
+        if tab == Tab::Agents {
+            center = center.track_scroll(&self.activity_scroll);
+        }
+        let side = sidebar(
+            Sidebar {
+                mode: self.theme_mode,
+                lang,
+                active: tab,
+                filter: self.activity_filter,
+                rows: &rows,
+                projects: &projects,
+                project: scope.as_ref(),
+                session: if tab == Tab::Flow {
+                    self.atlas.session.as_deref()
+                } else {
+                    self.session_scope.as_deref()
+                },
+                expanded: &self.expanded_projects,
+                compact,
+                show_projects: self.compact_projects_open,
+                connections,
+                now_ms: now,
+            },
+            cx,
+            Self::on_workspace_action,
+        );
+        let mut shell = div().flex().flex_1().min_h_0().min_w_0().w_full();
+        if compact {
+            shell = shell.flex_col();
+        }
+        shell = shell.child(side).child(center);
+        if side_inspector {
+            let body = (self.ctl.view == View::CardDetail)
+                .then(|| self.selected_inspector(theme, &rows, selected.as_ref(), now, cx));
+            shell = shell.child(inspector_column(theme, lang, body));
+        }
+        shell
+    }
+
+    fn settings_content(
+        &mut self,
+        warnings: &[Msg],
+        summary: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let rows = self.setup.connection_rows(&self.ctl.model.health().setup);
+        let other_warnings: Vec<_> = warnings
+            .iter()
+            .filter(|msg| !rows.iter().any(|row| row.diagnostics.contains(msg)))
+            .cloned()
+            .collect();
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(21.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(Tab::Settings.label(lang)),
+            )
+            .child(self.connections_panel(summary, cx));
+        if !other_warnings.is_empty() {
+            page = page.child(setup_diagnostics(
+                theme,
+                lang,
+                &other_warnings,
+                self.home_dir.as_deref(),
+            ));
+        }
+        page.child(self.settings_panel(cx))
+            .child(self.setup_panel(cx))
+            .child(div().flex().justify_end().pb_3().child(kit::button(
+                theme,
+                SharedString::from("quit"),
+                tr(lang, &Msg::MenuQuit),
+                kit::Weight::Normal,
+                true,
+                cx.listener(|this, _, _, cx| this.quit(cx)),
+            )))
+    }
+
+    fn selected_activity(&self) -> Option<ActivityId> {
+        if !matches!(self.ctl.view, View::CardDetail | View::BlockDiff) {
+            return None;
+        }
+        self.card_detail
+            .as_ref()
+            .map(|d| ActivityId::Card(d.card_id().into()))
+            .or_else(|| self.live_detail.clone().map(ActivityId::Live))
+    }
+
+    fn current_live_detail(&self, now: u64) -> Option<LiveDetail> {
+        let key = self.live_detail.as_ref()?;
+        let model = &self.ctl.model;
+        let (agent, grace) = self
+            .linger
+            .get(key, now)
+            .map(|(a, g)| (a, Some(g)))
+            .or_else(|| {
+                model
+                    .agents()
+                    .get(key)
+                    .filter(|a| is_active_status(a.status))
+                    .map(|a| (a, None))
+            })?;
+        Some(live_detail(
+            agent,
+            model.timeline(key).unwrap_or_default(),
+            self.ctl.ui_lang,
+            grace,
+        ))
+    }
+
+    fn selected_inspector(
+        &self,
+        theme: &'static ThemePalette,
+        rows: &[ActivityRow],
+        selected: Option<&ActivityId>,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let preview = rows.iter().find(|row| selected == Some(&row.id));
+        let live = self.current_live_detail(now);
+        let harness = preview
+            .and_then(|row| row.harness.as_deref())
+            .or_else(|| live.as_ref().and_then(|live| live.harness.as_deref()))
+            .or_else(|| {
+                let DetailState::Ready(view) = self.card_detail.as_ref()?.state() else {
+                    return None;
+                };
+                harness_for(self.ctl.model.agents(), &view.summary.key)
+            });
+        inspector(
+            theme,
+            self.ctl.ui_lang,
+            Selection {
+                detail: self.card_detail.as_ref(),
+                live: live.as_ref(),
+                preview: preview.map(|row| &row.summary),
+                harness,
+                grace: preview
+                    .and_then(|row| row.grace)
+                    .or_else(|| live.as_ref().and_then(|live| live.grace)),
+            },
+            now,
+            cx,
+            Self::on_card_action,
+        )
+    }
+
+    fn card_overlay(&self, theme: &ThemePalette, now: u64, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.ctl.ui_lang;
+        let key = self
+            .selected_activity()
+            .map(|id| format!("{id:?}"))
+            .unwrap_or_default();
+        let body = if self.ctl.view == View::BlockDiff {
+            block_diff_view(
+                theme,
+                lang,
+                self.card_detail.as_ref(),
+                self.block_diff.as_ref(),
+                cx,
+                Self::on_card_action,
+            )
+            .into_any_element()
+        } else if let Some(live) = self.current_live_detail(now) {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(live.summary.title.clone()),
+                )
+                .child(live_body(theme, lang, &live))
+                .into_any_element()
+        } else {
+            card_detail_view(
+                theme,
+                lang,
+                self.card_detail.as_ref(),
+                cx,
+                Self::on_card_action,
+            )
+            .into_any_element()
+        };
+        card_modal(
+            theme,
+            lang,
+            &key,
+            body,
+            &self.modal_focus,
+            cx,
+            Self::close_modal,
+        )
         .into_any_element()
+    }
 }

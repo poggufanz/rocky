@@ -9,11 +9,13 @@ use super::{DeskView, now_ms};
 use crate::cards_nav;
 use crate::i18n::resolve_lang;
 use crate::settings_view::View;
+use crate::view::is_active_status;
 
 impl DeskView {
     pub(super) fn on_inbox(&mut self, cx: &mut Context<Self>, window_active: bool) {
         self.drain_notice_errors();
         let mut changed = self.ctl.on_worker();
+        let now = now_ms();
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut outcomes = Vec::new();
@@ -67,6 +69,7 @@ impl DeskView {
                             &mut self.block_diff,
                             card_lang,
                         );
+                        self.linger.observe(&msg, self.ctl.model.agents(), now);
                         let legacy_requests = self.ctl.model.apply(msg);
                         for key in self.ctl.collect_timeline_requests(
                             &for_notify,
@@ -150,6 +153,27 @@ impl DeskView {
         }
         if self.sync_translate_target() {
             changed = true;
+        }
+        changed |= self.linger.expire(now);
+        if self.live_detail.as_ref().is_some_and(|key| {
+            self.linger.get(key, now).is_none()
+                && !self
+                    .ctl
+                    .model
+                    .agents()
+                    .get(key)
+                    .is_some_and(|a| is_active_status(a.status))
+        }) {
+            self.live_detail = None;
+            if self.ctl.view == View::CardDetail {
+                self.ctl.view = View::Agents;
+            }
+            changed = true;
+        }
+        let minute = now / 60_000;
+        if minute != self.last_clock_minute {
+            self.last_clock_minute = minute;
+            changed |= !self.ctl.model.agents().is_empty() || !self.cards.items().is_empty();
         }
         if changed {
             cx.notify();

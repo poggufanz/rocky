@@ -1,5 +1,7 @@
 //! `HH:MM` formatting for health-strip timestamps.
 
+use crate::i18n::{UiLang, workspace_text};
+
 /// UTC `HH:MM` for a Unix millisecond timestamp.
 pub fn utc_hhmm(ms: u64) -> String {
     let secs = ms / 1000;
@@ -63,6 +65,24 @@ pub fn local_hhmm(ms: u64) -> String {
 /// Local `HH:MM:SS` for a Unix millisecond timestamp.
 pub fn local_hhmmss(ms: u64) -> String {
     format!("{}:{:02}", local_hhmm(ms), (ms / 1000) % 60)
+}
+
+pub(crate) fn relative_time(lang: UiLang, now_ms: u64, at_ms: u64) -> String {
+    let secs = crate::view::age_secs(now_ms, at_ms);
+    if secs < 60 {
+        return workspace_text(lang, "Just now", "Baru saja").into();
+    }
+    let (value, unit) = if secs < 3_600 {
+        (secs / 60, "m")
+    } else if secs < 86_400 {
+        (secs / 3_600, workspace_text(lang, "h", "j"))
+    } else {
+        (secs / 86_400, workspace_text(lang, "d", "h"))
+    };
+    match lang {
+        UiLang::En => format!("{value}{unit} ago"),
+        UiLang::Id => format!("{value}{unit} lalu"),
+    }
 }
 
 #[cfg(test)]

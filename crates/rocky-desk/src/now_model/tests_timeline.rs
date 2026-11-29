@@ -5,6 +5,98 @@ use super::*;
 use crate::view::Model;
 
 #[test]
+fn workspace_offline_card_stays_in_scope_through_grace_and_leaves_on_expiry() {
+    use crate::cards_model::{ActivityId, CardsModel, workspace_project};
+
+    let mut model = Model::new();
+    let running = agent("one", "", Status::Working, 1_000);
+    let project = workspace_project(&running);
+    model.apply(snapshot(vec![running.clone()]));
+    let cards = CardsModel::new();
+    let mut linger = SessionLinger::default();
+    let empty = snapshot(Vec::new());
+    linger.observe(&empty, model.agents(), 2_000);
+    model.apply(empty);
+    let rows = cards.activity(
+        UiLang::En,
+        (Some(&project), Some("one")),
+        model.agents(),
+        &linger,
+        13_999,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ActivityId::Live(running.key.clone()));
+    assert_eq!(rows[0].grace, Some(GraceState::Offline));
+    assert_eq!(rows[0].summary.status, Status::Working);
+    assert!(
+        cards
+            .activity(
+                UiLang::En,
+                (Some(&project), Some("two")),
+                model.agents(),
+                &linger,
+                13_999
+            )
+            .is_empty()
+    );
+    assert!(linger.expire(14_000));
+    assert!(
+        cards
+            .activity(
+                UiLang::En,
+                (Some(&project), Some("one")),
+                model.agents(),
+                &linger,
+                14_000
+            )
+            .is_empty()
+    );
+
+    let again = snapshot(vec![running]);
+    linger.observe(&again, model.agents(), 14_001);
+    model.apply(again);
+    let rows = cards.activity(
+        UiLang::En,
+        (Some(&project), Some("one")),
+        model.agents(),
+        &linger,
+        14_001,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].grace, None);
+}
+
+#[test]
+fn workspace_ended_and_offline_sessions_linger_then_expire() {
+    let mut model = Model::new();
+    let a = agent("one", "", Status::Working, 1_000);
+    let b = agent("two", "", Status::NeedsYou, 1_100);
+    model.apply(snapshot(vec![a.clone(), b.clone()]));
+    let mut linger = SessionLinger::default();
+    let ended = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: agent("one", "", Status::Ended, 2_000),
+    };
+    linger.observe(&ended, model.agents(), 2_000);
+    model.apply(ended);
+    let removed = ServerMsg::Status {
+        op: StatusOp::Remove,
+        agent: b.clone(),
+    };
+    linger.observe(&removed, model.agents(), 2_500);
+    let state = |key, at| linger.get(key, at).map(|(_, state)| state);
+    assert_eq!(state(&a.key, 13_999), Some(GraceState::JustFinished));
+    assert_eq!(state(&a.key, 14_000), None);
+    assert_eq!(state(&b.key, 14_499), Some(GraceState::Offline));
+    assert_eq!(state(&b.key, 14_500), None);
+
+    let mut shorter = SessionLinger::new(10);
+    shorter.observe(&removed, model.agents(), 2_500);
+    assert_eq!(shorter.get(&b.key, 2_509), Some((&b, GraceState::Offline)));
+    assert_eq!(shorter.get(&b.key, 2_510), None);
+}
+
+#[test]
 fn model_caches_active_timelines_and_drops_on_completion() {
     let mut model = Model::new();
     let k1 = key("S1", "");

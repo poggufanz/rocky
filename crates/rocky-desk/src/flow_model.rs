@@ -6,16 +6,237 @@
 //! file, with how many turns did so. Nothing here is inferred: reads come
 //! from the card's Read-tool paths, changes from its blocks.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 
 use rocky_proto::cards::{Card, CardStatus};
+use rocky_proto::pipe::{AgentStatus, Status, TimelineKind};
 
-use crate::cards_model::{repo_name, sanitize_single_line};
+use crate::atlas_model::ProjectId;
+use crate::card_detail_model::{Step, recorded_timeline};
+use crate::cards_model::{
+    ActivitySummary, card_project, prompt_title, repo_name, sanitize_single_line, workspace_project,
+};
+use crate::i18n::UiLang;
+use crate::now_model::SessionLinger;
+use crate::view::{Model, is_active_status};
 
 /// Most lanes drawn; older agents beyond this are counted, not drawn.
 pub const MAX_LANES: usize = 8;
 /// Most file nodes drawn; the least-touched files beyond this are counted.
 pub const MAX_FILES: usize = 14;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTab {
+    pub id: String,
+    pub harness: Option<String>,
+    pub title: String,
+    pub status: Status,
+    pub last_ms: u64,
+    pub last_step_ms: Option<u64>,
+}
+
+pub struct SessionTabs<'a> {
+    pub recent: Vec<&'a SessionTab>,
+    pub earlier: Vec<&'a SessionTab>,
+    pub selected: Option<&'a SessionTab>,
+}
+
+#[derive(Debug)]
+pub struct WorkspaceProject {
+    pub id: ProjectId,
+    pub name: Option<String>,
+    pub status: Status,
+    pub last_ms: u64,
+    pub sessions: Vec<SessionTab>,
+}
+
+#[derive(Default)]
+struct ProjectSessions {
+    name: Option<String>,
+    sessions: BTreeMap<String, SessionTab>,
+}
+
+/// Projects stay available through saved cards, even after the daemon drops a session.
+pub fn workspace_projects(
+    cards: &[Card],
+    model: &Model,
+    linger: &SessionLinger,
+    now_ms: u64,
+    lang: UiLang,
+) -> Vec<WorkspaceProject> {
+    let mut projects = BTreeMap::<ProjectId, ProjectSessions>::new();
+    for card in cards {
+        let project = projects.entry(card_project(card)).or_default();
+        let id = card.session_id.clone();
+        let at = card.ended_ms.unwrap_or(card.started_ms);
+        let last_step = card
+            .flow
+            .iter()
+            .map(|step| step.end_ms.or(step.start_ms).unwrap_or(at))
+            .max()
+            .or_else(|| (!card.blocks.is_empty() || !card.reads.is_empty()).then_some(at));
+        let existing = project.sessions.get_mut(&id);
+        if let Some(tab) = existing
+            && tab.last_ms >= at
+        {
+            tab.last_step_ms = tab.last_step_ms.max(last_step);
+            continue;
+        }
+        let previous_step = project.sessions.get(&id).and_then(|s| s.last_step_ms);
+        project.name = project.name.take().or_else(|| repo_name(card));
+        project.sessions.insert(
+            id.clone(),
+            SessionTab {
+                id,
+                harness: None,
+                title: prompt_title(&card.prompt, lang),
+                status: if card.status == CardStatus::Failed {
+                    Status::Failed
+                } else {
+                    Status::Done
+                },
+                last_ms: at,
+                last_step_ms: previous_step.max(last_step),
+            },
+        );
+    }
+    let live = model.agents().values().map(|a| (a, a.status));
+    let offline = linger
+        .visible(now_ms)
+        .filter(|(a, _)| !model.agents().contains_key(&a.key))
+        .map(|(a, _)| (a, Status::Ended));
+    for (agent, status) in live
+        .chain(offline)
+        .filter(|(a, _)| a.key.agent_id.is_empty())
+    {
+        merge_live_session(&mut projects, model, agent, status, lang);
+    }
+    let mut rows: Vec<_> = projects
+        .into_iter()
+        .map(|(id, group)| {
+            let mut sessions: Vec<_> = group.sessions.into_values().collect();
+            sessions.sort_by_key(|s| (status_rank(s.status), Reverse(s.last_ms)));
+            WorkspaceProject {
+                id,
+                name: group.name,
+                status: sessions[0].status,
+                last_ms: sessions.iter().map(|s| s.last_ms).max().unwrap_or(0),
+                sessions,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|p| (!is_active_status(p.status), Reverse(p.last_ms)));
+    rows
+}
+
+fn merge_live_session(
+    projects: &mut BTreeMap<ProjectId, ProjectSessions>,
+    model: &Model,
+    agent: &AgentStatus,
+    status: Status,
+    lang: UiLang,
+) {
+    let project = projects.entry(workspace_project(agent)).or_default();
+    let id = agent.key.session_id.clone();
+    let summary = ActivitySummary::agent(agent, lang);
+    project.name = summary.project.or(project.name.take());
+    let tab = project
+        .sessions
+        .entry(id.clone())
+        .or_insert_with(|| SessionTab {
+            id,
+            harness: None,
+            title: summary.title.clone(),
+            status,
+            last_ms: 0,
+            last_step_ms: None,
+        });
+    if agent
+        .prompt
+        .as_ref()
+        .is_some_and(|p| !p.text.trim().is_empty())
+    {
+        tab.title = summary.title;
+    }
+    tab.harness.clone_from(&agent.harness);
+    tab.status = status;
+    tab.last_ms = tab.last_ms.max(agent.last_event_ms);
+    let latest = model
+        .timeline(&agent.key)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| matches!(e.kind, TimelineKind::Tool | TimelineKind::NeedsYou))
+        .map(|e| e.ms)
+        .max();
+    tab.last_step_ms = tab.last_step_ms.max(latest);
+}
+
+fn status_rank(status: Status) -> u8 {
+    match status {
+        Status::NeedsYou => 0,
+        Status::Working => 1,
+        _ => 2,
+    }
+}
+
+pub fn session_tabs<'a>(
+    sessions: &'a [SessionTab],
+    selected: Option<&str>,
+    now_ms: u64,
+) -> SessionTabs<'a> {
+    let (recent, earlier): (Vec<_>, Vec<_>) = sessions.iter().partition(|s| {
+        is_active_status(s.status)
+            || s.last_step_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) < 600_000)
+    });
+    let selected = match selected {
+        Some(id) => sessions.iter().find(|s| s.id == id),
+        None => recent.first().copied(),
+    };
+    SessionTabs {
+        recent,
+        earlier,
+        selected,
+    }
+}
+
+pub(crate) fn session_cards<'a>(
+    cards: &'a [Card],
+    project: &ProjectId,
+    session: &str,
+) -> Vec<&'a Card> {
+    cards
+        .iter()
+        .filter(|c| c.session_id == session && card_project(c) == *project)
+        .collect()
+}
+
+pub struct RecordedTurn {
+    pub card_id: String,
+    pub title: String,
+    pub started_ms: u64,
+    pub steps: Vec<Step>,
+    pub more: Option<String>,
+}
+
+pub(crate) fn recorded_turns(cards: &[&Card], lang: UiLang) -> Vec<RecordedTurn> {
+    let mut turns: Vec<_> = cards
+        .iter()
+        .map(|card| {
+            let (steps, more) = recorded_timeline(card, lang);
+            RecordedTurn {
+                card_id: card.card_id.clone(),
+                title: prompt_title(&card.prompt, lang),
+                started_ms: card.started_ms,
+                steps,
+                more,
+            }
+        })
+        .collect();
+    turns.sort_by_key(|turn| Reverse(turn.started_ms));
+    turns
+}
 
 /// Identity of one agent across its turns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -119,6 +340,13 @@ struct FileAcc {
 /// lists agents the live status shows working: a turn still open has no
 /// card in the list yet, so its lane is marked from the status instead.
 pub fn build(cards: &[Card], working: &[LaneKey]) -> FlowGraph {
+    build_from(cards, working)
+}
+
+pub(crate) fn build_from<'a>(
+    cards: impl IntoIterator<Item = &'a Card>,
+    working: &[LaneKey],
+) -> FlowGraph {
     let mut lanes: HashMap<LaneKey, LaneAcc> = HashMap::new();
     let mut files: HashMap<FileKey, FileAcc> = HashMap::new();
     let mut edges: HashMap<(LaneKey, FileKey, EdgeKind), u32> = HashMap::new();
@@ -436,6 +664,96 @@ fn short_path(path: &str) -> String {
 mod tests {
     use super::*;
     use rocky_proto::cards::{Block, BlockVia, Coverage, CoverageState, Importance};
+
+    #[test]
+    fn workspace_history_tabs_and_charts_stay_within_the_selected_project() {
+        let mut picked = card("picked", "session", "", 680_000, &["src/a.rs"], &[]);
+        picked.prompt = "[T3 Code: the agent in T3 thread \"abc\" sent this message, not the user.]\n\nReview the patch.".into();
+        let mut other_repo = card("other-project", "session", "", 690_000, &["src/b.rs"], &[]);
+        other_repo.root = "C:/work/notes".into();
+        let cards = [
+            picked,
+            other_repo,
+            card("other-session", "second", "", 100_000, &["src/c.rs"], &[]),
+        ];
+        let model = Model::new();
+        let projects = workspace_projects(
+            &cards,
+            &model,
+            &SessionLinger::default(),
+            700_000,
+            UiLang::En,
+        );
+        let project = projects
+            .iter()
+            .find(|p| p.name.as_deref() == Some("rocky"))
+            .unwrap();
+        let tabs = session_tabs(&project.sessions, Some("session"), 700_000);
+        assert_eq!(tabs.selected.unwrap().title, "Review the patch.");
+        assert_eq!(tabs.recent.len(), 1);
+        assert_eq!(tabs.earlier[0].id, "second");
+        assert!(
+            session_tabs(&project.sessions, Some("unavailable"), 700_000)
+                .selected
+                .is_none()
+        );
+        let chosen = session_cards(&cards, &project.id, "session");
+        assert_eq!(
+            chosen
+                .iter()
+                .map(|c| c.card_id.as_str())
+                .collect::<Vec<_>>(),
+            ["picked"]
+        );
+        assert_eq!(
+            recorded_turns(&chosen, UiLang::En)[0].title,
+            "Review the patch."
+        );
+        let graph = build_from(chosen, &[]);
+        assert_eq!(graph.lanes.len(), 1);
+        assert_eq!(graph.files[0].key.path, "src/a.rs");
+    }
+
+    #[test]
+    fn workspace_flow_tabs_hide_idle_sessions_with_no_recent_steps_until_selected() {
+        let session = |id: &str, status, last_step_ms| SessionTab {
+            id: id.into(),
+            harness: None,
+            title: id.into(),
+            status,
+            last_ms: 700_000,
+            last_step_ms,
+        };
+        let sessions = [
+            session("past", Status::Idle, Some(100_000)),
+            session("current", Status::Done, Some(100_001)),
+            session("running", Status::Working, None),
+            session("empty", Status::Idle, None),
+        ];
+        let tabs = session_tabs(&sessions, None, 700_000);
+        assert_eq!(
+            tabs.recent
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "running"]
+        );
+        assert_eq!(
+            tabs.earlier
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["past", "empty"]
+        );
+        assert_eq!(tabs.selected.map(|s| s.id.as_str()), Some("current"));
+        let earlier = session_tabs(&sessions, Some("past"), 700_000);
+        assert_eq!(earlier.selected.map(|s| s.id.as_str()), Some("past"));
+        assert!(
+            session_tabs(&sessions[..1], None, 700_000)
+                .selected
+                .is_none()
+        );
+    }
 
     fn block(path: &str) -> Block {
         Block {

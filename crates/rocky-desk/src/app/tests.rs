@@ -245,7 +245,7 @@ fn constellation_asks_for_the_timeline_of_a_session_idle_past_the_sky_window() {
             layout,
             ..AtlasState::default()
         };
-        ctl.sync_atlas_timelines(&atlas_project(), state.wanted_window(), now);
+        ctl.sync_atlas_timelines(&atlas_project(), state.wanted_window(), now, None);
         asked.push(drain_timelines(&rx));
     }
     assert!(asked[0].is_empty(), "the Sky chart does not draw it");
@@ -349,10 +349,10 @@ fn atlas_sync_requests_idle_session_timelines_once() {
     );
     drain_timelines(&rx);
 
-    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000);
+    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000, None);
     assert_eq!(drain_timelines(&rx), vec![key]);
 
-    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_500);
+    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_500, None);
     assert!(drain_timelines(&rx).is_empty());
 }
 
@@ -373,7 +373,7 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
     };
     ctl.outbox = None;
     ctl.model.apply(snapshot.clone());
-    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000);
+    ctl.sync_atlas_timelines(&atlas_project(), Some(SkyWindow::Min10), 100_000, None);
     assert!(drain_timelines(&rx).is_empty());
 
     ctl.outbox = Some(late_tx);
@@ -387,19 +387,22 @@ fn sky_plot_fits_the_card_in_a_narrow_window() {
     use crate::ui::atlas::sky_view::{BAND_LABEL_W, plot_width};
     // A 455 px window is narrow: no sidebar column, 12 px page padding, 14 px
     // card padding and a 1 px border on each side.
-    let avail = atlas_wiring::sky_avail_width(455.0, true);
+    let avail = atlas_wiring::sky_avail_width(render::workspace_content_width(455.0, true, false));
     assert_eq!(avail, 455.0 - 24.0 - 30.0);
     assert!(plot_width(avail) + BAND_LABEL_W <= avail);
 }
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: the sidebar takes 224 + 24 px; the column caps at 1200.
+    // Wide: the sidebar takes 240 px, with a 380 px inspector beside the center column.
     assert_eq!(
-        atlas_wiring::sky_avail_width(1400.0, false),
-        1400.0 - 248.0 - 24.0 - 30.0
+        atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
+        1400.0 - 240.0 - 380.0 - 24.0 - 30.0
     );
-    assert_eq!(atlas_wiring::sky_avail_width(2400.0, false), 1200.0 - 30.0);
+    assert_eq!(
+        atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),
+        1200.0 - 30.0
+    );
 }
 
 fn turn_start_entry(ms: u64) -> TimelineEntry {

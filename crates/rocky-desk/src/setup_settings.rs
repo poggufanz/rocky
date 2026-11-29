@@ -42,6 +42,28 @@ pub struct HarnessRow {
     pub foreign_path: Option<String>,
     /// Why the harness failed, shown under its row.
     pub error: Option<String>,
+    pub diagnostics: Vec<Msg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessConnection {
+    Connected,
+    Detected,
+    Off,
+    NeedsAttention,
+}
+
+impl HarnessRow {
+    pub fn connection(&self) -> HarnessConnection {
+        if !self.on {
+            return HarnessConnection::Off;
+        }
+        match self.tone {
+            Tone::Ok => HarnessConnection::Connected,
+            Tone::Warn | Tone::Bad => HarnessConnection::NeedsAttention,
+            Tone::Neutral => HarnessConnection::Detected,
+        }
+    }
 }
 
 /// The tool's own name for a harness id; an unknown id shows as it is.
@@ -368,6 +390,8 @@ pub fn harness_rows(
         .iter()
         .map(|t| t.harness.as_str())
         .chain(harness_off.iter().map(String::as_str))
+        .chain(setup.targets.iter().map(|t| t.harness.as_str()))
+        .filter(|name| !name.is_empty())
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -404,8 +428,23 @@ pub fn harness_rows(
             } else {
                 probe_view(&live, fmt_time)
             };
-            let mut paths: Vec<String> = planned.iter().map(|t| t.path.clone()).collect();
+            let mut paths: Vec<String> = planned
+                .iter()
+                .map(|t| t.path.clone())
+                .chain(live.iter().map(|t| t.path.clone()))
+                .filter(|p| !p.is_empty())
+                .collect();
+            paths.sort();
             paths.dedup();
+            let diagnostics = setup
+                .targets
+                .iter()
+                .filter(|target| {
+                    target.harness == name
+                        || (target.harness.is_empty() && paths.contains(&target.path))
+                })
+                .filter_map(crate::setup_lines::target_line)
+                .collect();
             HarnessRow {
                 harness: name.to_string(),
                 on: !off,
@@ -414,6 +453,7 @@ pub fn harness_rows(
                 paths,
                 foreign_path: view.foreign_path,
                 error: view.error,
+                diagnostics,
             }
         })
         .collect()
@@ -527,6 +567,7 @@ pub struct SetupSettings {
     pending: Vec<PendingRepo>,
     errors: Vec<(Control, String)>,
     notes: Vec<String>,
+    harness_notes: BTreeMap<String, Vec<String>>,
     purge_ask: Option<String>,
     removed_cleanup_errors: u32,
 }
@@ -548,6 +589,7 @@ impl Default for SetupSettings {
             pending: Vec::new(),
             errors: Vec::new(),
             notes: Vec::new(),
+            harness_notes: BTreeMap::new(),
             purge_ask: None,
             removed_cleanup_errors: 0,
         }
@@ -555,6 +597,36 @@ impl Default for SetupSettings {
 }
 
 impl SetupSettings {
+    pub(crate) fn harness_notes(&self, harness: &str) -> &[String] {
+        self.harness_notes.get(harness).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn connection_rows(&self, health: &SetupHealth) -> Vec<HarnessRow> {
+        let mut rows = harness_rows(
+            self.targets(),
+            self.harness_off(),
+            health,
+            &crate::clock::local_hhmm,
+        );
+        if let Some(on) = self.shell_hook() {
+            if let Some(shell) = rows.iter_mut().find(|row| row.harness == SHELL_HARNESS) {
+                shell.on = on;
+            } else {
+                rows.push(HarnessRow {
+                    harness: SHELL_HARNESS.into(),
+                    on,
+                    state: Msg::Setup(SetupMsg::HarnessNotInstalled),
+                    tone: Tone::Neutral,
+                    paths: Vec::new(),
+                    foreign_path: None,
+                    error: None,
+                    diagnostics: Vec::new(),
+                });
+            }
+        }
+        rows
+    }
+
     pub fn notes(&self) -> &[String] {
         &self.notes
     }
@@ -633,6 +705,36 @@ impl SetupSettings {
     /// A control's request is about to start: its old error goes away.
     pub fn clear_error(&mut self, control: &Control) {
         self.errors.retain(|(c, _)| c != control);
+    }
+
+    fn apply_notes(&mut self, kind: &RequestKind, notes: Vec<String>) {
+        const CODEX_TRUST: &str =
+            "Review and trust Rocky's command hooks through Codex /hooks before they run.";
+        let harness = match kind {
+            RequestKind::HarnessOn(id) | RequestKind::HarnessOff(id) => Some(id.as_str()),
+            RequestKind::Apply => None,
+            _ => return,
+        };
+        if let Some(harness) = harness {
+            self.harness_notes.remove(harness);
+        } else {
+            self.notes.clear();
+        }
+        for note in notes {
+            let target = if note == CODEX_TRUST {
+                Some("codex")
+            } else {
+                harness
+            };
+            if let Some(target) = target {
+                let notes = self.harness_notes.entry(target.to_string()).or_default();
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            } else {
+                self.notes.push(note);
+            }
+        }
     }
 
     /// Show an error on a control, replacing the one it had.
@@ -758,12 +860,7 @@ impl SetupSettings {
                 let Some(control) = control_of(&kind) else {
                     return step;
                 };
-                if matches!(
-                    kind,
-                    RequestKind::Apply | RequestKind::HarnessOn(_) | RequestKind::HarnessOff(_)
-                ) {
-                    self.notes = notes;
-                }
+                self.apply_notes(&kind, notes);
                 if ok {
                     self.clear_error(&control);
                 } else {

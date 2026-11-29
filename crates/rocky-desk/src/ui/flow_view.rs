@@ -14,13 +14,176 @@ use gpui::{
     canvas, div, point, px, relative, rgb,
 };
 
+use crate::atlas_model::ProjectId;
 use crate::cards_model::TooltipLine;
-use crate::flow_model::{EdgeKind, FlowGraph};
-use crate::i18n::{CardMsg, UiLang, card_text};
+use crate::clock::local_hhmmss;
+use crate::flow_model::{EdgeKind, FlowGraph, RecordedTurn, SessionTab, SessionTabs};
+use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
+use crate::ui::card_detail::timeline_section;
 use crate::ui::cards_view::{CardAction, OnCardAction};
+use crate::ui::harness::{HarnessKind, session_badge_with_theme};
 use crate::ui::motion;
+use crate::ui::settings_kit as kit;
+use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction, control, count_badge};
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{mono_font, tooltip_view};
+
+pub(crate) fn timeline_tabs<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    project: &ProjectId,
+    tabs: &SessionTabs<'_>,
+    earlier_open: bool,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let selected = tabs.selected.map(|s| s.id.as_str());
+    let mut recent = div().flex().flex_wrap().items_center().gap_2();
+    for session in &tabs.recent {
+        recent = recent.child(session_tab(theme, project, session, selected, cx, on));
+    }
+    if let Some(session) = tabs
+        .selected
+        .filter(|s| !earlier_open && tabs.earlier.contains(s))
+    {
+        recent = recent.child(session_tab(theme, project, session, selected, cx, on));
+    }
+    if !tabs.earlier.is_empty() {
+        recent = recent.child(
+            control(theme, "flow-earlier-toggle", earlier_open)
+                .child(workspace_text(lang, "Earlier", "Sebelumnya"))
+                .child(count_badge(theme, theme.text_secondary, tabs.earlier.len()))
+                .child(if earlier_open { "▾" } else { "▸" })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on(this, WorkspaceAction::ToggleEarlier, window, cx);
+                })),
+        );
+    }
+    let mut strip = div().flex().flex_col().gap_2().child(recent);
+    if earlier_open && !tabs.earlier.is_empty() {
+        let mut list = div().flex().flex_wrap().gap_2().child(
+            div().w_full().child(kit::note_line(
+                theme,
+                workspace_text(
+                    lang,
+                    "No steps in the last 10 min",
+                    "Tidak ada langkah dalam 10 menit terakhir",
+                )
+                .into(),
+            )),
+        );
+        for session in &tabs.earlier {
+            list = list.child(session_tab(theme, project, session, selected, cx, on));
+        }
+        strip = strip.child(
+            div()
+                .id("flow-earlier-sessions")
+                .max_h(px(158.0))
+                .overflow_y_scroll()
+                .p_2()
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_sidebar))
+                .child(list),
+        );
+    }
+    strip
+}
+
+fn session_tab<T: 'static>(
+    theme: &'static ThemePalette,
+    project: &ProjectId,
+    session: &SessionTab,
+    selected: Option<&str>,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> impl IntoElement {
+    let project = project.clone();
+    let id = session.id.clone();
+    let title = TooltipLine::text(&session.title);
+    control(theme, format!("flow-session:{id}"), selected == Some(&id))
+        .max_w_full()
+        .child(session_badge_with_theme(
+            theme,
+            &HarnessKind::from_id(session.harness.as_deref()),
+            session.status,
+            px(15.0),
+        ))
+        .child(
+            div()
+                .max_w(px(160.0))
+                .min_w_0()
+                .truncate()
+                .child(session.title.clone()),
+        )
+        .tooltip(move |window, cx| tooltip_view(theme, vec![title.clone()], window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(
+                this,
+                WorkspaceAction::Session(project.clone(), id.clone()),
+                window,
+                cx,
+            );
+        }))
+}
+
+pub(crate) fn recorded_timeline_section<T: 'static>(
+    theme: &ThemePalette,
+    lang: UiLang,
+    turns: &[RecordedTurn],
+    cx: &mut Context<T>,
+    on: OnCardAction<T>,
+) -> Div {
+    let mut content = div().flex().flex_col().gap_2().child(
+        div()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(workspace_text(
+                lang,
+                "Recorded timeline",
+                "Linimasa tercatat",
+            )),
+    );
+    for turn in turns {
+        let card_id = turn.card_id.clone();
+        let mut card = div()
+            .rounded(px(8.0))
+            .bg(rgb(theme.bg_surface))
+            .border_1()
+            .border_color(rgb(theme.border_subtle))
+            .p_2()
+            .child(
+                control(theme, format!("flow-turn:{card_id}"), false)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme.text_secondary))
+                            .child(local_hhmmss(turn.started_ms)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(turn.title.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on(this, CardAction::OpenDetail(card_id.clone()), window, cx);
+                    })),
+            );
+        if !turn.steps.is_empty() || turn.more.is_some() {
+            card = card.child(timeline_section(
+                theme,
+                lang,
+                &turn.card_id,
+                None,
+                &turn.steps,
+                turn.more.as_deref(),
+            ));
+        }
+        content = content.child(card);
+    }
+    content
+}
 
 const ROW_H: f32 = 30.0;
 const PAD_Y: f32 = 14.0;

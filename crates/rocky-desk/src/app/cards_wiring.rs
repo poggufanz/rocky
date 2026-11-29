@@ -4,8 +4,10 @@ use gpui::{Context, KeyDownEvent, Window};
 use rocky_proto::pipe::ClientMsg;
 
 use super::{DeskView, now_ms};
+use crate::cards_model::InspectorPlacement;
 use crate::cards_nav::{self, SearchKeyAction};
 use crate::search_input::Key;
+use crate::settings_view::View;
 use crate::ui::cards_view::CardAction;
 
 impl DeskView {
@@ -45,6 +47,7 @@ impl DeskView {
                 cx.notify();
             }
             CardAction::OpenDetail(card_id) => {
+                self.live_detail = None;
                 let id = self.next_id();
                 let target = self.translate_target();
                 let msg = cards_nav::open_detail(
@@ -55,9 +58,17 @@ impl DeskView {
                     id,
                     target,
                 );
-                self.send_card_msg(msg);
-                // The card opens as a modal; focus it so Escape closes it.
-                self.modal_focus.focus(window);
+                if let Some(msg) = msg {
+                    self.send_card_msg(msg);
+                    self.focus_card(window);
+                }
+                cx.notify();
+            }
+            CardAction::OpenLive(key) => {
+                self.clear_detail();
+                self.live_detail = Some(key);
+                self.ctl.view = View::CardDetail;
+                self.focus_card(window);
                 cx.notify();
             }
             CardAction::LoadMore => {
@@ -68,11 +79,13 @@ impl DeskView {
                 }
             }
             CardAction::BackFromDetail => {
+                self.live_detail = None;
                 cards_nav::back_from_detail(
                     &mut self.ctl.view,
                     &mut self.card_detail,
                     &mut self.block_diff,
                 );
+                self.root_focus.focus(window);
                 cx.notify();
             }
             CardAction::OpenDiff(seq) => {
@@ -85,11 +98,13 @@ impl DeskView {
                     id,
                 ) {
                     self.send_card_msg(msg);
+                    self.modal_focus.focus(window);
                     cx.notify();
                 }
             }
             CardAction::BackFromDiff => {
                 cards_nav::back_from_diff(&mut self.ctl.view, &mut self.block_diff);
+                self.focus_card(window);
                 cx.notify();
             }
             CardAction::DiffPage(page) => {
@@ -107,6 +122,15 @@ impl DeskView {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    fn focus_card(&self, window: &mut Window) {
+        let width = f32::from(window.viewport_size().width);
+        if InspectorPlacement::for_window(width, false) == InspectorPlacement::Overlay {
+            self.modal_focus.focus(window);
+        } else if self.modal_focus.is_focused(window) {
+            self.root_focus.focus(window);
         }
     }
 

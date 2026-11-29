@@ -230,18 +230,28 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 translate: TranslateFlow::default(),
                 last_target: None,
                 cards: CardsModel::new(),
+                linger: Default::default(),
                 card_detail: None,
+                live_detail: None,
                 block_diff: None,
                 search: SearchInput::default(),
                 search_debounce: Debounce::default(),
                 search_focus: cx.focus_handle(),
+                activity_scroll: Default::default(),
                 main_tab: Default::default(),
+                activity_filter: Default::default(),
+                session_scope: None,
+                expanded_projects: Default::default(),
+                compact_projects_open: false,
+                earlier_open: false,
+                harness_modal: Default::default(),
+                last_clock_minute: super::now_ms() / 60_000,
                 theme_mode: Default::default(),
                 flow_hover: None,
                 atlas: Default::default(),
                 modal_focus: cx.focus_handle(),
                 // Ordered before every control (they use 0) and never a stop
-                // itself, so the first Tab lands on the first title bar tab.
+                // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
@@ -268,7 +278,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                         }),
                         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                             None,
-                            size(px(440.), px(560.)),
+                            size(px(1120.), px(720.)),
                             cx,
                         ))),
                         ..Default::default()

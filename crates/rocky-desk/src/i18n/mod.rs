@@ -23,6 +23,13 @@ pub enum UiLang {
     Id,
 }
 
+pub(crate) fn workspace_text<'a>(lang: UiLang, en: &'a str, id: &'a str) -> &'a str {
+    match lang {
+        UiLang::En => en,
+        UiLang::Id => id,
+    }
+}
+
 /// One user-visible string, rendered through [`en`], [`id`], or [`tr`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {

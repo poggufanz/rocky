@@ -1134,7 +1134,7 @@ fn detail_prompt_formats_harness_envelopes_and_plain_prompts() {
         card.prompt = prompt.to_string();
         model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), lang);
         match model.state() {
-            DetailState::Ready(view) => view.clone(),
+            DetailState::Ready(view) => view.as_ref().clone(),
             other => panic!("expected Ready state, got {other:?}"),
         }
     };
