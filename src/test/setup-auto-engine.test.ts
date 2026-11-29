@@ -17,7 +17,7 @@ import { basename, dirname, join } from "node:path";
 import { applyAll, inspectAll, removeAll, removeCardData, type AutoContext } from "../setup/auto/engine.js";
 import { deskHookCommandFor } from "../setup/desk-hooks.js";
 import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
-import { readJsoncObject } from "../setup/json-config.js";
+import { editJsoncPathAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
@@ -354,6 +354,13 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
   assert.ok(commands().every(({ command, timeout }) => command === cli && timeout === 5000));
   assert.ok(readExpected(ctx.rockyHome).files.find((file) => file.path === path)?.snippets.includes(JSON.stringify(cli)));
 
+  const annotated = readFileSync(path, "utf8")
+    .replace(/"matcher"\s*:\s*"\*"/u, '"matcher": "*" /* keep matcher */')
+    .replace(/"timeout"\s*:\s*5000/u, '"timeout": 5000 /* keep timeout */');
+  assert.match(annotated, /keep matcher/u);
+  assert.match(annotated, /keep timeout/u);
+  writeFileSync(path, annotated);
+
   ctx.paths.deskHookBin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
   writeFileSync(ctx.paths.deskHookBin, "");
   const desk = deskHookCommandFor(ctx.paths.deskHookBin, "gemini-cli");
@@ -362,12 +369,36 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
   assert.deepEqual(commands().map(({ event }) => event).sort(), events);
   assert.ok(commands().every(({ command, timeout }) => command === desk && timeout === 5000));
   const installed = readFileSync(path, "utf8");
+  assert.ok(installed.includes('"matcher": "*" /* keep matcher */'));
+  assert.ok(installed.includes('"timeout": 5000 /* keep timeout */'));
   assert.ok((await applyAll(ctx, record)).every(({ state }) => state === "ok"));
   assert.equal(readFileSync(path, "utf8"), installed);
 
   record.harness_off = ["gemini-cli"];
   assert.ok((await removeAll(ctx, record)).some(({ kind, state }) => kind === "desk-hooks" && state === "written"));
   assert.deepEqual(commands(), []);
+});
+
+test("a disabled Gemini CLI hook stays disabled when Desk becomes available", async (t) => {
+  const { root, home, ctx } = fixture(t);
+  const path = join(home, ".gemini", "settings.json");
+  mkdirSync(dirname(path));
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  const cli = geminiCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
+  assert.equal((await applyAll(ctx, record)).find(({ kind }) => kind === "agent-hooks")?.state, "written");
+  assert.equal(editJsoncPathAtomicSync(path, ["hooksConfig", "disabled"], [cli]).status, "written");
+  const before = readFileSync(path, "utf8");
+
+  ctx.paths.deskHookBin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
+  writeFileSync(ctx.paths.deskHookBin, "");
+  for (const result of [inspectAll(ctx, record), await applyAll(ctx, record)]) {
+    const report = result.find(({ kind }) => kind === "desk-hooks");
+    assert.equal(report?.state, "refused");
+    assert.match(report.detail ?? "", /disable/u);
+  }
+  assert.equal(readFileSync(path, "utf8"), before);
 });
 
 test("removeCardData returns zero counts when desk is absent", (t) => {

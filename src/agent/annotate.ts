@@ -589,6 +589,10 @@ export async function annotateBatch(key: string, deps: AnnotateDeps = {}): Promi
     if (!claimRead.ok) return undefined;
     const spoolMayBeTruncated = claim.stats.size >= MAX_BATCH_BYTES - SPOOL_COMPLETENESS_MARGIN_BYTES;
     const events = claimRead.events;
+    if (events.length > 0 && events.every((event) => event.kind === "lifecycle")) {
+      if (removeClaim(claim, paths)) removeClaimCoverage(claim, paths);
+      return undefined;
+    }
     const agent: AgentName = events[0]?.agent ?? "claude-code";
     const batchEvents = events.filter((event) => event.agent === agent);
     const intentEvent = batchEvents.find((event): event is Extract<typeof event, { kind: "intent" }> => event.kind === "intent");

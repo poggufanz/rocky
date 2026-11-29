@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import type { AttemptOutcome } from "../core/attempts.js";
 import type { Exposure } from "../core/config-read.js";
 import { safeOpaqueIdentifier } from "../core/mcp-write-input.js";
-import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isSafeNonNegativeInteger, MAX_TRIPLE_FILES, RATIONALE_SOURCE_PATTERN } from "../core/memory-read.js";
+import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isSafeNonNegativeInteger, isTripleAgent, MAX_TRIPLE_FILES, RATIONALE_SOURCE_PATTERN } from "../core/memory-read.js";
 import { canonicalPath } from "../core/memory-read.js";
 import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
@@ -151,7 +151,7 @@ export interface ProjectedRecentResponse {
 export interface ProjectedTriple {
   id: string;
   timestamp: number;
-  agent: "claude-code" | "codex";
+  agent: TripleRecord["agent"];
   source: "agent-hook";
   intent?: string;
   rationale?: { text: string; tags: readonly string[] };
@@ -180,7 +180,7 @@ export interface ProjectedKnowledgeHit {
   kind: "failure" | "fix" | "triple" | "note" | "rationale" | "explain";
   snippet: string;
   score: number;
-  agent?: "claude-code" | "codex";
+  agent?: TripleRecord["agent"];
   source?: string;
   filesCovered?: readonly string[];
   truncatedFiles?: number;
@@ -1160,7 +1160,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const score = typeof raw.score === "number" && Number.isFinite(raw.score)
       ? Math.min(1, Math.max(0, raw.score))
       : 0;
-    const agent = raw.agent === "claude-code" || raw.agent === "codex" ? raw.agent : undefined;
+    const agent = isTripleAgent(raw.agent) && (kind === "triple" || raw.agent !== "gemini-cli") ? raw.agent : undefined;
     const sourceValue = safeKnowledgeString(raw.source);
     const source = sourceValue !== undefined && (
       (kind === "failure" && (sourceValue === "run" || sourceValue === "hook" || sourceValue === "watch" || sourceValue === "agent"))

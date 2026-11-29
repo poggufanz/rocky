@@ -15,7 +15,8 @@ export const geminiCliDecoder = createGeminiJsonDecoder({
       const tool = textField(record, 256, "tool_name", "toolName");
       const path = textField(input, 1024, "file_path");
       if ((tool !== "write_file" && tool !== "replace") || path === undefined || /\p{Cc}/u.test(path)) return undefined;
-      return { cwd, exitCodeSource: "unknown", isError: failed, edits: failed ? [] : [{ path }] };
+      const completed = !failed && resultText(field(result, "llmContent")) !== undefined;
+      return { cwd, exitCodeSource: "unknown", isError: failed, edits: completed ? [{ path }] : [] };
     }
 
     const command = textField(input, 32_768, "command");
@@ -24,7 +25,8 @@ export const geminiCliDecoder = createGeminiJsonDecoder({
     if (directory !== undefined && (typeof directory !== "string" || directory.length > 4096 || /\p{Cc}/u.test(directory))) {
       return undefined;
     }
-    const output = resultText(field(result, "llmContent"));
+    const wrapped = resultText(field(result, "llmContent"));
+    const output = wrapped?.replace(/^<untrusted_context>\r?\n([\s\S]*?)\r?\n<\/untrusted_context>$/u, "$1");
     const footer = output?.startsWith("Output: ")
       ? /\r?\nExit Code: (-?\d+)(?:\r?\n(?:Signal|Background PIDs|Process Group PGID): [^\r\n]*)*\r?\n?$/u.exec(output)
       : null;

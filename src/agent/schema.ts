@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { canonicalPath } from "../core/memory-read.js";
+import { isSafeSessionId } from "../core/agent-session.js";
+import { canonicalPath, isTripleAgent, type TripleRecord } from "../core/memory-read.js";
 
-export type AgentName = "claude-code" | "codex";
+export type AgentName = TripleRecord["agent"];
 
 /** Evidence source for a remembered file change. */
 export type FileProvenance = "tool-observed" | "git-diff-inferred" | "unknown";
@@ -65,14 +66,28 @@ export interface RationaleEvent {
   text: string;
 }
 
-export type AgentEvent = IntentEvent | MechanismEvent | RationaleEvent;
+const LIFECYCLE_PHASES = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"] as const;
+
+export interface HookLifecycleEvent {
+  v: 1;
+  agent: "gemini-cli";
+  kind: "lifecycle";
+  ts: number;
+  sessionId: string;
+  phase: typeof LIFECYCLE_PHASES[number];
+}
+
+export function isHookLifecyclePhase(value: unknown): value is HookLifecycleEvent["phase"] {
+  return LIFECYCLE_PHASES.some((phase) => phase === value);
+}
+
+export type AgentEvent = IntentEvent | MechanismEvent | RationaleEvent | HookLifecycleEvent;
 
 export const MAX_INTENT_CHARS = 2000;
 export const MAX_RATIONALE_CHARS = 2000;
 export const MAX_EXCERPT_CHARS = 400;
 
 const MAX_BATCH_KEY_CHARS = 120;
-const AGENTS: ReadonlySet<string> = new Set(["claude-code", "codex"]);
 const FILENAME_SAFE = /^[A-Za-z0-9_-]+$/;
 
 function str(value: unknown, cap: number): string | undefined {
@@ -110,12 +125,17 @@ export function parseAgentEvent(value: unknown): AgentEvent | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record = value as Record<string, unknown>;
   if (record.v !== 1) return undefined;
-  if (typeof record.agent !== "string" || !AGENTS.has(record.agent)) return undefined;
+  if (!isTripleAgent(record.agent)) return undefined;
   if (typeof record.ts !== "number" || !Number.isSafeInteger(record.ts) || record.ts < 0) return undefined;
-  const agent = record.agent as AgentName;
+  const agent = record.agent;
   const ts = record.ts;
 
   switch (record.kind) {
+    case "lifecycle": {
+      const { phase, sessionId } = record;
+      return agent === "gemini-cli" && isHookLifecyclePhase(phase) && isSafeSessionId(sessionId)
+        ? { v: 1, agent, kind: "lifecycle", ts, phase, sessionId } : undefined;
+    }
     case "intent": {
       const text = str(record.text, MAX_INTENT_CHARS);
       if (!text) return undefined;

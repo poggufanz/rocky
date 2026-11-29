@@ -259,7 +259,7 @@ export interface TripleRecord {
   ts: number;
   cwd: string;
   schemaV: 1;
-  agent: "claude-code" | "codex";
+  agent: "claude-code" | "codex" | "gemini-cli";
   origin: "agent-hook";
   /** Origin platform keeps case-sensitive POSIX paths safe after reload. */
   platform?: NodeJS.Platform;
@@ -272,6 +272,10 @@ export interface TripleRecord {
     baseline?: "captured" | "unknown";
     coverageStatus?: "complete" | "truncated" | "unknown";
   };
+}
+
+export function isTripleAgent(value: unknown): value is TripleRecord["agent"] {
+  return value === "claude-code" || value === "codex" || value === "gemini-cli";
 }
 
 /** Shared durable knowledge contract: only this many file witnesses survive. */
@@ -1110,8 +1114,7 @@ function parseTripleRecord(record: Record<string, unknown>): TripleRecord | unde
 }
 
 function parseTripleRecordUnsafe(record: Record<string, unknown>): TripleRecord | undefined {
-  if (record.schemaV !== 1 || record.origin !== "agent-hook" ||
-      (record.agent !== "claude-code" && record.agent !== "codex")) return undefined;
+  if (record.schemaV !== 1 || record.origin !== "agent-hook" || !isTripleAgent(record.agent)) return undefined;
 
   const platform = record.platform === undefined ? undefined : record.platform;
   if (platform !== undefined && !isKnownPathPlatform(platform)) return undefined;

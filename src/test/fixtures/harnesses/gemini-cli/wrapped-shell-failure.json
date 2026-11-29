@@ -1,0 +1,13 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000490",
+  "transcript_path": "<HOME>\\.gemini\\tmp\\work\\chats\\session-2026-11-29T15-45-00000000.jsonl",
+  "cwd": "<WORKSPACE>",
+  "hook_event_name": "AfterTool",
+  "timestamp": "2026-11-29T15:45:53.317Z",
+  "tool_name": "run_shell_command",
+  "tool_input": { "command": "npm run build" },
+  "tool_response": {
+    "llmContent": "<untrusted_context>\nOutput: Error: missing entry\nExit Code: 2\nProcess Group PGID: 42\n</untrusted_context>",
+    "returnDisplay": "Error: missing entry"
+  }
+}

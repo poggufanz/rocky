@@ -184,8 +184,10 @@ usage:
                             commands.
   rocky hook uninstall      remove the shell hook. Memory stays.
   rocky hook status         report whether the shell hook is installed.
-  rocky hook agent-event claude-code|codex|gemini-cli
+  rocky hook agent-event claude-code|codex
                             private fail-open agent hook endpoint; stdout is always {}.
+  rocky hook agent-event gemini-cli
+                            captures local hook evidence and may return AfterTool context.
   rocky hook agent-event generic --rationale "<text>" [--files a.ts,b.ts]
                             any agent can record why here, in one line. No vendor
                             log needed.
@@ -552,15 +554,26 @@ function runSessionStart(): Promise<number> {
 }
 
 /** `rocky hook tool-result claude-code`: read stdin, record unwrapped agent failure or fix, print {} or hook context, always exit 0. */
-function runToolResult(vendor: "claude-code" | "gemini-cli" = "claude-code"): Promise<number> {
+function runToolResult(): Promise<number> {
   const startedAt = performance.now();
   return runJsonStdinHook({
     load: async () => {
       const { TOOL_RESULT_STDIN_CAP_BYTES, toolResultHook } = await import("./commands/tool-result-hook.js");
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
-        handle: (bytes) => toolResultHook(bytes, startedAt, vendor),
+        handle: (bytes) => toolResultHook(bytes, startedAt),
       };
+    },
+    onReadError: "drop",
+  });
+}
+
+function runGeminiAgentEvent(): Promise<number> {
+  const startedAt = performance.now();
+  return runJsonStdinHook({
+    load: async () => {
+      const { GEMINI_AGENT_STDIN_CAP_BYTES, geminiAgentHook } = await import("./commands/gemini-agent-hook.js");
+      return { maxBytes: GEMINI_AGENT_STDIN_CAP_BYTES, handle: (bytes) => geminiAgentHook(bytes, startedAt) };
     },
     onReadError: "drop",
   });
@@ -687,7 +700,7 @@ async function main(): Promise<number> {
             return (await import("./commands/hook.js")).hookStatus();
           case "agent-event":
             if (parsed.kind === "agent-event") {
-              if (parsed.adapter === "gemini-cli") return runToolResult("gemini-cli");
+              if (parsed.adapter === "gemini-cli") return runGeminiAgentEvent();
               const { agentEvent } = await import("./commands/agent-hook.js");
               return agentEvent(parsed.adapter, {
                 ...(parsed.argvPayload === undefined ? {} : { argvPayload: parsed.argvPayload }),

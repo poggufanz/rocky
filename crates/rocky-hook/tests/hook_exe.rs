@@ -123,6 +123,26 @@ fn live_gemini_hooks_round_trip_through_the_desk_spool() {
 }
 
 #[test]
+fn wrapped_gemini_shell_failure_records_exit_code_in_the_desk_spool() {
+    let payload = include_bytes!(
+        "../../../src/test/fixtures/harnesses/gemini-cli/wrapped-shell-failure.json"
+    );
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(
+        run(&["desk-hook", "gemini-cli"], payload, home.path()),
+        (0, vec![], vec![])
+    );
+    let files = spool_files(home.path());
+    assert_eq!(files.len(), 1);
+    let SpoolBody::Event { event } = read_record(&files[0]).body else {
+        panic!("expected a Gemini shell result");
+    };
+    assert_eq!(event.tool_name.as_deref(), Some("Bash"));
+    assert_eq!(event.exit_code, Some(2));
+    assert_eq!(event.error_head.as_deref(), Some("Error: missing entry"));
+}
+
+#[test]
 fn generic_spools_wrap_lifecycle_events() {
     for name in ["SessionStart", "Stop"] {
         let home = tempfile::tempdir().unwrap();

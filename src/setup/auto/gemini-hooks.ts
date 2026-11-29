@@ -45,12 +45,10 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
     if (prior.status === "invalid" || !guard.unchanged()) {
       return { report: { ...report, detail: "Unable to read Gemini settings safely." } };
     }
-    const config = prior.value.hooksConfig as { enabled?: unknown; disabled?: unknown } | undefined;
-    if (command !== undefined && (config?.enabled === false
-      || (Array.isArray(config?.disabled) && config.disabled.includes(command)))) {
+    const { edits, owned, disabled } = geminiHookEdits(prior.value, command);
+    if (command !== undefined && disabled) {
       return { report: { ...report, detail: "Gemini settings disable this hook." } };
     }
-    const { edits, owned } = geminiHookEdits(prior.value, command);
     if (edits.length === 0) report.state = "ok";
     else if (action === "inspect") report.state = owned ? "stale" : "missing";
     else {
@@ -87,8 +85,9 @@ export const geminiHookAdapter: AutoHookAdapter = {
                   try {
                     if (!guard?.unchanged()) return undefined;
                     const after = readJsoncObject(target.path);
-                    if (after.status === "valid" && guard.unchanged() && geminiHookEdits(after.value, command).edits.length === 0) {
-                      return after.bytes.toString("utf8");
+                    if (after.status === "valid" && guard.unchanged()) {
+                      const { disabled, edits } = geminiHookEdits(after.value, command);
+                      if (!disabled && edits.length === 0) return after.bytes.toString("utf8");
                     }
                   } catch {
                     // A concurrent settings edit can invalidate the hook layout.
