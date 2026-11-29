@@ -46,7 +46,7 @@ const REPO_ROOT = resolve(EVAL_DIR, "..", "..");
 const MANIFEST_PATH = join(EVAL_DIR, "tasks", "manifest.json");
 
 export const ARMS = ["none", "before", "after"];
-export const TASK_SETS = ["v1", "v2"];
+export const TASK_SETS = ["v1", "v2", "v3"];
 const VALID_SETS = new Set(TASK_SETS);
 export const DEFAULT_K = 5;
 export const MAX_K = 12;
@@ -70,13 +70,13 @@ const ROCKY_HOME_ALLOWED_FILES = ["memory.jsonl", "advisories.jsonl"];
 const KILL_GRACE_MS = 3_000;
 
 const USAGE = [
-  "Usage: node scripts/eval/runner.mjs --set <v1|v2> --out <dir> --before <sha> --after <sha>",
+  "Usage: node scripts/eval/runner.mjs --set <v1|v2|v3> --out <dir> --before <sha> --after <sha>",
   "         --auth token [--arms <none,before,after>] [--concurrency <n>] [--root <dir>] [--cache <dir>]",
   "         [--k <n>] [--seed <n>] [--only <id1,id2,...>] [--retry-invalid]",
   "",
   "Options:",
   "  --provider <name>      claude-code (default) or codex",
-  "  --set <v1|v2>          Task set to run: 'v1' or 'v2' (required)",
+  "  --set <v1|v2|v3>       Task set to run: 'v1', 'v2', or 'v3' (required)",
   "  --arms <list>          Comma-separated arms to schedule (subset of none,before,after; default: none,before,after)",
   "  --out <dir>            Output directory (must lie outside repo and enclosing workspace)",
   "  --before <sha>         Git commit/ref for the 'before' Rocky arm",
@@ -200,13 +200,13 @@ export function schedule(taskIds, arms, k, seed) {
 
 export function validateTaskSet(rawSet) {
   if (typeof rawSet !== "string" || rawSet.trim().length === 0) {
-    const err = new Error("--set <v1|v2> is required");
+    const err = new Error("--set <v1|v2|v3> is required");
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
   const trimmed = rawSet.trim();
   if (!VALID_SETS.has(trimmed)) {
-    const err = new Error(`--set must be 'v1' or 'v2' (got ${rawSet})`);
+    const err = new Error(`--set must be 'v1', 'v2', or 'v3' (got ${rawSet})`);
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }

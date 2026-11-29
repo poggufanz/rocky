@@ -10,6 +10,7 @@ import * as freezeMod from "../freeze.mjs";
 
 const { computeManifest, validateTaskBehaviors } = freezeMod;
 const PINNED_V1_SHA256 = "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a";
+const PINNED_V2_SHA256 = "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc";
 const tasksJsonPath = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "tasks", "tasks.json");
 
 function sha256Text(text) {
@@ -91,6 +92,14 @@ describe("freeze manifest task sets", () => {
 
     const v1Tasks = manifest.tasks.filter((task) => task.set === "v1");
     assert.equal(v1Tasks.length, 21);
+  });
+
+  test("v1 and v2 hashes are unchanged by v3", () => {
+    const manifest = computeManifest();
+    assert.equal(manifest.taskSets.v1, PINNED_V1_SHA256);
+    assert.equal(manifest.taskSets.v2, PINNED_V2_SHA256);
+    assert.equal(typeof manifest.taskSets.v3, "string");
+    assert.match(manifest.taskSets.v3, /^[0-9a-f]{64}$/);
   });
 
   test("unrelated top-level file keeps v1 and v2 hashes unchanged", () => {

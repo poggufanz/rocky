@@ -2804,4 +2804,19 @@ describe("runBatch orchestration, artifacts, redaction, provenance, retries, and
       rmSync(baseTmp, { recursive: true, force: true });
     }
   });
+
+  test("runner accepts --set v3", () => {
+    const mixedTasks = [
+      { id: "T01", set: "v1" },
+      { id: "W01", set: "v2" },
+      { id: "W13", set: "v3" },
+      { id: "W14", set: "v3" },
+      { id: "X05", set: "v3" },
+    ];
+    const selected = selectTasks(mixedTasks, null, "v3");
+    assert.deepEqual(selected.map((t) => t.id), ["W13", "W14", "X05"]);
+    const planned = schedule(selected.map((t) => t.id), parseArms("none"), 3, 20261128);
+    assert.equal(planned.length, 9);
+    assert.ok(planned.every((run) => ["W13", "W14", "X05"].includes(run.taskId) && run.arm === "none"));
+  });
 });

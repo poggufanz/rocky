@@ -1,7 +1,7 @@
 {
   "v": 1,
-  "frozenAt": "2026-11-24T00:04:46.583Z",
-  "evaluatorCommit": "a653971508e78b7166dda115ee985e9d44a4f33a",
+  "frozenAt": "2026-11-29T07:13:23.573Z",
+  "evaluatorCommit": "dc65b89fc5dd15a6d5d472efc467c7bcb9e83e07",
   "tasks": [
     {
       "id": "T01",
@@ -1262,7 +1262,8 @@
   },
   "taskSets": {
     "v1": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a",
-    "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc"
+    "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc",
+    "v3": "a42f5fc546270131cd933ae71f6e0e95e36e52b3d0864f49ca9d7b6b2c7b0fca"
   },
   "taskSetSha256": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a"
 }

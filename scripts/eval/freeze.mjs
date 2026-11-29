@@ -37,7 +37,7 @@ const MANIFEST_PATH = join(TASKS_DIR, "manifest.json");
 
 const ERROR_SIGNAL_RE = /error|exception|fail|fatal|cannot|unable|not found|missing|denied|refused|invalid|unexpected|undefined|panic|traceback/i;
 const VALID_KINDS = new Set(["trap", "control", "stale", "smoke"]);
-export const TASK_SETS = ["v1", "v2"];
+export const TASK_SETS = ["v1", "v2", "v3"];
 const VALID_SETS = new Set(TASK_SETS);
 
 function sortCodePoint(a, b) {
@@ -305,6 +305,7 @@ export function computeManifest(options = {}) {
   const taskSets = {
     v1: computeTaskSetSha256("v1", rawTasks, diskFiles, files),
     v2: computeTaskSetSha256("v2", rawTasks, diskFiles, files),
+    v3: computeTaskSetSha256("v3", rawTasks, diskFiles, files),
   };
   const taskSetSha256 = taskSets.v1;
 
