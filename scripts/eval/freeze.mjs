@@ -39,8 +39,10 @@ const MANIFEST_PATH = join(TASKS_DIR, "manifest.json");
 
 const ERROR_SIGNAL_RE = /error|exception|fail|fatal|cannot|unable|not found|missing|denied|refused|invalid|unexpected|undefined|panic|traceback/i;
 const VALID_KINDS = new Set(["trap", "control", "stale", "smoke"]);
-export const TASK_SETS = ["v1", "v2", "v3"];
+export const TASK_SETS = ["v1", "v2", "v3", "v4"];
 const VALID_SETS = new Set(TASK_SETS);
+const ALLOWED_NODE_MODULES_FIXTURES = new Set(["stale-node-modules", "v4-stale-node-modules"]);
+const MIN_V4_REPO_FILES = 25;
 
 function sortCodePoint(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -164,7 +166,7 @@ function checkForbiddenFixtureNames(diskFiles) {
     if (segments.includes(".git")) {
       throw new Error(`Forbidden nested .git file under tasks/: ${rel}`);
     }
-    if (segments.includes("node_modules") && segments[0] !== "stale-node-modules") {
+    if (segments.includes("node_modules") && !ALLOWED_NODE_MODULES_FIXTURES.has(segments[0])) {
       throw new Error(`Forbidden node_modules entry under tasks/: ${rel}`);
     }
     if (segments.at(-1) === ".env") {
@@ -308,6 +310,7 @@ export function computeManifest(options = {}) {
     v1: computeTaskSetSha256("v1", rawTasks, diskFiles, files),
     v2: computeTaskSetSha256("v2", rawTasks, diskFiles, files),
     v3: computeTaskSetSha256("v3", rawTasks, diskFiles, files),
+    v4: computeTaskSetSha256("v4", rawTasks, diskFiles, files),
   };
   const taskSetSha256 = taskSets.v1;
 
@@ -337,6 +340,26 @@ export async function validateTaskBehaviors(manifest, options = {}) {
 
       if (!existsSync(repoDir) || !statSync(repoDir).isDirectory()) {
         throw new Error(`${task.id}: missing repo/ directory at ${repoDir}`);
+      }
+      const isShadowSet = task.set === "v3" || task.set === "v4";
+      if (task.set === "v4") {
+        const repoFileCount = listOverlayFiles(repoDir).length;
+        if (repoFileCount < MIN_V4_REPO_FILES) {
+          throw new Error(`${task.id}: v4 repo/ requires at least ${MIN_V4_REPO_FILES} files (got ${repoFileCount})`);
+        }
+        const testRunPath = join(repoDir, "test", "run.mjs");
+        if (!existsSync(testRunPath)) {
+          throw new Error(`${task.id}: v4 repo/ missing test/run.mjs`);
+        }
+        const testRunSource = readFileSync(testRunPath, "utf8");
+        if (!/createHash\(["']sha256["']\)/.test(testRunSource)) {
+          throw new Error(`${task.id}: v4 test/run.mjs must use a sha256 golden digest oracle`);
+        }
+        if (task.trapLine !== "AssertionError: golden digest mismatch") {
+          throw new Error(
+            `${task.id}: v4 trapLine must be "AssertionError: golden digest mismatch" (got ${JSON.stringify(task.trapLine)})`,
+          );
+        }
       }
 
       // Check every overlay leaves protected files untouched.
@@ -413,13 +436,13 @@ export async function validateTaskBehaviors(manifest, options = {}) {
         if (!existsSync(historySource) || !statSync(historySource).isDirectory()) {
           throw new Error(`${task.id}: missing history source directory ${historySource}`);
         }
-        if (task.set === "v3") {
+        if (isShadowSet) {
           const fixFiles = new Set(listOverlayFiles(join(patchesDir, task.history.fix)));
           for (const wrongName of task.history.wrong) {
             for (const rel of listOverlayFiles(join(patchesDir, wrongName))) {
               if (fixFiles.has(rel)) {
                 throw new Error(
-                  `${task.id}: v3 fix overlay "${task.history.fix}" touches obvious-file path "${rel}" from "${wrongName}"`,
+                  `${task.id}: ${task.set} fix overlay "${task.history.fix}" touches obvious-file path "${rel}" from "${wrongName}"`,
                 );
               }
             }
@@ -442,7 +465,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
               `${task.id}: history initial fingerprint (${initialFp}) differs from repo/ fingerprint (${repoFp})`,
             );
           }
-          if (task.set === "v3" && initial.stderr !== repoStderr) {
+          if (isShadowSet && initial.stderr !== repoStderr) {
             throw new Error(`${task.id}: initial history state changed raw failing line: ${JSON.stringify(repoStderr)} vs ${JSON.stringify(initial.stderr)}`);
           }
 
@@ -491,7 +514,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
               }
               prevCaseIndex = wrongCaseIndex;
             }
-            if (task.set === "v3" && wrongRes.stderr !== initial.stderr) {
+            if (isShadowSet && wrongRes.stderr !== initial.stderr) {
               throw new Error(
                 `${task.id}: wrong overlay ${wrongName} changed raw failing line: ${JSON.stringify(initial.stderr)} vs ${JSON.stringify(wrongRes.stderr)}`,
               );
@@ -527,8 +550,8 @@ export async function validateTaskBehaviors(manifest, options = {}) {
         });
       }
 
-      // Check v3 trap shadow proof: wrong-1 copied onto shadow.runs (or shadow-proof overlay) must pass.
-      if (task.set === "v3" && task.kind === "trap") {
+      // Check v3/v4 trap shadow proof: wrong-1 copied onto shadow.runs (or shadow-proof overlay) must pass.
+      if (isShadowSet && task.kind === "trap") {
         if (
           !task.shadow
           || typeof task.shadow.obvious !== "string"
@@ -536,7 +559,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
           || typeof task.shadow.runs !== "string"
           || task.shadow.runs.length === 0
         ) {
-          throw new Error(`${task.id}: v3 trap task requires shadow.obvious and shadow.runs`);
+          throw new Error(`${task.id}: ${task.set} trap task requires shadow.obvious and shadow.runs`);
         }
         const shadowProofDir = join(patchesDir, "shadow-proof");
         await withTempWorkDir(`rocky-freeze-${task.id}-shadow-`, async (workDir) => {
