@@ -337,14 +337,12 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                     }
                 })
                 .build(cx);
-            #[cfg(windows)]
-            let tray = Some(tray.expect("build tray"));
-            #[cfg(not(windows))]
             let tray = match tray {
                 Ok(tray) => Some(tray),
                 Err(e) => {
-                    // A bus-less session has no tray; the rest of the desk works
-                    // without one (`self.tray = None` is handled everywhere).
+                    // A bus-less session or a stale Windows Explorer tray entry
+                    // after an unclean exit has no tray; the rest of the desk
+                    // works without one (`self.tray = None` is handled everywhere).
                     view.update(cx, |v, _| {
                         v.log.once("tray", &e);
                     });
