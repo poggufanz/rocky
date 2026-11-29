@@ -11,13 +11,12 @@ import { readRepoDecision } from "../../listening/repo-consent-read.js";
 import { defaultAgentHooksEntryPath } from "../agent-hooks.js";
 import { CODEX_HOOK_TRUST_NOTICE } from "../codex-hooks.js";
 import { resolveMcpRegistration } from "../registration.js";
-import { detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
+import { legacyCodexMcpRemovalNotes } from "./codex-hooks.js";
+import { AUTO_MCP_HARNESSES, detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
   applyAll,
   applyShellOnly,
-  AUTO_MCP_HARNESSES,
   inspectAll,
-  legacyCodexMcpRemovalNotes,
   refusalReports,
   removeAll,
   removeCardData,

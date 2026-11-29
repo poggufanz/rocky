@@ -8,6 +8,7 @@ import { resolveCopilotConfigPath } from "../harness-copilot-cli.js";
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
 import { resolveOpencodeConfigPath } from "../harness-opencode.js";
+import type { HarnessId } from "../harness-registry.js";
 import type { McpHarnessId } from "./state.js";
 
 export interface DetectEnv {
@@ -90,11 +91,16 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
 };
 
+function hasAutoProbe(id: HarnessId): id is McpHarnessId {
+  return Object.hasOwn(PROBES, id);
+}
+
+/** Hosts supported by automatic setup, in MCP adapter registration order. */
+export const AUTO_MCP_HARNESSES: readonly McpHarnessId[] = MCP_HARNESS_IDS.filter(hasAutoProbe);
+
 export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
   const found: DetectedHarness[] = [];
-  for (const id of MCP_HARNESS_IDS) {
-    if (!Object.hasOwn(PROBES, id)) continue;
-    const harness = id as McpHarnessId;
+  for (const harness of AUTO_MCP_HARNESSES) {
     const probe = PROBES[harness];
     if (findOnPath(probe.binary, d) !== undefined) {
       found.push({ id: harness, via: "binary" });

@@ -1,5 +1,6 @@
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
+  defaultAgentHooksTarget,
   hasOwnedClaudeHooks,
   hasOwnedGateGroup,
   mergeClaudeHooks,
@@ -17,6 +18,7 @@ import {
 } from "../agent-hooks.js";
 import {
   DESK_HOOK_ASYNC,
+  DESK_MARKER,
   deskHookCommand,
   hasOwnedDeskHooks,
   mergeDeskHooks,
@@ -25,6 +27,8 @@ import {
 } from "../desk-hooks.js";
 import { readJsonObject, recoverJsonTransaction, type JsonReadResult } from "../json-config.js";
 import { pathExists } from "../file-transaction.js";
+import { validateConfigLocation, type DetectEnv } from "./detect.js";
+import type { AutoHookAdapter, AutoHookContext } from "./hook-adapters.js";
 import type { AutoState, AutoTargetReport, AutoKind, Paths } from "./types.js";
 
 const HARNESS = "claude-code";
@@ -232,3 +236,117 @@ export function claudeSettingsSnippets(paths: Paths, keptGate: boolean): string[
   if (deskCommand !== undefined) snippets.push(JSON.stringify(deskCommand));
   return snippets;
 }
+
+interface SettingsTarget {
+  path: string;
+  /** The security refusal decided before any read or write of this target. */
+  refusal?: string;
+}
+
+/** A refused default still names where its hooks would have gone. */
+function refusedSettingsPath(d: DetectEnv): string {
+  const configured = d.env.CLAUDE_CONFIG_DIR;
+  if (typeof configured === "string" && configured.length > 0) return join(configured, "settings.json");
+  return join(d.home, ".claude", "settings.json");
+}
+
+function refusedSettingsReport(target: SettingsTarget): AutoTargetReport {
+  return {
+    harness: "claude-code",
+    kind: "agent-hooks",
+    path: target.path,
+    state: "refused",
+    ...(target.refusal === undefined ? {} : { detail: target.refusal }),
+  };
+}
+
+function settingsRefusal(ctx: AutoHookContext, location: string): string | undefined {
+  const checked = validateConfigLocation("claude-code", location, ctx.detect);
+  return checked.ok ? undefined : checked.reason;
+}
+
+/**
+ * The settings file Claude sessions load, plus one per recorded location.
+ * Every location is revalidated here, on each inspect, apply, and remove, so a
+ * directory replaced by a symlink cannot redirect a later write.
+ */
+function claudeSettingsTargets(ctx: AutoHookContext, locations: readonly string[]): SettingsTarget[] {
+  const targets: SettingsTarget[] = [];
+  const seen = new Set<string>();
+  const push = (target: SettingsTarget): void => {
+    if (seen.has(target.path)) return;
+    seen.add(target.path);
+    targets.push(target);
+  };
+  const resolved = defaultAgentHooksTarget(ctx.detect.home, ctx.detect.env, process.cwd());
+  if (resolved.status === "resolved") {
+    const configured = ctx.detect.env.CLAUDE_CONFIG_DIR;
+    push({
+      path: resolved.target.settingsPath,
+      refusal: typeof configured === "string" && configured.length > 0
+        ? settingsRefusal(ctx, configured)
+        : undefined,
+    });
+  } else {
+    push({ path: refusedSettingsPath(ctx.detect), refusal: resolved.reason });
+  }
+  // `~/.claude` stays guarded when CLAUDE_CONFIG_DIR points elsewhere: some
+  // terminal hosts copy it over the profile on every new terminal, so entries
+  // written only to the profile are lost before the session reads them. It is
+  // added only when it validates as a Claude Code config directory.
+  const configured = ctx.detect.env.CLAUDE_CONFIG_DIR;
+  if (typeof configured === "string" && configured.length > 0) {
+    const homeDir = join(ctx.detect.home, ".claude");
+    if (settingsRefusal(ctx, homeDir) === undefined) push({ path: join(homeDir, "settings.json"), refusal: undefined });
+  }
+  for (const location of locations) {
+    push({ path: join(location, "settings.json"), refusal: settingsRefusal(ctx, location) });
+  }
+  return targets;
+}
+
+export const claudeHookAdapter: AutoHookAdapter = {
+  harness: HARNESS,
+  plan(ctx, locations) {
+    const targets = locations === undefined ? [] : claudeSettingsTargets(ctx, locations);
+    return {
+      inspect: () => targets.flatMap((target) => target.refusal === undefined
+        ? inspectClaudeSettings(target.path, ctx.paths)
+        : [refusedSettingsReport(target)]),
+      prepareApply: (run) => ({
+        apply() {
+          for (const target of targets) {
+            if (target.refusal !== undefined) {
+              run.reports.push(refusedSettingsReport(target));
+              continue;
+            }
+            const settingsReports = applyClaudeSettings(target.path, ctx.paths);
+            run.reports.push(...settingsReports);
+            const after = readJsonObject(target.path);
+            const keptGate = after.status !== "invalid" && hasOwnedGateGroup(after.value);
+            const deskHealthy = settingsReports.some((report) => report.kind === "desk-hooks"
+              && (report.state === "ok" || report.state === "written"));
+            run.candidates.push({
+              path: target.path,
+              snippets: claudeSettingsSnippets(ctx.paths, keptGate)
+                .filter((snippet) => deskHealthy || !snippet.includes(DESK_MARKER)),
+            });
+          }
+        },
+      }),
+    };
+  },
+  prepareRemoval(ctx, locations, run) {
+    return () => {
+      for (const target of claudeSettingsTargets(ctx, locations)) {
+        if (target.refusal !== undefined) {
+          run.reports.push(refusedSettingsReport(target));
+          continue;
+        }
+        const removed = removeClaudeSettings(target.path);
+        run.reports.push(...removed);
+        if (!removed.some((entry) => entry.state === "refused")) run.touched.add(target.path);
+      }
+    };
+  },
+};
