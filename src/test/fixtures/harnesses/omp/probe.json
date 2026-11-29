@@ -1,0 +1,22 @@
+{
+  "binary": "omp",
+  "command": [
+    "--help"
+  ],
+  "observedVersion": "19.0.1",
+  "evidence": {
+    "extensionOption": "--extension",
+    "discoveryControls": [
+      "--no-extensions",
+      "--profile"
+    ],
+    "defaultAgentDirectory": "~/.omp/agent",
+    "agentDirectoryOverride": "PI_CODING_AGENT_DIR",
+    "builtInTools": [
+      "bash",
+      "edit",
+      "write"
+    ]
+  },
+  "scope": "Read-only help output"
+}

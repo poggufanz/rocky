@@ -29,6 +29,7 @@ import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
 import { antigravityCliHookCommand } from "../setup/antigravity-hooks.js";
 import { antigravityMcpPaths } from "../setup/harness-antigravity.js";
 import { toGeminiEntry } from "../setup/harness-gemini-cli.js";
+import { piPluginPath } from "../setup/pi-plugin.js";
 import { opencodePluginPath, toOpencodeEntry } from "../setup/harness-opencode.js";
 import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
@@ -104,7 +105,7 @@ function hookFixture(t: test.TestContext) {
 test("registered hook adapters plan and apply in detection order, and remove even when disabled", async (t) => {
   const { ctx, home, record, settings, hooks } = hookFixture(t);
   assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), [
-    "claude-code", "codex", "gemini-cli", "cursor", "copilot-cli", "antigravity", "opencode",
+    "claude-code", "codex", "gemini-cli", "cursor", "copilot-cli", "antigravity", "opencode", "pi", "omp",
   ]);
   const orderedTargets = [
     ["claude-code", "agent-hooks", settings],
@@ -127,9 +128,12 @@ test("registered hook adapters plan and apply in detection order, and remove eve
 
   record.harness_off = ["claude-code", "codex"];
   const removed = (await removeAll(ctx, record)).map(targetOrder);
-  assert.deepEqual(removed.slice(0, 5), [
+  assert.deepEqual(removed.slice(0, 7), [
     orderedTargets[0], orderedTargets[1], orderedTargets[3],
-    ["opencode", "desk-hooks", opencodePluginPath(ctx.detect)], orderedTargets[2],
+    ["opencode", "desk-hooks", opencodePluginPath(ctx.detect)],
+    ["pi", "desk-hooks", join(home, ".pi", "agent", "extensions", "rocky.ts")],
+    ["omp", "desk-hooks", join(home, ".omp", "agent", "extensions", "rocky.ts")],
+    orderedTargets[2],
   ]);
   assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), {});
   assert.deepEqual(JSON.parse(readFileSync(hooks, "utf8")), {});
@@ -171,6 +175,34 @@ test("removeAll isolates a corrupt OpenCode receipt and continues MCP and shell 
   assert.equal(JSON.parse(readFileSync(mcp, "utf8")).mcpServers.rocky, undefined);
   assert.ok(reports.some(({ kind, state }) => kind === "shell-hook" && state === "missing"));
   assert.deepEqual(readFileSync(bashrc), removeHookBlockBytes(installedShell));
+});
+
+test("Pi and OMP require auto-setup opt-in and isolate a corrupt receipt during removal", async (t) => {
+  const { ctx, record } = hookFixture(t);
+  const pi = piPluginPath("pi", ctx.detect);
+  const omp = piPluginPath("omp", ctx.detect);
+  mkdirSync(dirname(pi), { recursive: true });
+  mkdirSync(dirname(omp), { recursive: true });
+  assert.ok((await applyAll(ctx, record)).every(({ harness }) => harness !== "pi" && harness !== "omp"));
+  assert.equal(existsSync(pi), false);
+  assert.equal(existsSync(omp), false);
+
+  record.harness_on = ["pi", "omp"];
+  const applied = await applyAll(ctx, record);
+  assert.ok(applied.some(({ path, state }) => path === pi && state === "written"));
+  assert.ok(applied.some(({ path, state }) => path === omp && state === "written"));
+  const owned = readFileSync(pi);
+  const receipts = join(ctx.rockyHome, "setup", "plugins", "pi");
+  const receiptFile = join(receipts, readdirSync(receipts)[0]);
+  writeFileSync(receiptFile, "{corrupt");
+
+  assert.ok(inspectAll(ctx, record).some(({ path, state }) => path === pi && state === "error"));
+  const removed = await removeAll(ctx, record);
+  assert.ok(removed.some(({ path, state }) => path === pi && state === "error"));
+  assert.ok(removed.some(({ path, state }) => path === omp && state === "written"));
+  assert.ok(removed.some(({ kind }) => kind === "shell-hook"));
+  assert.deepEqual(readFileSync(pi), owned);
+  assert.equal(existsSync(omp), false);
 });
 
 for (const disabled of ["claude-code", "codex"] as const) {

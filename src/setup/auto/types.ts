@@ -1,4 +1,4 @@
-import type { McpHarnessId } from "./state.js";
+import type { AutoHarnessId } from "./state.js";
 
 /** The setup surfaces a harness target can carry. */
 export type AutoKind = "agent-hooks" | "desk-hooks" | "mcp" | "shell-hook";
@@ -17,7 +17,7 @@ export type AutoState =
 
 /** One target's outcome, addressed by harness, kind, and exact file path. */
 export interface AutoTargetReport {
-  harness: McpHarnessId | "shell";
+  harness: AutoHarnessId | "shell";
   kind: AutoKind;
   path: string;
   state: AutoState;

@@ -207,10 +207,10 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
     family: "js-plugin",
     surfaces: ["cli"],
     deskSupported: true,
-    envVars: ["PI_CODING_AGENT_DIR"],
-    mcpConfigPathHints: [],
+    envVars: ["PI_AGENT_DIR", "PI_CODING_AGENT_DIR"],
+    mcpConfigPathHints: ["~/.pi/agent/mcp.json"],
     evidenceHints: ["pi CLI", "~/.pi/agent/"],
-    capabilityLabels: ["listening"],
+    capabilityLabels: ["mcp (with pi-mcp-adapter)", "listening"],
     markerNames: { mcp: "mcp-config", listening: "hook-event" },
     matrix: {
       configFormat: "plugin",

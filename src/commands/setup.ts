@@ -33,6 +33,8 @@ import { SetupUsageError, parseSetupArgs } from "../setup/parser.js";
 import { defaultAutoContext, deskHookBinFor, runAutoSetup } from "../setup/auto/command.js";
 import { consentApproved } from "../setup/auto/state.js";
 import { opencodePluginPath } from "../setup/harness-opencode.js";
+import { isPluginHarness } from "../harnesses/plugin-harness.js";
+import { piPluginPath, piPlugins } from "../setup/pi-plugin.js";
 import { createOpencodePluginAdapter } from "../setup/opencode-plugin.js";
 import { createPlatformServices, type PlatformServices } from "../setup/platform.js";
 import { processRunner, type ProcessRunner } from "../setup/process.js";
@@ -947,7 +949,7 @@ export async function setup(
 
   const manualMcp = options.mode === "configure" && options.mcp && options.harnesses.includes("generic");
   const manualOnly = manualMcp && options.harnesses.length === 1;
-  const explicitOpenCodePlugin = options.harnesses.includes("opencode") && !argv.includes("--mcp");
+  const pluginHosts = argv.includes("--mcp") ? [] : options.harnesses.filter(isPluginHarness);
   if (!manualOnly) await recordLocation?.();
 
   if (options.agentHooksAction !== undefined) {
@@ -1087,7 +1089,7 @@ export async function setup(
         dependencies.env ?? process.env,
       )
       : dependencies.adapters))];
-  if (explicitOpenCodePlugin) {
+  if (pluginHosts.length > 0) {
     const { platform, home, appData, fileExists } = dependencies.platform;
     const detect = {
       platform, home, appData, fileExists, env: dependencies.env ?? process.env,
@@ -1095,9 +1097,13 @@ export async function setup(
     };
     const deskHookBin = deskHookBinFor(rockyHome, platform);
     const paths = { nodePath: registration.command, entryPath: registration.args[0], deskHookBin };
-    const detected = dependencies.platform.resolveExecutable("opencode") !== undefined
-      || fileExists(dirname(dirname(opencodePluginPath(detect))));
-    adapters.push(createOpencodePluginAdapter({ rockyHome, detect, paths }, detected));
+    for (const id of pluginHosts) {
+      const pluginPath = id === "opencode" ? opencodePluginPath(detect) : piPluginPath(id, detect);
+      const detected = dependencies.platform.resolveExecutable(id) !== undefined
+        || fileExists(dirname(dirname(pluginPath)));
+      const createAdapter = id === "opencode" ? createOpencodePluginAdapter : piPlugins[id].createAdapter;
+      adapters.push(createAdapter({ rockyHome, detect, paths }, detected));
+    }
   }
   let results: SetupResult[] | undefined;
   let inspectionFailures: ReadonlyMap<SetupClientAdapter, SetupResult> = new Map();

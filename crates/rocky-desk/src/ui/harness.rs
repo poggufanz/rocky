@@ -20,6 +20,9 @@ pub enum HarnessKind {
     Cursor,
     CopilotCli,
     VsCode,
+    OpenCode,
+    Pi,
+    Omp,
     Other(String),
 }
 
@@ -33,6 +36,9 @@ impl HarnessKind {
             Some("cursor") => HarnessKind::Cursor,
             Some("copilot-cli") => HarnessKind::CopilotCli,
             Some("vscode") => HarnessKind::VsCode,
+            Some("opencode") => HarnessKind::OpenCode,
+            Some("pi") => HarnessKind::Pi,
+            Some("omp") => HarnessKind::Omp,
             other => HarnessKind::Other(other.unwrap_or_default().to_string()),
         }
     }
@@ -46,6 +52,9 @@ impl HarnessKind {
             HarnessKind::Cursor => "Cursor".to_string(),
             HarnessKind::CopilotCli => "Copilot CLI".to_string(),
             HarnessKind::VsCode => "VS Code Local".to_string(),
+            HarnessKind::OpenCode => "OpenCode".to_string(),
+            HarnessKind::Pi => "Pi".to_string(),
+            HarnessKind::Omp => "OMP".to_string(),
             HarnessKind::Other(id) if id == "generic" => "Generic CLI".to_string(),
             HarnessKind::Other(id) if id.is_empty() => "Agent".to_string(),
             HarnessKind::Other(id) => id.clone(),
@@ -96,6 +105,18 @@ pub fn harness_icon_with_theme(
             .into_any_element(),
         HarnessKind::CopilotCli | HarnessKind::VsCode => svg()
             .path("icons/copilot.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(theme.text_primary))
+            .into_any_element(),
+        HarnessKind::OpenCode => svg()
+            .path("icons/opencode.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(theme.text_primary))
+            .into_any_element(),
+        HarnessKind::Pi | HarnessKind::Omp => svg()
+            .path("icons/pi.svg")
             .size(size)
             .flex_shrink_0()
             .text_color(rgb(theme.text_primary))
@@ -165,7 +186,7 @@ mod tests {
         assert_eq!(HarnessKind::from_id(Some("codex")), HarnessKind::Codex);
         assert_eq!(
             HarnessKind::from_id(Some("opencode")),
-            HarnessKind::Other("opencode".into())
+            HarnessKind::OpenCode
         );
         assert_eq!(HarnessKind::from_id(None).display_name(), "Agent");
         assert_eq!(HarnessKind::ClaudeCode.display_name(), "Claude Code");
@@ -190,8 +211,10 @@ mod tests {
         );
         assert_eq!(
             HarnessKind::from_id(Some("opencode")).display_name(),
-            "opencode"
+            "OpenCode"
         );
+        assert_eq!(HarnessKind::from_id(Some("pi")).display_name(), "Pi");
+        assert_eq!(HarnessKind::from_id(Some("omp")).display_name(), "OMP");
     }
 
     #[test]

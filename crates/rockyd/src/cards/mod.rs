@@ -1675,6 +1675,143 @@ mod tests {
     }
 
     #[test]
+    fn normalized_plugin_hooks_replay_completed_and_failed_change_cards() {
+        use crate::history::History;
+        use crate::spool::Ingestor;
+        use crate::state::StatusState;
+        use rocky_proto::cards::{BlockVia, CardStatus, FlowKind};
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+        use rocky_proto::spool::{SPOOL_VERSION, SpoolBody, SpoolRecord};
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+
+        for harness in ["opencode", "pi", "omp"] {
+            let home = tempfile::tempdir().unwrap();
+            let spool = home.path().join("spool");
+            fs::create_dir(&spool).unwrap();
+            let root = "/work/demo";
+            let capture = Capture {
+                tool_text: true,
+                prompt: true,
+            };
+            let write_event = |name, recv_ms, turn_id: Option<&str>, fields: Value| {
+                let mut payload = json!({
+                    "eventName": name, "sessionId": "plugin-session", "turnId": turn_id, "cwd": root,
+                    "prompt": "PRIVATE_PROMPT", "response": "PRIVATE_RESPONSE"
+                });
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                let event = parse_hook_payload_for(
+                    harness,
+                    &serde_json::to_vec(&payload).unwrap(),
+                    capture,
+                )
+                .unwrap();
+                assert_eq!(event.turn_id.as_deref(), turn_id);
+                assert!(event.prompt.is_none());
+                if name == "PreToolUse" {
+                    assert!(event.target_path.is_none());
+                }
+                let record = SpoolRecord {
+                    v: SPOOL_VERSION,
+                    harness: harness.into(),
+                    recv_ms,
+                    config_dir: None,
+                    body: SpoolBody::Event { event },
+                };
+                fs::write(
+                    spool.join(format!("{recv_ms:013}-1.json")),
+                    serde_json::to_vec(&record).unwrap(),
+                )
+                .unwrap();
+            };
+            write_event("SessionStart", 900, None, json!({}));
+            for (start, turn, file, terminal) in [
+                (1_000, "done", "done.ts", "Stop"),
+                (2_000, "failed", "failed.ts", "StopFailure"),
+            ] {
+                write_event("UserPromptSubmit", start, Some(turn), json!({}));
+                let edit = json!({"toolName": "edit", "toolUseId": "e-1", "filePath": format!("{root}/{file}")});
+                write_event("PreToolUse", start + 10, Some(turn), edit.clone());
+                write_event("PostToolUse", start + 20, Some(turn), edit);
+                if terminal == "StopFailure" {
+                    write_event(
+                        "PreToolUse",
+                        start + 30,
+                        Some(turn),
+                        json!({"toolName": "bash", "toolUseId": "b-1"}),
+                    );
+                    write_event(
+                        "PostToolUseFailure",
+                        start + 40,
+                        Some(turn),
+                        json!({
+                            "toolName": "bash", "toolUseId": "b-1", "command": "npm test",
+                            "exitCode": 7, "errorHead": "Error: test failed\nPRIVATE_TAIL",
+                        }),
+                    );
+                }
+                write_event(terminal, start + 50, Some(turn), json!({}));
+            }
+            write_event("SessionEnd", 2_100, None, json!({}));
+
+            let mut repo_of = |_: &str| RepoInfo {
+                root: Some(root.into()),
+                main_root: Some(root.into()),
+                name: "demo".into(),
+                branch: None,
+            };
+            let mut state = StatusState::new();
+            let mut history = History::open(&home.path().join("history"), 1024 * 1024, true);
+            let out =
+                Ingestor::new().ingest_once(&spool, &mut state, &mut repo_of, &mut history, 2_100);
+            let mut engine = Engine::new(home.path().to_path_buf(), 1).with_user_home(None);
+            let flushes = engine.on_ingest(&out, &mut repo_of, 2_100);
+            assert_eq!(flushes.len(), 2, "{harness}");
+            let ctx = EngineCtx {
+                cards: true,
+                ..Default::default()
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut cards = Vec::new();
+            while cards.len() < 2 && Instant::now() < deadline {
+                cards.extend(engine.poll(2_100, &ctx));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cards.sort_by_key(|card| card.started_ms);
+            assert_eq!(cards.len(), 2, "{harness}");
+            for (card, (started, status, file)) in cards.iter().zip([
+                (1_000, CardStatus::Done, "done.ts"),
+                (2_000, CardStatus::Failed, "failed.ts"),
+            ]) {
+                assert_eq!(
+                    (card.started_ms, card.status),
+                    (started, status),
+                    "{harness}"
+                );
+                assert!(card.prompt.is_empty());
+                assert!(
+                    card.blocks
+                        .iter()
+                        .any(|block| block.via == BlockVia::Edit && block.path == file)
+                );
+            }
+            let step = cards[1]
+                .flow
+                .iter()
+                .find(|step| step.kind == FlowKind::Cmd)
+                .unwrap();
+            assert_eq!(
+                (step.text.as_str(), step.ok, step.exit_code),
+                ("npm test", false, Some(7))
+            );
+            assert_eq!(step.error.as_deref(), Some("Error: test failed"));
+        }
+    }
+
+    #[test]
     fn codex_stop_supplies_shared_card_quote_without_a_transcript() {
         assert_codex_patch_card(true);
     }

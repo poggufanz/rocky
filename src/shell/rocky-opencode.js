@@ -1,5 +1,6 @@
 // Managed by Rocky setup.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { isAbsolute, resolve } from "node:path";
 
@@ -58,12 +59,19 @@ function emit(eventName, session, directory, tool) {
   });
 }
 
-function observeTool(directory, after, input, output, version) {
+function observeLifecycle(turns, phase, session, directory, nativeId) {
+  if (phase === "UserPromptSubmit") turns.set(session, randomUUID());
+  const turnId = turns.get(session);
+  if (phase === "Stop" || phase === "StopFailure" || phase === "SessionEnd") turns.delete(session);
+  emit(phase, session, directory, { turnId, nativeId });
+}
+
+function observeTool(turns, directory, after, input, output, version) {
   try {
     const toolName = text(input.tool, 256);
     if (!toolName) return;
     const toolUseId = text(input.callID ?? input.id, 256);
-    const turnId = text(input.messageID, 256);
+    const turnId = turns.get(input.sessionID);
     const tool = { toolName, toolUseId, turnId };
     let cwd = directory;
     let failed = false;
@@ -94,7 +102,10 @@ function observeTool(directory, after, input, output, version) {
           else if (signal) tool.errorHead = `Terminated by ${signal}`;
         }
       } else if (!failed && deskEdits.has(toolName)) {
-        tool.filePath = text(args?.path ?? args?.filePath ?? args?.file_path, 4096);
+        const path = text(args?.path ?? args?.filePath ?? args?.file_path, 4096);
+        if (path && !/\p{Cc}/u.test(path) && !/^[\w+.-]+:\/\//u.test(path)) {
+          tool.filePath = isAbsolute(path) ? path : directory && resolve(directory, path);
+        }
       }
     }
     const event = after ? failed ? "PostToolUseFailure" : "PostToolUse" : "PreToolUse";
@@ -113,31 +124,33 @@ const v2Events = new Map([
   ["session.created", "SessionStart"],
   ["session.execution.started", "UserPromptSubmit"],
   ["session.execution.succeeded", "Stop"],
-  ["session.execution.failed", "Stop"],
-  ["session.execution.interrupted", "Stop"],
+  ["session.execution.failed", "StopFailure"],
+  ["session.execution.interrupted", "StopFailure"],
   ["session.deleted", "SessionEnd"],
 ]);
 
 async function legacyPlugin(ctx) {
   const directory = ctx?.directory;
+  const turns = new Map();
   return {
-    "tool.execute.before": async (input) => observeTool(directory, false, input),
-    "tool.execute.after": async (input, output) => observeTool(directory, true, input, output, 1),
-    "chat.message": async (input) => emit("UserPromptSubmit", input?.sessionID, directory),
+    "tool.execute.before": async (input) => observeTool(turns, directory, false, input),
+    "tool.execute.after": async (input, output) => observeTool(turns, directory, true, input, output, 1),
+    "chat.message": async (input) => observeLifecycle(turns, "UserPromptSubmit", input?.sessionID, directory),
     event: async (input) => {
       const event = input?.event;
       const phase = v1Events.get(event?.type);
       const info = event?.properties?.info;
-      if (phase) emit(phase, info?.id ?? event?.properties?.sessionID, info?.directory ?? directory);
+      if (phase) observeLifecycle(turns, phase, info?.id ?? event?.properties?.sessionID, info?.directory ?? directory);
     },
   };
 }
 
 async function setup(ctx) {
   const directory = ctx?.location?.directory;
+  const turns = new Map();
   for (const [name, after] of [["execute.before", false], ["execute.after", true]]) {
     try {
-      await ctx?.tool?.hook(name, (event) => observeTool(directory, after, event));
+      await ctx?.tool?.hook(name, (event) => observeTool(turns, directory, after, event));
     } catch {
       // Keep any other hooks this OpenCode version supports.
     }
@@ -147,7 +160,7 @@ async function setup(ctx) {
     try {
       for await (const event of ctx?.event?.subscribe({ types: [...v2Events.keys()], signal: controller.signal })) {
         const phase = v2Events.get(event.type);
-        if (phase) emit(phase, event.data?.sessionID, directory, { nativeId: text(event.id, 256) });
+        if (phase) observeLifecycle(turns, phase, event.data?.sessionID, directory, text(event.id, 256));
       }
     } catch {
       // Older hosts or a closed stream can omit lifecycle capture.

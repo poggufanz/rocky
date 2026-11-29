@@ -163,7 +163,7 @@ test("picker lists only given ids and every pick is MCP with no feature phase", 
 });
 
 test("MCP picker ids are exactly the hosts with MCP adapters", () => {
-  assert.deepEqual([...MCP_HARNESS_IDS], ["claude-code", "codex", "opencode", "gemini-cli", "copilot-cli", "cursor", "antigravity"]);
+  assert.deepEqual([...MCP_HARNESS_IDS], ["claude-code", "codex", "opencode", "gemini-cli", "copilot-cli", "cursor", "antigravity", "pi"]);
 });
 
 test("menu keeps plain append output when the stream is not a TTY", async () => {

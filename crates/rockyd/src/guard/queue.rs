@@ -13,8 +13,8 @@ use rocky_proto::pipe::{
 use super::node::{AutoResult, RepoVerdict, RunError};
 use super::{Effect, Guard, Job};
 
-/// Harness ids the `setup` and discovery paths accept. Matches the Node MCP harness list.
-const HARNESS_IDS: [&str; 7] = [
+/// Harness ids accepted by the Node automatic setup and discovery paths.
+const HARNESS_IDS: [&str; 9] = [
     "claude-code",
     "codex",
     "opencode",
@@ -22,6 +22,8 @@ const HARNESS_IDS: [&str; 7] = [
     "copilot-cli",
     "cursor",
     "antigravity",
+    "pi",
+    "omp",
 ];
 
 /// Whether `harness` is one of the ids Node's `setup --auto` accepts.

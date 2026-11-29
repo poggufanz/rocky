@@ -4,6 +4,7 @@ import type { PlatformServices } from "./platform.js";
 import type { ProcessRunner } from "./process.js";
 import { createHarnessClaudeCodeAdapter } from "./harness-claude-code.js";
 import { createHarnessCodexAdapter } from "./harness-codex.js";
+import { createHarnessPiAdapter } from "./harness-pi.js";
 import { createHarnessOpencodeAdapter } from "./harness-opencode.js";
 import { createHarnessGeminiAdapter } from "./harness-gemini-cli.js";
 import { createHarnessCopilotAdapter } from "./harness-copilot-cli.js";
@@ -25,6 +26,7 @@ const adapterFactories: Partial<Record<HarnessId, (deps: HarnessMcpDispatchDeps)
   "copilot-cli": createHarnessCopilotAdapter,
   cursor: createHarnessCursorAdapter,
   antigravity: createHarnessAntigravityAdapter,
+  pi: createHarnessPiAdapter,
 };
 
 /** Hosts with an MCP adapter; the setup picker offers only these. */

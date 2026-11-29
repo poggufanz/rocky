@@ -16,7 +16,7 @@ import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIde
 export type FailureOrigin = "run" | "hook" | "watch" | "agent";
 
 export interface AgentStamp {
-  vendor: "claude-code" | "codex" | "gemini-cli" | "cursor" | "copilot-cli" | "vscode" | "opencode" | "generic";
+  vendor: "claude-code" | "codex" | "gemini-cli" | "cursor" | "copilot-cli" | "vscode" | "opencode" | "pi" | "omp" | "generic";
   session: string;
   agentId?: string;
   toolUseId?: string;
@@ -865,7 +865,7 @@ function parseAgentStamp(value: unknown): AgentStamp | undefined {
   const obj = objectValue(value);
   if (!obj) return undefined;
   if (obj.vendor !== "claude-code" && obj.vendor !== "codex" && obj.vendor !== "gemini-cli" && obj.vendor !== "cursor"
-    && obj.vendor !== "copilot-cli" && obj.vendor !== "vscode" && obj.vendor !== "opencode"
+    && obj.vendor !== "copilot-cli" && obj.vendor !== "vscode" && obj.vendor !== "opencode" && obj.vendor !== "pi" && obj.vendor !== "omp"
     && obj.vendor !== "generic") return undefined;
   if (!isStampString(obj.session)) return undefined;
   if (obj.agentId !== undefined && !isStampString(obj.agentId)) return undefined;

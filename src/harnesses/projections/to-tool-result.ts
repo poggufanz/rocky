@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import { isSafeSessionId } from "../../core/agent-session.js";
 import type { AgentStamp } from "../../core/memory-read.js";
 import type { ToolResultEvent } from "../../core/tool-result.js";
+import { isPluginHarness } from "../plugin-harness.js";
 import type { DecodedHookInput, HarnessDecoder } from "../types.js";
 
 export function projectToToolResult(decoded: DecodedHookInput): ToolResultEvent | undefined {
@@ -9,7 +10,7 @@ export function projectToToolResult(decoded: DecodedHookInput): ToolResultEvent 
   if (decoded.shellTool !== true) return undefined;
   const vendor = decoded.harnessId;
   if (vendor !== "claude-code" && vendor !== "codex" && vendor !== "gemini-cli" && vendor !== "cursor"
-    && vendor !== "copilot-cli" && vendor !== "vscode" && vendor !== "opencode") return undefined;
+    && vendor !== "copilot-cli" && vendor !== "vscode" && !isPluginHarness(vendor)) return undefined;
 
   const outcome = decoded.outcome;
   const session = decoded.sessionId;

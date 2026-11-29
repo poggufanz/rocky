@@ -10,8 +10,8 @@ import { CURSOR_EXECUTABLES, isCursorInstallPath, resolveCursorMcpPath } from ".
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
 import { opencodePluginPath, resolveOpencodeConfigPath } from "../harness-opencode.js";
-import type { HarnessId } from "../harness-registry.js";
-import type { McpHarnessId } from "./state.js";
+import { piAgentDir } from "../harness-pi.js";
+import type { AutoHarnessId } from "./state.js";
 
 export interface DetectEnv {
   home: string;
@@ -27,7 +27,7 @@ export interface DetectEnv {
 }
 
 export interface DetectedHarness {
-  id: McpHarnessId;
+  id: AutoHarnessId;
   via: "binary" | "config-only";
 }
 
@@ -76,7 +76,7 @@ export function hasAntigravityProfile(d: DetectEnv): boolean {
     || d.fileExists(join(d.home, ".gemini", "antigravity-ide"));
 }
 
-const PROBES: Record<McpHarnessId, HarnessProbe> = {
+const PROBES: Record<AutoHarnessId, HarnessProbe> = {
   "claude-code": {
     binaries: ["claude"],
     configPresent: (d) => d.fileExists(join(d.home, ".claude")) || d.fileExists(join(d.home, ".claude.json")),
@@ -105,6 +105,14 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
     configPresent: (d) => d.fileExists(dirname(resolveCursorMcpPath(d.home)))
       || (typeof d.env.CURSOR_HOME === "string" && validateConfigLocation("cursor", d.env.CURSOR_HOME, d).ok),
   },
+  pi: {
+    binaries: ["pi"],
+    configPresent: (d) => d.fileExists(piAgentDir("pi", d)),
+  },
+  omp: {
+    binaries: ["omp"],
+    configPresent: (d) => d.fileExists(piAgentDir("omp", d)),
+  },
   antigravity: {
     binaries: ["agy"],
     configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home, d.fileExists)))
@@ -112,16 +120,14 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
 };
 
-function hasAutoProbe(id: HarnessId): id is McpHarnessId {
-  return Object.hasOwn(PROBES, id);
-}
-
-/** Hosts supported by automatic setup, in MCP adapter registration order. */
-export const AUTO_MCP_HARNESSES: readonly McpHarnessId[] = MCP_HARNESS_IDS.filter(hasAutoProbe);
+/** Keep the MCP registration order, then include hook-only hosts. */
+export const AUTO_HARNESSES: readonly AutoHarnessId[] = [
+  ...MCP_HARNESS_IDS.filter((id): id is AutoHarnessId => Object.hasOwn(PROBES, id)), "omp",
+];
 
 export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
   const found: DetectedHarness[] = [];
-  for (const harness of AUTO_MCP_HARNESSES) {
+  for (const harness of AUTO_HARNESSES) {
     const probe = PROBES[harness];
     if (probe.binaries.some((binary) => {
       const path = findOnPath(binary, d);
@@ -137,7 +143,7 @@ export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
 
 const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
 
-const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
+const DIRECTORY_MARKERS: Partial<Record<AutoHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
   "copilot-cli": [COPILOT_MCP_CONFIG, "config.json"],
   cursor: ["mcp.json", "hooks.json"],
@@ -287,7 +293,7 @@ export function validateDefaultParent(parent: string, d: DetectEnv): LocationRef
  * non-symlinked, and confined to the user's home before anything mutates them.
  */
 export function validateConfigLocation(
-  harness: McpHarnessId,
+  harness: AutoHarnessId,
   value: string,
   d: DetectEnv,
 ): { ok: true; location: string } | { ok: false; reason: LocationRefusal } {
@@ -297,8 +303,9 @@ export function validateConfigLocation(
   }
 
   const api = d.platform === "win32" ? win32 : posix;
+  const piExtension = harness === "pi" || harness === "omp";
   const markers = DIRECTORY_MARKERS[harness];
-  const canonical = markers === undefined
+  const canonical = markers === undefined && !piExtension
     ? isCanonicalAbsoluteFile(value, api)
     : isCanonicalAbsoluteDirectory(value, api);
   if (!canonical) return { ok: false, reason: "not-canonical" };
@@ -312,6 +319,12 @@ export function validateConfigLocation(
     return { ok: false, reason: "outside-home" };
   }
 
+  if (piExtension) {
+    const agent = piAgentDir(harness, d, value);
+    if (!["settings.json", "extensions"].some((name) => d.fileExists(api.join(agent, name)))) {
+      return { ok: false, reason: "no-harness-file" };
+    }
+  }
   if (markers !== undefined && !markers.some((marker) => d.fileExists(api.join(value, marker)))) {
     return { ok: false, reason: "no-harness-file" };
   }

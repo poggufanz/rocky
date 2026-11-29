@@ -172,11 +172,11 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   await setImmediate();
   const deskEvents = sent.filter(({ command }) => command === desk);
   assert.deepEqual(deskEvents.map(({ payload }) => payload.eventName).sort(),
-    ["PostToolUse", "PostToolUseFailure", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"]);
+    ["PostToolUse", "PostToolUseFailure", "PreToolUse", "SessionEnd", "SessionStart", "StopFailure", "UserPromptSubmit"]);
   assert.ok(deskEvents.every(({ argv, payload }) =>
     argv.join(" ") === "desk-hook opencode" && payload.session_id === "ses_V2" && payload.hook_event_name === payload.eventName));
   assert.equal(deskEvents.find(({ payload }) => payload.eventName === "PreToolUse")?.payload.tool_input, undefined);
-  assert.deepEqual(deskEvents.find(({ payload }) => payload.eventName === "PostToolUse")?.payload.tool_input, { file_path: "a.ts" });
+  assert.deepEqual(deskEvents.find(({ payload }) => payload.eventName === "PostToolUse")?.payload.tool_input, { file_path: join(directory, "a.ts") });
   assert.deepEqual(subscribedTypes, [
     "session.created", "session.execution.started", "session.execution.succeeded",
     "session.execution.failed", "session.execution.interrupted", "session.deleted",
@@ -212,7 +212,7 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   }
   await setImmediate();
   assert.deepEqual(sent[0]?.argv, [entry, "hook", "agent-event", "opencode"]);
-  assert.equal(sent[0]?.payload.filePath, "b.ts");
+  assert.equal(sent[0]?.payload.filePath, join(directory, "b.ts"));
   const signaled = sent.find(({ payload }) => payload.toolUseId === "call_sigterm")?.payload;
   assert.equal(signaled?.eventName, "PostToolUseFailure");
   assert.equal(signaled?.exitCode, undefined);

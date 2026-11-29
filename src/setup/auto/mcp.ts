@@ -24,6 +24,7 @@ import {
 } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
 import { antigravityMcpPaths, resolveAntigravityMcpPath } from "../harness-antigravity.js";
+import { hasPiMcpAdapter, piAgentDir, piMcpPath } from "../harness-pi.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
 import { resolveCursorMcpPath, toCursorEntry } from "../harness-cursor.js";
 import {
@@ -39,11 +40,11 @@ import {
   type RegistrationOwnership,
 } from "../registration.js";
 import { validateConfigLocation, validateDefaultParent, type DetectEnv } from "./detect.js";
-import type { McpHarnessId } from "./state.js";
+import type { AutoHarnessId } from "./state.js";
 import type { AutoState, AutoTargetReport } from "./types.js";
 
 export interface McpTarget {
-  harness: McpHarnessId;
+  harness: AutoHarnessId;
   path: string;
   format: "json" | "toml";
   legacy?: boolean;
@@ -86,7 +87,7 @@ function tomlStoredExposure(blockText: string): string | undefined {
   }
 }
 
-function jsonHarnessFor(harness: McpHarnessId): {
+function jsonHarnessFor(harness: AutoHarnessId): {
   containerKey: string;
   toEntry(registration: McpRegistration, existing?: unknown): Record<string, unknown>;
   fromEntry(entry: unknown): McpRegistration | undefined;
@@ -96,6 +97,7 @@ function jsonHarnessFor(harness: McpHarnessId): {
       return { containerKey: "mcpServers", toEntry: toClaudeEntry, fromEntry: entryToStoredRegistration };
     case "copilot-cli":
       return { containerKey: "mcpServers", toEntry: toCopilotEntry, fromEntry: entryToStoredRegistration };
+    case "pi":
     case "gemini-cli":
     case "antigravity":
       return { containerKey: "mcpServers", toEntry: toGeminiEntry, fromEntry: entryToStoredRegistration };
@@ -104,11 +106,12 @@ function jsonHarnessFor(harness: McpHarnessId): {
     case "opencode":
       return { containerKey: "mcp", toEntry: toOpencodeEntry, fromEntry: fromOpencodeEntry };
     case "codex":
-      throw new Error("codex does not use a JSON MCP config");
+    case "omp":
+      throw new Error("harness does not use a JSON MCP config");
   }
 }
 
-function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
+function defaultTargetPath(harness: Exclude<AutoHarnessId, "omp" | "pi">, d: DetectEnv): string {
   const input = { env: d.env, home: d.home, platform: d.platform, appData: d.appData };
   switch (harness) {
     case "claude-code":
@@ -129,7 +132,7 @@ function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
 }
 
 /** The environment value that relocates a default target, when one is set. */
-function envConfigLocation(harness: McpHarnessId, d: DetectEnv): string | undefined {
+function envConfigLocation(harness: AutoHarnessId, d: DetectEnv): string | undefined {
   if (harness === "cursor" || harness === "antigravity") return undefined;
   const value = harness === "claude-code"
     ? d.env.CLAUDE_CONFIG_DIR
@@ -156,7 +159,7 @@ function refusalOf(t: McpTarget, d: DetectEnv): string | undefined {
   return validateDefaultParent(dirname(t.path), d);
 }
 
-function locationTargetPath(harness: McpHarnessId, location: string): string {
+function locationTargetPath(harness: AutoHarnessId, location: string): string {
   if (harness === "codex") return join(location, "config.toml");
   if (harness === "copilot-cli") return join(location, COPILOT_MCP_CONFIG);
   if (harness === "cursor") return join(location, "mcp.json");
@@ -170,10 +173,12 @@ function locationTargetPath(harness: McpHarnessId, location: string): string {
  * Identical paths are reported once.
  */
 export function mcpTargets(
-  harness: McpHarnessId,
+  harness: AutoHarnessId,
   d: DetectEnv,
   locations: readonly string[],
+  removing = false,
 ): McpTarget[] {
+  if (harness === "omp") return [];
   const format = harness === "codex" ? "toml" as const : "json" as const;
   const targets: McpTarget[] = [];
   const seen = new Set<string>();
@@ -189,6 +194,13 @@ export function mcpTargets(
     if (refusal !== undefined) target.refusal = refusal;
     targets.push(target);
   };
+  if (harness === "pi") {
+    for (const location of [undefined, ...locations]) {
+      const path = piMcpPath(d, location);
+      if (removing || hasPiMcpAdapter(piAgentDir("pi", d, location))) push(path, { source: location });
+    }
+    return targets;
+  }
   push(defaultTargetPath(harness, d), { source: envConfigLocation(harness, d) });
   if (harness === "claude-code") {
     const configured = d.env.CLAUDE_CONFIG_DIR;
@@ -271,7 +283,7 @@ function readJsonTarget(t: McpTarget): JsonTarget {
 
 function entryOwnership(
   entry: unknown,
-  harness: McpHarnessId,
+  harness: AutoHarnessId,
   registration: McpRegistration,
   ownership: RegistrationOwnership,
 ): { owned: boolean; identical: boolean; stored?: McpRegistration } {

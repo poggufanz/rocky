@@ -11,13 +11,18 @@ const CURSOR_SVG: &[u8] = include_bytes!("../assets/icons/cursor.svg");
 const COPILOT_SVG: &[u8] = include_bytes!("../assets/icons/copilot.svg");
 const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../assets/icons/antigravity.svg");
 
-const ICON_PATHS: [&str; 6] = [
+const OPENCODE_SVG: &[u8] = include_bytes!("../assets/icons/opencode.svg");
+const PI_SVG: &[u8] = include_bytes!("../assets/icons/pi.svg");
+
+const ICON_PATHS: [&str; 8] = [
     "icons/claude.svg",
     "icons/codex.svg",
     "icons/gemini.svg",
     "icons/cursor.svg",
     "icons/copilot.svg",
     "icons/antigravity.svg",
+    "icons/opencode.svg",
+    "icons/pi.svg",
 ];
 
 /// Serves the SVG icons compiled into the desk binary.
@@ -32,6 +37,8 @@ impl AssetSource for DeskAssets {
             "icons/cursor.svg" => Some(Cow::Borrowed(CURSOR_SVG)),
             "icons/copilot.svg" => Some(Cow::Borrowed(COPILOT_SVG)),
             "icons/antigravity.svg" => Some(Cow::Borrowed(ANTIGRAVITY_SVG)),
+            "icons/opencode.svg" => Some(Cow::Borrowed(OPENCODE_SVG)),
+            "icons/pi.svg" => Some(Cow::Borrowed(PI_SVG)),
             _ => None,
         })
     }

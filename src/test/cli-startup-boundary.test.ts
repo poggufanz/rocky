@@ -185,7 +185,7 @@ test("hook tool-result keeps memory out of its static import closure", () => {
 
 test("CLI startup and the hook lanes load harness decoders lazily", () => {
   for (const path of ["index.js", "commands/agent-hook.js", "commands/tool-result-hook.js",
-    "commands/listen-event-hook.js", "commands/opencode-agent-hook.js", "listening/hook-ingress.js"]) {
+    "commands/listen-event-hook.js", "commands/plugin-agent-hook.js", "listening/hook-ingress.js"]) {
     const closure = staticClosure(join(compiledRoot, path));
     const decoders = [...closure.keys()].filter((file) => file.startsWith("harnesses/decoders/"));
     assert.deepEqual(decoders.map((file) => importChain(closure, file)), [], `${path} loads harness decoders eagerly`);
@@ -235,7 +235,7 @@ test("installed Cursor preToolUse allows the action when the hook module cannot 
 
 test("OpenCode hook lanes require explicit host consent and allowlist Listening arguments", (t) => {
   const root = installStartupClosure(t);
-  for (const path of ["commands/listen-event-hook.js", "commands/opencode-agent-hook.js", "harnesses/shared/field-extract.js"]) {
+  for (const path of ["commands/listen-event-hook.js", "commands/plugin-agent-hook.js", "harnesses/shared/field-extract.js"]) {
     for (const file of staticClosure(join(compiledRoot, path)).keys()) {
       mkdirSync(dirname(join(root, file)), { recursive: true });
       copyFileSync(join(compiledRoot, file), join(root, file));

@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import type { McpRegistration } from "../clients.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
 import { getHarnessDefinition } from "../harness-registry.js";
-import { AUTO_MCP_HARNESSES, detectHarnesses, hasAntigravityProfile, type DetectEnv } from "./detect.js";
+import { AUTO_HARNESSES, detectHarnesses, hasAntigravityProfile, type DetectEnv } from "./detect.js";
 import {
   AUTO_HOOK_ADAPTERS,
   type AutoHookAdapter,
@@ -43,7 +43,7 @@ import {
   type ConsentState,
   type ExpectedFile,
   type ExpectedRecord,
-  type McpHarnessId,
+  type AutoHarnessId,
 } from "./state.js";
 import type { AutoTargetReport } from "./types.js";
 
@@ -70,13 +70,13 @@ export interface AutoResult {
 }
 
 interface Scope {
-  harnesses: readonly McpHarnessId[];
-  hooks: readonly { harness: McpHarnessId; plan: ReturnType<AutoHookAdapter["plan"]> }[];
+  harnesses: readonly AutoHarnessId[];
+  hooks: readonly { harness: AutoHarnessId; plan: ReturnType<AutoHookAdapter["plan"]> }[];
   mcp: readonly McpTarget[];
   shell: boolean;
 }
 
-function locationsOf(record: ConsentRecord | undefined, harness: McpHarnessId): string[] {
+function locationsOf(record: ConsentRecord | undefined, harness: AutoHarnessId): string[] {
   return (record?.config_dirs[harness] ?? []).map((entry) => entry.location);
 }
 
@@ -85,21 +85,21 @@ function locationsOf(record: ConsentRecord | undefined, harness: McpHarnessId): 
  * appear. An initialized Antigravity CLI or IDE can use a separate profile
  * folder, so keep its missing MCP target visible in setup reports.
  */
-function readyMcpTargets(harness: McpHarnessId, d: DetectEnv, locations: readonly string[]) {
+function readyMcpTargets(harness: AutoHarnessId, d: DetectEnv, locations: readonly string[], removing = false) {
   // Codex MCP registration edits config.toml, which Desk auto-setup keeps read-only.
   if (harness === "codex") return [];
-  const targets = mcpTargets(harness, d, locations);
+  const targets = mcpTargets(harness, d, locations, removing);
   if (harness === "antigravity" && hasAntigravityProfile(d)) return targets;
   return targets.filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
 }
 
-export function harnessAllowsNewTargets(harness: McpHarnessId, record: ConsentRecord | undefined): boolean {
+export function harnessAllowsNewTargets(harness: AutoHarnessId, record: ConsentRecord | undefined): boolean {
   return !record?.harness_off.includes(harness) && (getHarnessDefinition(harness).matrix.rockyStatus === "verified"
     || record?.harness_on?.includes(harness) === true);
 }
 
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): Scope {
-  const harnesses: McpHarnessId[] = [];
+  const harnesses: AutoHarnessId[] = [];
   const mcp: McpTarget[] = [];
   const entrySnippet = JSON.stringify(ctx.registration.args[0]);
   for (const { id } of detectHarnesses(ctx.detect)) {
@@ -153,7 +153,7 @@ export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined):
 function refreshedConfigDirs(ctx: AutoContext, record: ConsentRecord): ConsentRecord["config_dirs"] {
   const now = ctx.now();
   const updated: ConsentRecord["config_dirs"] = {};
-  for (const harness of AUTO_MCP_HARNESSES) {
+  for (const harness of AUTO_HARNESSES) {
     const locations = record.config_dirs[harness];
     if (locations === undefined) continue;
     const kept: Array<{ location: string; last_seen: number }> = [];
@@ -274,8 +274,8 @@ export async function removeAll(ctx: AutoContext, record: ConsentRecord | undefi
     const removing = remove();
     if (removing !== undefined) await removing;
   }
-  for (const harness of AUTO_MCP_HARNESSES) {
-    for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))) {
+  for (const harness of AUTO_HARNESSES) {
+    for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness), true)) {
       const report = removeMcp(target, ctx.registration, run.expected.history[target.path] ?? []);
       reports.push(report);
       if (report.state !== "refused") touched.add(target.path);
@@ -297,7 +297,7 @@ export async function removeAll(ctx: AutoContext, record: ConsentRecord | undefi
 export async function removeHarness(
   ctx: AutoContext,
   record: ConsentRecord | undefined,
-  harness: McpHarnessId,
+  harness: AutoHarnessId,
 ): Promise<AutoTargetReport[]> {
   const run: HookRemovalState = { expected: readExpected(ctx.rockyHome), reports: [], touched: new Set() };
   const { reports, touched } = run;
@@ -305,7 +305,7 @@ export async function removeHarness(
   const removing = adapter?.prepareRemoval(ctx, locationsOf(record, harness), run, "harness")();
   if (removing !== undefined) await removing;
 
-  for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))) {
+  for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness), true)) {
     const report = removeMcp(target, ctx.registration, run.expected.history[target.path] ?? []);
     reports.push(report);
     if (report.state !== "refused") touched.add(target.path);

@@ -7,6 +7,8 @@ export async function loadHarnessDecoder(id: HarnessId): Promise<HarnessDecoder 
     case "codex": return (await import("./decoders/codex.js")).codexDecoder;
     case "dsh": return (await import("./decoders/dsh.js")).dshDecoder;
     case "gemini-cli": return (await import("./decoders/gemini-cli.js")).geminiCliDecoder;
+    case "pi": return (await import("./decoders/pi.js")).piDecoder;
+    case "omp": return (await import("./decoders/omp.js")).ompDecoder;
     case "opencode": return (await import("./decoders/opencode.js")).opencodeDecoder;
     case "antigravity": return (await import("./decoders/antigravity.js")).antigravityDecoder;
     case "cursor": return (await import("./decoders/cursor.js")).cursorDecoder;

@@ -2,8 +2,8 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { atomicWriteJson } from "../json-config.js";
 
-/** Setup hosts with an MCP adapter; the setup engine writes records for these only. */
-export type McpHarnessId = "claude-code" | "codex" | "opencode" | "gemini-cli" | "copilot-cli" | "cursor" | "antigravity";
+/** Hosts managed by automatic setup. */
+export type AutoHarnessId = "claude-code" | "codex" | "opencode" | "gemini-cli" | "copilot-cli" | "cursor" | "antigravity" | "pi" | "omp";
 
 export type ConsentState = "approved" | "later" | "removed";
 
@@ -17,10 +17,10 @@ export interface ConsentRecord {
   scope: 1;
   state: ConsentState;
   at: number;
-  harness_off: McpHarnessId[];
-  harness_on?: McpHarnessId[];
+  harness_off: AutoHarnessId[];
+  harness_on?: AutoHarnessId[];
   shell_hook: boolean;
-  config_dirs: Partial<Record<McpHarnessId, ConfigLocation[]>>;
+  config_dirs: Partial<Record<AutoHarnessId, ConfigLocation[]>>;
 }
 
 export interface ExpectedFile {
@@ -40,7 +40,7 @@ export interface ExpectedRecord {
 
 const HISTORY_CAP = 20;
 
-const MCP_HARNESS_IDS: Record<McpHarnessId, true> = {
+const AUTO_HARNESS_IDS: Record<AutoHarnessId, true> = {
   "claude-code": true,
   codex: true,
   opencode: true,
@@ -48,6 +48,8 @@ const MCP_HARNESS_IDS: Record<McpHarnessId, true> = {
   "copilot-cli": true,
   cursor: true,
   antigravity: true,
+  pi: true,
+  omp: true,
 };
 
 export function consentFile(rockyHome: string): string {
@@ -74,8 +76,8 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function isMcpHarnessId(value: unknown): value is McpHarnessId {
-  return typeof value === "string" && Object.hasOwn(MCP_HARNESS_IDS, value);
+function isAutoHarnessId(value: unknown): value is AutoHarnessId {
+  return typeof value === "string" && Object.hasOwn(AUTO_HARNESS_IDS, value);
 }
 
 /** Validates the on-disk shape; anything an older or broken writer left reads as absent. */
@@ -90,12 +92,12 @@ function parseConsent(raw: string): ConsentRecord | undefined {
   if (parsed.v !== 1 || parsed.scope !== 1) return undefined;
   if (parsed.state !== "approved" && parsed.state !== "later" && parsed.state !== "removed") return undefined;
   if (!isFiniteNumber(parsed.at) || typeof parsed.shell_hook !== "boolean") return undefined;
-  if (!Array.isArray(parsed.harness_off) || !parsed.harness_off.every(isMcpHarnessId)) return undefined;
+  if (!Array.isArray(parsed.harness_off) || !parsed.harness_off.every(isAutoHarnessId)) return undefined;
   if (parsed.harness_on !== undefined
-    && (!Array.isArray(parsed.harness_on) || !parsed.harness_on.every(isMcpHarnessId))) return undefined;
+    && (!Array.isArray(parsed.harness_on) || !parsed.harness_on.every(isAutoHarnessId))) return undefined;
   if (!isPlainObject(parsed.config_dirs)) return undefined;
   for (const [id, locations] of Object.entries(parsed.config_dirs)) {
-    if (!isMcpHarnessId(id) || !Array.isArray(locations)) return undefined;
+    if (!isAutoHarnessId(id) || !Array.isArray(locations)) return undefined;
     for (const location of locations) {
       if (!isPlainObject(location)) return undefined;
       if (typeof location.location !== "string" || !isFiniteNumber(location.last_seen)) return undefined;

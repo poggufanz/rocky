@@ -28,12 +28,14 @@ function isSameFile(before: BigIntStats, after: BigIntStats): boolean {
     && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
-function snapshot(path: string): Snapshot {
+function snapshot(path: string, maxBytes?: bigint): Snapshot {
   let descriptor: number | undefined;
   try {
     const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!before) return { status: "missing" };
-    if (!before.isFile() || before.nlink !== 1n) return { status: "changed" };
+    if (!before.isFile() || before.nlink !== 1n || (maxBytes !== undefined && before.size > maxBytes)) {
+      return { status: "changed" };
+    }
     descriptor = openSync(path, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
     if (!isSameFile(before, fstatSync(descriptor, { bigint: true }))) return { status: "changed" };
     const bytes = readFileSync(descriptor);
@@ -107,6 +109,14 @@ export function writeManagedPluginFile(
     status: "valid", bytes: prior.bytes, mode: Number(mode & 0o777n),
     identity: { dev: Number(dev), ino: Number(ino) },
   }, guard));
+}
+
+export function readPluginReceipt(path: string):
+  | { status: "present"; bytes: Buffer; digest: string } | { status: "missing" | "changed" } {
+  const current = snapshot(path, 16_384n);
+  return current.status === "valid"
+    ? { status: "present", bytes: current.bytes, digest: digestOf(current.bytes) }
+    : current;
 }
 
 export function inspectManagedPluginFile(path: string):

@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { CliUsageError, parseExactCommand, reportCliUsage } from "./commands/cli-args.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/package-info.js";
 import { ANTIGRAVITY_RESPONSES, isAntigravityHookEvent, type AntigravityHookEvent } from "./harnesses/antigravity-events.js";
+import { isPluginHarness, type PluginHarnessId } from "./harnesses/plugin-harness.js";
 import type { ListeningHookFields } from "./harnesses/types.js";
 import type { HarnessId } from "./setup/harness-registry.js";
 import { detail, flushHookSpeech, say } from "./ui/rocky.js";
@@ -151,7 +152,9 @@ usage:
   rocky setup --harness     open a checkbox picker (Up/Down, Space, Enter) for hosts.
   rocky setup --harness <id> [--harness <id>] [--yes]
                             configure only the named hosts: claude-code, codex,
-                            opencode, gemini-cli, copilot-cli, cursor, and antigravity have MCP adapters.
+                            opencode, gemini-cli, copilot-cli, cursor, and antigravity offer MCP.
+                            pi and omp install managed extensions. Pi offers MCP
+                            when pi-mcp-adapter is configured.
   rocky setup --harness generic
                             print MCP and AGENTS.md instructions for manual setup.
   rocky setup --mcp-exposure sanitized|raw
@@ -191,7 +194,7 @@ usage:
                             private fail-open agent hook endpoint; stdout is always {}.
   rocky hook agent-event gemini-cli
                             captures local hook evidence and may return AfterTool context.
-  rocky hook agent-event opencode
+  rocky hook agent-event opencode|pi|omp
                             captures local shell outcomes and consented Listening metadata.
   rocky hook agent-event cursor [beforeSubmitPrompt]
                             captures local hook evidence and allows prompt submission.
@@ -256,7 +259,7 @@ type HookRequest =
   | { kind: "antigravity-agent-event"; event: AntigravityHookEvent }
   | {
     kind: "agent-event";
-    adapter: "claude-code" | "codex" | "gemini-cli" | "opencode" | "generic";
+    adapter: "claude-code" | "codex" | "gemini-cli" | PluginHarnessId | "generic";
     argvPayload?: string;
     rationale?: string;
     explainCode?: string;
@@ -362,7 +365,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
     if (adapter === "antigravity" && flagArgs.length === 1 && isAntigravityHookEvent(flagArgs[0])) {
       return { kind: "antigravity-agent-event", event: flagArgs[0] };
     }
-    if ((adapter === "gemini-cli" || adapter === "opencode") && flagArgs.length === 0) {
+    if ((adapter === "gemini-cli" || isPluginHarness(adapter)) && flagArgs.length === 0) {
       return { kind: "agent-event", adapter };
     }
     if (adapter === "generic" || adapter === "claude-code") {
@@ -399,7 +402,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
       && rest[1] === "--surface" && typeof rest[2] === "string" && rest[2].length > 0 && rest.length === 3) {
       return { kind: "listen-event", harnessId, surface: rest[2] };
     }
-    if (harnessId === "opencode" && rest.length === 1) return { kind: "listen-event", harnessId, surface: "cli" };
+    if (isPluginHarness(harnessId) && rest.length === 1) return { kind: "listen-event", harnessId, surface: "cli" };
     throw new CliUsageError(
       "hook listen-event needs one harness id and one surface",
       "rocky hook listen-event <harnessId> --surface <cli|ide|local|profile>",
@@ -428,7 +431,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|opencode|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|opencode|pi|omp|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
   );
 }
 
@@ -617,16 +620,16 @@ function runGeminiAgentEvent(): Promise<number> {
   });
 }
 
-function runOpencodeAgentEvent(): Promise<number> {
+function runPluginAgentEvent(id: PluginHarnessId): Promise<number> {
   const started = performance.now();
   return runJsonStdinHook({
     fallback: "",
     load: async () => {
-      const { opencodeAgentHook } = await import("./commands/opencode-agent-hook.js");
+      const { pluginAgentHook } = await import("./commands/plugin-agent-hook.js");
       const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
       return {
         maxBytes: LISTEN_INGRESS_MAX_BYTES,
-        handle: (bytes) => opencodeAgentHook(bytes, started, listeningRecorder("opencode", bytes.byteLength, "cli")),
+        handle: (bytes) => pluginAgentHook(id, bytes, started, listeningRecorder(id, bytes.byteLength, "cli")),
       };
     },
     onReadError: "drop",
@@ -806,7 +809,7 @@ async function main(): Promise<number> {
             if (parsed.kind === "antigravity-agent-event") return runAntigravityAgentEvent(parsed.event);
             if (parsed.kind === "agent-event") {
               if (parsed.adapter === "gemini-cli") return runGeminiAgentEvent();
-              if (parsed.adapter === "opencode") return runOpencodeAgentEvent();
+              if (isPluginHarness(parsed.adapter)) return runPluginAgentEvent(parsed.adapter);
               const { agentEvent } = await import("./commands/agent-hook.js");
               return agentEvent(parsed.adapter, {
                 ...(parsed.argvPayload === undefined ? {} : { argvPayload: parsed.argvPayload }),
