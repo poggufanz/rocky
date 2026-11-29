@@ -263,13 +263,29 @@ impl Tracker {
         self.open_turn(main_key)
     }
 
-    /// Opens the main turn for a harness whose first observable event is a tool start.
-    pub(super) fn open_turn_at_first_tool(
+    pub(super) fn on_tool_started_turn_event(
         &mut self,
         ev: &HookEvent,
         recv_ms: u64,
         repo: &RepoInfo,
-    ) {
+    ) -> Vec<TrackerSignal> {
+        match ev.hook_event_name.as_str() {
+            "PreToolUse" => self.open_turn_at_first_tool(ev, recv_ms, repo),
+            "Stop" | "StopFailure" => {
+                // A tool-free turn can stop without ever opening a card turn.
+                if self
+                    .turn_for_event(&agent_key(ev), recv_ms, ev, false)
+                    .is_none_or(|(_, is_late)| is_late)
+                {
+                    return Vec::new();
+                }
+            }
+            _ => {}
+        }
+        self.on_event(ev, recv_ms, repo)
+    }
+
+    fn open_turn_at_first_tool(&mut self, ev: &HookEvent, recv_ms: u64, repo: &RepoInfo) {
         let key = agent_key(ev);
         if !key.agent_id.is_empty()
             || ev.tool_name.is_none()

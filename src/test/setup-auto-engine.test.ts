@@ -378,6 +378,8 @@ test("Antigravity migrates hooks to Desk in place and leaves conflicting workspa
   const narrowPath = ["rocky", "PreToolUse", 0];
   assert.equal(editJsoncPathsAtomicSync(path, [
     { path: [...narrowPath, "matcher"], value: "run_command" },
+    { path: [...narrowPath, "hooks", 0, "timeout"], value: 2 },
+    { path: [...narrowPath, "hooks", 0, "name"], value: "custom-audit" },
     { path: [...narrowPath, "hooks", 0], value: { command: "user-shell-audit" }, insert: true },
     { path: ["rocky", "PostToolUse", 0, "matcher"], value: undefined },
   ]).status, "written");
@@ -402,7 +404,7 @@ test("Antigravity migrates hooks to Desk in place and leaves conflicting workspa
   const hooks = JSON.parse(JSON.stringify(parsed.value.rocky));
   assert.deepEqual(hooks.PreToolUse, [
     { matcher: "run_command", hooks: [{ command: "user-shell-audit" }] },
-    { matcher: "*", hooks: [{ type: "command", command: `${desk} PreToolUse` }] },
+    { matcher: "*", hooks: [{ type: "command", command: `${desk} PreToolUse`, timeout: 2, name: "custom-audit" }] },
   ]);
   assert.deepEqual(hooks.PostToolUse, [{ hooks: [{ type: "command", command: `${desk} PostToolUse` }] }]);
   assert.ok(readFileSync(mcp, "utf8").includes("/* keep MCP */"));

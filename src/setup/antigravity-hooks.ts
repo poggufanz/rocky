@@ -17,7 +17,7 @@ export function antigravityCliHookCommand(node: string, entry: string): string {
   return rockyHookCommand("antigravity", node, entry);
 }
 
-function ownsHook(hook: unknown, deskBins: readonly string[]): boolean {
+function ownsHook(hook: unknown, deskBins: readonly string[]): hook is JsonObject {
   const entry = asFields(hook);
   const command = entry?.command;
   if (typeof command !== "string" || (entry?.type !== undefined && entry.type !== "command")) return false;
@@ -50,6 +50,7 @@ export function antigravityHookEdits(root: JsonObject, command: string | undefin
     const desired = command === undefined ? undefined : `${command} ${event}`;
     const grouped = event !== "Stop";
     let kept = false;
+    let narrowHandler: JsonObject | undefined;
     for (const [name, value] of Object.entries(root)) {
       const definition = asFields(value);
       const entries: unknown = definition?.[event];
@@ -63,8 +64,9 @@ export function antigravityHookEdits(root: JsonObject, command: string | undefin
           disabled ||= definition?.enabled === false;
           if (desired !== undefined && !kept && coversAllTools) {
             kept = true;
-            if (asFields(hook)?.command !== desired) edits.push({ path: [...hookPath, i, "command"], value: desired });
+            if (hook.command !== desired) edits.push({ path: [...hookPath, i, "command"], value: desired });
           } else {
+            if (!coversAllTools) narrowHandler ??= hook;
             edits.push({ path: [...hookPath, i], value: undefined });
           }
         }
@@ -85,7 +87,7 @@ export function antigravityHookEdits(root: JsonObject, command: string | undefin
     if (desired !== undefined && !kept) {
       const existing = rocky?.[event];
       const path = ["rocky", event];
-      const handler = { type: "command", command: desired };
+      const handler = { ...narrowHandler, type: "command", command: desired };
       const entry = grouped ? { matcher: "*", hooks: [handler] } : handler;
       if (existing === undefined) edits.push({ path, value: [entry], insert: true });
       else if (Array.isArray(existing)) edits.push({ path: [...path, existing.length], value: entry, insert: true });

@@ -563,10 +563,11 @@ impl Engine {
                 agent_id: ev.agent_id.clone().unwrap_or_default(),
             };
 
-            if out.implicit_turn_starts.contains(&index) {
-                self.tracker.open_turn_at_first_tool(ev, *recv_ms, &repo);
-            }
-            let signals = self.tracker.on_event(ev, *recv_ms, &repo);
+            let signals = if out.tool_started_turn_events.contains(&index) {
+                self.tracker.on_tool_started_turn_event(ev, *recv_ms, &repo)
+            } else {
+                self.tracker.on_event(ev, *recv_ms, &repo)
+            };
             if ev.hook_event_name == "SubagentStart" {
                 self.record_parent_for_subagent(&key);
             }
@@ -1548,6 +1549,27 @@ mod tests {
             prompt: false,
         };
         let session = "antigravity-session";
+        let write_event = |phase, recv_ms, payload: &serde_json::Value| {
+            let event = parse_hook_payload_for_with_event(
+                "antigravity",
+                &serde_json::to_vec(payload).unwrap(),
+                capture,
+                Some(phase),
+            )
+            .unwrap();
+            let record = SpoolRecord {
+                v: SPOOL_VERSION,
+                harness: "antigravity".into(),
+                recv_ms,
+                config_dir: None,
+                body: SpoolBody::Event { event },
+            };
+            fs::write(
+                spool.join(format!("{recv_ms:013}-1.json")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        };
         for (start, path, reason) in [
             (1_000, "first.ts", "model_stop"),
             (1_300, "second.ts", "error"),
@@ -1562,27 +1584,20 @@ mod tests {
                 ("PostToolUse", start + 100, &tool),
                 ("Stop", start + 200, &stop),
             ] {
-                let event = parse_hook_payload_for_with_event(
-                    "antigravity",
-                    &serde_json::to_vec(payload).unwrap(),
-                    capture,
-                    Some(phase),
-                )
-                .unwrap();
-                let record = SpoolRecord {
-                    v: SPOOL_VERSION,
-                    harness: "antigravity".into(),
-                    recv_ms,
-                    config_dir: None,
-                    body: SpoolBody::Event { event },
-                };
-                fs::write(
-                    spool.join(format!("{recv_ms:013}-1.json")),
-                    serde_json::to_vec(&record).unwrap(),
-                )
-                .unwrap();
+                write_event(phase, recv_ms, payload);
             }
         }
+        // Tool-free turns between the two edits still update the session timeline.
+        write_event(
+            "Stop",
+            1_250,
+            &json!({"conversationId": session, "terminationReason": "error"}),
+        );
+        write_event(
+            "Stop",
+            1_275,
+            &json!({"conversationId": session, "terminationReason": "model_stop"}),
+        );
         let mut repo_of = |_: &str| RepoInfo {
             root: Some(root.into()),
             main_root: Some(root.into()),
@@ -1600,8 +1615,26 @@ mod tests {
             agent_id: String::new(),
         };
         assert_eq!(state.get(&key).unwrap().status, Status::Failed);
-        let timeline = state.timeline(&key);
-        assert_eq!(timeline.last().unwrap().kind, TimelineKind::TurnFailed);
+        let stops = state
+            .timeline(&key)
+            .into_iter()
+            .filter_map(|entry| {
+                matches!(
+                    entry.kind,
+                    TimelineKind::TurnDone | TimelineKind::TurnFailed
+                )
+                .then_some((entry.ms, entry.kind))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stops,
+            [
+                (1_200, TimelineKind::TurnDone),
+                (1_250, TimelineKind::TurnFailed),
+                (1_275, TimelineKind::TurnDone),
+                (1_500, TimelineKind::TurnFailed),
+            ]
+        );
 
         let mut engine = Engine::new(home.path().to_path_buf(), 1).with_user_home(None);
         let flushes = engine.on_ingest(&out, &mut repo_of, 1_500);
