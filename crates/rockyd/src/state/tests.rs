@@ -179,6 +179,69 @@ fn cursor_stop_status_drives_daemon_terminal_state() {
 }
 
 #[test]
+fn native_copilot_tool_outcomes_stay_with_the_child_agent() {
+    use rocky_proto::hook::{Capture, parse_hook_payload_for_with_event};
+    use serde_json::{Value, json};
+
+    let capture = Capture {
+        tool_text: true,
+        prompt: false,
+    };
+    let parse = |raw: &Value, event| {
+        parse_hook_payload_for_with_event(
+            "copilot-cli",
+            &serde_json::to_vec(raw).unwrap(),
+            capture,
+            event,
+        )
+        .unwrap()
+    };
+    let mut st = StatusState::new();
+    let parent = main_key("s");
+    let child = key("s", "child");
+    let start =
+        json!({"sessionId":"s","timestamp":1768473000000_i64,"cwd":"C:/r","source":"startup"});
+    st.apply(&parse(&start, None), 1, &mut repo);
+    let child_start = json!({"sessionId":"s","timestamp":1768473000001_i64,"cwd":"C:/r","agentId":"child","agentType":"explore","agentName":"explore"});
+    st.apply(&parse(&child_start, Some("subagentStart")), 2, &mut repo);
+
+    let before = json!({"sessionId":"s","timestamp":1768473000002_i64,"cwd":"C:/r","agentId":"child","agentType":"explore","toolName":"bash","toolArgs":{"command":"node --version"}});
+    let child_tool = parse(&before, None);
+    assert_eq!(child_tool.agent_id.as_deref(), Some("child"));
+    assert_eq!(child_tool.agent_type.as_deref(), Some("explore"));
+    st.apply(&child_tool, 3, &mut repo);
+    assert_eq!(st.get(&child).unwrap().action.unwrap().tool_name, "Bash");
+    assert_eq!(st.get(&parent).unwrap().action, None);
+
+    let mut success = before.clone();
+    success["toolResult"] =
+        json!({"resultType":"success","textResultForLlm":"Exit code: 7\nerror: example"});
+    st.apply(&parse(&success, None), 4, &mut repo);
+    assert_eq!(st.get(&child).unwrap().failures, 0);
+    assert_eq!(st.get(&child).unwrap().action, None);
+
+    st.apply(&child_tool, 5, &mut repo);
+    let mut failed = before;
+    failed["error"] = json!("command timed out");
+    st.apply(&parse(&failed, None), 6, &mut repo);
+    assert_eq!(st.get(&child).unwrap().failures, 1);
+    assert_eq!(
+        st.get(&child).unwrap().agent_type.as_deref(),
+        Some("explore")
+    );
+    let outcomes: Vec<_> = st
+        .timeline(&child)
+        .into_iter()
+        .filter(|step| step.kind == TimelineKind::Tool)
+        .map(|step| step.outcome)
+        .collect();
+    assert_eq!(outcomes, vec![Some(Outcome::Ok), Some(Outcome::Failed)]);
+    assert_eq!(st.get(&parent).unwrap().failures, 0);
+    assert_eq!(st.get(&parent).unwrap().status, Idle);
+    assert_eq!(st.timeline(&parent).len(), 1);
+}
+
+#[test]
 fn prompt_then_pre_tool_is_working_with_action() {
     let mut st = StatusState::new();
     st.apply(&ev("SessionStart", "S1", None), 1, &mut repo);

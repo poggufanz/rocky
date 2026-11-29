@@ -94,6 +94,8 @@ pub enum DropReason {
 #[derive(Deserialize)]
 struct Raw<'a> {
     hook_event_name: Option<String>,
+    #[serde(skip)]
+    configured_event: Option<&'a str>,
     session_id: Option<String>,
     #[serde(default, deserialize_with = "string_or_ignored")]
     turn_id: Option<String>,
@@ -146,6 +148,20 @@ struct VendorFields<'a> {
     parent_agent_id: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+    #[serde(default, rename = "agentId", deserialize_with = "string_or_ignored")]
+    agent_id: Option<String>,
+    #[serde(default, rename = "agentType", deserialize_with = "string_or_ignored")]
+    agent_type: Option<String>,
+    #[serde(
+        default,
+        rename = "transcriptPath",
+        deserialize_with = "string_or_ignored"
+    )]
+    transcript_path: Option<String>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    source: Option<String>,
+    #[serde(default, rename = "stopReason", deserialize_with = "string_or_ignored")]
+    stop_reason: Option<String>,
     conversation_id: Option<String>,
     #[serde(alias = "taskId")]
     task_id: Option<String>,
@@ -305,10 +321,21 @@ pub fn parse_hook_payload_for(
     bytes: &[u8],
     capture: Capture,
 ) -> Result<HookEvent, DropReason> {
+    parse_hook_payload_for_with_event(harness, bytes, capture, None)
+}
+
+/// Uses the configured event name as a fallback for payloads without one.
+pub fn parse_hook_payload_for_with_event(
+    harness: &str,
+    bytes: &[u8],
+    capture: Capture,
+    configured_event: Option<&str>,
+) -> Result<HookEvent, DropReason> {
     if bytes.len() > STDIN_CAP {
         return Err(DropReason::Oversize);
     }
-    let raw: Raw<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
+    let mut raw: Raw<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
+    raw.configured_event = configured_event.filter(|event| !event.is_empty());
     match HarnessWireFamily::for_harness(harness) {
         HarnessWireFamily::ClaudeJson => parse_claude_family(harness, raw, capture),
         HarnessWireFamily::GeminiJson => parse_gemini_family(harness, raw, bytes, capture),
@@ -374,6 +401,8 @@ fn parse_flat_family(
         "postToolUseFailure" => "PostToolUseFailure",
         "stop" | "agentStop" | "AgentStop" | "TaskComplete" | "TaskCancel" | "agent_end" => "Stop",
         "agent_error" => "StopFailure",
+        "subagentStart" => "SubagentStart",
+        "subagentStop" => "SubagentStop",
         "interrupt" | "agent_abort" => "Interrupt",
         "sessionEnd" | "session_shutdown" => "SessionEnd",
         _ => name,
@@ -397,6 +426,27 @@ fn vendor_tool_input(input: &RawValue) -> Option<RawToolInput> {
     }
 }
 
+fn infer_copilot_event(raw: &Raw<'_>, vendor: &VendorFields<'_>) -> Option<&'static str> {
+    vendor.session_id.as_ref()?;
+    if vendor.tool_name.is_some() {
+        return Some(if raw.error.as_ref().is_some_and(Value::is_string) {
+            "PostToolUseFailure"
+        } else if vendor.tool_response.is_some() {
+            "PostToolUse"
+        } else {
+            "PreToolUse"
+        });
+    }
+    match (vendor.stop_reason.as_deref(), vendor.source.as_deref()) {
+        (Some("end_turn"), _) if vendor.agent_id.is_some() || raw.agent_id.is_some() => {
+            Some("SubagentStop")
+        }
+        (Some("end_turn"), _) => Some("Stop"),
+        (_, Some("startup" | "resume" | "new")) => Some("SessionStart"),
+        _ => None,
+    }
+}
+
 fn parse_vendor_family<'a>(
     harness: &str,
     mut raw: Raw<'a>,
@@ -410,19 +460,13 @@ fn parse_vendor_family<'a>(
         .as_deref()
         .or(vendor.event.as_deref())
         .or(vendor.cline_event.as_deref())
+        .or(raw.configured_event)
         .or_else(|| {
-            // Copilot's camelCase tool hooks identify their phase by result/error fields.
-            if harness != "copilot-cli" || vendor.session_id.is_none() || vendor.tool_name.is_none()
-            {
-                return None;
-            }
-            Some(if raw.error.as_ref().is_some_and(Value::is_string) {
-                "PostToolUseFailure"
-            } else if vendor.tool_response.is_some() {
-                "PostToolUse"
+            if harness == "copilot-cli" {
+                infer_copilot_event(&raw, &vendor)
             } else {
-                "PreToolUse"
-            })
+                None
+            }
         })
         .ok_or(DropReason::Parse)?;
     let cline_tool = match original_name {
@@ -442,6 +486,9 @@ fn parse_vendor_family<'a>(
         && raw.is_interrupt != Some(true)
         && harness == "cursor"
         && normalized == "PostToolUseFailure";
+    raw.agent_id = raw.agent_id.or(vendor.agent_id);
+    raw.agent_type = raw.agent_type.or(vendor.agent_type);
+    raw.transcript_path = raw.transcript_path.or(vendor.transcript_path);
     if matches!(harness, "cline" | "kilocode")
         && vendor.cline_event.is_some()
         && vendor.parent_agent_id.is_none()
@@ -502,7 +549,10 @@ fn project_hook(
     capture: Capture,
     dialect: Dialect,
 ) -> Result<HookEvent, DropReason> {
-    let name = raw.hook_event_name.ok_or(DropReason::Parse)?;
+    let name = raw
+        .hook_event_name
+        .or_else(|| raw.configured_event.map(str::to_owned))
+        .ok_or(DropReason::Parse)?;
     let session_id = raw.session_id.ok_or(DropReason::Parse)?;
     let codex = dialect == Dialect::Codex;
     let vendor = dialect == Dialect::Vendor;
@@ -776,7 +826,8 @@ mod tests {
     fn copilot_native_tool_hooks_infer_phase_only_when_unnamed() {
         let pre = json!({"sessionId":"s", "timestamp":1768473000000_i64, "cwd":"/repo", "toolName":"bash", "toolArgs":{"command":"node --version"}});
         let mut post = pre.clone();
-        post["toolResult"] = json!({"resultType":"success", "textResultForLlm":"v24"});
+        post["toolResult"] =
+            json!({"resultType":"success", "textResultForLlm":"Exit code: 7\nerror: example"});
         let mut failed = pre;
         failed["error"] = json!("command timed out");
         for (raw, expected) in [
@@ -790,11 +841,17 @@ mod tests {
                 json!({"hook_event_name":"PreToolUse", "session_id":"s", "tool_name":"Bash", "tool_input":{"command":"node --version"}}),
                 "PreToolUse",
             ),
+            (
+                json!({"hook_event_name":"PostToolUse", "session_id":"s", "tool_name":"Bash", "tool_result":{"result_type":"success","text_result_for_llm":"Exit code: 7\nerror: example"}}),
+                "PostToolUse",
+            ),
         ] {
-            assert_eq!(
-                parse("copilot-cli", raw, ALL_CAPTURE).hook_event_name,
-                expected
-            );
+            let event = parse("copilot-cli", raw, ALL_CAPTURE);
+            assert_eq!(event.hook_event_name, expected);
+            assert_eq!(event.exit_code, None);
+            if expected == "PostToolUse" {
+                assert_eq!(event.error_head, None);
+            }
         }
     }
 

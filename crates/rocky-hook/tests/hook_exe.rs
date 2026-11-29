@@ -102,6 +102,67 @@ fn generic_spools_wrap_lifecycle_events() {
 }
 
 #[test]
+fn copilot_spools_unnamed_lifecycle_events() {
+    let start = br#"{"sessionId":"s","timestamp":1768473000000,"cwd":"/repo","source":"startup"}"#;
+    let stop = br#"{"sessionId":"s","timestamp":1768473000001,"cwd":"/repo","transcriptPath":"/repo/transcript.jsonl","stopReason":"end_turn","stop_hook_active":false}"#;
+    let end = br#"{"sessionId":"s","timestamp":1768473000002,"cwd":"/repo","reason":"user_exit"}"#;
+    for (raw, configured, name, transcript) in [
+        (start.as_slice(), None, "SessionStart", None),
+        (
+            stop.as_slice(),
+            None,
+            "Stop",
+            Some("/repo/transcript.jsonl"),
+        ),
+        (start.as_slice(), Some("sessionStart"), "SessionStart", None),
+        (
+            stop.as_slice(),
+            Some("agentStop"),
+            "Stop",
+            Some("/repo/transcript.jsonl"),
+        ),
+        (end.as_slice(), Some("sessionEnd"), "SessionEnd", None),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut args = vec!["desk-hook", "copilot-cli"];
+        args.extend(configured);
+        assert_eq!(run(&args, raw, home.path()), (0, vec![], vec![]));
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let record = read_record(&files[0]);
+        assert_eq!(record.harness, "copilot-cli");
+        let hook = event(record);
+        assert_eq!(hook.hook_event_name, name);
+        assert_eq!(hook.session_id, "s");
+        assert_eq!(hook.cwd.as_deref(), Some("/repo"));
+        assert_eq!(hook.transcript_path.as_deref(), transcript);
+    }
+}
+
+#[test]
+fn configured_event_fills_missing_identity_without_overriding_stdin() {
+    for (raw, configured, name) in [
+        (
+            br#"{"sessionId":"s","source":"startup"}"#.as_slice(),
+            "agentStop",
+            "Stop",
+        ),
+        (
+            br#"{"sessionId":"s","hookEventName":"sessionStart"}"#.as_slice(),
+            "agentStop",
+            "SessionStart",
+        ),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let args = ["desk-hook", "copilot-cli", configured];
+        assert_eq!(run(&args, raw, home.path()), (0, vec![], vec![]));
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(event(read_record(&files[0])).hook_event_name, name);
+    }
+}
+
+#[test]
 fn generic_parse_and_spool_errors_are_silent() {
     let home = tempfile::tempdir().unwrap();
     assert_eq!(
@@ -186,9 +247,14 @@ fn unwritable_spool_still_exits_zero() {
 #[test]
 fn unknown_args_exit_zero_without_file() {
     let home = tempfile::tempdir().unwrap();
-    let (code, out, err) = run(&["foo"], EDIT_FIXTURE, home.path());
-    assert_eq!((code, out.len(), err.len()), (0, 0, 0));
-    assert!(spool_files(home.path()).is_empty());
+    for args in [
+        ["foo"].as_slice(),
+        ["desk-hook", "copilot-cli", "agentStop", "extra"].as_slice(),
+    ] {
+        let (code, out, err) = run(args, EDIT_FIXTURE, home.path());
+        assert_eq!((code, out.len(), err.len()), (0, 0, 0));
+        assert!(spool_files(home.path()).is_empty());
+    }
 }
 
 #[test]

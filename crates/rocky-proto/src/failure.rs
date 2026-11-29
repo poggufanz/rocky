@@ -76,6 +76,8 @@ struct VendorResult<'a> {
     stderr: Option<&'a RawValue>,
     #[serde(borrow)]
     error: Option<&'a RawValue>,
+    #[serde(borrow, alias = "resultType")]
+    result_type: Option<&'a RawValue>,
     #[serde(
         borrow,
         rename = "llmContent",
@@ -115,6 +117,10 @@ pub(crate) fn parse_vendor_command_result(
             .filter_map(|nested| serde_json::from_str::<VendorResult<'_>>(nested.get()).ok())
             .find_map(|nested| nested.exit_code.and_then(integer_code))
     });
+    // Copilot's successful result includes display text, which may be shell output.
+    if fields.result_type.and_then(json_string).as_deref() == Some("success") {
+        return (code, None);
+    }
     let text = if code.is_none() || keep_text {
         fields.text.and_then(json_string)
     } else {
