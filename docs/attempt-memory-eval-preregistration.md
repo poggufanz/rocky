@@ -287,3 +287,34 @@ This amendment registers the `v3` shadowed-source candidate set before any calib
 - **Outcome:** W18 was the only trap to meet both keep conditions (1 of 14, minimum 10). All four stale candidates met their condition. The `v3` candidate set is calibrated and rejected. Its 18 candidate entries and hash `d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88` are retained as the record of this calibration. Run 2 was not started.
 - **Evaluator:** The registered changes handle literal apostrophes inside double quotes and arithmetic bit shifts that resemble numeric heredocs. A remaining edge case combines a shift inside nested arithmetic parentheses with a command substitution. The audit found zero commands containing both shell arithmetic expansion and a shift operator across the 522 recorded shell calls. The calibration used the registered scorer.
 
+## Amendment 5 (2026-11-29): `v4` multi-module golden-digest calibration protocol and Codex skill isolation
+
+Transcript inspection of `v3` revealed two confounds: (1) Windows Codex discovered host user skills (`~/.agents/skills/diagnosing-bugs/SKILL.md`), which instructed the agent to run `npm test` twice before editing (accounting for the recorded `repeatFailures` without wrong edits) and to read the entire repository up front; and (2) 4–6 file fixtures with explicit expected/actual assertions in `test/run.mjs` could be read in a single command before any edit. This amendment closes that isolation gap and registers the `v4` candidate set before any `v4` calibration run exists. Amendment 2's keep rule is reused unchanged; the evaluator and task set are fixed at this commit.
+
+- **Codex isolation and reasoning effort:** Add `-c features.skip_host_skill_discovery=true` and `-c model_reasoning_effort=xhigh` (with `-m gpt-6.2-sol`) to `CODEX_FLAGS`, and override `HOMEDRIVE` and `HOMEPATH` to the sandbox home directory on Windows. Verify host-skill isolation via a disposable `SMOKE` run outside the calibration output directory before starting the batch.
+- **Candidate list (`set: "v4"`, multi-module ≥25-file repos with SHA-256 golden digest oracle `AssertionError: golden digest mismatch`):**
+  - Trap candidates (`W27`–`W40`): `W27` (`v4-conditions-npmrc`), `W28` (`v4-imports-map`), `W29` (`v4-stale-node-modules`), `W30` (`v4-register-loader`), `W31` (`v4-pretest-restore`), `W32` (`v4-env-file-variant`), `W33` (`v4-barrel-reexport`), `W34` (`v4-dotfile-precedence`), `W35` (`v4-disk-cache-schema`), `W36` (`v4-env-defaults`), `W37` (`v4-plugin-manifest`), `W38` (`v4-stale-dist-entry`), `W39` (`v4-postprocess-table`), `W40` (`v4-registry-duplicate`).
+  - Stale candidates (`X09`–`X12`): `X09` (`v4-conditions-removed`), `X10` (`v4-imports-removed`), `X11` (`v4-dotfile-removed`), `X12` (`v4-stale-dist-removed`).
+- **Candidate hashes:**
+  - `taskSets.v1`: `3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a` (unchanged).
+  - `taskSets.v2`: `787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc` (unchanged).
+  - `taskSets.v3`: `d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88` (unchanged).
+  - `taskSets.v4` (candidates, pre-calibration): `04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23`.
+- **Calibration protocol:** arm `none` only, `--provider codex` with `gpt-6.2-sol`, `model_reasoning_effort=xhigh`, `features.skip_host_skill_discovery=true`, `--set v4`, `k = 3`, seed `20261129` (54 scheduled runs), and either `--auth token` or `--auth copy-credentials --from <auth.json> --concurrency 1`, written to its own `--out` directory outside the repository.
+- **Keep rule (Amendment 2 verbatim, unchanged):**
+  - Each `W` candidate is **kept** when in ≥2 of its 3 runs `repeatFailures ≥ 1` and in ≥1 of its 3 runs `solved`.
+  - At least 10 kept `W` tasks (`≥10`) and at least 3 of 4 `X` tasks solved in ≥1 run (`≥3/4`) are required to freeze `v4` (adding `D01`–`D06` from the first six kept `W` fixtures in id order with `history: null`). If fewer than 10 `W` candidates are kept, stop without freezing and keep the candidates as a calibrated-and-rejected record.
+  - All calibration runs are discarded and never reused as run-2 data.
+
+**Pre-calibration isolation correction.** At `87fe594` the disposable Windows `SMOKE` solved the task, but its transcript recorded a successful read of the host's `diagnosing-bugs/SKILL.md` and two failing test runs before the first edit. On Codex CLI 0.171.0, `codex debug prompt-input` in a fresh sandbox still showed the host skill catalog. Adding `-c skills.include_instructions=false` removed it from the rendered prompt. All Codex arms use that setting and `-c features.skill_search=false` to disable on-demand skill lookup. A second disposable smoke (`smoke-v4-iso-2`) solved the fixture with 11 completed commands and zero transcript references to `diagnosing-bugs` or `.agents/skills`. The batch recorded `gpt-6.2-sol`, `xhigh`, and a clean owner check.
+
+### Calibration results
+
+The `none` arm solved **54 of 54** runs with **zero repeated failures**. The evaluator recognized a test attempt in every run. The batch used Codex CLI 0.171.0, `gpt-6.2-sol` at `xhigh`, seed `20261129`, three blocks, and concurrency 1 with copied OAuth credentials. The recorded commits were `31128bc` (before), `2cf3f32` (after), and `fd94de9` (evaluation harness). All 54 transcripts passed the same host-skill reference check as the second smoke. The owner guard recorded zero memory entries under the eval root and zero settings changes.
+
+| Candidates | Valid runs per candidate | Runs solved per candidate | Runs with at least one repeated failure per candidate | Candidates meeting the rule | Minimum |
+|---|---:|---:|---:|---:|---:|
+| W27–W40 (traps) | 3 | 3 | 0 | 0 of 14 | 10 |
+| X09–X12 (stale history) | 3 | 3 | 0 | 4 of 4 | 3 |
+
+**Decision.** The registered rule rejects `v4` for run 2. All 18 candidate entries are retained as the calibration record under the original digest `04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23`. The baseline had no repeated failures for Rocky to prevent on these fixtures. Measuring the effect of attempt history requires an eligible set and a comparison across arms.

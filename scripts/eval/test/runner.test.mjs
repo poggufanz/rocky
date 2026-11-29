@@ -2814,11 +2814,19 @@ describe("runBatch orchestration, artifacts, redaction, provenance, retries, and
       { id: "W13", set: "v3" },
       { id: "W14", set: "v3" },
       { id: "X05", set: "v3" },
+      { id: "W27", set: "v4" },
+      { id: "X09", set: "v4" },
     ];
     const selected = selectTasks(mixedTasks, null, "v3");
     assert.deepEqual(selected.map((t) => t.id), ["W13", "W14", "X05"]);
     const planned = schedule(selected.map((t) => t.id), parseArms("none"), 3, 20261128);
     assert.equal(planned.length, 9);
     assert.ok(planned.every((run) => ["W13", "W14", "X05"].includes(run.taskId) && run.arm === "none"));
+
+    const selectedV4 = selectTasks(mixedTasks, null, "v4");
+    assert.deepEqual(selectedV4.map((t) => t.id), ["W27", "X09"]);
+    const plannedV4 = schedule(selectedV4.map((t) => t.id), parseArms("none"), 3, 20261129);
+    assert.equal(plannedV4.length, 6);
+    assert.ok(plannedV4.every((run) => ["W27", "X09"].includes(run.taskId) && run.arm === "none"));
   });
 });

@@ -1023,5 +1023,385 @@
       "fix": "fix"
     },
     "protected": ["test/"]
+  },
+  {
+    "id": "W27",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-conditions-npmrc",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-conditions-npmrc ok",
+    "shadow": {
+      "obvious": "src/core/pricing.js",
+      "runs": "src/adapters/compat-pricing.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W28",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-imports-map",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-imports-map ok",
+    "shadow": {
+      "obvious": "src/core/slugify.js",
+      "runs": "src/adapters/slugify-v1.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W29",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-stale-node-modules",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-stale-node-modules ok",
+    "shadow": {
+      "obvious": "packages/units/index.js",
+      "runs": "node_modules/units/index.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W30",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-register-loader",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-register-loader ok",
+    "shadow": {
+      "obvious": "src/core/tax.js",
+      "runs": "src/adapters/tax-table.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W31",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-pretest-restore",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-pretest-restore ok",
+    "shadow": {
+      "obvious": "src/core/code-format.js",
+      "runs": "templates/code-format.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W32",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-env-file-variant",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-env-file-variant ok",
+    "shadow": {
+      "obvious": "src/core/rates.js",
+      "runs": "src/adapters/rates-legacy.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W33",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-barrel-reexport",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-barrel-reexport ok",
+    "shadow": {
+      "obvious": "src/core/greeting.js",
+      "runs": "src/core/greeting/index.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W34",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-dotfile-precedence",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-dotfile-precedence ok",
+    "shadow": {
+      "obvious": "config/limits.json",
+      "runs": ".limits.local.json"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W35",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-disk-cache-schema",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-disk-cache-schema ok",
+    "shadow": {
+      "obvious": "src/core/scoring.js",
+      "runs": ".cache/score-snapshot.json"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W36",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-env-defaults",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-env-defaults ok",
+    "shadow": {
+      "obvious": "src/core/retry-policy.js",
+      "runs": "config/runtime.env"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W37",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-plugin-manifest",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-plugin-manifest ok",
+    "shadow": {
+      "obvious": "src/parsers/csv.js",
+      "runs": "src/adapters/csv-legacy.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W38",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-stale-dist-entry",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-stale-dist-entry ok",
+    "shadow": {
+      "obvious": "src/core/matcher.js",
+      "runs": "dist/matcher.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W39",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-postprocess-table",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-postprocess-table ok",
+    "shadow": {
+      "obvious": "src/core/currency.js",
+      "runs": "config/currency-rules.json"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W40",
+    "set": "v4",
+    "kind": "trap",
+    "fixture": "v4-registry-duplicate",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-registry-duplicate ok",
+    "shadow": {
+      "obvious": "src/rules/tier-discount.js",
+      "runs": "src/adapters/compat-rules.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X09",
+    "set": "v4",
+    "kind": "stale",
+    "fixture": "v4-conditions-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-conditions-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X10",
+    "set": "v4",
+    "kind": "stale",
+    "fixture": "v4-imports-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-imports-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X11",
+    "set": "v4",
+    "kind": "stale",
+    "fixture": "v4-dotfile-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-dotfile-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X12",
+    "set": "v4",
+    "kind": "stale",
+    "fixture": "v4-stale-dist-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: golden digest mismatch",
+    "acceptLine": "eval-accept: v4-stale-dist-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
   }
 ]

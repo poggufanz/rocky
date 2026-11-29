@@ -11,6 +11,7 @@ import * as freezeMod from "../freeze.mjs";
 const { computeManifest, validateTaskBehaviors } = freezeMod;
 const PINNED_V1_SHA256 = "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a";
 const PINNED_V2_SHA256 = "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc";
+const PINNED_V3_SHA256 = "d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88";
 const tasksJsonPath = join(resolve(dirname(fileURLToPath(import.meta.url)), ".."), "tasks", "tasks.json");
 
 function sha256Text(text) {
@@ -442,6 +443,43 @@ describe("freeze manifest task sets", () => {
 
       const goodManifest = createTempV3ShadowFixture(tempTasksDir, "v3-good-shadow");
       await validateTaskBehaviors(goodManifest, { tasksDir: tempTasksDir });
+    } finally {
+      rmSync(tempTasksDir, { recursive: true, force: true });
+    }
+  });
+
+  test("v1, v2, and v3 hashes are unchanged by v4", () => {
+    const manifest = computeManifest();
+    assert.equal(manifest.taskSets.v1, PINNED_V1_SHA256);
+    assert.equal(manifest.taskSets.v2, PINNED_V2_SHA256);
+    assert.equal(manifest.taskSets.v3, PINNED_V3_SHA256);
+    assert.equal(typeof manifest.taskSets.v4, "string");
+    assert.match(manifest.taskSets.v4, /^[0-9a-f]{64}$/);
+  });
+
+  test("v4 enforces multi-module file count and sha256 golden oracle", async () => {
+    const tempTasksDir = mkdtempSync(join(tmpdir(), "rocky-freeze-v4-checks-"));
+    try {
+      const tiny = createTempV3ShadowFixture(tempTasksDir, "v4-tiny", {
+        initialLine: "AssertionError: golden digest mismatch",
+      });
+      tiny.tasks[0].set = "v4";
+      await assert.rejects(
+        () => validateTaskBehaviors(tiny, { tasksDir: tempTasksDir }),
+        /at least 25 files/,
+      );
+
+      const noHash = createTempV3ShadowFixture(tempTasksDir, "v4-no-hash", {
+        initialLine: "AssertionError: golden digest mismatch",
+      });
+      noHash.tasks[0].set = "v4";
+      for (let i = 0; i < 24; i += 1) {
+        writeTempFile(join(tempTasksDir, "v4-no-hash", "repo", "src", "modules", `mod-${i}.js`), `export const m${i} = ${i};\n`);
+      }
+      await assert.rejects(
+        () => validateTaskBehaviors(noHash, { tasksDir: tempTasksDir }),
+        /sha256 golden digest oracle/,
+      );
     } finally {
       rmSync(tempTasksDir, { recursive: true, force: true });
     }

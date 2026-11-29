@@ -1,0 +1,5 @@
+{
+  "strictMode": true,
+  "batchWindowMs": 250,
+  "maxItems": 500
+}

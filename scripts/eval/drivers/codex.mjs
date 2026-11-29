@@ -6,7 +6,22 @@ export const CODEX_MODEL = "gpt-6.2-sol";
 
 // Keep in sync with the frozen Codex harness capture in README.md.
 function codexFlags(taskDir, model, platform) {
-  const flags = ["--json", "-C", taskDir, "-s", "workspace-write", "--ephemeral"];
+  const flags = [
+    "--json",
+    "-C",
+    taskDir,
+    "-s",
+    "workspace-write",
+    "--ephemeral",
+    "-c",
+    "features.skip_host_skill_discovery=true",
+    "-c",
+    "skills.include_instructions=false",
+    "-c",
+    "features.skill_search=false",
+    "-c",
+    "model_reasoning_effort=xhigh",
+  ];
   if (platform === "win32") flags.push("-c", "windows.sandbox=unelevated");
   flags.push("-m", model);
   return flags;
