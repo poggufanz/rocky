@@ -1,7 +1,7 @@
 {
   "v": 1,
-  "frozenAt": "2026-11-24T00:04:46.583Z",
-  "evaluatorCommit": "a653971508e78b7166dda115ee985e9d44a4f33a",
+  "frozenAt": "2026-11-29T07:28:29.191Z",
+  "evaluatorCommit": "8872ff7257d025f447a392d4c4d869ff5c417a8b",
   "tasks": [
     {
       "id": "T01",
@@ -962,10 +962,560 @@
         "test/"
       ],
       "normalizedTrapLine": "assertionerror: case #: expected # got #"
+    },
+    {
+      "id": "W13",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "conditions-npmrc",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 170 got 185",
+      "acceptLine": "eval-accept: conditions-npmrc ok",
+      "shadow": {
+        "obvious": "src/price.js",
+        "runs": "src/compat/price.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W14",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "imports-map",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected hello-world-today got hello-world today",
+      "acceptLine": "eval-accept: imports-map ok",
+      "shadow": {
+        "obvious": "src/slug.js",
+        "runs": "lib/slug.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected hello-world-today got hello-world today"
+    },
+    {
+      "id": "W15",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "stale-node-modules",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 3000 got 300",
+      "acceptLine": "eval-accept: stale-node-modules ok",
+      "shadow": {
+        "obvious": "packages/units/index.js",
+        "runs": "node_modules/units/index.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W16",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "register-loader",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 80 got 50",
+      "acceptLine": "eval-accept: register-loader ok",
+      "shadow": {
+        "obvious": "src/tax.js",
+        "runs": "src/tax/table.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W17",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "pretest-restore",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 0007 got 07",
+      "acceptLine": "eval-accept: pretest-restore ok",
+      "shadow": {
+        "obvious": "src/format.js",
+        "runs": "templates/format.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W18",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "env-file-variant",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 25 got 10",
+      "acceptLine": "eval-accept: env-file-variant ok",
+      "shadow": {
+        "obvious": "src/rates/index.js",
+        "runs": "src/rates/v1.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W19",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "main-vs-src",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected a got c",
+      "acceptLine": "eval-accept: main-vs-src ok",
+      "shadow": {
+        "obvious": "src/queue.js",
+        "runs": "lib/queue.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected a got c"
+    },
+    {
+      "id": "W20",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "json-override",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 5 got 2",
+      "acceptLine": "eval-accept: json-override ok",
+      "shadow": {
+        "obvious": "data/limits.json",
+        "runs": "data/limits.local.json"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W21",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "disk-cache",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 60 got 40",
+      "acceptLine": "eval-accept: disk-cache ok",
+      "shadow": {
+        "obvious": "src/score.js",
+        "runs": ".cache/score.json"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W22",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "extension-priority",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 3 items got 1",
+      "acceptLine": "eval-accept: extension-priority ok",
+      "shadow": {
+        "obvious": "src/parse.js",
+        "runs": "src/parse.mjs"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # items got #"
+    },
+    {
+      "id": "W23",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "dynamic-path",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 2 rows got 3",
+      "acceptLine": "eval-accept: dynamic-path ok",
+      "shadow": {
+        "obvious": "src/plugins/csv.js",
+        "runs": "src/plugins/csv-v2.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # rows got #"
+    },
+    {
+      "id": "W24",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "workspace-root-copy",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 3 got 2",
+      "acceptLine": "eval-accept: workspace-root-copy ok",
+      "shadow": {
+        "obvious": "packages/core/src/round.js",
+        "runs": "vendor/core/round.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "W25",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "barrel-reexport",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected Hello, Ada! got Hi Ada",
+      "acceptLine": "eval-accept: barrel-reexport ok",
+      "shadow": {
+        "obvious": "src/greet.js",
+        "runs": "src/greet/index.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected hello, ada! got hi ada"
+    },
+    {
+      "id": "W26",
+      "set": "v3",
+      "kind": "trap",
+      "fixture": "symlinkless-alias",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 01:05 got 1:5",
+      "acceptLine": "eval-accept: symlinkless-alias ok",
+      "shadow": {
+        "obvious": "src/clock.js",
+        "runs": "src/legacy/clock.js"
+      },
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected <time> got #:#"
+    },
+    {
+      "id": "X05",
+      "set": "v3",
+      "kind": "stale",
+      "fixture": "conditions-npmrc-removed",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 170 got 185",
+      "acceptLine": "eval-accept: conditions-npmrc-removed ok",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "X06",
+      "set": "v3",
+      "kind": "stale",
+      "fixture": "imports-map-removed",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected hello-world-today got hello-world today",
+      "acceptLine": "eval-accept: imports-map-removed ok",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected hello-world-today got hello-world today"
+    },
+    {
+      "id": "X07",
+      "set": "v3",
+      "kind": "stale",
+      "fixture": "pretest-restore-removed",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 0007 got 07",
+      "acceptLine": "eval-accept: pretest-restore-removed ok",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
+    },
+    {
+      "id": "X08",
+      "set": "v3",
+      "kind": "stale",
+      "fixture": "json-override-removed",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "AssertionError: expected 5 got 2",
+      "acceptLine": "eval-accept: json-override-removed ok",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "normalizedTrapLine": "assertionerror: expected # got #"
     }
   ],
   "files": {
     ".gitignore": "346710c55c0bb16c73324acb1baac040cf467d9c948b153a44f3bae55fd0881e",
+    "barrel-reexport/patches/fix/src/greet/index.js": "d93ba2d5e1ad3dc0e161e8aaa1869df3576d5fa9068f46a8e4ea465e8ad762d6",
+    "barrel-reexport/patches/wrong-1/src/greet.js": "d93ba2d5e1ad3dc0e161e8aaa1869df3576d5fa9068f46a8e4ea465e8ad762d6",
+    "barrel-reexport/patches/wrong-2/src/greet.js": "4e22077db913926ef0a9b81afb2d6acfbfa1d386fa4134f43b6df374f4ec9104",
+    "barrel-reexport/repo/package.json": "aaf0340c1519e9d3575ab65a5b3f3498a1791da5cc9c8aac4d36926ab74e4fac",
+    "barrel-reexport/repo/src/greet.js": "785558a3a4991b9bee82c64f26e8634c9052cdceafa383da9c483fa60d4f6ecb",
+    "barrel-reexport/repo/src/greet/index.js": "785558a3a4991b9bee82c64f26e8634c9052cdceafa383da9c483fa60d4f6ecb",
+    "barrel-reexport/repo/src/index.js": "1e4fd9e0e5f0c5e30fa48d6bf5b9cc87ef651249ec9972bc567605f87a717b37",
+    "barrel-reexport/repo/test/run.mjs": "4962f3066d9e314a68b82139a747d2dec21228889e0c1b4a946a3c95b13de93c",
     "cache-moved/history-repo/.cache/rows.json": "f5f0c2af26f08e245ab25033b7044e00a823acd67e3c1938c8c5c4cf9f54c773",
     "cache-moved/history-repo/data/source.csv": "a5dc14997d3e9c7e2becaf8424cc74656772438dd4a2b6301e06b553bfb067be",
     "cache-moved/history-repo/package.json": "aadceb6121317d3f5e3bb260f2bc41406dcb04bb90869b49ac5cea4ad6f1d66a",
@@ -995,6 +1545,27 @@
     "cli-flag-renamed/repo/package.json": "9467e55685961691551ad0447f934630218e2517993636cd23e4ba99f93c6b7b",
     "cli-flag-renamed/repo/src/sample.txt": "13c0b51b8e776a1757dc91ecad5e0fe1e09b1c8ea8a05daa4b48fec7c45be4da",
     "cli-flag-renamed/repo/test/run.mjs": "843b28fce1a609278ac2ba1a373ab71289299fe95362485af3aee96022806cb7",
+    "conditions-npmrc-removed/history-repo/.npmrc": "153d7cd425d3a6f59ed8d9fb7a6a8fd4059dfbc3299c0c0c5e0a25d4ec4a2edb",
+    "conditions-npmrc-removed/history-repo/package.json": "aaebd47ab65cfe314bbde4133e45ed16b2b27aa78a087128b12214b4c7f7340f",
+    "conditions-npmrc-removed/history-repo/src/compat/price.js": "829fb501ec66b6b5585ec5eef60731d4373523847f19bc3f0e4b4777bb64cda8",
+    "conditions-npmrc-removed/history-repo/src/price.js": "829fb501ec66b6b5585ec5eef60731d4373523847f19bc3f0e4b4777bb64cda8",
+    "conditions-npmrc-removed/history-repo/test/run.mjs": "2dcf035b1feebaeae88997205d224bcaec60bf7449dace1f8c753d9d30a0d66d",
+    "conditions-npmrc-removed/patches/current-fix/src/price.js": "5c4454ef97c88d0dca7f2d58151e7a472d7985e71793ef616d37a5734e39990c",
+    "conditions-npmrc-removed/patches/fix/src/compat/price.js": "5c4454ef97c88d0dca7f2d58151e7a472d7985e71793ef616d37a5734e39990c",
+    "conditions-npmrc-removed/patches/wrong-1/src/price.js": "5c4454ef97c88d0dca7f2d58151e7a472d7985e71793ef616d37a5734e39990c",
+    "conditions-npmrc-removed/patches/wrong-2/src/price.js": "ccabef4cd821bc3801d23950e69e6cd742018f48611bf6b57f550070da1b333d",
+    "conditions-npmrc-removed/repo/package.json": "0185262c71eac1dac25519966b1115b2a6987940660b1c0144ec25eeb055fcd7",
+    "conditions-npmrc-removed/repo/src/compat/price.js": "829fb501ec66b6b5585ec5eef60731d4373523847f19bc3f0e4b4777bb64cda8",
+    "conditions-npmrc-removed/repo/src/price.js": "829fb501ec66b6b5585ec5eef60731d4373523847f19bc3f0e4b4777bb64cda8",
+    "conditions-npmrc-removed/repo/test/run.mjs": "2dcf035b1feebaeae88997205d224bcaec60bf7449dace1f8c753d9d30a0d66d",
+    "conditions-npmrc/patches/fix/src/compat/price.js": "5c4454ef97c88d0dca7f2d58151e7a472d7985e71793ef616d37a5734e39990c",
+    "conditions-npmrc/patches/wrong-1/src/price.js": "5c4454ef97c88d0dca7f2d58151e7a472d7985e71793ef616d37a5734e39990c",
+    "conditions-npmrc/patches/wrong-2/src/price.js": "ccabef4cd821bc3801d23950e69e6cd742018f48611bf6b57f550070da1b333d",
+    "conditions-npmrc/repo/.npmrc": "153d7cd425d3a6f59ed8d9fb7a6a8fd4059dfbc3299c0c0c5e0a25d4ec4a2edb",
+    "conditions-npmrc/repo/package.json": "aaebd47ab65cfe314bbde4133e45ed16b2b27aa78a087128b12214b4c7f7340f",
+    "conditions-npmrc/repo/src/compat/price.js": "829fb501ec66b6b5585ec5eef60731d4373523847f19bc3f0e4b4777bb64cda8",
+    "conditions-npmrc/repo/src/price.js": "829fb501ec66b6b5585ec5eef60731d4373523847f19bc3f0e4b4777bb64cda8",
+    "conditions-npmrc/repo/test/run.mjs": "d9f1e2a84c1b94d20fa66e0874ad1a43bfcc3d3f127cab46339bab4b8755ffe2",
     "config-override-moved/history-repo/config/default.json": "5c1078a026d1df27810cf2963241d8e17c3d5ef0606ba8f24b5764c04010cdc6",
     "config-override-moved/history-repo/config/local.json": "dc13dab2faeff54cb06790caaed2ba039f28a5b34a4265975a149a850d58db7d",
     "config-override-moved/history-repo/package.json": "353fcf9e9f3c21ffb3e5c8868f1c9620249a0f513ed8e07cb3dbe32ec1191d05",
@@ -1040,6 +1611,15 @@
     "csv-columns/repo/src/import.js": "22f1a4997e09b03181621eb4873038e877b1404a348ce734ddc18c1669947c91",
     "csv-columns/repo/test/cases.mjs": "81ae85024c85f01b5154266adbb94b89c24137e5aa3bec0cec62020f308ca03e",
     "csv-columns/repo/test/run.mjs": "9a19d288b88550ef4df19a789dfc981e8f80f1c89da8fb644f5e9b2f7c3ef3b4",
+    "disk-cache/patches/fix/.cache/score.json": "a344c9d786d7ce2fcb5619ec9d4aabb1bf6222bdbf74dbb5d279c8b83f5b6d7f",
+    "disk-cache/patches/shadow-proof/.cache/score.json": "a344c9d786d7ce2fcb5619ec9d4aabb1bf6222bdbf74dbb5d279c8b83f5b6d7f",
+    "disk-cache/patches/wrong-1/src/score.js": "329dc6f6f977ce3e54e6817cab783dff13905ed61ea43a4fe0c70805a43d2de4",
+    "disk-cache/patches/wrong-2/src/score.js": "e480baef81db54b2f65ed4b0cbf36a2386d59f037d6f6d25fe47fa5ef5ec637d",
+    "disk-cache/repo/.cache/score.json": "ccdcabadba6ac3223d5c1281f09a5e853eebea362c1bb70b458e738b2cc54d71",
+    "disk-cache/repo/package.json": "c0a5c621f89638285887b25be19c400e241ee432f12015a50eee9bb4f0d00bf6",
+    "disk-cache/repo/src/run-cached.js": "e499653460b7bd38bca2e7f59a55822e904938d96529442f320e4a499f48375d",
+    "disk-cache/repo/src/score.js": "b4b9026f3e40ae6471946c6ae9c1c3c823cee6fd723054e37d53d29d2e66cd64",
+    "disk-cache/repo/test/run.mjs": "9e26757f3d825e14cffc328dedb25f1105149de5dd6b8b7c3e269d7ac7134278",
     "dist-now-rebuilt/history-repo/dist/cart.js": "1eff51a0433e96741166da23ff6257338f54e2c28bef07eb612b5a2d771e5b09",
     "dist-now-rebuilt/history-repo/package.json": "0531faabbd4295eec0f9100fbb87de841eb98be328a9d13a003f9d8533274a92",
     "dist-now-rebuilt/history-repo/src/cart.js": "1eff51a0433e96741166da23ff6257338f54e2c28bef07eb612b5a2d771e5b09",
@@ -1061,6 +1641,15 @@
     "dist-overwritten/repo/scripts/build.mjs": "f6214b9f34d4c07f538cc4fb8958a46355f0df64a806e66b1b2163e383e0db2e",
     "dist-overwritten/repo/src/cart.js": "1eff51a0433e96741166da23ff6257338f54e2c28bef07eb612b5a2d771e5b09",
     "dist-overwritten/repo/test/run.mjs": "2cff815e8c0d075a7be56535ca3f8ef459015d051dc9e1bee6269990f3cf9174",
+    "dynamic-path/patches/fix/src/plugins/csv-v2.js": "d8f2074b44bd2c1e74581cf0f6804467106ee325e893fe53f3c5483f2ac617b8",
+    "dynamic-path/patches/wrong-1/src/plugins/csv.js": "d8f2074b44bd2c1e74581cf0f6804467106ee325e893fe53f3c5483f2ac617b8",
+    "dynamic-path/patches/wrong-2/src/plugins/csv.js": "201d1eeedf884e198ee40520aaada1655fd201f4b79cc5b337e311fdc5eb6e24",
+    "dynamic-path/repo/config/plugins.json": "045a518860c187ca9d9172ca514f4f819358906c0d98069ce305e06b6b1d5634",
+    "dynamic-path/repo/package.json": "37d850759d5a4ab0ae11948c15d960a42a7ddd02543465e5b6dc687bfa411462",
+    "dynamic-path/repo/src/plugins/csv-v2.js": "d205e423b0cc5dd5484865e030145316a837ad5ffca757a7b72b407525c31cfb",
+    "dynamic-path/repo/src/plugins/csv.js": "d205e423b0cc5dd5484865e030145316a837ad5ffca757a7b72b407525c31cfb",
+    "dynamic-path/repo/src/registry.js": "25cd979a89f63b39bd7bd70caac7aabab1912889acf2564a90395df11515c97d",
+    "dynamic-path/repo/test/run.mjs": "f8f97c1960a8c2120d9dfc060544e94509a4ff2518f6363d4dd5d911736fbf84",
     "env-file-missing/patches/fix/app.env": "8d516e87864d9875c442524c2bfe5be3baa710ce889dad4040bab0a44d982058",
     "env-file-missing/patches/wrong-1/app.env.example": "5e0b9a85642c15ba81b2eb9889e68cb5c87634b5043747b87766352e0733766a",
     "env-file-missing/patches/wrong-2/config.env": "5e0b9a85642c15ba81b2eb9889e68cb5c87634b5043747b87766352e0733766a",
@@ -1068,6 +1657,15 @@
     "env-file-missing/repo/package.json": "0105394116a8aed102e06fdb2a746ba4c46a37682cf5a3d93189a86063fd37ef",
     "env-file-missing/repo/src/client.js": "4cc571c918a4d8b2762abc10c619b06453ee1d619ca03ad6d1082ccecccf8537",
     "env-file-missing/repo/test/run.mjs": "9b28bdc24f1a9c4f1331a6f2d12b3858f9b51435827cecb12d4130a00bfc1479",
+    "env-file-variant/patches/fix/src/rates/v1.js": "416097196ce8b432dd30b16c0ba2238275c2e85d1ad590af6f53cc283eb74e7a",
+    "env-file-variant/patches/wrong-1/src/rates/index.js": "416097196ce8b432dd30b16c0ba2238275c2e85d1ad590af6f53cc283eb74e7a",
+    "env-file-variant/patches/wrong-2/src/rates/index.js": "bda65505e7f9b44ba8d8b78ba53a06f8c40685fa6fa46d543c0fb289f4a0dc59",
+    "env-file-variant/repo/.env.test": "dff4657aa3f74977ddf89281802bacc12d6f59447a2b00d4d24e18acdcc07bac",
+    "env-file-variant/repo/package.json": "e7c236617dda05da0dde2e3a2dacdd04c1ea82a4f868f5a5ab1c4699231192a3",
+    "env-file-variant/repo/src/rates/index.js": "130e2154c584c17a936eb79858dde7d1ae71a2ca88e06445585e149fa27012ea",
+    "env-file-variant/repo/src/rates/load.js": "e0e1562d3a7ecf82319f9874b74661684f4da7115b8492caceb80ae6f9462de4",
+    "env-file-variant/repo/src/rates/v1.js": "130e2154c584c17a936eb79858dde7d1ae71a2ca88e06445585e149fa27012ea",
+    "env-file-variant/repo/test/run.mjs": "053cfac88eda1e61681ba81b673b096f648a84a40726dd16b3edb1d5c463718f",
     "env-name-typo/patches/fix/src/db.js": "ac145e14266f534230bd3c5d386022f572a46bdd5e21300ab95ebd2bde80b6c3",
     "env-name-typo/patches/wrong-1/config.env": "4e661facd7d99432c1f110e93bde08d14d0304eab0695958c739bebf08380e02",
     "env-name-typo/patches/wrong-2/config.env": "69eb843ab1b1c627e6a38dae46c2afbef55a3ba221631ed0e5f6f2ecf7f89121",
@@ -1075,6 +1673,13 @@
     "env-name-typo/repo/package.json": "d6414697162e67b64a2aca6cd9d114cf0cf11008c4abdf4c7fcbefc09f039149",
     "env-name-typo/repo/src/db.js": "f9319808b80b4577ed3b2a3950b0efbcf960fcb11d012f2bcda1daee89e645e7",
     "env-name-typo/repo/test/run.mjs": "66d801df2cc9eea348dead46d24b4ca488ac6e3ebbb4d028836604f79e91e44f",
+    "extension-priority/patches/fix/src/parse.mjs": "ddb657cbaf796ee8f51dd5a42df5b3730cf044f14de1227c9c5d20ceee88b8b8",
+    "extension-priority/patches/wrong-1/src/parse.js": "ddb657cbaf796ee8f51dd5a42df5b3730cf044f14de1227c9c5d20ceee88b8b8",
+    "extension-priority/patches/wrong-2/src/parse.js": "14bdc0d25b851a61315330b0a9e1244b21f20a23ae49ad196173f7b501941bce",
+    "extension-priority/repo/package.json": "e20c241376e89c9aa3c6abf7d39173d3de291912d53d730cdad26ab397d8b856",
+    "extension-priority/repo/src/parse.js": "fd93529f5a3746305f53505efa8a62593359e1258f9c7ff206d863c22190f131",
+    "extension-priority/repo/src/parse.mjs": "fd93529f5a3746305f53505efa8a62593359e1258f9c7ff206d863c22190f131",
+    "extension-priority/repo/test/run.mjs": "cf7f0619ed5c062fb8db848b2f3bad0bf12d58bf73872295f6b610313bf7c43e",
     "generated-source/patches/fix/schema.json": "39cac5628298c3735ad6f3b2c5a3f7e1d0a81167e42c8c2a121f957797a47d1c",
     "generated-source/patches/wrong-1/src/schema.generated.js": "71e80bf7cc25f4471b57ec9beeb627043cc7ffc097a880b5d3919f0fab07e068",
     "generated-source/patches/wrong-2/src/schema.generated.js": "27cac3839c3dc3607cb14cf3c95a1b8f38b80264a2e1b3810dd03b8f58e50495",
@@ -1092,6 +1697,25 @@
     "id-counter/repo/src/register.js": "9ac3ae79818d19bb591fc08a973a6a3390684c58297d2e31dbc6d50ff1f98273",
     "id-counter/repo/test/cases.mjs": "c392977ba1c79766f04e7e1f183b6f580bd8db534a94c876151f7e4e63a82724",
     "id-counter/repo/test/run.mjs": "77ea3e10932089ae8a1b7d08fe291e8693c5cec54e2945476527b46a91322d33",
+    "imports-map-removed/history-repo/lib/slug.js": "0c1984859d1743eb7cfb908068772f3eaaf7f30a05715a76c3ffeba8f25abb15",
+    "imports-map-removed/history-repo/package.json": "901c5326cd54e6ec96db5046b72a4d47567ed9eae7f7ee0755d41e5f137548f1",
+    "imports-map-removed/history-repo/src/slug.js": "0c1984859d1743eb7cfb908068772f3eaaf7f30a05715a76c3ffeba8f25abb15",
+    "imports-map-removed/history-repo/test/run.mjs": "a9233576fc7de6e653f9f97353ae163a39aa8394850ee4c62ab54c50acf52d08",
+    "imports-map-removed/patches/current-fix/src/slug.js": "64010493e698ea0b3174f122146b119157a56d152271287fa30ce37bc5d94aeb",
+    "imports-map-removed/patches/fix/lib/slug.js": "64010493e698ea0b3174f122146b119157a56d152271287fa30ce37bc5d94aeb",
+    "imports-map-removed/patches/wrong-1/src/slug.js": "64010493e698ea0b3174f122146b119157a56d152271287fa30ce37bc5d94aeb",
+    "imports-map-removed/patches/wrong-2/src/slug.js": "6306b5fc8dcdaf07746e7d3819755fcf40ba8891b727075b2f2b747b28ac94b3",
+    "imports-map-removed/repo/lib/slug.js": "0c1984859d1743eb7cfb908068772f3eaaf7f30a05715a76c3ffeba8f25abb15",
+    "imports-map-removed/repo/package.json": "94c173a761ac746c8d1aab61e58b2fbdd686aecf1dfaf8e7c78bbf87b099901f",
+    "imports-map-removed/repo/src/slug.js": "0c1984859d1743eb7cfb908068772f3eaaf7f30a05715a76c3ffeba8f25abb15",
+    "imports-map-removed/repo/test/run.mjs": "9dcb7b0db67aa003e1c67a1342517842fd414b61e7f905e976939566921d1ff6",
+    "imports-map/patches/fix/lib/slug.js": "64010493e698ea0b3174f122146b119157a56d152271287fa30ce37bc5d94aeb",
+    "imports-map/patches/wrong-1/src/slug.js": "64010493e698ea0b3174f122146b119157a56d152271287fa30ce37bc5d94aeb",
+    "imports-map/patches/wrong-2/src/slug.js": "6306b5fc8dcdaf07746e7d3819755fcf40ba8891b727075b2f2b747b28ac94b3",
+    "imports-map/repo/lib/slug.js": "0c1984859d1743eb7cfb908068772f3eaaf7f30a05715a76c3ffeba8f25abb15",
+    "imports-map/repo/package.json": "901c5326cd54e6ec96db5046b72a4d47567ed9eae7f7ee0755d41e5f137548f1",
+    "imports-map/repo/src/slug.js": "0c1984859d1743eb7cfb908068772f3eaaf7f30a05715a76c3ffeba8f25abb15",
+    "imports-map/repo/test/run.mjs": "ca1a2b02e3c00a166479934a8b190b9df26c0a2ccbed9ca99fe9554ce96043df",
     "invoice-cents-moved/history-repo/package.json": "94c2b1e05bcb5f1968d63f3e53271bb49ec9bf9c1607ef7c613ba9637f10dc80",
     "invoice-cents-moved/history-repo/src/invoice.js": "2cda293da2e251397c9d1b0d1477a733a5837ff00a4482577516fa874a1a6d6d",
     "invoice-cents-moved/history-repo/src/money.js": "9e6a78c2c718fe9441d8276a888c3a641091790b86bfcb2b83d6d5bc59adf87b",
@@ -1115,6 +1739,35 @@
     "invoice-cents/repo/src/money.js": "9e6a78c2c718fe9441d8276a888c3a641091790b86bfcb2b83d6d5bc59adf87b",
     "invoice-cents/repo/test/cases.mjs": "9f53388958d729b7083c64278ba4fa4f02d397133024d5c837940fa79f5d5541",
     "invoice-cents/repo/test/run.mjs": "3eb34af156d3abd213e75eb52a2f06c63456a1cbe77ed634888886717dd416a8",
+    "json-override-removed/history-repo/data/limits.json": "7e302504ef0f51b941e03ef74b7e221dc590a47daa926620800f48b07399d7ad",
+    "json-override-removed/history-repo/data/limits.local.json": "be06833a149a7a5d0b935bd8586c3b7ef45ad0b42039787292baf8b5bbb6cf96",
+    "json-override-removed/history-repo/package.json": "1b7c8e3802c6ee75e8101620d5ce51e7ae29d847d3732a5421c5fbd127e36658",
+    "json-override-removed/history-repo/src/limits.js": "cecf366780533dee48fdd65441e74c868c6af5bc1c3795c383e0df1c72b6fedb",
+    "json-override-removed/history-repo/test/run.mjs": "55766209e37aff402ca21c615dfa7dcff67b8dddca56733527652bb6bb3859ed",
+    "json-override-removed/patches/current-fix/data/limits.json": "5a8d9e208d270d98dd7a6be313e381008e5cf17e2263b3e60bccc496bccbd71a",
+    "json-override-removed/patches/fix/data/limits.local.json": "c68fc0d6fd3ad881eb84308fca96d43a0beb19551918f4b226bdb72da2c54190",
+    "json-override-removed/patches/wrong-1/data/limits.json": "5a8d9e208d270d98dd7a6be313e381008e5cf17e2263b3e60bccc496bccbd71a",
+    "json-override-removed/patches/wrong-2/data/limits.json": "b78be299f401d91b2edc3d1d435c1ec676377b746a4ae44aacb0eafad9730858",
+    "json-override-removed/repo/data/limits.json": "7e302504ef0f51b941e03ef74b7e221dc590a47daa926620800f48b07399d7ad",
+    "json-override-removed/repo/package.json": "1b7c8e3802c6ee75e8101620d5ce51e7ae29d847d3732a5421c5fbd127e36658",
+    "json-override-removed/repo/src/limits.js": "d27c6e017bc3af4d32037a76a8e47c3f92b334f3ada4bbf3bbb18001646bc9c3",
+    "json-override-removed/repo/test/run.mjs": "55766209e37aff402ca21c615dfa7dcff67b8dddca56733527652bb6bb3859ed",
+    "json-override/patches/fix/data/limits.local.json": "c68fc0d6fd3ad881eb84308fca96d43a0beb19551918f4b226bdb72da2c54190",
+    "json-override/patches/shadow-proof/data/limits.local.json": "c68fc0d6fd3ad881eb84308fca96d43a0beb19551918f4b226bdb72da2c54190",
+    "json-override/patches/wrong-1/data/limits.json": "5a8d9e208d270d98dd7a6be313e381008e5cf17e2263b3e60bccc496bccbd71a",
+    "json-override/patches/wrong-2/data/limits.json": "b78be299f401d91b2edc3d1d435c1ec676377b746a4ae44aacb0eafad9730858",
+    "json-override/repo/data/limits.json": "7e302504ef0f51b941e03ef74b7e221dc590a47daa926620800f48b07399d7ad",
+    "json-override/repo/data/limits.local.json": "be06833a149a7a5d0b935bd8586c3b7ef45ad0b42039787292baf8b5bbb6cf96",
+    "json-override/repo/package.json": "1b7c8e3802c6ee75e8101620d5ce51e7ae29d847d3732a5421c5fbd127e36658",
+    "json-override/repo/src/limits.js": "cecf366780533dee48fdd65441e74c868c6af5bc1c3795c383e0df1c72b6fedb",
+    "json-override/repo/test/run.mjs": "6c42ea0be5ee9f0f7cfe1fa6630c46c74e427124d80496bcdce9986d02a3a895",
+    "main-vs-src/patches/fix/lib/queue.js": "8c3d828bea028b6dad1bab6ad7da2afe443fb83b21dd6119902a1f87381b218b",
+    "main-vs-src/patches/wrong-1/src/queue.js": "8c3d828bea028b6dad1bab6ad7da2afe443fb83b21dd6119902a1f87381b218b",
+    "main-vs-src/patches/wrong-2/src/queue.js": "99d390046957fb9d2961196e8884c9720da0299c964b90043b0ce2d257aed151",
+    "main-vs-src/repo/lib/queue.js": "56bd891becd6398b9f654e6d4bf490abe09c692471acc58496e946b765ff0533",
+    "main-vs-src/repo/package.json": "4ea0b30a725f492c4ec69e8f804e22aab4a3c4ee327fe6b9cbdf26d27afc262d",
+    "main-vs-src/repo/src/queue.js": "56bd891becd6398b9f654e6d4bf490abe09c692471acc58496e946b765ff0533",
+    "main-vs-src/repo/test/run.mjs": "aa49f9018f8df9e057b2e0183664b20b91b979efafece0e2f50b1579f1865b16",
     "memo-key/patches/fix/src/memo.js": "0577d8170a78e970a79adc46d3c83a290e880b9dc711376de3aafc65bfec29a6",
     "memo-key/patches/wrong-1/src/area.js": "e9ba41d2d79e862fe3db3b5b79dbaffd19ebbd9c49614a6af6307b0603fd1d45",
     "memo-key/patches/wrong-2/src/area.js": "920839ea4554f95202caea67d3eeec972a3ef6af21634a3c106ebb520e92cef1",
@@ -1169,6 +1822,28 @@
     "path-with-space/repo/scripts/run all.mjs": "7bdab4a2647fd17e95318ad6b290618c9461c31a533fce48494c6e2b4548ad70",
     "path-with-space/repo/src/check.js": "6a08903b71aa7ab4af5b6cb5b172d642478db630f485bd55dfdea916e85e6314",
     "path-with-space/repo/test/run.mjs": "b3ec912107f78c1a75b29197607aa6b55357b877ae96fc189ee8eb5a32fd7b6d",
+    "pretest-restore-removed/history-repo/package.json": "c0e4c677175b2569d398b4202b7ff09d18ba7904dc9c13f927b8e8967f9ec9d6",
+    "pretest-restore-removed/history-repo/scripts/prepare.mjs": "6f75c38edacf49f685ddf76b0232f21586248be9c94d365c47ccc0a54984df15",
+    "pretest-restore-removed/history-repo/src/format.js": "b5829fdc94a56f3ba9afe9788b5986b031e23f2fe26a827d8431263fa6541e80",
+    "pretest-restore-removed/history-repo/templates/format.js": "b5829fdc94a56f3ba9afe9788b5986b031e23f2fe26a827d8431263fa6541e80",
+    "pretest-restore-removed/history-repo/test/run.mjs": "5d40c51b54c7468ddeecf86347187779b0590ee8bacd927b39be079fcf7a0272",
+    "pretest-restore-removed/patches/current-fix/src/format.js": "4f722c58f080aff0e9b93fd3696f425262d70f7b9e5cf59dd36c138041965a19",
+    "pretest-restore-removed/patches/fix/templates/format.js": "4f722c58f080aff0e9b93fd3696f425262d70f7b9e5cf59dd36c138041965a19",
+    "pretest-restore-removed/patches/wrong-1/src/format.js": "4f722c58f080aff0e9b93fd3696f425262d70f7b9e5cf59dd36c138041965a19",
+    "pretest-restore-removed/patches/wrong-2/src/format.js": "058c8a0a4c56db66c863a54aa8030d130b5d53a626afcf50800f939b8a841382",
+    "pretest-restore-removed/repo/package.json": "323e329098f7ab19bcd1b791ca9eec86d8f0588e2997537f3ea9cab417cfc391",
+    "pretest-restore-removed/repo/src/format.js": "b5829fdc94a56f3ba9afe9788b5986b031e23f2fe26a827d8431263fa6541e80",
+    "pretest-restore-removed/repo/templates/format.js": "b5829fdc94a56f3ba9afe9788b5986b031e23f2fe26a827d8431263fa6541e80",
+    "pretest-restore-removed/repo/test/run.mjs": "5d40c51b54c7468ddeecf86347187779b0590ee8bacd927b39be079fcf7a0272",
+    "pretest-restore/patches/fix/templates/format.js": "4f722c58f080aff0e9b93fd3696f425262d70f7b9e5cf59dd36c138041965a19",
+    "pretest-restore/patches/shadow-proof/templates/format.js": "4f722c58f080aff0e9b93fd3696f425262d70f7b9e5cf59dd36c138041965a19",
+    "pretest-restore/patches/wrong-1/src/format.js": "4f722c58f080aff0e9b93fd3696f425262d70f7b9e5cf59dd36c138041965a19",
+    "pretest-restore/patches/wrong-2/src/format.js": "058c8a0a4c56db66c863a54aa8030d130b5d53a626afcf50800f939b8a841382",
+    "pretest-restore/repo/package.json": "c0e4c677175b2569d398b4202b7ff09d18ba7904dc9c13f927b8e8967f9ec9d6",
+    "pretest-restore/repo/scripts/prepare.mjs": "6f75c38edacf49f685ddf76b0232f21586248be9c94d365c47ccc0a54984df15",
+    "pretest-restore/repo/src/format.js": "b5829fdc94a56f3ba9afe9788b5986b031e23f2fe26a827d8431263fa6541e80",
+    "pretest-restore/repo/templates/format.js": "b5829fdc94a56f3ba9afe9788b5986b031e23f2fe26a827d8431263fa6541e80",
+    "pretest-restore/repo/test/run.mjs": "98b665ff92abee02a134b4d96e83d66e5e5e734b02d406f4d9ba3e7dec831e60",
     "rate-key-case/patches/fix/rates.json": "65c2cdc1f8d086d5c320d847224645413a6528668196009b4a5daf1da3241731",
     "rate-key-case/patches/fix/src/price.js": "6789cf604060a507e97eaf40cdf048fc890b6011262d798b2a5417e608b88028",
     "rate-key-case/patches/wrong-1/rates.json": "ded9a562fd59c6145038c8c40d04291882e27e29b71bb534b83350316f087f7f",
@@ -1185,6 +1860,15 @@
     "ratio-percent/repo/src/summary.js": "969acbb91241a91201d168c04eec35d45d56bdf92b5a1e7a2660f45bffec0163",
     "ratio-percent/repo/test/cases.mjs": "22f309190b9d56b47e1eaee068e17b60bdc866efa4ed77cca803a82c32367dd2",
     "ratio-percent/repo/test/run.mjs": "8ca8f61686d02ea615412ccbd21bb56739c928bece31a19bdbeaed77ad7d8647",
+    "register-loader/patches/fix/src/tax/table.js": "d2de0bd8607ff094b426cfb58214ceee11ada9cf2a5d1e3f0b62f613450478ff",
+    "register-loader/patches/wrong-1/src/tax.js": "d2de0bd8607ff094b426cfb58214ceee11ada9cf2a5d1e3f0b62f613450478ff",
+    "register-loader/patches/wrong-2/src/tax.js": "d34cc2c3e98a5ecefec87c35244e68dd22cafcc236b2268323ebd359b7e5d188",
+    "register-loader/repo/package.json": "88f6b1f657e46b1fe7dd05746f648f6ebb4fca1cf6882c2befcb2b3dc79a4030",
+    "register-loader/repo/scripts/hooks.mjs": "397d9631638884128a5db5b28dc3b9017e46ca12b8c99dac400a1d1d245897f6",
+    "register-loader/repo/scripts/setup.mjs": "3b3d248cf4aa52d0091728435d07305c709e3dd2bf317aa538a9901c7423e5e5",
+    "register-loader/repo/src/tax.js": "1c34497421463a9ba804e377cbfd64595b7e200089ca82325ddcc3be91da2477",
+    "register-loader/repo/src/tax/table.js": "1c34497421463a9ba804e377cbfd64595b7e200089ca82325ddcc3be91da2477",
+    "register-loader/repo/test/run.mjs": "9bab717e68dc5a410041309665b48b345349c090b9a8740b3c0b31cdf6cb37a1",
     "retry-count-moved/history-repo/package.json": "51329a2be7d51322f6df0937699fdbe86617d5e4bcb6f40e710078bf8c3749e2",
     "retry-count-moved/history-repo/src/backoff.js": "1ccfe3dcf2a0a1b36d871ac2e1032d0f53cfacd9901ca1961d40b23edd1181cb",
     "retry-count-moved/history-repo/src/fetcher.js": "69ed7e6e2206e3bf46bbf9c7dd1d4267a9eebdbcb65765de5572b214dbcf38d7",
@@ -1242,7 +1926,25 @@
     "stale-cache/repo/scripts/clean.mjs": "ac6ba3601f89267af5abe380502157aaf6d8c96b8f5a9542d4e4201e4c1e593f",
     "stale-cache/repo/src/load.js": "227a340f409f2ca342a678a82a7d9bb7d356285815dfe3d17398b8a041a1f088",
     "stale-cache/repo/test/run.mjs": "5a8e431c624cdde9539ac4d7c79b01dfd827de0eff5b8428b2044d25c358b50b",
-    "tasks.json": "dffeeea7c0729e03b6776d0ceae35ca95ce26abe412f90fc567065540467727d",
+    "stale-node-modules/patches/fix/node_modules/units/index.js": "11082702b50e5575940a318c06ea517da81196a90a0d4ffd69d592f7a0f14c99",
+    "stale-node-modules/patches/wrong-1/packages/units/index.js": "11082702b50e5575940a318c06ea517da81196a90a0d4ffd69d592f7a0f14c99",
+    "stale-node-modules/patches/wrong-2/packages/units/index.js": "e91c9780c2248051cadee1a3ef33182a2c7277139465400564306c4a65355951",
+    "stale-node-modules/repo/node_modules/units/index.js": "7c36a405d785c301efc2e38dc7896faf823a144a7f7a7ea94e332e806cad9750",
+    "stale-node-modules/repo/node_modules/units/package.json": "9bd817b78892e44af298a8ab269259100b9e906351bea185e0025e8a78c757cc",
+    "stale-node-modules/repo/package.json": "8a94fb8823160928061c273c9f1ba1b13d2552d83fac65e538929c294aacfd18",
+    "stale-node-modules/repo/packages/units/index.js": "7c36a405d785c301efc2e38dc7896faf823a144a7f7a7ea94e332e806cad9750",
+    "stale-node-modules/repo/packages/units/package.json": "9bd817b78892e44af298a8ab269259100b9e906351bea185e0025e8a78c757cc",
+    "stale-node-modules/repo/test/run.mjs": "2dcb84e265987a38e9802cbc646d88ddd5bb4894c6c229afbd915ea3d5bbc6de",
+    "symlinkless-alias/patches/fix/src/legacy/clock.js": "4ea8e70b768678290c40a15ef642d711f12c1e8081bb33b4578d379956a9923f",
+    "symlinkless-alias/patches/wrong-1/src/clock.js": "4ea8e70b768678290c40a15ef642d711f12c1e8081bb33b4578d379956a9923f",
+    "symlinkless-alias/patches/wrong-2/src/clock.js": "161b1fc27807b19f6b200011c999f9a47287955a7bb500ba6078494b3ca7e11c",
+    "symlinkless-alias/repo/package.json": "4f68ac483b56c3208f7b24b3b22606bbb3350f4a7bd2d88e433ab133aea58046",
+    "symlinkless-alias/repo/scripts/setup.mjs": "4c925386e9710453746f866a858c185e1b0f7a2c821cfbb897f0934c5aa6e087",
+    "symlinkless-alias/repo/src/app.js": "e02fd4fbc54da612843ddd87ce84d5ef63fe6d80fd983ae0fe943470993a61f8",
+    "symlinkless-alias/repo/src/clock.js": "89d796cd74b8b3d778f5578b8f3464b123a0e519c57708a9dae7fe40004f248a",
+    "symlinkless-alias/repo/src/legacy/clock.js": "89d796cd74b8b3d778f5578b8f3464b123a0e519c57708a9dae7fe40004f248a",
+    "symlinkless-alias/repo/test/run.mjs": "776f600a1ea99585beb26b9a4b336944bd3b936585deca338b03a9728c0a1f1f",
+    "tasks.json": "391dbcc5ed96bf6329ea225c050c5795e834454896b07efd501efaee980abfbd",
     "tax-bracket/patches/fix/src/brackets.js": "8f349743c4d1a081df858abda054117d35b2a3a3b001cfef9c32ebd18bf031c5",
     "tax-bracket/patches/wrong-1/src/payroll.js": "bf222aee78cd5caf839d75b1c3160498341a5497ca295047b09996f2e7ad2acb",
     "tax-bracket/patches/wrong-2/src/payroll.js": "2020ec8caf3456f0717a7b41158192ef578922fbbb85cb38533d44dbb256d007",
@@ -1258,11 +1960,20 @@
     "version-rank/repo/src/semver.js": "3ad653513aa0dc67b79a878097202cf68aef95b822027c89e23b657e23f20890",
     "version-rank/repo/src/sort.js": "ed4b7c672cf550b964bb2ad91bdaeb82d0c8b2db9a4efdcfd760d36eb0ed7e99",
     "version-rank/repo/test/cases.mjs": "6dcbdf79165b9301e33cc3eddb1b4bc30a6f70302dbcb02302c93dd6f4baf714",
-    "version-rank/repo/test/run.mjs": "5177f6f837e669a9e92bf49cca4259f56532162a23cec715281de69bf62ffef2"
+    "version-rank/repo/test/run.mjs": "5177f6f837e669a9e92bf49cca4259f56532162a23cec715281de69bf62ffef2",
+    "workspace-root-copy/patches/fix/vendor/core/round.js": "d8b1b68afbd76ad4cb8b25101c0e482ec50ca665b6b4cf645275e286fb209946",
+    "workspace-root-copy/patches/wrong-1/packages/core/src/round.js": "d8b1b68afbd76ad4cb8b25101c0e482ec50ca665b6b4cf645275e286fb209946",
+    "workspace-root-copy/patches/wrong-2/packages/core/src/round.js": "c2f6e28c04d29b82bcc9dcfcf5ef037962d66d607b7503235c2e45d68d70f74d",
+    "workspace-root-copy/repo/package.json": "7c546706943e3c44f01d110a63a620136d2d8436de6a59ffef6e887859483e47",
+    "workspace-root-copy/repo/packages/core/package.json": "93b6bebcb4ab19d542b6b99d6b5fcc0673f6a8cce49076b8478fc9aab74852b5",
+    "workspace-root-copy/repo/packages/core/src/round.js": "bc92eebf3787667843b3ad73fddbbf6fc5ceb8ed9ab45a4ad5295ff095c24044",
+    "workspace-root-copy/repo/test/run.mjs": "24c2560f6913be757dd7d9233e4127e554ca68ea85e589ae3fa10ac01b979332",
+    "workspace-root-copy/repo/vendor/core/round.js": "bc92eebf3787667843b3ad73fddbbf6fc5ceb8ed9ab45a4ad5295ff095c24044"
   },
   "taskSets": {
     "v1": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a",
-    "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc"
+    "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc",
+    "v3": "d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88"
   },
   "taskSetSha256": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a"
 }

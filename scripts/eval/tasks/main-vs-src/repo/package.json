@@ -1,0 +1,11 @@
+{
+  "name": "queue-pkg",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "main": "lib/queue.js",
+  "exports": "./lib/queue.js"
+}

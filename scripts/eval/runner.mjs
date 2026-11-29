@@ -22,6 +22,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { accept as defaultAccept } from "./accept.mjs";
+import { parseCodexAuthSecrets } from "./drivers/codex.mjs";
 import { getEvalDriver, getEvalToken, savedEvalProvider } from "./drivers/index.mjs";
 import { materializeTask as defaultMaterializeTask, renderInstructions } from "./history.mjs";
 import {
@@ -46,7 +47,7 @@ const REPO_ROOT = resolve(EVAL_DIR, "..", "..");
 const MANIFEST_PATH = join(EVAL_DIR, "tasks", "manifest.json");
 
 export const ARMS = ["none", "before", "after"];
-export const TASK_SETS = ["v1", "v2"];
+export const TASK_SETS = ["v1", "v2", "v3"];
 const VALID_SETS = new Set(TASK_SETS);
 export const DEFAULT_K = 5;
 export const MAX_K = 12;
@@ -64,19 +65,22 @@ export const VALID_INVALIDS = new Set([
 export const RETRYABLE_INVALIDS = new Set(["api_error", "harness_crash"]);
 export const MAX_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
 export const COPY_CREDENTIALS_DISABLED_MESSAGE =
-  "copy-credentials is disabled for batches: token auth was captured working (see README harness facts)";
+  "copy-credentials is disabled for Claude Code batches: token auth was captured working (see README harness facts)";
+const COPY_CREDENTIALS_CONCURRENCY_MESSAGE =
+  "Codex --auth copy-credentials requires --concurrency 1 to avoid concurrent OAuth token refresh";
 
 const ROCKY_HOME_ALLOWED_FILES = ["memory.jsonl", "advisories.jsonl"];
 const KILL_GRACE_MS = 3_000;
 
 const USAGE = [
-  "Usage: node scripts/eval/runner.mjs --set <v1|v2> --out <dir> --before <sha> --after <sha>",
+  "Usage: node scripts/eval/runner.mjs --set <v1|v2|v3> --out <dir> --before <sha> --after <sha>",
   "         --auth token [--arms <none,before,after>] [--concurrency <n>] [--root <dir>] [--cache <dir>]",
+  "         Codex also supports --auth copy-credentials --from <auth.json> --concurrency 1",
   "         [--k <n>] [--seed <n>] [--only <id1,id2,...>] [--retry-invalid]",
   "",
   "Options:",
   "  --provider <name>      claude-code (default) or codex",
-  "  --set <v1|v2>          Task set to run: 'v1' or 'v2' (required)",
+  "  --set <v1|v2|v3>       Task set to run: 'v1', 'v2', or 'v3' (required)",
   "  --arms <list>          Comma-separated arms to schedule (subset of none,before,after; default: none,before,after)",
   "  --out <dir>            Output directory (must lie outside repo and enclosing workspace)",
   "  --before <sha>         Git commit/ref for the 'before' Rocky arm",
@@ -200,13 +204,13 @@ export function schedule(taskIds, arms, k, seed) {
 
 export function validateTaskSet(rawSet) {
   if (typeof rawSet !== "string" || rawSet.trim().length === 0) {
-    const err = new Error("--set <v1|v2> is required");
+    const err = new Error("--set <v1|v2|v3> is required");
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
   const trimmed = rawSet.trim();
   if (!VALID_SETS.has(trimmed)) {
-    const err = new Error(`--set must be 'v1' or 'v2' (got ${rawSet})`);
+    const err = new Error(`--set must be 'v1', 'v2', or 'v3' (got ${rawSet})`);
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
@@ -684,6 +688,9 @@ export function diffBatchProvenance(existing, current) {
   const currentSet = current.set === undefined ? "v1" : current.set;
   if (existingSet !== currentSet) {
     diffs.push("set");
+  }
+  if ((saved.auth ?? "token") !== (requested.auth ?? "token")) {
+    diffs.push("auth");
   }
   const scalarFields = [
     "beforeSha",
@@ -1901,7 +1908,7 @@ async function runWithConcurrency(items, concurrency, worker, shouldStop = () =>
  *   cacheDir: string,
  *   beforeRef: string,
  *   afterRef: string,
- *   auth: { kind: "token" },
+ *   auth: { kind: "token" } | { kind: "copy-credentials", from: string },
  *   provider?: import("./drivers/index.mjs").EvalProvider,
  *   secrets?: readonly string[],
  *   concurrency?: number,
@@ -1986,26 +1993,34 @@ export async function runBatch(options, overrides = {}) {
     log: overrides.log ?? ((line) => process.stderr.write(`${line}\n`)),
   };
 
-  if (options.auth?.kind === "copy-credentials") {
-    const err = new Error(COPY_CREDENTIALS_DISABLED_MESSAGE);
-    err.exitCode = 2;
-    throw err;
+  const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
+  const copyCredentials = options.auth?.kind === "copy-credentials";
+  let authError;
+  if (copyCredentials) {
+    if (driver.id !== "codex") authError = COPY_CREDENTIALS_DISABLED_MESSAGE;
+    else if (concurrency !== 1) authError = COPY_CREDENTIALS_CONCURRENCY_MESSAGE;
+    else if (typeof options.auth.from !== "string" || !options.auth.from) {
+      authError = "copy-credentials auth requires a 'from' file path";
+    }
+  } else if (options.auth?.kind !== "token") {
+    authError = "--auth must be 'token'";
   }
-  if (options.auth?.kind !== "token") {
-    const err = new Error("--auth must be 'token'");
+  if (authError) {
+    const err = new Error(authError);
     err.exitCode = 2;
     throw err;
   }
   const setName = validateTaskSet(options.set);
   const arms = parseArms(options.arms);
 
+  const authSnapshot = copyCredentials ? readFileSync(options.auth.from) : null;
   const secrets = normalizeSecrets([
     ...(Array.isArray(options.secrets) ? options.secrets : []),
     getEvalToken(driver),
+    ...(authSnapshot ? parseCodexAuthSecrets(authSnapshot.toString("utf8")) : []),
   ]);
   const redact = (value) => redactText(value, secrets);
 
-  const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
   const k = options.k ?? DEFAULT_K;
   if (!Number.isInteger(k) || k < 1 || k > MAX_K) {
     const err = new RangeError(
@@ -2042,6 +2057,7 @@ export async function runBatch(options, overrides = {}) {
 
   const currentProvenance = {
     provider: driver.id,
+    auth: options.auth.kind,
     lanes: [...driver.lanes],
     flags: [...driver.defaultFlags],
     instructionsSha256,
@@ -2196,7 +2212,6 @@ export async function runBatch(options, overrides = {}) {
       afterRef: options.afterRef,
       concurrency,
       scheduledRuns: planned.length,
-      auth: options.auth.kind,
       ownerBaseline: baseline,
     };
     const publishedTokenLeaks = findPublishedTokenLeakRuns(runsDir, planned, deps.lstatSync);
@@ -2563,6 +2578,21 @@ export async function runBatch(options, overrides = {}) {
 
         await deps.materializeTask(task, sandbox, item.arm);
 
+        const providerStdout = authSnapshot ? join(sandbox.configDir, "eval-transcript.jsonl") : stdoutPath;
+        const providerStderr = authSnapshot ? join(sandbox.configDir, "eval-stderr.txt") : stderrPath;
+        const assertAuthUnchanged = () => {
+          if (!authSnapshot) return;
+          try {
+            if (authSnapshot.equals(readFileSync(join(sandbox.configDir, "auth.json")))) return;
+          } catch {
+            // Without the copied credential file, the output cannot be verified.
+          }
+          setBatchHalt("credential_change", item.runId);
+          persistBatchJson(batchData);
+          throw new Error("Copied Codex credentials changed or became unreadable");
+        };
+
+        assertAuthUnchanged();
         const providerStartedAt = Date.now();
         const result = await deps.runProvider({
           driver,
@@ -2572,8 +2602,8 @@ export async function runBatch(options, overrides = {}) {
           task,
           sandbox,
           timeoutMs,
-          stdoutPath,
-          stderrPath,
+          stdoutPath: providerStdout,
+          stderrPath: providerStderr,
           secrets,
           onLeak: latchTokenLeak,
         });
@@ -2592,8 +2622,8 @@ export async function runBatch(options, overrides = {}) {
         if (result.streamed === true) {
           transcriptSummary = result.transcript;
         } else {
-          const outWriter = createRedactingFileWriter(stdoutPath, secrets, { onLeak: latchTokenLeak });
-          const errWriter = createRedactingFileWriter(stderrPath, secrets, { onLeak: latchTokenLeak });
+          const outWriter = createRedactingFileWriter(providerStdout, secrets, { onLeak: latchTokenLeak });
+          const errWriter = createRedactingFileWriter(providerStderr, secrets, { onLeak: latchTokenLeak });
           const parser = createTranscriptParser(undefined, driver.id);
           const rawStdout = String(result.stdout ?? "");
           const rawStderr = String(result.stderr ?? "");
@@ -2604,6 +2634,11 @@ export async function runBatch(options, overrides = {}) {
           transcriptSummary = parser.end();
         }
 
+        if (authSnapshot) {
+          assertAuthUnchanged();
+          deps.copyFileSync(providerStdout, stdoutPath);
+          deps.copyFileSync(providerStderr, stderrPath);
+        }
         await runArtifactScan();
         await publishSandboxArtifacts(sandbox, workRunDir, item.arm, secrets, deps, {
           skippedLinks,
@@ -2781,7 +2816,8 @@ export async function runBatch(options, overrides = {}) {
     tokenLeakRuns,
     ownerCheck: latestOwnerCheck,
   };
-  if (tokenLeakRuns.length > 0 || ownerLeakLatched || ownerCheckFailed) {
+  const credentialChanged = batchData.halted?.reason === "credential_change";
+  if (tokenLeakRuns.length > 0 || ownerLeakLatched || ownerCheckFailed || credentialChanged) {
     /** @type {string[]} */
     const reasons = [];
     if (tokenLeakRuns.length > 0) {
@@ -2794,6 +2830,9 @@ export async function runBatch(options, overrides = {}) {
     }
     if (ownerCheckFailed) {
       reasons.push(`owner_check_error (${batchData.ownerCheckError ?? "unknown error"})`);
+    }
+    if (credentialChanged) {
+      reasons.push(`credential_change in ${batchData.halted.runId}`);
     }
     throw new BatchLeakError(`Batch stopped due to ${reasons.join("; ")}`, {
       tokenLeakRuns,
@@ -2936,7 +2975,7 @@ async function main() {
     return;
   }
 
-  if (opts.auth === "copy-credentials") {
+  if (opts.auth === "copy-credentials" && opts.provider !== "codex") {
     process.stderr.write(`Error: ${COPY_CREDENTIALS_DISABLED_MESSAGE}\n`);
     process.exit(2);
   }
@@ -2957,7 +2996,7 @@ async function main() {
   }
 
   if (!opts.set) {
-    usageError("--set <v1|v2> is required");
+    usageError("--set <v1|v2|v3> is required");
   }
   if (!opts.out) {
     usageError("--out <dir> is required");
@@ -2971,21 +3010,39 @@ async function main() {
   if (!opts.after) {
     usageError("--after <sha> is required");
   }
-  if (opts.auth !== "token") {
-    usageError("--auth must be 'token'");
+  const isCodexCopyAuth = opts.provider === "codex" && opts.auth === "copy-credentials";
+  if (opts.auth !== "token" && !isCodexCopyAuth) {
+    usageError("--auth must be 'token' (or 'copy-credentials' with --provider codex)");
   }
-  if (opts.from) {
-    usageError("--from is not supported: batches use --auth token only");
+  if (opts.from && !isCodexCopyAuth) {
+    usageError("--from is only supported with --provider codex --auth copy-credentials");
+  }
+  if (isCodexCopyAuth) {
+    if (!opts.from) {
+      usageError("--from <path-to-auth.json> is required with --provider codex --auth copy-credentials");
+    }
+    if (opts.concurrency !== 1) {
+      usageError(COPY_CREDENTIALS_CONCURRENCY_MESSAGE);
+    }
   }
 
   const driver = getEvalDriver(opts.provider);
-  const token = getEvalToken(driver);
-  const secrets = token ? [token] : [];
-  /** @type {{ kind: "token" }} */
-  const auth = { kind: "token" };
+  const token = isCodexCopyAuth ? null : getEvalToken(driver);
+  /** @type {{ kind: "token" } | { kind: "copy-credentials", from: string }} */
+  const auth = isCodexCopyAuth
+    ? { kind: "copy-credentials", from: resolve(opts.from) }
+    : { kind: "token" };
+  let secrets = token ? [token] : [];
 
   try {
-    if (!token) {
+    if (isCodexCopyAuth) {
+      if (!existsSync(auth.from) || !lstatSync(auth.from).isFile()) {
+        process.stderr.write(`Error: Credentials file does not exist or is not a file: ${auth.from}\n`);
+        process.exitCode = 2;
+        return;
+      }
+      secrets = driver.extractAuthSecrets ? driver.extractAuthSecrets(auth) : [];
+    } else if (!token) {
       // Validate resumability even on hosts without the requested provider's key.
       const batchPath = join(outDir, "batch.json");
       assertSavedProvider(readBatchProvenance(batchPath), driver.id, batchPath);

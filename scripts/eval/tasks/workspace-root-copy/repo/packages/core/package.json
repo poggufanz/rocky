@@ -1,0 +1,6 @@
+{
+  "name": "@app/core",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "src/round.js"
+}

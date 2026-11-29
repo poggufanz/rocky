@@ -1,0 +1,5 @@
+{
+  "maxRetries": 5,
+  "timeoutMs": 5000,
+  "backoffMs": 100
+}

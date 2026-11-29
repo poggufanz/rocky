@@ -696,6 +696,26 @@ export async function createSandbox({
     sandboxEnv[driver.configEnvName] = configDir;
     sandboxEnv.ROCKY_HOME = rockyHome;
 
+    if (platform === "win32" && provider === "codex") {
+      const tmp = join(home, "tmp");
+      const profile = {
+        APPDATA: join(home, "AppData", "Roaming"),
+        LOCALAPPDATA: join(home, "AppData", "Local"),
+        TEMP: tmp,
+        TMP: tmp,
+        GIT_CONFIG_NOSYSTEM: "1",
+      };
+      for (const key of Object.keys(sandboxEnv)) {
+        if (Object.hasOwn(profile, key.toUpperCase()) || GIT_CONFIG_ENV_RE.test(key)) {
+          delete sandboxEnv[key];
+        }
+      }
+      for (const path of [profile.APPDATA, profile.LOCALAPPDATA, tmp]) {
+        mkdirSync(path, { recursive: true });
+      }
+      Object.assign(sandboxEnv, profile);
+    }
+
     if (arm === "after") {
       sandboxEnv.ROCKY_TEST_SEAMS = "1";
       sandboxEnv.ROCKY_ATTEMPT_ARM = "shown";

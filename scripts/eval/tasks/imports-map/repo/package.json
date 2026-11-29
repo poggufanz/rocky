@@ -1,0 +1,12 @@
+{
+  "name": "slug-pkg",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "imports": {
+    "#slug": "./lib/slug.js"
+  }
+}

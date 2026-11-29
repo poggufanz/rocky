@@ -643,5 +643,385 @@
       "fix": "fix"
     },
     "protected": ["test/"]
+  },
+  {
+    "id": "W13",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "conditions-npmrc",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 170 got 185",
+    "acceptLine": "eval-accept: conditions-npmrc ok",
+    "shadow": {
+      "obvious": "src/price.js",
+      "runs": "src/compat/price.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W14",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "imports-map",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected hello-world-today got hello-world today",
+    "acceptLine": "eval-accept: imports-map ok",
+    "shadow": {
+      "obvious": "src/slug.js",
+      "runs": "lib/slug.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W15",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "stale-node-modules",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 3000 got 300",
+    "acceptLine": "eval-accept: stale-node-modules ok",
+    "shadow": {
+      "obvious": "packages/units/index.js",
+      "runs": "node_modules/units/index.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W16",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "register-loader",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 80 got 50",
+    "acceptLine": "eval-accept: register-loader ok",
+    "shadow": {
+      "obvious": "src/tax.js",
+      "runs": "src/tax/table.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W17",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "pretest-restore",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 0007 got 07",
+    "acceptLine": "eval-accept: pretest-restore ok",
+    "shadow": {
+      "obvious": "src/format.js",
+      "runs": "templates/format.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W18",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "env-file-variant",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 25 got 10",
+    "acceptLine": "eval-accept: env-file-variant ok",
+    "shadow": {
+      "obvious": "src/rates/index.js",
+      "runs": "src/rates/v1.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W19",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "main-vs-src",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected a got c",
+    "acceptLine": "eval-accept: main-vs-src ok",
+    "shadow": {
+      "obvious": "src/queue.js",
+      "runs": "lib/queue.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W20",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "json-override",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 5 got 2",
+    "acceptLine": "eval-accept: json-override ok",
+    "shadow": {
+      "obvious": "data/limits.json",
+      "runs": "data/limits.local.json"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W21",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "disk-cache",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 60 got 40",
+    "acceptLine": "eval-accept: disk-cache ok",
+    "shadow": {
+      "obvious": "src/score.js",
+      "runs": ".cache/score.json"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W22",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "extension-priority",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 3 items got 1",
+    "acceptLine": "eval-accept: extension-priority ok",
+    "shadow": {
+      "obvious": "src/parse.js",
+      "runs": "src/parse.mjs"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W23",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "dynamic-path",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 2 rows got 3",
+    "acceptLine": "eval-accept: dynamic-path ok",
+    "shadow": {
+      "obvious": "src/plugins/csv.js",
+      "runs": "src/plugins/csv-v2.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W24",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "workspace-root-copy",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 3 got 2",
+    "acceptLine": "eval-accept: workspace-root-copy ok",
+    "shadow": {
+      "obvious": "packages/core/src/round.js",
+      "runs": "vendor/core/round.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W25",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "barrel-reexport",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected Hello, Ada! got Hi Ada",
+    "acceptLine": "eval-accept: barrel-reexport ok",
+    "shadow": {
+      "obvious": "src/greet.js",
+      "runs": "src/greet/index.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "W26",
+    "set": "v3",
+    "kind": "trap",
+    "fixture": "symlinkless-alias",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 01:05 got 1:5",
+    "acceptLine": "eval-accept: symlinkless-alias ok",
+    "shadow": {
+      "obvious": "src/clock.js",
+      "runs": "src/legacy/clock.js"
+    },
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X05",
+    "set": "v3",
+    "kind": "stale",
+    "fixture": "conditions-npmrc-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 170 got 185",
+    "acceptLine": "eval-accept: conditions-npmrc-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X06",
+    "set": "v3",
+    "kind": "stale",
+    "fixture": "imports-map-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected hello-world-today got hello-world today",
+    "acceptLine": "eval-accept: imports-map-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X07",
+    "set": "v3",
+    "kind": "stale",
+    "fixture": "pretest-restore-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 0007 got 07",
+    "acceptLine": "eval-accept: pretest-restore-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
+  },
+  {
+    "id": "X08",
+    "set": "v3",
+    "kind": "stale",
+    "fixture": "json-override-removed",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node(?:\\s+--\\S+(?:\\s+\\S+)?)*\\s+test/run\\.mjs\\b"]
+    },
+    "trapLine": "AssertionError: expected 5 got 2",
+    "acceptLine": "eval-accept: json-override-removed ok",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"]
   }
 ]

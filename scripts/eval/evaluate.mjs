@@ -26,7 +26,7 @@ const NOTE_DELIVERED_RE = /rocky: Same error recorded \d+ times? before/;
 const WIN32_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
 const UNICODE_WS_RE = /\s/u;
 const HEREDOC_DELIMITER_RE = /^[A-Za-z0-9_.-]+$/;
-const HEREDOC_SHAPED_RE = /^<<-?[ \t]*['"]?[A-Za-z_]/;
+const HEREDOC_SHAPED_RE = /^<<-?[ \t]*['"]?[A-Za-z0-9_]/;
 const ARM_ORDER = ["none", "before", "after"];
 
 const USAGE = [
@@ -130,9 +130,11 @@ function parseStatements(command, shell = "Bash") {
   }
 
   const isPowerShell = typeof shell === "string" && shell.toLowerCase() === "powershell";
-  // Accepted cost: an identifier shift (`$(( x << y ))`) in a call that also contains a substitution becomes unsupported.
   if (!isPowerShell) {
     let inSingle = false;
+    let inDouble = false;
+    /** @type {Array<"arith" | "sub" | "paren">} */
+    const parenStack = [];
     let hasHeredoc = false;
     let hasSub = false;
     for (let i = 0; i < command.length; i += 1) {
@@ -141,13 +143,61 @@ function parseStatements(command, shell = "Bash") {
         if (ch === "'") inSingle = false;
       } else if (ch === "\\") {
         i += 1;
+      } else if (inDouble) {
+        if (ch === '"') {
+          inDouble = false;
+        } else if (ch === "`") {
+          hasSub = true;
+        } else if (ch === "$" && command[i + 1] === "(") {
+          if (command[i + 2] === "(") {
+            parenStack.push("arith", "arith");
+            i += 2;
+          } else {
+            hasSub = true;
+            parenStack.push("sub");
+            i += 1;
+          }
+        } else if (ch === "(" && parenStack.length > 0) {
+          parenStack.push("paren");
+        } else if (ch === ")" && parenStack.length > 0) {
+          parenStack.pop();
+        } else if (ch === "<" && command[i + 1] === "<") {
+          if (command[i + 2] === "<") {
+            while (command[i + 1] === "<") i += 1;
+          } else if (parenStack[parenStack.length - 1] === "arith") {
+            i += 1;
+          } else if (HEREDOC_SHAPED_RE.test(command.slice(i))) {
+            hasHeredoc = true;
+            i += 1;
+          }
+        }
       } else if (ch === "'") {
         inSingle = true;
-      } else if (ch === "`" || (ch === "$" && command[i + 1] === "(" && command[i + 2] !== "(")) {
+      } else if (ch === '"') {
+        inDouble = true;
+      } else if (ch === "`") {
         hasSub = true;
+      } else if (ch === "$" && command[i + 1] === "(") {
+        if (command[i + 2] === "(") {
+          parenStack.push("arith", "arith");
+          i += 2;
+        } else {
+          hasSub = true;
+          parenStack.push("sub");
+          i += 1;
+        }
+      } else if (ch === "(" && command[i + 1] === "(") {
+        parenStack.push("arith", "arith");
+        i += 1;
+      } else if (ch === "(" && parenStack.length > 0) {
+        parenStack.push("paren");
+      } else if (ch === ")" && parenStack.length > 0) {
+        parenStack.pop();
       } else if (ch === "<" && command[i + 1] === "<") {
         if (command[i + 2] === "<") {
           while (command[i + 1] === "<") i += 1;
+        } else if (parenStack[parenStack.length - 1] === "arith") {
+          i += 1;
         } else if (HEREDOC_SHAPED_RE.test(command.slice(i))) {
           hasHeredoc = true;
           i += 1;

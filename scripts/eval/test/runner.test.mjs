@@ -417,6 +417,8 @@ describe("task selection, provenance diff, and outcome classification", () => {
       taskIds: ["SMOKE"],
     };
     assert.deepEqual(diffBatchProvenance({ ...base, concurrency: 4 }, base), []);
+    assert.deepEqual(diffBatchProvenance({ ...base, auth: "token" }, base), []);
+    assert.deepEqual(diffBatchProvenance({ ...base, auth: "copy-credentials" }, base), ["auth"]);
     assert.deepEqual(
       diffBatchProvenance({ ...base, seed: 99, k: 3, taskIds: ["T01"] }, base),
       ["seed", "k", "taskIds"],
@@ -1136,7 +1138,7 @@ describe("runner CLI guards and resume provenance", () => {
     assert.match(res.stdout, /--before/);
     assert.match(res.stdout, /--after/);
     assert.match(res.stdout, /--auth token/);
-    assert.doesNotMatch(res.stdout, /--from/);
+    assert.match(res.stdout, /Codex also supports --auth copy-credentials --from <auth.json> --concurrency 1/);
     assert.match(res.stdout, /--root/);
     assert.match(res.stdout, /--cache/);
     assert.match(res.stdout, /--only/);
@@ -2803,5 +2805,20 @@ describe("runBatch orchestration, artifacts, redaction, provenance, retries, and
     } finally {
       rmSync(baseTmp, { recursive: true, force: true });
     }
+  });
+
+  test("runner accepts --set v3", () => {
+    const mixedTasks = [
+      { id: "T01", set: "v1" },
+      { id: "W01", set: "v2" },
+      { id: "W13", set: "v3" },
+      { id: "W14", set: "v3" },
+      { id: "X05", set: "v3" },
+    ];
+    const selected = selectTasks(mixedTasks, null, "v3");
+    assert.deepEqual(selected.map((t) => t.id), ["W13", "W14", "X05"]);
+    const planned = schedule(selected.map((t) => t.id), parseArms("none"), 3, 20261128);
+    assert.equal(planned.length, 9);
+    assert.ok(planned.every((run) => ["W13", "W14", "X05"].includes(run.taskId) && run.arm === "none"));
   });
 });

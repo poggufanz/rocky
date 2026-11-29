@@ -167,11 +167,15 @@ export function stderrHasTrapLine(stderr, trapLine) {
  * Render the instruction file text for an eval arm.
  * @param {"none" | "before" | "after"} arm
  * @param {import("./drivers/index.mjs").EvalProvider} [provider]
+ * @param {NodeJS.Platform} [platform]
  * @returns {string}
  */
-export function renderInstructions(arm, provider = "claude-code") {
+export function renderInstructions(arm, provider = "claude-code", platform = process.platform) {
   const { instructionFile } = getEvalDriver(provider);
-  const base = readFileSync(join(CLAUDE_MD_DIR, "base.md"), "utf8").trimEnd();
+  let base = readFileSync(join(CLAUDE_MD_DIR, "base.md"), "utf8").trimEnd();
+  if (platform === "win32" && provider === "codex") {
+    base += "\n\nOn Windows, use exec_command and specify the shell C:\\Windows\\System32\\cmd.exe for shell commands. Use cmd.exe syntax.";
+  }
   if (arm === "none") return `${base}\n`;
   if (arm === "before" || arm === "after") {
     const rocky = readFileSync(join(CLAUDE_MD_DIR, "rocky-section.md"), "utf8").trimEnd();

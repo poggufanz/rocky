@@ -1,0 +1,4 @@
+export function countRows(text) {
+  const lines = text.trim().split(/\r?\n/).filter(Boolean);
+  return lines.length > 0 ? lines.length - 1 : 0;
+}
