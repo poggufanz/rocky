@@ -232,6 +232,83 @@ fn copilot_pre_tool_hook_records_config_dir_and_exits_zero_on_bad_input() {
 }
 
 #[test]
+fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_a = home.path().join("repo-a");
+    let repo_b = home.path().join("repo-b");
+    let nested = repo_b.join("src");
+    let hooks = repo_b.join(".github").join("hooks");
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    let config_path = hooks.join("rocky.json");
+    let mut config = serde_json::json!({
+        "version": 1,
+        "hooks": { "PreToolUse": { "hooks": [{ "command": "\"rocky-hook\" desk-hook vscode PreToolUse" }] } },
+    });
+    fs::write(&config_path, config.to_string()).unwrap();
+    let personal = ["desk-hook", "copilot-cli", "preToolUse", "--personal"];
+    let payload = |cwd: &Path, session: &str| {
+        serde_json::to_vec(&serde_json::json!({"cwd": cwd, "sessionId":session, "toolName":"view"}))
+            .unwrap()
+    };
+    let allowed = (0, b"{\"permissionDecision\":\"allow\"}\n".to_vec(), vec![]);
+    assert_eq!(
+        run(&personal, &payload(&repo_a, "repo-a"), home.path()),
+        allowed
+    );
+    let input = payload(&nested, "repo-b");
+    assert_eq!(run(&personal, &input, home.path()), allowed);
+    assert_eq!(
+        run(&["desk-hook", "vscode", "PreToolUse"], &input, home.path()),
+        (0, vec![], vec![])
+    );
+    let sessions = || {
+        let mut sessions = spool_files(home.path())
+            .iter()
+            .map(|path| {
+                let record = read_record(path);
+                (record.harness.clone(), event(record).session_id)
+            })
+            .collect::<Vec<_>>();
+        sessions.sort();
+        sessions
+    };
+    assert_eq!(
+        sessions(),
+        [
+            ("copilot-cli".into(), "repo-a".into()),
+            ("vscode".into(), "repo-b".into())
+        ]
+    );
+    let listener = serde_json::json!({
+        "version": 1,
+        "hooks": { "PreToolUse": [{ "hooks": [{ "command": "rocky hook listen-event vscode --surface local" }] }] },
+    });
+    fs::write(&config_path, listener.to_string()).unwrap();
+    assert_eq!(
+        run(&personal, &payload(&nested, "repo-b-listener"), home.path()),
+        allowed
+    );
+    assert_eq!(sessions().len(), 2);
+    config["disableAllHooks"] = true.into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert_eq!(
+        run(&personal, &payload(&nested, "repo-b-disabled"), home.path()),
+        allowed
+    );
+    assert_eq!(
+        sessions(),
+        [
+            ("copilot-cli".into(), "repo-a".into()),
+            ("copilot-cli".into(), "repo-b-disabled".into()),
+            ("vscode".into(), "repo-b".into())
+        ]
+    );
+}
+
+#[test]
 fn configured_event_fills_missing_identity_without_overriding_stdin() {
     for (raw, configured, name) in [
         (

@@ -1,5 +1,5 @@
 import { loadHarnessDecoder } from "../harnesses/index.js";
-import { asFields } from "../harnesses/shared/field-extract.js";
+import { asFields, textField } from "../harnesses/shared/field-extract.js";
 import type { ListeningHookFields } from "../harnesses/types.js";
 import { handleToolResult, TOOL_RESULT_STDIN_CAP_BYTES } from "./tool-result-hook.js";
 
@@ -11,6 +11,7 @@ export async function copilotAgentHook(
   configuredEvent: string | undefined,
   started: number,
   recordListening?: (fields: ListeningHookFields) => void | Promise<void>,
+  personal = false,
 ): Promise<string> {
   let allow = configuredEvent === "preToolUse" || configuredEvent === "PreToolUse";
   try {
@@ -19,9 +20,15 @@ export async function copilotAgentHook(
     const decoded = payload === undefined ? undefined : decoder?.decodeHook({ ...payload, configuredEvent });
     if (decoded !== undefined && decoder !== undefined) {
       allow ||= decoded.eventName === "PreToolUse";
-      await recordListening?.(decoded.listening);
-      if (!allow && (decoded.eventName === "PostToolUse" || decoded.eventName === "PostToolUseFailure")) {
-        await handleToolResult(decoder, decoded, started);
+      const cwd = personal ? textField(payload, 4096, "cwd") : undefined;
+      const event = decoded.eventName;
+      const matchedRepoHook = cwd !== undefined && event !== undefined
+        && (await import("../setup/copilot-hooks.js")).copilotRepoOwnsEvent(cwd, event);
+      if (!matchedRepoHook) {
+        await recordListening?.(decoded.listening);
+        if (!allow && (event === "PostToolUse" || event === "PostToolUseFailure")) {
+          await handleToolResult(decoder, decoded, started);
+        }
       }
     }
   } catch {

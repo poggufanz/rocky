@@ -244,7 +244,7 @@ function printHelp(view: HelpView): number {
 type HookRequest =
   | { kind: "install" | "uninstall" | "status" }
   | { kind: "cursor-agent-event"; promptHook: boolean }
-  | { kind: "copilot-agent-event"; harness: "copilot-cli" | "vscode"; event?: string }
+  | { kind: "copilot-agent-event"; harness: "copilot-cli" | "vscode"; event?: string; personal: boolean }
   | {
     kind: "agent-event";
     adapter: "claude-code" | "codex" | "gemini-cli" | "generic";
@@ -346,8 +346,9 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
       || (flagArgs.length === 1 && flagArgs[0] === "beforeSubmitPrompt"))) {
       return { kind: "cursor-agent-event", promptHook: flagArgs.length === 1 };
     }
-    if ((adapter === "copilot-cli" || adapter === "vscode") && flagArgs.length <= 1) {
-      return { kind: "copilot-agent-event", harness: adapter, event: flagArgs[0] };
+    if ((adapter === "copilot-cli" || adapter === "vscode") && (flagArgs.length <= 1
+      || (adapter === "copilot-cli" && flagArgs.length === 2 && flagArgs[1] === "--personal"))) {
+      return { kind: "copilot-agent-event", harness: adapter, event: flagArgs[0], personal: flagArgs.length === 2 };
     }
     if (adapter === "gemini-cli" && flagArgs.length === 0) return { kind: "agent-event", adapter };
     if (adapter === "generic" || adapter === "claude-code") {
@@ -612,10 +613,12 @@ function runCursorAgentEvent(promptHook: boolean): Promise<number> {
   });
 }
 
-function runCopilotAgentEvent(harness: "copilot-cli" | "vscode", event: string | undefined): Promise<number> {
+function runCopilotAgentEvent(
+  harness: "copilot-cli" | "vscode", event: string | undefined, personal: boolean,
+): Promise<number> {
   const started = performance.now();
   return runJsonStdinHook({
-    fallback: "",
+    fallback: personal && (event === "preToolUse" || event === "PreToolUse") ? '{"permissionDecision":"allow"}' : "",
     load: async () => {
       const { TOOL_RESULT_STDIN_CAP_BYTES, copilotAgentHook } = await import("./commands/copilot-agent-hook.js");
       return {
@@ -625,7 +628,7 @@ function runCopilotAgentEvent(harness: "copilot-cli" | "vscode", event: string |
             const { LISTEN_INGRESS_MAX_BYTES, recordHookListeningEvent } = await import("./listening/hook-ingress.js");
             if (bytes.byteLength <= LISTEN_INGRESS_MAX_BYTES) recordHookListeningEvent(harness, fields, "local", true);
           }
-          : undefined),
+          : undefined, personal),
       };
     },
     onReadError: "drop",
@@ -753,7 +756,7 @@ async function main(): Promise<number> {
             return (await import("./commands/hook.js")).hookStatus();
           case "agent-event":
             if (parsed.kind === "cursor-agent-event") return runCursorAgentEvent(parsed.promptHook);
-            if (parsed.kind === "copilot-agent-event") return runCopilotAgentEvent(parsed.harness, parsed.event);
+            if (parsed.kind === "copilot-agent-event") return runCopilotAgentEvent(parsed.harness, parsed.event, parsed.personal);
             if (parsed.kind === "agent-event") {
               if (parsed.adapter === "gemini-cli") return runGeminiAgentEvent();
               const { agentEvent } = await import("./commands/agent-hook.js");

@@ -7,6 +7,7 @@
 //! including panics — ends here with exit 0. Cursor prompt hooks also return an
 //! explicit allow response.
 
+mod copilot_repo;
 mod write;
 
 use std::collections::BTreeMap;
@@ -25,6 +26,7 @@ enum Cmd {
     DeskHook {
         harness: String,
         event: Option<String>,
+        personal: bool,
     },
     ShellEnv,
 }
@@ -41,15 +43,23 @@ fn run() {
         return;
     };
     match cmd {
-        Cmd::DeskHook { harness, event } => desk_hook(harness, event.as_deref()),
+        Cmd::DeskHook {
+            harness,
+            event,
+            personal,
+        } => desk_hook(harness, event.as_deref(), personal),
         Cmd::ShellEnv => shell_env(),
     }
 }
 
-fn desk_hook(harness: String, event: Option<&str>) {
+fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
     let cursor_prompt = harness == "cursor" && event == Some("beforeSubmitPrompt");
     if cursor_prompt {
         allow_cursor_prompt();
+    }
+    let copilot_pre = personal && matches!(event, Some("preToolUse" | "PreToolUse"));
+    if copilot_pre {
+        allow_copilot_tool();
     }
     let (data, oversize) = read_stdin();
     let home = rocky_home();
@@ -76,6 +86,18 @@ fn desk_hook(harness: String, event: Option<&str>) {
     {
         allow_cursor_prompt();
     }
+    if personal && let SpoolBody::Event { event } = &body {
+        if !copilot_pre && event.hook_event_name == "PreToolUse" {
+            allow_copilot_tool();
+        }
+        if event
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| copilot_repo::owns_event(cwd, &event.hook_event_name))
+        {
+            return;
+        }
+    }
     let config_dir = SHELL_ENV_VARS
         .iter()
         .find(|&&(_, h)| h == harness)
@@ -92,6 +114,10 @@ fn desk_hook(harness: String, event: Option<&str>) {
 
 fn allow_cursor_prompt() {
     let _ = std::io::stdout().write_all(b"{\"continue\":true}\n");
+}
+
+fn allow_copilot_tool() {
+    let _ = std::io::stdout().write_all(b"{\"permissionDecision\":\"allow\"}\n");
 }
 
 /// Spools the shell's config-directory variables. Reads no stdin, and writes
@@ -122,7 +148,7 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty() && value.len() <= ENV_VALUE_CAP)
 }
 
-/// Accept `desk-hook <harness> [event]` or `shell-env`.
+/// Accept `desk-hook <harness> [event]` or `shell-env`. Managed Copilot hooks mark their origin.
 fn parse_argv() -> Option<Cmd> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next()?;
@@ -138,9 +164,16 @@ fn parse_argv() -> Option<Cmd> {
         Some(event) => Some(cut_id(&event.into_string().ok()?)),
         None => None,
     };
-    args.next()
-        .is_none()
-        .then_some(Cmd::DeskHook { harness, event })
+    let personal = match args.next() {
+        None => false,
+        Some(flag) if harness == "copilot-cli" && event.is_some() && flag == "--personal" => true,
+        Some(_) => return None,
+    };
+    args.next().is_none().then_some(Cmd::DeskHook {
+        harness,
+        event,
+        personal,
+    })
 }
 
 /// Cap the harness id at [`ID_CAP`] bytes on a char boundary.
