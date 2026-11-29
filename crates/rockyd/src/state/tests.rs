@@ -66,7 +66,7 @@ fn session_start_is_idle() {
 }
 
 #[test]
-fn vendor_hooks_drive_the_existing_lifecycle() {
+fn native_cline_hooks_drive_the_existing_lifecycle() {
     use rocky_proto::hook::{Capture, parse_hook_payload_for};
 
     let mut st = StatusState::new();
@@ -76,19 +76,25 @@ fn vendor_hooks_drive_the_existing_lifecycle() {
         prompt: true,
     };
     let lifecycle = [
-        (br#"{"event":"TaskStart","taskId":"s","cwd":"C:/r"}"#.as_slice(), Idle),
-        (br#"{"event":"beforeSubmitPrompt","sessionId":"s","prompt":"check it"}"#, Working),
-        (br#"{"event":"preToolUse","sessionId":"s","toolName":"execute","toolUseId":"t"}"#, Working),
-        (br#"{"event":"postToolUse","sessionId":"s","toolName":"execute","toolUseId":"t","exitCode":1}"#, Working),
-        (br#"{"event":"TaskComplete","taskId":"s"}"#, Done),
+        (br#"{"hookName":"agent_start","taskId":"s","workspaceRoots":["C:/r"],"agent_id":"root","parent_agent_id":null}"#.as_slice(), Idle),
+        (br#"{"hookName":"prompt_submit","taskId":"s","userPromptSubmit":{"prompt":"check it","attachments":[]},"agent_id":"root","parent_agent_id":null}"#, Working),
+        (br#"{"hookName":"tool_call","taskId":"s","tool_call":{"id":"t","name":"run_commands","input":{"command":"node --version"}},"agent_id":"root","parent_agent_id":null}"#, Working),
+        (br#"{"hookName":"tool_result","taskId":"s","tool_result":{"id":"t","name":"run_commands","input":{"command":"node --version"},"error":"command failed","durationMs":45},"agent_id":"root","parent_agent_id":null}"#, Working),
+        (br#"{"hookName":"agent_end","taskId":"s","agent_id":"root","parent_agent_id":null}"#, Done),
     ];
     st.set_session_harness("s", "cline");
     for (i, (raw, status)) in lifecycle.into_iter().enumerate() {
         let event = parse_hook_payload_for("cline", raw, capture).unwrap();
+        if i == 1 {
+            assert_eq!(event.prompt.as_deref(), Some("check it"));
+        }
         st.apply(&event, 100 + i as u64, &mut repo);
         assert_eq!(st.get(&key).unwrap().status, status);
         if i == 2 {
-            assert_eq!(st.get(&key).unwrap().action.unwrap().tool_name, "Bash");
+            let action = st.get(&key).unwrap().action.unwrap();
+            assert_eq!(action.tool_name, "Bash");
+            assert_eq!(action.command.as_deref(), Some("node --version"));
+            assert_eq!(action.tool_use_id.as_deref(), Some("t"));
         } else if i == 3 {
             assert_eq!(st.get(&key).unwrap().action, None);
         }
@@ -96,6 +102,80 @@ fn vendor_hooks_drive_the_existing_lifecycle() {
     let agent = st.get(&key).unwrap();
     assert_eq!(agent.failures, 1);
     assert_eq!(agent.harness.as_deref(), Some("cline"));
+    assert!(
+        st.timeline(&key)
+            .iter()
+            .any(|step| step.kind == TimelineKind::Tool && step.outcome == Some(Outcome::Failed))
+    );
+}
+
+#[test]
+fn gemini_after_tool_error_marks_edit_failed_in_state() {
+    use rocky_proto::hook::{Capture, parse_hook_payload_for};
+    use serde_json::json;
+
+    let capture = Capture {
+        tool_text: false,
+        prompt: false,
+    };
+    let key = main_key("s");
+    let before = br#"{"hook_event_name":"BeforeTool","session_id":"s","cwd":"C:/r","tool_name":"write_file","tool_use_id":"t","tool_input":{"file_path":"C:/r/a.ts"}}"#;
+    for (error, outcome, failures) in [
+        (
+            json!({"type":"FILE_WRITE_ERROR","message":"cannot write file"}),
+            Outcome::Failed,
+            1,
+        ),
+        (serde_json::Value::Null, Outcome::Ok, 0),
+    ] {
+        let mut st = StatusState::new();
+        st.apply(
+            &parse_hook_payload_for("gemini-cli", before, capture).unwrap(),
+            1,
+            &mut repo,
+        );
+        let after = serde_json::to_vec(&json!({
+            "hook_event_name":"AfterTool", "session_id":"s", "tool_name":"write_file", "tool_use_id":"t",
+            "tool_response":{"error":error,"llmContent":"write result"}
+        })).unwrap();
+        let event = parse_hook_payload_for("gemini-cli", &after, capture).unwrap();
+        assert_eq!(event.exit_code, None);
+        st.apply(&event, 2, &mut repo);
+        let state = st.get(&key).unwrap();
+        assert_eq!(state.action, None);
+        assert_eq!(state.failures, failures);
+        let timeline = st.timeline(&key);
+        let edit = timeline
+            .iter()
+            .find(|step| step.kind == TimelineKind::Tool)
+            .unwrap();
+        assert_eq!(edit.tool_name.as_deref(), Some("Write"));
+        assert_eq!(edit.outcome, Some(outcome));
+    }
+}
+
+#[test]
+fn cursor_stop_status_drives_daemon_terminal_state() {
+    use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+    let capture = Capture {
+        tool_text: false,
+        prompt: false,
+    };
+    let key = main_key("s");
+    for (native, canonical, status) in [
+        ("completed", "Stop", Done),
+        ("aborted", "Interrupt", Idle),
+        ("error", "StopFailure", Failed),
+    ] {
+        let mut st = StatusState::new();
+        st.apply(&ev("UserPromptSubmit", "s", None), 1, &mut repo);
+        let raw = serde_json::to_vec(&serde_json::json!({"hook_event_name":"stop","conversation_id":"s","status":native,"loop_count":0})).unwrap();
+        let event = parse_hook_payload_for("cursor", &raw, capture).unwrap();
+        assert_eq!(event.hook_event_name, canonical);
+        st.apply(&event, 2, &mut repo);
+        assert_eq!(st.get(&key).unwrap().status, status);
+    }
 }
 
 #[test]

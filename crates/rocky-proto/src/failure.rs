@@ -29,11 +29,17 @@ fn assertion_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(ASSERTION_PATTERN).expect("assertion pattern is valid"))
 }
 
-fn parse_exit_code_line(line: &str) -> Option<i32> {
+fn parse_exit_code_line(line: &str, vendor: bool) -> Option<i32> {
     let rest = line
         .strip_prefix("Exit code: ")
-        .or_else(|| line.strip_prefix("Exit Code: "))
-        .or_else(|| line.strip_prefix("Exit code "))?;
+        .or_else(|| line.strip_prefix("Exit code "))
+        .or_else(|| {
+            if vendor {
+                line.strip_prefix("Exit Code: ")
+            } else {
+                None
+            }
+        })?;
     let digits = rest.strip_prefix('-').unwrap_or(rest);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -68,6 +74,8 @@ struct VendorResult<'a> {
     data: Option<&'a RawValue>,
     #[serde(borrow, alias = "Stderr")]
     stderr: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
     #[serde(
         borrow,
         rename = "llmContent",
@@ -81,6 +89,13 @@ pub(crate) fn integer_code(raw: &RawValue) -> Option<i32> {
     serde_json::from_str(raw.get()).ok()
 }
 
+pub(crate) fn has_vendor_result_error(result: &RawValue) -> bool {
+    serde_json::from_str::<VendorResult<'_>>(result.get())
+        .ok()
+        .and_then(|fields| fields.error)
+        .is_some_and(|error| error.get().starts_with(['{', '"']))
+}
+
 pub(crate) fn parse_vendor_command_result(
     result: &RawValue,
     keep_text: bool,
@@ -90,7 +105,7 @@ pub(crate) fn parse_vendor_command_result(
     let Ok(fields) = serde_json::from_str::<VendorResult<'_>>(json) else {
         return encoded
             .as_deref()
-            .map(|text| parse_command_failure(text, keep_text))
+            .map(|text| parse_vendor_command_failure(text, keep_text))
             .unwrap_or_default();
     };
     let code = fields.exit_code.and_then(integer_code).or_else(|| {
@@ -109,7 +124,7 @@ pub(crate) fn parse_vendor_command_result(
     let head = if keep_text {
         let stderr = fields.stderr.and_then(json_string);
         let text = stderr.as_deref().filter(|s| !s.is_empty()).unwrap_or(body);
-        parse_command_failure(text, true).1
+        parse_vendor_command_failure(text, true).1
     } else {
         None
     };
@@ -127,7 +142,7 @@ fn vendor_text_outcome(text: &str) -> (Option<i32>, &str) {
         let code = prefix
             .lines()
             .next()
-            .and_then(|line| parse_exit_code_line(line.trim()));
+            .and_then(|line| parse_exit_code_line(line.trim(), true));
         return (code, prefix);
     };
     // Gemini appends the exit code just before optional process metadata.
@@ -138,7 +153,7 @@ fn vendor_text_outcome(text: &str) -> (Option<i32>, &str) {
             if line.starts_with("Exit Code: ") {
                 let head = before.trim_end_matches('\r');
                 return (
-                    parse_exit_code_line(line),
+                    parse_exit_code_line(line, true),
                     if head == "(empty)" { "" } else { head },
                 );
             }
@@ -164,6 +179,17 @@ fn scan_prefix(text: &str) -> &str {
 
 /// Extract an optional exit code and bounded, redacted head error line from `error`.
 pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Option<String>) {
+    parse_failure(error, keep_text, false)
+}
+
+pub(crate) fn parse_vendor_command_failure(
+    error: &str,
+    keep_text: bool,
+) -> (Option<i32>, Option<String>) {
+    parse_failure(error, keep_text, true)
+}
+
+fn parse_failure(error: &str, keep_text: bool, vendor: bool) -> (Option<i32>, Option<String>) {
     let mut lines = scan_prefix(error)
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line).trim());
@@ -172,8 +198,9 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
     let mut envelope = false;
     let exit_code = match lines.next() {
         Some(first) => {
-            if let Some(code) = parse_exit_code_line(first) {
-                envelope = first.starts_with("Exit code: ") || first.starts_with("Exit Code: ");
+            if let Some(code) = parse_exit_code_line(first, vendor) {
+                envelope = first.starts_with("Exit code: ")
+                    || (vendor && first.starts_with("Exit Code: "));
                 Some(code)
             } else {
                 first_remaining = Some(first);

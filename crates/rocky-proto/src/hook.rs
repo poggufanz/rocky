@@ -24,8 +24,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use crate::failure::{
-    canonical_command_tool, integer_code, is_command_tool, parse_command_failure,
-    parse_vendor_command_result,
+    canonical_command_tool, has_vendor_result_error, integer_code, is_command_tool,
+    parse_command_failure, parse_vendor_command_failure, parse_vendor_command_result,
 };
 use crate::redact::{bound_prompt, bound_tool_text};
 
@@ -141,6 +141,9 @@ struct VendorFields<'a> {
         alias = "hook"
     )]
     event: Option<String>,
+    #[serde(rename = "hookName")]
+    cline_event: Option<String>,
+    parent_agent_id: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
     conversation_id: Option<String>,
@@ -150,7 +153,7 @@ struct VendorFields<'a> {
     tool_name: Option<String>,
     #[serde(rename = "toolUseId", alias = "toolCallId")]
     tool_use_id: Option<String>,
-    #[serde(borrow)]
+    #[serde(borrow, alias = "workspaceRoots")]
     workspace_roots: Option<&'a RawValue>,
     #[serde(borrow, rename = "toolArgs", alias = "toolInput")]
     tool_input: Option<&'a RawValue>,
@@ -158,15 +161,36 @@ struct VendorFields<'a> {
         borrow,
         rename = "toolResult",
         alias = "tool_result",
-        alias = "tool_output",
-        alias = "output"
+        alias = "tool_output"
     )]
     tool_response: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_call: Option<&'a RawValue>,
+    #[serde(borrow, rename = "userPromptSubmit")]
+    cline_prompt: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    error_message: Option<String>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    status: Option<String>,
     #[serde(borrow, rename = "exitCode")]
     exit_code: Option<&'a RawValue>,
     command: Option<Value>,
     #[serde(alias = "filePath")]
     file_path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ClineToolCall<'a> {
+    id: Option<String>,
+    name: Option<String>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClinePrompt {
+    prompt: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -287,8 +311,8 @@ pub fn parse_hook_payload_for(
     let raw: Raw<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
     match HarnessWireFamily::for_harness(harness) {
         HarnessWireFamily::ClaudeJson => parse_claude_family(harness, raw, capture),
-        HarnessWireFamily::GeminiJson => parse_gemini_family(raw, bytes, capture),
-        HarnessWireFamily::FlatJson => parse_flat_family(raw, bytes, capture),
+        HarnessWireFamily::GeminiJson => parse_gemini_family(harness, raw, bytes, capture),
+        HarnessWireFamily::FlatJson => parse_flat_family(harness, raw, bytes, capture),
         HarnessWireFamily::Generic => parse_generic_family(raw, capture),
     }
 }
@@ -313,13 +337,16 @@ fn parse_claude_family(
 }
 
 fn parse_gemini_family(
+    harness: &str,
     raw: Raw<'_>,
     bytes: &[u8],
     capture: Capture,
 ) -> Result<HookEvent, DropReason> {
-    parse_vendor_family(raw, bytes, capture, |name| match name {
+    let failed = raw.tool_response.is_some_and(has_vendor_result_error);
+    parse_vendor_family(harness, raw, bytes, capture, |name| match name {
         "BeforeAgent" => "UserPromptSubmit",
         "BeforeTool" => "PreToolUse",
+        "AfterTool" if failed => "PostToolUseFailure",
         "AfterTool" => "PostToolUse",
         "AfterToolFailure" => "PostToolUseFailure",
         "AfterAgent" => "Stop",
@@ -328,19 +355,27 @@ fn parse_gemini_family(
 }
 
 fn parse_flat_family(
+    harness: &str,
     raw: Raw<'_>,
     bytes: &[u8],
     capture: Capture,
 ) -> Result<HookEvent, DropReason> {
-    parse_vendor_family(raw, bytes, capture, |name| match name {
-        "sessionStart" | "TaskStart" => "SessionStart",
-        "beforeSubmitPrompt" | "userPromptSubmit" | "userPromptSubmitted" => "UserPromptSubmit",
-        "preToolUse" | "beforeShellExecution" => "PreToolUse",
-        "postToolUse" | "afterShellExecution" | "afterFileEdit" | "PostFileSave" => "PostToolUse",
+    parse_vendor_family(harness, raw, bytes, capture, |name| match name {
+        "sessionStart" | "TaskStart" | "agent_start" | "agent_resume" => "SessionStart",
+        "beforeSubmitPrompt" | "userPromptSubmit" | "userPromptSubmitted" | "prompt_submit" => {
+            "UserPromptSubmit"
+        }
+        "preToolUse" | "beforeShellExecution" | "tool_call" => "PreToolUse",
+        "postToolUse"
+        | "afterShellExecution"
+        | "afterFileEdit"
+        | "PostFileSave"
+        | "tool_result" => "PostToolUse",
         "postToolUseFailure" => "PostToolUseFailure",
-        "stop" | "agentStop" | "AgentStop" | "TaskComplete" | "TaskCancel" => "Stop",
-        "interrupt" => "Interrupt",
-        "sessionEnd" => "SessionEnd",
+        "stop" | "agentStop" | "AgentStop" | "TaskComplete" | "TaskCancel" | "agent_end" => "Stop",
+        "agent_error" => "StopFailure",
+        "interrupt" | "agent_abort" => "Interrupt",
+        "sessionEnd" | "session_shutdown" => "SessionEnd",
         _ => name,
     })
 }
@@ -363,6 +398,7 @@ fn vendor_tool_input(input: &RawValue) -> Option<RawToolInput> {
 }
 
 fn parse_vendor_family<'a>(
+    harness: &str,
     mut raw: Raw<'a>,
     bytes: &'a [u8],
     capture: Capture,
@@ -371,9 +407,54 @@ fn parse_vendor_family<'a>(
     let vendor: VendorFields<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
     let original_name = raw
         .hook_event_name
-        .or(vendor.event)
+        .as_deref()
+        .or(vendor.event.as_deref())
+        .or(vendor.cline_event.as_deref())
+        .or_else(|| {
+            // Copilot's camelCase tool hooks identify their phase by result/error fields.
+            if harness != "copilot-cli" || vendor.session_id.is_none() || vendor.tool_name.is_none()
+            {
+                return None;
+            }
+            Some(if raw.error.as_ref().is_some_and(Value::is_string) {
+                "PostToolUseFailure"
+            } else if vendor.tool_response.is_some() {
+                "PostToolUse"
+            } else {
+                "PreToolUse"
+            })
+        })
         .ok_or(DropReason::Parse)?;
-    raw.hook_event_name = Some(event_name(&original_name).to_owned());
+    let cline_tool = match original_name {
+        "tool_call" => vendor.tool_call,
+        "tool_result" => vendor.tool_response,
+        _ => None,
+    }
+    .and_then(|tool| serde_json::from_str::<ClineToolCall<'_>>(tool.get()).ok())
+    .unwrap_or_default();
+    let normalized = match (harness, original_name, vendor.status.as_deref()) {
+        ("cursor", "stop" | "Stop", Some("aborted")) => "Interrupt",
+        ("cursor", "stop" | "Stop", Some("error")) => "StopFailure",
+        (_, "tool_result", _) if cline_tool.error.is_some() => "PostToolUseFailure",
+        _ => event_name(original_name),
+    };
+    let cursor_diagnostic = capture.tool_text
+        && raw.is_interrupt != Some(true)
+        && harness == "cursor"
+        && normalized == "PostToolUseFailure";
+    if matches!(harness, "cline" | "kilocode")
+        && vendor.cline_event.is_some()
+        && vendor.parent_agent_id.is_none()
+    {
+        raw.agent_id = None;
+    }
+    if original_name == "prompt_submit" {
+        raw.prompt = raw.prompt.or_else(|| {
+            serde_json::from_str::<ClinePrompt>(vendor.cline_prompt?.get())
+                .ok()?
+                .prompt
+        });
+    }
     raw.session_id = raw
         .session_id
         .or(vendor.session_id)
@@ -386,22 +467,33 @@ fn parse_vendor_family<'a>(
     raw.tool_name = raw
         .tool_name
         .or(vendor.tool_name)
-        .or_else(|| match original_name.as_str() {
+        .or(cline_tool.name)
+        .or_else(|| match original_name {
             "beforeShellExecution" | "afterShellExecution" => Some("Bash".to_owned()),
             "afterFileEdit" | "PostFileSave" => Some("Edit".to_owned()),
             _ => None,
         });
-    raw.tool_use_id = raw.tool_use_id.or(vendor.tool_use_id);
+    raw.tool_use_id = raw.tool_use_id.or(vendor.tool_use_id).or(cline_tool.id);
     raw.tool_response = raw.tool_response.or(vendor.tool_response);
     raw.exit_code = raw.exit_code.or(vendor.exit_code);
     let mut input = raw
         .tool_input
         .or(vendor.tool_input)
+        .or(cline_tool.input)
         .and_then(vendor_tool_input)
         .unwrap_or_default();
     input.command = input.command.or(vendor.command);
     input.file_path = input.file_path.or(vendor.file_path);
-    project_hook(raw, input, capture, Dialect::Vendor)
+    raw.hook_event_name = Some(normalized.to_owned());
+    let mut event = project_hook(raw, input, capture, Dialect::Vendor)?;
+    if cursor_diagnostic && event.error_head.is_none() {
+        let line = vendor
+            .error_message
+            .as_deref()
+            .and_then(|text| text.lines().find(|line| !line.trim().is_empty()));
+        event.error_head = bound_text(line, &mut event.truncated, bound_tool_text);
+    }
+    Ok(event)
 }
 
 fn project_hook(
@@ -418,6 +510,7 @@ fn project_hook(
         let canonical = match tool.as_str() {
             "write_file" => Some("Write"),
             "replace" | "edit_file" | "str_replace_editor" => Some("Edit"),
+            "run_commands" => Some("Bash"),
             name => canonical_command_tool(name),
         };
         if let Some(canonical) = canonical
@@ -492,7 +585,13 @@ fn project_hook(
     {
         let keep_text = command_tool && capture.tool_text;
         let (text_code, head) = failure
-            .map(|text| parse_command_failure(text, keep_text))
+            .map(|text| {
+                if vendor {
+                    parse_vendor_command_failure(text, keep_text)
+                } else {
+                    parse_command_failure(text, keep_text)
+                }
+            })
             .unwrap_or_default();
         if vendor_result {
             let (result_code, result_head) = raw
@@ -642,14 +741,14 @@ mod tests {
             ),
             (
                 "copilot-cli",
-                json!({"event":"preToolUse", "sessionId":"c", "toolName":"bash", "toolArgs":"{\"command\":\"echo hello\"}", "toolUseId":"t"}),
+                json!({"sessionId":"c", "timestamp":1768473000000_i64, "cwd":"/repo", "toolName":"bash", "toolArgs":"{\"command\":\"echo hello\"}"}),
                 "PreToolUse",
                 "c",
             ),
             (
                 "cline",
-                json!({"hook":"TaskComplete", "taskId":"c"}),
-                "Stop",
+                json!({"hookName":"agent_start", "clineVersion":"1.0.0", "timestamp":"2026-01-15T10:30:00Z", "taskId":"c", "workspaceRoots":["/repo"], "userId":"user", "agent_id":"root", "parent_agent_id":null}),
+                "SessionStart",
                 "c",
             ),
             (
@@ -662,13 +761,40 @@ mod tests {
             let event = parse(harness, raw, ALL_CAPTURE);
             assert_eq!(event.hook_event_name, expected_name);
             assert_eq!(event.session_id, expected_session);
-            if harness == "cursor" {
+            if matches!(harness, "cursor" | "cline") {
                 assert_eq!(event.cwd.as_deref(), Some("/repo"));
+                assert_eq!(event.agent_id, None);
             } else if harness == "copilot-cli" {
                 assert_eq!(event.tool_name.as_deref(), Some("Bash"));
                 assert_eq!(event.command.as_deref(), Some("echo hello"));
-                assert_eq!(event.tool_use_id.as_deref(), Some("t"));
+                assert_eq!(event.tool_use_id, None);
             }
+        }
+    }
+
+    #[test]
+    fn copilot_native_tool_hooks_infer_phase_only_when_unnamed() {
+        let pre = json!({"sessionId":"s", "timestamp":1768473000000_i64, "cwd":"/repo", "toolName":"bash", "toolArgs":{"command":"node --version"}});
+        let mut post = pre.clone();
+        post["toolResult"] = json!({"resultType":"success", "textResultForLlm":"v24"});
+        let mut failed = pre;
+        failed["error"] = json!("command timed out");
+        for (raw, expected) in [
+            (post, "PostToolUse"),
+            (failed, "PostToolUseFailure"),
+            (
+                json!({"hookEventName":"PreToolUse", "sessionId":"s", "toolName":"bash", "error":"extra field"}),
+                "PreToolUse",
+            ),
+            (
+                json!({"hook_event_name":"PreToolUse", "session_id":"s", "tool_name":"Bash", "tool_input":{"command":"node --version"}}),
+                "PreToolUse",
+            ),
+        ] {
+            assert_eq!(
+                parse("copilot-cli", raw, ALL_CAPTURE).hook_event_name,
+                expected
+            );
         }
     }
 
@@ -731,8 +857,8 @@ mod tests {
     fn successful_or_unknown_vendor_completion_does_not_retain_output() {
         for exit_code in [json!(0), Value::Null, json!("7"), json!(1i64 << 32)] {
             let raw = json!({
-                "event":"afterShellExecution", "conversation_id":"s", "command":"echo hi",
-                "exitCode":exit_code, "output":"error: arbitrary stdout",
+                "hook_event_name":"afterShellExecution", "conversation_id":"s", "command":"echo hi",
+                "exitCode":exit_code, "output":"Exit code: 7\nerror: example",
             });
             let event = parse("cursor", raw, ALL_CAPTURE);
             assert_eq!(event.hook_event_name, "PostToolUse");
@@ -741,6 +867,53 @@ mod tests {
             assert_eq!(event.exit_code, (exit_code == json!(0)).then_some(0));
             assert_eq!(event.error_head, None);
         }
+        let native = json!({"hook_event_name":"afterShellExecution", "conversation_id":"s", "command":"echo hi", "duration":12, "sandbox":false, "output":"{\"exitCode\":7,\"stderr\":\"error: example\"}"});
+        let event = parse("cursor", native, ALL_CAPTURE);
+        assert_eq!((event.exit_code, event.error_head), (None, None));
+    }
+
+    #[test]
+    fn cursor_failure_diagnostic_is_bounded_redacted_and_gated() {
+        let mut raw = json!({
+            "hook_event_name":"postToolUseFailure", "conversation_id":"s", "tool_name":"Shell", "tool_use_id":"t",
+            "error_message":format!("error: ghp_abcdefghijklmnopqrstuvwxyz0123456789 {}\nPRIVATE_SECOND_LINE", "é".repeat(250)),
+            "failure_type":"timeout", "is_interrupt":false,
+        });
+        let event = parse("cursor", raw.clone(), ALL_CAPTURE);
+        assert_eq!(event.hook_event_name, "PostToolUseFailure");
+        assert_eq!(event.exit_code, None);
+        assert!(event.truncated);
+        let head = event.error_head.unwrap();
+        assert!(head.starts_with("error: [redacted github token]"));
+        assert_eq!(head.chars().count(), TOOL_TEXT_MAX_CHARS);
+        assert!(!head.contains("PRIVATE_SECOND_LINE"));
+
+        raw["error_message"] = json!("Exit code: 7");
+        let event = parse("cursor", raw.clone(), ALL_CAPTURE);
+        assert_eq!(event.exit_code, None);
+        assert_eq!(event.error_head.as_deref(), Some("Exit code: 7"));
+        let off = Capture {
+            tool_text: false,
+            prompt: true,
+        };
+        assert_eq!(parse("cursor", raw.clone(), off).error_head, None);
+        raw["is_interrupt"] = json!(true);
+        assert_eq!(parse("cursor", raw, ALL_CAPTURE).error_head, None);
+    }
+
+    #[test]
+    fn codex_does_not_treat_vendor_exit_spelling_as_a_result() {
+        let raw = json!({
+            "hook_event_name":"PostToolUse", "session_id":"s", "tool_name":"exec_command",
+            "tool_response":"Exit Code: 7\nerror: example",
+        });
+        let legacy = parse("codex", raw.clone(), ALL_CAPTURE);
+        assert_eq!((legacy.exit_code, legacy.error_head), (None, None));
+        let vendor = parse("generic", raw, ALL_CAPTURE);
+        assert_eq!(
+            (vendor.exit_code, vendor.error_head.as_deref()),
+            (Some(7), Some("error: example"))
+        );
     }
 
     #[test]
