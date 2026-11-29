@@ -220,7 +220,7 @@ function decimalValue(token: string): string {
   return sign + significant + "e" + power;
 }
 
-async function canRewriteCodexNumbers(read: CurrentConfig["read"]): Promise<boolean> {
+export async function canRewriteCodexNumbers(read: CurrentConfig["read"]): Promise<boolean> {
   if (read.status === "missing") return true;
   const { createScanner, SyntaxKind } = await import("jsonc-parser");
   const scanner = createScanner(read.bytes.toString("utf8"), true);

@@ -6,8 +6,10 @@
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
-import { defaultAgentHooksTarget, hasOwnedGateGroup } from "../agent-hooks.js";
+import { canonicalPath } from "../../core/memory-read.js";
+import { defaultAgentHooksTarget, hasOwnedGateGroup, prepareMutation } from "../agent-hooks.js";
 import type { McpRegistration } from "../clients.js";
+import { defaultCodexHooksTarget, validateCodexHooksRoot, type CodexHooksTarget } from "../codex-hooks.js";
 import type { RepoListEntry } from "./repo-list.js";
 import { DESK_MARKER } from "../desk-hooks.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
@@ -18,6 +20,7 @@ import {
   inspectClaudeSettings,
   removeClaudeSettings,
 } from "./claude-settings.js";
+import { applyCodexHooks, codexHooksSnippets, inspectCodexHooks, removeCodexHooks } from "./codex-hooks.js";
 import { detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
   applyMcp,
@@ -83,6 +86,7 @@ export interface AutoResult {
 interface Scope {
   harnesses: readonly McpHarnessId[];
   claudeSettings: readonly SettingsTarget[];
+  codexHooks: readonly CodexTarget[];
   mcp: readonly McpTarget[];
   shell: boolean;
 }
@@ -121,6 +125,8 @@ function refusedSettingsReport(target: SettingsTarget): AutoTargetReport {
  * picks it up, instead of showing a refusal for something nothing went wrong in.
  */
 function readyMcpTargets(harness: McpHarnessId, d: DetectEnv, locations: readonly string[]) {
+  // Codex MCP registration edits config.toml, which Desk auto-setup keeps read-only.
+  if (harness === "codex") return [];
   return mcpTargets(harness, d, locations)
     .filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
 }
@@ -170,6 +176,41 @@ function claudeSettingsTargets(ctx: AutoContext, locations: readonly string[]): 
   return targets;
 }
 
+type CodexTarget = CodexHooksTarget & { refusal?: string };
+
+function codexHooksTargets(
+  d: DetectEnv,
+  locations: readonly string[],
+  { includeMissingDefault = false }: { includeMissingDefault?: boolean } = {},
+): CodexTarget[] {
+  const targets = new Map<string, CodexTarget>();
+  function add(target: CodexTarget): void {
+    const key = canonicalPath(target.hooksPath, { platform: d.platform });
+    if (!targets.has(key)) targets.set(key, target);
+  }
+
+  const resolved = defaultCodexHooksTarget(d.home, d.env);
+  if (resolved.status === "resolved") {
+    if (includeMissingDefault || safeLstat(resolved.target.codexHome).status !== "missing") add(resolved.target);
+  } else {
+    const codexHome = d.env.CODEX_HOME || join(d.home, ".codex");
+    add({ codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml"), refusal: resolved.reason });
+  }
+  for (const codexHome of locations) {
+    add({ codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml") });
+  }
+  return [...targets.values()];
+}
+
+/** Recheck each location just before its operation, including between awaited writes. */
+function codexHooksRefusal(target: CodexTarget, d: DetectEnv): AutoTargetReport | undefined {
+  const checked = target.refusal === undefined
+    ? validateConfigLocation("codex", target.codexHome, d)
+    : { ok: false as const, reason: target.refusal };
+  if (checked.ok) return undefined;
+  return { harness: "codex", kind: "desk-hooks", path: target.hooksPath, state: "refused", detail: checked.reason };
+}
+
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
   const off = record?.harness_off ?? [];
   const harnesses = detectHarnesses(ctx.detect)
@@ -181,6 +222,7 @@ function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
   return {
     harnesses,
     claudeSettings,
+    codexHooks: harnesses.includes("codex") ? codexHooksTargets(ctx.detect, locationsOf(record, "codex")) : [],
     mcp: harnesses.flatMap((harness) => readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))),
     shell: record === undefined || record.shell_hook,
   };
@@ -197,6 +239,13 @@ export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined):
         reports.push(...(target.refusal === undefined
           ? inspectClaudeSettings(target.path, ctx.paths)
           : [refusedSettingsReport(target)]));
+      }
+    } else if (harness === "codex") {
+      for (const target of scope.codexHooks) {
+        const refusal = codexHooksRefusal(target, ctx.detect);
+        reports.push(...(refusal === undefined
+          ? inspectCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths)
+          : [refusal]));
       }
     }
     for (const target of scope.mcp) {
@@ -236,25 +285,38 @@ function readText(path: string): string | undefined {
   }
 }
 
+type ExpectedCandidate = ExpectedFile & { readVerifiedBytes?: () => string | undefined };
+
+function readCodexExpectedBytes(target: CodexTarget, d: DetectEnv): string | undefined {
+  if (codexHooksRefusal(target, d) !== undefined) return undefined;
+  try {
+    const { read } = prepareMutation(target.hooksPath);
+    validateCodexHooksRoot(read.value);
+    return read.status === "valid" ? read.bytes.toString("utf8") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Keeps only snippets actually present in the file now, and turns a target
  * whose own bytes are incomplete into an error instead of a false success.
  */
 function expectedFilesAfterWrite(
-  candidates: readonly ExpectedFile[],
+  candidates: readonly ExpectedCandidate[],
   reports: AutoTargetReport[],
 ): ExpectedFile[] {
-  const merged = new Map<string, string[]>();
+  const merged = new Map<string, ExpectedCandidate>();
   for (const candidate of candidates) {
-    const snippets = merged.get(candidate.path) ?? [];
+    const entry = merged.get(candidate.path) ?? { ...candidate, snippets: [] };
     for (const snippet of candidate.snippets) {
-      if (snippet.length > 0 && !snippets.includes(snippet)) snippets.push(snippet);
+      if (snippet.length > 0 && !entry.snippets.includes(snippet)) entry.snippets.push(snippet);
     }
-    merged.set(candidate.path, snippets);
+    merged.set(candidate.path, entry);
   }
   const files: ExpectedFile[] = [];
-  for (const [path, snippets] of merged) {
-    const bytes = readText(path);
+  for (const { path, snippets, readVerifiedBytes } of merged.values()) {
+    const bytes = readVerifiedBytes === undefined ? readText(path) : readVerifiedBytes();
     const present = bytes === undefined
       ? []
       : snippets.filter((snippet) => bytes.includes(snippet));
@@ -273,7 +335,7 @@ function expectedFilesAfterWrite(
 }
 
 /** Apply every in-scope target, then publish the bytes a daemon will check. */
-export function applyAll(ctx: AutoContext, record: ConsentRecord): AutoTargetReport[] {
+export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise<AutoTargetReport[]> {
   const configDirs = refreshedConfigDirs(ctx, record);
   if (JSON.stringify(configDirs) !== JSON.stringify(record.config_dirs)) {
     writeConsentRecord(ctx.rockyHome, { ...record, config_dirs: configDirs });
@@ -281,7 +343,7 @@ export function applyAll(ctx: AutoContext, record: ConsentRecord): AutoTargetRep
   const scope = scopeOf(ctx, { ...record, config_dirs: configDirs });
   let expected: ExpectedRecord = readExpected(ctx.rockyHome);
   const reports: AutoTargetReport[] = [];
-  const candidates: ExpectedFile[] = [];
+  const candidates: ExpectedCandidate[] = [];
 
   for (const harness of scope.harnesses) {
     if (harness === "claude-code") {
@@ -301,6 +363,24 @@ export function applyAll(ctx: AutoContext, record: ConsentRecord): AutoTargetRep
           snippets: claudeSettingsSnippets(ctx.paths, keptGate)
             .filter((snippet) => deskHealthy || !snippet.includes(DESK_MARKER)),
         });
+      }
+    } else if (harness === "codex") {
+      for (const target of scope.codexHooks) {
+        const refusal = codexHooksRefusal(target, ctx.detect);
+        if (refusal !== undefined) {
+          reports.push(refusal);
+          continue;
+        }
+        const snippets = codexHooksSnippets(ctx.paths);
+        const hookReports = await applyCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths);
+        reports.push(...hookReports);
+        if (hookReports.some((report) => report.state === "ok" || report.state === "written")) {
+          candidates.push({
+            path: target.hooksPath,
+            snippets,
+            readVerifiedBytes: () => readCodexExpectedBytes(target, ctx.detect),
+          });
+        }
       }
     }
     for (const target of scope.mcp) {
@@ -332,7 +412,7 @@ export function applyAll(ctx: AutoContext, record: ConsentRecord): AutoTargetRep
  * Remove every default and recorded target in any consent state. Retained
  * recovery copies are pruned so a completed removal leaves nothing behind.
  */
-export function removeAll(ctx: AutoContext, record: ConsentRecord | undefined): AutoTargetReport[] {
+export async function removeAll(ctx: AutoContext, record: ConsentRecord | undefined): Promise<AutoTargetReport[]> {
   const expected = readExpected(ctx.rockyHome);
   const reports: AutoTargetReport[] = [];
   const touched = new Set<string>();
@@ -346,6 +426,7 @@ export function removeAll(ctx: AutoContext, record: ConsentRecord | undefined): 
     reports.push(...removedReports);
     if (!removedReports.some((entry) => entry.state === "refused")) touched.add(target.path);
   }
+  reports.push(...await removeCodexTargets(ctx, record));
   for (const harness of AUTO_MCP_HARNESSES) {
     for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))) {
       const report = removeMcp(target, ctx.registration, expected.history[target.path] ?? []);
@@ -365,15 +446,34 @@ export function removeAll(ctx: AutoContext, record: ConsentRecord | undefined): 
   return reports;
 }
 
+async function removeCodexTargets(ctx: AutoContext, record: ConsentRecord | undefined): Promise<AutoTargetReport[]> {
+  const reports: AutoTargetReport[] = [];
+  for (const target of codexHooksTargets(ctx.detect, locationsOf(record, "codex"))) {
+    const refusal = codexHooksRefusal(target, ctx.detect);
+    if (refusal !== undefined) {
+      reports.push(refusal);
+      continue;
+    }
+    const removed = await removeCodexHooks(target.hooksPath, ctx.paths);
+    reports.push(...removed);
+    if (removed.some((report) => report.state === "ok" || report.state === "written")
+      && codexHooksRefusal(target, ctx.detect) === undefined) {
+      pruneSupersededTransactions(target.hooksPath);
+    }
+  }
+  return reports;
+}
+
 /** Remove one harness's defaults and recorded locations, then its expectations. */
-export function removeHarness(
+export async function removeHarness(
   ctx: AutoContext,
   record: ConsentRecord | undefined,
   harness: McpHarnessId,
-): AutoTargetReport[] {
+): Promise<AutoTargetReport[]> {
   const expected = readExpected(ctx.rockyHome);
   const reports: AutoTargetReport[] = [];
   const removed = new Set<string>();
+  const codexExpectations = new Set<string>();
 
   if (harness === "claude-code") {
     for (const target of claudeSettingsTargets(ctx, locationsOf(record, "claude-code"))) {
@@ -385,6 +485,14 @@ export function removeHarness(
       reports.push(...removedReports);
       if (!removedReports.some((entry) => entry.state === "refused")) removed.add(target.path);
     }
+  } else if (harness === "codex") {
+    reports.push(...await removeCodexTargets(ctx, record));
+    // Stop monitoring disabled locations, including an absent default and legacy MCP expectations.
+    const locations = locationsOf(record, "codex");
+    for (const target of codexHooksTargets(ctx.detect, locations, { includeMissingDefault: true })) {
+      codexExpectations.add(target.hooksPath);
+      codexExpectations.add(target.configTomlPath);
+    }
   }
   for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))) {
     const report = removeMcp(target, ctx.registration, expected.history[target.path] ?? []);
@@ -394,7 +502,7 @@ export function removeHarness(
   for (const path of removed) pruneSupersededTransactions(path);
   writeExpected(ctx.rockyHome, {
     v: 1,
-    files: expected.files.filter((file) => !removed.has(file.path)),
+    files: expected.files.filter((file) => !removed.has(file.path) && !codexExpectations.has(file.path)),
     history: expected.history,
   });
   return reports;

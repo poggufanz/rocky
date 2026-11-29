@@ -86,7 +86,7 @@ function transactionFixture(
   return transactionDirectory;
 }
 
-test("remove keeps the recovery copy beside a refused MCP path", (t) => {
+test("remove keeps the recovery copy beside a refused MCP path", async (t) => {
   if (skipIfSymlinkUnavailable(t, "dir")) return;
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-auto-engine-link-")));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -98,20 +98,20 @@ test("remove keeps the recovery copy beside a refused MCP path", (t) => {
   const target = join(link, ".claude.json");
   const retained = transactionFixture(real, target, "1234-abcd", "committed", "{}\n");
 
-  const reports = removeAll(f.ctx, undefined);
+  const reports = await removeAll(f.ctx, undefined);
 
   assert.equal(existsSync(retained), true);
   const mine = reports.find((report) => report.path === target);
   assert.equal(mine?.state, "refused");
 });
 
-test("remove recovers a pending transaction when the target file is gone", (t) => {
+test("remove recovers a pending transaction when the target file is gone", async (t) => {
   const f = fixture(t);
   const target = join(f.home, ".claude.json");
   const pending = transactionFixture(f.home, target, "4242-0123", "displaced", "{\"keep\":true}\n");
   assert.equal(existsSync(target), false);
 
-  const reports = removeAll(f.ctx, undefined);
+  const reports = await removeAll(f.ctx, undefined);
 
   const mine = reports.find((report) => report.path === target);
   assert.notEqual(mine?.state, "refused");
@@ -122,14 +122,14 @@ test("remove recovers a pending transaction when the target file is gone", (t) =
   );
 });
 
-test("remove reports a missing MCP target with no pending transaction as ok", (t) => {
+test("remove reports a missing MCP target with no pending transaction as ok", async (t) => {
   const f = fixture(t);
   const target = join(f.home, ".claude.json");
-  const reports = removeAll(f.ctx, undefined);
+  const reports = await removeAll(f.ctx, undefined);
   assert.equal(reports.find((report) => report.path === target)?.state, "ok");
 });
 
-test("remove keeps the recovery copy beside settings the engine refuses to rewrite", (t) => {
+test("remove keeps the recovery copy beside settings the engine refuses to rewrite", async (t) => {
   const f = fixture(t);
   const claudeDir = join(f.home, ".claude");
   mkdirSync(claudeDir);
@@ -137,7 +137,7 @@ test("remove keeps the recovery copy beside settings the engine refuses to rewri
   writeFileSync(settings, "{ not json");
   const retained = transactionFixture(claudeDir, settings, "1234-abcd", "committed", "{}\n");
 
-  const reports = removeAll(f.ctx, undefined);
+  const reports = await removeAll(f.ctx, undefined);
 
   assert.equal(reports.some((report) => report.path === settings && report.state === "refused"), true);
   assert.equal(existsSync(retained), true);
@@ -182,10 +182,10 @@ test("a missing home .claude adds no target and no refusal under CLAUDE_CONFIG_D
   );
 });
 
-test("removal also covers home settings when CLAUDE_CONFIG_DIR points at a profile", (t) => {
+test("removal also covers home settings when CLAUDE_CONFIG_DIR points at a profile", async (t) => {
   const { f, homeFile } = profileWithHome(t, true);
 
-  const reports = removeAll(f.ctx, undefined);
+  const reports = await removeAll(f.ctx, undefined);
 
   assert.equal(reports.some((report) => report.path === homeFile && report.kind === "agent-hooks"), true);
 });
@@ -200,14 +200,14 @@ function geminiOnPath(f: Fixture): string {
   return target.path;
 }
 
-test("a detected harness whose config folder does not exist yet gets no target", (t) => {
+test("a detected harness whose config folder does not exist yet gets no target", async (t) => {
   const f = fixture(t);
   const geminiPath = geminiOnPath(f);
 
   const gemini = inspectAll(f.ctx, undefined).filter((report) => report.harness === "gemini-cli");
 
   assert.deepEqual(gemini, []);
-  assert.equal(removeAll(f.ctx, undefined).some((report) => report.path === geminiPath), false);
+  assert.equal((await removeAll(f.ctx, undefined)).some((report) => report.path === geminiPath), false);
 });
 
 test("the harness gets its target once its config folder appears", (t) => {
