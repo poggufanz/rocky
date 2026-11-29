@@ -69,7 +69,12 @@ impl DeskView {
                             &mut self.block_diff,
                             card_lang,
                         );
-                        self.linger.observe(&msg, self.ctl.model.agents(), now);
+                        self.linger.observe_inbox(
+                            &msg,
+                            self.ctl.model.agents(),
+                            now,
+                            self.ctl.cmd_id,
+                        );
                         if let Some(live) = self.live_detail.as_mut() {
                             live.track_grace(&self.linger, &self.ctl.model, now, Some(&msg));
                         }

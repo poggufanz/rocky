@@ -105,6 +105,7 @@ pub struct SessionLinger {
     duration_ms: u64,
     capture_prompts: bool,
     capture_tool_text: bool,
+    tool_text_off_request_id: u64,
     entries: BTreeMap<AgentKey, GraceEntry>,
 }
 
@@ -124,8 +125,15 @@ impl GraceEntry {
             && self.agent.last_event_ms == other.agent.last_event_ms
     }
 
-    fn timeline_at_finish(&self, entries: &[TimelineEntry]) -> Option<Vec<TimelineEntry>> {
-        let end = self.finished_ms.unwrap_or(self.agent.last_event_ms);
+    fn timeline_at_finish(
+        &self,
+        entries: &[TimelineEntry],
+        cached: &[TimelineEntry],
+    ) -> Option<Vec<TimelineEntry>> {
+        let end = self.finished_ms.unwrap_or_else(|| {
+            let cached_end = cached.iter().map(|entry| entry.ms).max().unwrap_or(0);
+            self.agent.last_event_ms.max(cached_end)
+        });
         let mut timeline = Vec::new();
         for entry in entries.iter().filter(|entry| entry.ms <= end) {
             timeline.push(entry.clone());
@@ -167,6 +175,12 @@ struct SelectedGrace {
     timeline: Option<Vec<TimelineEntry>>,
 }
 
+fn scrub_timeline(entries: &mut [TimelineEntry]) {
+    for entry in entries {
+        entry.text = None;
+    }
+}
+
 impl LiveSelection {
     pub(crate) fn new(project: ProjectId, key: AgentKey) -> Self {
         Self {
@@ -186,6 +200,14 @@ impl LiveSelection {
     ) {
         let entry = self.list_grace(linger, now_ms);
         if let Some(grace) = &mut self.grace {
+            if !linger.capture_tool_text {
+                grace.entry.scrub_tool_text();
+                if model.settings().is_none_or(|settings| settings.tool_text)
+                    && let Some(timeline) = &mut grace.timeline
+                {
+                    scrub_timeline(timeline);
+                }
+            }
             let current = entry.filter(|entry| entry.same_turn(&grace.entry));
             if !linger.capture_prompts || current.is_some_and(|entry| entry.agent.prompt.is_none())
             {
@@ -193,52 +215,38 @@ impl LiveSelection {
             }
             // An empty reply may come from a daemon that has already dropped the agent.
             if current.is_some()
-                && let Some(ServerMsg::Timeline { key, entries, .. }) = msg
+                && let Some(ServerMsg::Timeline { id, key, entries }) = msg
                 && *key == self.key
                 && model.accepts_timeline(key)
-                && let Some(timeline) = grace.entry.timeline_at_finish(entries)
+                && let Some(mut timeline) = grace
+                    .entry
+                    .timeline_at_finish(entries, grace.timeline.as_deref().unwrap_or_default())
                 && (!timeline.is_empty() || grace.timeline.as_ref().is_none_or(Vec::is_empty))
             {
+                // Only a request sent after the off broadcast is known to return scrubbed text.
+                if grace.entry.tool_text_scrubbed
+                    && (linger.capture_tool_text || *id <= linger.tool_text_off_request_id)
+                {
+                    scrub_timeline(&mut timeline);
+                }
                 grace.timeline = Some(timeline);
             }
         } else if let Some(entry) = entry {
-            let timeline = model
+            let mut timeline = model
                 .agents()
                 .get(&self.key)
                 .filter(|a| workspace_project(a) == self.project)
                 .and_then(|_| model.timeline(&self.key))
-                .and_then(|timeline| entry.timeline_at_finish(timeline));
+                .and_then(|timeline| entry.timeline_at_finish(timeline, timeline));
+            if entry.tool_text_scrubbed
+                && let Some(timeline) = &mut timeline
+            {
+                scrub_timeline(timeline);
+            }
             self.grace = Some(SelectedGrace {
                 entry: entry.clone(),
                 timeline,
             });
-        }
-        if let Some(grace) = &mut self.grace {
-            if !linger.capture_tool_text {
-                grace.entry.scrub_tool_text();
-            }
-            if grace.entry.tool_text_scrubbed
-                && let Some(entries) = &mut grace.timeline
-            {
-                // shortcut: preserve paths by built-in tool name, use provenance when the wire carries it.
-                for entry in entries.iter_mut().filter(|entry| match entry.kind {
-                    TimelineKind::Tool => !matches!(
-                        entry.tool_name.as_deref(),
-                        Some(
-                            "Read"
-                                | "Edit"
-                                | "Write"
-                                | "MultiEdit"
-                                | "NotebookEdit"
-                                | "apply_patch"
-                        )
-                    ),
-                    TimelineKind::NeedsYou | TimelineKind::SubagentStart => true,
-                    _ => false,
-                }) {
-                    entry.text = None;
-                }
-            }
         }
     }
 
@@ -298,6 +306,7 @@ impl SessionLinger {
             duration_ms,
             capture_prompts: true,
             capture_tool_text: true,
+            tool_text_off_request_id: 0,
             entries: BTreeMap::new(),
         }
     }
@@ -309,8 +318,21 @@ impl SessionLinger {
         previous: &BTreeMap<AgentKey, AgentStatus>,
         now_ms: u64,
     ) {
+        self.observe_inbox(msg, previous, now_ms, 0);
+    }
+
+    pub(crate) fn observe_inbox(
+        &mut self,
+        msg: &ServerMsg,
+        previous: &BTreeMap<AgentKey, AgentStatus>,
+        now_ms: u64,
+        last_request_id: u64,
+    ) {
         if let ServerMsg::Snapshot { settings, .. } | ServerMsg::Settings { settings } = msg {
             self.capture_prompts = settings.cards;
+            if self.capture_tool_text && !settings.tool_text {
+                self.tool_text_off_request_id = last_request_id;
+            }
             self.capture_tool_text = settings.tool_text;
             if !settings.cards || !settings.tool_text {
                 for entry in self.entries.values_mut() {

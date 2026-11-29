@@ -73,7 +73,7 @@ fn apply_selected(
     msg: ServerMsg,
     now_ms: u64,
 ) {
-    linger.observe(&msg, model.agents(), now_ms);
+    linger.observe_inbox(&msg, model.agents(), now_ms, 1);
     selected.track_grace(linger, model, now_ms, Some(&msg));
     model.apply(msg);
 }
@@ -212,15 +212,15 @@ fn residual_review_grace_reply_stops_at_the_pinned_turn_finish() {
 fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
     use rocky_proto::settings::Settings;
 
-    let path = step_entry(
+    let read_command = step_entry(
         1_070,
         TimelineKind::Tool,
         Some("Read"),
-        Some("src/lib.rs"),
+        Some("private command carried by Read"),
         None,
         None,
     );
-    let entries = vec![grace_command(Some(GRACE_COMMAND)), path];
+    let entries = vec![grace_command(Some(GRACE_COMMAND)), read_command];
     let (mut model, mut linger, mut selected, child) = child_grace(entries.clone());
     assert_eq!(
         selected
@@ -238,7 +238,7 @@ fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
         },
     };
     apply_selected(&mut model, &mut linger, &mut selected, settings, 2_010);
-    let expected = Some(vec![(1_050, "Bash".into()), (1_070, "src/lib.rs".into())]);
+    let expected = Some(vec![(1_050, "Bash".into()), (1_070, "Read".into())]);
     assert_eq!(
         selected.detail(&model, UiLang::Id, 2_010).unwrap().steps,
         expected
@@ -261,6 +261,90 @@ fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
     assert_eq!(
         reopened.detail(&model, UiLang::Id, 2_030).unwrap().steps,
         expected
+    );
+}
+
+#[test]
+fn residual_review_daemon_scrubbed_reply_keeps_a_custom_tool_path() {
+    use rocky_proto::settings::Settings;
+
+    let (mut model, mut linger, mut selected, child) = child_grace(vec![]);
+    let off = ServerMsg::Settings {
+        settings: Settings {
+            tool_text: false,
+            ..Settings::default()
+        },
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, off.clone(), 2_010);
+    let reply = ServerMsg::Timeline {
+        id: 2,
+        key: child.key,
+        entries: vec![
+            grace_command(None),
+            step_entry(
+                1_070,
+                TimelineKind::Tool,
+                Some("CustomFileTool"),
+                Some("src/lib.rs"),
+                None,
+                None,
+            ),
+        ],
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, reply, 2_020);
+    apply_selected(&mut model, &mut linger, &mut selected, off, 2_030);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_030).unwrap().steps,
+        Some(vec![(1_050, "Bash".into()), (1_070, "src/lib.rs".into())])
+    );
+}
+
+#[test]
+fn residual_review_offline_grace_keeps_steps_newer_than_the_last_status() {
+    let working = agent("offline", "", Status::Working, 1_000);
+    let mut model = Model::new();
+    model.apply(snapshot(vec![working.clone()]));
+    model.set_inspected(Some(working.key.clone()));
+    let entries = vec![grace_command(Some(GRACE_COMMAND))];
+    model.apply(timeline_msg(working.key.clone(), entries.clone()));
+    let mut linger = SessionLinger::default();
+    let mut selected = LiveSelection::new(workspace_project(&working), working.key.clone());
+    let expected = Some(vec![(1_050, GRACE_COMMAND.into())]);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 1_900).unwrap().steps,
+        expected
+    );
+
+    let removed = ServerMsg::Status {
+        op: StatusOp::Remove,
+        agent: working.clone(),
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, removed, 2_000);
+    let detail = selected.detail(&model, UiLang::En, 2_000).unwrap();
+    assert_eq!(detail.grace, Some(GraceState::Offline));
+    assert_eq!(detail.steps, expected);
+
+    let reply = timeline_msg(
+        working.key,
+        vec![
+            TimelineEntry {
+                ms: 1_030,
+                ..grace_command(Some("echo earlier step"))
+            },
+            entries[0].clone(),
+            TimelineEntry {
+                ms: 1_070,
+                ..grace_command(Some("echo unobserved step"))
+            },
+        ],
+    );
+    apply_selected(&mut model, &mut linger, &mut selected, reply, 2_010);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_010).unwrap().steps,
+        Some(vec![
+            (1_030, "echo earlier step".into()),
+            (1_050, GRACE_COMMAND.into()),
+        ])
     );
 }
 
