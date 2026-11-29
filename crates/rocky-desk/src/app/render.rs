@@ -21,8 +21,8 @@ use crate::ui::modal::card_modal;
 use crate::ui::notices::notices_card;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
+use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
-use crate::ui::tooltip::{SURFACE_SUBTLE, TEXT_DARK};
 use rocky_proto::pipe::Status;
 
 impl Render for DeskView {
@@ -32,8 +32,21 @@ impl Render for DeskView {
             View::Consent | View::Removed => None,
             _ => Some(self.active_tab()),
         };
-        let bar = title_bar(lang, tabs, window, cx, Self::select_tab);
-        let page = self.page(window, cx);
+        let theme = self.theme_mode.palette();
+        let on_theme_toggle = cx.listener(|this, _, _, cx| {
+            this.theme_mode = this.theme_mode.toggle();
+            cx.notify();
+        });
+        let bar = title_bar(
+            lang,
+            self.theme_mode,
+            tabs,
+            window,
+            cx,
+            Self::select_tab,
+            on_theme_toggle,
+        );
+        let page = self.page(theme, window, cx);
         // With nothing focused, gpui sends keys to the window root only, past
         // this view's handler; holding page focus keeps Tab and Escape working.
         if window.focused(cx).is_none() {
@@ -46,8 +59,8 @@ impl Render for DeskView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(SURFACE_SUBTLE))
-            .text_color(rgb(TEXT_DARK))
+            .bg(rgb(theme.bg_canvas))
+            .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.on_root_key(ev, window, cx);
             }))
@@ -74,6 +87,7 @@ impl Render for DeskView {
                 .unwrap_or_default();
             let body = if self.ctl.view == View::BlockDiff {
                 block_diff_view(
+                    theme,
                     lang,
                     self.card_detail.as_ref(),
                     self.block_diff.as_ref(),
@@ -82,10 +96,17 @@ impl Render for DeskView {
                 )
                 .into_any_element()
             } else {
-                card_detail_view(lang, self.card_detail.as_ref(), cx, Self::on_card_action)
-                    .into_any_element()
+                card_detail_view(
+                    theme,
+                    lang,
+                    self.card_detail.as_ref(),
+                    cx,
+                    Self::on_card_action,
+                )
+                .into_any_element()
             };
             root = root.child(card_modal(
+                theme,
                 lang,
                 &key,
                 body,
@@ -123,10 +144,16 @@ impl DeskView {
     }
 
     /// The page under the title bar for the current view.
-    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn page(
+        &mut self,
+        theme: &'static ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let lang = self.ctl.ui_lang;
         if self.ctl.view == View::Consent {
             return consent_screen(
+                theme,
                 &self.consent,
                 lang,
                 cx.listener(|this, _, _, cx| {
@@ -142,6 +169,7 @@ impl DeskView {
         if self.ctl.view == View::Removed {
             let home = self.ctl.rocky_home.display().to_string();
             return removed_screen(
+                theme,
                 lang,
                 &home,
                 self.setup.removed_cleanup_errors(),
@@ -159,6 +187,7 @@ impl DeskView {
         }
         if !warnings.is_empty() {
             page = page.child(notices_card(
+                theme,
                 lang,
                 &warnings,
                 self.notices_open,
@@ -174,6 +203,7 @@ impl DeskView {
                 .child(self.settings_panel(cx))
                 .child(self.setup_panel(cx))
                 .child(div().flex().justify_end().pt_1().pb_3().child(kit::button(
+                    theme,
                     SharedString::from("quit"),
                     tr(lang, &Msg::MenuQuit),
                     kit::Weight::Normal,
@@ -207,6 +237,7 @@ impl DeskView {
                 .is_empty()
                 .then(|| self.cards.empty_msg());
             page = page.child(flow_section(
+                theme,
                 lang,
                 &graph,
                 self.cards.loading(),

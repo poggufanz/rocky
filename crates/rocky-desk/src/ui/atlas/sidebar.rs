@@ -7,9 +7,9 @@ use super::{AtlasAction, OnAtlasAction};
 use crate::atlas_model::ProjectId;
 use crate::atlas_model::projects::{ProjectRow, ProjectState};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
-use crate::ui::harness::{HarnessKind, session_badge};
+use crate::ui::harness::{HarnessKind, session_badge_with_theme};
 use crate::ui::status::{failures_chip, status_pill};
-use crate::ui::tooltip::{BORDER_LIGHT, CARD_BG, ROW_HOVER_BG, TEXT_DARK, TEXT_MUTED, TEXT_SUBTLE};
+use crate::ui::theme::ThemePalette;
 use rocky_proto::pipe::Status;
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 224.0;
@@ -19,6 +19,7 @@ const BADGE_ICON: f32 = 14.0;
 /// The project list: a 224 px column, or a full-width scrolling strip when
 /// `horizontal` is set for narrow windows.
 pub fn sidebar<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     rows: &[ProjectRow],
     selected: Option<&ProjectId>,
@@ -30,15 +31,12 @@ pub fn sidebar<T: 'static>(
         .iter()
         .enumerate()
         .map(|(idx, row)| {
-            project_button(
-                lang,
-                row,
-                idx,
-                selected == Some(&row.id),
-                horizontal,
-                cx,
-                on,
-            )
+            let button = project_button(theme, lang, row, idx, selected == Some(&row.id), cx, on);
+            if horizontal {
+                button.w(px(STRIP_ROW_WIDTH)).flex_shrink_0()
+            } else {
+                button
+            }
         })
         .collect();
     if horizontal {
@@ -52,7 +50,7 @@ pub fn sidebar<T: 'static>(
         .pb(px(4.0))
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_SUBTLE))
+        .text_color(rgb(theme.text_secondary))
         .child(atlas_text(lang, &AtlasMsg::Projects));
     div()
         .w(px(SIDEBAR_WIDTH))
@@ -76,33 +74,29 @@ fn strip() -> Stateful<Div> {
 }
 
 fn project_button<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     row: &ProjectRow,
     idx: usize,
     selected: bool,
-    horizontal: bool,
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Stateful<Div> {
     let id = row.id.clone();
-    let mut button = row_body(lang, row, selected)
+    let mut button = row_body(theme, lang, row, selected)
         .id(SharedString::from(format!("atlas-project-{idx}")))
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectProject(id.clone()), window, cx);
         }));
     if !selected {
-        button = button.hover(|s| s.bg(rgb(ROW_HOVER_BG)));
-    }
-    if horizontal {
-        button = button.w(px(STRIP_ROW_WIDTH)).flex_shrink_0();
+        button = button.hover(|s| s.bg(rgb(theme.bg_surface_hover)));
     }
     button
 }
 
-/// The row's look without click handling: selected rows are white with a
-/// light border, others transparent with a same-size transparent border.
-fn row_body(lang: UiLang, row: &ProjectRow, selected: bool) -> Div {
+/// The selected row uses a filled surface and the same border width as its neighbors.
+fn row_body(theme: &ThemePalette, lang: UiLang, row: &ProjectRow, selected: bool) -> Div {
     let name = row
         .name
         .clone()
@@ -116,23 +110,24 @@ fn row_body(lang: UiLang, row: &ProjectRow, selected: bool) -> Div {
         .rounded(px(8.0))
         .border_1();
     body = if selected {
-        body.bg(rgb(CARD_BG)).border_color(rgb(BORDER_LIGHT))
+        body.bg(rgb(theme.bg_selected))
+            .border_color(rgb(theme.border_strong))
     } else {
         body.border_color(gpui::transparent_black())
     };
-    body.child(name_line(lang, &name, row.state))
-        .child(badge_line(lang, row))
+    body.child(name_line(theme, lang, &name, row.state))
+        .child(badge_line(theme, lang, row))
 }
 
-fn name_line(lang: UiLang, name: &str, state: ProjectState) -> Div {
+fn name_line(theme: &ThemePalette, lang: UiLang, name: &str, state: ProjectState) -> Div {
     let state_el = match state {
-        ProjectState::NeedsYou => status_pill(lang, Status::NeedsYou),
-        ProjectState::Working => status_pill(lang, Status::Working),
+        ProjectState::NeedsYou => status_pill(theme, lang, Status::NeedsYou),
+        ProjectState::Working => status_pill(theme, lang, Status::Working),
         ProjectState::Quiet { idle_secs } => div()
             .flex_shrink_0()
             .whitespace_nowrap()
             .text_size(px(11.5))
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(theme.text_secondary))
             .child(tr(lang, &Msg::Age { secs: idle_secs })),
     };
     div()
@@ -146,23 +141,28 @@ fn name_line(lang: UiLang, name: &str, state: ProjectState) -> Div {
                 .truncate()
                 .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(name.to_string()),
         )
         .child(state_el)
 }
 
-fn badge_line(lang: UiLang, row: &ProjectRow) -> Div {
+fn badge_line(theme: &ThemePalette, lang: UiLang, row: &ProjectRow) -> Div {
     let mut line = div().flex().flex_wrap().items_center().gap(px(4.0));
     for chip in &row.sessions {
         let kind = HarnessKind::from_id(chip.harness.as_deref());
-        line = line.child(session_badge(&kind, chip.status, px(BADGE_ICON)));
+        line = line.child(session_badge_with_theme(
+            theme,
+            &kind,
+            chip.status,
+            px(BADGE_ICON),
+        ));
     }
     if row.failures > 0 {
-        line = line.child(failures_chip(card_text(
-            lang,
-            &CardMsg::FailuresChip { n: row.failures },
-        )));
+        line = line.child(failures_chip(
+            theme,
+            card_text(lang, &CardMsg::FailuresChip { n: row.failures }),
+        ));
     }
     line
 }
@@ -176,7 +176,7 @@ mod tests {
     use crate::atlas_model::ProjectId;
     use crate::atlas_model::projects::{ProjectRow, ProjectState, SessionChip};
     use crate::i18n::UiLang;
-    use crate::ui::tooltip::{BORDER_LIGHT, CARD_BG};
+    use crate::ui::theme::ThemeMode;
 
     fn row() -> ProjectRow {
         ProjectRow {
@@ -197,17 +197,20 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_is_white_with_light_border() {
-        let mut selected = row_body(UiLang::En, &row(), true);
-        let style = selected.style();
-        assert_eq!(style.background, Some(Fill::from(Hsla::from(rgb(CARD_BG)))));
-        assert_eq!(style.border_color, Some(Hsla::from(rgb(BORDER_LIGHT))));
+    fn selected_row_uses_the_active_palette() {
+        for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
+            let fill = Fill::from(Hsla::from(rgb(theme.bg_selected)));
+            let mut selected = row_body(theme, UiLang::En, &row(), true);
+            let style = selected.style();
+            assert_eq!(style.background.as_ref(), Some(&fill));
+            assert_eq!(
+                style.border_color,
+                Some(Hsla::from(rgb(theme.border_strong)))
+            );
 
-        let mut other = row_body(UiLang::En, &row(), false);
-        assert_ne!(
-            other.style().background,
-            Some(Fill::from(Hsla::from(rgb(CARD_BG))))
-        );
+            let mut other = row_body(theme, UiLang::En, &row(), false);
+            assert_ne!(other.style().background.as_ref(), Some(&fill));
+        }
     }
 
     #[test]

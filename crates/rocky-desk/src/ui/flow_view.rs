@@ -19,10 +19,8 @@ use crate::flow_model::{EdgeKind, FlowGraph};
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
-use crate::ui::tooltip::{
-    BORDER_SUBTLE, CARD_BG, LINK, ROW_HOVER_BG, TEXT_DARK, TEXT_MUTED, TEXT_SUBTLE, mono_font,
-    tooltip_view,
-};
+use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::{mono_font, tooltip_view};
 
 const ROW_H: f32 = 30.0;
 const PAD_Y: f32 = 14.0;
@@ -34,15 +32,6 @@ const RIGHT_FRAC: f32 = 0.36;
 const SUB_INDENT: f32 = 14.0;
 const NODE: f32 = 8.0;
 const MAX_STRANDS: u32 = 4;
-
-/// Ink for changes: 9.8:1 on white, the strongest mark on the panel.
-const STRAND_CHANGE: u32 = 0x44403C;
-/// Grey for reads: 3.3:1 on white, the graphics minimum.
-const STRAND_READ: u32 = 0x938C86;
-/// Branch from a main agent to its subagent.
-const STRAND_BRANCH: u32 = 0xB5AFA9;
-/// Strands outside the hovered agent or file step back to this.
-const STRAND_FADED: u32 = 0xE7E5E4;
 
 /// Which row the pointer is over, to bring its strands forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +47,7 @@ pub type OnFlowHover<T> = fn(&mut T, FlowHover, bool, &mut Context<T>);
 /// list's own empty message when there are no cards at all.
 #[allow(clippy::too_many_arguments)]
 pub fn flow_section<T: 'static>(
+    theme: &'static ThemePalette,
     lang: UiLang,
     graph: &FlowGraph,
     loading: bool,
@@ -79,11 +69,11 @@ pub fn flow_section<T: 'static>(
             .px(px(14.0))
             .py(px(18.0))
             .rounded(px(8.0))
-            .bg(rgb(CARD_BG))
+            .bg(rgb(theme.bg_surface))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(theme.border_subtle))
             .text_size(px(12.5))
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(theme.text_secondary))
             .child(card_text(lang, &copy));
         let note = if loading {
             motion::pulse(note, SharedString::from("flow-loading")).into_any_element()
@@ -93,8 +83,8 @@ pub fn flow_section<T: 'static>(
         return section.child(note);
     }
 
-    section = section.child(header(lang, graph.turns));
-    section = section.child(panel(graph, lang, hover, cx, on_action, on_hover));
+    section = section.child(header(theme, lang, graph.turns));
+    section = section.child(panel(theme, graph, lang, hover, cx, on_action, on_hover));
 
     let mut more: Vec<String> = Vec::new();
     if graph.hidden_lanes > 0 {
@@ -118,14 +108,14 @@ pub fn flow_section<T: 'static>(
             div()
                 .px(px(2.0))
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(more.join(" \u{00b7} ")),
         );
     }
     section
 }
 
-fn header(lang: UiLang, turns: usize) -> Div {
+fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
     div()
         .flex()
         .flex_wrap()
@@ -137,7 +127,7 @@ fn header(lang: UiLang, turns: usize) -> Div {
             div()
                 .min_w_0()
                 .text_size(px(12.5))
-                .text_color(rgb(TEXT_SUBTLE))
+                .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::FlowCaption { turns })),
         )
         .child(
@@ -147,17 +137,17 @@ fn header(lang: UiLang, turns: usize) -> Div {
                 .items_center()
                 .gap(px(12.0))
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_SUBTLE))
+                .text_color(rgb(theme.text_secondary))
                 .child(legend_item(
-                    swatch_line(STRAND_READ, 1.0),
+                    swatch_line(theme.text_muted, 1.0),
                     card_text(lang, &CardMsg::FlowLegendRead),
                 ))
                 .child(legend_item(
-                    swatch_line(STRAND_CHANGE, 2.0),
+                    swatch_line(theme.text_primary, 2.0),
                     card_text(lang, &CardMsg::FlowLegendChanged),
                 ))
                 .child(legend_item(
-                    swatch_line(LINK, 2.0),
+                    swatch_line(theme.status_running.fg, 2.0),
                     card_text(lang, &CardMsg::FlowLegendWorking),
                 )),
         )
@@ -187,6 +177,7 @@ fn row_y(i: usize, count: usize, total: usize) -> f32 {
 }
 
 fn panel<T: 'static>(
+    theme: &'static ThemePalette,
     graph: &FlowGraph,
     lang: UiLang,
     hover: Option<FlowHover>,
@@ -196,15 +187,15 @@ fn panel<T: 'static>(
 ) -> Div {
     let total = rows(graph);
     let height = total as f32 * ROW_H + 2.0 * PAD_Y;
-    let strands = strand_specs(graph, hover, total);
+    let strands = strand_specs(theme, graph, hover, total);
 
     let mut panel = div()
         .relative()
         .w_full()
         .h(px(height))
-        .bg(rgb(CARD_BG))
+        .bg(rgb(theme.bg_surface))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
         .rounded(px(8.0))
         .overflow_hidden()
         .child(
@@ -225,9 +216,14 @@ fn panel<T: 'static>(
         let y = row_y(i, lane_count, total);
         let lit = hover.is_none_or(|h| lane_lit(graph, h, i));
         nodes.push(node(
+            theme,
             NodeSide::Left,
             y,
-            if lane.working { LINK } else { TEXT_DARK },
+            if lane.working {
+                theme.status_running.fg
+            } else {
+                theme.text_primary
+            },
             true,
             lit,
         ));
@@ -253,8 +249,8 @@ fn panel<T: 'static>(
             .border_1()
             .border_color(gpui::transparent_black())
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
-            .focus(|s| s.border_color(rgb(LINK)))
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .focus(|s| s.border_color(rgb(theme.accent)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 on_hover(this, FlowHover::Lane(i), *hovered, cx);
             }))
@@ -263,7 +259,7 @@ fn panel<T: 'static>(
             }))
             .tooltip({
                 let lines = vec![TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest))];
-                move |window, cx| tooltip_view(lines.clone(), window, cx)
+                move |window, cx| tooltip_view(theme, lines.clone(), window, cx)
             })
             .child(
                 div()
@@ -275,7 +271,11 @@ fn panel<T: 'static>(
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(rgb(if lit { TEXT_DARK } else { TEXT_MUTED }))
+                    .text_color(rgb(if lit {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    }))
                     .child(if lane.label.is_empty() {
                         card_text(lang, &CardMsg::MainAgent)
                     } else {
@@ -288,7 +288,7 @@ fn panel<T: 'static>(
                     .flex_none()
                     .font_family(mono_font())
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(lane.short_id.clone()),
             );
         }
@@ -301,9 +301,14 @@ fn panel<T: 'static>(
         let lit = hover.is_none_or(|h| file_lit(graph, h, i));
         let changed = file.changers > 0;
         nodes.push(node(
+            theme,
             NodeSide::Right,
             y,
-            if changed { STRAND_CHANGE } else { STRAND_READ },
+            if changed {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            },
             changed,
             lit,
         ));
@@ -338,25 +343,25 @@ fn panel<T: 'static>(
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
-                .focus(|s| s.border_color(rgb(LINK)))
+                .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+                .focus(|s| s.border_color(rgb(theme.accent)))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     on_hover(this, FlowHover::File(i), *hovered, cx);
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
                 }))
-                .tooltip(move |window, cx| tooltip_view(lines.clone(), window, cx))
+                .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .font_family(mono_font())
                         .text_size(px(12.0))
-                        .text_color(rgb(match (lit, changed) {
-                            (true, true) => TEXT_DARK,
-                            (true, false) => TEXT_SUBTLE,
-                            (false, _) => TEXT_MUTED,
+                        .text_color(rgb(if lit && changed {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
                         }))
                         .child(file.label.clone()),
                 ),
@@ -373,8 +378,8 @@ enum NodeSide {
 
 /// A node dot on the strand edge. Filled for agents and changed files,
 /// a ring for files only read.
-fn node(side: NodeSide, y: f32, color: u32, filled: bool, lit: bool) -> Div {
-    let color = if lit { color } else { STRAND_FADED };
+fn node(theme: &ThemePalette, side: NodeSide, y: f32, color: u32, filled: bool, lit: bool) -> Div {
+    let color = if lit { color } else { theme.border_subtle };
     let el = div()
         .absolute()
         .top(px(y - NODE / 2.0))
@@ -383,7 +388,7 @@ fn node(side: NodeSide, y: f32, color: u32, filled: bool, lit: bool) -> Div {
         .rounded_full()
         .border(px(1.5))
         .border_color(rgb(color))
-        .bg(rgb(if filled { color } else { CARD_BG }));
+        .bg(rgb(if filled { color } else { theme.bg_surface }));
     match side {
         NodeSide::Left => el.left(relative(LEFT_FRAC)).ml(px(-NODE / 2.0)),
         NodeSide::Right => el.right(relative(RIGHT_FRAC)).mr(px(-NODE / 2.0)),
@@ -421,7 +426,12 @@ struct StrandSpec {
     branch: bool,
 }
 
-fn strand_specs(graph: &FlowGraph, hover: Option<FlowHover>, total: usize) -> Vec<StrandSpec> {
+fn strand_specs(
+    theme: &ThemePalette,
+    graph: &FlowGraph,
+    hover: Option<FlowHover>,
+    total: usize,
+) -> Vec<StrandSpec> {
     let lanes = graph.lanes.len();
     let files = graph.files.len();
     let left = LEFT_FRAC;
@@ -436,7 +446,11 @@ fn strand_specs(graph: &FlowGraph, hover: Option<FlowHover>, total: usize) -> Ve
                 to: (left, row_y(i, lanes, total)),
                 spread: (0.0, 0.0),
                 width: 1.2,
-                color: if lit { STRAND_BRANCH } else { STRAND_FADED },
+                color: if lit {
+                    theme.text_muted
+                } else {
+                    theme.border_subtle
+                },
                 branch: true,
             });
         }
@@ -452,12 +466,12 @@ fn strand_specs(graph: &FlowGraph, hover: Option<FlowHover>, total: usize) -> Ve
         let lane = &graph.lanes[e.lane];
         let lit = hover.is_none_or(|h| edge_lit(graph, h, e.lane, e.file));
         let (width, base) = match e.kind {
-            EdgeKind::Read => (1.0, STRAND_READ),
-            EdgeKind::Change => (1.6, STRAND_CHANGE),
+            EdgeKind::Read => (1.0, theme.text_muted),
+            EdgeKind::Change => (1.6, theme.text_primary),
         };
         let color = match (lit, lane.working) {
-            (false, _) => STRAND_FADED,
-            (true, true) => LINK,
+            (false, _) => theme.border_subtle,
+            (true, true) => theme.status_running.fg,
             (true, false) => base,
         };
         let n = e.turns.clamp(1, MAX_STRANDS);

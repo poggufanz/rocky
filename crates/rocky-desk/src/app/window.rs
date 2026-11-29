@@ -237,6 +237,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 search_debounce: Debounce::default(),
                 search_focus: cx.focus_handle(),
                 main_tab: Default::default(),
+                theme_mode: Default::default(),
                 flow_hover: None,
                 atlas: Default::default(),
                 modal_focus: cx.focus_handle(),

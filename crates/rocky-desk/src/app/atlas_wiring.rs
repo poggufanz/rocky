@@ -19,8 +19,8 @@ use crate::ui::atlas::sidebar::SIDEBAR_WIDTH;
 use crate::ui::atlas::sky_view::{CARD_BORDER, CARD_PAD, sky_card};
 use crate::ui::atlas::{AtlasAction, needs_you_bar, project_header, sidebar};
 use crate::ui::cards_view::{CardAction, cards_section};
+use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{SURFACE_SUBTLE, TEXT_MUTED};
 use crate::view::Model;
 
 /// Below this window width the sidebar becomes a strip and the detail one column.
@@ -212,6 +212,7 @@ impl DeskView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.ctl.ui_lang;
+        let theme = self.theme_mode.palette();
         let now = now_ms();
         let rows = projects(self.ctl.model.agents(), now);
         let project = resolve_project(self.atlas.project.as_ref(), &rows);
@@ -219,6 +220,7 @@ impl DeskView {
         let viewport_w = f32::from(window.viewport_size().width);
         let narrow = viewport_w < NARROW_BELOW;
         let side = sidebar(
+            theme,
             lang,
             &rows,
             project.as_ref(),
@@ -237,17 +239,23 @@ impl DeskView {
             column = self.atlas_body(column, project, name, viewport_w, now, cx);
         }
         let column = column.child(cards_section(
+            theme,
             lang,
             &self.cards,
             project.as_ref(),
             &self.search,
             &self.search_focus,
-            window,
             cx,
             Self::on_card_action,
             Self::on_search_key,
         ));
-        compose(side, column, status_bar(lang, last_event), narrow)
+        compose(
+            theme,
+            side,
+            column,
+            status_bar(theme, lang, last_event),
+            narrow,
+        )
     }
 
     /// Needs-you bars, header, map, and detail for the selected project.
@@ -261,17 +269,19 @@ impl DeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let lang = self.ctl.ui_lang;
+        let theme = self.theme_mode.palette();
         let narrow = viewport_w < NARROW_BELOW;
         let avail_w = sky_avail_width(viewport_w, narrow);
         let (bars, rest) = needs_you_bars(self.ctl.model.agents(), Some(project), now);
         for bar in &bars {
-            column = column.child(needs_you_bar(lang, bar, cx, Self::on_atlas_action));
+            column = column.child(needs_you_bar(theme, lang, bar, cx, Self::on_atlas_action));
         }
         if rest > 0 {
-            column = column.child(more_line(lang, rest));
+            column = column.child(more_line(theme, lang, rest));
         }
         let title = name.unwrap_or_else(|| tr(lang, &Msg::UnknownRepo));
         column = column.child(project_header(
+            theme,
             lang,
             &title,
             self.atlas.layout,
@@ -290,6 +300,7 @@ impl DeskView {
             cx,
         ));
         column.child(detail_card(
+            theme,
             lang,
             detail.as_ref(),
             now,
@@ -311,10 +322,12 @@ impl DeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let model = &self.ctl.model;
+        let theme = self.theme_mode.palette();
         match self.atlas.layout {
             AtlasLayout::Sky => {
                 let chart = sky_chart(model, &self.cards, project, self.atlas.window, now, lang);
                 sky_card(
+                    theme,
                     lang,
                     &chart,
                     title,
@@ -335,6 +348,7 @@ impl DeskView {
                     lang,
                 );
                 constellation_card(
+                    theme,
                     lang,
                     view.as_ref(),
                     selected,
@@ -347,16 +361,16 @@ impl DeskView {
     }
 }
 
-fn more_line(lang: UiLang, n: usize) -> Div {
+fn more_line(theme: &ThemePalette, lang: UiLang, n: usize) -> Div {
     div()
         .px(px(4.0))
         .text_size(px(12.0))
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(theme.text_secondary))
         .child(atlas_text(lang, &AtlasMsg::More { n }))
 }
 
 /// Sidebar beside (or above, when narrow) the scrolling column, status bar below.
-fn compose(side: Div, column: Div, bar: Div, narrow: bool) -> AnyElement {
+fn compose(theme: &ThemePalette, side: Div, column: Div, bar: Div, narrow: bool) -> AnyElement {
     let scroller = div()
         .id(SharedString::from("agents"))
         .flex_1()
@@ -368,6 +382,7 @@ fn compose(side: Div, column: Div, bar: Div, narrow: bool) -> AnyElement {
     let side = div()
         .id(SharedString::from("atlas-sidebar"))
         .flex_shrink_0()
+        .bg(rgb(theme.bg_sidebar))
         .overflow_y_scroll()
         .p(px(PAGE_PAD))
         .child(side);
@@ -382,6 +397,6 @@ fn compose(side: Div, column: Div, bar: Div, narrow: bool) -> AnyElement {
         .flex_col()
         .size_full()
         .child(body)
-        .child(bar.flex_shrink_0().bg(rgb(SURFACE_SUBTLE)))
+        .child(bar.flex_shrink_0().bg(rgb(theme.bg_sidebar)))
         .into_any_element()
 }

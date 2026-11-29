@@ -15,10 +15,8 @@ use crate::cards_model::{CardRow, CardsModel, FileChip};
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::search_input::SearchInput;
 use crate::ui::motion;
-use crate::ui::tooltip::{
-    BORDER_LIGHT, BORDER_SUBTLE, CARD_BG, CHIP_BG, CHIP_HIGH_FG, DIFF_DEL_FG, LINK, MATCH_BG,
-    ROW_HOVER_BG, TEXT_BODY, TEXT_DARK, TEXT_DIM, TEXT_MUTED, TEXT_SUBTLE, mono_font, tooltip_view,
-};
+use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::{mono_font, tooltip_view};
 
 /// User interactions emitted by the cards list, detail, and diff views.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,23 +41,23 @@ pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
 const TIME_W: f32 = 40.0;
 
 /// Section title shared by Now and Done: sentence case, quiet, no tracking.
-pub(crate) fn section_title(text: String) -> Div {
+pub(crate) fn section_title(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_SUBTLE))
+        .text_color(rgb(theme.text_secondary))
         .child(text)
 }
 
 /// Renders the "Selesai"/"Done" change cards section below live agents.
 #[allow(clippy::too_many_arguments)]
 pub fn cards_section<T: 'static>(
+    theme: &'static ThemePalette,
     lang: UiLang,
     cards: &CardsModel,
     project: Option<&ProjectId>,
     search: &SearchInput,
     search_focus: &FocusHandle,
-    window: &Window,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
     on_search_key: OnSearchKey<T>,
@@ -74,12 +72,12 @@ pub fn cards_section<T: 'static>(
             .justify_between()
             .gap(px(8.0))
             .px(px(2.0))
-            .child(section_title(card_text(lang, &CardMsg::SectionDone)))
+            .child(section_title(theme, card_text(lang, &CardMsg::SectionDone)))
             .child(search_box(
+                theme,
                 lang,
                 search,
                 search_focus,
-                window,
                 cx,
                 on_action,
                 on_search_key,
@@ -97,27 +95,27 @@ pub fn cards_section<T: 'static>(
                 .px(px(14.0))
                 .py(px(14.0))
                 .rounded(px(8.0))
-                .bg(rgb(CARD_BG))
+                .bg(rgb(theme.bg_surface))
                 .border_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(theme.border_subtle))
                 .text_size(px(12.5))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &copy)),
         );
     } else {
         let mut list = div()
             .flex()
             .flex_col()
-            .bg(rgb(CARD_BG))
+            .bg(rgb(theme.bg_surface))
             .border_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(theme.border_subtle))
             .rounded(px(8.0))
             .overflow_hidden();
         for (idx, row) in rows.into_iter().enumerate() {
             if idx > 0 {
-                list = list.child(div().h(px(1.0)).bg(rgb(BORDER_SUBTLE)));
+                list = list.child(div().h(px(1.0)).bg(rgb(theme.border_subtle)));
             }
-            list = list.child(log_row(lang, row, idx, cx, on_action));
+            list = list.child(log_row(theme, lang, row, idx, cx, on_action));
         }
         section = section.child(list);
     }
@@ -136,7 +134,11 @@ pub fn cards_section<T: 'static>(
             .id(SharedString::from("cards-load-more"))
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if enabled { LINK } else { TEXT_DIM }))
+            .text_color(rgb(if enabled {
+                theme.accent
+            } else {
+                theme.text_secondary
+            }))
             .child(label);
         let row_btn = if enabled {
             btn.cursor_pointer()
@@ -155,19 +157,21 @@ pub fn cards_section<T: 'static>(
 }
 
 fn search_box<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     search: &SearchInput,
     search_focus: &FocusHandle,
-    window: &Window,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
     on_search_key: OnSearchKey<T>,
 ) -> Stateful<Div> {
-    let focused = search_focus.is_focused(window);
     let (display, color) = if search.text.is_empty() {
-        (card_text(lang, &CardMsg::SearchPlaceholder), TEXT_DIM)
+        (
+            card_text(lang, &CardMsg::SearchPlaceholder),
+            theme.text_secondary,
+        )
     } else {
-        (search.text.clone(), TEXT_DARK)
+        (search.text.clone(), theme.text_primary)
     };
     div()
         .id(SharedString::from("cards-search"))
@@ -176,9 +180,10 @@ fn search_box<T: 'static>(
         .py(px(5.0))
         .px(px(10.0))
         .rounded(px(6.0))
-        .bg(rgb(CARD_BG))
+        .bg(rgb(theme.bg_surface))
         .border_1()
-        .border_color(rgb(if focused { LINK } else { BORDER_SUBTLE }))
+        .border_color(rgb(theme.border_subtle))
+        .focus(|s| s.border_color(rgb(theme.accent)))
         .text_size(px(12.5))
         .cursor_text()
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -198,6 +203,7 @@ fn search_box<T: 'static>(
 
 /// One turn: time, what was asked, then meta and the files it changed.
 fn log_row<T: 'static>(
+    theme: &'static ThemePalette,
     lang: UiLang,
     row: CardRow,
     index: usize,
@@ -212,14 +218,20 @@ fn log_row<T: 'static>(
         .flex_wrap()
         .items_center()
         .gap(px(6.0))
-        .child(meta_view(row.meta, row.meta_high));
+        .child(meta_view(theme, row.meta, row.meta_high));
     for (i, chip) in row.files.iter().enumerate() {
-        detail = detail.child(file_chip(&row.card_id, i, chip));
+        detail = detail.child(file_chip(theme, &row.card_id, i, chip));
     }
     if row.files_more > 0 {
-        detail = detail.child(div().text_size(px(12.0)).text_color(rgb(TEXT_MUTED)).child(
-            card_text(lang, &CardMsg::FlowMoreFiles { n: row.files_more }),
-        ));
+        detail = detail.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_secondary))
+                .child(card_text(
+                    lang,
+                    &CardMsg::FlowMoreFiles { n: row.files_more },
+                )),
+        );
     }
 
     let mut body = div()
@@ -239,7 +251,7 @@ fn log_row<T: 'static>(
                     .truncate()
                     .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT_DARK))
+                    .text_color(rgb(theme.text_primary))
                     .child(row.title),
             ),
         )
@@ -249,7 +261,7 @@ fn log_row<T: 'static>(
         body = body
             .pl(px(12.0))
             .border_l_1()
-            .border_color(rgb(BORDER_LIGHT));
+            .border_color(rgb(theme.border_strong));
     }
 
     let el = div()
@@ -263,8 +275,8 @@ fn log_row<T: 'static>(
         .border_1()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
-        .focus(|s| s.border_color(rgb(LINK)))
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| s.border_color(rgb(theme.accent)))
         .on_click(cx.listener(move |this, _, window, cx| {
             on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
         }))
@@ -275,18 +287,18 @@ fn log_row<T: 'static>(
                 .pt(px(2.0))
                 .font_family(mono_font())
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(row.time),
         )
         .child(body);
     motion::enter(el, anim_id, index)
 }
 
-fn meta_view(meta: String, meta_high: Option<String>) -> Div {
+fn meta_view(theme: &ThemePalette, meta: String, meta_high: Option<String>) -> Div {
     let container = div()
         .flex_none()
         .text_size(px(12.0))
-        .text_color(rgb(TEXT_MUTED));
+        .text_color(rgb(theme.text_secondary));
     match meta_high {
         Some(high) => {
             let sep = " \u{00b7} ";
@@ -294,7 +306,7 @@ fn meta_view(meta: String, meta_high: Option<String>) -> Div {
             let start = meta.len() + sep.len();
             let end = full.len();
             let style = HighlightStyle {
-                color: Some(rgb(CHIP_HIGH_FG).into()),
+                color: Some(rgb(theme.status_failed.fg).into()),
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
             };
@@ -306,7 +318,12 @@ fn meta_view(meta: String, meta_high: Option<String>) -> Div {
 
 /// A changed file: its name, `×n` when edited more than once, red with ▲
 /// when an edit is important, and blue-tinted when it matches the search.
-fn file_chip(card_id: &str, idx: usize, chip: &FileChip) -> Stateful<Div> {
+fn file_chip(
+    theme: &'static ThemePalette,
+    card_id: &str,
+    idx: usize,
+    chip: &FileChip,
+) -> Stateful<Div> {
     let mut el = div()
         .id(SharedString::from(format!("card-file:{card_id}:{idx}")))
         .flex()
@@ -315,11 +332,18 @@ fn file_chip(card_id: &str, idx: usize, chip: &FileChip) -> Stateful<Div> {
         .px(px(6.0))
         .py(px(1.0))
         .rounded(px(4.0))
-        .bg(rgb(if chip.matched { MATCH_BG } else { CHIP_BG }))
+        .bg(rgb(if chip.matched {
+            theme.bg_selected
+        } else {
+            theme.bg_surface_hover
+        }))
         .font_family(mono_font())
         .text_size(px(12.0))
-        // The darker diff red: plain CHIP_HIGH_FG is 4.2:1 on the chip, this is 5.7:1.
-        .text_color(rgb(if chip.high { DIFF_DEL_FG } else { TEXT_BODY }));
+        .text_color(rgb(if chip.high {
+            theme.diff_del_fg
+        } else {
+            theme.text_primary
+        }));
     if chip.high {
         el = el.child("\u{25b2}");
     }
@@ -327,13 +351,13 @@ fn file_chip(card_id: &str, idx: usize, chip: &FileChip) -> Stateful<Div> {
     if chip.edits > 1 {
         el = el.child(
             div()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(format!("\u{00d7}{}", chip.edits)),
         );
     }
     if !chip.tooltip.is_empty() {
         let lines = chip.tooltip.clone();
-        el = el.tooltip(move |window, cx| tooltip_view(lines.clone(), window, cx));
+        el = el.tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx));
     }
     el
 }

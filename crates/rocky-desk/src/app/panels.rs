@@ -15,6 +15,7 @@ use crate::translate_model::{
 };
 use crate::ui::consent::install_row;
 use crate::ui::settings_kit as kit;
+use crate::ui::theme::ThemePalette;
 
 impl DeskView {
     /// The one-time sign-in question, shown while it is unanswered.
@@ -26,13 +27,14 @@ impl DeskView {
             return None;
         }
         let lang = self.ctl.ui_lang;
+        let theme = self.theme_mode.palette();
         let mut banner = div()
             .flex()
             .flex_col()
             .gap_2()
             .p_2()
             .rounded_sm()
-            .bg(rgb(0xE4E9F7));
+            .bg(rgb(theme.status_running.bg));
         banner = banner.child(div().text_sm().child(tr(lang, &Msg::AutostartQuestion)));
         let mut buttons = div().flex().gap_2();
         for (label, yes) in [(Msg::Yes, true), (Msg::No, false)] {
@@ -42,7 +44,7 @@ impl DeskView {
                     .id(SharedString::from(id))
                     .px_2()
                     .rounded_sm()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme.bg_surface))
                     .text_sm()
                     .cursor_pointer()
                     .child(tr(lang, &label))
@@ -54,7 +56,7 @@ impl DeskView {
             banner = banner.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xD92B2B))
+                    .text_color(rgb(theme.status_failed.fg))
                     .child(tr(lang, &Msg::AutostartFailed)),
             );
         }
@@ -65,12 +67,13 @@ impl DeskView {
     /// locally. Nothing here changes until the daemon confirms a `set`.
     pub(super) fn settings_panel(&mut self, cx: &mut Context<Self>) -> Div {
         let lang = self.ctl.ui_lang;
+        let theme = self.theme_mode.palette();
         let setup = |m: SetupMsg| tr(lang, &Msg::Setup(m));
         let editable = self.ctl.model.editable();
         let settings = self.ctl.model.settings().cloned();
         let mut panel = div().flex().flex_col().gap_2();
         if !editable {
-            panel = panel.child(kit::note_line(tr(lang, &Msg::SettingsReadOnly)));
+            panel = panel.child(kit::note_line(theme, tr(lang, &Msg::SettingsReadOnly)));
         }
         let Some(settings) = settings else {
             return panel;
@@ -84,6 +87,7 @@ impl DeskView {
         ] {
             langs.push(
                 kit::segment(
+                    theme,
                     SharedString::from(format!("lang:{value:?}")),
                     tr(lang, &label),
                     settings.lang == value,
@@ -95,13 +99,15 @@ impl DeskView {
         }
         let mut general: Vec<AnyElement> = vec![
             kit::row(
+                theme,
                 setup(SetupMsg::SettingsLanguage),
                 Some(setup(SetupMsg::SettingsLanguageNote)),
-                Some(kit::segments(langs).into_any_element()),
+                Some(kit::segments(theme, langs).into_any_element()),
             )
             .into_any_element(),
             self.translate_settings_row(lang, editable, settings.translate_quotes, cx),
             kit::toggle_row(
+                theme,
                 SharedString::from("setting:autostart"),
                 tr(lang, &Msg::Autostart),
                 Some(setup(SetupMsg::SettingsAutostartNote)),
@@ -116,29 +122,35 @@ impl DeskView {
                 div()
                     .px_3()
                     .pb_2()
-                    .child(kit::error_text(tr(lang, &Msg::AutostartFailed)))
+                    .child(kit::error_text(theme, tr(lang, &Msg::AutostartFailed)))
                     .into_any_element(),
             );
         }
         if show_install_row(self.consent.consent()) {
             general.push(
                 kit::row(
+                    theme,
                     setup(SetupMsg::SettingsAgentTools),
                     None,
                     Some(
-                        install_row(lang, cx.listener(|this, _, _, cx| this.open_consent(cx)))
-                            .into_any_element(),
+                        install_row(
+                            theme,
+                            lang,
+                            cx.listener(|this, _, _, cx| this.open_consent(cx)),
+                        )
+                        .into_any_element(),
                     ),
                 )
                 .into_any_element(),
             );
         }
         panel = panel
-            .child(kit::section(setup(SetupMsg::SettingsGeneral), None))
-            .child(kit::group(general));
+            .child(kit::section(theme, setup(SetupMsg::SettingsGeneral), None))
+            .child(kit::group(theme, general));
 
         let switch = |this_setting: SettingId, note: Option<String>, cx: &mut Context<Self>| {
             kit::toggle_row(
+                theme,
                 SharedString::from(format!("setting:{}", this_setting.wire_name())),
                 tr(lang, &this_setting.label()),
                 note,
@@ -172,8 +184,8 @@ impl DeskView {
             ),
         ];
         panel = panel
-            .child(kit::section(setup(SetupMsg::SettingsRecords), None))
-            .child(kit::group(records));
+            .child(kit::section(theme, setup(SetupMsg::SettingsRecords), None))
+            .child(kit::group(theme, records));
 
         let mut notify: Vec<AnyElement> = Vec::new();
         for (setting, label) in [
@@ -183,6 +195,7 @@ impl DeskView {
         ] {
             notify.push(
                 kit::toggle_row(
+                    theme,
                     SharedString::from(format!("setting:{}", setting.wire_name())),
                     setup(label),
                     None,
@@ -194,16 +207,23 @@ impl DeskView {
             );
         }
         panel = panel
-            .child(kit::section(setup(SetupMsg::SettingsNotifications), None))
-            .child(kit::group(notify));
+            .child(kit::section(
+                theme,
+                setup(SetupMsg::SettingsNotifications),
+                None,
+            ))
+            .child(kit::group(theme, notify));
 
         if let Some(err) = self.ctl.model.set_error() {
-            panel = panel.child(kit::error_text(tr(
-                lang,
-                &Msg::SetFailed {
-                    reason: err.to_string(),
-                },
-            )));
+            panel = panel.child(kit::error_text(
+                theme,
+                tr(
+                    lang,
+                    &Msg::SetFailed {
+                        reason: err.to_string(),
+                    },
+                ),
+            ));
         }
         panel
     }
@@ -215,10 +235,12 @@ impl DeskView {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = self.theme_mode.palette();
         let status = self.ctl.model.translate_status();
         let sl = status_line(enabled, status, lang);
         let can_remove = !status.ready.is_empty() || status.failed.is_some();
         let toggle = kit::toggle_row(
+            theme,
             SharedString::from("setting:translate_quotes"),
             setup_text(lang, SetupMsg::TranslateQuotesToggle),
             Some(setup_text(lang, status_msg(sl))),
@@ -252,22 +274,22 @@ impl DeskView {
         };
         if let Some((id, label, action)) = install {
             buttons.push(translate_button(
+                theme,
                 lang,
                 id,
                 busy_label(install_busy, label),
-                kit::Weight::Normal,
-                editable && !install_busy,
+                (kit::Weight::Normal, editable && !install_busy),
                 action,
                 cx,
             ));
         }
         if can_remove {
             buttons.push(translate_button(
+                theme,
                 lang,
                 "translate:remove",
                 busy_label(remove_busy, SetupMsg::TranslateRemove),
-                kit::Weight::QuietDanger,
-                editable && !remove_busy,
+                (kit::Weight::QuietDanger, editable && !remove_busy),
                 TranslateAction::Remove,
                 cx,
             ));
@@ -287,10 +309,11 @@ impl DeskView {
         }
         if let Some(asked) = asked {
             let confirm_busy = self.requests.pending(&RequestKind::TranslateInstall(asked));
-            extras.push(translate_ask(lang, editable, confirm_busy, cx));
+            extras.push(translate_ask(theme, lang, editable, confirm_busy, cx));
         }
         if let Some(err) = self.translate.error() {
-            extras.push(kit::error_text(setup_text(lang, error_msg(err))).into_any_element());
+            extras
+                .push(kit::error_text(theme, setup_text(lang, error_msg(err))).into_any_element());
         }
 
         let mut block = div().flex().flex_col().child(toggle);
@@ -342,15 +365,16 @@ fn error_msg(err: &TranslateError) -> SetupMsg {
 }
 
 fn translate_button(
+    theme: &ThemePalette,
     lang: UiLang,
     id: &'static str,
     label: SetupMsg,
-    weight: kit::Weight,
-    enabled: bool,
+    (weight, enabled): (kit::Weight, bool),
     action: TranslateAction,
     cx: &mut Context<DeskView>,
 ) -> AnyElement {
     kit::button(
+        theme,
         SharedString::from(id),
         setup_text(lang, label),
         weight,
@@ -365,6 +389,7 @@ fn translate_button(
 
 /// The inline download question with Download and Cancel.
 fn translate_ask(
+    theme: &ThemePalette,
     lang: UiLang,
     editable: bool,
     confirm_busy: bool,
@@ -375,25 +400,25 @@ fn translate_ask(
         .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .child(kit::note_line(setup_text(
-            lang,
-            SetupMsg::TranslateConsentAsk,
-        )))
+        .child(kit::note_line(
+            theme,
+            setup_text(lang, SetupMsg::TranslateConsentAsk),
+        ))
         .child(translate_button(
+            theme,
             lang,
             "translate:confirm",
             busy_label(confirm_busy, SetupMsg::TranslateDownload),
-            kit::Weight::Normal,
-            editable && !confirm_busy,
+            (kit::Weight::Normal, editable && !confirm_busy),
             TranslateAction::Confirm,
             cx,
         ))
         .child(translate_button(
+            theme,
             lang,
             "translate:cancel",
             SetupMsg::TranslateCancel,
-            kit::Weight::Quiet,
-            editable,
+            (kit::Weight::Quiet, editable),
             TranslateAction::Cancel,
             cx,
         ))

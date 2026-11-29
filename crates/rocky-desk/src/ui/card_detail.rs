@@ -10,14 +10,15 @@ use crate::card_detail_model::{
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
+use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{
-    BORDER_LIGHT, BORDER_SUBTLE, CARD_BG, DIFF_DEL_FG, DiffLineTone, LINK, OK, TEXT_DARK, TEXT_DIM,
-    TEXT_MUTED, card_container, card_header, chip_badge, code_block_container, diff_code_line,
+    DiffLineTone, card_container, card_header, chip_badge, code_block_container, diff_code_line,
     mono_font, path_symbol_text, seq_badge,
 };
 
 /// Renders the full detail screen for an opened change card.
 pub fn card_detail_view<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     detail: Option<&DetailModel>,
     cx: &mut Context<T>,
@@ -31,7 +32,7 @@ pub fn card_detail_view<T: 'static>(
         None | Some((_, DetailState::Loading)) => {
             let loading = div()
                 .text_sm()
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::Loading));
             out = out.child(motion::pulse(
                 loading,
@@ -42,12 +43,12 @@ pub fn card_detail_view<T: 'static>(
             out = out.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(card_text(lang, &CardMsg::CardNotFound)),
             );
         }
         Some((detail, DetailState::Ready(view))) => {
-            out = out.child(ready_card(lang, detail, view, cx, on_action));
+            out = out.child(ready_card(theme, lang, detail, view, cx, on_action));
         }
     }
 
@@ -55,6 +56,7 @@ pub fn card_detail_view<T: 'static>(
 }
 
 fn ready_card<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     detail: &DetailModel,
     view: &DetailView,
@@ -67,33 +69,36 @@ fn ready_card<T: 'static>(
         prompt_line
             .font_weight(FontWeight::NORMAL)
             .italic()
-            .text_color(rgb(TEXT_DIM))
+            .text_color(rgb(theme.text_secondary))
     } else {
         prompt_line
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
     }
     .child(view.prompt.clone());
 
-    let mut card = card_container().child(
+    let mut card = card_container(theme).child(
         card_header()
-            .child(small_label(card_text(lang, &CardMsg::YouAsked)))
+            .child(small_label(theme, card_text(lang, &CardMsg::YouAsked)))
             .child(prompt_line)
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(view.meta.clone()),
             ),
     );
 
     for (idx, group) in view.groups.iter().enumerate() {
         let display = detail.quote_display(group, lang);
-        card = card.child(quote_group_view(lang, idx, display, group, cx, on_action));
+        card = card.child(quote_group_view(
+            theme, lang, idx, display, group, cx, on_action,
+        ));
     }
 
     if view.sequence_line.is_some() || !view.timeline.is_empty() || view.timeline_more.is_some() {
         card = card.child(timeline_section(
+            theme,
             lang,
             card_id,
             view.sequence_line.as_deref(),
@@ -104,7 +109,7 @@ fn ready_card<T: 'static>(
 
     let related = detail.related_rows(lang);
     if !related.is_empty() {
-        card = card.child(related_section(lang, card_id, &related));
+        card = card.child(related_section(theme, lang, card_id, &related));
     }
 
     let mut foot = div()
@@ -113,11 +118,11 @@ fn ready_card<T: 'static>(
         .items_start()
         .gap_2()
         .border_t_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
         .py(px(8.0))
         .px(px(12.0))
         .text_size(px(12.0))
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(theme.text_secondary))
         .child(div().flex_1().min_w_0().child(view.coverage.clone()));
     if let Some(outside) = &view.outside {
         foot = foot.child(div().flex_shrink_0().text_right().child(outside.clone()));
@@ -125,15 +130,16 @@ fn ready_card<T: 'static>(
     card.child(foot)
 }
 
-fn small_label(text: String) -> Div {
+fn small_label(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(TEXT_DIM))
+        .text_color(rgb(theme.text_secondary))
         .child(text.to_uppercase())
 }
 
 fn quote_group_view<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     idx: usize,
     display: QuoteDisplay,
@@ -146,7 +152,7 @@ fn quote_group_view<T: 'static>(
         .flex_col()
         .gap(px(6.0))
         .border_t_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
         .pt(px(9.0))
         .px(px(12.0))
         .pb(px(10.0));
@@ -156,22 +162,22 @@ fn quote_group_view<T: 'static>(
         .flex_col()
         .ml(px(24.0))
         .border_l_2()
-        .border_color(rgb(TEXT_DIM))
+        .border_color(rgb(theme.text_secondary))
         .pl(px(8.0));
     let show_label = !display.is_dim || display.translated_from.is_some() || display.translating;
     if show_label {
         quote = quote
             .gap(px(1.0))
-            .child(quote_label_row(lang, idx, &display, cx, on_action));
+            .child(quote_label_row(theme, lang, idx, &display, cx, on_action));
     }
     let text_div = div()
         .text_size(px(12.5))
         .line_height(relative(1.45))
         .child(display.text);
     let text_div = if display.is_dim {
-        text_div.italic().text_color(rgb(TEXT_DIM))
+        text_div.italic().text_color(rgb(theme.text_secondary))
     } else {
-        text_div.text_color(rgb(TEXT_DARK))
+        text_div.text_color(rgb(theme.text_primary))
     };
     quote = quote.child(text_div);
     out = out.child(quote);
@@ -179,7 +185,7 @@ fn quote_group_view<T: 'static>(
     if !group.blocks.is_empty() {
         let mut blocks = div().flex().flex_col().gap(px(10.0));
         for block in &group.blocks {
-            blocks = blocks.child(block_view(lang, block, cx, on_action));
+            blocks = blocks.child(block_view(theme, lang, block, cx, on_action));
         }
         out = out.child(blocks);
     }
@@ -187,13 +193,14 @@ fn quote_group_view<T: 'static>(
 }
 
 fn quote_label_row<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     idx: usize,
     display: &QuoteDisplay,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> Div {
-    let label = small_label(card_text(lang, &CardMsg::AgentSaid));
+    let label = small_label(theme, card_text(lang, &CardMsg::AgentSaid));
     if let Some(from) = display.translated_from {
         let mut row = div()
             .flex()
@@ -204,7 +211,7 @@ fn quote_label_row<T: 'static>(
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(format!(
                         "\u{00b7} {}",
                         card_text(lang, &CardMsg::TranslatedFrom { from })
@@ -221,7 +228,7 @@ fn quote_label_row<T: 'static>(
                     .id(SharedString::from(format!("quote-toggle:{idx}")))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(LINK))
+                    .text_color(rgb(theme.accent))
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .child(card_text(lang, link_msg))
@@ -241,7 +248,7 @@ fn quote_label_row<T: 'static>(
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(theme.text_secondary))
                     .child(format!(
                         "\u{00b7} {}",
                         card_text(lang, &CardMsg::Translating)
@@ -253,6 +260,7 @@ fn quote_label_row<T: 'static>(
 }
 
 fn block_view<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     block: &BlockView,
     cx: &mut Context<T>,
@@ -267,9 +275,9 @@ fn block_view<T: 'static>(
         .flex_wrap()
         .items_center()
         .gap(px(6.0))
-        .child(path_symbol_text(&block.path, block.symbol.as_deref()).max_w_full());
+        .child(path_symbol_text(theme, &block.path, block.symbol.as_deref()).max_w_full());
     for (chip, high) in &block.chips {
-        head_right = head_right.child(chip_badge(chip.clone(), *high));
+        head_right = head_right.child(chip_badge(theme, chip.clone(), *high));
     }
 
     out = out.child(
@@ -277,14 +285,14 @@ fn block_view<T: 'static>(
             .flex()
             .items_start()
             .gap(px(6.0))
-            .child(seq_badge(block.seq).pt(px(2.0)))
+            .child(seq_badge(theme, block.seq).pt(px(2.0)))
             .child(head_right),
     );
 
     if !block.code.is_empty() {
-        let mut snippet = code_block_container().ml(px(24.0)).rounded(px(6.0));
+        let mut snippet = code_block_container(theme).ml(px(24.0)).rounded(px(6.0));
         for line in &block.code {
-            snippet = snippet.child(snippet_line_view(line));
+            snippet = snippet.child(snippet_line_view(theme, line));
         }
         out = out.child(snippet);
     }
@@ -297,7 +305,7 @@ fn block_view<T: 'static>(
                     .id(SharedString::from(format!("diff-link:{seq}")))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(LINK))
+                    .text_color(rgb(theme.accent))
                     .cursor_pointer()
                     .hover(|s| s.underline())
                     .child(card_text(lang, &CardMsg::ViewFullDiff))
@@ -311,7 +319,7 @@ fn block_view<T: 'static>(
     out
 }
 
-fn snippet_line_view(line: &CodeLine) -> Div {
+fn snippet_line_view(theme: &ThemePalette, line: &CodeLine) -> Div {
     let (tone, text) = match line {
         CodeLine::Added(text) => (DiffLineTone::Added, text.clone()),
         CodeLine::Removed(text) => (DiffLineTone::Removed, text.clone()),
@@ -320,13 +328,14 @@ fn snippet_line_view(line: &CodeLine) -> Div {
     };
     // Clip, never `.truncate()`: gpui 0.2.2 caches a nowrap text's first
     // measurement, so a line first measured narrow stays "…" at full width.
-    diff_code_line(tone, text)
+    diff_code_line(theme, tone, text)
         .min_w_0()
         .overflow_hidden()
         .whitespace_nowrap()
 }
 
 fn timeline_section(
+    theme: &ThemePalette,
     lang: UiLang,
     card_id: &str,
     sequence_line: Option<&str>,
@@ -337,7 +346,7 @@ fn timeline_section(
         .flex()
         .flex_col()
         .border_t_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
         .pt(px(8.0))
         .px(px(12.0))
         .pb(px(10.0));
@@ -347,7 +356,7 @@ fn timeline_section(
             .mb(px(6.0))
             .text_size(px(11.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(TEXT_DIM))
+            .text_color(rgb(theme.text_secondary))
             .child(card_text(lang, &CardMsg::TimelineHeading).to_uppercase()),
     );
 
@@ -358,7 +367,7 @@ fn timeline_section(
                 .min_w_0()
                 .text_size(px(12.0))
                 .font_family(mono_font())
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(line.to_string()),
         );
     }
@@ -367,7 +376,7 @@ fn timeline_section(
     for (idx, step) in steps.iter().enumerate() {
         let has_line = idx < last_idx || more.is_some();
         section = section.child(motion::timeline_enter(
-            timeline_step_row(step, has_line),
+            timeline_step_row(theme, step, has_line),
             SharedString::from(format!("timeline-step:{card_id}:{idx}")),
             idx,
         ));
@@ -385,12 +394,18 @@ fn timeline_section(
                     .flex()
                     .justify_center()
                     .items_center()
-                    .child(div().w(px(4.0)).h(px(4.0)).rounded_full().bg(rgb(TEXT_DIM))),
+                    .child(
+                        div()
+                            .w(px(4.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgb(theme.text_muted)),
+                    ),
             )
             .child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(theme.text_secondary))
                     .child(more_text.to_string()),
             );
         section = section.child(motion::timeline_enter(
@@ -403,13 +418,13 @@ fn timeline_section(
     section
 }
 
-fn related_section(lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
+fn related_section(theme: &ThemePalette, lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
     let mut section = div()
         .flex()
         .flex_col()
         .gap_1()
         .border_t_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
         .pt(px(8.0))
         .px(px(12.0))
         .pb(px(10.0))
@@ -418,7 +433,7 @@ fn related_section(lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
                 .mb(px(4.0))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::RelatedHeading).to_uppercase()),
         );
     for (idx, row) in rows.iter().enumerate() {
@@ -431,13 +446,13 @@ fn related_section(lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(theme.text_secondary))
                     .child(row.date.clone()),
             )
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_color(rgb(TEXT_DARK))
+                    .text_color(rgb(theme.text_primary))
                     .child(row.outcome.clone()),
             );
         if let Some(files) = &row.files {
@@ -445,7 +460,7 @@ fn related_section(lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(theme.text_secondary))
                     .child(files.clone()),
             );
         }
@@ -459,16 +474,16 @@ fn related_section(lang: UiLang, card_id: &str, rows: &[RelatedRow]) -> Div {
         div()
             .mt(px(4.0))
             .text_size(px(11.0))
-            .text_color(rgb(TEXT_DIM))
+            .text_color(rgb(theme.text_secondary))
             .child(card_text(lang, &CardMsg::RelatedFooter)),
     )
 }
 
-fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
-    let (mark, marker_bg) = if step.ok {
-        ("\u{2713}", OK)
+fn timeline_step_row(theme: &ThemePalette, step: &Step, has_line_below: bool) -> Div {
+    let (mark, colors) = if step.ok {
+        ("\u{2713}", theme.status_done)
     } else {
-        ("\u{2717}", DIFF_DEL_FG)
+        ("\u{2717}", theme.status_failed)
     };
 
     let marker = div()
@@ -480,11 +495,11 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .bg(rgb(marker_bg))
+        .bg(rgb(colors.bg))
         .text_size(px(9.0))
         .line_height(relative(1.0))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(CARD_BG))
+        .text_color(rgb(colors.fg))
         .child(mark);
 
     let mut rail = div()
@@ -495,7 +510,7 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
         .items_center()
         .child(marker);
     if has_line_below {
-        rail = rail.child(div().w(px(1.0)).flex_1().bg(rgb(BORDER_LIGHT)));
+        rail = rail.child(div().w(px(1.0)).flex_1().bg(rgb(theme.border_strong)));
     }
 
     let title = div()
@@ -504,7 +519,7 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
         .truncate()
         .text_size(px(12.0))
         .font_family(mono_font())
-        .text_color(rgb(TEXT_DARK))
+        .text_color(rgb(theme.text_primary))
         .child(step.title.clone());
 
     let mut content = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
@@ -521,9 +536,13 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
         .font_family(mono_font())
         .whitespace_nowrap();
     if let Some(exit) = &step.exit {
-        meta = meta.child(div().text_color(rgb(DIFF_DEL_FG)).child(exit.clone()));
+        meta = meta.child(div().text_color(rgb(theme.diff_del_fg)).child(exit.clone()));
     }
-    meta = meta.child(div().text_color(rgb(TEXT_DIM)).child(step.dur.clone()));
+    meta = meta.child(
+        div()
+            .text_color(rgb(theme.text_secondary))
+            .child(step.dur.clone()),
+    );
 
     content = content.child(
         div()
@@ -543,7 +562,7 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
                 .pl(px(8.0))
                 .text_size(px(11.0))
                 .font_family(mono_font())
-                .text_color(rgb(TEXT_DIM))
+                .text_color(rgb(theme.text_secondary))
                 .child(error.clone()),
         );
     }
@@ -568,7 +587,7 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
                             .w(px(4.0))
                             .h(px(4.0))
                             .rounded_full()
-                            .bg(rgb(BORDER_LIGHT))
+                            .bg(rgb(theme.border_strong))
                             .flex_shrink_0(),
                     )
                     .child(
@@ -576,7 +595,7 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(theme.text_secondary))
                             .child(sub_label.clone()),
                     ),
             );
@@ -588,7 +607,7 @@ fn timeline_step_row(step: &Step, has_line_below: bool) -> Div {
                     .text_right()
                     .text_size(px(11.0))
                     .font_family(mono_font())
-                    .text_color(rgb(TEXT_DIM))
+                    .text_color(rgb(theme.text_secondary))
                     .child(fact.clone()),
             );
         }

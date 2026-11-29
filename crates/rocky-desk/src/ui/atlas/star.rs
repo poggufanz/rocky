@@ -6,9 +6,7 @@ use gpui::{Div, FontWeight, div, px, rgb};
 
 use crate::atlas_model::sky::StarKind;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
-use crate::ui::tooltip::{
-    CARD_BG, STATUS_FAILED, STATUS_NEEDS_YOU, STATUS_WORKING, TEXT_DARK, TEXT_MUTED,
-};
+use crate::ui::theme::ThemePalette;
 
 /// Room around a star's disc for its halo and selection ring.
 const STAR_MARGIN: f32 = 8.0;
@@ -49,16 +47,16 @@ fn ring(side: f32, diameter: f32, width: f32, color: u32) -> Div {
         .border_color(rgb(color))
 }
 
-/// The failed star's disc: white with a red ring.
-pub(crate) fn failed_disc(side: f32, radius: f32) -> Div {
+/// The failed star's disc uses the surface color with a failure-colored ring.
+pub(crate) fn failed_disc(theme: &ThemePalette, side: f32, radius: f32) -> Div {
     centered(side, 2.0 * radius)
-        .bg(rgb(CARD_BG))
+        .bg(rgb(theme.bg_surface))
         .border(px(FAILED_RING_W))
-        .border_color(rgb(STATUS_FAILED))
+        .border_color(rgb(theme.status_failed.fg))
 }
 
 /// A thin bar of the failed star's cross, centered in the `side` box.
-fn cross_bar(side: f32, radius: f32, horizontal: bool) -> Div {
+fn cross_bar(theme: &ThemePalette, side: f32, radius: f32, horizontal: bool) -> Div {
     let length = radius;
     let (w, h) = if horizontal {
         (length, CROSS_BAR_H)
@@ -71,15 +69,15 @@ fn cross_bar(side: f32, radius: f32, horizontal: bool) -> Div {
         .top(px((side - h) / 2.0))
         .w(px(w))
         .h(px(h))
-        .bg(rgb(STATUS_FAILED))
+        .bg(rgb(theme.status_failed.fg))
 }
 
 /// The dashed ring that marks the selected star.
-pub(crate) fn selection_ring(side: f32, radius: f32) -> Div {
+pub(crate) fn selection_ring(theme: &ThemePalette, side: f32, radius: f32) -> Div {
     centered(side, 2.0 * (radius + SELECT_RING_GAP))
         .border(px(SELECT_RING_W))
         .border_dashed()
-        .border_color(rgb(TEXT_DARK))
+        .border_color(rgb(theme.text_primary))
 }
 
 /// A live star: a filled dot inside a ring.
@@ -95,20 +93,20 @@ fn live(el: Div, side: f32, radius: f32, color: u32) -> Div {
 
 /// One star's visual: a square box with the shape centered. Click handling
 /// and placement belong to the caller.
-pub(crate) fn star(kind: StarKind, radius: f32, selected: bool) -> Div {
+pub(crate) fn star(theme: &ThemePalette, kind: StarKind, radius: f32, selected: bool) -> Div {
     let side = star_box(radius);
     let mut el = div().relative().flex_none().size(px(side));
     el = match kind {
-        StarKind::Plain => el.child(centered(side, 2.0 * radius).bg(rgb(TEXT_DARK))),
+        StarKind::Plain => el.child(centered(side, 2.0 * radius).bg(rgb(theme.text_primary))),
         StarKind::Failed => el
-            .child(failed_disc(side, radius))
-            .child(cross_bar(side, radius, true))
-            .child(cross_bar(side, radius, false)),
-        StarKind::Running => live(el, side, radius, STATUS_WORKING),
-        StarKind::Waiting => live(el, side, radius, STATUS_NEEDS_YOU),
+            .child(failed_disc(theme, side, radius))
+            .child(cross_bar(theme, side, radius, true))
+            .child(cross_bar(theme, side, radius, false)),
+        StarKind::Running => live(el, side, radius, theme.status_running.fg),
+        StarKind::Waiting => live(el, side, radius, theme.status_attention.fg),
     };
     if selected {
-        el = el.child(selection_ring(side, radius));
+        el = el.child(selection_ring(theme, side, radius));
     }
     el
 }
@@ -123,14 +121,14 @@ pub(crate) fn hit_side(radius: f32) -> f32 {
 
 /// The clickable box of a star, centered on the star. Placement, id, and
 /// click handling belong to the caller.
-pub(crate) fn hit_box(kind: StarKind, radius: f32, selected: bool) -> Div {
+pub(crate) fn hit_box(theme: &ThemePalette, kind: StarKind, radius: f32, selected: bool) -> Div {
     div()
         .size(px(hit_side(radius)))
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(star(kind, radius, selected))
+        .child(star(theme, kind, radius, selected))
 }
 
 fn legend_item(swatch: Div, text: String) -> Div {
@@ -142,32 +140,32 @@ fn legend_item(swatch: Div, text: String) -> Div {
         .child(div().whitespace_nowrap().child(text))
 }
 
-fn size_swatches() -> Div {
+fn size_swatches(theme: &ThemePalette) -> Div {
     let dots = [LEGEND_SMALL, LEGEND_MEDIUM, LEGEND_LARGE]
         .into_iter()
-        .map(|r| star(StarKind::Plain, r, false));
+        .map(|r| star(theme, StarKind::Plain, r, false));
     div().flex().items_center().children(dots)
 }
 
 /// Legend for star size, failed, and running, as one wrapping row.
-pub(crate) fn legend_swatches(lang: UiLang) -> Div {
+pub(crate) fn legend_swatches(theme: &ThemePalette, lang: UiLang) -> Div {
     div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_x(px(14.0))
         .text_size(px(11.5))
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(theme.text_secondary))
         .child(legend_item(
-            size_swatches(),
+            size_swatches(theme),
             atlas_text(lang, &AtlasMsg::LegendSize),
         ))
         .child(legend_item(
-            star(StarKind::Failed, LEGEND_FAILED, false),
+            star(theme, StarKind::Failed, LEGEND_FAILED, false),
             atlas_text(lang, &AtlasMsg::LegendFailed),
         ))
         .child(legend_item(
-            star(StarKind::Running, LEGEND_FAILED, false),
+            star(theme, StarKind::Running, LEGEND_FAILED, false),
             atlas_text(lang, &AtlasMsg::LegendRunning),
         ))
 }
@@ -189,22 +187,33 @@ mod tests {
 
     use super::{failed_disc, selection_ring, star, star_box};
     use crate::atlas_model::sky::StarKind;
-    use crate::ui::tooltip::{CARD_BG, STATUS_FAILED, TEXT_DARK};
+    use crate::ui::theme::ThemePalette;
+
+    const THEME: &ThemePalette = &ThemePalette::dark();
 
     #[test]
     fn failed_star_has_red_ring() {
-        let mut disc = failed_disc(star_box(4.5), 4.5);
+        let mut disc = failed_disc(THEME, star_box(4.5), 4.5);
         let style = disc.style();
-        assert_eq!(style.border_color, Some(Hsla::from(rgb(STATUS_FAILED))));
-        assert_eq!(style.background, Some(Fill::from(Hsla::from(rgb(CARD_BG)))));
+        assert_eq!(
+            style.border_color,
+            Some(Hsla::from(rgb(THEME.status_failed.fg)))
+        );
+        assert_eq!(
+            style.background,
+            Some(Fill::from(Hsla::from(rgb(THEME.bg_surface))))
+        );
     }
 
     #[test]
     fn selected_star_gets_dashed_ring() {
-        let mut ring = selection_ring(star_box(4.5), 4.5);
+        let mut ring = selection_ring(THEME, star_box(4.5), 4.5);
         let style = ring.style();
         assert_eq!(style.border_style, Some(BorderStyle::Dashed));
-        assert_eq!(style.border_color, Some(Hsla::from(rgb(TEXT_DARK))));
+        assert_eq!(
+            style.border_color,
+            Some(Hsla::from(rgb(THEME.text_primary)))
+        );
     }
 
     #[test]
@@ -215,7 +224,7 @@ mod tests {
             StarKind::Running,
             StarKind::Waiting,
         ] {
-            let mut el = star(kind, 3.7, true);
+            let mut el = star(THEME, kind, 3.7, true);
             let size = el.style().size.clone();
             assert_eq!(size.width, size.height, "{kind:?}");
         }

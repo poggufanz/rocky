@@ -9,13 +9,12 @@ use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::requests::Requests;
 use crate::setup_settings::{Control, SetupSettings};
 use crate::ui::setup_settings::{OnAction, SettingsAction, action_button, error_line};
-
-const BANNER_BG: u32 = 0xF1ECDD;
-
+use crate::ui::theme::ThemePalette;
 /// Question with Allow and No. Both buttons are disabled, and say "working",
 /// while a request for this repo is in flight; a failed one shows its error
 /// and leaves the buttons ready for another try.
 pub fn repo_banner<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     requests: &Requests,
     model: &SetupSettings,
@@ -36,7 +35,7 @@ pub fn repo_banner<T: 'static>(
         .gap_1()
         .p_2()
         .rounded_sm()
-        .bg(rgb(BANNER_BG))
+        .bg(rgb(theme.status_attention.bg))
         .child(div().text_sm().child(text(SetupMsg::RepoBannerAsk {
             name: repo.name.clone(),
         })))
@@ -45,6 +44,7 @@ pub fn repo_banner<T: 'static>(
                 .flex()
                 .gap_2()
                 .child(action_button(
+                    theme,
                     format!("banner-allow:{}", repo.main),
                     text(allow),
                     !busy,
@@ -53,6 +53,7 @@ pub fn repo_banner<T: 'static>(
                     on_action,
                 ))
                 .child(action_button(
+                    theme,
                     format!("banner-no:{}", repo.main),
                     text(no),
                     !busy,
@@ -62,7 +63,7 @@ pub fn repo_banner<T: 'static>(
                 )),
         );
     if let Some(error) = model.error(&control) {
-        out = out.child(error_line(lang, error));
+        out = out.child(error_line(theme, lang, error));
     }
     out
 }

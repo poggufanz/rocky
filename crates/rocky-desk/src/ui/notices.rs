@@ -6,15 +6,15 @@ use gpui::{Context, Div, FontWeight, SharedString, Window, div, px, rgb};
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr};
 use crate::setup_settings::home_short_text;
 use crate::ui::status::dot_el;
-use crate::ui::tooltip::{
-    BORDER_SUBTLE, NOTICE_DOT, ROW_HOVER_BG, TEXT_DARK, TEXT_MUTED, TEXT_SUBTLE, card_container,
-};
+use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::card_container;
 
 /// Callback invoked when the Notices header is clicked.
 pub type OnToggle<T> = fn(&mut T, &mut Window, &mut Context<T>);
 
 /// Renders the collapsible Notices card replacing the top warnings strip.
 pub fn notices_card<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     warnings: &[Msg],
     open: bool,
@@ -35,16 +35,16 @@ pub fn notices_card<T: 'static>(
         .py(px(8.0))
         .px(px(12.0))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             on_toggle(this, window, cx);
         }))
-        .child(dot_el(NOTICE_DOT))
+        .child(dot_el(theme.status_attention.fg))
         .child(
             div()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .whitespace_nowrap()
                 .flex_shrink_0()
                 .child(title),
@@ -55,32 +55,32 @@ pub fn notices_card<T: 'static>(
                 .min_w_0()
                 .truncate()
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(summary),
         )
         .child(
             div()
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .whitespace_nowrap()
                 .flex_shrink_0()
                 .child(toggle_label),
         );
 
-    let mut card = card_container().child(head);
+    let mut card = card_container(theme).child(head);
     if open {
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(4.0))
             .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
+            .border_color(rgb(theme.border_subtle))
             .pt(px(8.0))
             .pr(px(12.0))
             .pb(px(10.0))
             .pl(px(28.0))
             .text_size(px(12.0))
-            .text_color(rgb(TEXT_SUBTLE));
+            .text_color(rgb(theme.text_secondary));
         for w in warnings {
             body = body.child(div().child(line(w)));
         }

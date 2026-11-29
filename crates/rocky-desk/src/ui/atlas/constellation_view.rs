@@ -15,12 +15,9 @@ use crate::atlas_model::constellation::{CStar, CSub, ConstellationView, STEP_SPA
 use crate::atlas_model::sky::{RowKind, StarKind};
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
-use crate::ui::harness::{HarnessKind, harness_icon};
+use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::{failures_chip, status_pill, timer_color};
-use crate::ui::tooltip::{
-    BORDER_LIGHT, BORDER_SUBTLE, ROW_HOVER_BG, STATUS_FAILED, STATUS_WORKING, TEXT_BODY, TEXT_DARK,
-    TEXT_DIM, TEXT_MUTED,
-};
+use crate::ui::theme::ThemePalette;
 use crate::view::{age_secs, short8};
 
 /// Narrowest the constellation plot gets, so a short turn still has room.
@@ -132,11 +129,11 @@ fn is_live(view: &ConstellationView) -> bool {
     active && live_tail
 }
 
-fn polyline_color(view: &ConstellationView) -> u32 {
+fn polyline_color(theme: &ThemePalette, view: &ConstellationView) -> u32 {
     if is_live(view) {
-        STATUS_WORKING
+        theme.status_running.fg
     } else {
-        TEXT_DIM
+        theme.text_muted
     }
 }
 
@@ -168,23 +165,31 @@ fn label_top(y: f32, radius: f32, above: bool) -> f32 {
 }
 
 /// Step guides, row guides, the turn's line, subagent lines, and spawn links.
-fn constellation_segments(view: &ConstellationView, width: f32, height: f32) -> Vec<Seg> {
+fn constellation_segments(
+    theme: &ThemePalette,
+    view: &ConstellationView,
+    width: f32,
+    height: f32,
+) -> Vec<Seg> {
     let mut out: Vec<Seg> = view
         .stars
         .iter()
         .map(|s| {
             let x = step_x(s.n);
-            faint(line((x, 0.0), (x, height), LINE_W, BORDER_SUBTLE), 0.6)
+            faint(
+                line((x, 0.0), (x, height), LINE_W, theme.border_subtle),
+                0.6,
+            )
         })
         .collect();
     out.extend((0..PRIMARY_ROWS + view.subs.len()).map(|i| {
         let y = row_y_at(i);
-        dashed(line((0.0, y), (width, y), LINE_W, BORDER_SUBTLE))
+        dashed(line((0.0, y), (width, y), LINE_W, theme.border_subtle))
     }));
     let (main_w, main_color) = if is_live(view) {
-        (LIVE_LINE_W, polyline_color(view))
+        (LIVE_LINE_W, polyline_color(theme, view))
     } else {
-        (LINE_W, polyline_color(view))
+        (LINE_W, polyline_color(theme, view))
     };
     let main: Vec<(f32, f32)> = view.stars.iter().map(main_point).collect();
     out.extend(
@@ -196,7 +201,7 @@ fn constellation_segments(view: &ConstellationView, width: f32, height: f32) -> 
         out.extend(
             points
                 .windows(2)
-                .map(|w| line(w[0], w[1], LINE_W, TEXT_DIM)),
+                .map(|w| line(w[0], w[1], LINE_W, theme.text_muted)),
         );
         // No parent segment to drop from when the sub starts before step 1.
         if let (Some(&first), true) = (points.first(), sub.after_n > 0) {
@@ -211,16 +216,17 @@ fn empty_text(lang: UiLang) -> String {
     tr(lang, &Msg::NoAgents)
 }
 
-fn empty_line(lang: UiLang) -> Div {
+fn empty_line(theme: &ThemePalette, lang: UiLang) -> Div {
     div()
         .text_size(px(12.5))
-        .text_color(rgb(TEXT_MUTED))
+        .text_color(rgb(theme.text_secondary))
         .child(empty_text(lang))
 }
 
 /// The Constellation card for `view`, or a one-line empty card when no agent
 /// has been recorded.
 pub fn constellation_card<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     view: Option<&ConstellationView>,
     selected: Option<&StepRef>,
@@ -229,23 +235,23 @@ pub fn constellation_card<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     let Some(view) = view else {
-        return card_shell().child(empty_line(lang));
+        return card_shell(theme).child(empty_line(theme, lang));
     };
-    card_shell()
-        .child(header_title(lang, view))
-        .child(header_meta(lang, view, now_ms, cx, on))
-        .child(plot_scroller().child(plot_column(lang, view, selected, cx, on)))
-        .child(legend(lang))
+    card_shell(theme)
+        .child(header_title(theme, lang, view))
+        .child(header_meta(theme, lang, view, now_ms, cx, on))
+        .child(plot_scroller().child(plot_column(theme, lang, view, selected, cx, on)))
+        .child(legend(theme, lang))
 }
 
-fn header_title(lang: UiLang, view: &ConstellationView) -> Div {
+fn header_title(theme: &ThemePalette, lang: UiLang, view: &ConstellationView) -> Div {
     let title = div()
         .flex_1()
         .min_w(px(0.0))
         .truncate()
         .italic()
         .text_size(px(14.0))
-        .text_color(rgb(TEXT_BODY))
+        .text_color(rgb(theme.text_primary))
         .children(view.title.clone());
     div()
         .flex()
@@ -257,7 +263,7 @@ fn header_title(lang: UiLang, view: &ConstellationView) -> Div {
                 .whitespace_nowrap()
                 .text_size(px(15.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(atlas_text(lang, &AtlasMsg::Constellation)),
         )
         .child(title)
@@ -272,6 +278,7 @@ fn session_text(view: &ConstellationView) -> String {
 }
 
 fn header_meta<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     view: &ConstellationView,
     now_ms: u64,
@@ -294,63 +301,64 @@ fn header_meta<T: 'static>(
         .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .child(harness_icon(&kind, px(HEADER_ICON)))
+        .child(harness_icon_with_theme(theme, &kind, px(HEADER_ICON)))
         .child(
             div()
                 .whitespace_nowrap()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
-        .child(mono_text(11.0, TEXT_MUTED).child(session_text(view)))
-        .child(status_pill(lang, view.status))
-        .child(mono_text(11.5, timer_color(view.status)).child(age))
+        .child(mono_text(11.0, theme.text_secondary).child(session_text(view)))
+        .child(status_pill(theme, lang, view.status))
+        .child(mono_text(11.5, timer_color(theme, view.status)).child(age))
         .child(
             div()
                 .whitespace_nowrap()
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(atlas_text(lang, &steps)),
         );
     if view.failed > 0 {
         let n = u32::try_from(view.failed).unwrap_or(u32::MAX);
         let chip = card_text(lang, &CardMsg::FailuresChip { n });
-        row = row.child(failures_chip(chip));
+        row = row.child(failures_chip(theme, chip));
     }
-    row.child(turn_buttons(lang, view, cx, on))
+    row.child(turn_buttons(theme, lang, view, cx, on))
 }
 
 /// Shared look of the previous and next turn buttons.
-fn button_chrome<E: Styled>(el: E) -> E {
+fn button_chrome<E: Styled>(theme: &ThemePalette, el: E) -> E {
     el.flex_shrink_0()
         .py(px(3.0))
         .px(px(9.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgb(BORDER_LIGHT))
+        .border_color(rgb(theme.border_strong))
         .whitespace_nowrap()
         .text_size(px(12.0))
 }
 
-fn next_button_disabled(lang: UiLang) -> Div {
-    button_chrome(div())
-        .text_color(rgb(TEXT_MUTED))
+fn next_button_disabled(theme: &ThemePalette, lang: UiLang) -> Div {
+    button_chrome(theme, div())
+        .text_color(rgb(theme.text_muted))
         .cursor_default()
         .child(atlas_text(lang, &AtlasMsg::NextTurn))
 }
 
 fn turn_button<T: 'static>(
+    theme: &ThemePalette,
     id: &'static str,
     text: String,
     target: (AgentKey, u64),
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Stateful<Div> {
-    button_chrome(div().id(id))
-        .text_color(rgb(TEXT_DARK))
+    button_chrome(theme, div().id(id))
+        .text_color(rgb(theme.text_primary))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             let (key, start) = target.clone();
             on(this, AtlasAction::ShowTurn(key, start), window, cx);
@@ -359,6 +367,7 @@ fn turn_button<T: 'static>(
 }
 
 fn turn_buttons<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     view: &ConstellationView,
     cx: &mut Context<T>,
@@ -373,6 +382,7 @@ fn turn_buttons<T: 'static>(
             },
         );
         row = row.child(turn_button(
+            theme,
             "atlas-turn-prev",
             text,
             (view.key.clone(), prev),
@@ -382,13 +392,14 @@ fn turn_buttons<T: 'static>(
     }
     match view.next_turn {
         Some(next) => row.child(turn_button(
+            theme,
             "atlas-turn-next",
             atlas_text(lang, &AtlasMsg::NextTurn),
             (view.key.clone(), next),
             cx,
             on,
         )),
-        None => row.child(next_button_disabled(lang)),
+        None => row.child(next_button_disabled(theme, lang)),
     }
 }
 
@@ -400,6 +411,7 @@ fn plot_scroller() -> Stateful<Div> {
 }
 
 fn plot_column<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     view: &ConstellationView,
     selected: Option<&StepRef>,
@@ -411,13 +423,13 @@ fn plot_column<T: 'static>(
         .flex_col()
         .flex_none()
         .w(px(plot_width(view)))
-        .child(tick_strip(view))
-        .child(plot_body(lang, view, selected, cx, on))
+        .child(tick_strip(theme, view))
+        .child(plot_body(theme, lang, view, selected, cx, on))
 }
 
-fn tick_strip(view: &ConstellationView) -> Div {
+fn tick_strip(theme: &ThemePalette, view: &ConstellationView) -> Div {
     let ticks = tick_steps(view).into_iter().map(|(x, ms)| {
-        mono_text(10.5, TEXT_MUTED)
+        mono_text(10.5, theme.text_secondary)
             .absolute()
             .top(px(3.0))
             .left(px(x - TICK_W / 2.0))
@@ -433,7 +445,7 @@ fn tick_strip(view: &ConstellationView) -> Div {
         .children(ticks)
 }
 
-fn row_names(lang: UiLang, view: &ConstellationView) -> Vec<Div> {
+fn row_names(theme: &ThemePalette, lang: UiLang, view: &ConstellationView) -> Vec<Div> {
     let fixed = [
         (RowKind::Edit, AtlasMsg::RowEdit),
         (RowKind::Read, AtlasMsg::RowRead),
@@ -449,7 +461,7 @@ fn row_names(lang: UiLang, view: &ConstellationView) -> Vec<Div> {
         .into_iter()
         .chain(subs)
         .map(|(index, name)| {
-            mono_text(11.0, TEXT_MUTED)
+            mono_text(11.0, theme.text_secondary)
                 .absolute()
                 .top(px(row_y_at(index) - 7.0))
                 .left_0()
@@ -463,6 +475,7 @@ fn row_names(lang: UiLang, view: &ConstellationView) -> Vec<Div> {
 }
 
 fn plot_body<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     view: &ConstellationView,
     selected: Option<&StepRef>,
@@ -471,7 +484,7 @@ fn plot_body<T: 'static>(
 ) -> Div {
     let width = plot_width(view);
     let height = plot_height(view.subs.len());
-    let segs = constellation_segments(view, width, height);
+    let segs = constellation_segments(theme, view, width, height);
     let lines = canvas(
         move |_, _, _| (),
         move |bounds, (), window, _| paint_segs(bounds, &segs, window),
@@ -486,15 +499,15 @@ fn plot_body<T: 'static>(
         .w(px(width))
         .h(px(height))
         .child(lines)
-        .children(row_names(lang, view));
+        .children(row_names(theme, lang, view));
     for star in &view.stars {
         let id = SharedString::from(format!("atlas-cstar-{}", star.n));
-        plot = add_star(plot, id, star, main_point(star), selected, cx, on);
+        plot = add_star(theme, plot, (id, main_point(star)), star, selected, cx, on);
     }
     for (i, sub) in view.subs.iter().enumerate() {
         for (j, (star, at)) in sub.stars.iter().zip(sub_points(sub, i)).enumerate() {
             let id = SharedString::from(format!("atlas-csub-{i}-{j}"));
-            plot = add_star(plot, id, star, at, selected, cx, on);
+            plot = add_star(theme, plot, (id, at), star, selected, cx, on);
         }
     }
     plot
@@ -502,26 +515,26 @@ fn plot_body<T: 'static>(
 
 /// Adds one star's label and clickable mark to the plot.
 fn add_star<T: 'static>(
+    theme: &ThemePalette,
     plot: Div,
-    id: SharedString,
+    (id, at): (SharedString, (f32, f32)),
     star: &CStar,
-    at: (f32, f32),
     selected: Option<&StepRef>,
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Div {
     let on_it = selected == Some(&star.step);
-    plot.child(star_label(star, at))
-        .child(star_button(id, star, at, on_it, cx, on))
+    plot.child(star_label(theme, star, at))
+        .child(star_button(theme, id, star, at, on_it, cx, on))
 }
 
 /// Number beside the star, target beyond it; one line, truncated.
-fn star_label(star: &CStar, (x, y): (f32, f32)) -> Div {
+fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
     let failed = star.kind == StarKind::Failed;
     let (number_color, target_color) = if failed {
-        (STATUS_FAILED, STATUS_FAILED)
+        (theme.status_failed.fg, theme.status_failed.fg)
     } else {
-        (TEXT_DARK, TEXT_MUTED)
+        (theme.text_primary, theme.text_secondary)
     };
     div()
         .absolute()
@@ -545,6 +558,7 @@ fn star_label(star: &CStar, (x, y): (f32, f32)) -> Div {
 }
 
 fn star_button<T: 'static>(
+    theme: &ThemePalette,
     id: SharedString,
     star: &CStar,
     (x, y): (f32, f32),
@@ -554,30 +568,30 @@ fn star_button<T: 'static>(
 ) -> Stateful<Div> {
     let step = star.step.clone();
     let side = hit_side(star.radius);
-    hit_box(star.kind, star.radius, selected)
+    hit_box(theme, star.kind, star.radius, selected)
         .absolute()
         .left(px(x - side / 2.0))
         .top(px(y - side / 2.0))
         .id(id)
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectStep(step.clone()), window, cx);
         }))
 }
 
-fn legend(lang: UiLang) -> Div {
+fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
     let note = |msg: AtlasMsg| {
         div()
             .text_size(px(11.5))
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(theme.text_secondary))
             .child(atlas_text(lang, &msg))
     };
     div()
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .child(legend_swatches(lang))
+        .child(legend_swatches(theme, lang))
         .child(note(AtlasMsg::LegendRows))
         .child(note(AtlasMsg::ClickStar))
 }
@@ -596,7 +610,9 @@ mod tests {
     use crate::atlas_model::constellation::{CStar, CSub, ConstellationView};
     use crate::atlas_model::sky::{RowKind, StarKind};
     use crate::i18n::UiLang;
-    use crate::ui::tooltip::{STATUS_WORKING, TEXT_DIM, TEXT_MUTED};
+    use crate::ui::theme::ThemePalette;
+
+    const THEME: &ThemePalette = &ThemePalette::dark();
 
     fn key() -> AgentKey {
         AgentKey {
@@ -675,7 +691,7 @@ mod tests {
                 after_n,
                 stars: vec![cstar(1, StarKind::Plain)],
             });
-            constellation_segments(&v, 640.0, 300.0).len()
+            constellation_segments(THEME, &v, 640.0, 300.0).len()
         };
         assert_eq!(with_sub(3), with_sub(0) + 1);
     }
@@ -738,11 +754,11 @@ mod tests {
     fn live_turn_line_is_blue_else_dim() {
         let live = view(&[StarKind::Plain, StarKind::Running], Status::Working);
         assert!(is_live(&live));
-        assert_eq!(polyline_color(&live), STATUS_WORKING);
+        assert_eq!(polyline_color(THEME, &live), THEME.status_running.fg);
         let done = view(&[StarKind::Plain, StarKind::Plain], Status::Working);
-        assert_eq!(polyline_color(&done), TEXT_DIM);
+        assert_eq!(polyline_color(THEME, &done), THEME.text_muted);
         let idle = view(&[StarKind::Running], Status::Idle);
-        assert_eq!(polyline_color(&idle), TEXT_DIM);
+        assert_eq!(polyline_color(THEME, &idle), THEME.text_muted);
     }
 
     #[test]
@@ -753,16 +769,19 @@ mod tests {
 
     #[test]
     fn next_turn_disabled_without_a_next_turn() {
-        let mut button = next_button_disabled(UiLang::En);
+        let mut button = next_button_disabled(THEME, UiLang::En);
         let style = button.style();
-        assert_eq!(text_color(style), Some(Hsla::from(rgb(TEXT_MUTED))));
+        assert_eq!(text_color(style), Some(Hsla::from(rgb(THEME.text_muted))));
         assert_eq!(style.mouse_cursor, Some(CursorStyle::Arrow));
     }
 
     #[test]
     fn empty_view_shows_no_agents_line() {
         assert_eq!(empty_text(UiLang::En), "No agents recorded yet.");
-        let mut line = empty_line(UiLang::En);
-        assert_eq!(text_color(line.style()), Some(Hsla::from(rgb(TEXT_MUTED))));
+        let mut line = empty_line(THEME, UiLang::En);
+        assert_eq!(
+            text_color(line.style()),
+            Some(Hsla::from(rgb(THEME.text_secondary)))
+        );
     }
 }

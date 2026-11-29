@@ -8,21 +8,22 @@ use std::sync::{Arc, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, FontWeight, Image, ImageFormat, SharedString, Stateful, Window,
+    App, ClickEvent, Context, Div, FontWeight, Image, ImageFormat, SharedString, Stateful, Window,
     WindowControlArea, div, img, px, rgb,
 };
 
+use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr};
-use crate::ui::tooltip::{BORDER_SUBTLE, CARD_BG, LINK, SURFACE_SUBTLE, TEXT_DARK, TEXT_SUBTLE};
+use crate::ui::settings_kit as kit;
+use crate::ui::theme::{ThemeMode, ThemePalette};
+use crate::ui::tooltip::tooltip_view;
 
 /// Bar height; also the caption button height, as in the system bar.
 pub const TITLE_BAR_H: f32 = 34.0;
 
 const CAPTION_W: f32 = 46.0;
-const CAPTION_HOVER_BG: u32 = 0xE7E5E4;
 /// Windows' own close-hover red; white glyph on it is 5.7:1.
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
-const TAB_HOVER_BG: u32 = 0xEBEAE8;
 
 /// The pages the tabs switch between.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -68,11 +69,14 @@ fn mark() -> Arc<Image> {
 /// Title bar. `active` is `None` on screens without tabs (consent, removed).
 pub fn title_bar<T: 'static>(
     lang: UiLang,
+    mode: ThemeMode,
     active: Option<Tab>,
     window: &Window,
     cx: &mut Context<T>,
     on_tab: OnTab<T>,
+    on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let theme = mode.palette();
     let caption = custom_caption();
     let mut bar = div()
         .flex()
@@ -80,9 +84,9 @@ pub fn title_bar<T: 'static>(
         .items_center()
         .w_full()
         .h(px(TITLE_BAR_H))
-        .bg(rgb(SURFACE_SUBTLE))
+        .bg(rgb(theme.bg_sidebar))
         .border_b_1()
-        .border_color(rgb(BORDER_SUBTLE));
+        .border_color(rgb(theme.border_subtle));
 
     let brand = div()
         .id(SharedString::from("title-brand"))
@@ -98,7 +102,7 @@ pub fn title_bar<T: 'static>(
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child("rocky"),
         );
     bar = bar.child(drag(brand, caption));
@@ -106,7 +110,7 @@ pub fn title_bar<T: 'static>(
     if let Some(active) = active {
         let mut tabs = div().flex().flex_none().items_center().gap(px(2.0));
         for tab in Tab::ALL {
-            tabs = tabs.child(tab_button(lang, tab, tab == active, cx, on_tab));
+            tabs = tabs.child(tab_button(theme, lang, tab, tab == active, cx, on_tab));
         }
         bar = bar.child(tabs);
     }
@@ -116,8 +120,30 @@ pub fn title_bar<T: 'static>(
         caption,
     ));
 
+    let (glyph, label) = match mode {
+        ThemeMode::Dark => ("\u{2600}\u{fe0e}", Msg::UseLightTheme),
+        ThemeMode::Light => ("\u{263e}", Msg::UseDarkTheme),
+    };
+    let label = TooltipLine::text(tr(lang, &label));
+    bar = bar.child(
+        kit::button(
+            theme,
+            SharedString::from("theme-toggle"),
+            glyph.to_string(),
+            kit::Weight::Normal,
+            true,
+            on_theme_toggle,
+        )
+        .tab_index(0)
+        .w(px(28.0))
+        .mx_1()
+        .px_0()
+        .text_center()
+        .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx)),
+    );
+
     if caption {
-        bar = bar.child(caption_buttons(window));
+        bar = bar.child(caption_buttons(theme, window));
     }
     bar
 }
@@ -134,6 +160,7 @@ fn drag(el: Stateful<Div>, caption: bool) -> Stateful<Div> {
 }
 
 fn tab_button<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     tab: Tab,
     selected: bool,
@@ -149,28 +176,31 @@ fn tab_button<T: 'static>(
         .border_1()
         .text_size(px(12.5))
         .cursor_pointer()
-        .focus(|s| s.border_color(rgb(LINK)))
+        .focus(|s| s.border_color(rgb(theme.accent)))
         .on_click(cx.listener(move |this, _, window, cx| on_tab(this, tab, window, cx)))
         .child(tr(lang, &tab.label()));
     if selected {
         button
-            .bg(rgb(CARD_BG))
-            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(theme.bg_selected))
+            .border_color(rgb(theme.border_subtle))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
     } else {
         button
             .border_color(gpui::transparent_black())
-            .text_color(rgb(TEXT_SUBTLE))
-            .hover(|s| s.bg(rgb(TAB_HOVER_BG)).text_color(rgb(TEXT_DARK)))
-            .active(|s| s.bg(rgb(BORDER_SUBTLE)))
+            .text_color(rgb(theme.text_secondary))
+            .hover(|s| {
+                s.bg(rgb(theme.bg_surface_hover))
+                    .text_color(rgb(theme.text_primary))
+            })
+            .active(|s| s.bg(rgb(theme.border_subtle)))
     }
 }
 
 /// Minimize, maximize or restore, and close. Windows handles the clicks as
 /// its own caption buttons, so close still goes through the desk's close
 /// handler (hide to tray) and snap layouts still show on maximize hover.
-fn caption_buttons(window: &Window) -> Div {
+fn caption_buttons(theme: &ThemePalette, window: &Window) -> Div {
     // Segoe MDL2 Assets ships with Windows 10 and 11; these are its caption glyphs.
     let max_glyph = if window.is_maximized() {
         "\u{E923}"
@@ -182,18 +212,21 @@ fn caption_buttons(window: &Window) -> Div {
         .flex_none()
         .h_full()
         .child(caption_button(
+            theme,
             "caption-min",
             "\u{E921}",
             WindowControlArea::Min,
             false,
         ))
         .child(caption_button(
+            theme,
             "caption-max",
             max_glyph,
             WindowControlArea::Max,
             false,
         ))
         .child(caption_button(
+            theme,
             "caption-close",
             "\u{E8BB}",
             WindowControlArea::Close,
@@ -202,6 +235,7 @@ fn caption_buttons(window: &Window) -> Div {
 }
 
 fn caption_button(
+    theme: &ThemePalette,
     id: &'static str,
     glyph: &'static str,
     area: WindowControlArea,
@@ -216,12 +250,12 @@ fn caption_button(
         .h_full()
         .font_family("Segoe MDL2 Assets")
         .text_size(px(10.0))
-        .text_color(rgb(TEXT_DARK))
+        .text_color(rgb(theme.text_primary))
         .window_control_area(area)
         .child(glyph);
     if close {
         button.hover(|s| s.bg(rgb(CLOSE_HOVER_BG)).text_color(gpui::white()))
     } else {
-        button.hover(|s| s.bg(rgb(CAPTION_HOVER_BG)))
+        button.hover(|s| s.bg(rgb(theme.bg_surface_hover)))
     }
 }

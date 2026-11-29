@@ -8,43 +8,7 @@ use gpui::{
 
 use crate::cards_model::TooltipLine;
 
-pub(crate) const TEXT_DARK: u32 = 0x1C1917;
-// Secondary text sits on both the page (#F5F5F4) and cards (#FFFFFF), so
-// both tokens hold WCAG AA 4.5:1 against the darker page: 5.0:1 and 4.7:1.
-pub(crate) const TEXT_MUTED: u32 = 0x6F6863;
-pub(crate) const TEXT_DIM: u32 = 0x736C67;
-pub(crate) const CARD_BG: u32 = 0xFFFFFF;
-pub(crate) const SURFACE_SUBTLE: u32 = 0xF5F5F4;
-pub(crate) const ROW_HOVER_BG: u32 = 0xFAFAF9;
-pub(crate) const BORDER_LIGHT: u32 = 0xD6D3D1;
-pub(crate) const BORDER_SUBTLE: u32 = 0xE7E5E4;
-pub(crate) const CHIP_BG: u32 = 0xF0EFED;
-pub(crate) const CHIP_FG: u32 = 0x44403C;
-pub(crate) const CHIP_HIGH_BG: u32 = 0xFDE8E8;
-pub(crate) const CHIP_HIGH_FG: u32 = 0xDC2626;
-pub(crate) const DIFF_ADD_BG: u32 = 0xE8F6EC;
-pub(crate) const DIFF_ADD_FG: u32 = 0x166534;
-pub(crate) const DIFF_DEL_BG: u32 = 0xFDECEC;
-pub(crate) const DIFF_DEL_FG: u32 = 0xB42318;
-pub(crate) const LINK: u32 = 0x2563EB;
-/// Success green token for passed timeline markers.
-pub(crate) const OK: u32 = 0x16A34A;
-pub(crate) const MATCH_BG: u32 = 0xEEF4FC;
-pub(crate) const TEXT_BODY: u32 = 0x44403C;
-pub(crate) const TEXT_SUBTLE: u32 = 0x57534E;
-pub(crate) const NOTICE_DOT: u32 = 0xD97706;
-pub(crate) const BORDER_NEEDS_YOU: u32 = 0xFDBA74;
-pub(crate) const STATUS_NEEDS_YOU: u32 = 0xEA580C;
-pub(crate) const STATUS_WORKING: u32 = LINK;
-pub(crate) const STATUS_DONE: u32 = OK;
-pub(crate) const STATUS_FAILED: u32 = DIFF_DEL_FG;
-pub(crate) const STATUS_IDLE: u32 = TEXT_DIM;
-pub(crate) const CHIP_NEEDS_YOU_BG: u32 = 0xFFEDD5;
-pub(crate) const CHIP_NEEDS_YOU_FG: u32 = 0x9A3412;
-pub(crate) const CHIP_WORKING_BG: u32 = 0xDBEAFE;
-pub(crate) const CHIP_WORKING_FG: u32 = 0x1E40AF;
-pub(crate) const TIMER_NEEDS_YOU: u32 = 0xC2410C;
-pub(crate) const TIMER_WORKING: u32 = 0x1D4ED8;
+use crate::ui::theme::ThemePalette;
 
 /// Monospace family name for diffs, code snippets, symbols, and timeline numbers.
 pub(crate) fn mono_font() -> &'static str {
@@ -64,11 +28,13 @@ pub(crate) fn mono_font() -> &'static str {
 
 /// Tooltip view rendering each [`TooltipLine`] on its own row with monospace commands.
 pub struct CardTooltip {
+    theme: &'static ThemePalette,
     lines: Vec<TooltipLine>,
 }
 
 impl Render for CardTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let mut out = div()
             .flex()
             .flex_col()
@@ -77,10 +43,10 @@ impl Render for CardTooltip {
             .py_1()
             .max_w(px(360.0))
             .rounded_sm()
-            .bg(rgb(CARD_BG))
-            .text_color(rgb(TEXT_DARK))
+            .bg(rgb(theme.bg_elevated))
+            .text_color(rgb(theme.text_primary))
             .border_1()
-            .border_color(rgb(BORDER_LIGHT))
+            .border_color(rgb(theme.border_strong))
             .shadow_sm();
         for line in &self.lines {
             let mut row = div().flex().flex_wrap().items_center().gap_1().text_xs();
@@ -89,7 +55,7 @@ impl Render for CardTooltip {
                 row = row.child(
                     div()
                         .font_family(mono_font())
-                        .bg(rgb(SURFACE_SUBTLE))
+                        .bg(rgb(theme.bg_surface_hover))
                         .px_1()
                         .rounded_sm()
                         .child(code.clone()),
@@ -102,14 +68,17 @@ impl Render for CardTooltip {
 }
 
 /// Builds a GPUI [`AnyView`] tooltip from [`TooltipLine`] entries.
-pub fn tooltip_view(lines: Vec<TooltipLine>, _window: &mut Window, cx: &mut App) -> AnyView {
-    cx.new(move |_| CardTooltip {
-        lines: lines.clone(),
-    })
-    .into()
+pub fn tooltip_view(
+    theme: &'static ThemePalette,
+    lines: Vec<TooltipLine>,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    cx.new(|_| CardTooltip { theme, lines }).into()
 }
 
 pub(crate) fn back_button<T: 'static>(
+    theme: &ThemePalette,
     id: &'static str,
     label: impl IntoElement,
     handler: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
@@ -123,18 +92,18 @@ pub(crate) fn back_button<T: 'static>(
         .max_w_full()
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(TEXT_MUTED))
-        .hover(|s| s.text_color(rgb(TEXT_DARK)))
+        .text_color(rgb(theme.text_secondary))
+        .hover(|s| s.text_color(rgb(theme.text_primary)))
         .cursor_pointer()
         .child(label)
         .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)))
 }
 
-pub(crate) fn chip_badge(text: String, high: bool) -> Div {
+pub(crate) fn chip_badge(theme: &ThemePalette, text: String, high: bool) -> Div {
     let (bg, fg) = if high {
-        (CHIP_HIGH_BG, CHIP_HIGH_FG)
+        (theme.status_failed.bg, theme.status_failed.fg)
     } else {
-        (CHIP_BG, CHIP_FG)
+        (theme.bg_surface_hover, theme.text_secondary)
     };
     let mut badge = div()
         .flex()
@@ -156,27 +125,27 @@ pub(crate) fn chip_badge(text: String, high: bool) -> Div {
 }
 
 /// Dim monospace sequence column shown at the start of edit rows and detail blocks.
-pub(crate) fn seq_badge(seq: u32) -> Div {
+pub(crate) fn seq_badge(theme: &ThemePalette, seq: u32) -> Div {
     div()
         .w(px(18.0))
         .flex_shrink_0()
         .text_size(px(11.0))
         .font_family(mono_font())
-        .text_color(rgb(TEXT_DIM))
+        .text_color(rgb(theme.text_secondary))
         .whitespace_nowrap()
         .child(seq.to_string())
 }
 
-/// Shared card shell container with 10 px radius, white surface, and subtle border.
-pub(crate) fn card_container() -> Div {
+/// Shared card shell container with a 10 px radius and subtle border.
+pub(crate) fn card_container(theme: &ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
         .rounded(px(10.0))
         .overflow_hidden()
-        .bg(rgb(CARD_BG))
+        .bg(rgb(theme.bg_surface))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
 }
 
 /// Shared card header container with 10 px top, 12 px side, and 8 px bottom padding.
@@ -191,12 +160,12 @@ pub(crate) fn card_header() -> Div {
 }
 
 /// Renders `path › symbol` in 12.5 px monospace with the separator and symbol muted.
-pub(crate) fn path_symbol_text(path: &str, symbol: Option<&str>) -> Div {
+pub(crate) fn path_symbol_text(theme: &ThemePalette, path: &str, symbol: Option<&str>) -> Div {
     let container = div()
         .min_w_0()
         .text_size(px(12.5))
         .font_family(mono_font())
-        .text_color(rgb(TEXT_DARK));
+        .text_color(rgb(theme.text_primary));
     match symbol.filter(|sym| !sym.is_empty()) {
         Some(sym) => {
             let sep = " \u{203a} ";
@@ -204,7 +173,7 @@ pub(crate) fn path_symbol_text(path: &str, symbol: Option<&str>) -> Div {
             let start = path.len();
             let end = full.len();
             let style = HighlightStyle {
-                color: Some(rgb(TEXT_MUTED).into()),
+                color: Some(rgb(theme.text_secondary).into()),
                 ..Default::default()
             };
             container.child(StyledText::new(full).with_highlights([(start..end, style)]))
@@ -223,11 +192,11 @@ pub(crate) enum DiffLineTone {
 }
 
 /// Shared surface for snippet previews and unified diff blocks.
-pub(crate) fn code_block_container() -> Div {
+pub(crate) fn code_block_container(theme: &ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
-        .bg(rgb(SURFACE_SUBTLE))
+        .bg(rgb(theme.bg_canvas))
         .py(px(6.0))
         .text_size(px(11.5))
         .line_height(relative(1.6))
@@ -235,27 +204,27 @@ pub(crate) fn code_block_container() -> Div {
 }
 
 /// Renders one line in a snippet or unified diff block with full-width tint and 8 px side padding.
-pub(crate) fn diff_code_line(tone: DiffLineTone, text: String) -> Div {
+pub(crate) fn diff_code_line(theme: &ThemePalette, tone: DiffLineTone, text: String) -> Div {
     let base = div().w_full().px(px(8.0));
     match tone {
         DiffLineTone::Added => base
             .font_family(mono_font())
-            .bg(rgb(DIFF_ADD_BG))
-            .text_color(rgb(DIFF_ADD_FG))
+            .bg(rgb(theme.diff_add_bg))
+            .text_color(rgb(theme.diff_add_fg))
             .child(text),
         DiffLineTone::Removed => base
             .font_family(mono_font())
-            .bg(rgb(DIFF_DEL_BG))
-            .text_color(rgb(DIFF_DEL_FG))
+            .bg(rgb(theme.diff_del_bg))
+            .text_color(rgb(theme.diff_del_fg))
             .child(text),
         DiffLineTone::Context => base
             .font_family(mono_font())
-            .text_color(rgb(TEXT_DIM))
+            .text_color(rgb(theme.text_secondary))
             .child(text),
         DiffLineTone::Fold => base
             .italic()
             .text_size(px(11.0))
-            .text_color(rgb(TEXT_DIM))
+            .text_color(rgb(theme.text_secondary))
             .child(text),
     }
 }

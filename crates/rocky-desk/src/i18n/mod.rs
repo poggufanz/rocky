@@ -108,6 +108,8 @@ pub enum Msg {
     ViewAgents,
     ViewFlow,
     ViewSettings,
+    UseLightTheme,
+    UseDarkTheme,
     SettingsReadOnly,
     ToolTextHistoryNote,
     SetFailed {
@@ -232,6 +234,8 @@ fn samples() -> Vec<Msg> {
         Msg::ViewAgents,
         Msg::ViewFlow,
         Msg::ViewSettings,
+        Msg::UseLightTheme,
+        Msg::UseDarkTheme,
         Msg::SettingsReadOnly,
         Msg::ToolTextHistoryNote,
         Msg::SetFailed {
@@ -333,6 +337,8 @@ pub fn en(m: &Msg) -> String {
         Msg::ViewAgents => "Agents".to_string(),
         Msg::ViewFlow => "Flow".to_string(),
         Msg::ViewSettings => "Settings".to_string(),
+        Msg::UseLightTheme => "Use light theme".to_string(),
+        Msg::UseDarkTheme => "Use dark theme".to_string(),
         Msg::SettingsReadOnly => "Settings are read-only while rockyd is not connected.".to_string(),
         Msg::ToolTextHistoryNote => {
             "Old history keeps tool text until it ages out after 24 hours. Turn off history to delete it now."
@@ -429,6 +435,8 @@ pub fn id(m: &Msg) -> String {
         Msg::ViewAgents => "Agen".to_string(),
         Msg::ViewFlow => "Alur".to_string(),
         Msg::ViewSettings => "Pengaturan".to_string(),
+        Msg::UseLightTheme => "Gunakan tema terang".to_string(),
+        Msg::UseDarkTheme => "Gunakan tema gelap".to_string(),
         Msg::SettingsReadOnly => {
             "Pengaturan hanya-baca selama rockyd tidak terhubung.".to_string()
         }

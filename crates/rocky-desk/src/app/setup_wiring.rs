@@ -160,6 +160,7 @@ impl DeskView {
         let mut per_group: Vec<Vec<Div>> = groups.iter().map(|_| Vec::new()).collect();
         for (place, repo) in banner_places(groups, self.setup.pending()) {
             let banner = repo_banner(
+                self.theme_mode.palette(),
                 self.ctl.ui_lang,
                 &self.requests,
                 &self.setup,
@@ -178,6 +179,7 @@ impl DeskView {
     /// The setup part of the Settings panel.
     pub(super) fn setup_panel(&mut self, cx: &mut Context<Self>) -> Div {
         setup_sections(
+            self.theme_mode.palette(),
             &self.setup,
             &self.requests,
             self.ctl.model.health(),

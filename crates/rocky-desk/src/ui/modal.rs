@@ -10,22 +10,19 @@ use gpui::{
 
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::motion;
+use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::TITLE_BAR_H;
-use crate::ui::tooltip::{
-    BORDER_LIGHT, BORDER_SUBTLE, LINK, SURFACE_SUBTLE, TEXT_DARK, TEXT_SUBTLE,
-};
 
-/// Stone-900 at 35%: dims the page enough to read the panel as the top layer.
-const SCRIM: u32 = 0x1C191759;
-const CLOSE_HOVER_BG: u32 = 0xE7E5E4;
+/// A 35% black overlay separates the page from the modal.
+const SCRIM: u32 = 0x00000059;
 
 /// Called to close the modal.
 pub type OnClose<T> = fn(&mut T, &mut Window, &mut Context<T>);
 
 /// Wraps `body` in the backdrop and panel. `key` is the card id, so a new
 /// card replays the entrance and the same card does not.
-#[allow(clippy::too_many_arguments)]
 pub fn card_modal<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     key: &str,
     body: impl IntoElement,
@@ -53,10 +50,13 @@ pub fn card_modal<T: 'static>(
         .border_color(gpui::transparent_black())
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(TEXT_SUBTLE))
+        .text_color(rgb(theme.text_secondary))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(CLOSE_HOVER_BG)).text_color(rgb(TEXT_DARK)))
-        .focus(|s| s.border_color(rgb(LINK)))
+        .hover(|s| {
+            s.bg(rgb(theme.bg_surface_hover))
+                .text_color(rgb(theme.text_primary))
+        })
+        .focus(|s| s.border_color(rgb(theme.accent)))
         .on_click(cx.listener(move |this, _, window, cx| on_close(this, window, cx)))
         .child(card_text(lang, &CardMsg::CloseCard));
 
@@ -70,9 +70,9 @@ pub fn card_modal<T: 'static>(
         .w_full()
         .max_w(px(760.0))
         .max_h(relative(1.0))
-        .bg(rgb(SURFACE_SUBTLE))
+        .bg(rgb(theme.bg_elevated))
         .border_1()
-        .border_color(rgb(BORDER_LIGHT))
+        .border_color(rgb(theme.border_strong))
         .rounded(px(10.0))
         // Elevation marks the one layer above the page; nothing else casts it.
         .shadow_lg()
@@ -91,7 +91,7 @@ pub fn card_modal<T: 'static>(
                 .px(px(10.0))
                 .py(px(8.0))
                 .border_b_1()
-                .border_color(rgb(BORDER_SUBTLE))
+                .border_color(rgb(theme.border_subtle))
                 .child(close),
         )
         .child(

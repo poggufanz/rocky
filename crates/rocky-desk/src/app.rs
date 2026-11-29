@@ -38,6 +38,7 @@ use crate::spawn::daemon_exe_name;
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
 use crate::ui::flow_view::FlowHover;
+use crate::ui::theme::ThemeMode;
 use crate::ui::title_bar::Tab;
 use crate::view::{Conn, Model};
 
@@ -252,6 +253,7 @@ struct DeskView {
     /// Page under `View::Agents`: the agent list or the Flow graph. A card
     /// modal opens over it and closing returns to it.
     main_tab: Tab,
+    theme_mode: ThemeMode,
     /// Flow row under the pointer, whose strands are drawn forward.
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.

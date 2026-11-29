@@ -16,7 +16,8 @@ use crate::setup_settings::{
     harness_rows, home_short, repo_rows, split_shell,
 };
 use crate::ui::settings_kit::{self as kit, Weight};
-use crate::ui::tooltip::{ROW_HOVER_BG, tooltip_view};
+use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::tooltip_view;
 
 /// What a Settings control asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,16 +49,20 @@ fn text(lang: UiLang, m: SetupMsg) -> String {
     tr(lang, &Msg::Setup(m))
 }
 
-pub(crate) fn error_line(lang: UiLang, error: &str) -> Div {
-    kit::error_text(text(
-        lang,
-        SetupMsg::ConsentFailed {
-            error: error.to_string(),
-        },
-    ))
+pub(crate) fn error_line(theme: &ThemePalette, lang: UiLang, error: &str) -> Div {
+    kit::error_text(
+        theme,
+        text(
+            lang,
+            SetupMsg::ConsentFailed {
+                error: error.to_string(),
+            },
+        ),
+    )
 }
 
 pub(crate) fn action_button<T: 'static>(
+    theme: &ThemePalette,
     id: String,
     label: String,
     enabled: bool,
@@ -65,19 +70,28 @@ pub(crate) fn action_button<T: 'static>(
     cx: &mut Context<T>,
     on_action: OnAction<T>,
 ) -> Stateful<Div> {
-    weighted_button(id, label, Weight::Normal, enabled, action, cx, on_action)
+    weighted_button(
+        theme,
+        id,
+        label,
+        (Weight::Normal, enabled),
+        action,
+        cx,
+        on_action,
+    )
 }
 
 fn weighted_button<T: 'static>(
+    theme: &ThemePalette,
     id: String,
     label: String,
-    weight: Weight,
-    enabled: bool,
+    (weight, enabled): (Weight, bool),
     action: SettingsAction,
     cx: &mut Context<T>,
     on_action: OnAction<T>,
 ) -> Stateful<Div> {
     kit::button(
+        theme,
         SharedString::from(id),
         label,
         weight,
@@ -91,6 +105,7 @@ fn heading(lang: UiLang, m: SetupMsg) -> Div {
 }
 
 struct Ctx<'a, T: 'static> {
+    theme: &'static ThemePalette,
     lang: UiLang,
     requests: &'a Requests,
     model: &'a SetupSettings,
@@ -105,7 +120,7 @@ impl<T: 'static> Ctx<'_, T> {
 }
 
 /// A row label: the name, then a status chip when there is one.
-fn name_with_chip(name: String, chip: Option<(String, Tone)>) -> Div {
+fn name_with_chip(theme: &ThemePalette, name: String, chip: Option<(String, Tone)>) -> Div {
     let mut head = div()
         .flex()
         .flex_wrap()
@@ -113,7 +128,7 @@ fn name_with_chip(name: String, chip: Option<(String, Tone)>) -> Div {
         .gap(px(8.0))
         .child(div().min_w_0().child(name));
     if let Some((label, tone)) = chip {
-        head = head.child(kit::chip(label, tone));
+        head = head.child(kit::chip(theme, label, tone));
     }
     head
 }
@@ -121,6 +136,7 @@ fn name_with_chip(name: String, chip: Option<(String, Tone)>) -> Div {
 /// The first config path, "+N more" for the rest, and every path in a tooltip.
 fn paths_line(id: String, paths: &[String], c: &Ctx<'_, impl Sized>) -> Option<AnyElement> {
     let first = paths.first()?;
+    let theme = c.theme;
     let mut line = c.short(first);
     if paths.len() > 1 {
         line = format!(
@@ -137,8 +153,8 @@ fn paths_line(id: String, paths: &[String], c: &Ctx<'_, impl Sized>) -> Option<A
             .id(SharedString::from(id))
             .w_full()
             .min_w_0()
-            .child(kit::mono_line(line))
-            .tooltip(move |window, cx| tooltip_view(lines.clone(), window, cx))
+            .child(kit::mono_line(c.theme, line))
+            .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
             .into_any_element(),
     )
 }
@@ -180,19 +196,22 @@ fn tool_row<T: 'static>(
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .child(name_with_chip(name.clone(), chip));
+        .child(name_with_chip(c.theme, name.clone(), chip));
     if let Some(r) = row.filter(|_| on) {
         if let Some(path) = &r.foreign_path {
-            label = label.child(kit::note_line(text(
-                c.lang,
-                SetupMsg::Foreign {
-                    harness: name.clone(),
-                    path: c.short(path),
-                },
-            )));
+            label = label.child(kit::note_line(
+                c.theme,
+                text(
+                    c.lang,
+                    SetupMsg::Foreign {
+                        harness: name.clone(),
+                        path: c.short(path),
+                    },
+                ),
+            ));
         }
         if let Some(error) = &r.error {
-            label = label.child(kit::error_text(error.clone()));
+            label = label.child(kit::error_text(c.theme, error.clone()));
         }
     }
     if let Some(r) = row
@@ -201,15 +220,20 @@ fn tool_row<T: 'static>(
         label = label.child(paths);
     }
     if let Some(error) = c.model.error(&control) {
-        label = label.child(error_line(c.lang, error));
+        label = label.child(error_line(c.theme, c.lang, error));
     }
     let on_action = c.on_action;
-    let mut out = kit::row(label, None, Some(kit::switch(on, !busy).into_any_element()))
-        .id(SharedString::from(id));
+    let mut out = kit::row(
+        c.theme,
+        label,
+        None,
+        Some(kit::switch(c.theme, on, !busy).into_any_element()),
+    )
+    .id(SharedString::from(id));
     if !busy {
         out = out
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
+            .hover(|s| s.bg(rgb(c.theme.bg_surface_hover)))
             .on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| on_action(this, action.clone(), cx)),
             );
@@ -227,7 +251,10 @@ struct Purge {
 fn purge_parts<T: 'static>(c: &Ctx<'_, T>, root: &str, name: &str, cx: &mut Context<T>) -> Purge {
     let control = Control::Purge(root.to_string());
     let busy = control.busy(c.requests);
-    let error = c.model.error(&control).map(|e| error_line(c.lang, e));
+    let error = c
+        .model
+        .error(&control)
+        .map(|e| error_line(c.theme, c.lang, e));
     if c.model.purge_asked() == Some(root) {
         let ask = div()
             .flex()
@@ -235,26 +262,29 @@ fn purge_parts<T: 'static>(c: &Ctx<'_, T>, root: &str, name: &str, cx: &mut Cont
             .items_center()
             .gap(px(8.0))
             .pt(px(4.0))
-            .child(kit::note_line(text(
-                c.lang,
-                SetupMsg::DeleteHistoryAsk {
-                    name: name.to_string(),
-                },
-            )))
+            .child(kit::note_line(
+                c.theme,
+                text(
+                    c.lang,
+                    SetupMsg::DeleteHistoryAsk {
+                        name: name.to_string(),
+                    },
+                ),
+            ))
             .child(weighted_button(
+                c.theme,
                 format!("purge:{root}-yes"),
                 text(c.lang, SetupMsg::DeleteConfirm),
-                Weight::Danger,
-                true,
+                (Weight::Danger, true),
                 SettingsAction::PurgeConfirm(root.to_string()),
                 cx,
                 c.on_action,
             ))
             .child(weighted_button(
+                c.theme,
                 format!("purge:{root}-no"),
                 text(c.lang, SetupMsg::DeleteCancel),
-                Weight::Quiet,
-                true,
+                (Weight::Quiet, true),
                 SettingsAction::PurgeCancel,
                 cx,
                 c.on_action,
@@ -276,10 +306,10 @@ fn purge_parts<T: 'static>(c: &Ctx<'_, T>, root: &str, name: &str, cx: &mut Cont
     Purge {
         button: Some(
             weighted_button(
+                c.theme,
                 format!("purge-ask:{root}"),
                 text(c.lang, label),
-                Weight::QuietDanger,
-                !busy,
+                (Weight::QuietDanger, !busy),
                 SettingsAction::PurgeAsk(root.to_string()),
                 cx,
                 c.on_action,
@@ -301,24 +331,25 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         .flex_col()
         .gap(px(2.0))
         .child(name_with_chip(
+            c.theme,
             row.name.clone(),
             Some((tr(c.lang, status), row.tone)),
         ))
-        .child(kit::mono_line(format!(
-            "{} \u{b7} {}",
-            c.short(&row.main),
-            row.size
-        )));
+        .child(kit::mono_line(
+            c.theme,
+            format!("{} \u{b7} {}", c.short(&row.main), row.size),
+        ));
     if let Some(error) = &row.capture_error {
-        label = label.child(kit::error_text(error.clone()));
+        label = label.child(kit::error_text(c.theme, error.clone()));
     }
     if let Some(error) = c.model.error(&control) {
-        label = label.child(error_line(c.lang, error));
+        label = label.child(error_line(c.theme, c.lang, error));
     }
 
     let mut actions = div().flex().items_center().gap(px(4.0));
     if busy {
         actions = actions.child(action_button(
+            c.theme,
             format!("repo-busy:{}", row.main),
             text(c.lang, SetupMsg::SwitchWorking),
             false,
@@ -329,6 +360,7 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
     } else {
         if buttons.allow_enabled {
             actions = actions.child(action_button(
+                c.theme,
                 format!("repo-allow:{}", row.main),
                 text(c.lang, SetupMsg::RepoAllow),
                 true,
@@ -339,6 +371,7 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         }
         if buttons.second_enabled {
             actions = actions.child(action_button(
+                c.theme,
                 format!("repo-revoke:{}", row.main),
                 text(c.lang, buttons.second),
                 true,
@@ -358,22 +391,20 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         }
     }
     for wt in &row.worktrees {
-        let mut line = div()
-            .flex()
-            .flex_col()
-            .pl(px(12.0))
-            .child(kit::mono_line(format!(
-                "{} \u{b7} {}",
-                c.short(&wt.root),
-                wt.size
-            )));
+        let mut line = div().flex().flex_col().pl(px(12.0)).child(kit::mono_line(
+            c.theme,
+            format!("{} \u{b7} {}", c.short(&wt.root), wt.size),
+        ));
         if wt.offers_delete() {
             let purge = purge_parts(c, &wt.root, &wt.root, cx);
             let mut gone = div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(kit::note_line(text(c.lang, SetupMsg::WorktreeMissing)));
+                .child(kit::note_line(
+                    c.theme,
+                    text(c.lang, SetupMsg::WorktreeMissing),
+                ));
             if let Some(button) = purge.button {
                 gone = gone.child(button);
             }
@@ -384,20 +415,21 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         }
         label = label.child(line);
     }
-    kit::row(label, None, Some(actions.into_any_element())).into_any_element()
+    kit::row(c.theme, label, None, Some(actions.into_any_element())).into_any_element()
 }
 
 fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
     let row = match &c.model.remove {
         RemoveFlow::Idle => kit::row(
+            c.theme,
             text(c.lang, SetupMsg::RemoveRocky),
             Some(text(c.lang, SetupMsg::SettingsRemoveNote)),
             Some(
                 weighted_button(
+                    c.theme,
                     "remove-ask".to_string(),
                     text(c.lang, SetupMsg::SettingsRemoveButton),
-                    Weight::Danger,
-                    true,
+                    (Weight::Danger, true),
                     SettingsAction::RemoveAsk,
                     cx,
                     c.on_action,
@@ -406,6 +438,7 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
             ),
         ),
         RemoveFlow::Confirm => kit::row(
+            c.theme,
             text(c.lang, SetupMsg::RemoveAsk),
             None,
             Some(
@@ -413,19 +446,19 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
                     .flex()
                     .gap(px(4.0))
                     .child(weighted_button(
+                        c.theme,
                         "remove-yes".to_string(),
                         text(c.lang, SetupMsg::RemoveConfirm),
-                        Weight::Danger,
-                        true,
+                        (Weight::Danger, true),
                         SettingsAction::RemoveConfirm,
                         cx,
                         c.on_action,
                     ))
                     .child(weighted_button(
+                        c.theme,
                         "remove-no".to_string(),
                         text(c.lang, SetupMsg::RemoveCancel),
-                        Weight::Quiet,
-                        true,
+                        (Weight::Quiet, true),
                         SettingsAction::RemoveCancel,
                         cx,
                         c.on_action,
@@ -433,21 +466,27 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
                     .into_any_element(),
             ),
         ),
-        RemoveFlow::Removing => kit::row(text(c.lang, SetupMsg::RemoveWorking), None, None),
+        RemoveFlow::Removing => {
+            kit::row(c.theme, text(c.lang, SetupMsg::RemoveWorking), None, None)
+        }
         RemoveFlow::Failed(error) => kit::row(
-            kit::error_text(text(
-                c.lang,
-                SetupMsg::RemoveFailed {
-                    error: error.clone(),
-                },
-            )),
+            c.theme,
+            kit::error_text(
+                c.theme,
+                text(
+                    c.lang,
+                    SetupMsg::RemoveFailed {
+                        error: error.clone(),
+                    },
+                ),
+            ),
             None,
             Some(
                 weighted_button(
+                    c.theme,
                     "remove-retry".to_string(),
                     text(c.lang, SetupMsg::RemoveRetry),
-                    Weight::Danger,
-                    true,
+                    (Weight::Danger, true),
                     SettingsAction::RemoveConfirm,
                     cx,
                     c.on_action,
@@ -458,13 +497,14 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
     };
     div()
         .mt(px(14.0))
-        .child(kit::danger_group(vec![row.into_any_element()]))
+        .child(kit::danger_group(c.theme, vec![row.into_any_element()]))
 }
 
 /// Everything the setup part of Settings shows, from agent tools down to
 /// Remove Rocky. Switches and repos wait for the first answers; Remove does
 /// not, because removal must work in every state.
 pub fn setup_sections<T: 'static>(
+    theme: &'static ThemePalette,
     model: &SetupSettings,
     requests: &Requests,
     health: &Health,
@@ -473,6 +513,7 @@ pub fn setup_sections<T: 'static>(
     cx: &mut Context<T>,
 ) -> Div {
     let c = Ctx {
+        theme,
         lang,
         requests,
         model,
@@ -520,20 +561,21 @@ pub fn setup_sections<T: 'static>(
         } else {
             SetupMsg::ReinstallAll
         };
-        let mut reinstall = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(kit::note_line(text(lang, SetupMsg::SettingsReinstallNote)));
+        let mut reinstall = div().flex().flex_col().gap(px(2.0)).child(kit::note_line(
+            theme,
+            text(lang, SetupMsg::SettingsReinstallNote),
+        ));
         if let Some(error) = model.error(&Control::Reinstall) {
-            reinstall = reinstall.child(error_line(lang, error));
+            reinstall = reinstall.child(error_line(theme, lang, error));
         }
         cards.push(
             kit::row(
+                theme,
                 reinstall,
                 None,
                 Some(
                     action_button(
+                        theme,
                         "reinstall".to_string(),
                         text(lang, label),
                         !busy,
@@ -548,20 +590,22 @@ pub fn setup_sections<T: 'static>(
         );
         out = out
             .child(kit::section(
+                theme,
                 text(lang, SetupMsg::SettingsAgentTools),
                 Some(text(lang, SetupMsg::SettingsToolsNote)),
             ))
-            .child(kit::group(cards));
+            .child(kit::group(theme, cards));
     }
     let repos = repo_rows(model.repos(), model.pending(), &health.capture);
     if !repos.is_empty() {
         let rows: Vec<AnyElement> = repos.iter().map(|r| repo_row(&c, r, cx)).collect();
         out = out
             .child(kit::section(
+                theme,
                 text(lang, SetupMsg::SettingsRepos),
                 Some(text(lang, SetupMsg::SettingsReposNote)),
             ))
-            .child(kit::group(rows));
+            .child(kit::group(theme, rows));
     }
     for note in model.notes() {
         out = out.child(div().text_sm().child(note.clone()));
@@ -588,6 +632,7 @@ pub fn removed_lines(lang: UiLang, home: &str, cleanup_errors: u32) -> Vec<Strin
 /// The final screen after Remove Rocky: where the data stays and how to
 /// remove the command line. Its button quits the desk.
 pub fn removed_screen<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     home: &str,
     cleanup_errors: u32,
@@ -603,8 +648,8 @@ pub fn removed_screen<T: 'static>(
         .p_3()
         .size_full()
         .overflow_y_scroll()
-        .bg(rgb(0xF5F5F4))
-        .text_color(rgb(0x1C1C1C))
+        .bg(rgb(theme.bg_canvas))
+        .text_color(rgb(theme.text_primary))
         .child(heading(lang, SetupMsg::RemovedHeading));
     for line in removed_lines(lang, home, cleanup_errors) {
         out = out.child(div().text_sm().child(line));
@@ -619,7 +664,7 @@ pub fn removed_screen<T: 'static>(
             .py_1()
             .rounded_sm()
             .text_sm()
-            .bg(rgb(0xD4D4D4))
+            .bg(rgb(theme.bg_selected))
             .cursor_pointer()
             .child(text(lang, SetupMsg::RemovedClose))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_close(this, cx))),
