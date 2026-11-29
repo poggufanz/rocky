@@ -54,9 +54,9 @@ export async function wrap(argv: readonly string[]): Promise<number> {
   };
 
   let child: ReturnType<typeof spawn> | undefined;
-  // The Windows console delivers Ctrl-C itself. Node emulates kill there by terminating the child.
+  // The foreground process group already receives Ctrl-C. Windows delivers its own console event.
   const onInterrupt = (): void => {
-    if (platform !== "win32") child?.kill("SIGINT");
+    if (platform !== "win32" && !process.stdin.isTTY) child?.kill("SIGINT");
   };
   const onTerminate = (): void => { child?.kill("SIGTERM"); };
   process.on("SIGINT", onInterrupt);

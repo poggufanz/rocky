@@ -131,6 +131,74 @@ test("wrap relays SIGINT sent to its PID and sends one Stop event", { skip: wind
   assert.deepEqual(events.map(({ payload }) => payload.hook_event_name), ["SessionStart", "Stop"]);
 });
 
+test("one Ctrl-C in a foreground PTY delivers one SIGINT to the wrapped child", { skip: windows }, (t) => {
+  const { cwd, env } = fixture(t);
+  const child = `
+    if (!process.stdin.isTTY) process.exit(91);
+    let interrupts = 0;
+    process.on("SIGINT", () => {
+      interrupts++;
+      process.stdout.write("interrupt\\n");
+    });
+    process.once("SIGTERM", () => {
+      process.stdout.write("SIGINT count: " + interrupts + "\\nfinished\\n", () => process.exit(0));
+    });
+    setTimeout(() => process.exit(92), 10_000);
+    process.stdout.write("ready\\n");
+  `;
+  const driver = String.raw`
+import os, pty, select, signal, sys, time
+
+node, entry, child = sys.argv[1:]
+wrapper, terminal = pty.fork()
+if wrapper == 0:
+    os.execv(node, [node, entry, "wrap", "--", node, "-e", child])
+
+def read_until(marker):
+    output = b""
+    deadline = time.monotonic() + 8
+    while marker not in output:
+        if not select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise RuntimeError(f"Waiting for {marker!r}, saw {output!r}")
+        output = (output + os.read(terminal, 4096)).replace(b"\r\n", b"\n")
+    return output
+
+try:
+    read_until(b"ready\n")
+    # Let the child receive the terminal signal before the wrapper handles its copy.
+    os.kill(wrapper, signal.SIGSTOP)
+    assert os.WSTOPSIG(os.waitpid(wrapper, os.WUNTRACED)[1]) == signal.SIGSTOP
+    os.write(terminal, b"\x03")
+    read_until(b"interrupt\n")
+    os.kill(wrapper, signal.SIGCONT)
+    # The child reports its count when the wrapper relays this shutdown signal.
+    os.kill(wrapper, signal.SIGTERM)
+    sys.stdout.buffer.write(read_until(b"\nfinished\n"))
+    status = os.waitpid(wrapper, 0)[1]
+    wrapper = 0
+    assert os.WIFEXITED(status), f"Wrapper ended with wait status {status}"
+    sys.exit(os.WEXITSTATUS(status))
+finally:
+    if wrapper:
+        try:
+            os.killpg(wrapper, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(wrapper, 0)
+    os.close(terminal)
+  `;
+  const result = spawnSync("python3", ["-c", driver, process.execPath, entry, child], {
+    cwd, env, encoding: "utf8", timeout: 15_000,
+  });
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+    t.skip("Python 3 is needed to allocate a POSIX PTY");
+    return;
+  }
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "SIGINT count: 1\nfinished\n");
+});
+
 for (const [harness, vendor] of [["custom-agent", "generic"], ["codex", "codex"]]) {
   test(`wrap persists ${vendor} attribution when rocky run fails under ${harness}`, (t) => {
     const { home, run } = fixture(t);
