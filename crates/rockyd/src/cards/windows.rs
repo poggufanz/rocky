@@ -1,6 +1,6 @@
 //! Turn and tool-window tracking for change cards.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rocky_proto::failure::is_command_tool;
 use rocky_proto::hook::HookEvent;
@@ -11,6 +11,9 @@ use super::attribute::resolve_edit_target;
 
 /// How long after a turn closes late events still update that turn.
 pub const REVISION_WINDOW_MS: u64 = 60_000;
+
+/// Number of expired patch IDs retained across all agents for replay protection.
+const EXPIRED_PATCH_ID_CAP: usize = 4_096;
 
 /// Prompt text captured from a `UserPromptSubmit` hook event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +132,29 @@ struct StandalonePatch {
     flushed: bool,
 }
 
+#[derive(Debug, Default)]
+struct ExpiredPatchIds {
+    ids: HashSet<(AgentKey, String)>,
+    order: VecDeque<(AgentKey, String)>,
+}
+
+impl ExpiredPatchIds {
+    fn contains(&self, key: &(AgentKey, String)) -> bool {
+        self.ids.contains(key)
+    }
+
+    fn insert(&mut self, key: (AgentKey, String)) {
+        if self.ids.insert(key.clone()) {
+            self.order.push_back(key);
+            if self.order.len() > EXPIRED_PATCH_ID_CAP
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// Tracks open turns per agent and keeps closed turns for their 60 s revision window.
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -147,6 +173,8 @@ pub struct Tracker {
     open_windows: HashMap<(AgentKey, String), Vec<WindowRef>>,
     /// Completed `apply_patch` IDs across open and retained closed turns.
     completed_patches: HashMap<(AgentKey, String), CompletedPatch>,
+    /// Recent completed IDs whose turns can no longer be revised.
+    expired_patches: ExpiredPatchIds,
 }
 
 impl Tracker {
@@ -394,7 +422,9 @@ impl Tracker {
                         }
                         return signals;
                     }
-                    if self.open_windows.contains_key(&lookup_key) {
+                    if self.open_windows.contains_key(&lookup_key)
+                        || self.expired_patches.contains(&lookup_key)
+                    {
                         return signals;
                     }
                 }
@@ -436,7 +466,9 @@ impl Tracker {
                     return signals;
                 };
                 let lookup_key = (key.clone(), tool_use_id.to_owned());
-                if self.completed_patches.contains_key(&lookup_key) {
+                if self.completed_patches.contains_key(&lookup_key)
+                    || self.expired_patches.contains(&lookup_key)
+                {
                     return signals;
                 }
                 let (wref, standalone) = match self.open_windows.get_mut(&lookup_key) {
@@ -564,9 +596,12 @@ impl Tracker {
                             self.open_windows.remove(&lookup);
                         }
                     }
-                } else if w.tool == "apply_patch" {
-                    self.completed_patches
-                        .remove(&(turn.agent.clone(), w.tool_use_id.clone()));
+                } else if w.tool == "apply_patch"
+                    && let Some((key, _)) = self
+                        .completed_patches
+                        .remove_entry(&(turn.agent.clone(), w.tool_use_id.clone()))
+                {
+                    self.expired_patches.insert(key);
                 }
             }
             expired.push(turn);
@@ -752,14 +787,25 @@ fn reconcile_patch_pre(
 ) -> Option<TrackerSignal> {
     let window = &mut turn.windows[window_idx];
     window.pre_ms = window.pre_ms.min(recv_ms);
-    let post_cwd = std::mem::replace(&mut window.cwd, ev.cwd.clone());
-    window.target_path = ev.target_path.clone().or(standalone.post_target);
-    if ev.target_path.is_some() {
-        resolve_patch_target(window, None, turn.cwd.as_deref());
+    let post_target = standalone.post_target.as_deref();
+    let post_cwd = window.cwd.as_deref();
+    let pre_cwd = ev.cwd.as_deref();
+    let post_target_is_specific = post_target.is_some_and(|target| {
+        normalize_absolute_lexical(target).is_some()
+            || post_cwd.and_then(normalize_absolute_lexical).is_some()
+    });
+    if !post_target_is_specific {
+        let pre_target = ev.target_path.as_deref().filter(|target| {
+            post_target.is_none()
+                || normalize_absolute_lexical(target).is_some()
+                || pre_cwd.and_then(normalize_absolute_lexical).is_some()
+        });
+        window.target_path = pre_target
+            .or(post_target)
+            .map(|path| resolve_edit_target(path, [pre_cwd, post_cwd, turn.cwd.as_deref()]));
     }
-    resolve_patch_target(window, post_cwd.as_deref(), turn.cwd.as_deref());
-    if window.cwd.is_none() {
-        window.cwd = post_cwd;
+    if ev.cwd.is_some() {
+        window.cwd = ev.cwd.clone();
     }
     if window.command.is_none() {
         window.command = ev.command.clone();
@@ -1089,6 +1135,82 @@ mod tests {
             assert!(tracker.open_turn(&agent).unwrap().windows.is_empty());
             assert_eq!(tracker.closed_turn(&agent).unwrap().windows.len(), 1);
         }
+    }
+
+    #[test]
+    fn codex_replayed_patch_stays_ignored_after_its_turn_expires() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("C:/repo"));
+        let agent = key("codex-session", "");
+        let prompt = ev("UserPromptSubmit", &agent.session_id, None);
+        tracker.on_event(&prompt, 1_000, &r);
+        let mut patch = tool_ev(
+            "PostToolUse",
+            &agent.session_id,
+            None,
+            "apply_patch",
+            "patch-1",
+            Some("sample.txt"),
+            None,
+        );
+        assert!(matches!(
+            tracker.on_event(&patch, 1_200, &r).as_slice(),
+            [TrackerSignal::EditDone {
+                started_ms: 1_000,
+                ..
+            }]
+        ));
+        tracker.on_event(&ev("Stop", &agent.session_id, None), 1_300, &r);
+        tracker.on_event(&prompt, 1_400, &r);
+        let expired_at = 1_301 + super::REVISION_WINDOW_MS;
+        let expired = tracker.expire(expired_at);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].started_ms, 1_000);
+        assert!(tracker.closed_turn(&agent).is_none());
+
+        assert!(tracker.on_event(&patch, expired_at + 1, &r).is_empty());
+        patch.hook_event_name = "PreToolUse".into();
+        assert!(tracker.on_event(&patch, expired_at + 2, &r).is_empty());
+        let open = tracker.open_turn(&agent).unwrap();
+        assert_eq!(open.started_ms, 1_400);
+        assert!(open.windows.is_empty());
+    }
+
+    #[test]
+    fn codex_delayed_relative_patch_pre_keeps_absolute_completion_target() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/repo"));
+        let agent = key("codex-session", "");
+        let mut prompt = ev("UserPromptSubmit", &agent.session_id, None);
+        prompt.cwd = Some("/repo".into());
+        tracker.on_event(&prompt, 1_000, &r);
+
+        let mut patch = tool_ev(
+            "PostToolUse",
+            &agent.session_id,
+            None,
+            "apply_patch",
+            "patch-1",
+            Some("/repo/sub/sample.txt"),
+            None,
+        );
+        patch.cwd = Some("/repo/sub".into());
+        assert!(matches!(
+            tracker.on_event(&patch, 1_200, &r).as_slice(),
+            [TrackerSignal::EditDone { .. }]
+        ));
+
+        patch.hook_event_name = "PreToolUse".into();
+        patch.cwd = None;
+        patch.target_path = Some("sample.txt".into());
+        assert!(tracker.on_event(&patch, 1_100, &r).is_empty());
+
+        let turn = tracker.open_turn(&agent).unwrap();
+        assert_eq!(turn.windows.len(), 1);
+        let window = &turn.windows[0];
+        assert_eq!(window.target_path.as_deref(), Some("/repo/sub/sample.txt"));
+        assert_eq!(window.cwd.as_deref(), Some("/repo/sub"));
+        assert_eq!((window.pre_ms, window.post_ms), (1_100, Some(1_200)));
     }
 
     #[test]
