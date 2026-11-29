@@ -212,7 +212,13 @@ impl SessionLinger {
     }
 
     pub(crate) fn entry(&self, key: &AgentKey, now_ms: u64) -> Option<&GraceEntry> {
-        self.entries.get(key).filter(|entry| now_ms < entry.until)
+        self.retained_entry(key)
+            .filter(|entry| now_ms < entry.until)
+    }
+
+    /// The inbox reconciles saved cards before sweeping expired grace entries.
+    pub(crate) fn retained_entry(&self, key: &AgentKey) -> Option<&GraceEntry> {
+        self.entries.get(key)
     }
 
     pub fn visible(&self, now_ms: u64) -> impl Iterator<Item = (&AgentStatus, GraceState)> {

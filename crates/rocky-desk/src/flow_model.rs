@@ -54,10 +54,17 @@ pub struct WorkspaceProject {
 pub(crate) fn remember_flow_project(
     project: &mut Option<ProjectId>,
     projects: &[WorkspaceProject],
-) {
-    if project.is_none() {
-        *project = projects.first().map(|row| row.id.clone());
+) -> bool {
+    if project
+        .as_ref()
+        .is_some_and(|id| projects.iter().any(|row| row.id == *id))
+    {
+        return false;
     }
+    let next = projects.first().map(|row| row.id.clone());
+    let changed = *project != next;
+    *project = next;
+    changed
 }
 
 #[derive(Default)]
@@ -673,6 +680,26 @@ fn short_path(path: &str) -> String {
 mod tests {
     use super::*;
     use rocky_proto::cards::{Block, BlockVia, Coverage, CoverageState, Importance};
+
+    #[test]
+    fn workspace_round_two_flow_falls_back_only_when_the_selected_project_disappears() {
+        let project = |id: &str| WorkspaceProject {
+            id: ProjectId(id.into()),
+            name: Some(id.into()),
+            status: Status::Done,
+            last_ms: 0,
+            sessions: Vec::new(),
+        };
+        let mut remembered = None;
+        remember_flow_project(&mut remembered, &[project("live"), project("archived")]);
+        assert_eq!(remembered, Some(ProjectId("live".into())));
+        remember_flow_project(&mut remembered, &[project("archived"), project("live")]);
+        assert_eq!(remembered, Some(ProjectId("live".into())));
+        remember_flow_project(&mut remembered, &[project("archived")]);
+        assert_eq!(remembered, Some(ProjectId("archived".into())));
+        remember_flow_project(&mut remembered, &[]);
+        assert_eq!(remembered, None);
+    }
 
     #[test]
     fn workspace_review_activity_search_keeps_flow_history_cursor_and_project_selection() {

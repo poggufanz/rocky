@@ -1,11 +1,14 @@
 //! Pure navigation, reconnect refresh, and inbox routing helpers for change card views.
 
-use rocky_proto::pipe::{ClientMsg, ServerMsg};
+use rocky_proto::cards::Card;
+use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::translate::QuoteLang;
 
+use crate::atlas_model::ProjectId;
 use crate::card_detail_model::{DetailModel, DetailState, DiffModel};
 use crate::cards_model::CardsModel;
 use crate::i18n::UiLang;
+use crate::now_model::SessionLinger;
 use crate::search_input::{Key, SearchInput};
 use crate::settings_view::View;
 
@@ -238,6 +241,29 @@ pub fn back_from_detail(
     *diff = None;
     *detail = None;
     *view = View::Agents;
+}
+
+/// Opens the same saved turn that replaces the selected live row in Activity.
+pub(crate) fn promote_live_detail<'a>(
+    live: &mut Option<(ProjectId, AgentKey)>,
+    detail: &mut Option<DetailModel>,
+    cards: impl IntoIterator<Item = &'a Card>,
+    linger: &SessionLinger,
+    target: Option<QuoteLang>,
+    next_id: impl FnOnce() -> u64,
+) -> Option<ClientMsg> {
+    let (project, key) = live.as_ref()?;
+    let grace = linger.retained_entry(key)?;
+    if detail.is_some() || crate::cards_model::workspace_project(&grace.agent) != *project {
+        return None;
+    }
+    let card = cards
+        .into_iter()
+        .find(|card| grace.matches_saved_turn(card))?;
+    let (selected, request) = DetailModel::open(card.card_id.clone(), next_id(), target);
+    *detail = Some(selected);
+    *live = None;
+    Some(request)
 }
 
 #[cfg(test)]

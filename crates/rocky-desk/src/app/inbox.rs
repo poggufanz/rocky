@@ -159,6 +159,27 @@ impl DeskView {
             self.send_card_msg(msg);
             changed = true;
         }
+        if self.ctl.view == View::CardDetail && self.live_detail.is_some() {
+            let target = self.translate_target();
+            let cards = self.cards.history.items().iter().chain(
+                self.cards
+                    .search
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|search| search.items()),
+            );
+            if let Some(msg) = cards_nav::promote_live_detail(
+                &mut self.live_detail,
+                &mut self.card_detail,
+                cards,
+                &self.linger,
+                target,
+                || self.ctl.next_id(),
+            ) {
+                self.send_card_msg(msg);
+                changed = true;
+            }
+        }
         changed |= self.linger.expire(now);
         if self.live_detail.is_some() && self.live_selection(now).is_none() {
             self.live_detail = None;

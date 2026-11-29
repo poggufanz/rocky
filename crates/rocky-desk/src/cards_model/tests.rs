@@ -6,6 +6,58 @@ use rocky_proto::pipe::ClientMsg;
 
 use super::*;
 
+#[test]
+fn workspace_round_two_saved_turn_replaces_offline_grace_after_remove_or_snapshot() {
+    use rocky_proto::pipe::{Health, ServerMsg, StatusOp};
+
+    let live = workspace_agent("/work/rocky");
+    let previous = [(live.key.clone(), live.clone())].into_iter().collect();
+    let events = [
+        ServerMsg::Status {
+            op: StatusOp::Remove,
+            agent: live,
+        },
+        ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Health::default(),
+            settings: Default::default(),
+            repo_pending: Vec::new(),
+            translate: Default::default(),
+        },
+    ];
+    for event in events {
+        let mut linger = crate::now_model::SessionLinger::default();
+        linger.observe(&event, &previous, 3_000);
+        let mut cards = CardsModel::new();
+        cards.on_push(sample_card("earlier", 100, Some(900)));
+        let mut other = sample_card("other-project", 1_000, Some(2_000));
+        other.root = "/work/other".into();
+        other.main_root = None;
+        cards.on_push(other);
+        let rows = cards.activity(
+            UiLang::En,
+            (None, None),
+            &Default::default(),
+            &linger,
+            3_200,
+        );
+        assert_eq!(rows.iter().filter(|row| row.grace.is_some()).count(), 1);
+
+        let mut open = sample_card("saved", 1_000, None);
+        open.status = CardStatus::Open;
+        cards.on_push(open);
+        let mut saved = sample_card("saved", 1_000, Some(2_000));
+        saved.rev = 2;
+        cards.on_push(saved);
+        for at in [3_500, 15_000] {
+            let rows = cards.activity(UiLang::En, (None, None), &Default::default(), &linger, at);
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| matches!(row.id, ActivityId::Card(_))));
+        }
+    }
+}
+
 fn workspace_agent(root: &str) -> rocky_proto::pipe::AgentStatus {
     use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo};
     AgentStatus {

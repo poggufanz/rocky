@@ -4,6 +4,155 @@ use rocky_proto::pipe::{BlockSnippet, DiffLine, DiffLineKind, SnippetLine};
 use super::*;
 
 #[test]
+fn workspace_round_two_revision_reply_survives_disabling_translation() {
+    let mut view = View::Agents;
+    let mut cards = CardsModel::new();
+    let mut detail = None;
+    let mut diff = None;
+    let _ = open_detail(
+        &mut view,
+        &mut detail,
+        &mut diff,
+        "picked".into(),
+        1,
+        Some(QuoteLang::En),
+    );
+    let mut route = |msg, detail: &mut Option<DetailModel>| {
+        route_card_msg(&msg, &mut view, &mut cards, detail, &mut diff, UiLang::En)
+    };
+    let reply = |id, card| ServerMsg::CardDetail {
+        id,
+        card,
+        snippets: Vec::new(),
+        translations: Vec::new(),
+        pending: Vec::new(),
+    };
+    let mut newer = sample_card("picked");
+    assert!(route(reply(1, newer.clone()), &mut detail));
+    newer.rev = 2;
+    newer.blocks[0].path = "src/revised.rs".into();
+    assert!(route(
+        ServerMsg::Card {
+            item: newer.clone()
+        },
+        &mut detail
+    ));
+    let selected = detail.as_mut().unwrap();
+    assert!(matches!(
+        selected.refresh_revision(|| 2),
+        Some(ClientMsg::CardDetail { id: 2, .. })
+    ));
+    assert_eq!(selected.retarget(3, None), None);
+    assert_eq!(selected.pending_id(), Some(2));
+    assert!(route(reply(2, newer), &mut detail));
+    let selected = detail.as_mut().unwrap();
+    let DetailState::Ready(ready) = selected.state() else {
+        panic!("expected refreshed detail")
+    };
+    assert_eq!(ready.blocks().next().unwrap().path, "src/revised.rs");
+    assert_eq!(selected.refresh_revision(|| 4), None);
+}
+
+#[test]
+fn workspace_round_two_selected_grace_promotes_to_the_matching_saved_detail() {
+    use rocky_proto::pipe::{AgentStatus, RepoInfo, Status, StatusOp};
+
+    let mut card = sample_card("saved");
+    let key = AgentKey {
+        session_id: card.session_id.clone(),
+        agent_id: card.agent_id.clone(),
+    };
+    let agent = AgentStatus {
+        key: key.clone(),
+        agent_type: None,
+        status: Status::Working,
+        action: None,
+        summary: None,
+        description: None,
+        failures: 0,
+        last_event_ms: 1_700,
+        quiet_10m: false,
+        repo: RepoInfo {
+            root: Some(card.root.clone()),
+            main_root: None,
+            name: "repo".into(),
+            branch: None,
+        },
+        prompt: None,
+        harness: None,
+    };
+    let project = crate::cards_model::workspace_project(&agent);
+    let previous = [(key.clone(), agent.clone())].into_iter().collect();
+    let mut finished = agent.clone();
+    finished.status = Status::Done;
+    finished.last_event_ms = 2_000;
+    let events = [
+        ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent: finished,
+        },
+        ServerMsg::Status {
+            op: StatusOp::Remove,
+            agent,
+        },
+    ];
+    let mut older = sample_card("older");
+    older.started_ms = 100;
+    older.ended_ms = Some(900);
+    card.blocks[0].path = "src/saved.rs".into();
+    for event in events {
+        let mut linger = SessionLinger::default();
+        linger.observe(&event, &previous, 3_000);
+        let mut live = Some((project.clone(), key.clone()));
+        let mut detail = None;
+        assert_eq!(
+            promote_live_detail(
+                &mut live,
+                &mut detail,
+                std::slice::from_ref(&older),
+                &linger,
+                None,
+                || 4
+            ),
+            None
+        );
+        assert!(live.is_some());
+        // The inbox matches a saved card before sweeping grace on the expiry tick.
+        assert!(linger.get(&key, 15_000).is_none());
+        assert_eq!(
+            promote_live_detail(
+                &mut live,
+                &mut detail,
+                &[older.clone(), card.clone()],
+                &linger,
+                Some(QuoteLang::En),
+                || 5
+            ),
+            Some(ClientMsg::CardDetail {
+                id: 5,
+                card_id: "saved".into(),
+                translate_to: Some(QuoteLang::En)
+            }),
+        );
+        assert!(live.is_none());
+        let selected = detail.as_mut().unwrap();
+        assert_eq!(selected.card_id(), "saved");
+        selected.on_detail(
+            5,
+            card.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            UiLang::En,
+        );
+        let DetailState::Ready(ready) = selected.state() else {
+            panic!("expected saved card detail")
+        };
+        assert_eq!(ready.blocks().next().unwrap().path, "src/saved.rs");
+    }
+}
+
+#[test]
 fn workspace_review_pushes_refresh_selected_detail_and_coalesce_inflight_revisions() {
     let mut view = View::Agents;
     let mut cards = CardsModel::new();

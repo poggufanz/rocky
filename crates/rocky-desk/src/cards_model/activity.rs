@@ -8,7 +8,7 @@ use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 use super::{CardsModel, FileChip, StatusFilter, repo_name, sanitize_single_line};
 use crate::atlas_model::{ProjectId, project_id};
 use crate::i18n::UiLang;
-use crate::now_model::{GraceState, SessionLinger, session_title};
+use crate::now_model::{GraceEntry, GraceState, SessionLinger, session_title};
 use crate::view::is_active_status;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -135,6 +135,25 @@ pub(crate) fn card_project(card: &Card) -> ProjectId {
     ProjectId(canonical_path(root, cfg!(windows)))
 }
 
+impl GraceEntry {
+    pub(crate) fn matches_saved_turn(&self, card: &Card) -> bool {
+        let Some(ended) = card.ended_ms.filter(|_| card.status != CardStatus::Open) else {
+            return false;
+        };
+        if card.session_id != self.agent.key.session_id
+            || card.agent_id != self.agent.key.agent_id
+            || card_project(card) != workspace_project(&self.agent)
+        {
+            return false;
+        }
+        match self.finished_ms {
+            Some(finished) => ended == finished,
+            // Offline has no terminal event. The saved turn must contain the last live one.
+            None => (card.started_ms..=ended).contains(&self.agent.last_event_ms),
+        }
+    }
+}
+
 pub(crate) fn matches_scope(
     project: &ProjectId,
     session: &str,
@@ -201,10 +220,7 @@ impl CardsModel {
                             .map(|agent| agent.status)
                     })
                     .unwrap_or(Status::Idle);
-            } else if let Some(entry) = lingering
-                && entry.finished_ms.is_some()
-                && entry.finished_ms == card.ended_ms
-            {
+            } else if lingering.is_some_and(|entry| entry.matches_saved_turn(card)) {
                 saved_completions.insert((summary_project.clone(), summary.key.clone()));
             }
             rows.push(ActivityRow {

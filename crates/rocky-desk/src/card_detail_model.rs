@@ -40,6 +40,7 @@ pub struct DetailModel {
     state: DetailState,
     rev: Option<u32>,
     refresh_rev: Option<u32>,
+    revision_pending: bool,
     related: Vec<RelatedAttempt>,
     related_early: Option<(u32, Vec<RelatedAttempt>)>,
     target: Option<QuoteLang>,
@@ -64,6 +65,7 @@ impl DetailModel {
             state: DetailState::Loading,
             rev: None,
             refresh_rev: None,
+            revision_pending: false,
             related: Vec::new(),
             related_early: None,
             target,
@@ -78,6 +80,7 @@ impl DetailModel {
     /// Resets to `Loading`, re-requests the open card after reconnect with `target`, and marks `NotFound` to close the view.
     pub fn reopen(&mut self, id: u64, target: Option<QuoteLang>) -> ClientMsg {
         self.pending_id = Some(id);
+        self.revision_pending = false;
         self.reopened = true;
         self.state = DetailState::Loading;
         self.related.clear();
@@ -108,7 +111,7 @@ impl DetailModel {
         self.shown_original.clear();
         match target {
             None => {
-                if !matches!(self.state, DetailState::Loading) {
+                if !self.revision_pending && !matches!(self.state, DetailState::Loading) {
                     self.pending_id = None;
                 }
                 None
@@ -146,6 +149,7 @@ impl DetailModel {
         }
         let id = next_id();
         self.pending_id = Some(id);
+        self.revision_pending = true;
         self.reopened = false;
         Some(ClientMsg::CardDetail {
             id,
@@ -182,6 +186,7 @@ impl DetailModel {
             self.related = items;
         }
         self.pending_id = None;
+        self.revision_pending = false;
         self.reopened = false;
         self.state = DetailState::Ready(Box::new(build_detail_view(&card, &snippets, lang)));
         if self.target.is_some() {
@@ -283,6 +288,7 @@ impl DetailModel {
     /// Applies an `Ack` reply for the pending detail request; failures transition to `NotFound`.
     pub fn on_ack(&mut self, id: u64, ok: bool) {
         if handle_ack(&mut self.pending_id, id, ok) {
+            self.revision_pending = false;
             self.state = DetailState::NotFound;
         }
     }

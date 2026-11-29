@@ -175,15 +175,24 @@ impl DeskView {
             lang,
         );
         let scope = if tab == Tab::Flow {
-            remember_flow_project(&mut self.flow_project, &projects);
+            if remember_flow_project(&mut self.flow_project, &projects) {
+                self.atlas.step = None;
+                self.atlas.turn = None;
+                self.earlier_open = false;
+                self.flow_hover = None;
+            }
             self.flow_project.clone()
         } else {
             self.atlas.project.clone()
         };
         let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
+        let session = self
+            .session_scope
+            .as_deref()
+            .filter(|_| scope == self.atlas.project);
         let groups = ActivityGroups::new(self.cards.activity_list().activity(
             lang,
-            (scope.as_ref(), self.session_scope.as_deref()),
+            (scope.as_ref(), session),
             self.ctl.model.agents(),
             &self.linger,
             now,

@@ -343,14 +343,13 @@ impl DeskView {
                 .child(workspace_text(lang, "Timeline", "Linimasa")),
         );
         if let Some(project) = project {
-            self.ctl.sync_atlas_timelines(
-                &project.id,
-                Some(SkyWindow::Min10),
-                now,
-                self.session_scope.as_deref(),
-            );
-            let tabs =
-                flow_model::session_tabs(&project.sessions, self.session_scope.as_deref(), now);
+            let session = self
+                .session_scope
+                .as_deref()
+                .filter(|_| self.atlas.project.as_ref() == Some(&project.id));
+            self.ctl
+                .sync_atlas_timelines(&project.id, Some(SkyWindow::Min10), now, session);
+            let tabs = flow_model::session_tabs(&project.sessions, session, now);
             let selected = tabs.selected.map(|s| s.id.clone());
             if self.atlas.session != selected {
                 self.atlas.session = selected;
