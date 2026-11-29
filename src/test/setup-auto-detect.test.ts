@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
   detectHarnesses,
@@ -120,6 +120,23 @@ test("Cursor auto-detection requires a Cursor installation path for the agent al
   assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: cursorBin } })), [
     { id: "cursor", via: "binary" },
   ]);
+});
+
+test("Cursor auto-detection treats cursor in the user's home path as a username", (t) => {
+  const home = "/home/cursor";
+  const agent = "/home/cursor/.local/bin/agent";
+  const resolve = t.mock.method(realpathSync, "native", (path: string) => {
+    assert.equal(path, agent);
+    return agent;
+  });
+  const d = envFor(home, {
+    platform: "linux",
+    env: { PATH: posix.dirname(agent) },
+    fileExists: () => false,
+    isFile: (path) => path === agent,
+  });
+  assert.deepEqual(detectHarnesses(d), []);
+  assert.equal(resolve.mock.callCount(), 1);
 });
 
 test("detectHarnesses accepts either claude config hint", (t) => {

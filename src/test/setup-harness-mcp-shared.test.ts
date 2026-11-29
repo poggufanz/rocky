@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,6 +91,35 @@ test("Cursor's MCP adapter only probes the agent alias from a Cursor installatio
   binary = cursor;
   assert.deepEqual(await adapter.inspect(REGISTRATION), { state: "absent" });
   assert.deepEqual(probes, [cursor]);
+});
+
+test("Cursor's MCP adapter does not probe an agent from the cursor user's home directory", async (t) => {
+  const home = "/home/cursor";
+  const agent = "/home/cursor/.local/bin/agent";
+  const resolve = t.mock.method(fs, "realpathSync", (path: string) => {
+    assert.equal(path, agent);
+    return agent;
+  });
+  syncBuiltinESMExports();
+  try {
+    const probes: string[] = [];
+    const adapter = createHarnessCursorAdapter({
+      runner: {
+        async run(command) {
+          probes.push(command);
+          throw new Error("Unexpected executable probe");
+        },
+        openSession: processRunner.openSession,
+      },
+      platform: { ...createPlatformServices({ home, platform: "linux" }), resolveExecutable: (name) => name === "agent" ? agent : undefined },
+    });
+    assert.equal((await adapter.inspect(REGISTRATION)).state, "blocked");
+    assert.deepEqual(probes, []);
+    assert.equal(resolve.mock.callCount(), 1);
+  } finally {
+    resolve.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 function stdioEntry(r: McpRegistration): Record<string, unknown> {

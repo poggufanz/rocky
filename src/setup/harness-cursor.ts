@@ -9,7 +9,8 @@ export function isCursorInstallPath(realPath: string): boolean {
   const components = realPath.toLowerCase().split(/[\\/]/u);
   const executable = components.pop()?.replace(/\.(?:exe|cmd|com)$/u, "");
   return executable === "cursor" || executable === "cursor-agent"
-    || components.some((part) => part === ".cursor" || part === "cursor" || part === "cursor-agent");
+    || components.some((part, index) => part === ".cursor" || part === "cursor-agent" || part === "cursor.app"
+      || (part === "cursor" && components[index - 1] === "programs"));
 }
 
 export function resolveCursorMcpPath(home: string): string {

@@ -54,6 +54,17 @@ test("Cursor decodes native events and only uses observed shell exit codes", asy
     kind: "failure", cmd: "npm test", cwd: process.cwd(), exitCode: 9, body: "error: failed",
     agent: { vendor: "cursor", session, toolUseId: "t1" },
   });
+  const structured = decoder.decodeHook({
+    ...tool, tool_output: undefined, output: { exitCode: 7, stderr: "test failed" },
+  });
+  assert.ok(structured);
+  assert.equal(structured.outcome?.exitCode, 7);
+  assert.equal(structured.outcome?.output, "test failed");
+  const success = decoder.decodeHook({
+    ...tool, hook_event_name: "postToolUse", tool_output: undefined, output: { exitCode: 0 },
+  });
+  assert.ok(success);
+  assert.equal(projectToToolResult(success)?.kind, "pass");
   const interrupted = decoder.decodeHook({ ...tool, is_interrupt: true });
   assert.ok(interrupted);
   assert.deepEqual(projectToToolResult(interrupted), { kind: "skip", reason: "interrupt" });
