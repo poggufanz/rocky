@@ -108,6 +108,7 @@ fn switch_shows_pending_until_answered() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         })
         .unwrap();
     let mut model = SetupSettings::default();
@@ -266,6 +267,7 @@ fn remove_needs_two_steps_and_disables_autostart_first() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         },
         "late",
     );
@@ -283,6 +285,7 @@ fn remove_keeps_cleanup_errors_while_advancing_to_removed() {
             ok: true,
             error: None,
             cleanup_errors: 2,
+            notes: Vec::new(),
         },
         "late",
     );
@@ -310,6 +313,7 @@ fn remove_failure_keeps_settings_with_retry() {
             ok: false,
             error: Some("node exited 1".into()),
             cleanup_errors: 0,
+            notes: Vec::new(),
         },
         "late",
     );
@@ -425,6 +429,7 @@ fn successful_repo_purge_requests_cards_refresh_while_failure_does_not() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         },
         "late",
     );
@@ -438,6 +443,7 @@ fn successful_repo_purge_requests_cards_refresh_while_failure_does_not() {
             ok: false,
             error: Some("busy".into()),
             cleanup_errors: 0,
+            notes: Vec::new(),
         },
         "late",
     );
@@ -462,6 +468,7 @@ fn successful_repo_purge_requests_cards_refresh_while_failure_does_not() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         },
         "late",
     );
@@ -635,6 +642,7 @@ fn translate_requests_have_no_setup_control_and_trigger_no_step() {
             ok: false,
             error: Some("busy".into()),
             cleanup_errors: 0,
+            notes: Vec::new(),
         },
         "expired",
     );

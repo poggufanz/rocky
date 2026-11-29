@@ -568,6 +568,7 @@ fn stop_cmd_exits_zero_and_hook_keeps_spooling() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 
@@ -621,6 +622,7 @@ fn quit_exits_the_daemon_process() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 

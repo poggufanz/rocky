@@ -5,13 +5,13 @@
  * expected bytes were found after the write is reported as healthy.
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, type Stats } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { defaultAgentHooksTarget, hasOwnedGateGroup } from "../agent-hooks.js";
 import type { McpRegistration } from "../clients.js";
 import { defaultCodexHooksTarget, type CodexHooksTarget } from "../codex-hooks.js";
 import type { RepoListEntry } from "./repo-list.js";
-import { DESK_MARKER } from "../desk-hooks.js";
+import { DESK_MARKER, isRockyCodexDeskHookCommand } from "../desk-hooks.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
 import { scanCodexRockyBlock } from "../harness-codex.js";
 import { readJsonObject } from "../json-config.js";
@@ -84,6 +84,7 @@ export interface AutoResult {
   consent: ConsentState | "none" | "invalid";
   targets: AutoTargetReport[];
   notes: string[];
+  cleanup_errors?: number;
   harness_off: string[];
   shell_hook: boolean;
   repo?: { key: string; main: string; decision: "allowed" | "declined" | "undecided" };
@@ -220,7 +221,26 @@ function codexHooksRefusal(target: CodexTarget, d: DetectEnv): AutoTargetReport 
   return { harness: "codex", kind: "desk-hooks", path: target.hooksPath, state: "refused", detail: checked.reason };
 }
 
-function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
+function isCodexDeskExpectation(file: ExpectedFile): boolean {
+  return basename(file.path) === "hooks.json" && file.snippets.some((snippet) => {
+    try {
+      return isRockyCodexDeskHookCommand(JSON.parse(snippet));
+    } catch {
+      return false;
+    }
+  });
+}
+
+function managedCodexHomes(expected: ExpectedRecord, d: DetectEnv): Map<string, string> {
+  const homes = [
+    ...(expected.managed_codex_homes ?? []),
+    // Older installs only recorded their hook files in the drift check.
+    ...expected.files.filter(isCodexDeskExpectation).map((file) => dirname(file.path)),
+  ];
+  return new Map(homes.map((home) => [canonicalPath(home, { platform: d.platform }), home]));
+}
+
+function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): Scope {
   const off = record?.harness_off ?? [];
   const harnesses = detectHarnesses(ctx.detect)
     .map((harness) => harness.id)
@@ -231,7 +251,12 @@ function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
   return {
     harnesses,
     claudeSettings,
-    codexHooks: harnesses.includes("codex") ? codexHooksTargets(ctx.detect, locationsOf(record, "codex")) : [],
+    codexHooks: harnesses.includes("codex")
+      ? codexHooksTargets(ctx.detect, [
+        ...locationsOf(record, "codex"),
+        ...[...managedCodexHomes(expected, ctx.detect).values()].filter((home) => safeLstat(home).status !== "missing"),
+      ])
+      : [],
     mcp: harnesses.flatMap((harness) => readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))),
     shell: record === undefined || record.shell_hook,
   };
@@ -239,8 +264,9 @@ function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
 
 /** Read-only plan over every in-scope target; writes nothing. */
 export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined): AutoTargetReport[] {
-  const scope = scopeOf(ctx, record);
-  const history = readExpected(ctx.rockyHome).history;
+  const expected = readExpected(ctx.rockyHome);
+  const scope = scopeOf(ctx, record, expected);
+  const { history } = expected;
   const reports: AutoTargetReport[] = [];
   for (const harness of scope.harnesses) {
     if (harness === "claude-code") {
@@ -342,8 +368,10 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
   if (JSON.stringify(configDirs) !== JSON.stringify(record.config_dirs)) {
     writeConsentRecord(ctx.rockyHome, { ...record, config_dirs: configDirs });
   }
-  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs });
   let expected: ExpectedRecord = readExpected(ctx.rockyHome);
+  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs }, expected);
+  const managedHomes = managedCodexHomes(expected, ctx.detect);
+  const legacyPaths = legacyCodexMcpPaths(ctx, record, expected);
   const reports: AutoTargetReport[] = [];
   const candidates: ExpectedCandidate[] = [];
 
@@ -377,6 +405,13 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
         const hookReports = await applyCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths);
         reports.push(...hookReports);
         if (hookReports.some((report) => report.state === "ok" || report.state === "written")) {
+          const key = canonicalPath(target.codexHome, { platform: ctx.detect.platform });
+          if (!managedHomes.has(key)) {
+            managedHomes.set(key, target.codexHome);
+            // Keep ownership even if a later target or the final verification fails.
+            expected = { ...expected, managed_codex_homes: [...managedHomes.values()] };
+            writeExpected(ctx.rockyHome, expected);
+          }
           candidates.push({
             path: target.hooksPath,
             snippets,
@@ -405,20 +440,19 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
     candidates.push(...shellSnippets(ctx.shell));
   }
   writeExpected(ctx.rockyHome, {
-    v: 1,
+    ...expected,
     files: expectedFilesAfterWrite(candidates, reports),
-    history: expected.history,
+    ...(managedHomes.size === 0 ? {} : { managed_codex_homes: [...managedHomes.values()] }),
+    ...(legacyPaths.length === 0 ? {} : { legacy_codex_mcp_paths: legacyPaths }),
   });
   return reports;
 }
 
-/** Find prior Codex MCP targets from Rocky's records without opening their TOML files. */
-export function legacyCodexMcpRemovalNotes(ctx: AutoContext, record: ConsentRecord | undefined): string[] {
-  const expected = readExpected(ctx.rockyHome);
+function legacyCodexMcpPaths(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): string[] {
   const keyOf = (path: string) => canonicalPath(path, { platform: ctx.detect.platform });
   const scopedPaths = new Set(codexHooksTargets(ctx.detect, locationsOf(record, "codex"), { includeMissingDefault: true })
     .map((target) => keyOf(target.configTomlPath)));
-  const paths = new Map<string, string>();
+  const paths = new Map((expected.legacy_codex_mcp_paths ?? []).map((path) => [keyOf(path), path]));
   for (const { path, snippets } of expected.files) {
     const key = keyOf(path);
     // Codex MCP expectations store a TOML command line. Older homes can
@@ -433,7 +467,13 @@ export function legacyCodexMcpRemovalNotes(ctx: AutoContext, record: ConsentReco
       paths.set(key, path);
     }
   }
-  return [...paths.values()].map((path) => `A Rocky MCP registration may still need explicit removal from Codex config at ${path}.`);
+  return [...paths.values()];
+}
+
+/** Find prior Codex MCP targets from Rocky's records without opening their TOML files. */
+export function legacyCodexMcpRemovalNotes(ctx: AutoContext, record: ConsentRecord | undefined): string[] {
+  return legacyCodexMcpPaths(ctx, record, readExpected(ctx.rockyHome))
+    .map((path) => `A Rocky MCP registration may still need explicit removal from Codex config at ${path}.`);
 }
 
 /**
@@ -442,6 +482,8 @@ export function legacyCodexMcpRemovalNotes(ctx: AutoContext, record: ConsentReco
  */
 export async function removeAll(ctx: AutoContext, record: ConsentRecord | undefined): Promise<AutoTargetReport[]> {
   const expected = readExpected(ctx.rockyHome);
+  const managedHomes = managedCodexHomes(expected, ctx.detect);
+  const legacyPaths = legacyCodexMcpPaths(ctx, record, expected);
   const reports: AutoTargetReport[] = [];
   const touched = new Set<string>();
 
@@ -454,7 +496,7 @@ export async function removeAll(ctx: AutoContext, record: ConsentRecord | undefi
     reports.push(...removedReports);
     if (!removedReports.some((entry) => entry.state === "refused")) touched.add(target.path);
   }
-  reports.push(...await removeCodexTargets(ctx, record));
+  reports.push(...await removeCodexTargets(ctx, record, managedHomes));
   for (const harness of AUTO_MCP_HARNESSES) {
     for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))) {
       const report = removeMcp(target, ctx.registration, expected.history[target.path] ?? []);
@@ -470,13 +512,21 @@ export async function removeAll(ctx: AutoContext, record: ConsentRecord | undefi
     for (const profile of ctx.shell.powerShellProfiles()) touched.add(profile);
   }
   for (const path of touched) pruneSupersededTransactions(path);
-  writeExpected(ctx.rockyHome, { v: 1, files: [], history: expected.history });
+  writeExpected(ctx.rockyHome, {
+    ...expected, files: [], managed_codex_homes: [...managedHomes.values()], legacy_codex_mcp_paths: legacyPaths,
+  });
   return reports;
 }
 
-async function removeCodexTargets(ctx: AutoContext, record: ConsentRecord | undefined): Promise<AutoTargetReport[]> {
+async function removeCodexTargets(
+  ctx: AutoContext, record: ConsentRecord | undefined, managedHomes: Map<string, string>,
+): Promise<AutoTargetReport[]> {
   const reports: AutoTargetReport[] = [];
-  for (const target of codexHooksTargets(ctx.detect, locationsOf(record, "codex"))) {
+  const locations = [
+    ...locationsOf(record, "codex"),
+    ...[...managedHomes.values()].filter((home) => safeLstat(home).status !== "missing"),
+  ];
+  for (const target of codexHooksTargets(ctx.detect, locations)) {
     const refusal = codexHooksRefusal(target, ctx.detect);
     if (refusal !== undefined) {
       reports.push(refusal);
@@ -487,6 +537,7 @@ async function removeCodexTargets(ctx: AutoContext, record: ConsentRecord | unde
     if (removed.some((report) => report.state === "ok" || report.state === "written")
       && codexHooksRefusal(target, ctx.detect) === undefined) {
       pruneSupersededTransactions(target.hooksPath);
+      managedHomes.delete(canonicalPath(target.codexHome, { platform: ctx.detect.platform }));
     }
   }
   return reports;
@@ -501,7 +552,7 @@ export async function removeHarness(
   const expected = readExpected(ctx.rockyHome);
   const reports: AutoTargetReport[] = [];
   const removed = new Set<string>();
-  const codexExpectations = new Set<string>();
+  let kept = expected;
 
   if (harness === "claude-code") {
     for (const target of claudeSettingsTargets(ctx, locationsOf(record, "claude-code"))) {
@@ -514,13 +565,17 @@ export async function removeHarness(
       if (!removedReports.some((entry) => entry.state === "refused")) removed.add(target.path);
     }
   } else if (harness === "codex") {
-    reports.push(...await removeCodexTargets(ctx, record));
-    // Stop monitoring disabled locations, including an absent default and legacy MCP expectations.
-    const locations = locationsOf(record, "codex");
-    for (const target of codexHooksTargets(ctx.detect, locations, { includeMissingDefault: true })) {
-      codexExpectations.add(target.hooksPath);
-      codexExpectations.add(target.configTomlPath);
-    }
+    const managedHomes = managedCodexHomes(expected, ctx.detect);
+    const legacyPaths = legacyCodexMcpPaths(ctx, record, expected);
+    const legacyKeys = new Set(legacyPaths.map((path) => canonicalPath(path, { platform: ctx.detect.platform })));
+    reports.push(...await removeCodexTargets(ctx, record, managedHomes));
+    kept = {
+      ...expected,
+      files: expected.files.filter((file) => !isCodexDeskExpectation(file)
+        && !legacyKeys.has(canonicalPath(file.path, { platform: ctx.detect.platform }))),
+      managed_codex_homes: [...managedHomes.values()],
+      legacy_codex_mcp_paths: legacyPaths,
+    };
   }
   for (const target of readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))) {
     const report = removeMcp(target, ctx.registration, expected.history[target.path] ?? []);
@@ -529,9 +584,8 @@ export async function removeHarness(
   }
   for (const path of removed) pruneSupersededTransactions(path);
   writeExpected(ctx.rockyHome, {
-    v: 1,
-    files: expected.files.filter((file) => !removed.has(file.path) && !codexExpectations.has(file.path)),
-    history: expected.history,
+    ...kept,
+    files: kept.files.filter((file) => !removed.has(file.path)),
   });
   return reports;
 }
@@ -548,9 +602,8 @@ export function applyShellOnly(ctx: AutoContext): AutoTargetReport[] {
   const snippets = shellSnippets(ctx.shell);
   const kept = expected.files.filter((file) => !snippets.some((entry) => entry.path === file.path));
   writeExpected(ctx.rockyHome, {
-    v: 1,
+    ...expected,
     files: report.state === "error" ? kept : [...kept, ...expectedFilesAfterWrite(snippets, [report])],
-    history: expected.history,
   });
   return [report];
 }
@@ -564,9 +617,8 @@ export function removeShellOnly(ctx: AutoContext): AutoTargetReport[] {
   const pruned = (report.state === "refused" ? [] : [...touched]);
   for (const path of pruned) pruneSupersededTransactions(path);
   writeExpected(ctx.rockyHome, {
-    v: 1,
+    ...expected,
     files: expected.files.filter((file) => !paths.has(file.path)),
-    history: expected.history,
   });
   return [report];
 }

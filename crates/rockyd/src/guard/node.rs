@@ -55,6 +55,7 @@ pub struct AutoResult {
     pub consent: ConsentState,
     pub targets: Vec<SetupTarget>,
     pub notes: Vec<String>,
+    pub cleanup_errors: u32,
     pub repo: Option<RepoVerdict>,
     /// Harness ids the owner switched off. Empty without a consent record.
     pub harness_off: Vec<String>,
@@ -109,6 +110,7 @@ struct RawResult {
     consent: ConsentState,
     targets: Vec<RawTarget>,
     notes: Vec<String>,
+    cleanup_errors: Option<u32>,
     repo: Option<RepoVerdict>,
     #[serde(default)]
     harness_off: Vec<String>,
@@ -135,6 +137,19 @@ struct RawTarget {
 
 impl RawResult {
     fn into_result(self) -> AutoResult {
+        let mut cleanup_errors = self.cleanup_errors.unwrap_or(0);
+        let mut notes = self.notes;
+        notes.retain(|note| {
+            // Older CLIs reported the card count only as a text note.
+            if let Some(count) = card_cleanup_count(note) {
+                if self.cleanup_errors.is_none() {
+                    cleanup_errors = count;
+                }
+                false
+            } else {
+                true
+            }
+        });
         AutoResult {
             consent: self.consent,
             targets: self
@@ -142,13 +157,23 @@ impl RawResult {
                 .into_iter()
                 .map(RawTarget::into_target)
                 .collect(),
-            notes: self.notes,
+            notes,
+            cleanup_errors,
             repo: self.repo,
             harness_off: self.harness_off,
             shell_hook: self.shell_hook,
             repos: self.repos,
         }
     }
+}
+
+fn card_cleanup_count(note: &str) -> Option<u32> {
+    if note == "1 card data entry could not be removed" {
+        return Some(1);
+    }
+    note.strip_suffix(" card data entries could not be removed")?
+        .parse()
+        .ok()
 }
 
 impl RawTarget {
@@ -321,6 +346,18 @@ fn stop(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_and_new_cli_outputs_keep_cleanup_counts_separate_from_setup_notices() {
+        for count_field in ["", r#""cleanup_errors": 2,"#] {
+            let stdout = format!(
+                r#"{{"v":1,"consent":"removed","targets":[],{count_field}"notes":["2 card data entries could not be removed","Review and trust with /hooks."]}}"#
+            );
+            let result = parse_output(&stdout, Some(0)).unwrap();
+            assert_eq!(result.cleanup_errors, 2);
+            assert_eq!(result.notes, ["Review and trust with /hooks."]);
+        }
+    }
+
     use super::*;
     use rocky_proto::pipe::TargetState;
 

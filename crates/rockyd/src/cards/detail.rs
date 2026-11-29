@@ -606,6 +606,7 @@ fn error_ack(id: u64, code: &str) -> ServerMsg {
         ok: false,
         error: Some(code.to_string()),
         cleanup_errors: 0,
+        notes: Vec::new(),
     }
 }
 
@@ -1570,6 +1571,7 @@ mod tests {
                 ok: false,
                 error: Some("too_large".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
     }

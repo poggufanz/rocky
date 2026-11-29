@@ -214,6 +214,7 @@ async function executeAction(
       result.targets = await removeAll(ctx, record);
       const cardData = removeCardData(ctx.rockyHome);
       if (cardData.errors > 0) {
+        result.cleanup_errors = cardData.errors;
         result.notes.push(
           cardData.errors === 1
             ? "1 card data entry could not be removed"

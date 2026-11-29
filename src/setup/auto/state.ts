@@ -31,6 +31,10 @@ export interface ExpectedRecord {
   v: 1;
   files: ExpectedFile[];
   history: Record<string, string[]>;
+  /** Codex homes with installed Desk hooks, even when a drift check cannot read them. */
+  managed_codex_homes?: string[];
+  /** Older Codex MCP targets retained for disclosure during removal. */
+  legacy_codex_mcp_paths?: string[];
 }
 
 const HISTORY_CAP = 20;
@@ -136,6 +140,12 @@ function parseExpected(raw: string): ExpectedRecord | undefined {
   if (!isPlainObject(parsed.history)) return undefined;
   for (const values of Object.values(parsed.history)) {
     if (!Array.isArray(values) || !values.every((value) => typeof value === "string")) return undefined;
+  }
+  for (const key of ["managed_codex_homes", "legacy_codex_mcp_paths"]) {
+    const paths = parsed[key];
+    if (paths !== undefined && (!Array.isArray(paths) || !paths.every((path) => typeof path === "string"))) {
+      return undefined;
+    }
   }
   return parsed as unknown as ExpectedRecord;
 }

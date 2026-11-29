@@ -72,6 +72,7 @@ pub enum PlanFailure {
 #[derive(Debug)]
 pub struct ConsentModel {
     pub rows: Vec<PlanRow>,
+    pub setup_notes: Vec<String>,
     pub autostart: bool,
     pub stage: Stage,
     pub plan_failure: Option<PlanFailure>,
@@ -84,6 +85,7 @@ impl Default for ConsentModel {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            setup_notes: Vec::new(),
             autostart: true,
             stage: Stage::Loading,
             plan_failure: None,
@@ -158,6 +160,7 @@ impl ConsentModel {
     /// Start a fresh pass; the caller requests the plan.
     pub fn open(&mut self) {
         self.rows.clear();
+        self.setup_notes.clear();
         self.plan_failure = None;
         self.stage = Stage::Loading;
     }
@@ -272,6 +275,7 @@ impl ConsentModel {
                 ok: false,
                 error: Some(expired.to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             other => other,
         };
@@ -299,7 +303,13 @@ impl ConsentModel {
             (RequestKind::Plan, Outcome::Done { ok: false, .. }) => {
                 self.on_plan_failed(PlanFailure::CliMissing);
             }
-            (RequestKind::Approve, Outcome::Done { ok, error, .. }) => {
+            (
+                RequestKind::Approve,
+                Outcome::Done {
+                    ok, error, notes, ..
+                },
+            ) => {
+                self.setup_notes = notes;
                 self.on_approve_done(ok, error);
                 step.send_plan = ok;
             }
@@ -406,6 +416,7 @@ mod tests {
                 ok: true,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );
@@ -429,6 +440,7 @@ mod tests {
                 ok: false,
                 error: Some("boom".into()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );
@@ -450,6 +462,7 @@ mod tests {
                 ok: false,
                 error: Some("no cli".into()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );
@@ -464,6 +477,7 @@ mod tests {
                 ok: false,
                 error: Some("down".into()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );
@@ -486,6 +500,7 @@ mod tests {
                 ok: true,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );
@@ -550,6 +565,7 @@ mod tests {
                 ok: false,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );
@@ -620,6 +636,7 @@ mod tests {
                 ok: false,
                 error: Some("slow".into()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "late",
         );

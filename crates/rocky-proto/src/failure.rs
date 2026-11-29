@@ -59,9 +59,11 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
         .map(|line| line.strip_suffix('\r').unwrap_or(line).trim());
 
     let mut first_remaining: Option<&str> = None;
+    let mut envelope = false;
     let exit_code = match lines.next() {
         Some(first) => {
             if let Some(code) = parse_exit_code_line(first) {
+                envelope = first.starts_with("Exit code: ");
                 Some(code)
             } else {
                 first_remaining = Some(first);
@@ -79,7 +81,10 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
     let mut signal: Option<&str> = None;
     let mut assertion: Option<&str> = None;
     for line in first_remaining.into_iter().chain(lines) {
-        if line.is_empty() || line == "Output:" {
+        if line.is_empty() {
+            continue;
+        }
+        if std::mem::take(&mut envelope) && line == "Output:" {
             continue;
         }
         if assertion_regex().is_match(line) {
@@ -229,5 +234,20 @@ mod tests {
             parse_command_failure("Exit code: 1\nOutput:\n", true),
             (Some(1), None)
         );
+    }
+
+    #[test]
+    fn only_the_codex_envelope_marker_is_skipped() {
+        for text in [
+            "Exit code: 1\nOutput:\nOutput:\n",
+            "Exit code: 1\n\nOutput:\nOutput:\n",
+            "Exit code 1\nOutput:\n",
+            "Exit code: 1\nordinary text\nOutput:\n",
+        ] {
+            assert_eq!(
+                parse_command_failure(text, true),
+                (Some(1), Some("Output:".to_owned()))
+            );
+        }
     }
 }

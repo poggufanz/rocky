@@ -114,6 +114,9 @@ pub fn consent_screen(
     for row in &model.rows {
         root = root.child(plan_row(lang, row));
     }
+    for note in &model.setup_notes {
+        root = root.child(div().text_sm().child(note.clone()));
+    }
     let result = model.stage == Stage::Result;
     if result {
         return root.child(div().flex().gap_2().child(button(

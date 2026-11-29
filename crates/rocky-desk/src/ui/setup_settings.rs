@@ -563,6 +563,9 @@ pub fn setup_sections<T: 'static>(
             ))
             .child(kit::group(rows));
     }
+    for note in model.notes() {
+        out = out.child(div().text_sm().child(note.clone()));
+    }
     out.child(remove_section(&c, cx))
 }
 
@@ -588,6 +591,7 @@ pub fn removed_screen<T: 'static>(
     lang: UiLang,
     home: &str,
     cleanup_errors: u32,
+    notes: &[String],
     on_close: fn(&mut T, &mut Context<T>),
     cx: &mut Context<T>,
 ) -> impl IntoElement {
@@ -604,6 +608,9 @@ pub fn removed_screen<T: 'static>(
         .child(heading(lang, SetupMsg::RemovedHeading));
     for line in removed_lines(lang, home, cleanup_errors) {
         out = out.child(div().text_sm().child(line));
+    }
+    for note in notes {
+        out = out.child(div().text_sm().child(note.clone()));
     }
     out.child(
         div()

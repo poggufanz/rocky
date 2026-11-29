@@ -83,6 +83,7 @@ pub enum TurnEnd {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub agent: AgentKey,
+    pub turn_id: Option<String>,
     pub agent_type: String,
     pub parent: Option<AgentKey>,
     pub cwd: Option<String>,
@@ -280,6 +281,7 @@ impl Tracker {
                 if self.close_open_if_not_newer(&key, recv_ms, &mut signals) {
                     self.insert_open_turn(Turn {
                         agent: key,
+                        turn_id: ev.turn_id.clone(),
                         agent_type: ev.agent_type.clone().unwrap_or_default(),
                         parent: None,
                         cwd: ev.cwd.clone(),
@@ -314,7 +316,17 @@ impl Tracker {
                 );
             }
             "Interrupt" => {
-                if let Some(turn_id) = self.open_turn_for(&key, recv_ms) {
+                if ev.turn_id.is_some() {
+                    self.handle_terminal(
+                        key,
+                        recv_ms,
+                        TurnEnd::Failed,
+                        None,
+                        ev,
+                        repo,
+                        &mut signals,
+                    );
+                } else if let Some(turn_id) = self.open_turn_for(&key, recv_ms) {
                     self.move_open_to_closed(&key, turn_id, recv_ms, TurnEnd::Failed);
                     signals.push(TrackerSignal::TurnClosed(key));
                 }
@@ -330,6 +342,7 @@ impl Tracker {
                     };
                     self.insert_open_turn(Turn {
                         agent: key,
+                        turn_id: ev.turn_id.clone(),
                         agent_type: ev.agent_type.clone().unwrap_or_default(),
                         parent: Some(parent),
                         cwd: ev.cwd.clone(),
@@ -428,11 +441,7 @@ impl Tracker {
                         return signals;
                     }
                 }
-                let (turn_id, is_late) = if let Some(id) = self.open_turn_for(&key, recv_ms) {
-                    (id, false)
-                } else if let Some(id) = self.closed_turn_for(&key, recv_ms) {
-                    (id, true)
-                } else {
+                let Some((turn_id, is_late)) = self.turn_for_event(&key, recv_ms, ev, true) else {
                     return signals;
                 };
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
@@ -475,8 +484,11 @@ impl Tracker {
                     Some(refs) => {
                         let Some(pos) = refs.iter().rposition(|wref| {
                             self.turns.get(&wref.turn_id).is_some_and(|turn| {
-                                turn.status == TurnEnd::Open
-                                    || within_revision_window(turn, recv_ms)
+                                (turn.status == TurnEnd::Open
+                                    || within_revision_window(turn, recv_ms))
+                                    && (ev.turn_id.is_none()
+                                        || turn.turn_id.is_none()
+                                        || ev.turn_id == turn.turn_id)
                             })
                         }) else {
                             return signals;
@@ -490,9 +502,7 @@ impl Tracker {
                     None if ev.hook_event_name == "PostToolUse"
                         && ev.tool_name.as_deref() == Some("apply_patch") =>
                     {
-                        let Some(turn_id) = self
-                            .open_turn_for(&key, recv_ms)
-                            .or_else(|| self.closed_turn_for(&key, recv_ms))
+                        let Some((turn_id, _)) = self.turn_for_event(&key, recv_ms, ev, true)
                         else {
                             return signals;
                         };
@@ -689,6 +699,42 @@ impl Tracker {
         within_revision_window(turn, recv_ms).then_some(turn_id)
     }
 
+    /// ID-bearing events match an identified turn before any timestamp fallback.
+    /// Tool events may identify an open turn whose prompt did not include an ID.
+    fn turn_for_event(
+        &self,
+        key: &AgentKey,
+        recv_ms: u64,
+        ev: &HookEvent,
+        bind_open: bool,
+    ) -> Option<(u64, bool)> {
+        let open = self.open_turn_for(key, recv_ms);
+        let Some(id) = &ev.turn_id else {
+            return open
+                .map(|id| (id, false))
+                .or_else(|| self.closed_turn_for(key, recv_ms).map(|id| (id, true)));
+        };
+        if let Some(open) = open
+            && self.turns[&open].turn_id.as_ref() == Some(id)
+        {
+            return Some((open, false));
+        }
+        if let Some(closed) = self.closed_by_agent.get(key).and_then(|turns| {
+            turns
+                .range(..=(recv_ms, u64::MAX))
+                .rev()
+                .find_map(|(_, &candidate)| {
+                    let turn = self.turns.get(&candidate)?;
+                    (turn.turn_id.as_ref() == Some(id) && within_revision_window(turn, recv_ms))
+                        .then_some(candidate)
+                })
+        }) {
+            return Some((closed, true));
+        }
+        open.filter(|id| bind_open && self.turns[id].turn_id.is_none())
+            .map(|id| (id, false))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_terminal(
         &mut self,
@@ -700,28 +746,26 @@ impl Tracker {
         repo: &RepoInfo,
         signals: &mut Vec<TrackerSignal>,
     ) {
-        let (turn_id, signal) = if let Some(open_id) = self.open_turn_for(&key, recv_ms) {
-            self.move_open_to_closed(&key, open_id, recv_ms, status);
-            (open_id, TrackerSignal::TurnClosed(key))
-        } else if let Some(closed_id) = self.closed_turn_for(&key, recv_ms) {
-            let Some(turn) = self.turns.get_mut(&closed_id) else {
+        let Some((turn_id, is_late)) = self.turn_for_event(&key, recv_ms, ev, false) else {
+            return;
+        };
+        let signal = if is_late {
+            let Some(turn) = self.turns.get_mut(&turn_id) else {
                 return;
             };
             if let Some(old_ended) = turn.ended_ms {
-                self.expire_index.remove(&(old_ended, closed_id));
+                self.expire_index.remove(&(old_ended, turn_id));
             }
             turn.ended_ms = Some(recv_ms);
             turn.status = status;
-            self.expire_index.insert((recv_ms, closed_id));
-            (
-                closed_id,
-                TrackerSignal::Late {
-                    agent: key,
-                    started_ms: turn.started_ms,
-                },
-            )
+            self.expire_index.insert((recv_ms, turn_id));
+            TrackerSignal::Late {
+                agent: key,
+                started_ms: turn.started_ms,
+            }
         } else {
-            return;
+            self.move_open_to_closed(&key, turn_id, recv_ms, status);
+            TrackerSignal::TurnClosed(key)
         };
 
         if let Some(turn) = self.turns.get_mut(&turn_id) {
@@ -758,6 +802,9 @@ fn within_revision_window(turn: &Turn, recv_ms: u64) -> bool {
 }
 
 fn fill_metadata(turn: &mut Turn, ev: &HookEvent, repo: &RepoInfo) {
+    if turn.turn_id.is_none() {
+        turn.turn_id = ev.turn_id.clone();
+    }
     if turn.cwd.is_none() && ev.cwd.is_some() {
         turn.cwd = ev.cwd.clone();
     }
@@ -844,7 +891,7 @@ fn close_window_at(
     if window.description.is_none() && ev.description.is_some() {
         window.description = ev.description.clone();
     }
-    if !ok && window.kind == ToolKind::Bash {
+    if !ok && (window.kind == ToolKind::Bash || window.tool == "apply_patch") {
         if window.exit_code.is_none() && ev.exit_code.is_some() {
             window.exit_code = ev.exit_code;
         }
@@ -1064,6 +1111,87 @@ mod tests {
         let interrupted = tracker.closed_turn(&agent).expect("interrupted Codex turn");
         assert_eq!(interrupted.status, TurnEnd::Failed);
         assert_eq!(interrupted.ended_ms, Some(2_100));
+    }
+
+    #[test]
+    fn codex_parsed_failures_produce_failed_windows_without_flushing_edits() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+        let parse = |raw: &str| {
+            parse_hook_payload_for(
+                "codex",
+                raw.as_bytes(),
+                Capture {
+                    tool_text: true,
+                    prompt: true,
+                },
+            )
+            .unwrap()
+        };
+        let mut tracker = Tracker::new();
+        let repo = repo(Some("/work/demo"));
+        tracker.on_event(&parse(r#"{"hook_event_name":"UserPromptSubmit","session_id":"s","turn_id":"a","cwd":"/work/demo"}"#), 1000, &repo);
+        tracker.on_event(&parse(r#"{"hook_event_name":"PreToolUse","session_id":"s","turn_id":"a","tool_name":"exec_command","tool_use_id":"exec","tool_input":{"cmd":"npm test"}}"#), 1100, &repo);
+        tracker.on_event(&parse(r#"{"hook_event_name":"PostToolUse","session_id":"s","turn_id":"a","tool_name":"exec_command","tool_use_id":"exec","tool_response":{"metadata":{"exit_code":7}}}"#), 1200, &repo);
+        assert!(tracker.on_event(&parse(r#"{"hook_event_name":"PostToolUse","session_id":"s","turn_id":"a","tool_name":"apply_patch","tool_use_id":"patch","tool_input":{"command":"*** Update File: file.txt\n"},"tool_response":"Exit code: 1\nOutput:\nPatch rejected"}"#), 1300, &repo).is_empty());
+        assert!(tracker.on_event(&parse(r#"{"hook_event_name":"PreToolUse","session_id":"s","turn_id":"a","tool_name":"apply_patch","tool_use_id":"patch","tool_input":{"command":"*** Update File: file.txt\n"}}"#), 1250, &repo).is_empty());
+
+        let windows = &tracker.open_turn(&key("s", "")).unwrap().windows;
+        assert_eq!(windows[0].command.as_deref(), Some("npm test"));
+        assert_eq!(
+            (windows[0].ok, windows[0].exit_code),
+            (Some(false), Some(7))
+        );
+        assert_eq!(
+            (windows[1].ok, windows[1].exit_code),
+            (Some(false), Some(1))
+        );
+        assert_eq!(
+            windows[1].target_path.as_deref(),
+            Some("/work/demo/file.txt")
+        );
+    }
+
+    #[test]
+    fn delayed_codex_terminal_events_match_their_own_turn_id() {
+        for terminal in ["Stop", "Interrupt"] {
+            let mut tracker = Tracker::new();
+            let repo = repo(Some("/work/demo"));
+            let agent = key("s", "");
+            let mut prompt = ev("UserPromptSubmit", "s", None);
+            prompt.turn_id = Some("t-a".into());
+            tracker.on_event(&prompt, 1_000, &repo);
+            prompt.turn_id = Some("t-b".into());
+            tracker.on_event(&prompt, 2_000, &repo);
+
+            let mut delayed = ev(terminal, "s", None);
+            delayed.turn_id = Some("t-a".into());
+            delayed.last_assistant_message = Some("A's quote".into());
+            assert_eq!(
+                tracker.on_event(&delayed, 2_100, &repo),
+                [TrackerSignal::Late {
+                    agent: agent.clone(),
+                    started_ms: 1_000
+                }]
+            );
+            let open = tracker.open_turn(&agent).unwrap();
+            assert_eq!(open.turn_id.as_deref(), Some("t-b"));
+            assert_eq!(open.last_assistant_message, None);
+            let closed = tracker.closed_turn(&agent).unwrap();
+            assert_eq!(
+                closed.last_assistant_message.as_deref(),
+                (terminal == "Stop").then_some("A's quote")
+            );
+
+            delayed.turn_id = Some("unknown".into());
+            assert!(tracker.on_event(&delayed, 2_200, &repo).is_empty());
+            delayed.turn_id = Some("t-b".into());
+            delayed.last_assistant_message = None;
+            assert_eq!(
+                tracker.on_event(&delayed, 2_300, &repo),
+                [TrackerSignal::TurnClosed(agent)]
+            );
+        }
     }
 
     #[test]

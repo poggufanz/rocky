@@ -47,6 +47,7 @@ fn applied(targets: Vec<SetupTarget>) -> Result<AutoResult, RunError> {
         consent: ConsentState::Approved,
         targets,
         notes: Vec::new(),
+        cleanup_errors: 0,
         repo: None,
         harness_off: Vec::new(),
         shell_hook: true,

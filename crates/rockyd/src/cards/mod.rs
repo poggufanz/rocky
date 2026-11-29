@@ -1753,6 +1753,7 @@ mod tests {
             turn_id: (agent.clone(), 1_000),
             turn: Turn {
                 agent,
+                turn_id: None,
                 agent_type: "claude".to_string(),
                 parent: None,
                 cwd: None,

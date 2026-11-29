@@ -6,11 +6,12 @@
 //! through [`bound_tool_text`]: redacted, controls mapped to spaces, at most
 //! [`TOOL_TEXT_MAX_CHARS`](crate::redact::TOOL_TEXT_MAX_CHARS) characters, and
 //! absent when the `desk/tool-text-off` marker exists. For `apply_patch`, only
-//! the target path is extracted from tool input text. On `PostToolUseFailure`
+//! the target path is extracted from tool input text, and a Codex completion
+//! may supply an exit code. On `PostToolUseFailure`
 //! and Codex `PostToolUse` for a command tool, the exit code and up to one
 //! bounded, redacted error line survive. Codex error lines require an explicit
 //! nonzero exit code. The tool-text marker drops the error line, and interrupts
-//! drop both fields. `UserPromptSubmit.prompt` and `Stop.last_assistant_message`
+//! drop both fields. `UserPromptSubmit.prompt` and Codex `Stop.last_assistant_message`
 //! pass through [`bound_prompt`]: redacted, controls other than `\n` and `\t`
 //! mapped to spaces, at most
 //! [`PROMPT_MAX_CHARS`](crate::redact::PROMPT_MAX_CHARS) characters, and absent
@@ -33,6 +34,8 @@ pub const PATH_CAP: usize = 4096;
 pub struct HookEvent {
     pub hook_event_name: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,9 +89,11 @@ pub enum DropReason {
 }
 
 #[derive(Deserialize)]
-struct Raw {
+struct Raw<'a> {
     hook_event_name: String,
     session_id: String,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    turn_id: Option<String>,
     cwd: Option<String>,
     agent_id: Option<String>,
     agent_type: Option<String>,
@@ -102,8 +107,10 @@ struct Raw {
     #[serde(default, deserialize_with = "string_or_ignored")]
     last_assistant_message: Option<String>,
     error: Option<Value>,
-    #[serde(default, deserialize_with = "string_or_ignored")]
-    tool_response: Option<String>,
+    #[serde(borrow)]
+    exit_code: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_response: Option<&'a RawValue>,
     is_interrupt: Option<bool>,
 }
 
@@ -112,7 +119,28 @@ struct RawToolInput {
     file_path: Option<String>,
     notebook_path: Option<String>,
     command: Option<Value>,
+    cmd: Option<Value>,
     description: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ResultFields<'a> {
+    #[serde(borrow)]
+    exit_code: Option<&'a RawValue>,
+    #[serde(borrow)]
+    metadata: Option<&'a RawValue>,
+}
+
+fn integer_code(raw: &RawValue) -> Option<i32> {
+    serde_json::from_str(raw.get()).ok()
+}
+
+fn structured_exit_code(raw: &RawValue) -> Option<i32> {
+    let fields: ResultFields<'_> = serde_json::from_str(raw.get()).ok()?;
+    fields.exit_code.and_then(integer_code).or_else(|| {
+        let metadata: ResultFields<'_> = serde_json::from_str(fields.metadata?.get()).ok()?;
+        metadata.exit_code.and_then(integer_code)
+    })
 }
 
 fn string_or_ignored<'de, D: Deserializer<'de>>(
@@ -183,15 +211,31 @@ pub fn parse_hook_payload_for(
     bytes: &[u8],
     capture: Capture,
 ) -> Result<HookEvent, DropReason> {
-    let raw: Raw = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
+    let raw: Raw<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
     let mut truncated = false;
-    let (target_path, command, description) = raw
+    let codex = harness == "codex";
+    let command_tool = raw.tool_name.as_deref().is_some_and(is_command_tool);
+    let patch_tool = raw.tool_name.as_deref() == Some("apply_patch");
+    let (target_path, command, cmd, description) = raw
         .tool_input
-        .map(|t| (t.file_path.or(t.notebook_path), t.command, t.description))
+        .map(|t| {
+            (
+                t.file_path.or(t.notebook_path),
+                t.command,
+                t.cmd,
+                t.description,
+            )
+        })
         .unwrap_or_default();
-    let command = command.as_ref().and_then(Value::as_str);
+    let command = command.as_ref().and_then(Value::as_str).or_else(|| {
+        if codex && command_tool {
+            cmd.as_ref().and_then(Value::as_str)
+        } else {
+            None
+        }
+    });
     let description = description.as_ref().and_then(Value::as_str);
-    let (target_path, command, description) = if raw.tool_name.as_deref() == Some("apply_patch") {
+    let (target_path, command, description) = if patch_tool {
         let patch_target = command.and_then(extract_apply_patch_target);
         (patch_target.or(target_path), None, None)
     } else if capture.tool_text {
@@ -212,7 +256,7 @@ pub fn parse_hook_payload_for(
     } else {
         None
     };
-    let last_assistant_message = if capture.prompt && raw.hook_event_name == "Stop" {
+    let last_assistant_message = if codex && capture.prompt && raw.hook_event_name == "Stop" {
         bound_text(
             raw.last_assistant_message.as_deref(),
             &mut truncated,
@@ -221,26 +265,45 @@ pub fn parse_hook_payload_for(
     } else {
         None
     };
-    let codex_result = harness == "codex" && raw.hook_event_name == "PostToolUse";
+    let codex_result = codex && raw.hook_event_name == "PostToolUse";
+    let response_text = raw
+        .tool_response
+        .filter(|response| {
+            codex_result && (command_tool || patch_tool) && response.get().starts_with('"')
+        })
+        .and_then(|response| serde_json::from_str::<String>(response.get()).ok());
     let failure = match raw.hook_event_name.as_str() {
         "PostToolUseFailure" => raw.error.as_ref().and_then(Value::as_str),
-        "PostToolUse" if codex_result => raw.tool_response.as_deref(),
+        "PostToolUse" if codex_result => response_text.as_deref(),
         _ => None,
     };
-    let (exit_code, error_head) = if raw.is_interrupt != Some(true)
-        && raw.tool_name.as_deref().is_some_and(is_command_tool)
-    {
-        failure
-            .map(|text| parse_command_failure(text, capture.tool_text))
-            .unwrap_or_default()
-    } else {
-        (None, None)
-    };
+    let (exit_code, error_head) =
+        if raw.is_interrupt != Some(true) && (command_tool || (codex_result && patch_tool)) {
+            let (text_code, head) = failure
+                .map(|text| parse_command_failure(text, command_tool && capture.tool_text))
+                .unwrap_or_default();
+            let code = if codex_result {
+                raw.exit_code
+                    .and_then(integer_code)
+                    .or_else(|| raw.tool_response.and_then(structured_exit_code))
+                    .or(text_code)
+            } else {
+                text_code
+            };
+            (code, head)
+        } else {
+            (None, None)
+        };
     let error_head =
         error_head.filter(|_| !codex_result || exit_code.is_some_and(|code| code != 0));
     Ok(HookEvent {
         hook_event_name: cut(raw.hook_event_name, ID_CAP, &mut truncated),
         session_id: cut(raw.session_id, ID_CAP, &mut truncated),
+        turn_id: cut_opt(
+            raw.turn_id.filter(|id| codex && !id.is_empty()),
+            ID_CAP,
+            &mut truncated,
+        ),
         cwd: cut_opt(raw.cwd, PATH_CAP, &mut truncated),
         agent_id: cut_opt(raw.agent_id, ID_CAP, &mut truncated),
         agent_type: cut_opt(raw.agent_type, ID_CAP, &mut truncated),
@@ -601,8 +664,84 @@ mod tests {
     fn live_codex_apply_patch_keeps_the_relative_path_only() {
         let event = parse_hook_payload_for("codex", CODEX_PATCH, ALL_CAPTURE).unwrap();
         assert_eq!(event.target_path.as_deref(), Some("sample.txt"));
-        assert_eq!((event.exit_code, event.error_head), (None, None));
+        assert_eq!((event.exit_code, event.error_head), (Some(0), None));
         assert_eq!((event.command, event.description), (None, None));
+    }
+
+    #[test]
+    fn codex_command_accepts_cmd_and_structured_exit_codes() {
+        for fields in [
+            json!({"exit_code": 7, "tool_response": {"payload": "PRIVATE_OUTPUT"}}),
+            json!({"tool_response": {"exit_code": 7, "payload": "PRIVATE_OUTPUT"}}),
+            json!({"tool_response": {"exit_code": "invalid", "metadata": {"exit_code": 7},
+                "payload": "PRIVATE_OUTPUT"}}),
+        ] {
+            let mut raw = json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "s",
+                "tool_name": "shell_command",
+                "tool_input": {"cmd": "npm test"},
+                "turn_id": "t-a",
+            });
+            raw.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let event = parse_hook_payload_for("codex", &bytes, ALL_CAPTURE).unwrap();
+            assert_eq!(event.command.as_deref(), Some("npm test"));
+            assert_eq!(event.turn_id.as_deref(), Some("t-a"));
+            assert_eq!(
+                (event.exit_code, event.error_head.as_deref()),
+                (Some(7), None)
+            );
+            let wire = serde_json::to_string(&event).unwrap();
+            assert!(
+                !wire.contains("PRIVATE_OUTPUT") && !wire.contains("tool_response"),
+                "{wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_patch_rejection_keeps_code_and_path_only() {
+        let mut raw: Value = serde_json::from_slice(CODEX_PATCH).unwrap();
+        raw["tool_response"] = json!("Exit code: 1\nOutput:\nError: PRIVATE_OUTPUT");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let event = parse_hook_payload_for("codex", &bytes, ALL_CAPTURE).unwrap();
+        assert_eq!(event.target_path.as_deref(), Some("sample.txt"));
+        assert_eq!((event.exit_code, event.error_head), (Some(1), None));
+        assert_eq!((event.command, event.description), (None, None));
+    }
+
+    #[test]
+    fn claude_stop_never_serializes_assistant_text() {
+        let raw = br#"{"hook_event_name":"Stop","session_id":"s","last_assistant_message":"PRIVATE_CLAUDE_TEXT"}"#;
+        let event = parse_hook_payload_for("claude-code", raw, ALL_CAPTURE).unwrap();
+        assert_eq!(event.last_assistant_message, None);
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(
+            !wire.contains("last_assistant_message") && !wire.contains("PRIVATE_CLAUDE_TEXT"),
+            "{wire}"
+        );
+    }
+
+    #[test]
+    fn codex_turn_id_is_bounded_and_optional_on_the_wire() {
+        let raw = format!(
+            r#"{{"hook_event_name":"Stop","session_id":"s","turn_id":"{}"}}"#,
+            "é".repeat(ID_CAP)
+        );
+        let event = parse_hook_payload_for("codex", raw.as_bytes(), ALL_CAPTURE).unwrap();
+        assert_eq!(event.turn_id.as_ref().unwrap().len(), ID_CAP);
+        assert!(event.truncated);
+        assert_eq!(
+            serde_json::from_str::<crate::hook::HookEvent>(
+                r#"{"hook_event_name":"Stop","session_id":"s"}"#
+            )
+            .unwrap()
+            .turn_id,
+            None
+        );
     }
 
     #[test]

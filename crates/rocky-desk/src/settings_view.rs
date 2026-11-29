@@ -189,6 +189,7 @@ mod tests {
             ok: false,
             error: Some("invalid value".into()),
             cleanup_errors: 0,
+            notes: Vec::new(),
         });
         assert_eq!(m.set_error(), Some("invalid value"));
         m.apply(ServerMsg::Settings {
@@ -205,6 +206,7 @@ mod tests {
             ok: false,
             error: Some("boom".into()),
             cleanup_errors: 0,
+            notes: Vec::new(),
         });
         assert_eq!(m.set_error(), None);
     }

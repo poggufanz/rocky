@@ -1456,6 +1456,7 @@ mod tests {
     fn base_turn(windows: Vec<ToolWindow>) -> Turn {
         Turn {
             agent: main_agent("sess-1"),
+            turn_id: None,
             agent_type: String::new(),
             parent: None,
             cwd: Some(test_root().to_string()),

@@ -404,6 +404,7 @@ fn stop_cmd_reaches_control_and_acks() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         })
         .unwrap();
     flushed.recv_timeout(GUARD).unwrap();
@@ -415,6 +416,7 @@ fn stop_cmd_reaches_control_and_acks() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 }
@@ -466,6 +468,7 @@ fn quit_broadcasts_to_every_subscriber_then_acks() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         })
         .unwrap();
     flushed.recv_timeout(GUARD).unwrap();
@@ -478,6 +481,7 @@ fn quit_broadcasts_to_every_subscriber_then_acks() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 }
@@ -568,6 +572,7 @@ fn cmd_show_reaches_other_clients_and_acks_sender() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 }
@@ -619,6 +624,7 @@ fn set_and_timeline_route_through_control_to_sender_only() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         })
         .unwrap();
     let ack: ServerMsg = decode(&sender.read_line().unwrap()).unwrap();
@@ -629,6 +635,7 @@ fn set_and_timeline_route_through_control_to_sender_only() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 
@@ -930,6 +937,7 @@ fn server_relays_translate_messages() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         })
         .unwrap();
     let ack: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
@@ -940,6 +948,7 @@ fn server_relays_translate_messages() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 
@@ -955,6 +964,7 @@ fn server_relays_translate_messages() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         })
         .unwrap();
     let ack: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
@@ -965,6 +975,7 @@ fn server_relays_translate_messages() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 

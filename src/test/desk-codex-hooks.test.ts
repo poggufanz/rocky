@@ -400,6 +400,29 @@ test("turning Codex off drops the hook expectation when the default home has dis
 });
 
 for (const action of [["remove"], ["harness", "codex", "off"]]) {
+  test(`auto ${action.join(" ")} removes Desk hooks from a previous Codex home`, async (t) => {
+    const { ctx, codexHome, home, auto, hooksPath } = autoFixture(t);
+    mkdirSync(codexHome);
+    const nextHome = join(home, "next");
+    mkdirSync(nextHome);
+    const foreign = { description, hooks: { Stop: [{ hooks: [commandHandler("echo mine")] }] } };
+    writeFileSync(hooksPath, JSON.stringify(foreign));
+    assert.equal(codexDeskReport(await auto("apply"), hooksPath)?.state, "written");
+    const expected = readExpected(ctx.rockyHome);
+    assert.deepEqual(expected.managed_codex_homes, [codexHome]);
+
+    // Exercise removal of pre-upgrade records as well as newly persisted ownership.
+    if (action[0] === "remove") {
+      writeExpected(ctx.rockyHome, { v: 1, files: expected.files, history: expected.history });
+    }
+    ctx.detect.env.CODEX_HOME = nextHome;
+    const result = await auto(...action);
+    assert.equal(codexDeskReport(result, hooksPath)?.state, "written");
+    assert.deepEqual(JSON.parse(readFileSync(hooksPath, "utf8")), foreign);
+    assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === hooksPath), false);
+    assert.deepEqual(readExpected(ctx.rockyHome).managed_codex_homes, []);
+  });
+
   test(`auto ${action.join(" ")} discloses a recorded Codex MCP registration and preserves config.toml`, async (t) => {
     const { ctx, codexHome, home, auto, tomlPath } = autoFixture(t);
     mkdirSync(codexHome);
@@ -425,6 +448,8 @@ for (const action of [["remove"], ["harness", "codex", "off"]]) {
       history: { [previousToml]: [legacyBlock.join("\n")] },
     });
 
+    assert.equal(codexDeskReport(await auto("apply"), join(codexHome, "hooks.json"))?.state, "written");
+    assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === expectedOnlyToml), false);
     const result = await auto(...action);
     for (const [path, before] of [[tomlPath, toml], [previousToml, toml], [expectedOnlyToml, olderToml]] as const) {
       assert.ok(result.notes.some((note) => note.includes(path) && /MCP.*explicit.*removal/i.test(note)), path);
