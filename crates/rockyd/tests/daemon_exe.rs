@@ -393,7 +393,9 @@ fn codex_desk_hooks_build_a_card_with_a_redacted_stop_quote() {
     stop["last_assistant_message"] = serde_json::json!(format!(
         "{stop_message} Reference ghp_abcdefghijklmnopqrstuvwxyz0123456789."
     ));
-    let cwd = repo.path().to_str().unwrap();
+    let repo_root = fs::canonicalize(repo.path()).unwrap();
+    let repo_root_str = repo_root.to_str().unwrap();
+    let cwd = repo_root_str.strip_prefix(r"\\?\").unwrap_or(repo_root_str);
     for event in [&mut prompt, &mut edit, &mut stop] {
         event["cwd"] = serde_json::json!(cwd);
     }
