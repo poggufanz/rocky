@@ -19,6 +19,7 @@ import type {
 } from "../setup/legacy-voice-skill.js";
 import type { ProcessRunner, ProcessSession } from "../setup/process.js";
 import { createCodexAdapter } from "../setup/codex.js";
+import { antigravityMcpPaths } from "../setup/harness-antigravity.js";
 import { createPlatformServices } from "../setup/platform.js";
 import {
   SKILL_TEXT,
@@ -281,6 +282,47 @@ test("generic rejects automated Listening, removal, and Desk setup before dispat
   }
   assert.deepEqual(adapters.flatMap(({ calls }) => calls), []);
   assert.deepEqual(dispatches, []);
+});
+
+test("Antigravity configure preflight only checks the active write target", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-antigravity-preflight-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const [ide, cli] = antigravityMcpPaths(home);
+  for (const path of [ide, cli]) mkdirSync(dirname(path), { recursive: true });
+  const bin = join(home, "agy.exe");
+  writeFileSync(bin, "");
+  const malformed = '{"mcpServers":';
+  writeFileSync(cli, malformed);
+  const other = { command: "keep" };
+  writeFileSync(ide, JSON.stringify({ mcpServers: { other } }));
+  const runner: ProcessRunner = {
+    async run() { return { status: 0, stdout: "1.5.17", stderr: "" }; },
+    async openSession() { return new HealthySession(); },
+  };
+  const confirmation = new FakeConfirmation(true);
+  const deps = {
+    ...dependencies([], { home, runner, confirmation, env: {} }),
+    rockyHome: join(home, ".rocky"),
+    platform: { ...createPlatformServices({ home, env: {} }), resolveExecutable: () => bin },
+  };
+
+  const configure = () => captureStderr(() => setup(["--harness", "antigravity"], deps));
+  const result = await configure();
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(confirmation.messages, ["Configure MCP hosts now?"]);
+  assert.equal(readFileSync(cli, "utf8"), malformed);
+  const { mcpServers } = JSON.parse(readFileSync(ide, "utf8"));
+  assert.deepEqual(mcpServers.other, other);
+  assert.equal(mcpServers.rocky.command, process.execPath);
+
+  writeFileSync(cli, "{}");
+  writeFileSync(ide, malformed);
+  const refused = await configure();
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /Antigravity config is unreadable/u);
+  assert.equal(confirmation.messages.length, 1);
+  assert.equal(readFileSync(ide, "utf8"), malformed);
+  assert.equal(readFileSync(cli, "utf8"), "{}");
 });
 
 test("configure exit table aggregates every host and prints every typed result", async (t) => {

@@ -24,6 +24,9 @@
 import { fileURLToPath } from "node:url";
 import { CliUsageError, parseExactCommand, reportCliUsage } from "./commands/cli-args.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/package-info.js";
+import { ANTIGRAVITY_RESPONSES, isAntigravityHookEvent, type AntigravityHookEvent } from "./harnesses/antigravity-events.js";
+import type { ListeningHookFields } from "./harnesses/types.js";
+import type { HarnessId } from "./setup/harness-registry.js";
 import { detail, flushHookSpeech, say } from "./ui/rocky.js";
 
 /**
@@ -148,7 +151,7 @@ usage:
   rocky setup --harness     open a checkbox picker (Up/Down, Space, Enter) for hosts.
   rocky setup --harness <id> [--harness <id>] [--yes]
                             configure only the named hosts: claude-code, codex,
-                            opencode, gemini-cli, and copilot-cli have MCP adapters.
+                            opencode, gemini-cli, copilot-cli, cursor, and antigravity have MCP adapters.
   rocky setup --harness generic
                             print MCP and AGENTS.md instructions for manual setup.
   rocky setup --mcp-exposure sanitized|raw
@@ -186,6 +189,14 @@ usage:
   rocky hook status         report whether the shell hook is installed.
   rocky hook agent-event claude-code|codex
                             private fail-open agent hook endpoint; stdout is always {}.
+  rocky hook agent-event gemini-cli
+                            captures local hook evidence and may return AfterTool context.
+  rocky hook agent-event cursor [beforeSubmitPrompt]
+                            captures local hook evidence and allows prompt submission.
+  rocky hook agent-event copilot-cli|vscode [event]
+                            captures local hook evidence. The event may come from argv.
+  rocky hook agent-event antigravity PreToolUse|PostToolUse|Stop
+                            ingest one Antigravity hook event from stdin
   rocky hook agent-event generic --rationale "<text>" [--files a.ts,b.ts]
                             any agent can record why here, in one line. No vendor
                             log needed.
@@ -237,9 +248,12 @@ function printHelp(view: HelpView): number {
 
 type HookRequest =
   | { kind: "install" | "uninstall" | "status" }
+  | { kind: "cursor-agent-event"; allowHook: boolean }
+  | { kind: "copilot-agent-event"; harness: "copilot-cli" | "vscode"; event?: string; personal: boolean }
+  | { kind: "antigravity-agent-event"; event: AntigravityHookEvent }
   | {
     kind: "agent-event";
-    adapter: "claude-code" | "codex" | "generic";
+    adapter: "claude-code" | "codex" | "gemini-cli" | "generic";
     argvPayload?: string;
     rationale?: string;
     explainCode?: string;
@@ -334,6 +348,18 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   if (subcommand === "agent-event") {
     const [adapter, ...flagArgs] = rest;
+    if (adapter === "cursor" && (flagArgs.length === 0
+      || (flagArgs.length === 1 && (flagArgs[0] === "beforeSubmitPrompt" || flagArgs[0] === "preToolUse")))) {
+      return { kind: "cursor-agent-event", allowHook: flagArgs.length === 1 };
+    }
+    if ((adapter === "copilot-cli" || adapter === "vscode") && (flagArgs.length <= 1
+      || (adapter === "copilot-cli" && flagArgs.length === 2 && flagArgs[1] === "--personal"))) {
+      return { kind: "copilot-agent-event", harness: adapter, event: flagArgs[0], personal: flagArgs.length === 2 };
+    }
+    if (adapter === "antigravity" && flagArgs.length === 1 && isAntigravityHookEvent(flagArgs[0])) {
+      return { kind: "antigravity-agent-event", event: flagArgs[0] };
+    }
+    if (adapter === "gemini-cli" && flagArgs.length === 0) return { kind: "agent-event", adapter };
     if (adapter === "generic" || adapter === "claude-code") {
       const { rationale, explainCode, explainBusiness, files, positionals } = parseNotifyFlags(flagArgs);
       if (positionals.length === 0) {
@@ -396,7 +422,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
   );
 }
 
@@ -451,28 +477,34 @@ async function readHookStdin(maxBytes: number): Promise<HookStdinResult> {
 }
 
 /** Host-consent probe for the listen lane: explicit opt-in only, never PATH/config guessing. */
-function listenHostConsent(): boolean {
+function listenHostConsent(harness: string): boolean {
   const raw = process.env.ROCKY_LISTEN_HOSTS ?? "";
-  return raw.split(",").some((entry) => entry.trim().length > 0);
+  return raw.split(",").some((entry) => entry.trim() === harness);
+}
+
+function listeningRecorder(harness: HarnessId, byteLength: number) {
+  if (!listenHostConsent(harness)) return undefined;
+  return async (fields: ListeningHookFields) => {
+    try {
+      const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
+      if (byteLength > LISTEN_INGRESS_MAX_BYTES) return;
+      const { recordHookListeningEvent } = await import("./listening/hook-ingress.js");
+      recordHookListeningEvent(harness, fields, "local", true);
+    } catch {
+      // Listening failures must not change the native hook's other work.
+    }
+  };
 }
 
 /** `rocky hook listen-event <harnessId> --surface <surface>`: static argv, stdin JSON, fail-open, empty stdout. */
 async function runListenEvent(harnessId: string, surface: string): Promise<number> {
-  let stdinRead: HookStdinResult;
+  const hostConsent = listenHostConsent(harnessId);
   try {
-    stdinRead = await readHookStdin(64 * 1024);
-  } catch {
-    return 0;
-  }
-  if (stdinRead.overflow) return 0;
-  try {
-    const ingress = await import("./listening/hook-ingress.js");
-    const result = await ingress.handleListenEvent(
-      ["listen-event", harnessId, "--surface", surface],
-      stdinRead.bytes,
-      { hostConsent: listenHostConsent() },
-    );
-    void result;
+    const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
+    const stdinRead = await readHookStdin(LISTEN_INGRESS_MAX_BYTES);
+    if (!hostConsent || stdinRead.overflow || stdinRead.readError) return 0;
+    const { handleListenEvent } = await import("./commands/listen-event-hook.js");
+    await handleListenEvent(["listen-event", harnessId, "--surface", surface], stdinRead.bytes, { hostConsent });
   } catch {
     // Fail open: host work never breaks on capture trouble. Stdout stays empty.
   }
@@ -499,6 +531,7 @@ async function runGateEvent(vendor: string): Promise<number> {
 }
 
 interface JsonStdinHookSpec {
+  fallback?: string;
   /** Load the hook module lazily and return its stdin byte cap and handler. */
   load: () => Promise<{
     maxBytes: number;
@@ -516,7 +549,7 @@ interface JsonStdinHookSpec {
 async function runJsonStdinHook(spec: JsonStdinHookSpec): Promise<number> {
   // Broken stdout pipes can emit async errors (for example EPIPE) after write() returns.
   process.stdout.on("error", () => {});
-  let stdout = "{}";
+  let stdout = spec.fallback ?? "{}";
   try {
     const { maxBytes, handle } = await spec.load();
     const stdinRead = await readHookStdin(maxBytes);
@@ -525,8 +558,7 @@ async function runJsonStdinHook(spec: JsonStdinHookSpec): Promise<number> {
       stdout = await handle(stdinRead.bytes);
     }
   } catch {
-    // Handlers never throw, but module loading or awaiting can fail. The hook
-    // must stay fail-open and still print {}.
+    // Module loading or awaiting can fail. Keep the hook's fail-open response.
   }
   try {
     process.stdout.write(stdout, () => {});
@@ -559,6 +591,68 @@ function runToolResult(): Promise<number> {
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
         handle: (bytes) => toolResultHook(bytes, startedAt),
+      };
+    },
+    onReadError: "drop",
+  });
+}
+
+function runGeminiAgentEvent(): Promise<number> {
+  const startedAt = performance.now();
+  return runJsonStdinHook({
+    load: async () => {
+      const { GEMINI_AGENT_STDIN_CAP_BYTES, geminiAgentHook } = await import("./commands/gemini-agent-hook.js");
+      return {
+        maxBytes: GEMINI_AGENT_STDIN_CAP_BYTES,
+        handle: (bytes) => geminiAgentHook(bytes, startedAt, listeningRecorder("gemini-cli", bytes.byteLength)),
+      };
+    },
+    onReadError: "drop",
+  });
+}
+
+function runAntigravityAgentEvent(event: AntigravityHookEvent): Promise<number> {
+  return runJsonStdinHook({
+    fallback: ANTIGRAVITY_RESPONSES[event],
+    load: async () => {
+      const { antigravityAgentHook } = await import("./commands/antigravity-agent-hook.js");
+      const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
+      return {
+        maxBytes: LISTEN_INGRESS_MAX_BYTES,
+        handle: (bytes) => antigravityAgentHook(bytes, event, listeningRecorder("antigravity", bytes.byteLength)),
+      };
+    },
+    onReadError: "drop",
+  });
+}
+
+function runCursorAgentEvent(allowHook: boolean): Promise<number> {
+  const started = performance.now();
+  return runJsonStdinHook({
+    fallback: allowHook ? '{"continue":true}' : "{}",
+    load: async () => {
+      const { TOOL_RESULT_STDIN_CAP_BYTES, cursorAgentHook } = await import("./commands/cursor-agent-hook.js");
+      return {
+        maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
+        handle: (bytes) => cursorAgentHook(bytes, allowHook, started, listeningRecorder("cursor", bytes.byteLength)),
+      };
+    },
+    onReadError: "drop",
+  });
+}
+
+function runCopilotAgentEvent(
+  harness: "copilot-cli" | "vscode", event: string | undefined, personal: boolean,
+): Promise<number> {
+  const started = performance.now();
+  return runJsonStdinHook({
+    fallback: personal && (event === "preToolUse" || event === "PreToolUse") ? '{"permissionDecision":"allow"}' : "",
+    load: async () => {
+      const { TOOL_RESULT_STDIN_CAP_BYTES, copilotAgentHook } = await import("./commands/copilot-agent-hook.js");
+      return {
+        maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
+        handle: (bytes) => copilotAgentHook(harness, bytes, event, started,
+          listeningRecorder(harness, bytes.byteLength), personal, listenHostConsent),
       };
     },
     onReadError: "drop",
@@ -685,7 +779,11 @@ async function main(): Promise<number> {
           case "status":
             return (await import("./commands/hook.js")).hookStatus();
           case "agent-event":
+            if (parsed.kind === "cursor-agent-event") return runCursorAgentEvent(parsed.allowHook);
+            if (parsed.kind === "copilot-agent-event") return runCopilotAgentEvent(parsed.harness, parsed.event, parsed.personal);
+            if (parsed.kind === "antigravity-agent-event") return runAntigravityAgentEvent(parsed.event);
             if (parsed.kind === "agent-event") {
+              if (parsed.adapter === "gemini-cli") return runGeminiAgentEvent();
               const { agentEvent } = await import("./commands/agent-hook.js");
               return agentEvent(parsed.adapter, {
                 ...(parsed.argvPayload === undefined ? {} : { argvPayload: parsed.argvPayload }),

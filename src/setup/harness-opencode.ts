@@ -12,11 +12,14 @@ export interface HarnessOpencodeDeps {
   configPath?: string;
 }
 
-export function toOpencodeEntry(registration: McpRegistration): Record<string, unknown> {
+export function toOpencodeEntry(registration: McpRegistration, existing?: unknown): Record<string, unknown> {
+  const disabled = typeof existing === "object" && existing !== null
+    && Object.getOwnPropertyDescriptor(existing, "enabled")?.value === false;
   return {
     type: "local",
     command: [registration.command, ...registration.args],
     environment: { ...registration.env },
+    ...(disabled ? { enabled: false } : {}),
   };
 }
 

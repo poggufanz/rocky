@@ -15,6 +15,11 @@ const BADGE_DOT: f32 = 9.0;
 pub enum HarnessKind {
     ClaudeCode,
     Codex,
+    GeminiCli,
+    Antigravity,
+    Cursor,
+    CopilotCli,
+    VsCode,
     Other(String),
 }
 
@@ -23,6 +28,11 @@ impl HarnessKind {
         match id {
             Some("claude-code") => HarnessKind::ClaudeCode,
             Some("codex") => HarnessKind::Codex,
+            Some("gemini-cli") => HarnessKind::GeminiCli,
+            Some("antigravity") => HarnessKind::Antigravity,
+            Some("cursor") => HarnessKind::Cursor,
+            Some("copilot-cli") => HarnessKind::CopilotCli,
+            Some("vscode") => HarnessKind::VsCode,
             other => HarnessKind::Other(other.unwrap_or_default().to_string()),
         }
     }
@@ -31,6 +41,11 @@ impl HarnessKind {
         match self {
             HarnessKind::ClaudeCode => "Claude Code".to_string(),
             HarnessKind::Codex => "Codex".to_string(),
+            HarnessKind::GeminiCli => "Gemini CLI".to_string(),
+            HarnessKind::Antigravity => "Antigravity".to_string(),
+            HarnessKind::Cursor => "Cursor".to_string(),
+            HarnessKind::CopilotCli => "Copilot CLI".to_string(),
+            HarnessKind::VsCode => "VS Code Local".to_string(),
             HarnessKind::Other(id) if id == "generic" => "Generic CLI".to_string(),
             HarnessKind::Other(id) if id.is_empty() => "Agent".to_string(),
             HarnessKind::Other(id) => id.clone(),
@@ -57,6 +72,30 @@ pub fn harness_icon_with_theme(
             .into_any_element(),
         HarnessKind::Codex => svg()
             .path("icons/codex.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(theme.text_primary))
+            .into_any_element(),
+        HarnessKind::GeminiCli => svg()
+            .path("icons/gemini.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(theme.text_primary))
+            .into_any_element(),
+        HarnessKind::Antigravity => svg()
+            .path("icons/antigravity.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(theme.text_primary))
+            .into_any_element(),
+        HarnessKind::Cursor => svg()
+            .path("icons/cursor.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(theme.text_primary))
+            .into_any_element(),
+        HarnessKind::CopilotCli | HarnessKind::VsCode => svg()
+            .path("icons/copilot.svg")
             .size(size)
             .flex_shrink_0()
             .text_color(rgb(theme.text_primary))
@@ -131,6 +170,24 @@ mod tests {
         assert_eq!(HarnessKind::from_id(None).display_name(), "Agent");
         assert_eq!(HarnessKind::ClaudeCode.display_name(), "Claude Code");
         assert_eq!(HarnessKind::Codex.display_name(), "Codex");
+        assert_eq!(HarnessKind::from_id(Some("cursor")), HarnessKind::Cursor);
+        assert_eq!(HarnessKind::Cursor.display_name(), "Cursor");
+        assert_eq!(
+            HarnessKind::from_id(Some("copilot-cli")).display_name(),
+            "Copilot CLI"
+        );
+        assert_eq!(
+            HarnessKind::from_id(Some("vscode")).display_name(),
+            "VS Code Local"
+        );
+        assert_eq!(
+            HarnessKind::from_id(Some("gemini-cli")).display_name(),
+            "Gemini CLI"
+        );
+        assert_eq!(
+            HarnessKind::from_id(Some("antigravity")).display_name(),
+            "Antigravity"
+        );
         assert_eq!(
             HarnessKind::from_id(Some("opencode")).display_name(),
             "opencode"

@@ -18,6 +18,7 @@ import {
   differentAgentSession,
   getMemoryFingerprintIndex,
   isOperationalMemoryRecord,
+  isTripleAgent,
   linkBasisRank,
   loadMemory,
   loadMemoryChecked,
@@ -69,7 +70,7 @@ export interface KnowledgeSearchHit {
   kind: "failure" | "fix" | "triple" | "note" | "rationale" | "explain";
   snippet: string;
   score: number;
-  agent?: "claude-code" | "codex";
+  agent?: TripleRecord["agent"];
   source?: string;
   filesCovered?: string[];
   truncatedFiles?: number;
@@ -1249,7 +1250,7 @@ function safeTripleCollection(records: unknown): SafeTripleCollection {
             || /[\u0000-\u001f\u007f-\u009f]/u.test(candidate.id)
             || typeof candidate.ts !== "number" || !Number.isSafeInteger(candidate.ts) || candidate.ts < 0
             || typeof candidate.cwd !== "string"
-            || (candidate.agent !== "claude-code" && candidate.agent !== "codex")
+            || !isTripleAgent(candidate.agent)
             || candidate.origin !== "agent-hook") {
           complete = false;
           continue;

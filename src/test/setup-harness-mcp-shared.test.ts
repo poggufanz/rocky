@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createHarnessCursorAdapter } from "../setup/harness-cursor.js";
 import {
   createJsonMcpAdapter,
   parseVersionOutput,
@@ -22,6 +24,103 @@ const REGISTRATION: McpRegistration = {
   args: ["/home/user/.rocky/dist/index.js", "mcp"],
   env: { ROCKY_HOME: "/home/user/.rocky", ROCKY_MCP_EXPOSURE: "sanitized" },
 };
+
+test("Cursor's MCP adapter registers Rocky in the global JSONC config", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-cursor-mcp-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, ".cursor");
+  const config = join(dir, "mcp.json");
+  const binary = join(home, "cursor-agent");
+  mkdirSync(dir);
+  writeFileSync(binary, "");
+  writeFileSync(config, '{ "mcpServers": { /* keep server */ "other": { "url": "https://example.invalid" } } }');
+  const adapter = createHarnessCursorAdapter({
+    runner: {
+      async run(command, args) {
+        assert.equal(command, binary);
+        assert.deepEqual(args, ["--version"]);
+        return { status: 0, stdout: "1.2.3", stderr: "" };
+      },
+      openSession: processRunner.openSession,
+    },
+    platform: { ...createPlatformServices({ home }), resolveExecutable: (name) => name === "cursor-agent" ? binary : undefined },
+  });
+  const registration: McpRegistration = {
+    ...REGISTRATION,
+    command: process.execPath,
+    args: [fileURLToPath(new URL("../../dist/index.js", import.meta.url)), "mcp"],
+    env: { ...REGISTRATION.env, ROCKY_HOME: home },
+  };
+  assert.deepEqual(await adapter.configure(registration, false), { client: "cursor", status: "configured" });
+  assert.deepEqual(await adapter.inspect(registration), { state: "identical" });
+  assert.deepEqual(await adapter.remove(registration), { client: "cursor", status: "removed" });
+  assert.match(readFileSync(config, "utf8"), /\/\* keep server \*\/ "other"/);
+});
+
+test("Cursor's MCP adapter only probes the agent alias from a Cursor installation", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-agent-mcp-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const configDir = join(home, ".cursor");
+  const config = join(configDir, "mcp.json");
+  const original = '{ "mcpServers": {} }';
+  mkdirSync(configDir);
+  writeFileSync(config, original);
+  const unrelated = join(home, "agent");
+  writeFileSync(unrelated, "");
+  const cursorDir = join(home, "cursor-agent");
+  const cursor = join(cursorDir, "agent");
+  mkdirSync(cursorDir);
+  writeFileSync(cursor, "");
+  let binary = unrelated;
+  const probes: string[] = [];
+  const adapter = createHarnessCursorAdapter({
+    runner: {
+      async run(command) {
+        probes.push(command);
+        return { status: 0, stdout: "1.2.3", stderr: "" };
+      },
+      openSession: processRunner.openSession,
+    },
+    platform: { ...createPlatformServices({ home }), resolveExecutable: (name) => name === "agent" ? binary : undefined },
+  });
+
+  assert.equal((await adapter.inspect(REGISTRATION)).state, "blocked");
+  assert.equal((await adapter.configure(REGISTRATION, false)).status, "skipped");
+  assert.deepEqual(probes, []);
+  assert.equal(readFileSync(config, "utf8"), original);
+  binary = cursor;
+  assert.deepEqual(await adapter.inspect(REGISTRATION), { state: "absent" });
+  assert.deepEqual(probes, [cursor]);
+});
+
+test("Cursor's MCP adapter does not probe an agent from the cursor user's home directory", async (t) => {
+  const home = "/home/cursor";
+  const agent = "/home/cursor/.local/bin/agent";
+  const resolve = t.mock.method(fs, "realpathSync", (path: string) => {
+    assert.equal(path, agent);
+    return agent;
+  });
+  syncBuiltinESMExports();
+  try {
+    const probes: string[] = [];
+    const adapter = createHarnessCursorAdapter({
+      runner: {
+        async run(command) {
+          probes.push(command);
+          throw new Error("Unexpected executable probe");
+        },
+        openSession: processRunner.openSession,
+      },
+      platform: { ...createPlatformServices({ home, platform: "linux" }), resolveExecutable: (name) => name === "agent" ? agent : undefined },
+    });
+    assert.equal((await adapter.inspect(REGISTRATION)).state, "blocked");
+    assert.deepEqual(probes, []);
+    assert.equal(resolve.mock.callCount(), 1);
+  } finally {
+    resolve.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 function stdioEntry(r: McpRegistration): Record<string, unknown> {
   return { type: "stdio", command: r.command, args: [...r.args], env: { ...r.env } };

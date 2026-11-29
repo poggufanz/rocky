@@ -263,6 +263,47 @@ impl Tracker {
         self.open_turn(main_key)
     }
 
+    pub(super) fn on_tool_started_turn_event(
+        &mut self,
+        ev: &HookEvent,
+        recv_ms: u64,
+        repo: &RepoInfo,
+    ) -> Vec<TrackerSignal> {
+        match ev.hook_event_name.as_str() {
+            "PreToolUse" => self.open_turn_at_first_tool(ev, recv_ms, repo),
+            "Stop" | "StopFailure" => {
+                // A tool-free turn can stop without ever opening a card turn.
+                if self
+                    .turn_for_event(&agent_key(ev), recv_ms, ev, false)
+                    .is_none_or(|(_, is_late)| is_late)
+                {
+                    return Vec::new();
+                }
+            }
+            _ => {}
+        }
+        self.on_event(ev, recv_ms, repo)
+    }
+
+    fn open_turn_at_first_tool(&mut self, ev: &HookEvent, recv_ms: u64, repo: &RepoInfo) {
+        let key = agent_key(ev);
+        if !key.agent_id.is_empty()
+            || ev.tool_name.is_none()
+            || self.open_by_agent.contains_key(&key)
+        {
+            return;
+        }
+        // A delayed tool start before the previous Stop still belongs to that turn.
+        if self.closed_turn_for(&key, recv_ms).is_some_and(|id| {
+            self.turns[&id]
+                .ended_ms
+                .is_some_and(|ended| recv_ms <= ended)
+        }) {
+            return;
+        }
+        self.insert_primary_turn(key, recv_ms, ev, repo);
+    }
+
     /// Processes one hook event and returns signals for closed turns, late updates, and edits.
     pub fn on_event(
         &mut self,
@@ -279,21 +320,7 @@ impl Tracker {
                     return signals;
                 }
                 if self.close_open_if_not_newer(&key, recv_ms, &mut signals) {
-                    self.insert_open_turn(Turn {
-                        agent: key,
-                        turn_id: ev.turn_id.clone(),
-                        agent_type: ev.agent_type.clone().unwrap_or_default(),
-                        parent: None,
-                        cwd: ev.cwd.clone(),
-                        repo: repo.clone(),
-                        prompt: None,
-                        started_ms: recv_ms,
-                        ended_ms: None,
-                        status: TurnEnd::Open,
-                        transcript_path: ev.transcript_path.clone(),
-                        last_assistant_message: None,
-                        windows: Vec::new(),
-                    });
+                    self.insert_primary_turn(key, recv_ms, ev, repo);
                 }
             }
             "Stop" | "StopFailure" => {
@@ -630,6 +657,30 @@ impl Tracker {
             .or_default()
             .insert(key);
         turn_id
+    }
+
+    fn insert_primary_turn(
+        &mut self,
+        key: AgentKey,
+        recv_ms: u64,
+        ev: &HookEvent,
+        repo: &RepoInfo,
+    ) {
+        self.insert_open_turn(Turn {
+            agent: key,
+            turn_id: ev.turn_id.clone(),
+            agent_type: ev.agent_type.clone().unwrap_or_default(),
+            parent: None,
+            cwd: ev.cwd.clone(),
+            repo: repo.clone(),
+            prompt: None,
+            started_ms: recv_ms,
+            ended_ms: None,
+            status: TurnEnd::Open,
+            transcript_path: ev.transcript_path.clone(),
+            last_assistant_message: None,
+            windows: Vec::new(),
+        });
     }
 
     /// Closes an open turn as Unclosed if it started at or before `recv_ms`.
@@ -1033,6 +1084,64 @@ mod tests {
         e.target_path = target.map(str::to_string);
         e.command = command.map(str::to_string);
         e
+    }
+
+    #[test]
+    fn installed_cursor_and_copilot_events_close_desk_turns_and_match_tool_completions() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for_with_event};
+        use serde_json::{Value, from_str, to_vec};
+
+        let fixture =
+            include_str!("../../../../src/test/fixtures/harnesses/desk-wave2-hook-events.json")
+                .replace("<WORKSPACE>", "/work/demo");
+        let replay: BTreeMap<String, Vec<(String, Value)>> = from_str(&fixture).unwrap();
+        assert_eq!(replay.len(), 2);
+        let capture = Capture {
+            tool_text: true,
+            prompt: true,
+        };
+        let repo = repo(Some("/work/demo"));
+        for (harness, session, stop, exit_code, error) in [
+            ("cursor", "cursor-session", "stop", 0, None),
+            (
+                "copilot-cli",
+                "copilot-session",
+                "agentStop",
+                7,
+                Some("error: test failed"),
+            ),
+        ] {
+            let agent = key(session, "");
+            let mut tracker = Tracker::new();
+            for (i, (installed_event, payload)) in replay[harness].iter().enumerate() {
+                let event = parse_hook_payload_for_with_event(
+                    harness,
+                    &to_vec(payload).unwrap(),
+                    capture,
+                    Some(installed_event),
+                )
+                .unwrap();
+                if installed_event == "postToolUse" {
+                    assert_eq!(event.exit_code, Some(exit_code));
+                }
+                let now = 1000 + i as u64;
+                let signals = tracker.on_event(&event, now, &repo);
+                if installed_event == stop {
+                    assert_eq!(signals, vec![TrackerSignal::TurnClosed(agent.clone())]);
+                    assert_eq!(tracker.closed_turn(&agent).unwrap().ended_ms, Some(now));
+                }
+            }
+            let turn = tracker.closed_turn(&agent).unwrap();
+            assert_eq!(turn.status, TurnEnd::Done);
+            let [window] = turn.windows.as_slice() else {
+                panic!("expected exactly one observed tool window")
+            };
+            assert_eq!(window.tool_use_id, "shell-1");
+            assert_eq!(window.command.as_deref(), Some("npm test"));
+            assert_eq!(window.ok, Some(exit_code == 0));
+            assert_eq!(window.exit_code, (exit_code != 0).then_some(exit_code));
+            assert_eq!(window.error_head.as_deref(), error);
+        }
     }
 
     #[test]

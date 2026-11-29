@@ -25,8 +25,9 @@ import { deskHookBinFor, runAutoCommand, runAutoSetup } from "../setup/auto/comm
 import type { AutoContext } from "../setup/auto/engine.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
-import { consentFile, hookBinPath, readConsentRecord, readExpected, writeConsentRecord } from "../setup/auto/state.js";
+import { consentFile, hookBinPath, readConsentRecord, readExpected, writeConsentRecord, writeExpected } from "../setup/auto/state.js";
 import { claudeCodeMcpConfigPath } from "../setup/harness-claude-code.js";
+import { toOpencodeEntry } from "../setup/harness-opencode.js";
 import { isRepoCaptureAllowed, normalizeRepoRoot, readRepoDecision } from "../listening/repo-consent-read.js";
 import { consentsPath } from "../listening/store-paths.js";
 
@@ -51,6 +52,7 @@ interface AutoJson {
   consent?: string;
   targets?: TargetJson[];
   notes?: string[];
+  harness_off?: string[];
   repo?: { key: string; main: string; decision: string };
   error?: string;
 }
@@ -679,6 +681,94 @@ test("auto command: every result carries harness_off and shell_hook", async (t) 
   const set = await run(f, ["status", "--json"]) as RunResult & { json: AutoJson & { harness_off?: string[]; shell_hook?: boolean } };
   assert.deepEqual(set.json.harness_off, ["codex"]);
   assert.equal(set.json.shell_hook, false);
+});
+
+test("existing Desk approval requires an explicit opt-in for each unverified harness", async (t) => {
+  const f = fixture(t);
+  f.ctx.paths.entryPath = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
+  f.ctx.paths.deskHookBin = hookBinPath(f.rh, process.platform);
+  mkdirSync(dirname(f.ctx.paths.deskHookBin), { recursive: true });
+  writeFileSync(f.ctx.paths.deskHookBin, "");
+  for (const dir of [".claude", ".codex", ".gemini/config", ".cursor", ".copilot", ".vscode", ".config/opencode"]) {
+    mkdirSync(join(f.home, dir), { recursive: true });
+  }
+  writeConsentRecord(f.rh, { v: 1, scope: 1, state: "approved", at: 1, harness_off: [], shell_hook: false, config_dirs: {} });
+  const verified = ["claude-code", "codex", "gemini-cli"];
+  const optIn = ["antigravity", "copilot-cli", "cursor", "opencode"];
+  const harnesses = (result: RunResult) => {
+    assert.equal(result.code, 0, JSON.stringify(result.json));
+    assert.ok(result.json.targets?.every(({ state }) => state === "written" || state === "ok"));
+    return [...new Set(result.json.targets?.map(({ harness }) => harness))].sort();
+  };
+  const upgrade = await run(f, ["apply", "--json"]);
+  assert.deepEqual(harnesses(upgrade), verified);
+  assert.deepEqual((await run(f, ["plan", "--json"])).json.harness_off?.sort(), optIn);
+  assert.equal(existsSync(join(f.home, ".cursor", "hooks.json")), false);
+  assert.equal(existsSync(join(f.home, ".copilot", "hooks", "rocky.json")), false);
+  assert.equal(existsSync(join(f.home, ".gemini", "config", "hooks.json")), false);
+  assert.equal(existsSync(join(f.home, ".vscode", "hooks.json")), false);
+
+  assert.deepEqual(harnesses(await run(f, ["harness", "cursor", "on", "--json"])), [...verified, "cursor"].sort());
+  const consent = readConsentRecord(f.rh);
+  assert.equal(consent.status, "valid");
+  assert.deepEqual(consent.record.harness_on, ["cursor"]);
+  assert.deepEqual(harnesses(await run(f, ["apply", "--json"])), [...verified, "cursor"].sort());
+  assert.equal(existsSync(join(f.home, ".cursor", "hooks.json")), true);
+  await run(f, ["harness", "cursor", "off", "--json"]);
+  assert.deepEqual(harnesses(await run(f, ["apply", "--json"])), verified);
+  assert.equal(existsSync(join(f.home, ".vscode", "hooks.json")), false);
+});
+
+test("a bare Node expectation from a removed foreign entry does not opt into OpenCode", async (t) => {
+  const f = fixture(t);
+  const [{ path }] = mcpTargets("opencode", f.ctx.detect, []);
+  mkdirSync(dirname(path), { recursive: true });
+  const config = JSON.stringify({ mcp: { other: { type: "local", command: ["other"] } } });
+  writeFileSync(path, config);
+  writeConsentRecord(f.rh, { v: 1, scope: 1, state: "approved", at: 1, harness_off: [], shell_hook: false, config_dirs: {} });
+  writeExpected(f.rh, { v: 1, files: [{ path, snippets: [JSON.stringify(f.ctx.registration.command)] }], history: {} });
+
+  const result = await run(f, ["apply", "--json"]);
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.json.targets, []);
+  assert.equal(readFileSync(path, "utf8"), config);
+  assert.deepEqual((await run(f, ["plan", "--json"])).json.harness_off, ["opencode"]);
+});
+
+test("older Desk approval keeps OpenCode monitored through a Node upgrade and malformed config", async (t) => {
+  const f = fixture(t);
+  const [{ path }] = mcpTargets("opencode", f.ctx.detect, []);
+  mkdirSync(dirname(path), { recursive: true });
+  writeConsentRecord(f.rh, { v: 1, scope: 1, state: "approved", at: 1, harness_off: [], shell_hook: false, config_dirs: {} });
+  const other = { type: "local", command: ["other"] };
+  const withRocky = { mcp: { other, rocky: toOpencodeEntry(f.ctx.registration) } };
+  writeFileSync(path, JSON.stringify(withRocky));
+  const active = { harness: "opencode", kind: "mcp", path, state: "ok" };
+  for (const action of ["plan", "status", "apply"]) {
+    const { json, code } = await run(f, [action, "--json"]);
+    assert.equal(code, 0);
+    assert.deepEqual(json.harness_off, []);
+    assert.deepEqual(json.targets, [active]);
+  }
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), withRocky);
+  const prior = readExpected(f.rh).files;
+  assert.ok(prior.some((file) => file.path === path));
+  const malformed = `{"mcp":{"rocky":{"command":[${JSON.stringify(f.ctx.registration.command)},`;
+  writeFileSync(path, malformed);
+  f.ctx.registration = { ...f.ctx.registration, command: join(f.root, "upgraded-node", basename(process.execPath)) };
+  const failed = await run(f, ["apply", "--json"]);
+  assert.deepEqual(failed.json.targets, [{
+    ...active, state: "error", detail: `MCP config is unreadable: ${path}`,
+  }]);
+  assert.deepEqual(readExpected(f.rh).files, prior);
+  assert.equal(readFileSync(path, "utf8"), malformed);
+  writeFileSync(path, JSON.stringify({ mcp: { other } }));
+  assert.deepEqual((await run(f, ["status", "--json"])).json.targets, [{ ...active, state: "missing" }]);
+  assert.deepEqual((await run(f, ["apply", "--json"])).json.targets, [{ ...active, state: "written" }]);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { mcp: { other, rocky: toOpencodeEntry(f.ctx.registration) } });
+  await run(f, ["harness", "opencode", "off", "--json"]);
+  assert.deepEqual((await run(f, ["plan", "--json"])).json.harness_off, ["opencode"]);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { mcp: { other } });
 });
 
 test("auto command: shell off removes only the shell block in any consent state", async (t) => {

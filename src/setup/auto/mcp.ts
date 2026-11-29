@@ -23,7 +23,9 @@ import {
   type TomlBlock,
 } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
+import { antigravityMcpPaths, resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
+import { resolveCursorMcpPath, toCursorEntry } from "../harness-cursor.js";
 import {
   fromOpencodeEntry,
   resolveOpencodeConfigPath,
@@ -45,6 +47,8 @@ export interface McpTarget {
   path: string;
   format: "json" | "toml";
   legacy?: boolean;
+  /** Retain an existing registration here without installing a second copy by default. */
+  existingOnly?: boolean;
   /** The environment value or recorded location this path was derived from. */
   source?: string;
   /** A security refusal decided when the target was resolved, before any write. */
@@ -84,7 +88,7 @@ function tomlStoredExposure(blockText: string): string | undefined {
 
 function jsonHarnessFor(harness: McpHarnessId): {
   containerKey: string;
-  toEntry(registration: McpRegistration): Record<string, unknown>;
+  toEntry(registration: McpRegistration, existing?: unknown): Record<string, unknown>;
   fromEntry(entry: unknown): McpRegistration | undefined;
 } {
   switch (harness) {
@@ -93,7 +97,10 @@ function jsonHarnessFor(harness: McpHarnessId): {
     case "copilot-cli":
       return { containerKey: "mcpServers", toEntry: toCopilotEntry, fromEntry: entryToStoredRegistration };
     case "gemini-cli":
+    case "antigravity":
       return { containerKey: "mcpServers", toEntry: toGeminiEntry, fromEntry: entryToStoredRegistration };
+    case "cursor":
+      return { containerKey: "mcpServers", toEntry: toCursorEntry, fromEntry: entryToStoredRegistration };
     case "opencode":
       return { containerKey: "mcp", toEntry: toOpencodeEntry, fromEntry: fromOpencodeEntry };
     case "codex":
@@ -114,11 +121,16 @@ function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
       return resolveOpencodeConfigPath(input);
     case "gemini-cli":
       return resolveGeminiSettingsPath(input);
+    case "antigravity":
+      return resolveAntigravityMcpPath(d.home, d.fileExists);
+    case "cursor":
+      return resolveCursorMcpPath(d.home);
   }
 }
 
 /** The environment value that relocates a default target, when one is set. */
 function envConfigLocation(harness: McpHarnessId, d: DetectEnv): string | undefined {
+  if (harness === "cursor" || harness === "antigravity") return undefined;
   const value = harness === "claude-code"
     ? d.env.CLAUDE_CONFIG_DIR
     : harness === "codex"
@@ -147,6 +159,7 @@ function refusalOf(t: McpTarget, d: DetectEnv): string | undefined {
 function locationTargetPath(harness: McpHarnessId, location: string): string {
   if (harness === "codex") return join(location, "config.toml");
   if (harness === "copilot-cli") return join(location, COPILOT_MCP_CONFIG);
+  if (harness === "cursor") return join(location, "mcp.json");
   return location;
 }
 
@@ -164,13 +177,14 @@ export function mcpTargets(
   const format = harness === "codex" ? "toml" as const : "json" as const;
   const targets: McpTarget[] = [];
   const seen = new Set<string>();
-  const push = (path: string, extra: { legacy?: boolean; source?: string } = {}): void => {
+  const push = (path: string, extra: Pick<McpTarget, "legacy" | "source" | "existingOnly"> = {}): void => {
     const key = canonicalPath(path, { platform: d.platform });
     if (key.length === 0 || seen.has(key)) return;
     seen.add(key);
     const target: McpTarget = { harness, path, format };
     if (extra.legacy === true) target.legacy = true;
     if (extra.source !== undefined) target.source = extra.source;
+    if (extra.existingOnly === true) target.existingOnly = true;
     const refusal = refusalOf(target, d);
     if (refusal !== undefined) target.refusal = refusal;
     targets.push(target);
@@ -188,7 +202,12 @@ export function mcpTargets(
     }
     return targets;
   }
+  const cursorHome = harness === "cursor" ? d.env.CURSOR_HOME : undefined;
+  if (cursorHome) push(locationTargetPath(harness, cursorHome), { source: cursorHome });
   for (const location of locations) push(locationTargetPath(harness, location), { source: location });
+  if (harness === "antigravity") {
+    for (const path of antigravityMcpPaths(d.home)) push(path, { existingOnly: true });
+  }
   return targets;
 }
 
@@ -263,7 +282,7 @@ function entryOwnership(
   }
   return {
     owned: true,
-    identical: JSON.stringify(entry) === JSON.stringify(cfg.toEntry(registration)),
+    identical: JSON.stringify(entry) === JSON.stringify(cfg.toEntry(registration, entry)),
     stored,
   };
 }
@@ -323,8 +342,9 @@ export function applyMcp(
     : reg;
   try {
     const { containerKey, toEntry } = jsonHarnessFor(t.harness);
-    const entry = toEntry(registration);
-    if (read.status === "present" && JSON.stringify(read.container.rocky) === JSON.stringify(entry)) {
+    const existing = read.status === "present" ? read.container.rocky : undefined;
+    const entry = toEntry(registration, existing);
+    if (read.status === "present" && JSON.stringify(existing) === JSON.stringify(entry)) {
       return { report: report(t, "ok") };
     }
     const outcome = writeRockyMcpEntry(t.path, containerKey, entry, read.prior, false);

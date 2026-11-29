@@ -3,8 +3,10 @@ import { dirname, join, posix, win32 } from "node:path";
 import * as hostPath from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
+import { resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveCodexHome } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot-cli.js";
+import { CURSOR_EXECUTABLES, isCursorInstallPath, resolveCursorMcpPath } from "../harness-cursor.js";
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
 import { resolveOpencodeConfigPath } from "../harness-opencode.js";
@@ -55,7 +57,8 @@ export function findOnPath(name: string, d: DetectEnv): string | undefined {
 }
 
 interface HarnessProbe {
-  binary: string;
+  binaries: readonly string[];
+  acceptBinary?(name: string, path: string): boolean;
   configPresent(d: DetectEnv): boolean;
 }
 
@@ -68,26 +71,43 @@ function resolverInput(d: DetectEnv): {
   return { env: d.env, home: d.home, platform: d.platform, appData: d.appData };
 }
 
+export function hasAntigravityProfile(d: DetectEnv): boolean {
+  return d.fileExists(join(d.home, ".gemini", "antigravity-cli"))
+    || d.fileExists(join(d.home, ".gemini", "antigravity-ide"));
+}
+
 const PROBES: Record<McpHarnessId, HarnessProbe> = {
   "claude-code": {
-    binary: "claude",
+    binaries: ["claude"],
     configPresent: (d) => d.fileExists(join(d.home, ".claude")) || d.fileExists(join(d.home, ".claude.json")),
   },
   codex: {
-    binary: "codex",
+    binaries: ["codex"],
     configPresent: (d) => d.fileExists(resolveCodexHome(resolverInput(d))) || knownCodexRuntimeHomes(d).length > 0,
   },
   opencode: {
-    binary: "opencode",
+    binaries: ["opencode"],
     configPresent: (d) => d.fileExists(dirname(resolveOpencodeConfigPath(resolverInput(d)))),
   },
   "gemini-cli": {
-    binary: "gemini",
-    configPresent: (d) => d.fileExists(dirname(resolveGeminiSettingsPath(resolverInput(d)))),
+    binaries: ["gemini"],
+    configPresent: (d) => d.fileExists(dirname(resolveGeminiSettingsPath(d)))
+      || d.fileExists(join(d.home, ".gemini")),
   },
   "copilot-cli": {
-    binary: "copilot",
+    binaries: ["copilot"],
     configPresent: (d) => d.fileExists(dirname(resolveCopilotConfigPath(resolverInput(d)))),
+  },
+  cursor: {
+    binaries: CURSOR_EXECUTABLES,
+    acceptBinary: (name, path) => name !== "agent" || isCursorInstallPath(realpath(path, realpathSync.native) ?? ""),
+    configPresent: (d) => d.fileExists(dirname(resolveCursorMcpPath(d.home)))
+      || (typeof d.env.CURSOR_HOME === "string" && validateConfigLocation("cursor", d.env.CURSOR_HOME, d).ok),
+  },
+  antigravity: {
+    binaries: ["agy"],
+    configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home, d.fileExists)))
+      || hasAntigravityProfile(d),
   },
 };
 
@@ -102,7 +122,10 @@ export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
   const found: DetectedHarness[] = [];
   for (const harness of AUTO_MCP_HARNESSES) {
     const probe = PROBES[harness];
-    if (findOnPath(probe.binary, d) !== undefined) {
+    if (probe.binaries.some((binary) => {
+      const path = findOnPath(binary, d);
+      return path !== undefined && probe.acceptBinary?.(binary, path) !== false;
+    })) {
       found.push({ id: harness, via: "binary" });
     } else if (probe.configPresent(d)) {
       found.push({ id: harness, via: "config-only" });
@@ -116,6 +139,7 @@ const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
 const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
   "copilot-cli": [COPILOT_MCP_CONFIG, "config.json"],
+  cursor: ["mcp.json", "hooks.json"],
 };
 
 function orcaCodexRuntimeHome(d: DetectEnv): string {

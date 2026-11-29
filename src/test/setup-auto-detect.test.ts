@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
   detectHarnesses,
@@ -103,6 +103,40 @@ test("detectHarnesses reports a binary ahead of a present config dir", (t) => {
 test("detectHarnesses reports nothing when no binary or config hint exists", (t) => {
   const home = tempRoot(t, "rocky-auto-detect-home-");
   assert.deepEqual(detectHarnesses({ ...envFor(home), env: { PATH: "" } }), []);
+});
+
+test("Cursor auto-detection requires a Cursor installation path for the agent alias", (t) => {
+  const home = tempRoot(t, "rocky-auto-detect-home-");
+  const unrelatedBin = join(home, "other", "bin");
+  writeShim(unrelatedBin, "agent");
+  assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: unrelatedBin } })), []);
+
+  mkdirSync(join(home, ".cursor"));
+  assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: unrelatedBin } })), [
+    { id: "cursor", via: "config-only" },
+  ]);
+  const cursorBin = join(home, ".local", "share", "cursor-agent", "bin");
+  writeShim(cursorBin, "agent");
+  assert.deepEqual(detectHarnesses(envFor(home, { env: { PATH: cursorBin } })), [
+    { id: "cursor", via: "binary" },
+  ]);
+});
+
+test("Cursor auto-detection treats cursor in the user's home path as a username", (t) => {
+  const home = "/home/cursor";
+  const agent = "/home/cursor/.local/bin/agent";
+  const resolve = t.mock.method(realpathSync, "native", (path: string) => {
+    assert.equal(path, agent);
+    return agent;
+  });
+  const d = envFor(home, {
+    platform: "linux",
+    env: { PATH: posix.dirname(agent) },
+    fileExists: () => false,
+    isFile: (path) => path === agent,
+  });
+  assert.deepEqual(detectHarnesses(d), []);
+  assert.equal(resolve.mock.callCount(), 1);
 });
 
 test("detectHarnesses accepts either claude config hint", (t) => {
@@ -249,15 +283,11 @@ test("adapter resolvers keep today's path resolution", () => {
   );
 
   assert.equal(
-    resolveGeminiSettingsPath({ env: { GEMINI_SETTINGS: "/tmp/gemini.json" }, home: "/home/u", platform: "linux" }),
+    resolveGeminiSettingsPath({ env: { GEMINI_SETTINGS: "/tmp/gemini.json" }, home: "/home/u" }),
     "/tmp/gemini.json",
   );
   assert.equal(
-    resolveGeminiSettingsPath({ env: {}, home: "/home/u", platform: "win32", appData: "C:\\ad" }),
-    join("C:\\ad", "gemini", "settings.json"),
-  );
-  assert.equal(
-    resolveGeminiSettingsPath({ env: {}, home: "/home/u", platform: "linux" }),
+    resolveGeminiSettingsPath({ env: {}, home: "/home/u" }),
     join("/home/u", ".gemini", "settings.json"),
   );
 

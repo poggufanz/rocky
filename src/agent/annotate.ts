@@ -22,7 +22,7 @@ import { canonicalPath } from "../core/memory-read.js";
 import { isAgentEnvelopeText } from "../core/envelope.js";
 import { filesystemIdentity, NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "../core/fs-safety.js";
 import { isSafeNonNegativeInteger } from "../core/memory-read.js";
-import { recordTripleOnce } from "../core/memory.js";
+import { recordGeminiLifecycle, recordTripleOnce } from "../core/memory.js";
 import type { TripleFile, TripleRecord } from "../core/memory.js";
 import { isCompleteMemoryCoverage, loadMemoryChecked, MAX_TRIPLE_FILES, pathIdentityHash, rememberTripleFileIdentity } from "../core/memory-read.js";
 import { digestBuckets } from "../core/dictionary.js";
@@ -589,6 +589,13 @@ export async function annotateBatch(key: string, deps: AnnotateDeps = {}): Promi
     if (!claimRead.ok) return undefined;
     const spoolMayBeTruncated = claim.stats.size >= MAX_BATCH_BYTES - SPOOL_COMPLETENESS_MARGIN_BYTES;
     const events = claimRead.events;
+    if (events.length > 0 && events.every((event) => event.kind === "lifecycle")) {
+      // Legacy rows need IDs that survive retries of their claim.
+      const { id } = claim;
+      recordGeminiLifecycle(events.map((event, index) => ({ ...event, id: event.id ?? `lifecycle-${id}-${index}` })), paths);
+      if (removeClaim(claim, paths)) removeClaimCoverage(claim, paths);
+      return undefined;
+    }
     const agent: AgentName = events[0]?.agent ?? "claude-code";
     const batchEvents = events.filter((event) => event.agent === agent);
     const intentEvent = batchEvents.find((event): event is Extract<typeof event, { kind: "intent" }> => event.kind === "intent");

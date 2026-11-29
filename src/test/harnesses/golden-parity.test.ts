@@ -12,7 +12,7 @@ import { cwdHash } from "../../core/attempt-note-state.js";
 import { commandIdentity, fingerprint } from "../../core/fingerprint.js";
 import { canonicalPath } from "../../core/memory-read.js";
 import { resolveRockyPaths } from "../../core/state-paths.js";
-import { handleListenEvent } from "../../listening/hook-ingress.js";
+import { handleListenEvent } from "../../commands/listen-event-hook.js";
 import { consentsPath, eventsPath, hostEventsPath } from "../../listening/store-paths.js";
 import { failurePayload, passPayload } from "../tool-result-hook-fixture.js";
 

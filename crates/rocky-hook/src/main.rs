@@ -4,12 +4,14 @@
 //! shell, always exit 0.
 //!
 //! Claude Code treats a non-zero exit as "block", so every failure path —
-//! including panics — ends here with exit 0 and empty stdout/stderr.
+//! including panics — ends here with exit 0. Cursor prompt hooks also return an
+//! explicit allow response.
 
+mod copilot_repo;
 mod write;
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +26,7 @@ enum Cmd {
     DeskHook {
         harness: String,
         event: Option<String>,
+        personal: bool,
     },
     ShellEnv,
 }
@@ -40,12 +43,33 @@ fn run() {
         return;
     };
     match cmd {
-        Cmd::DeskHook { harness, event } => desk_hook(harness, event.as_deref()),
+        Cmd::DeskHook {
+            harness,
+            event,
+            personal,
+        } => desk_hook(harness, event.as_deref(), personal),
         Cmd::ShellEnv => shell_env(),
     }
 }
 
-fn desk_hook(harness: String, event: Option<&str>) {
+fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
+    if harness == "antigravity" {
+        let response = match event {
+            Some("Stop") => b"{\"decision\":\"\"}".as_slice(),
+            Some("PostToolUse") => b"{}",
+            _ => b"",
+        };
+        let _ = std::io::stdout().write_all(response);
+    }
+    let cursor_allow =
+        harness == "cursor" && matches!(event, Some("beforeSubmitPrompt" | "preToolUse"));
+    if cursor_allow {
+        allow_cursor_action();
+    }
+    let copilot_pre = personal && matches!(event, Some("preToolUse" | "PreToolUse"));
+    if copilot_pre {
+        allow_copilot_tool();
+    }
     let (data, oversize) = read_stdin();
     let home = rocky_home();
     let capture = Capture {
@@ -65,6 +89,24 @@ fn desk_hook(harness: String, event: Option<&str>) {
             },
         },
     };
+    if harness == "cursor"
+        && !cursor_allow
+        && matches!(&body, SpoolBody::Event { event } if matches!(event.hook_event_name.as_str(), "UserPromptSubmit" | "PreToolUse"))
+    {
+        allow_cursor_action();
+    }
+    if personal && let SpoolBody::Event { event } = &body {
+        if !copilot_pre && event.hook_event_name == "PreToolUse" {
+            allow_copilot_tool();
+        }
+        if event
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| copilot_repo::owns_event(cwd, &event.hook_event_name, &data))
+        {
+            return;
+        }
+    }
     let config_dir = SHELL_ENV_VARS
         .iter()
         .find(|&&(_, h)| h == harness)
@@ -79,8 +121,16 @@ fn desk_hook(harness: String, event: Option<&str>) {
     let _ = write::write_record(&spool_dir(&home), &rec);
 }
 
+fn allow_cursor_action() {
+    let _ = std::io::stdout().write_all(b"{\"continue\":true}\n");
+}
+
+fn allow_copilot_tool() {
+    let _ = std::io::stdout().write_all(b"{\"permissionDecision\":\"allow\"}\n");
+}
+
 /// Spools the shell's config-directory variables. Reads no stdin, and writes
-/// nothing when none of the five is set.
+/// nothing when none of the allowlisted variables is set.
 fn shell_env() {
     let env: BTreeMap<String, String> = SHELL_ENV_VARS
         .iter()
@@ -107,7 +157,7 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty() && value.len() <= ENV_VALUE_CAP)
 }
 
-/// Accept `desk-hook <harness> [event]` or `shell-env`.
+/// Accept `desk-hook <harness> [event]` or `shell-env`. Managed Copilot hooks mark their origin.
 fn parse_argv() -> Option<Cmd> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next()?;
@@ -123,9 +173,16 @@ fn parse_argv() -> Option<Cmd> {
         Some(event) => Some(cut_id(&event.into_string().ok()?)),
         None => None,
     };
-    args.next()
-        .is_none()
-        .then_some(Cmd::DeskHook { harness, event })
+    let personal = match args.next() {
+        None => false,
+        Some(flag) if harness == "copilot-cli" && event.is_some() && flag == "--personal" => true,
+        Some(_) => return None,
+    };
+    args.next().is_none().then_some(Cmd::DeskHook {
+        harness,
+        event,
+        personal,
+    })
 }
 
 /// Cap the harness id at [`ID_CAP`] bytes on a char boundary.

@@ -204,6 +204,30 @@ struct ClineToolCall<'a> {
     error: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AntigravityFields {
+    conversation_id: Option<String>,
+    workspace_paths: Option<Vec<String>>,
+    step_idx: Option<u64>,
+    tool_call: Option<AntigravityToolCall>,
+    termination_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct AntigravityToolCall {
+    name: Option<String>,
+    args: Option<AntigravityToolArgs>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AntigravityToolArgs {
+    cwd: Option<String>,
+    command_line: Option<Value>,
+    target_file: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ClinePrompt {
     prompt: Option<Value>,
@@ -455,9 +479,16 @@ fn parse_vendor_family<'a>(
     event_name: impl FnOnce(&str) -> &str,
 ) -> Result<HookEvent, DropReason> {
     let vendor: VendorFields<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
+    let is_antigravity = harness == "antigravity";
+    let antigravity: AntigravityFields = if is_antigravity {
+        serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?
+    } else {
+        AntigravityFields::default()
+    };
     let original_name = raw
-        .hook_event_name
-        .as_deref()
+        .configured_event
+        .filter(|_| is_antigravity)
+        .or(raw.hook_event_name.as_deref())
         .or(vendor.event.as_deref())
         .or(vendor.cline_event.as_deref())
         .or(raw.configured_event)
@@ -477,6 +508,20 @@ fn parse_vendor_family<'a>(
     .and_then(|tool| serde_json::from_str::<ClineToolCall<'_>>(tool.get()).ok())
     .unwrap_or_default();
     let normalized = match (harness, original_name, vendor.status.as_deref()) {
+        ("antigravity", "Stop", _)
+            if antigravity.termination_reason.as_deref() == Some("error") =>
+        {
+            "StopFailure"
+        }
+        ("antigravity", "PostToolUse", _)
+            if raw
+                .error
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|error| !error.is_empty()) =>
+        {
+            "PostToolUseFailure"
+        }
         ("cursor", "stop" | "Stop", Some("aborted")) => "Interrupt",
         ("cursor", "stop" | "Stop", Some("error")) => "StopFailure",
         (_, "tool_result", _) if cline_tool.error.is_some() => "PostToolUseFailure",
@@ -506,8 +551,17 @@ fn parse_vendor_family<'a>(
         .session_id
         .or(vendor.session_id)
         .or(vendor.conversation_id)
+        .or(antigravity.conversation_id)
         .or(vendor.task_id);
+    let antigravity_tool = antigravity.tool_call.unwrap_or_default();
+    let antigravity_args = antigravity_tool.args.unwrap_or_default();
     raw.cwd = raw.cwd.or_else(|| {
+        if let Some(cwd) = antigravity_args.cwd.or_else(|| {
+            let [root] = antigravity.workspace_paths?.try_into().ok()?;
+            Some(root)
+        }) {
+            return Some(cwd);
+        }
         let [root] = serde_json::from_str::<[String; 1]>(vendor.workspace_roots?.get()).ok()?;
         Some(root)
     });
@@ -515,12 +569,21 @@ fn parse_vendor_family<'a>(
         .tool_name
         .or(vendor.tool_name)
         .or(cline_tool.name)
+        .or_else(|| match antigravity_tool.name.as_deref() {
+            Some("write_to_file") => Some("Write".to_owned()),
+            Some("replace_file_content" | "multi_replace_file_content") => Some("Edit".to_owned()),
+            _ => antigravity_tool.name,
+        })
         .or_else(|| match original_name {
             "beforeShellExecution" | "afterShellExecution" => Some("Bash".to_owned()),
             "afterFileEdit" | "PostFileSave" => Some("Edit".to_owned()),
             _ => None,
         });
-    raw.tool_use_id = raw.tool_use_id.or(vendor.tool_use_id).or(cline_tool.id);
+    raw.tool_use_id = raw
+        .tool_use_id
+        .or(vendor.tool_use_id)
+        .or(cline_tool.id)
+        .or_else(|| antigravity.step_idx.map(|step| format!("step-{step}")));
     raw.tool_response = raw.tool_response.or(vendor.tool_response);
     raw.exit_code = raw.exit_code.or(vendor.exit_code);
     let mut input = raw
@@ -530,7 +593,16 @@ fn parse_vendor_family<'a>(
         .and_then(vendor_tool_input)
         .unwrap_or_default();
     input.command = input.command.or(vendor.command);
+    if is_antigravity && raw.tool_name.as_deref() == Some("run_command") {
+        input.command = input.command.or(antigravity_args.command_line);
+    }
     input.file_path = input.file_path.or(vendor.file_path);
+    if is_antigravity
+        && normalized == "PostToolUse"
+        && matches!(raw.tool_name.as_deref(), Some("Write" | "Edit"))
+    {
+        input.file_path = input.file_path.or(antigravity_args.target_file);
+    }
     raw.hook_event_name = Some(normalized.to_owned());
     let mut event = project_hook(raw, input, capture, Dialect::Vendor)?;
     if cursor_diagnostic && event.error_head.is_none() {

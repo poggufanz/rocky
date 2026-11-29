@@ -16,10 +16,26 @@ import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIde
 export type FailureOrigin = "run" | "hook" | "watch" | "agent";
 
 export interface AgentStamp {
-  vendor: "claude-code" | "codex" | "generic";
+  vendor: "claude-code" | "codex" | "gemini-cli" | "cursor" | "copilot-cli" | "vscode" | "generic";
   session: string;
   agentId?: string;
   toolUseId?: string;
+}
+
+const GEMINI_LIFECYCLE_PHASES = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"] as const;
+
+export interface GeminiLifecycleRecord {
+  v: 1;
+  kind: "lifecycle";
+  id: string;
+  ts: number;
+  agent: "gemini-cli";
+  sessionId: string;
+  phase: typeof GEMINI_LIFECYCLE_PHASES[number];
+}
+
+export function isHookLifecyclePhase(value: unknown): value is GeminiLifecycleRecord["phase"] {
+  return GEMINI_LIFECYCLE_PHASES.some((phase) => phase === value);
 }
 
 export interface FailureRecord {
@@ -259,7 +275,7 @@ export interface TripleRecord {
   ts: number;
   cwd: string;
   schemaV: 1;
-  agent: "claude-code" | "codex";
+  agent: "claude-code" | "codex" | "gemini-cli";
   origin: "agent-hook";
   /** Origin platform keeps case-sensitive POSIX paths safe after reload. */
   platform?: NodeJS.Platform;
@@ -272,6 +288,10 @@ export interface TripleRecord {
     baseline?: "captured" | "unknown";
     coverageStatus?: "complete" | "truncated" | "unknown";
   };
+}
+
+export function isTripleAgent(value: unknown): value is TripleRecord["agent"] {
+  return value === "claude-code" || value === "codex" || value === "gemini-cli";
 }
 
 /** Shared durable knowledge contract: only this many file witnesses survive. */
@@ -645,7 +665,7 @@ export function boundTripleRecord(record: TripleRecord): TripleRecord {
   };
 }
 
-export type MemoryRecord = FailureRecord | FixRecord | AssociationRecord | NoteRecord | TripleRecord | BriefRunRecord | InvariantTouchRecord | RationaleRecord | AliasRecord | ExplainRecord | GuardRecord;
+export type MemoryRecord = FailureRecord | FixRecord | AssociationRecord | NoteRecord | TripleRecord | BriefRunRecord | InvariantTouchRecord | RationaleRecord | AliasRecord | ExplainRecord | GuardRecord | GeminiLifecycleRecord;
 
 /** Future-dated evidence stays readable but is inert for operational answers. */
 export function isOperationalMemoryRecord(record: Pick<MemoryRecord, "ts">, now = Date.now()): boolean {
@@ -844,7 +864,8 @@ function isStampString(value: unknown): value is string {
 function parseAgentStamp(value: unknown): AgentStamp | undefined {
   const obj = objectValue(value);
   if (!obj) return undefined;
-  if (obj.vendor !== "claude-code" && obj.vendor !== "codex" && obj.vendor !== "generic") return undefined;
+  if (obj.vendor !== "claude-code" && obj.vendor !== "codex" && obj.vendor !== "gemini-cli" && obj.vendor !== "cursor"
+    && obj.vendor !== "copilot-cli" && obj.vendor !== "vscode" && obj.vendor !== "generic") return undefined;
   if (!isStampString(obj.session)) return undefined;
   if (obj.agentId !== undefined && !isStampString(obj.agentId)) return undefined;
   if (obj.toolUseId !== undefined && !isStampString(obj.toolUseId)) return undefined;
@@ -883,6 +904,11 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
   const record = objectValue(value);
   if (!record || typeof record.id !== "string" || record.id.length === 0 || record.id.length > 512 ||
       /[\u0000-\u001f\u007f-\u009f]/u.test(record.id) || !isSafeNonNegativeInteger(record.ts)) return undefined;
+  if (record.kind === "lifecycle") {
+    const { v, agent, sessionId, phase, id, ts } = record;
+    return v === 1 && agent === "gemini-cli" && isStampString(sessionId) && isHookLifecyclePhase(phase)
+      ? { v, kind: "lifecycle", id, ts, agent, sessionId, phase } : undefined;
+  }
   if (record.kind === "alias") {
     if (record.v !== 1 ||
         typeof record.alias !== "string" || record.alias.length === 0 || record.alias.length > MAX_RECORD_ITEM_CHARS ||
@@ -1110,8 +1136,7 @@ function parseTripleRecord(record: Record<string, unknown>): TripleRecord | unde
 }
 
 function parseTripleRecordUnsafe(record: Record<string, unknown>): TripleRecord | undefined {
-  if (record.schemaV !== 1 || record.origin !== "agent-hook" ||
-      (record.agent !== "claude-code" && record.agent !== "codex")) return undefined;
+  if (record.schemaV !== 1 || record.origin !== "agent-hook" || !isTripleAgent(record.agent)) return undefined;
 
   const platform = record.platform === undefined ? undefined : record.platform;
   if (platform !== undefined && !isKnownPathPlatform(platform)) return undefined;

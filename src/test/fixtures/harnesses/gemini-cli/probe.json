@@ -1,0 +1,39 @@
+{
+  "binary": "gemini.cmd",
+  "platform": "win32",
+  "version": "0.49.0",
+  "captureStatus": "live",
+  "captureMode": "offline-model-replay",
+  "probes": [
+    {
+      "args": [
+        "--version"
+      ],
+      "exitCode": 0,
+      "stream": "stdout"
+    },
+    {
+      "args": [
+        "--help"
+      ],
+      "exitCode": 0,
+      "stream": "stdout"
+    },
+    {
+      "args": [
+        "hooks",
+        "--help"
+      ],
+      "exitCode": 0,
+      "stream": "stdout"
+    }
+  ],
+  "hookConfiguration": "User settings.json hooks and hooksConfig.enabled",
+  "fixtures": [
+    "live-hooks.jsonl"
+  ],
+  "notes": [
+    "Gemini CLI emitted the hook stdin during a headless session with local model replay.",
+    "Stdout preserves the capture command's JSON response text. Host paths and the session identifier were replaced with placeholders."
+  ]
+}

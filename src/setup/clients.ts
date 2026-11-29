@@ -74,7 +74,7 @@ export interface InspectionResult {
 
 export interface SetupClientAdapter {
   readonly id: SetupClientId;
-  inspect(registration: McpRegistration): Promise<InspectionResult>;
+  inspect(registration: McpRegistration, mode?: Exclude<SetupMode, "check">): Promise<InspectionResult>;
   configure(registration: McpRegistration, replace: boolean): Promise<SetupResult>;
   remove(registration: McpRegistration): Promise<SetupResult>;
   check(registration: McpRegistration): Promise<SetupResult>;

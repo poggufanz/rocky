@@ -1,8 +1,8 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createHarnessGeminiAdapter } from "../setup/harness-gemini-cli.js";
 import type { McpRegistration } from "../setup/clients.js";
 import type { PlatformServices } from "../setup/platform.js";
@@ -64,7 +64,8 @@ test("not-found binary writes nothing", async (t) => {
 
 test("identical settings inspect identical and leave telemetry alone", async (t) => {
   const dir = tempDir(t);
-  const settingsPath = join(dir, "settings.json");
+  const settingsPath = join(dir, ".gemini", "settings.json");
+  mkdirSync(dirname(settingsPath));
   writeFileSync(settingsPath, JSON.stringify({
     telemetry: { enabled: false },
     mcpServers: {
@@ -74,9 +75,8 @@ test("identical settings inspect identical and leave telemetry alone", async (t)
   const bin = fakeGeminiBin(dir);
   const adapter = createHarnessGeminiAdapter({
     runner: fakeRunner({ [`${bin} --version`]: { status: 0, stdout: "0.9.0" } }),
-    platform: fakePlatform(dir, { gemini: bin }),
-    home: dir,
-    settingsPath,
+    platform: { ...fakePlatform(dir, { gemini: bin }), platform: "win32", appData: join(dir, "AppData") },
+    env: {},
   });
   assert.equal((await adapter.inspect(REGISTRATION)).state, "identical");
 });

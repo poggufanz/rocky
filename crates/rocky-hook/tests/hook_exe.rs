@@ -56,6 +56,63 @@ fn spool_files(home: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[test]
+fn antigravity_responses_are_exact_and_desk_projects_native_hooks() {
+    let payload = br#"{
+        "conversationId": "antigravity-session",
+        "workspacePaths": ["/workspace"],
+        "toolCall": {"name": "write_to_file", "args": {"TargetFile": "/workspace/file.ts"}},
+        "stepIdx": 4,
+        "lastUserInput": "private-prompt",
+        "hookEventName": "PostToolUse"
+    }"#;
+    for (event, response) in [
+        ("PreToolUse", b"".as_slice()),
+        ("PostToolUse", b"{}"),
+        ("Stop", br#"{"decision":""}"#),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let args = ["desk-hook", "antigravity", event];
+        assert_eq!(
+            run(&args, payload, home.path()),
+            (0, response.to_vec(), vec![])
+        );
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let record = fs::read_to_string(&files[0]).unwrap();
+        assert!(!record.contains("private-prompt"));
+        let record: SpoolRecord = serde_json::from_str(&record).unwrap();
+        assert_eq!(record.harness, "antigravity");
+        let SpoolBody::Event { event: captured } = record.body else {
+            panic!("expected a native Antigravity event")
+        };
+        assert_eq!(captured.hook_event_name, event);
+        assert_eq!(captured.session_id, "antigravity-session");
+        assert_eq!(captured.cwd.as_deref(), Some("/workspace"));
+        if event != "Stop" {
+            assert_eq!(captured.tool_name.as_deref(), Some("Write"));
+            assert_eq!(captured.tool_use_id.as_deref(), Some("step-4"));
+        }
+        assert_eq!(
+            captured.target_path.as_deref(),
+            (event == "PostToolUse").then_some("/workspace/file.ts")
+        );
+        assert_eq!(
+            run(&args, b"{", home.path()),
+            (0, response.to_vec(), vec![])
+        );
+    }
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(
+        run(
+            &["desk-hook", "antigravity", "Stop"],
+            br#"{"conversationId":"failed","terminationReason":"error"}"#,
+            home.path(),
+        ),
+        (0, br#"{"decision":""}"#.to_vec(), vec![]),
+    );
+}
+
 fn read_record(path: &Path) -> SpoolRecord {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
@@ -71,6 +128,75 @@ fn valid_payload_writes_one_record() {
     assert!(
         matches!(rec.body, SpoolBody::Event { .. }) && rec.harness == "claude-code" && rec.v == 1
     );
+}
+
+#[test]
+fn live_gemini_hooks_round_trip_through_the_desk_spool() {
+    let fixture = include_str!("../../../src/test/fixtures/harnesses/gemini-cli/live-hooks.jsonl");
+    let expected = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd",
+    ];
+    assert_eq!(fixture.lines().count(), expected.len());
+
+    for (line, name) in fixture.lines().zip(expected) {
+        let home = tempfile::tempdir().unwrap();
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let payload = serde_json::to_vec(&row["stdin"]).unwrap();
+        assert_eq!(
+            run_with_env(
+                &["desk-hook", "gemini-cli"],
+                &payload,
+                &[("GEMINI_SETTINGS", "settings.json")],
+                home.path(),
+            ),
+            (0, vec![], vec![])
+        );
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let wire = fs::read_to_string(&files[0]).unwrap();
+        let record: SpoolRecord = serde_json::from_str(&wire).unwrap();
+        assert_eq!(record.harness, "gemini-cli");
+        assert_eq!(record.config_dir.as_deref(), Some("settings.json"));
+        let SpoolBody::Event { event } = record.body else {
+            panic!("expected a live Gemini event");
+        };
+        assert_eq!(event.hook_event_name, name);
+        assert_eq!(
+            event.session_id,
+            row["stdin"]["session_id"].as_str().unwrap()
+        );
+        if matches!(name, "PreToolUse" | "PostToolUse") {
+            assert_eq!(event.tool_name.as_deref(), Some("read_file"));
+            assert_eq!(event.target_path.as_deref(), Some("sample.txt"));
+        }
+        assert!(!wire.contains("Rocky hook fixture"));
+        assert!(!wire.contains("Read the sample."));
+    }
+}
+
+#[test]
+fn wrapped_gemini_shell_failure_records_exit_code_in_the_desk_spool() {
+    let payload = include_bytes!(
+        "../../../src/test/fixtures/harnesses/gemini-cli/wrapped-shell-failure.json"
+    );
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(
+        run(&["desk-hook", "gemini-cli"], payload, home.path()),
+        (0, vec![], vec![])
+    );
+    let files = spool_files(home.path());
+    assert_eq!(files.len(), 1);
+    let SpoolBody::Event { event } = read_record(&files[0]).body else {
+        panic!("expected a Gemini shell result");
+    };
+    assert_eq!(event.tool_name.as_deref(), Some("Bash"));
+    assert_eq!(event.exit_code, Some(2));
+    assert_eq!(event.error_head.as_deref(), Some("Error: missing entry"));
 }
 
 #[test]
@@ -137,6 +263,172 @@ fn copilot_spools_unnamed_lifecycle_events() {
         assert_eq!(hook.cwd.as_deref(), Some("/repo"));
         assert_eq!(hook.transcript_path.as_deref(), transcript);
     }
+}
+
+#[test]
+fn copilot_pre_tool_hook_records_config_dir_and_exits_zero_on_bad_input() {
+    let home = tempfile::tempdir().unwrap();
+    let args = ["desk-hook", "copilot-cli", "preToolUse"];
+    let payload =
+        br#"{"sessionId":"s","toolName":"edit","toolArgs":{"path":"src/a.ts"},"cwd":"/repo"}"#;
+    assert_eq!(
+        run_with_env(&args, payload, &[("COPILOT_HOME", "/copilot")], home.path()),
+        (0, vec![], vec![])
+    );
+    let records = spool_files(home.path());
+    let record = read_record(&records[0]);
+    assert_eq!(record.config_dir.as_deref(), Some("/copilot"));
+    let hook = event(record);
+    assert_eq!(hook.hook_event_name, "PreToolUse");
+    assert_eq!(hook.session_id, "s");
+    assert_eq!(hook.target_path.as_deref(), Some("src/a.ts"));
+    assert_eq!(
+        run(&args, b"invalid JSON", home.path()),
+        (0, vec![], vec![])
+    );
+}
+
+#[test]
+fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
+    let home = tempfile::tempdir().unwrap();
+    let repo_a = home.path().join("repo-a");
+    let repo_b = home.path().join("repo-b");
+    let nested = repo_b.join("src");
+    let hooks = repo_b.join(".github").join("hooks");
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&hooks).unwrap();
+    let config_path = hooks.join("rocky.json");
+    let mut config = serde_json::json!({
+        "version": 1,
+        "hooks": { "PreToolUse": { "hooks": [{ "command": "\"rocky-hook\" desk-hook vscode PreToolUse" }] } },
+    });
+    fs::write(&config_path, config.to_string()).unwrap();
+    let personal = ["desk-hook", "copilot-cli", "preToolUse", "--personal"];
+    let payload = |cwd: &Path, session: &str, tool: &str| {
+        serde_json::to_vec(&serde_json::json!({"cwd": cwd, "sessionId":session, "toolName":tool}))
+            .unwrap()
+    };
+    let allowed = (0, b"{\"permissionDecision\":\"allow\"}\n".to_vec(), vec![]);
+    assert_eq!(
+        run(&personal, &payload(&repo_a, "repo-a", "view"), home.path()),
+        allowed
+    );
+    let input = payload(&nested, "repo-b", "view");
+    assert_eq!(run(&personal, &input, home.path()), allowed);
+    assert_eq!(
+        run(&["desk-hook", "vscode", "PreToolUse"], &input, home.path()),
+        (0, vec![], vec![])
+    );
+    let sessions = || {
+        let mut sessions = spool_files(home.path())
+            .iter()
+            .map(|path| {
+                let record = read_record(path);
+                (record.harness.clone(), event(record).session_id)
+            })
+            .collect::<Vec<_>>();
+        sessions.sort();
+        sessions
+    };
+    assert_eq!(
+        sessions(),
+        [
+            ("copilot-cli".into(), "repo-a".into()),
+            ("vscode".into(), "repo-b".into())
+        ]
+    );
+    let listener = serde_json::json!({
+        "version": 1,
+        "hooks": { "PreToolUse": [{ "hooks": [{ "command": "\nrocky  hook\tlisten-event  vscode  --surface local\r\n" }] }] },
+    });
+    fs::write(&config_path, listener.to_string()).unwrap();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-listener", "view"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), 2);
+    fs::write(&config_path, format!("// Commented JSON\n{listener}")).unwrap();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-commented", "view"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), 3);
+    config["disableAllHooks"] = true.into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-disabled", "view"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(
+        sessions(),
+        [
+            ("copilot-cli".into(), "repo-a".into()),
+            ("copilot-cli".into(), "repo-b-commented".into()),
+            ("copilot-cli".into(), "repo-b-disabled".into()),
+            ("vscode".into(), "repo-b".into())
+        ]
+    );
+    config["disableAllHooks"] = false.into();
+    config["hooks"]["PreToolUse"]["matcher"] = "edit".into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    let before = sessions().len();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-edit", "edit"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), before);
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-bash", "bash"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), before + 1);
+    assert!(sessions().contains(&("copilot-cli".into(), "repo-b-bash".into())));
+    config["hooks"]["PreToolUse"]["matcher"] = "edit|bash".into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-covered", "bash"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), before + 1);
+
+    config["hooks"]["agentStop"] =
+        serde_json::json!([{ "command": "rocky-hook desk-hook vscode agentStop" }]);
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert_eq!(
+        run(
+            &["desk-hook", "copilot-cli", "agentStop", "--personal"],
+            &payload(&nested, "repo-b-stop", "view"),
+            home.path()
+        ),
+        (0, vec![], vec![])
+    );
+    assert_eq!(sessions().len(), before + 1);
 }
 
 #[test]
@@ -364,7 +656,7 @@ fn shell_env_map(rec: SpoolRecord) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn shell_env_writes_one_record_with_only_the_five_names() {
+fn shell_env_writes_one_record_with_only_allowlisted_names() {
     let home = tempfile::tempdir().unwrap();
     let (code, out, err) = run_with_env(
         &["shell-env"],
@@ -372,6 +664,7 @@ fn shell_env_writes_one_record_with_only_the_five_names() {
         &[
             ("CLAUDE_CONFIG_DIR", "/a"),
             ("CODEX_HOME", "/b"),
+            ("CURSOR_HOME", "/cursor"),
             ("PATH", "/usr/bin"),
             ("SECRET_TOKEN", "x"),
         ],
@@ -388,8 +681,41 @@ fn shell_env_writes_one_record_with_only_the_five_names() {
         BTreeMap::from([
             ("CLAUDE_CONFIG_DIR".to_owned(), "/a".to_owned()),
             ("CODEX_HOME".to_owned(), "/b".to_owned()),
+            ("CURSOR_HOME".to_owned(), "/cursor".to_owned()),
         ])
     );
+}
+
+#[test]
+fn cursor_prompt_and_pre_tool_continue_even_if_the_payload_is_invalid() {
+    for (args, payload) in [
+        (
+            &["desk-hook", "cursor"][..],
+            &br#"{"hook_event_name":"beforeSubmitPrompt","conversation_id":"session"}"#[..],
+        ),
+        (
+            &["desk-hook", "cursor", "beforeSubmitPrompt"][..],
+            &b"invalid"[..],
+        ),
+        (&["desk-hook", "cursor", "preToolUse"][..], &b"invalid"[..]),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let (code, out, err) =
+            run_with_env(args, payload, &[("CURSOR_HOME", "/cursor")], home.path());
+        assert_eq!(code, 0);
+        assert_eq!(out, b"{\"continue\":true}\n");
+        assert!(err.is_empty());
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let record = read_record(&files[0]);
+        assert_eq!(record.config_dir.as_deref(), Some("/cursor"));
+        if let SpoolBody::Event { event } = record.body {
+            assert_eq!(event.hook_event_name, "UserPromptSubmit");
+            assert_eq!(event.session_id, "session");
+        } else {
+            assert_eq!(payload, b"invalid");
+        }
+    }
 }
 
 #[test]

@@ -15,6 +15,7 @@ export interface JsonHookDecoderOptions {
   fields?: Partial<JsonHookFields>;
   eventNames?: Readonly<Record<string, string>>;
   shellTools?: Iterable<string>;
+  shellEvents?: readonly string[];
   readAgent?: (record: Fields, now: number) => ReturnType<ReadAgent>;
   readOutcome?: (
     record: Fields, eventName: "PostToolUse" | "PostToolUseFailure", shellTool: boolean, readAgent: ReadAgent,
@@ -38,7 +39,8 @@ export function createJsonHookDecoder(defaults: JsonHookFields, options: JsonHoo
         ? eventNames[nativeEvent] : nativeEvent;
       const listening = readListeningFields(record, sessionId);
       const toolName = textField(record, 256, ...fields.tool);
-      const shellTool = toolName !== undefined && shellTools.has(toolName);
+      const shellTool = (toolName !== undefined && shellTools.has(toolName))
+        || (nativeEvent !== undefined && options.shellEvents?.includes(nativeEvent) === true);
       const agent = () => readAgent?.(record, now);
       return {
         harnessId: id, eventName, sessionId, shellTool, listening,

@@ -9,7 +9,7 @@
 import { captureRationales } from "../agent/logs/capture.js";
 import { rationaleSourceLabel } from "./dictionary.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
-import { cwdIdentityKey, loadMemoryChecked, sameCwd, type AliasRecord, type MemoryRecord } from "../core/memory-read.js";
+import { cwdIdentityKey, loadMemoryChecked, sameCwd, type MemoryRecord } from "../core/memory-read.js";
 import { truncateUtf8 } from "../mcp/privacy.js";
 import { ago, detail, elapsed, heading, say } from "../ui/rocky.js";
 import { CliUsageError, reportCliUsage } from "./cli-args.js";
@@ -29,11 +29,10 @@ export interface SessionGroup {
 const USAGE = "rocky sessions [--limit <n>] | rocky sessions <index>";
 const DEFAULT_LIMIT = 10;
 
-/** Only `AliasRecord` carries no `cwd` — nothing to group it into a session by. */
-type CwdRecord = Exclude<MemoryRecord, AliasRecord>;
+type CwdRecord = Extract<MemoryRecord, { cwd: string }>;
 
 function hasCwd(record: MemoryRecord): record is CwdRecord {
-  return record.kind !== "alias";
+  return "cwd" in record;
 }
 
 function countKind(counts: SessionGroup["counts"], kind: CwdRecord["kind"]): void {

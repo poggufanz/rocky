@@ -107,6 +107,8 @@ pub struct IngestOutput {
     pub config_locations: Vec<(String, String)>,
     pub prompts: Vec<PromptIn>,
     pub events: Vec<(HookEvent, u64)>,
+    /// Indices of start and stop events from harnesses that open turns on the first tool.
+    pub tool_started_turn_events: HashSet<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -148,6 +150,7 @@ impl Ingestor {
         let mut config_locations = Vec::new();
         let mut prompts = Vec::new();
         let mut events = Vec::new();
+        let mut tool_started_turn_events = HashSet::new();
         for path in json_files(spool) {
             if self.applied.contains(&path) {
                 // Applied earlier, history line already written; only re-try
@@ -219,6 +222,14 @@ impl Ingestor {
                                 }
                             } else {
                                 self.health.late_events += 1;
+                            }
+                            if rec.harness == "antigravity"
+                                && matches!(
+                                    ev.hook_event_name.as_str(),
+                                    "PreToolUse" | "Stop" | "StopFailure"
+                                )
+                            {
+                                tool_started_turn_events.insert(events.len());
                             }
                             events.push((
                                 HookEvent {
@@ -304,6 +315,7 @@ impl Ingestor {
             config_locations,
             prompts,
             events,
+            tool_started_turn_events,
         }
     }
 

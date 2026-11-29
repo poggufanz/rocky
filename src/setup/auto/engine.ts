@@ -8,7 +8,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, un
 import { dirname, join } from "node:path";
 import type { McpRegistration } from "../clients.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
-import { AUTO_MCP_HARNESSES, detectHarnesses, type DetectEnv } from "./detect.js";
+import { getHarnessDefinition } from "../harness-registry.js";
+import { AUTO_MCP_HARNESSES, detectHarnesses, hasAntigravityProfile, type DetectEnv } from "./detect.js";
 import {
   AUTO_HOOK_ADAPTERS,
   type AutoHookAdapter,
@@ -41,6 +42,7 @@ import {
   type ConsentRecord,
   type ConsentState,
   type ExpectedFile,
+  type ExpectedRecord,
   type McpHarnessId,
 } from "./state.js";
 import type { AutoTargetReport } from "./types.js";
@@ -79,38 +81,58 @@ function locationsOf(record: ConsentRecord | undefined, harness: McpHarnessId): 
 }
 
 /**
- * A default MCP target whose config folder does not exist yet belongs to a
- * harness that was installed but never run. Rocky never creates that folder,
- * so the target is left out until the folder appears and the hourly detection
- * picks it up, instead of showing a refusal for something nothing went wrong in.
+ * Leave out default MCP targets for uninitialized installs until their folders
+ * appear. An initialized Antigravity CLI or IDE can use a separate profile
+ * folder, so keep its missing MCP target visible in setup reports.
  */
 function readyMcpTargets(harness: McpHarnessId, d: DetectEnv, locations: readonly string[]) {
   // Codex MCP registration edits config.toml, which Desk auto-setup keeps read-only.
   if (harness === "codex") return [];
-  return mcpTargets(harness, d, locations)
-    .filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
+  const targets = mcpTargets(harness, d, locations);
+  if (harness === "antigravity" && hasAntigravityProfile(d)) return targets;
+  return targets.filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
 }
 
-function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
-  const off = record?.harness_off ?? [];
-  const harnesses = detectHarnesses(ctx.detect)
-    .map((harness) => harness.id)
-    .filter((harness) => !off.includes(harness));
+export function harnessAllowsNewTargets(harness: McpHarnessId, record: ConsentRecord | undefined): boolean {
+  return !record?.harness_off.includes(harness) && (getHarnessDefinition(harness).matrix.rockyStatus === "verified"
+    || record?.harness_on?.includes(harness) === true);
+}
+
+function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): Scope {
+  const harnesses: McpHarnessId[] = [];
+  const mcp: McpTarget[] = [];
+  const entrySnippet = JSON.stringify(ctx.registration.args[0]);
+  for (const { id } of detectHarnesses(ctx.detect)) {
+    const enabled = harnessAllowsNewTargets(id, record);
+    if (record?.harness_off.includes(id) || (!enabled && record?.state !== "approved")) continue;
+    const targets = readyMcpTargets(id, ctx.detect, locationsOf(record, id)).filter((target) => {
+      if (enabled && !target.existingOnly) return true;
+      // The Rocky entrypoint identifies the registration independently of the Node launcher.
+      if (entrySnippet !== undefined && expected.files.some((file) =>
+        file.path === target.path && file.snippets.includes(entrySnippet))) return true;
+      const { state } = inspectMcp(target, ctx.registration, expected.history[target.path] ?? []);
+      return state === "ok" || state === "stale";
+    });
+    if (enabled || targets.length > 0) harnesses.push(id);
+    mcp.push(...targets);
+  }
   return {
     harnesses,
     hooks: AUTO_HOOK_ADAPTERS.map(({ harness, plan }) => ({
       harness,
-      plan: plan(ctx, harnesses.includes(harness) ? locationsOf(record, harness) : undefined),
+      plan: plan(ctx, harnesses.includes(harness) && harnessAllowsNewTargets(harness, record)
+        ? locationsOf(record, harness) : undefined),
     })),
-    mcp: harnesses.flatMap((harness) => readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))),
+    mcp,
     shell: record === undefined || record.shell_hook,
   };
 }
 
 /** Read-only plan over every in-scope target; writes nothing. */
 export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined): AutoTargetReport[] {
-  const scope = scopeOf(ctx, record);
-  const { history } = readExpected(ctx.rockyHome);
+  const expected = readExpected(ctx.rockyHome);
+  const scope = scopeOf(ctx, record, expected);
+  const { history } = expected;
   const reports: AutoTargetReport[] = [];
   for (const harness of scope.harnesses) {
     const hook = scope.hooks.find((hook) => hook.harness === harness);
@@ -153,12 +175,12 @@ function readText(path: string): string | undefined {
 }
 
 /**
- * Keeps only snippets actually present in the file now, and turns a target
- * whose own bytes are incomplete into an error instead of a false success.
+ * Verify updated expectations and retain the last known snippets for failed targets.
  */
 function expectedFilesAfterWrite(
   candidates: readonly ExpectedCandidate[],
   reports: AutoTargetReport[],
+  previous: readonly ExpectedFile[] = [],
 ): ExpectedFile[] {
   const merged = new Map<string, ExpectedCandidate>();
   for (const candidate of candidates) {
@@ -169,7 +191,7 @@ function expectedFilesAfterWrite(
     }
     merged.set(candidate.path, entry);
   }
-  const files: ExpectedFile[] = [];
+  const files = new Map<string, ExpectedFile>();
   for (const { path, snippets, verification } of merged.values()) {
     const bytes = verification === undefined ? readText(path) : verification.readBytes();
     const present = bytes === undefined
@@ -187,9 +209,15 @@ function expectedFilesAfterWrite(
           : "expected bytes not found after write";
       }
     }
-    if (present.length > 0) files.push({ path, snippets: present });
+    if (present.length > 0) files.set(path, { path, snippets: present });
   }
-  return files;
+  const failedPaths = new Set(reports.filter(({ state }) => state === "error").map(({ path }) => path));
+  for (const { path, snippets } of previous) {
+    if (!failedPaths.has(path)) continue;
+    const verified = files.get(path)?.snippets ?? [];
+    files.set(path, { path, snippets: [...new Set([...snippets, ...verified])] });
+  }
+  return [...files.values()];
 }
 
 /** Apply every in-scope target, then publish the bytes a daemon will check. */
@@ -200,7 +228,7 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
   }
   const run: HookApplyState = { expected: readExpected(ctx.rockyHome), reports: [], candidates: [] };
   const { reports, candidates } = run;
-  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs });
+  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs }, run.expected);
   const hooks = scope.hooks.map(({ harness, plan }) => ({
     harness,
     ...plan.prepareApply(run, locationsOf(record, harness)),
@@ -216,8 +244,8 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
       if (outcome.wroteKey !== undefined) {
         run.expected = withHistory(run.expected, target.path, outcome.wroteKey);
       }
-      // A legacy claude.json is only ever cleared, never kept; no bytes there are expected.
-      if (target.legacy !== true) {
+      // A failed registration must not interfere with verification of a successful hook in the same file.
+      if (target.legacy !== true && (outcome.report.state === "ok" || outcome.report.state === "written")) {
         candidates.push({ path: target.path, snippets: mcpSnippets(target, ctx.registration) });
       }
     }
@@ -227,7 +255,9 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
     candidates.push(...shellSnippets(ctx.shell));
   }
   for (const hook of hooks) hook.finish?.();
-  writeExpected(ctx.rockyHome, { ...run.expected, files: expectedFilesAfterWrite(candidates, reports) });
+  writeExpected(ctx.rockyHome, {
+    ...run.expected, files: expectedFilesAfterWrite(candidates, reports, run.expected.files),
+  });
   return reports;
 }
 

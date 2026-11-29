@@ -134,6 +134,11 @@ fn json_string(raw: &RawValue) -> Option<String> {
 }
 
 fn vendor_text_outcome(text: &str) -> (Option<i32>, &str) {
+    let text = text
+        .strip_prefix("<untrusted_context>\n")
+        .or_else(|| text.strip_prefix("<untrusted_context>\r\n"))
+        .and_then(|inner| inner.strip_suffix("\n</untrusted_context>"))
+        .map_or(text, |inner| inner.strip_suffix('\r').unwrap_or(inner));
     let prefix = scan_prefix(text);
     let Some(output) = prefix.strip_prefix("Output: ") else {
         let code = prefix

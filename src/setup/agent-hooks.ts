@@ -183,6 +183,21 @@ export function quotePath(value: string): string {
     : quotePosixPath(value);
 }
 
+/** Gemini expands these placeholders before invoking Bash or PowerShell. */
+export function quoteGeminiHookPath(value: string): string {
+  const path = requireSafeAbsolutePath(value, "Gemini hook");
+  if (/\$(?:GEMINI_(?:PROJECT_DIR|CWD|PLANS_DIR|SESSION_ID)|CLAUDE_PROJECT_DIR)/u.test(path)) {
+    throw new Error("Gemini hook path contains a vendor placeholder");
+  }
+  return quotePowerShellOrPosixPath(path);
+}
+
+export function quotePowerShellOrPosixPath(path: string): string {
+  return win32.isAbsolute(path) && !posix.isAbsolute(path)
+    ? `'${path.replace(/['\u2018-\u201b]/gu, "$&$&")}'`
+    : quotePath(path);
+}
+
 function quoteLegacyPosixPath(value: string): string {
   return `"${value
     .replaceAll("\\", "\\\\")
@@ -198,7 +213,7 @@ function defaultEntryPath(): string {
 
 /** Build one absolute, safely quoted Rocky hook command. */
 export function rockyHookCommand(
-  adapter: "claude-code" | "codex",
+  adapter: "claude-code" | "codex" | "antigravity",
   execPath = process.execPath,
   scriptPath = defaultEntryPath(),
 ): string {
@@ -370,10 +385,9 @@ function hasRockyCheckoutManifest(script: string): boolean {
   }
 }
 
-/** Verify Rocky's package identity before Desk retires a Codex CLI hook. */
-export function isRetirableCodexCliHookCommand(command: string): boolean {
+/** Verify the Node launcher and Rocky package identity before changing a CLI hook. */
+export function isRockyCliHookEntry(executable: string, script: string): boolean {
   try {
-    const { executable, script } = parseCodexHookCommand(command);
     const node = isWindowsCommandPath(executable)
       ? win32.basename(executable).toLowerCase()
       : posix.basename(executable);
@@ -386,6 +400,15 @@ export function isRetirableCodexCliHookCommand(command: string): boolean {
     if (dist !== "dist" || entry !== "index.js") return false;
     if (parts.at(-5) === "node_modules" && parts.slice(-4, -2).join("/") === PACKAGE_NAME) return true;
     return hasRockyCheckoutManifest(script);
+  } catch {
+    return false;
+  }
+}
+
+export function isRetirableCodexCliHookCommand(command: string): boolean {
+  try {
+    const { executable, script } = parseCodexHookCommand(command);
+    return isRockyCliHookEntry(executable, script);
   } catch {
     return false;
   }

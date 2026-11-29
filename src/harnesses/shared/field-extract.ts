@@ -3,6 +3,7 @@ import type { ListeningHookFields } from "../types.js";
 export type Fields = Record<string, unknown>;
 
 const MAX_TRANSCRIPT_LINE_LENGTH = 2 * 1024 * 1024;
+export const LISTEN_INGRESS_MAX_BYTES = 64 * 1024;
 export const MAX_PENDING_TOOLS = 1024;
 
 export function asFields(value: unknown): Fields | undefined {

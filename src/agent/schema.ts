@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { canonicalPath } from "../core/memory-read.js";
+import { isSafeSessionId } from "../core/agent-session.js";
+import { canonicalPath, isHookLifecyclePhase, isTripleAgent, type GeminiLifecycleRecord, type TripleRecord } from "../core/memory-read.js";
 
-export type AgentName = "claude-code" | "codex";
+export type AgentName = TripleRecord["agent"];
 
 /** Evidence source for a remembered file change. */
 export type FileProvenance = "tool-observed" | "git-diff-inferred" | "unknown";
@@ -65,14 +66,14 @@ export interface RationaleEvent {
   text: string;
 }
 
-export type AgentEvent = IntentEvent | MechanismEvent | RationaleEvent;
+// Legacy Gemini rows lack the ID used to retry a direct memory write.
+export type AgentEvent = IntentEvent | MechanismEvent | RationaleEvent | (Omit<GeminiLifecycleRecord, "id"> & { id?: string });
 
 export const MAX_INTENT_CHARS = 2000;
 export const MAX_RATIONALE_CHARS = 2000;
 export const MAX_EXCERPT_CHARS = 400;
 
 const MAX_BATCH_KEY_CHARS = 120;
-const AGENTS: ReadonlySet<string> = new Set(["claude-code", "codex"]);
 const FILENAME_SAFE = /^[A-Za-z0-9_-]+$/;
 
 function str(value: unknown, cap: number): string | undefined {
@@ -110,12 +111,18 @@ export function parseAgentEvent(value: unknown): AgentEvent | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const record = value as Record<string, unknown>;
   if (record.v !== 1) return undefined;
-  if (typeof record.agent !== "string" || !AGENTS.has(record.agent)) return undefined;
+  if (!isTripleAgent(record.agent)) return undefined;
   if (typeof record.ts !== "number" || !Number.isSafeInteger(record.ts) || record.ts < 0) return undefined;
-  const agent = record.agent as AgentName;
+  const agent = record.agent;
   const ts = record.ts;
 
   switch (record.kind) {
+    case "lifecycle": {
+      const { phase, sessionId, id } = record;
+      if (id !== undefined && (typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(id))) return undefined;
+      return agent === "gemini-cli" && isHookLifecyclePhase(phase) && isSafeSessionId(sessionId)
+        ? { v: 1, agent, kind: "lifecycle", ts, phase, sessionId, ...(id === undefined ? {} : { id }) } : undefined;
+    }
     case "intent": {
       const text = str(record.text, MAX_INTENT_CHARS);
       if (!text) return undefined;

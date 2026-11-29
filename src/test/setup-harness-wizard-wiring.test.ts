@@ -155,12 +155,14 @@ test("picker lists only given ids and every pick is MCP with no feature phase", 
   input.emit("data", Buffer.from("\r"));
   const result = await pending;
   assert.deepEqual(result, { cancelled: false, selections: [{ id: "codex", mcp: true, listening: false }] });
-  assert.doesNotMatch(text, /antigravity|cursor|devin|omp|dsh|vscode/);
+  assert.match(text, /\[ \] cursor/);
+  assert.match(text, /\[ \] antigravity/);
+  assert.doesNotMatch(text, /devin|omp|dsh|vscode/);
   assert.doesNotMatch(text, /Features for/);
 });
 
 test("MCP picker ids are exactly the hosts with MCP adapters", () => {
-  assert.deepEqual([...MCP_HARNESS_IDS], ["claude-code", "codex", "opencode", "gemini-cli", "copilot-cli"]);
+  assert.deepEqual([...MCP_HARNESS_IDS], ["claude-code", "codex", "opencode", "gemini-cli", "copilot-cli", "cursor", "antigravity"]);
 });
 
 test("menu keeps plain append output when the stream is not a TTY", async () => {

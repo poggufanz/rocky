@@ -6,6 +6,7 @@ import { resolveRockyPaths } from "../core/state-paths.js";
 import { TOOL_RESULT_STDIN_CAP_BYTES } from "../core/tool-result.js";
 import { loadHarnessDecoder } from "../harnesses/index.js";
 import { projectToToolResult, renderSyncResponse } from "../harnesses/projections/to-tool-result.js";
+import type { DecodedHookInput, HarnessDecoder } from "../harnesses/types.js";
 
 export { TOOL_RESULT_STDIN_CAP_BYTES };
 
@@ -53,19 +54,26 @@ function appendSkipRow(
 }
 
 /**
- * Private Claude Code PostToolUse / PostToolUseFailure hook handler.
- * Records unwrapped Bash/PowerShell failures as agent-origin failures, links
+ * Private tool completion hook handler.
+ * Records unwrapped shell failures as agent-origin failures, links
  * fixes on pass when a pending marker exists, and returns a prior-attempts
  * additionalContext payload when eligible and delivered. Fail-open and never throws.
  */
-export async function toolResultHook(stdin: Uint8Array, startedAt?: number): Promise<string> {
-  const started = startedAt ?? performance.now();
+export async function toolResultHook(stdin: Uint8Array, startedAt = performance.now()): Promise<string> {
   try {
     if (stdin.byteLength > TOOL_RESULT_STDIN_CAP_BYTES) return EMPTY_RESPONSE;
     const payload: unknown = JSON.parse(DECODER.decode(stdin));
     const decoder = await loadHarnessDecoder("claude-code");
     const decoded = decoder?.decodeHook(payload);
     if (decoder === undefined || decoded === undefined) return EMPTY_RESPONSE;
+    return await handleToolResult(decoder, decoded, startedAt);
+  } catch {
+    return EMPTY_RESPONSE;
+  }
+}
+
+export async function handleToolResult(decoder: HarnessDecoder, decoded: DecodedHookInput, started: number): Promise<string> {
+  try {
     const event = projectToToolResult(decoded);
     if (event === undefined) return EMPTY_RESPONSE;
 
@@ -81,15 +89,16 @@ export async function toolResultHook(stdin: Uint8Array, startedAt?: number): Pro
     }
 
     if (event.kind === "skip") {
-      if (process.env.ROCKY_ATTEMPT_ADVISORY === "off") return EMPTY_RESPONSE;
+      if (decoder.renderSyncResponse === undefined || process.env.ROCKY_ATTEMPT_ADVISORY === "off") return EMPTY_RESPONSE;
       if (decoded.eventName !== "PostToolUseFailure") return EMPTY_RESPONSE;
+      const cwd = decoded.outcome?.cwd;
+      if (cwd === undefined) return EMPTY_RESPONSE;
       const stateMod = await import("../core/attempt-note-state.js");
       if (stateMod.noteAdvisoryEnabled(process.env)) {
         appendSkipRow(stateMod, resolveRockyPaths().home, {
           ts: Date.now(),
           session: decoded.sessionId ?? null,
-          // The shell projection validated this field before returning a skip.
-          cwd: (payload as { cwd: string }).cwd,
+          cwd,
           latencyMs: elapsedMs(started),
           reason: event.reason,
         });
@@ -99,7 +108,7 @@ export async function toolResultHook(stdin: Uint8Array, startedAt?: number): Pro
 
     const home = resolveRockyPaths().home;
     const now = Date.now();
-    const advisoryAllowed = process.env.ROCKY_ATTEMPT_ADVISORY !== "off";
+    const advisoryAllowed = decoder.renderSyncResponse !== undefined && process.env.ROCKY_ATTEMPT_ADVISORY !== "off";
     const { recordAgentFailure } = await import("../core/memory.js");
     let stateMod: AttemptNoteStateModule | undefined;
     if (advisoryAllowed) {

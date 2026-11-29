@@ -14,12 +14,14 @@ use super::node::{AutoResult, RepoVerdict, RunError};
 use super::{Effect, Guard, Job};
 
 /// Harness ids the `setup` and discovery paths accept. Matches the Node MCP harness list.
-const HARNESS_IDS: [&str; 5] = [
+const HARNESS_IDS: [&str; 7] = [
     "claude-code",
     "codex",
     "opencode",
     "gemini-cli",
     "copilot-cli",
+    "cursor",
+    "antigravity",
 ];
 
 /// Whether `harness` is one of the ids Node's `setup --auto` accepts.

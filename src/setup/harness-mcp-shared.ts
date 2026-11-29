@@ -4,7 +4,7 @@
  * backup, and verify-with-honesty. No host-specific paths in this module.
  */
 import { realpathSync } from "node:fs";
-import type { InspectionResult, McpRegistration, SetupClientAdapter } from "./clients.js";
+import type { InspectionResult, McpRegistration, SetupClientAdapter, SetupResult } from "./clients.js";
 import type { HarnessId, DetectionStatus } from "./harness-registry.js";
 import type { ProcessRunner } from "./process.js";
 import type { PlatformServices } from "./platform.js";
@@ -45,6 +45,7 @@ export async function resolveCanonicalExecutable(options: {
   runner: ProcessRunner;
   platform: PlatformServices;
   names: readonly string[];
+  acceptPath?: (name: string, realPath: string) => boolean;
   versionArgs: readonly string[];
   timeoutMs: number;
 }): Promise<{ executable?: CanonicalExecutable; detail: string }> {
@@ -57,7 +58,7 @@ export async function resolveCanonicalExecutable(options: {
     } catch {
       continue;
     }
-    if (!executableIsPlausible(realPath, options.names)) continue;
+    if (!executableIsPlausible(realPath, options.names) || options.acceptPath?.(name, realPath) === false) continue;
     let version = "unknown";
     try {
       const probed = await options.runner.run(candidate, options.versionArgs, {
@@ -111,7 +112,9 @@ interface JsonMcpAdapterConfig {
   id: HarnessId;
   label: string;
   executableNames: readonly string[];
+  acceptExecutablePath?: (name: string, realPath: string) => boolean;
   target: string | { inspectDetail: string; mutationDetail: string };
+  alternateTargets?: readonly string[];
   configNoun?: "settings";
   containerKey: string;
   containerLabel?: string;
@@ -129,13 +132,13 @@ export function createJsonMcpAdapter(
   const ownership = { mode: "exact" } as const;
   const missing = `${label} CLI is not installed`;
   const conflict = `${label} already has a different rocky registration`;
-  const unreadable = `${label} ${config.configNoun === "settings" ? "settings are" : "config is"} unreadable: ${target}`;
 
   async function executablePath(): Promise<string | undefined> {
     const { executable } = await resolveCanonicalExecutable({
       runner: deps.runner,
       platform: deps.platform,
       names: config.executableNames,
+      acceptPath: config.acceptExecutablePath,
       versionArgs: ["--version"],
       timeoutMs: 5_000,
     });
@@ -146,12 +149,15 @@ export function createJsonMcpAdapter(
     return fromEntry === undefined ? readStdioRegistration(entry, allowLegacyEnvArray) : fromEntry(entry);
   }
 
-  function inspectConfig(read: JsonReadResult, registration: McpRegistration): InspectionResult {
+  function inspectConfig(path: string, read: JsonReadResult, registration: McpRegistration): InspectionResult {
     if (read.status === "missing") return { state: "absent" };
-    if (read.status === "invalid") return { state: "unreadable", detail: unreadable };
+    if (read.status === "invalid") {
+      const noun = config.configNoun === "settings" ? "settings are" : "config is";
+      return { state: "unreadable", detail: `${label} ${noun} unreadable: ${path}` };
+    }
     const container = read.value[containerKey];
     if (container !== undefined && (typeof container !== "object" || container === null || Array.isArray(container))) {
-      return { state: "unreadable", detail: `${label} ${config.containerLabel ?? containerKey} is not an object: ${target}` };
+      return { state: "unreadable", detail: `${label} ${config.containerLabel ?? containerKey} is not an object: ${path}` };
     }
     const entry = (container as Record<string, unknown> | undefined)?.rocky;
     if (entry === undefined) return { state: "absent" };
@@ -162,19 +168,45 @@ export function createJsonMcpAdapter(
     return { state: "conflict", detail: conflict };
   }
 
+  function inspectTargets(primary: string, registration: McpRegistration): InspectionResult {
+    const inspections = [primary, ...(config.alternateTargets ?? [])]
+      .map((path) => inspectConfig(path, readJsoncObject(path), registration));
+    return inspections.find(({ state }) => state !== "absent") ?? { state: "absent" };
+  }
+
+  function removeAt(path: string, registration: McpRegistration): SetupResult {
+    const prior = readJsoncObject(path);
+    const inspection = inspectConfig(path, prior, registration);
+    if (prior.status === "invalid") return { client, status: "failed", detail: inspection.detail };
+    if (inspection.state === "unreadable") {
+      if (config.throwOnMalformedContainerRemoval) throw new Error(inspection.detail);
+      return { client, status: "failed", detail: inspection.detail };
+    }
+    if (inspection.state === "absent") return { client, status: "not-configured" };
+    const stored = storedEntry((prior.value[containerKey] as Record<string, unknown>).rocky, false);
+    if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
+      return { client, status: "failed", detail: "refusing to remove a rocky entry not owned by Rocky" };
+    }
+    const written = writeRockyMcpEntry(path, containerKey, undefined, prior, true);
+    return written.status === "written"
+      ? { client, status: "removed" }
+      : { client, status: "failed", detail: `${label} removal stopped before mutation (${written.status}); target unchanged` };
+  }
+
   return {
     id: client,
-    async inspect(registration) {
+    async inspect(registration, mode) {
       if (await executablePath() === undefined) return { state: "blocked", detail: missing };
       if (typeof target !== "string") return { state: "unreadable", detail: target.inspectDetail };
-      return inspectConfig(readJsoncObject(target), registration);
+      return mode === "configure" ? inspectConfig(target, readJsoncObject(target), registration)
+        : inspectTargets(target, registration);
     },
     async configure(registration, replace) {
       const exe = await executablePath();
       if (exe === undefined) return { client, status: "skipped", detail: missing };
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
       const prior = readJsoncObject(target);
-      const inspection = inspectConfig(prior, registration);
+      const inspection = inspectConfig(target, prior, registration);
       if (prior.status === "invalid" || inspection.state === "unreadable") {
         return { client, status: "failed", detail: inspection.detail };
       }
@@ -203,27 +235,14 @@ export function createJsonMcpAdapter(
     async remove(registration) {
       if (await executablePath() === undefined) return { client, status: "skipped", detail: missing };
       if (typeof target !== "string") return { client, status: "failed", detail: target.mutationDetail };
-      const prior = readJsoncObject(target);
-      const inspection = inspectConfig(prior, registration);
-      if (prior.status === "invalid") return { client, status: "failed", detail: inspection.detail };
-      if (inspection.state === "unreadable") {
-        if (config.throwOnMalformedContainerRemoval) throw new Error(inspection.detail);
-        return { client, status: "failed", detail: inspection.detail };
-      }
-      if (inspection.state === "absent") return { client, status: "not-configured" };
-      const stored = storedEntry((prior.value[containerKey] as Record<string, unknown>).rocky, false);
-      if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
-        return { client, status: "failed", detail: "refusing to remove a rocky entry not owned by Rocky" };
-      }
-      const written = writeRockyMcpEntry(target, containerKey, undefined, prior, true);
-      return written.status === "written"
-        ? { client, status: "removed" }
-        : { client, status: "failed", detail: `${label} removal stopped before mutation (${written.status}); target unchanged` };
+      const results = [target, ...(config.alternateTargets ?? [])].map((path) => removeAt(path, registration));
+      return results.find(({ status }) => status === "failed") ?? results.find(({ status }) => status === "removed")
+        ?? { client, status: "not-configured" };
     },
     async check(registration) {
       if (await executablePath() === undefined) return { client, status: "skipped", detail: missing };
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
-      const inspection = inspectConfig(readJsoncObject(target), registration);
+      const inspection = inspectTargets(target, registration);
       if (inspection.state === "identical") return { client, status: "healthy", healthRegistration: registration };
       if (inspection.state === "absent") return { client, status: "not-configured" };
       return { client, status: "failed", detail: inspection.detail };
