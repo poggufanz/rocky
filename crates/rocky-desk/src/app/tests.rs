@@ -514,6 +514,30 @@ fn atlas_step_by_moves_inside_the_turn() {
 }
 
 #[test]
+fn atlas_shortcuts_are_blocked_only_by_the_inspector_overlay() {
+    use crate::atlas_model::AtlasLayout;
+    use crate::ui::atlas::AtlasAction;
+
+    let mut workspace = WorkspaceState::default();
+    workspace.set_inspector_open(true);
+    for (key, action) in [
+        ("1", AtlasAction::SetLayout(AtlasLayout::Sky)),
+        ("2", AtlasAction::SetLayout(AtlasLayout::Constellation)),
+        ("j", AtlasAction::StepBy(true)),
+        ("k", AtlasAction::StepBy(false)),
+    ] {
+        let overlay = workspace.inspector_placement(1019.0, View::Agents);
+        let side = workspace.inspector_placement(1020.0, View::Agents);
+        assert_eq!(atlas_wiring::atlas_key_action(key, overlay), None, "{key}");
+        assert_eq!(
+            atlas_wiring::atlas_key_action(key, side),
+            Some(action.clone())
+        );
+        assert_eq!(atlas_wiring::atlas_key_action(key, None), Some(action));
+    }
+}
+
+#[test]
 fn atlas_sync_requests_idle_session_timelines_once() {
     use crate::atlas_model::SkyWindow;
     let (mut ctl, rx) = test_controller();

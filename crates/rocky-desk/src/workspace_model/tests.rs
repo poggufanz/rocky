@@ -33,6 +33,26 @@ fn inspector_opens_on_selection_and_closes_from_either_control() {
 }
 
 #[test]
+fn returning_to_activity_after_live_selection_loss_closes_the_overlay() {
+    let mut state = WorkspaceState::default();
+    state.set_inspector_open(true);
+    assert_eq!(
+        state.inspector_placement(1019.0, View::CardDetail),
+        Some(InspectorPlacement::Overlay)
+    );
+
+    state.close_inspector_if_selection_lost(View::CardDetail, View::Agents);
+    assert_eq!(state.inspector_placement(1019.0, View::Agents), None);
+
+    state.toggle_inspector();
+    state.close_inspector_if_selection_lost(View::Agents, View::Agents);
+    assert_eq!(
+        state.inspector_placement(1019.0, View::Agents),
+        Some(InspectorPlacement::Overlay)
+    );
+}
+
+#[test]
 fn timeline_and_settings_start_with_the_inspector_closed() {
     let mut state = WorkspaceState::default();
     let mut view = View::CardDetail;

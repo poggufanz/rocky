@@ -9,7 +9,7 @@ use crate::atlas_model::constellation::{constellation_for_turn, newest_session_t
 use crate::atlas_model::detail::{StepDetail, default_step, neighbor, step_detail, turn_step};
 use crate::atlas_model::sky::sky_chart_from;
 use crate::atlas_model::{AtlasLayout, AtlasState, ProjectId, SkyWindow, StepRef, wanted_keys};
-use crate::cards_model::workspace_project;
+use crate::cards_model::{InspectorPlacement, workspace_project};
 use crate::flow_model::{self, SessionTab, WorkspaceProject};
 use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
 use crate::settings_view::View;
@@ -25,6 +25,22 @@ use crate::view::Model;
 
 pub(super) fn sky_avail_width(content_width: f32) -> f32 {
     content_width - 2.0 * (CARD_PAD + CARD_BORDER)
+}
+
+pub(super) fn atlas_key_action(
+    key: &str,
+    placement: Option<InspectorPlacement>,
+) -> Option<AtlasAction> {
+    if placement == Some(InspectorPlacement::Overlay) {
+        return None;
+    }
+    Some(match key {
+        "1" => AtlasAction::SetLayout(AtlasLayout::Sky),
+        "2" => AtlasAction::SetLayout(AtlasLayout::Constellation),
+        "j" => AtlasAction::StepBy(true),
+        "k" => AtlasAction::StepBy(false),
+        _ => return None,
+    })
 }
 
 /// The step to use when none is selected. While the Constellation shows a
@@ -198,7 +214,7 @@ impl DeskView {
         cx.notify();
     }
 
-    /// Search focus on Activity and the existing chart keys on Flow.
+    /// Handle layout and step shortcuts for the visible Timeline.
     pub(super) fn on_atlas_key(
         &mut self,
         ev: &KeyDownEvent,
@@ -216,12 +232,12 @@ impl DeskView {
         if self.active_tab() != Tab::Flow || self.atlas.session.is_none() {
             return false;
         }
-        let action = match ev.keystroke.key.as_str() {
-            "1" => AtlasAction::SetLayout(AtlasLayout::Sky),
-            "2" => AtlasAction::SetLayout(AtlasLayout::Constellation),
-            "j" => AtlasAction::StepBy(true),
-            "k" => AtlasAction::StepBy(false),
-            _ => return false,
+        let width = f32::from(window.viewport_size().width);
+        let placement = self
+            .workspace_state
+            .inspector_placement(width, self.ctl.view);
+        let Some(action) = atlas_key_action(ev.keystroke.key.as_str(), placement) else {
+            return false;
         };
         self.on_atlas_action(action, window, cx);
         true

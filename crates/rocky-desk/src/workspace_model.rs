@@ -77,6 +77,12 @@ impl WorkspaceState {
         self.set_inspector_open(!self.inspector_open);
     }
 
+    pub(crate) fn close_inspector_if_selection_lost(&mut self, previous: View, view: View) {
+        if matches!(previous, View::CardDetail | View::BlockDiff) && view == View::Agents {
+            self.set_inspector_open(false);
+        }
+    }
+
     pub(crate) fn inspector_placement(&self, width: f32, view: View) -> Option<InspectorPlacement> {
         match view {
             View::Consent | View::Removed => None,

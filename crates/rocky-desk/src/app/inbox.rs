@@ -61,6 +61,7 @@ impl DeskView {
                         let card_lang = pending_lang
                             .map(|setting| resolve_lang(setting, self.ctl.detected))
                             .unwrap_or(self.ctl.ui_lang);
+                        let previous_view = self.ctl.view;
                         cards_nav::route_card_msg(
                             &for_notify,
                             &mut self.ctl.view,
@@ -69,6 +70,8 @@ impl DeskView {
                             &mut self.block_diff,
                             card_lang,
                         );
+                        self.workspace_state
+                            .close_inspector_if_selection_lost(previous_view, self.ctl.view);
                         self.linger.observe_inbox(
                             &msg,
                             self.ctl.model.agents(),
@@ -199,9 +202,12 @@ impl DeskView {
             self.ctl.view != View::CardDetail || !live.is_visible(&self.ctl.model, now)
         }) {
             self.clear_live_detail();
-            if self.ctl.view == View::CardDetail {
+            let previous_view = self.ctl.view;
+            if previous_view == View::CardDetail {
                 self.ctl.view = View::Agents;
             }
+            self.workspace_state
+                .close_inspector_if_selection_lost(previous_view, self.ctl.view);
             changed = true;
         }
         let minute = now / 60_000;

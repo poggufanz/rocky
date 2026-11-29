@@ -868,6 +868,9 @@ fn view_navigation_back_and_forth() {
 
 #[test]
 fn reopened_detail_not_found_returns_to_list() {
+    use crate::cards_model::InspectorPlacement;
+    use crate::workspace_model::WorkspaceState;
+
     let mut cards = CardsModel::new();
     let mut view = View::Agents;
     let mut detail = None;
@@ -883,6 +886,13 @@ fn reopened_detail_not_found_returns_to_list() {
     });
     assert_eq!(detail.as_ref().unwrap().pending_id(), Some(4));
 
+    let mut workspace = WorkspaceState::default();
+    workspace.set_inspector_open(true);
+    let previous_view = view;
+    assert_eq!(
+        workspace.inspector_placement(1019.0, previous_view),
+        Some(InspectorPlacement::Overlay)
+    );
     // Even while viewing diff, reopened detail NotFound closes both diff and detail.
     let changed = route_card_msg(
         &ServerMsg::Ack {
@@ -898,8 +908,10 @@ fn reopened_detail_not_found_returns_to_list() {
         &mut diff,
         UiLang::En,
     );
+    workspace.close_inspector_if_selection_lost(previous_view, view);
     assert!(changed);
     assert_eq!(view, View::Agents);
+    assert_eq!(workspace.inspector_placement(1019.0, view), None);
     assert!(detail.is_none());
     assert!(diff.is_none());
 }
