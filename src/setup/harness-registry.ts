@@ -5,7 +5,11 @@
 
 export type HarnessId =
   | "claude-code" | "codex" | "opencode" | "antigravity" | "cursor"
-  | "devin" | "omp" | "dsh" | "vscode" | "copilot-cli" | "gemini-cli";
+  | "devin" | "omp" | "dsh" | "vscode" | "copilot-cli" | "gemini-cli" | "generic";
+
+export type HarnessFamily =
+  | "claude-json" | "gemini-json" | "flat-json" | "js-plugin"
+  | "toml-yaml" | "mcp-only" | "generic";
 
 export type HarnessSurface = "cli" | "ide" | "local" | "profile";
 
@@ -36,7 +40,13 @@ export interface HarnessEvidence {
 export interface HarnessDefinition {
   readonly id: HarnessId;
   readonly label: string;
+  readonly family: HarnessFamily;
   readonly surfaces: readonly HarnessSurface[];
+  readonly deskSupported: boolean;
+  /** Environment variable names used or planned for harness discovery. */
+  readonly envVars: readonly string[];
+  /** Literal candidate paths for MCP configuration. */
+  readonly mcpConfigPathHints: readonly string[];
   readonly evidenceHints: readonly string[];
   readonly capabilityLabels: readonly string[];
   readonly markerNames: { readonly mcp: string; readonly listening: string };
@@ -60,7 +70,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "claude-code",
     label: "Claude Code",
+    family: "claude-json",
     surfaces: ["cli"],
+    deskSupported: true,
+    envVars: ["CLAUDE_CONFIG_DIR"],
+    mcpConfigPathHints: ["~/.claude.json", "$CLAUDE_CONFIG_DIR/.claude.json"],
     evidenceHints: ["claude CLI"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-status", listening: "hook-event" },
@@ -75,7 +89,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "codex",
     label: "Codex CLI",
+    family: "claude-json",
     surfaces: ["cli"],
+    deskSupported: true,
+    envVars: ["CODEX_HOME"],
+    mcpConfigPathHints: ["~/.codex/config.toml", "$CODEX_HOME/config.toml"],
     evidenceHints: ["codex CLI"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-list", listening: "hook-event" },
@@ -91,7 +109,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "opencode",
     label: "OpenCode",
+    family: "js-plugin",
     surfaces: ["cli"],
+    deskSupported: false,
+    envVars: ["OPENCODE_CONFIG"],
+    mcpConfigPathHints: ["~/.config/opencode/opencode.json", "~/.config/opencode/opencode.jsonc", "%APPDATA%\\opencode\\opencode.json"],
     evidenceHints: ["opencode executable"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-config", listening: "plugin-event" },
@@ -106,7 +128,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "antigravity",
     label: "Antigravity",
+    family: "gemini-json",
     surfaces: ["cli", "ide"],
+    deskSupported: false,
+    envVars: [],
+    mcpConfigPathHints: ["~/.gemini/antigravity/mcp_config.json"],
     evidenceHints: ["agy CLI", "IDE config"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-config", listening: "hook-event" },
@@ -121,7 +147,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "cursor",
     label: "Cursor",
+    family: "flat-json",
     surfaces: ["cli", "ide"],
+    deskSupported: false,
+    envVars: ["CURSOR_HOME"],
+    mcpConfigPathHints: ["~/.cursor/mcp.json"],
     evidenceHints: ["agent CLI provenance", "IDE config"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-status", listening: "hook-event" },
@@ -136,7 +166,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "devin",
     label: "Devin CLI",
+    family: "flat-json",
     surfaces: ["cli"],
+    deskSupported: false,
+    envVars: [],
+    mcpConfigPathHints: ["~/.config/devin/config.json", "%APPDATA%\\devin\\config.json"],
     evidenceHints: ["devin CLI"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-status", listening: "hook-event" },
@@ -151,7 +185,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "omp",
     label: "OMP",
+    family: "js-plugin",
     surfaces: ["cli", "profile"],
+    deskSupported: false,
+    envVars: ["OMP_HOME", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR"],
+    mcpConfigPathHints: ["~/.omp/agent/mcp.json", ".omp/mcp.json"],
     evidenceHints: ["omp command", "active profile"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-list", listening: "hook-event" },
@@ -166,7 +204,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "dsh",
     label: "DSH",
+    family: "mcp-only",
     surfaces: ["profile"],
+    deskSupported: false,
+    envVars: [],
+    mcpConfigPathHints: [],
     evidenceHints: ["dsh --version", "active profile", "dsh --dump-config"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-client", listening: "hook-event" },
@@ -181,7 +223,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "vscode",
     label: "VS Code Local",
+    family: "flat-json",
     surfaces: ["local"],
+    deskSupported: false,
+    envVars: [],
+    mcpConfigPathHints: [".vscode/mcp.json"],
     evidenceHints: ["VS Code Local session"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-config", listening: "hook-event" },
@@ -196,7 +242,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "copilot-cli",
     label: "Copilot CLI",
+    family: "flat-json",
     surfaces: ["cli"],
+    deskSupported: false,
+    envVars: ["COPILOT_HOME"],
+    mcpConfigPathHints: ["~/.copilot/mcp-config.json", "$COPILOT_HOME/mcp-config.json"],
     evidenceHints: ["copilot CLI"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-list", listening: "hook-event" },
@@ -211,7 +261,11 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
   {
     id: "gemini-cli",
     label: "Gemini CLI",
+    family: "gemini-json",
     surfaces: ["cli"],
+    deskSupported: false,
+    envVars: ["GEMINI_SETTINGS"],
+    mcpConfigPathHints: ["~/.gemini/settings.json", "%APPDATA%\\gemini\\settings.json"],
     evidenceHints: ["gemini CLI"],
     capabilityLabels: ["mcp", "listening"],
     markerNames: { mcp: "mcp-list", listening: "hook-event" },
@@ -220,6 +274,25 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
       vendorDocumented: "JSON ~/.gemini/settings.json (BeforeTool, AfterTool, BeforeAgent, AfterAgent, SessionStart; timeout in ms)",
       versionSurface: "CLI",
       syncResponse: "supported",
+      rockyStatus: "documented",
+    },
+  },
+  {
+    id: "generic",
+    label: "Any other CLI agent",
+    family: "generic",
+    surfaces: ["cli"],
+    deskSupported: true,
+    envVars: [],
+    mcpConfigPathHints: [],
+    evidenceHints: [],
+    capabilityLabels: ["mcp"],
+    markerNames: { mcp: "mcp-config", listening: "hook-event" },
+    matrix: {
+      configFormat: "none",
+      vendorDocumented: "Manual MCP stdio configuration",
+      versionSurface: "CLI",
+      syncResponse: "unsupported",
       rockyStatus: "documented",
     },
   },

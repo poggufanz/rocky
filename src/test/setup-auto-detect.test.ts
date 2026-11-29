@@ -204,7 +204,7 @@ test("validateConfigLocation accepts the codex and copilot marker dirs", (t) => 
     location: join(home, "codex-home"),
   });
   mkdirSync(join(home, "copilot-home"));
-  writeFileSync(join(home, "copilot-home", "config.json"), "{}");
+  writeFileSync(join(home, "copilot-home", "mcp-config.json"), "{}");
   assert.deepEqual(validateConfigLocation("copilot-cli", join(home, "copilot-home"), envFor(home)), {
     ok: true,
     location: join(home, "copilot-home"),
@@ -263,10 +263,10 @@ test("adapter resolvers keep today's path resolution", () => {
 
   assert.equal(
     resolveCopilotConfigPath({ env: { COPILOT_HOME: "/custom/copilot" }, home: "/home/u", platform: "linux" }),
-    join("/custom/copilot", "config.json"),
+    join("/custom/copilot", "mcp-config.json"),
   );
   assert.equal(
     resolveCopilotConfigPath({ env: {}, home: "/home/u", platform: "linux" }),
-    join("/home/u", ".copilot", "config.json"),
+    join("/home/u", ".copilot", "mcp-config.json"),
   );
 });

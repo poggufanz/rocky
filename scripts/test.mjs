@@ -29,6 +29,7 @@ function run(file, args) {
       CLAUDE_CONFIG_DIR: undefined,
       CLAUDECODE: undefined,
       ROCKY_AGENT_SESSION: undefined,
+      ROCKY_WRAPPED_AGENT: undefined,
       ROCKY_ATTEMPT_ADVISORY: undefined,
       ROCKY_ATTEMPT_ARM: undefined,
       ROCKY_TEST_SEAMS: undefined,

@@ -14,11 +14,29 @@ import {
   CODEX_DESK_EVENTS,
   CODEX_DESK_MARKER,
   codexDeskHookCommand,
+  deskHookCommand,
+  deskHookCommandFor,
   isRockyCodexDeskHookCommand,
   mergeCodexDeskHooks,
   removeCodexDeskHooks,
 } from "../setup/desk-hooks.js";
+import type { HarnessId } from "../setup/harness-registry.js";
 import { codexRockyBlock } from "../setup/harness-codex.js";
+
+test("Desk hook builder preserves legacy quoting and emits the selected harness ID", () => {
+  const bin = "/path with spaces/rocky-hook";
+  const exists = (path: string) => path === bin;
+  const claude = '"/path with spaces/rocky-hook" desk-hook claude-code';
+  assert.equal(deskHookCommand(bin, exists), claude);
+  assert.equal(deskHookCommandFor(bin, "claude-code", exists), claude);
+  assert.equal(deskHookCommandFor(bin, "gemini-cli", exists), '"/path with spaces/rocky-hook" desk-hook gemini-cli');
+  assert.equal(deskHookCommandFor(bin, "generic", exists), '"/path with spaces/rocky-hook" desk-hook generic');
+  assert.equal(deskHookCommandFor(bin, "codex", exists), '"/path with spaces/rocky-hook" desk-hook codex');
+  const windows = "C:\\Rocky's tools\\rocky-hook.exe";
+  assert.equal(deskHookCommandFor(windows, "codex", () => true), "& 'C:\\Rocky''s tools\\rocky-hook.exe' desk-hook codex");
+  assert.throws(() => deskHookCommandFor(bin, "generic", () => false), /does not exist/);
+  assert.throws(() => deskHookCommandFor(bin, "generic & other" as HarnessId, exists), /unknown desk hook harness/);
+});
 
 const binDir = process.platform === "win32" ? "C:\\Program Files\\Rocky" : "/opt/Rocky Desk";
 const binName = process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook";

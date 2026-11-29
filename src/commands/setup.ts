@@ -910,8 +910,13 @@ function isLegacyRemoval(options: SetupOptions): boolean {
     || options.deskHooksAction === "uninstall";
 }
 
-export async function setup(argv: readonly string[], deps?: SetupDependencies): Promise<number> {
+export async function setup(
+  argv: readonly string[],
+  deps?: SetupDependencies,
+  recordLocation?: () => Promise<unknown>,
+): Promise<number> {
   if (argv[0] === "--auto") {
+    await recordLocation?.();
     // Hidden, prompt-free entry for the desktop app: one JSON object on
     // stdout, no parser, no prompt, and no harness executable.
     return runAutoSetup(argv.slice(1), defaultAutoContext, (json) => process.stdout.write(`${json}\n`));
@@ -926,6 +931,10 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
     }
     throw error;
   }
+
+  const manualMcp = options.mode === "configure" && options.mcp && options.harnesses.includes("generic");
+  const manualOnly = manualMcp && options.harnesses.length === 1;
+  if (!manualOnly) await recordLocation?.();
 
   if (options.agentHooksAction !== undefined) {
     const unsupported = options.harnesses.filter((harness) => harness !== "claude-code" && harness !== "codex");
@@ -986,7 +995,7 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
   if (!stdinTTY && options.harnesses.length === 0 && options.agentHooksAction === undefined && options.deskHooksAction === undefined) {
     say("Setup stopped: explicit harness targets are now required.");
     detail("Example: rocky setup --harness codex --yes (MCP only)");
-    detail("Example: rocky setup --harness codex --listening --yes (Listening)");
+    detail("Example: rocky setup --repo <path> --allow-capture (Listening)");
     detail("A broad setup without --harness no longer configures hosts.");
     return 2;
   }
@@ -1002,6 +1011,10 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
       options.rationaleGate ?? true,
       options.harnesses,
     );
+  }
+  if (!options.mcp) {
+    say("Set up Listening per repository with rocky setup --repo <path> --allow-capture.");
+    return 2;
   }
 
   let registration: McpRegistration;
@@ -1032,7 +1045,18 @@ export async function setup(argv: readonly string[], deps?: SetupDependencies): 
     }
   }
 
-  const harnessAdapters = options.harnesses.length > 0 && options.mcp
+  if (manualMcp) {
+    const { name, command, args, env } = registration;
+    say("Add this MCP stdio configuration to your agent's settings.");
+    detail(JSON.stringify({ mcpServers: { [name]: { type: "stdio", command, args, env } } }, null, 2));
+    say("Add these instructions to your project's AGENTS.md.");
+    detail("Run shell commands through `rocky run \"<command>\"` so Rocky can remember failures and fixes.");
+    detail("When an error looks familiar, use the Rocky MCP `recall` tool or run `rocky recall \"<error text>\"`.");
+    say("Launch your agent with rocky wrap [--harness <name>] -- <cmd> [args...].");
+    if (manualOnly) return 0;
+  }
+
+  const harnessAdapters = options.harnesses.length > 0
     ? createHarnessMcpAdapters(options.harnesses, {
       runner: dependencies.runner,
       platform: dependencies.platform,

@@ -15,41 +15,26 @@ export interface HarnessMcpDispatchDeps {
   home?: string;
 }
 
+const adapterFactories: Partial<Record<HarnessId, (deps: HarnessMcpDispatchDeps) => SetupClientAdapter>> = {
+  "claude-code": createHarnessClaudeCodeAdapter,
+  codex: createHarnessCodexAdapter,
+  opencode: createHarnessOpencodeAdapter,
+  "gemini-cli": createHarnessGeminiAdapter,
+  "copilot-cli": createHarnessCopilotAdapter,
+};
+
 /** Hosts with an MCP adapter; the setup picker offers only these. */
-export const MCP_HARNESS_IDS: readonly HarnessId[] = [
-  "claude-code",
-  "codex",
-  "opencode",
-  "gemini-cli",
-  "copilot-cli",
-];
+export const MCP_HARNESS_IDS = Object.freeze(Object.keys(adapterFactories) as HarnessId[]);
 
 export function createHarnessMcpAdapters(
   ids: readonly HarnessId[],
   deps: HarnessMcpDispatchDeps,
 ): SetupClientAdapter[] {
-  const seen = new Set<HarnessId>();
   const adapters: SetupClientAdapter[] = [];
-  for (const id of ids) {
-    if (seen.has(id) || !MCP_HARNESS_IDS.includes(id)) continue;
-    seen.add(id);
-    switch (id) {
-      case "claude-code":
-        adapters.push(createHarnessClaudeCodeAdapter(deps));
-        break;
-      case "codex":
-        adapters.push(createHarnessCodexAdapter(deps));
-        break;
-      case "opencode":
-        adapters.push(createHarnessOpencodeAdapter(deps));
-        break;
-      case "gemini-cli":
-        adapters.push(createHarnessGeminiAdapter(deps));
-        break;
-      case "copilot-cli":
-        adapters.push(createHarnessCopilotAdapter(deps));
-        break;
-    }
+  for (const id of new Set(ids)) {
+    if (!Object.hasOwn(adapterFactories, id)) continue;
+    const createAdapter = adapterFactories[id];
+    if (createAdapter !== undefined) adapters.push(createAdapter(deps));
   }
   return adapters;
 }

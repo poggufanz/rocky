@@ -261,6 +261,28 @@ async function captureStderr(run: () => Promise<number>): Promise<{ code: number
   }
 }
 
+test("generic rejects automated Listening, removal, and Desk setup before dispatch", async () => {
+  const adapters = (["codex", "claude-code", "claude-desktop"] as const).map((id) => new FakeAdapter(id, {}));
+  const deps = dependencies(adapters);
+  const dispatches: string[] = [];
+  for (const flags of [
+    ["--listening"],
+    ["--listening", "--remove"],
+    ["--remove"],
+    ["--desk-hooks", entryPath],
+    ["--uninstall-desk-hooks"],
+  ]) {
+    const output = await captureStderr(() => setup(["--harness", "generic", ...flags, "--yes"], deps, async () => {
+      dispatches.push("record config location");
+    }));
+    assert.equal(output.code, 2, output.stderr);
+    assert.equal(output.stdout, "");
+    assert.match(output.stderr, /^rocky: (The generic harness supports only manual MCP setup|Desk hook setup supports only the claude-code harness)\./);
+  }
+  assert.deepEqual(adapters.flatMap(({ calls }) => calls), []);
+  assert.deepEqual(dispatches, []);
+});
+
 test("configure exit table aggregates every host and prints every typed result", async (t) => {
   const cases: Array<{
     name: string;
@@ -341,6 +363,34 @@ test("check exit table rejects missing unhealthy failed and zero testable target
       assert.equal(await setup(["--check"], dependencies(adapters)), entry.exit);
     });
   }
+});
+
+test("Claude Code removal with --yes keeps the legacy failure detail for a null MCP container", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-setup-claude-remove-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const configPath = join(home, ".claude.json");
+  const original = Buffer.from('{\n  "mcpServers": null\n}\n');
+  writeFileSync(configPath, original);
+  const binary = join(home, "claude");
+  writeFileSync(binary, "");
+  const deps = dependencies([], {
+    home,
+    env: {},
+    runner: {
+      async run(command, args) {
+        assert.equal(command, binary);
+        assert.deepEqual(args, ["--version"]);
+        return { status: 0, stdout: "1.2.3", stderr: "" };
+      },
+    },
+  });
+  deps.platform = { ...deps.platform, resolveExecutable: (name) => name === "claude" ? binary : undefined };
+
+  const output = await captureStderr(() => setup(["--remove", "--harness", "claude-code", "--yes"], deps));
+
+  assert.equal(output.code, 1, output.stderr);
+  assert.match(output.stderr, /^claude-code: failed\nHost operation failed\n/m);
+  assert.deepEqual(readFileSync(configPath), original);
 });
 
 test("remove dispatch and exit table accepts safe idempotence but rejects unsafe results", async (t) => {

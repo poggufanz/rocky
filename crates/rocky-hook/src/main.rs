@@ -1,4 +1,5 @@
-//! `rocky-hook desk-hook <harness>`: spool one stdin payload, always exit 0.
+//! `rocky-hook desk-hook <harness> [event]`: spool one stdin payload, always exit 0.
+//! Supply the configured event name when the harness omits it from stdin.
 //! `rocky-hook shell-env`: spool the config-directory variables set in this
 //! shell, always exit 0.
 //!
@@ -12,13 +13,18 @@ use std::io::Read as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rocky_proto::hook::{Capture, DropReason, ID_CAP, STDIN_CAP, parse_hook_payload_for};
+use rocky_proto::hook::{
+    Capture, DropReason, ID_CAP, STDIN_CAP, parse_hook_payload_for_with_event,
+};
 use rocky_proto::paths::{cards_off_marker, rocky_home, spool_dir, tool_text_off_marker};
 use rocky_proto::spool::{ENV_VALUE_CAP, SHELL_ENV_VARS, SPOOL_VERSION, SpoolBody, SpoolRecord};
 
 /// What one invocation was asked to do.
 enum Cmd {
-    DeskHook(String),
+    DeskHook {
+        harness: String,
+        event: Option<String>,
+    },
     ShellEnv,
 }
 
@@ -34,12 +40,12 @@ fn run() {
         return;
     };
     match cmd {
-        Cmd::DeskHook(harness) => desk_hook(harness),
+        Cmd::DeskHook { harness, event } => desk_hook(harness, event.as_deref()),
         Cmd::ShellEnv => shell_env(),
     }
 }
 
-fn desk_hook(harness: String) {
+fn desk_hook(harness: String, event: Option<&str>) {
     let (data, oversize) = read_stdin();
     let home = rocky_home();
     let capture = Capture {
@@ -51,7 +57,7 @@ fn desk_hook(harness: String) {
             reason: DropReason::Oversize,
             bytes: total,
         },
-        None => match parse_hook_payload_for(&harness, &data, capture) {
+        None => match parse_hook_payload_for_with_event(&harness, &data, capture, event) {
             Ok(event) => SpoolBody::Event { event },
             Err(reason) => SpoolBody::Dropped {
                 reason,
@@ -101,7 +107,7 @@ fn env_value(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty() && value.len() <= ENV_VALUE_CAP)
 }
 
-/// Exactly `desk-hook <harness>` or exactly `shell-env`; anything else means "write nothing".
+/// Accept `desk-hook <harness> [event]` or `shell-env`.
 fn parse_argv() -> Option<Cmd> {
     let mut args = std::env::args_os().skip(1);
     let cmd = args.next()?;
@@ -109,11 +115,17 @@ fn parse_argv() -> Option<Cmd> {
         return args.next().is_none().then_some(Cmd::ShellEnv);
     }
     let harness = args.next()?;
-    if args.next().is_some() || cmd != "desk-hook" {
+    if cmd != "desk-hook" {
         return None;
     }
-    let harness = harness.into_string().ok()?;
-    Some(Cmd::DeskHook(cut_id(&harness)))
+    let harness = cut_id(&harness.into_string().ok()?);
+    let event = match args.next() {
+        Some(event) => Some(cut_id(&event.into_string().ok()?)),
+        None => None,
+    };
+    args.next()
+        .is_none()
+        .then_some(Cmd::DeskHook { harness, event })
 }
 
 /// Cap the harness id at [`ID_CAP`] bytes on a char boundary.

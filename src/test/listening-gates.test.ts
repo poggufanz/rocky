@@ -29,8 +29,8 @@ function envelope(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
   };
 }
 
-test("closed registry holds exactly 11 ids", () => {
-  assert.equal(HARNESS_IDS.length, 11);
+test("closed registry holds exactly 12 ids", () => {
+  assert.equal(HARNESS_IDS.length, 12);
 });
 
 test("projection drops a crafted runtime_observed envelope from durable JSON", () => {

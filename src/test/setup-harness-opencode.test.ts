@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHarnessOpencodeAdapter } from "../setup/harness-opencode.js";
+import { createHarnessOpencodeAdapter, toOpencodeEntry } from "../setup/harness-opencode.js";
 import type { McpRegistration } from "../setup/clients.js";
 import type { PlatformServices } from "../setup/platform.js";
 
@@ -147,6 +147,40 @@ test("remove deletes only rocky and keeps foreign servers", async (t) => {
   assert.equal(result.status, "removed");
   const after = JSON.parse(readFileSync(configPath, "utf8")) as { mcp: Record<string, unknown> };
   assert.deepEqual(Object.keys(after.mcp), ["keep"]);
+});
+
+test("JSONC removal preserves every byte of sibling numbers and comments", async (t) => {
+  const dir = tempDir(t);
+  const configPath = join(dir, "opencode.jsonc");
+  const before = '// user settings\r\n{\r\n  "mcp": {\r\n    "keep": {"quota": 9007199254740993}, /* sibling */\r\n    ';
+  const after = ',\r\n  },\r\n  "quota": 9007199254740993, // exact integer\r\n}\r\n';
+  writeFileSync(configPath, before + '"rocky": ' + JSON.stringify(toOpencodeEntry(REGISTRATION)) + after);
+  const bin = fakeOpencodeBin(dir);
+  const adapter = createHarnessOpencodeAdapter({
+    runner: fakeRunner({}),
+    platform: fakePlatform(dir, { opencode: bin }),
+    env: { OPENCODE_CONFIG: configPath },
+  });
+  assert.equal((await adapter.inspect(REGISTRATION)).state, "identical");
+  assert.equal((await adapter.remove(REGISTRATION)).status, "removed");
+  assert.equal(readFileSync(configPath, "utf8"), before.replace(", /* sibling */", " /* sibling */") + after);
+});
+
+test("a foreign script using Rocky's Node cannot be replaced or removed", async (t) => {
+  const dir = tempDir(t);
+  const configPath = join(dir, "opencode.json");
+  const foreign = toOpencodeEntry({ ...REGISTRATION, args: ["/home/user/other/index.js", "mcp"] });
+  const original = JSON.stringify({ mcp: { rocky: foreign } });
+  writeFileSync(configPath, original);
+  const bin = fakeOpencodeBin(dir);
+  const adapter = createHarnessOpencodeAdapter({
+    runner: fakeRunner({}),
+    platform: fakePlatform(dir, { opencode: bin }),
+    configPath,
+  });
+  assert.match((await adapter.configure(REGISTRATION, true)).detail ?? "", /refusing to replace/);
+  assert.match((await adapter.remove(REGISTRATION)).detail ?? "", /refusing to remove/);
+  assert.equal(readFileSync(configPath, "utf8"), original);
 });
 
 test("malformed config is unreadable and blocks mutation", async (t) => {

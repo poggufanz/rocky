@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { HARNESS_IDS as SETUP_IDS, getHarnessDefinition } from "../../setup/harness-registry.js";
-import { HARNESS_IDS as LISTENING_IDS } from "../../listening/types.js";
+import { HARNESS_IDS as SETUP_IDS, getHarnessDefinition, isHarnessId as isSetupId } from "../../setup/harness-registry.js";
+import { HARNESS_IDS as LISTENING_IDS, isHarnessId, type HarnessFamily, type HarnessId } from "../../listening/types.js";
 
-test("listening/types re-exports the exact HARNESS_IDS reference from setup/harness-registry", () => {
+test("listening/types re-exports the registry IDs, guard, and types", () => {
+  const id: HarnessId = "generic";
+  const family: HarnessFamily = getHarnessDefinition(id).family;
   assert.equal(LISTENING_IDS, SETUP_IDS);
-  assert.equal(SETUP_IDS.length, 11);
+  assert.equal(isHarnessId, isSetupId);
+  assert.equal(isHarnessId(id), true);
+  assert.equal(family, "generic");
 });
 
 test("every harness declares 3-dimension capability metadata with verified facts", () => {

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:f
 import { dirname, join } from "node:path";
 import test, { beforeEach } from "node:test";
 import { fileURLToPath } from "node:url";
-import { AGENT_SESSION_ENV, agentStampFromEnv, isSafeSessionId } from "../core/agent-session.js";
+import { AGENT_SESSION_ENV, WRAPPED_AGENT_ENV, agentStampFromEnv, isSafeSessionId } from "../core/agent-session.js";
 import { memoryPath, pendingPath, recordFailure, resolveFixOnSuccess } from "../core/memory.js";
 import type { AgentStamp } from "../core/memory-read.js";
 import { useTempRockyHome } from "./temp-rocky-home.js";
@@ -87,6 +87,17 @@ test("agentStampFromEnv accepts valid session ids and rejects invalid or unset v
   }
   assert.equal(isSafeSessionId(null), false);
   assert.equal(isSafeSessionId(42), false);
+});
+
+test("agentStampFromEnv attributes the wrapper's harness only to its original session", () => {
+  for (const [harness, vendor] of [["claude-code", "claude-code"], ["codex", "codex"], ["custom-agent", "generic"]]) {
+    const env = { [AGENT_SESSION_ENV]: "wrapped", [WRAPPED_AGENT_ENV]: `wrapped:${harness}` };
+    assert.deepEqual(agentStampFromEnv(env), { vendor, session: "wrapped" });
+    assert.deepEqual(agentStampFromEnv({ ...env, [AGENT_SESSION_ENV]: "native" }), {
+      vendor: "claude-code", session: "native",
+    });
+    assert.equal(agentStampFromEnv({ ...env, [AGENT_SESSION_ENV]: undefined }), undefined);
+  }
 });
 
 test("resolveFixOnSuccess rejects cross-session links and leaves pending intact", () => {

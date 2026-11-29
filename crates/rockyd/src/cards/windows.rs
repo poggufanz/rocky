@@ -1036,6 +1036,74 @@ mod tests {
     }
 
     #[test]
+    fn vendor_aliases_are_classified_only_after_normalization() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+        for (tool, kind) in [("write_file", ToolKind::Edit), ("bash", ToolKind::Bash)] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "hook_event_name": "PreToolUse", "session_id": "s", "tool_name": tool,
+            }))
+            .unwrap();
+            let capture = Capture {
+                tool_text: false,
+                prompt: false,
+            };
+            for harness in ["claude-code", "codex", "droid"] {
+                let event = parse_hook_payload_for(harness, &bytes, capture).unwrap();
+                let expected = if harness == "droid" {
+                    kind
+                } else {
+                    ToolKind::Other
+                };
+                assert_eq!(
+                    classify_tool(event.tool_name.as_deref().unwrap()),
+                    expected,
+                    "{harness}: {tool}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_gemini_edit_closes_a_card_window() {
+        gemini_edit_window(r#","tool_use_id":"t""#, Some(true));
+    }
+
+    #[test]
+    fn gemini_edit_without_tool_use_id_has_unknown_outcome() {
+        gemini_edit_window("", None);
+    }
+
+    fn gemini_edit_window(tool_use_id: &str, expected_outcome: Option<bool>) {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/work/demo"));
+        let capture = Capture {
+            tool_text: false,
+            prompt: false,
+        };
+        for (i, bytes) in [
+            r#"{"hook_event_name":"BeforeAgent","session_id":"s","cwd":"/work/demo"}"#.to_owned(),
+            format!(r#"{{"hook_event_name":"BeforeTool","session_id":"s","tool_name":"write_file"{tool_use_id},"tool_input":{{"file_path":"/work/demo/a.txt"}}}}"#),
+            format!(r#"{{"hook_event_name":"AfterTool","session_id":"s","tool_name":"write_file"{tool_use_id}}}"#),
+            r#"{"hook_event_name":"AfterAgent","session_id":"s"}"#.to_owned(),
+        ].into_iter().enumerate() {
+            let event = parse_hook_payload_for("gemini-cli", bytes.as_bytes(), capture).unwrap();
+            tracker.on_event(&event, 1000 + i as u64, &r);
+        }
+        let closed = tracker.closed_turn(&key("s", "")).unwrap();
+        assert_eq!(closed.status, TurnEnd::Done);
+        assert_eq!(closed.windows.len(), 1);
+        assert_eq!(closed.windows[0].kind, ToolKind::Edit);
+        assert_eq!(closed.windows[0].ok, expected_outcome);
+        assert_eq!(
+            closed.windows[0].target_path.as_deref(),
+            Some("/work/demo/a.txt")
+        );
+    }
+
+    #[test]
     fn codex_tracks_patch_flush_failed_command_and_terminal_events() {
         let mut tracker = Tracker::new();
         let r = repo(Some("/work/demo"));

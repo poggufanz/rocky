@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { SetupUsageError, parseSetupArgs } from "../setup/parser.js";
 import { HARNESS_IDS, isHarnessId } from "../setup/clients.js";
 
-test("harness registry holds exactly 11 closed ids", () => {
-  assert.equal(HARNESS_IDS.length, 11);
+test("harness registry holds exactly 12 closed ids", () => {
+  assert.equal(HARNESS_IDS.length, 12);
   assert.ok(isHarnessId("codex") && isHarnessId("gemini-cli") && isHarnessId("vscode"));
   assert.equal(isHarnessId("claude-desktop"), false);
   assert.equal(isHarnessId("nope"), false);

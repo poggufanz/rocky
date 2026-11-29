@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   atomicWriteBytesIfUnchanged,
@@ -50,65 +51,26 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const loadJsoncParser = () => createRequire(import.meta.url)("jsonc-parser") as typeof import("jsonc-parser");
+const JSONC_OPTIONS = { allowTrailingComma: true };
+
 function errorCode(error: unknown): string | undefined {
   return isObject(error) && typeof error.code === "string" ? error.code : undefined;
 }
 
-/**
- * Drops `//` and `/* *\/` comments outside JSON strings. An unterminated block
- * comment returns the text unchanged so the parser still rejects it.
- * ponytail: comments only; a trailing comma still makes the file invalid.
- */
-export function stripJsonComments(text: string): string {
-  let out = "";
-  let i = 0;
-  let inString = false;
-  while (i < text.length) {
-    const c = text[i];
-    if (inString) {
-      out += c;
-      if (c === "\\") {
-        out += text[i + 1] ?? "";
-        i += 2;
-        continue;
-      }
-      if (c === "\"") inString = false;
-      i += 1;
-      continue;
-    }
-    if (c === "\"") {
-      inString = true;
-      out += c;
-      i += 1;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i += 1;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      if (end < 0) return text;
-      i = end + 2;
-      continue;
-    }
-    out += c;
-    i += 1;
-  }
-  return out;
-}
-
 /** Strict JSON read: comments make the file invalid. */
 export function readJsonObject(path: string): JsonReadResult {
-  return readObject(path, "reject");
+  return readObject(path, JSON.parse);
 }
 
-/**
- * JSONC read for configs a harness lets users comment. The comments are gone
- * once the file is written back, which the owner accepted for setup writes.
- */
 export function readJsoncObject(path: string): JsonReadResult {
-  return readObject(path, "strip");
+  const { getNodeValue, parseTree } = loadJsoncParser();
+  return readObject(path, (text) => {
+    const errors: NonNullable<Parameters<typeof parseTree>[1]> = [];
+    const root = parseTree(text.replace(/^\uFEFF/u, ""), errors, JSONC_OPTIONS);
+    if (errors.length > 0) throw new Error("JSON config is invalid");
+    return root === undefined ? undefined : getNodeValue(root);
+  });
 }
 
 function readConfigBytes(path: string): BytesReadResult | Extract<JsonReadResult, { status: "invalid" }> {
@@ -135,7 +97,7 @@ function readConfigBytes(path: string): BytesReadResult | Extract<JsonReadResult
   return { status: "valid", bytes, mode: metadata.mode & 0o777, identity: { dev: metadata.dev, ino: metadata.ino } };
 }
 
-function readObject(path: string, comments: "reject" | "strip"): JsonReadResult {
+function readObject(path: string, parse: (text: string) => unknown): JsonReadResult {
   const snapshot = readConfigBytes(path);
   if (snapshot.status === "missing") return { status: "missing", value: {} };
   if (snapshot.status === "invalid") return snapshot;
@@ -143,7 +105,7 @@ function readObject(path: string, comments: "reject" | "strip"): JsonReadResult 
   let value: unknown;
   try {
     const text = snapshot.bytes.toString("utf8");
-    value = JSON.parse(comments === "strip" ? stripJsonComments(text) : text);
+    value = parse(text);
   } catch {
     return { status: "invalid", error: "JSON config is invalid" };
   }
@@ -341,12 +303,21 @@ export async function editJsoncPathAtomic(
   filePath: string,
   jsonPath: readonly (string | number)[],
   value: unknown,
-  { mutationGuard }: { mutationGuard?: JsonMutationGuard } = {},
+  options: { mutationGuard?: JsonMutationGuard } = {},
 ): Promise<ConditionalBytesWriteResult> {
+  return editJsoncPathAtomicSync(filePath, jsonPath, value, options);
+}
+
+export function editJsoncPathAtomicSync(
+  filePath: string,
+  jsonPath: readonly (string | number)[],
+  value: unknown,
+  { mutationGuard, prior, backup }: { mutationGuard?: JsonMutationGuard; prior?: BytesReadResult; backup?: boolean } = {},
+): ConditionalBytesWriteResult {
   const path = resolve(filePath);
   const {
     modify, applyEdits, format, parse, parseTree, findNodeAtLocation, findNodeAtOffset, createScanner, SyntaxKind,
-  } = await import("jsonc-parser");
+  } = loadJsoncParser();
   let snapshot: ReturnType<typeof readConfigBytes>;
   for (;;) {
     if (!mutationGuardUnchanged(mutationGuard)) return { status: "recovery-required" };
@@ -358,6 +329,12 @@ export async function editJsoncPathAtomic(
     if (snapshot.status !== "missing" || inspectJsonTransaction(path).status === "clear") break;
   }
   if (!mutationGuardUnchanged(mutationGuard)) return { status: "recovery-required" };
+  if (prior !== undefined && (prior.status !== snapshot.status
+    || (prior.status === "valid" && snapshot.status === "valid"
+      && (!prior.bytes.equals(snapshot.bytes) || prior.mode !== snapshot.mode
+        || prior.identity?.dev !== snapshot.identity?.dev || prior.identity?.ino !== snapshot.identity?.ino)))) {
+    return { status: "changed" };
+  }
   if (snapshot.status === "invalid") throw new Error(snapshot.error);
 
   const original = snapshot.status === "valid" ? snapshot.bytes.toString("utf8") : "{}\n";
@@ -367,11 +344,19 @@ export async function editJsoncPathAtomic(
   const bom = original.startsWith("\uFEFF") ? "\uFEFF" : "";
   let text = original.slice(bom.length);
   const errors: NonNullable<Parameters<typeof parse>[1]> = [];
-  const parseOptions = { allowTrailingComma: true };
-  const root = parseTree(text, errors, parseOptions);
+  const root = parseTree(text, errors, JSONC_OPTIONS);
   if (errors.length > 0 || root?.type !== "object") throw new Error("JSON config is invalid");
 
   const segments = [...jsonPath];
+  // A JSONC read and a path edit can select different values of a duplicate key.
+  for (const [index, segment] of segments.entries()) {
+    if (typeof segment !== "string") continue;
+    const parent = findNodeAtLocation(root, segments.slice(0, index));
+    if (parent?.type === "object"
+      && (parent.children ?? []).filter((property) => property.children?.[0]?.value === segment).length > 1) {
+      throw new Error("JSON config has a duplicate key at the edit path");
+    }
+  }
   const indentation = /^[\t ]+(?="[^\r\n]*"\s*:)/m.exec(text)?.[0] ?? "  ";
   const formattingOptions = {
     eol: /\r\n|\n/.exec(text)?.[0] ?? "\n",
@@ -423,13 +408,14 @@ export async function editJsoncPathAtomic(
         edited = applyEdits(edited, formatting.filter(({ offset, length }) => offset >= edit.offset && offset + length <= end));
       }
     }
-    if (!isObject(parse(edited, errors, parseOptions)) || errors.length > 0) {
+    if (!isObject(parse(edited, errors, JSONC_OPTIONS)) || errors.length > 0) {
       throw new Error("Invalid edit");
     }
   } catch {
     throw new Error("Unable to write JSON config");
   }
   if (snapshot.status === "valid" && bom + edited === original) return { status: "written" };
+  if (backup && snapshot.status === "valid") backupFile(path, undefined, mutationGuard);
   return writeConfigBytesIfUnchanged(path, Buffer.from(bom + edited, "utf8"), snapshot, mutationGuard);
 }
 

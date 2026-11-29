@@ -36,7 +36,7 @@ import { detail, flushHookSpeech, say } from "./ui/rocky.js";
 const HELP_SHORT = `rocky — a local CLI that remembers failed commands and what fixed them.
 version: ${PACKAGE_NAME}@${PACKAGE_VERSION}
 usage: rocky <verb> [args]
-  core    run | watch | recall | attempts | stats | dash
+  core    run | wrap | watch | recall | attempts | stats | dash
   review  check | brief | what | how | why | teach
   memory  digest | quiz | export | concepts | sessions | invariants |
           journal | repl
@@ -58,6 +58,9 @@ usage:
                             when the same error returns, rocky shows what worked
                             after it last time. It does not claim what changed.
                             On Windows, cmd.exe runs the command.
+  rocky wrap [--harness <name>] -- <cmd> [args...]
+                            run an agent in an interactive Rocky Desk session.
+                            The harness defaults to generic.
   rocky watch "<command>" [--quiet]
                             run a long command and wait for it. Failures are
                             remembered the same way as with run, the stderr tail
@@ -146,6 +149,8 @@ usage:
   rocky setup --harness <id> [--harness <id>] [--yes]
                             configure only the named hosts: claude-code, codex,
                             opencode, gemini-cli, and copilot-cli have MCP adapters.
+  rocky setup --harness generic
+                            print MCP and AGENTS.md instructions for manual setup.
   rocky setup --mcp-exposure sanitized|raw
                             choose the projected-memory exposure during configure.
   rocky setup --agent-hooks [--harness claude-code|codex]
@@ -623,6 +628,8 @@ async function main(): Promise<number> {
         const cmd = parseExactCommand(rest, "rocky run <command>");
         return (await import("./commands/run.js")).run(cmd);
       }
+      case "wrap":
+        return await (await import("./commands/wrap.js")).wrap(rest);
       case "dash":
         return (await import("./commands/dash.js")).dashCommand(rest);
       case "brief":
@@ -647,10 +654,8 @@ async function main(): Promise<number> {
         return (await import("./commands/repl.js")).replCommand(rest);
       case "mcp":
         return (await import("./commands/mcp.js")).mcp(rest);
-      case "setup": {
-        await recordCliLocation();
-        return (await import("./commands/setup.js")).setup(rest);
-      }
+      case "setup":
+        return (await import("./commands/setup.js")).setup(rest, undefined, recordCliLocation);
       case "check":
         return (await import("./commands/check.js")).check(rest);
       case "what":

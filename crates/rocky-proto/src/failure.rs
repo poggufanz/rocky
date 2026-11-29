@@ -1,8 +1,10 @@
-//! Command failure parsing for Claude Code and Codex hook events.
+//! Command failure parsing for hook events.
 
 use std::sync::OnceLock;
 
 use regex_lite::Regex;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::redact::bound_tool_text;
 
@@ -27,10 +29,17 @@ fn assertion_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(ASSERTION_PATTERN).expect("assertion pattern is valid"))
 }
 
-fn parse_exit_code_line(line: &str) -> Option<i32> {
+fn parse_exit_code_line(line: &str, vendor: bool) -> Option<i32> {
     let rest = line
         .strip_prefix("Exit code: ")
-        .or_else(|| line.strip_prefix("Exit code "))?;
+        .or_else(|| line.strip_prefix("Exit code "))
+        .or_else(|| {
+            if vendor {
+                line.strip_prefix("Exit Code: ")
+            } else {
+                None
+            }
+        })?;
     let digits = rest.strip_prefix('-').unwrap_or(rest);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -46,15 +55,139 @@ pub fn is_command_tool(tool_name: &str) -> bool {
     )
 }
 
-/// Extract an optional exit code and bounded, redacted head error line from `error`.
-pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Option<String>) {
-    let mut end = error.len().min(ERROR_SCAN_BYTES);
-    while !error.is_char_boundary(end) {
+#[derive(Deserialize)]
+struct VendorResult<'a> {
+    #[serde(borrow, alias = "exitCode", alias = "Exit Code")]
+    exit_code: Option<&'a RawValue>,
+    #[serde(borrow)]
+    metadata: Option<&'a RawValue>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+    #[serde(borrow, alias = "Stderr")]
+    stderr: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+    #[serde(borrow, alias = "resultType")]
+    result_type: Option<&'a RawValue>,
+    #[serde(
+        borrow,
+        rename = "llmContent",
+        alias = "textResultForLlm",
+        alias = "text_result_for_llm"
+    )]
+    text: Option<&'a RawValue>,
+}
+
+pub(crate) fn integer_code(raw: &RawValue) -> Option<i32> {
+    serde_json::from_str(raw.get()).ok()
+}
+
+pub(crate) fn has_vendor_result_error(result: &RawValue) -> bool {
+    serde_json::from_str::<VendorResult<'_>>(result.get())
+        .ok()
+        .and_then(|fields| fields.error)
+        .is_some_and(|error| error.get().starts_with(['{', '"']))
+}
+
+pub(crate) fn parse_vendor_command_result(
+    result: &RawValue,
+    keep_text: bool,
+) -> (Option<i32>, Option<String>) {
+    let encoded = json_string(result);
+    let json = encoded.as_deref().unwrap_or_else(|| result.get());
+    let Ok(fields) = serde_json::from_str::<VendorResult<'_>>(json) else {
+        return encoded
+            .as_deref()
+            .map(|text| parse_vendor_command_failure(text, keep_text))
+            .unwrap_or_default();
+    };
+    let code = fields.exit_code.and_then(integer_code).or_else(|| {
+        [fields.metadata, fields.data]
+            .into_iter()
+            .flatten()
+            .filter_map(|nested| serde_json::from_str::<VendorResult<'_>>(nested.get()).ok())
+            .find_map(|nested| nested.exit_code.and_then(integer_code))
+    });
+    // Copilot's successful result includes display text, which may be shell output.
+    if fields.result_type.and_then(json_string).as_deref() == Some("success") {
+        return (code, None);
+    }
+    let text = if code.is_none() || keep_text {
+        fields.text.and_then(json_string)
+    } else {
+        None
+    };
+    let (text_code, body) = text.as_deref().map(vendor_text_outcome).unwrap_or_default();
+    let head = if keep_text {
+        let stderr = fields.stderr.and_then(json_string);
+        let text = stderr.as_deref().filter(|s| !s.is_empty()).unwrap_or(body);
+        parse_vendor_command_failure(text, true).1
+    } else {
+        None
+    };
+    (code.or(text_code), head)
+}
+
+fn json_string(raw: &RawValue) -> Option<String> {
+    raw.get().strip_prefix('"')?;
+    serde_json::from_str(raw.get()).ok()
+}
+
+fn vendor_text_outcome(text: &str) -> (Option<i32>, &str) {
+    let prefix = scan_prefix(text);
+    let Some(output) = prefix.strip_prefix("Output: ") else {
+        let code = prefix
+            .lines()
+            .next()
+            .and_then(|line| parse_exit_code_line(line.trim(), true));
+        return (code, prefix);
+    };
+    // Gemini appends the exit code just before optional process metadata.
+    if prefix.len() == text.len() {
+        let mut body = output.trim_end_matches(['\r', '\n']);
+        while let Some((before, line)) = body.rsplit_once('\n') {
+            let line = line.trim_end_matches('\r');
+            if line.starts_with("Exit Code: ") {
+                let head = before.trim_end_matches('\r');
+                return (
+                    parse_exit_code_line(line, true),
+                    if head == "(empty)" { "" } else { head },
+                );
+            }
+            if !matches!(
+                line.split_once(": ").map(|(label, _)| label),
+                Some("Signal" | "Background PIDs" | "Process Group PGID")
+            ) {
+                break;
+            }
+            body = before;
+        }
+    }
+    (None, output)
+}
+
+fn scan_prefix(text: &str) -> &str {
+    let mut end = text.len().min(ERROR_SCAN_BYTES);
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let prefix = &error[..end];
+    &text[..end]
+}
 
-    let mut lines = prefix
+/// Extract an optional exit code and bounded, redacted head error line from `error`.
+pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Option<String>) {
+    parse_failure(error, keep_text, false)
+}
+
+pub(crate) fn parse_vendor_command_failure(
+    error: &str,
+    keep_text: bool,
+) -> (Option<i32>, Option<String>) {
+    parse_failure(error, keep_text, true)
+}
+
+fn parse_failure(error: &str, keep_text: bool, vendor: bool) -> (Option<i32>, Option<String>) {
+    let mut lines = scan_prefix(error)
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line).trim());
 
@@ -62,8 +195,9 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
     let mut envelope = false;
     let exit_code = match lines.next() {
         Some(first) => {
-            if let Some(code) = parse_exit_code_line(first) {
-                envelope = first.starts_with("Exit code: ");
+            if let Some(code) = parse_exit_code_line(first, vendor) {
+                envelope = first.starts_with("Exit code: ")
+                    || (vendor && first.starts_with("Exit Code: "));
                 Some(code)
             } else {
                 first_remaining = Some(first);
@@ -210,7 +344,18 @@ mod tests {
     #[test]
     fn command_tools_only() {
         assert!(is_command_tool("Bash") && is_command_tool("PowerShell"));
-        assert!(!is_command_tool("Edit") && !is_command_tool("bash"));
+        assert!(!is_command_tool("Edit") && !is_command_tool("read_file"));
+        for tool in [
+            "run_shell_command",
+            "shell",
+            "execute",
+            "Execute",
+            "bash",
+            "terminal",
+            "run_command",
+        ] {
+            assert!(!is_command_tool(tool), "{tool}");
+        }
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use rocky_proto::hook::{DropReason, HookEvent};
-use rocky_proto::pipe::{AgentKey, Gap, GapReason, RepoInfo};
+use rocky_proto::hook::{Capture, DropReason, HookEvent, parse_hook_payload_for};
+use rocky_proto::pipe::{AgentKey, Gap, GapReason, RepoInfo, Status};
 use rocky_proto::spool::{SPOOL_VERSION, SpoolBody, SpoolRecord};
 use rockyd::gaps::Gaps;
 use rockyd::history::{HISTORY_CAP_BYTES, History, replay};
@@ -305,6 +305,40 @@ fn ingests_in_name_order_and_deletes() {
     assert_eq!(ing.health.late_events, 0);
     assert_eq!(ing.health.spool_pending, 0);
     assert!(json_left(dir.path()).is_empty());
+}
+
+#[test]
+fn generic_wrap_session_reaches_daemon_status() {
+    let spool = tempfile::tempdir().unwrap();
+    let (_h, mut history) = hist();
+    let mut ing = Ingestor::new();
+    let mut state = StatusState::new();
+    let key = AgentKey {
+        session_id: "wrapped".into(),
+        agent_id: String::new(),
+    };
+    let capture = Capture {
+        tool_text: true,
+        prompt: true,
+    };
+    for (i, (name, status)) in [("SessionStart", Status::Idle), ("Stop", Status::Done)]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": name, "session_id": "wrapped", "cwd": "/repo",
+        }))
+        .unwrap();
+        let event = parse_hook_payload_for("generic", &payload, capture).unwrap();
+        let mut rec = record(NOW + i as u64, event);
+        rec.harness = "generic".into();
+        write_record(spool.path(), "0000000000001-100.json", &rec);
+        let out = ing.ingest_once(spool.path(), &mut state, &mut stub_repo, &mut history, NOW);
+        assert_eq!(out.changes.upserted, vec![key.clone()]);
+        let agent = state.get(&key).unwrap();
+        assert_eq!(agent.status, status);
+        assert_eq!(agent.harness.as_deref(), Some("generic"));
+    }
 }
 
 #[test]

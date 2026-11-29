@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -13,9 +14,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { inspectAll, removeAll, removeCardData, type AutoContext } from "../setup/auto/engine.js";
+import { applyAll, inspectAll, removeAll, removeCardData, type AutoContext } from "../setup/auto/engine.js";
+import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
+import { readExpected, type ConsentRecord } from "../setup/auto/state.js";
 import { skipIfSymlinkUnavailable } from "./symlink-capability.js";
 
 interface Fixture {
@@ -67,6 +70,90 @@ function fixture(t: test.TestContext, env: NodeJS.ProcessEnv = {}): Fixture {
     },
   };
 }
+
+function hookFixture(t: test.TestContext) {
+  const f = fixture(t);
+  const claudeDir = join(f.home, ".claude");
+  const codexHome = join(f.home, ".codex");
+  mkdirSync(claudeDir);
+  mkdirSync(codexHome);
+  f.ctx.paths.deskHookBin = join(f.root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
+  writeFileSync(f.ctx.paths.deskHookBin, "");
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: f.ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  return { ...f, record, settings: join(claudeDir, "settings.json"), hooks: join(codexHome, "hooks.json") };
+}
+
+test("registered hook adapters plan and apply in detection order, and remove even when disabled", async (t) => {
+  const { ctx, home, record, settings, hooks } = hookFixture(t);
+  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex"]);
+  const orderedTargets = [
+    ["claude-code", "agent-hooks", settings],
+    ["claude-code", "desk-hooks", settings],
+    ["claude-code", "mcp", join(home, ".claude.json")],
+    ["codex", "desk-hooks", hooks],
+  ];
+  const targetOrder = ({ harness, kind, path }: ReturnType<typeof inspectAll>[number]) => [harness, kind, path];
+  assert.deepEqual(inspectAll(ctx, { ...record, shell_hook: true }).map(targetOrder), [
+    ...orderedTargets,
+    ["shell", "shell-hook", join(home, ".bashrc")],
+  ]);
+  assert.equal(existsSync(settings), false);
+  assert.equal(existsSync(hooks), false);
+
+  const applied = await applyAll(ctx, record);
+  assert.deepEqual(applied.map(targetOrder), orderedTargets);
+  assert.ok(applied.every(({ state }) => state === "written"));
+  assert.deepEqual(readExpected(ctx.rockyHome).files.map(({ path }) => path), [settings, join(home, ".claude.json"), hooks]);
+
+  record.harness_off = ["claude-code", "codex"];
+  const removed = (await removeAll(ctx, record)).map(targetOrder);
+  assert.deepEqual(removed.slice(0, 4), [orderedTargets[0], orderedTargets[1], orderedTargets[3], orderedTargets[2]]);
+  assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), {});
+  assert.deepEqual(JSON.parse(readFileSync(hooks, "utf8")), {});
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
+for (const disabled of ["claude-code", "codex"] as const) {
+  test(`harness_off skips the ${disabled} hook adapter in plan and apply`, async (t) => {
+    const { ctx, record, settings, hooks } = hookFixture(t);
+    record.harness_off = [disabled];
+    const active = disabled === "claude-code" ? "codex" : "claude-code";
+    const activePath = active === "claude-code" ? settings : hooks;
+    const disabledPath = disabled === "claude-code" ? settings : hooks;
+    for (const reports of [inspectAll(ctx, record), await applyAll(ctx, record)]) {
+      assert.ok(reports.some(({ harness, path }) => harness === active && path === activePath));
+      assert.ok(reports.every(({ harness }) => harness !== disabled));
+    }
+    assert.equal(existsSync(activePath), true);
+    assert.equal(existsSync(disabledPath), false);
+  });
+}
+
+test("hook adapter dispatch preserves outside-home refusals throughout setup", async (t) => {
+  const { ctx, root, record } = hookFixture(t);
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  const settings = join(outside, "settings.json");
+  const hooks = join(outside, "hooks.json");
+  const original = '{"user": true}\n';
+  writeFileSync(settings, original);
+  writeFileSync(hooks, original);
+  record.config_dirs = {
+    "claude-code": [{ location: outside, last_seen: ctx.now() }],
+    codex: [{ location: outside, last_seen: ctx.now() }],
+  };
+  const refusals = [
+    { harness: "claude-code", kind: "agent-hooks", path: settings, state: "refused", detail: "outside-home" },
+    { harness: "codex", kind: "desk-hooks", path: hooks, state: "refused", detail: "outside-home" },
+  ];
+  for (const reports of [inspectAll(ctx, record), await applyAll(ctx, record), await removeAll(ctx, record)]) {
+    assert.deepEqual(reports.filter(({ path }) => path === settings || path === hooks), refusals);
+  }
+  assert.equal(readFileSync(settings, "utf8"), original);
+  assert.equal(readFileSync(hooks, "utf8"), original);
+});
 
 function transactionFixture(
   directory: string,

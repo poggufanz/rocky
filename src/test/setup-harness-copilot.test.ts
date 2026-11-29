@@ -61,24 +61,26 @@ test("not-found binary writes nothing", async (t) => {
   assert.equal((await adapter.configure(REGISTRATION, false)).status, "skipped");
 });
 
-test("COPILOT_HOME selects the config root", async (t) => {
+test("Copilot reads the default and COPILOT_HOME MCP files", async (t) => {
   const dir = tempDir(t);
-  const copilotHome = join(dir, "custom-copilot-home");
-  mkdirSync(copilotHome, { recursive: true });
-  const expected = join(copilotHome, "config.json");
-  writeFileSync(expected, JSON.stringify({
-    mcpServers: {
-      rocky: { type: "local", command: REGISTRATION.command, args: [...REGISTRATION.args], env: { ...REGISTRATION.env } },
-    },
-  }));
   const bin = fakeCopilotBin(dir);
-  const adapter = createHarnessCopilotAdapter({
-    runner: fakeRunner({ [`${bin} --version`]: { status: 0, stdout: "copilot 1.0.0" } }),
-    platform: fakePlatform(dir, { copilot: bin }),
-    env: { COPILOT_HOME: copilotHome } as NodeJS.ProcessEnv,
-    home: dir,
-  });
-  assert.equal((await adapter.inspect(REGISTRATION)).state, "identical");
+  for (const override of [undefined, join(dir, "custom-copilot-home")]) {
+    const copilotHome = override ?? join(dir, ".copilot");
+    mkdirSync(copilotHome, { recursive: true });
+    writeFileSync(join(copilotHome, "mcp-config.json"), JSON.stringify({
+      mcpServers: {
+        rocky: { type: "local", command: REGISTRATION.command, args: [...REGISTRATION.args], env: { ...REGISTRATION.env } },
+      },
+    }));
+    writeFileSync(join(copilotHome, "config.json"), "{}");
+    const adapter = createHarnessCopilotAdapter({
+      runner: fakeRunner({ [`${bin} --version`]: { status: 0, stdout: "copilot 1.0.0" } }),
+      platform: fakePlatform(dir, { copilot: bin }),
+      env: override === undefined ? {} : { COPILOT_HOME: override },
+      home: dir,
+    });
+    assert.equal((await adapter.inspect(REGISTRATION)).state, "identical", copilotHome);
+  }
 });
 
 test("conflict without replace leaves the file untouched", async (t) => {
