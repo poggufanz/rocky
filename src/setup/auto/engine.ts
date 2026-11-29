@@ -5,7 +5,7 @@
  * expected bytes were found after the write is reported as healthy.
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, type Stats } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, posix, win32 } from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { defaultAgentHooksTarget, hasOwnedGateGroup } from "../agent-hooks.js";
 import type { McpRegistration } from "../clients.js";
@@ -186,6 +186,10 @@ function claudeSettingsTargets(ctx: AutoContext, locations: readonly string[]): 
 
 type CodexTarget = CodexHooksTarget & { refusal?: string };
 
+function codexPathKey(path: string, platform: NodeJS.Platform): string {
+  return platform === "win32" ? win32.normalize(path).toLowerCase() : posix.normalize(path);
+}
+
 function codexHooksTargets(
   d: DetectEnv,
   locations: readonly string[],
@@ -193,7 +197,7 @@ function codexHooksTargets(
 ): CodexTarget[] {
   const targets = new Map<string, CodexTarget | undefined>();
   function add(target: CodexTarget, skip = false): void {
-    const key = canonicalPath(target.hooksPath, { platform: d.platform });
+    const key = codexPathKey(target.hooksPath, d.platform);
     if (!targets.has(key)) targets.set(key, skip ? undefined : target);
   }
 
@@ -237,7 +241,7 @@ function managedCodexHomes(expected: ExpectedRecord, d: DetectEnv): Map<string, 
     // Older installs only recorded their hook files in the drift check.
     ...expected.files.filter(isCodexDeskExpectation).map((file) => dirname(file.path)),
   ];
-  return new Map(homes.map((home) => [canonicalPath(home, { platform: d.platform }), home]));
+  return new Map(homes.map((home) => [codexPathKey(home, d.platform), home]));
 }
 
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
@@ -401,7 +405,7 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
         const hookReports = await applyCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths);
         reports.push(...hookReports);
         if (hookReports.some((report) => report.state === "ok" || report.state === "written")) {
-          const key = canonicalPath(target.codexHome, { platform: ctx.detect.platform });
+          const key = codexPathKey(target.codexHome, ctx.detect.platform);
           if (!managedHomes.has(key)) {
             managedHomes.set(key, target.codexHome);
             // Keep ownership even if a later target or the final verification fails.
@@ -520,7 +524,7 @@ async function removeCodexTargets(
   const reports: AutoTargetReport[] = [];
   const locations = [...locationsOf(record, "codex"), ...managedHomes.values()];
   for (const target of codexHooksTargets(ctx.detect, locations, { includeMissingDefault: true })) {
-    const key = canonicalPath(target.codexHome, { platform: ctx.detect.platform });
+    const key = codexPathKey(target.codexHome, ctx.detect.platform);
     const refusal = codexHooksRefusal(target, ctx.detect);
     if (refusal !== undefined) {
       // Validation also reports unreadable locations as missing. Only ENOENT

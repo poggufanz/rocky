@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -348,6 +348,47 @@ test("auto setup silently skips absent and unmarked Orca Codex homes", async (t)
   mkdirSync(join(orcaHome, "hooks.json"));
   assert.deepEqual(codexReports(await auto("apply")), []);
   assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
+test("auto apply requires a marker when CODEX_HOME is the Orca runtime home", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  const orcaHome = orcaRuntimeHome(ctx);
+  ctx.detect.env.CODEX_HOME = orcaHome;
+  const hooksPath = join(orcaHome, "hooks.json");
+  mkdirSync(orcaHome, { recursive: true });
+
+  await auto("apply");
+  assert.deepEqual(readdirSync(orcaHome), []);
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+
+  writeFileSync(join(orcaHome, "config.toml"), '# Orca profile\n');
+  const recordedHome = process.platform === "win32" ? join(dirname(orcaHome), "HOME") : orcaHome;
+  const applied = await auto("config-dir", "codex", recordedHome);
+  const targets = applied.targets.filter(({ harness, kind }) => harness === "codex" && kind === "desk-hooks");
+  assert.deepEqual(targets.map(({ path, state }) => [path, state]), [[hooksPath, "written"]]);
+  assert.deepEqual(readExpected(ctx.rockyHome).files.map(({ path }) => path), [hooksPath]);
+});
+
+test("auto apply keeps distinct Codex targets whose paths differ by a zero-width character", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  const orcaHome = orcaRuntimeHome(ctx);
+  const otherHome = join(dirname(orcaHome), "ho\u200bme");
+  ctx.detect.env.CODEX_HOME = otherHome;
+  const orcaHooksPath = join(orcaHome, "hooks.json");
+  const otherHooksPath = join(otherHome, "hooks.json");
+  mkdirSync(orcaHome, { recursive: true });
+  mkdirSync(otherHome);
+  writeFileSync(orcaHooksPath, JSON.stringify(orcaHooks));
+  writeFileSync(otherHooksPath, '{"hooks":{}}\n');
+
+  const applied = await auto("apply");
+  for (const path of [otherHooksPath, orcaHooksPath]) {
+    assert.equal(codexDeskReport(applied, path)?.state, "written", path);
+    assert.match(readFileSync(path, "utf8"), /desk-hook codex/);
+  }
+  const expected = readExpected(ctx.rockyHome);
+  assert.deepEqual(expected.files.map(({ path }) => path), [otherHooksPath, orcaHooksPath]);
+  assert.deepEqual(expected.managed_codex_homes, [otherHome, orcaHome]);
 });
 
 test("auto setup ignores a symlinked Orca Codex home", async (t) => {

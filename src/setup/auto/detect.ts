@@ -108,14 +108,16 @@ const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "copilot-cli": ["config.json"],
 };
 
-export function knownCodexRuntimeHomes(d: DetectEnv): string[] {
+function orcaCodexRuntimeHome(d: DetectEnv): string {
   const base = d.platform === "win32" ? d.appData ?? join(d.home, "AppData", "Roaming")
     : d.platform === "darwin" ? join(d.home, "Library", "Application Support")
     : d.env.XDG_CONFIG_HOME || join(d.home, ".config");
-  const candidate = join(base, "orca", "codex-runtime-home", "home");
-  if (!d.fileExists(candidate) || !validateConfigLocation("codex", candidate, d).ok) return [];
-  // Discovery requires a real marker file even when the candidate is also CODEX_HOME.
-  return CODEX_DIRECTORY_MARKERS.some((marker) => d.isFile(join(candidate, marker))) ? [candidate] : [];
+  return join(base, "orca", "codex-runtime-home", "home");
+}
+
+export function knownCodexRuntimeHomes(d: DetectEnv): string[] {
+  const candidate = orcaCodexRuntimeHome(d);
+  return d.fileExists(candidate) && validateConfigLocation("codex", candidate, d).ok ? [candidate] : [];
 }
 
 function realpath(value: string): string | undefined {
@@ -174,6 +176,16 @@ export function validateConfigLocation(
   const homeReal = realpath(d.home);
   if (homeReal === undefined || !isStrictlyUnder(real, homeReal, d.platform)) {
     return { ok: false, reason: "outside-home" };
+  }
+
+  if (harness === "codex") {
+    const orcaHome = orcaCodexRuntimeHome(d);
+    // The managed home needs a marker even when CODEX_HOME points to it.
+    if (api.isAbsolute(orcaHome) && api.relative(orcaHome, value) === "") {
+      return CODEX_DIRECTORY_MARKERS.some((marker) => d.isFile(api.join(value, marker)))
+        ? { ok: true, location: value }
+        : { ok: false, reason: "no-harness-file" };
+    }
   }
 
   // Codex can use hooks.json as its first config file in an existing default home.
