@@ -22,8 +22,8 @@ import { codexRockyBlock } from "../setup/harness-codex.js";
 const binDir = process.platform === "win32" ? "C:\\Program Files\\Rocky" : "/opt/Rocky Desk";
 const binName = process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook";
 const deskBin = join(binDir, binName);
-const deskCommand = '"' + deskBin + '" desk-hook codex';
-const previousDeskCommand = '"' + join(binDir, "previous", binName) + '" desk-hook codex';
+const deskCommand = process.platform === "win32" ? `& '${deskBin}' desk-hook codex` : '"' + deskBin + '" desk-hook codex';
+const previousDeskCommand = '"C:\\Program Files\\Rocky\\previous\\rocky-hook.exe" desk-hook codex';
 const cliCommand = rockyHookCommand("codex");
 const description = "Keep my hook settings";
 
@@ -49,19 +49,35 @@ const expectedEntries = {
   Interrupt: [deskGroup(3)],
 };
 
-test("Codex Desk builds and recognizes the canonical quoted rocky-hook command", () => {
-  for (const name of ["rocky-hook", "rocky-hook.exe"]) {
-    const bin = join(binDir, name);
+test("Codex Desk invokes Windows hook paths as PowerShell literals", () => {
+  for (const [bin, expected] of [
+    ["C:\\Rocky\\rocky-hook.exe", "& 'C:\\Rocky\\rocky-hook.exe' desk-hook codex"],
+    ["C:\\Program Files\\Rocky\\rocky-hook", "& 'C:\\Program Files\\Rocky\\rocky-hook' desk-hook codex"],
+    ["C:\\Rocky's $bin\\‘current’\\rocky-hook.exe", "& 'C:\\Rocky''s $bin\\‘‘current’’\\rocky-hook.exe' desk-hook codex"],
+  ]) {
     const command = codexDeskHookCommand(bin, (path) => path === bin);
-    assert.equal(command, '"' + bin + '" desk-hook codex');
+    assert.equal(command, expected);
     assert.equal(isRockyCodexDeskHookCommand(command), true);
+    assert.equal(isRockyCodexDeskHookCommand('"' + bin + '" desk-hook codex'), true);
   }
+});
 
+test("Codex Desk keeps POSIX double quoting and shell escapes", () => {
+  const path = "/opt/Rocky $Desk/rocky-hook";
+  const command = '"/opt/Rocky \\$Desk/rocky-hook" desk-hook codex';
+  assert.equal(codexDeskHookCommand(path, () => true), command);
+  assert.equal(isRockyCodexDeskHookCommand(command), true);
+});
+
+test("Codex Desk only recognizes its exact command forms", () => {
   for (const foreign of [
     deskBin + " desk-hook codex",
     deskCommand + " extra",
     deskCommand.replace(" codex", " claude-code"),
     '"' + join(binDir, "other") + '" desk-hook codex',
+    "& '/opt/Rocky/rocky-hook' desk-hook codex",
+    "& 'C:\\Rocky\\rocky-hook.exe' ; & 'C:\\Rocky\\rocky-hook.exe' desk-hook codex",
+    "& 'C:\\Rocky%HOME%\\rocky-hook.exe' desk-hook codex",
     cliCommand,
   ]) {
     assert.equal(isRockyCodexDeskHookCommand(foreign), false, foreign);
@@ -165,7 +181,7 @@ test("Codex Desk removal leaves CLI hooks, Windows overrides, and foreign hooks 
     description,
     hooks: {
       PreToolUse: [{ matcher: "*", ...deskGroup() }],
-      Stop: [{ hooks: [foreign, commandHandler(deskCommand), cli, override] }],
+      Stop: [{ hooks: [foreign, commandHandler(deskCommand), commandHandler(previousDeskCommand), cli, override] }],
     },
   };
   const before = structuredClone(existing);

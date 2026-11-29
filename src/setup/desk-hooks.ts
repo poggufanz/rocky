@@ -268,6 +268,7 @@ export async function uninstallDeskHooks(
 }
 
 export const CODEX_DESK_MARKER = "desk-hook codex";
+const CODEX_DESK_WINDOWS_PREFIX = "& '";
 
 export const CODEX_DESK_EVENTS = [
   "SessionStart",
@@ -281,8 +282,8 @@ export const CODEX_DESK_EVENTS = [
   "Interrupt",
 ] as const;
 
-export function codexDeskHookCommand(hookBin: string, fileExists: (path: string) => boolean = isRegularFile): string {
-  const bin = requireSafeAbsolutePath(hookBin, "Codex desk hook");
+function codexDeskHookPathStyle(bin: string): "windows" | "posix" {
+  requireSafeAbsolutePath(bin, "Codex desk hook");
   if (/["%!]/.test(bin)) throw new Error("Codex desk hook path is unsafe for command line");
   const windowsPath = win32.isAbsolute(bin) && !posix.isAbsolute(bin);
   if (windowsPath && win32.parse(bin).root === "\\") {
@@ -292,7 +293,17 @@ export function codexDeskHookCommand(hookBin: string, fileExists: (path: string)
   if (/[\\/]$/.test(bin) || (name !== "rocky-hook" && name !== "rocky-hook.exe")) {
     throw new Error("Codex desk hook path must be the rocky-hook binary");
   }
+  return windowsPath ? "windows" : "posix";
+}
+
+export function codexDeskHookCommand(bin: string, fileExists: (path: string) => boolean = isRegularFile): string {
+  const style = codexDeskHookPathStyle(bin);
   if (!fileExists(bin)) throw new Error("Codex desk hook path does not exist");
+  if (style === "windows") {
+    // PowerShell invokes a quoted path with &, and treats smart single quotes as delimiters too.
+    const literal = bin.replace(/['\u2018-\u201b]/g, "$&$&");
+    return CODEX_DESK_WINDOWS_PREFIX + literal + "' " + CODEX_DESK_MARKER;
+  }
   return quotePath(bin) + " " + CODEX_DESK_MARKER;
 }
 
@@ -300,8 +311,16 @@ export function isRockyCodexDeskHookCommand(command: string): boolean {
   const suffix = " " + CODEX_DESK_MARKER;
   if (typeof command !== "string" || !command.endsWith(suffix)) return false;
   try {
+    const windowsSuffix = "'" + suffix;
+    if (command.startsWith(CODEX_DESK_WINDOWS_PREFIX) && command.endsWith(windowsSuffix)) {
+      const bin = command.slice(CODEX_DESK_WINDOWS_PREFIX.length, -windowsSuffix.length)
+        .replace(/(['\u2018-\u201b])\1/g, "$1");
+      return codexDeskHookCommand(bin, () => true) === command;
+    }
     const parsed = parseQuotedCommandPath(command, 0);
-    return command.slice(parsed.next) === suffix && codexDeskHookCommand(parsed.value, () => true) === command;
+    if (command.slice(parsed.next) !== suffix) return false;
+    codexDeskHookPathStyle(parsed.value);
+    return quotePath(parsed.value) + suffix === command;
   } catch {
     return false;
   }
