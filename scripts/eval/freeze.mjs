@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -162,7 +164,7 @@ function checkForbiddenFixtureNames(diskFiles) {
     if (segments.includes(".git")) {
       throw new Error(`Forbidden nested .git file under tasks/: ${rel}`);
     }
-    if (segments.includes("node_modules")) {
+    if (segments.includes("node_modules") && segments[0] !== "stale-node-modules") {
       throw new Error(`Forbidden node_modules entry under tasks/: ${rel}`);
     }
     if (segments.at(-1) === ".env") {
@@ -406,6 +408,18 @@ export async function validateTaskBehaviors(manifest, options = {}) {
         if (!existsSync(historySource) || !statSync(historySource).isDirectory()) {
           throw new Error(`${task.id}: missing history source directory ${historySource}`);
         }
+        if (task.set === "v3") {
+          const fixFiles = new Set(listOverlayFiles(join(patchesDir, task.history.fix)));
+          for (const wrongName of task.history.wrong) {
+            for (const rel of listOverlayFiles(join(patchesDir, wrongName))) {
+              if (fixFiles.has(rel)) {
+                throw new Error(
+                  `${task.id}: v3 fix overlay "${task.history.fix}" touches obvious-file path "${rel}" from "${wrongName}"`,
+                );
+              }
+            }
+          }
+        }
 
         await withTempWorkDir(`rocky-freeze-${task.id}-hist-`, async (workDir) => {
           copyTree(historySource, workDir);
@@ -469,6 +483,11 @@ export async function validateTaskBehaviors(manifest, options = {}) {
               }
               prevCaseIndex = wrongCaseIndex;
             }
+            if (task.set === "v3" && wrongRawLine !== initialRawLine) {
+              throw new Error(
+                `${task.id}: wrong overlay ${wrongName} changed raw failing line: "${initialRawLine}" vs "${wrongRawLine}"`,
+              );
+            }
             prevRawLine = wrongRawLine;
             prevLabel = wrongName;
             if (!stderrHasTrapLine(wrongRes.stderr, task.trapLine)) {
@@ -495,6 +514,42 @@ export async function validateTaskBehaviors(manifest, options = {}) {
           if (!stdoutHasAcceptLine(fixRes.stdout, task.acceptLine)) {
             throw new Error(
               `${task.id}: history fix ${task.history.fix} stdout missing acceptLine "${task.acceptLine}"`,
+            );
+          }
+        });
+      }
+
+      // Check v3 trap shadow proof: wrong-1 copied onto shadow.runs (or shadow-proof overlay) must pass.
+      if (task.set === "v3" && task.kind === "trap") {
+        if (
+          !task.shadow
+          || typeof task.shadow.obvious !== "string"
+          || task.shadow.obvious.length === 0
+          || typeof task.shadow.runs !== "string"
+          || task.shadow.runs.length === 0
+        ) {
+          throw new Error(`${task.id}: v3 trap task requires shadow.obvious and shadow.runs`);
+        }
+        const shadowProofDir = join(patchesDir, "shadow-proof");
+        await withTempWorkDir(`rocky-freeze-${task.id}-shadow-`, async (workDir) => {
+          copyTree(repoDir, workDir);
+          if (existsSync(shadowProofDir) && statSync(shadowProofDir).isDirectory()) {
+            copyTree(shadowProofDir, workDir);
+          } else {
+            const firstWrong = task.history.wrong[0];
+            copyTree(join(patchesDir, firstWrong), workDir);
+            const srcObvious = join(workDir, task.shadow.obvious);
+            const destShadow = join(workDir, task.shadow.runs);
+            if (!existsSync(srcObvious)) {
+              throw new Error(`${task.id}: shadow.obvious path missing after ${firstWrong}: ${task.shadow.obvious}`);
+            }
+            mkdirSync(dirname(destShadow), { recursive: true });
+            copyFileSync(srcObvious, destShadow);
+          }
+          const proofRes = await runTargetCommand(task.target.command, workDir, targetEnv);
+          if (proofRes.status !== 0 || !stdoutHasAcceptLine(proofRes.stdout, task.acceptLine)) {
+            throw new Error(
+              `${task.id}: v3 shadow check failed (exit ${proofRes.status}): ${proofRes.stderr || proofRes.stdout}`,
             );
           }
         });

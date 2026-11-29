@@ -1,0 +1,15 @@
+{
+  "name": "pricing-pkg",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "exports": {
+    ".": {
+      "compat": "./src/compat/price.js",
+      "default": "./src/price.js"
+    }
+  }
+}

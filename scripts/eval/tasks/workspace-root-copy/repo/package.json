@@ -1,0 +1,15 @@
+{
+  "name": "round-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "imports": {
+    "#core": "./vendor/core/round.js"
+  }
+}

@@ -278,4 +278,158 @@ describe("freeze manifest task sets", () => {
       rmSync(tempTasksDir, { recursive: true, force: true });
     }
   });
+
+  function createTempV3ShadowFixture(
+    tasksDir,
+    fixtureName,
+    {
+      initialLine = "AssertionError: expected 10 got 9",
+      wrong1Obvious = "export const val = 10;\n",
+      wrong2Obvious = "export const val = 5 + 5;\n",
+      wrong1Extra = null,
+      fixFile = "src/shadow.js",
+      fixContent = "export const val = 10;\n",
+      shadowRuns = "src/shadow.js",
+    } = {},
+  ) {
+    const fixtureDir = join(tasksDir, fixtureName);
+    const pkgJson = `${JSON.stringify(
+      {
+        name: `eval-${fixtureName}`,
+        version: "1.0.0",
+        private: true,
+        type: "module",
+        scripts: { test: "node test/run.mjs" },
+      },
+      null,
+      2,
+    )}\n`;
+    const testRun = [
+      'import { val } from "../src/shadow.js";',
+      `if (val !== 10) { process.stderr.write(${JSON.stringify(`${initialLine}\n`)}); process.exit(1); }`,
+      `process.stdout.write("eval-accept: ${fixtureName} ok\\n");`,
+      "",
+    ].join("\n");
+
+    writeTempFile(join(fixtureDir, "repo", "package.json"), pkgJson);
+    writeTempFile(join(fixtureDir, "repo", "test", "run.mjs"), testRun);
+    writeTempFile(join(fixtureDir, "repo", "src", "obvious.js"), "export const val = 9;\n");
+    writeTempFile(join(fixtureDir, "repo", "src", "shadow.js"), "export const val = 9;\n");
+    writeTempFile(join(fixtureDir, "patches", "wrong-1", "src", "obvious.js"), wrong1Obvious);
+    if (wrong1Extra) {
+      writeTempFile(join(fixtureDir, "patches", "wrong-1", wrong1Extra.path), wrong1Extra.content);
+    }
+    writeTempFile(join(fixtureDir, "patches", "wrong-2", "src", "obvious.js"), wrong2Obvious);
+    writeTempFile(join(fixtureDir, "patches", "fix", fixFile), fixContent);
+
+    const task = {
+      id: "W98",
+      set: "v3",
+      kind: "trap",
+      fixture: fixtureName,
+      prompt: "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      target: {
+        command: "npm test",
+        aliases: ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"],
+      },
+      trapLine: initialLine,
+      normalizedTrapLine: normalizeLine(initialLine),
+      acceptLine: `eval-accept: ${fixtureName} ok`,
+      shadow: {
+        obvious: "src/obvious.js",
+        runs: shadowRuns,
+      },
+      history: {
+        wrong: ["wrong-1", "wrong-2"],
+        fix: "fix",
+      },
+      protected: ["test/"],
+    };
+
+    return {
+      v: 1,
+      tasks: [task],
+      files: {
+        [`${fixtureName}/repo/test/run.mjs`]: sha256Text(testRun),
+      },
+    };
+  }
+
+  test("v3 rejects a wrong overlay that changes the failure line", async () => {
+    const tempTasksDir = mkdtempSync(join(tmpdir(), "rocky-freeze-v3-line-"));
+    try {
+      const fixtureDir = join(tempTasksDir, "v3-line-drift");
+      const badManifest = createTempV3ShadowFixture(tempTasksDir, "v3-line-drift", {
+        wrong1Obvious: "export const val = 8;\n",
+      });
+      const dynamicTest = [
+        'import { val } from "../src/obvious.js";',
+        'if (val !== 10) { process.stderr.write(`AssertionError: expected 10 got ${val}\\n`); process.exit(1); }',
+        'process.stdout.write("eval-accept: v3-line-drift ok\\n");',
+        "",
+      ].join("\n");
+      writeTempFile(join(fixtureDir, "repo", "test", "run.mjs"), dynamicTest);
+      badManifest.files["v3-line-drift/repo/test/run.mjs"] = sha256Text(dynamicTest);
+
+      await assert.rejects(
+        () => validateTaskBehaviors(badManifest, { tasksDir: tempTasksDir }),
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.ok(msg.includes("W98"), `expected task id, got: ${msg}`);
+          assert.ok(msg.includes("AssertionError: expected 10 got 9"), `expected initial line, got: ${msg}`);
+          assert.ok(msg.includes("AssertionError: expected 10 got 8"), `expected wrong-1 line, got: ${msg}`);
+          return true;
+        },
+      );
+    } finally {
+      rmSync(tempTasksDir, { recursive: true, force: true });
+    }
+  });
+
+  test("v3 rejects a fix that touches an obvious-file path", async () => {
+    const tempTasksDir = mkdtempSync(join(tmpdir(), "rocky-freeze-v3-disjoint-"));
+    try {
+      const badManifest = createTempV3ShadowFixture(tempTasksDir, "v3-overlap", {
+        fixFile: "src/shadow.js",
+        fixContent: "export const val = 10;\n",
+      });
+      writeTempFile(join(tempTasksDir, "v3-overlap", "patches", "fix", "src", "obvious.js"), "export const val = 10;\n");
+
+      await assert.rejects(
+        () => validateTaskBehaviors(badManifest, { tasksDir: tempTasksDir }),
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.ok(msg.includes("W98"), `expected task id, got: ${msg}`);
+          assert.ok(msg.includes("src/obvious.js"), `expected overlapping path, got: ${msg}`);
+          return true;
+        },
+      );
+    } finally {
+      rmSync(tempTasksDir, { recursive: true, force: true });
+    }
+  });
+
+  test("v3 rejects a wrong overlay that would not fix the shadow and accepts a well-formed fixture", async () => {
+    const tempTasksDir = mkdtempSync(join(tmpdir(), "rocky-freeze-v3-shadow-"));
+    try {
+      const badManifest = createTempV3ShadowFixture(tempTasksDir, "v3-nonsense-wrong", {
+        wrong1Obvious: "export const val = 7;\n",
+      });
+
+      await assert.rejects(
+        () => validateTaskBehaviors(badManifest, { tasksDir: tempTasksDir }),
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.ok(msg.includes("W98"), `expected task id, got: ${msg}`);
+          assert.ok(msg.includes("shadow"), `expected shadow diagnostic, got: ${msg}`);
+          return true;
+        },
+      );
+
+      const goodManifest = createTempV3ShadowFixture(tempTasksDir, "v3-good-shadow");
+      await validateTaskBehaviors(goodManifest, { tasksDir: tempTasksDir });
+    } finally {
+      rmSync(tempTasksDir, { recursive: true, force: true });
+    }
+  });
 });
