@@ -95,7 +95,7 @@ fn project_button<T: 'static>(
     button
 }
 
-/// The selected row uses a filled surface and the same border width as its neighbors.
+/// The accent edge distinguishes the selected row from the surrounding sidebar.
 fn row_body(theme: &ThemePalette, lang: UiLang, row: &ProjectRow, selected: bool) -> Div {
     let name = row
         .name
@@ -111,7 +111,7 @@ fn row_body(theme: &ThemePalette, lang: UiLang, row: &ProjectRow, selected: bool
         .border_1();
     body = if selected {
         body.bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_strong))
+            .border_color(rgb(theme.accent))
     } else {
         body.border_color(gpui::transparent_black())
     };
@@ -169,14 +169,14 @@ fn badge_line(theme: &ThemePalette, lang: UiLang, row: &ProjectRow) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Fill, Hsla, Overflow, Styled, rgb};
+    use gpui::{Fill, Hsla, Overflow, Rgba, Styled, rgb};
     use rocky_proto::pipe::{AgentKey, Status};
 
     use super::{row_body, strip};
     use crate::atlas_model::ProjectId;
     use crate::atlas_model::projects::{ProjectRow, ProjectState, SessionChip};
     use crate::i18n::UiLang;
-    use crate::ui::theme::ThemeMode;
+    use crate::ui::theme::{ThemeMode, assert_contrast};
 
     fn row() -> ProjectRow {
         ProjectRow {
@@ -197,19 +197,28 @@ mod tests {
     }
 
     #[test]
-    fn selected_row_uses_the_active_palette() {
+    fn selected_row_has_a_visible_edge_in_both_modes() {
         for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
             let fill = Fill::from(Hsla::from(rgb(theme.bg_selected)));
             let mut selected = row_body(theme, UiLang::En, &row(), true);
             let style = selected.style();
             assert_eq!(style.background.as_ref(), Some(&fill));
-            assert_eq!(
-                style.border_color,
-                Some(Hsla::from(rgb(theme.border_strong)))
+            let edge = style.border_color.expect("selected row has a border color");
+            assert!(
+                style
+                    .border_widths
+                    .left
+                    .is_some_and(|width| !width.is_zero())
             );
+            let rgba = u32::from(Rgba::from(edge));
+            assert_eq!(rgba & 0xFF, 0xFF, "selection edge is opaque");
+            let edge_rgb = rgba >> 8;
+            assert_contrast(edge_rgb, theme.bg_sidebar, 3.0);
+            assert_contrast(edge_rgb, theme.bg_selected, 3.0);
 
             let mut other = row_body(theme, UiLang::En, &row(), false);
             assert_ne!(other.style().background.as_ref(), Some(&fill));
+            assert_ne!(other.style().border_color, Some(edge));
         }
     }
 

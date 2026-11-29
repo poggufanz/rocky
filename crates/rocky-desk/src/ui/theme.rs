@@ -1,5 +1,7 @@
 //! Semantic RGB colors for the desk's two appearance modes.
 
+use rocky_proto::pipe::Status;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
     #[default]
@@ -129,12 +131,30 @@ impl ThemePalette {
             diff_del_fg: 0xB42318,
         }
     }
+
+    pub(crate) fn status_colors(&self, status: Status) -> StatusColors {
+        match status {
+            Status::NeedsYou => self.status_attention,
+            Status::Working => self.status_running,
+            Status::Done => self.status_done,
+            Status::Failed => self.status_failed,
+            Status::Idle | Status::Ended => StatusColors {
+                bg: self.bg_surface_hover,
+                fg: self.text_secondary,
+            },
+        }
+    }
+
+    pub(crate) fn timer_color(&self, status: Status) -> u32 {
+        match status {
+            Status::NeedsYou | Status::Working => self.status_colors(status).fg,
+            Status::Done | Status::Failed | Status::Idle | Status::Ended => self.text_secondary,
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(super) fn assert_contrast(fg: u32, bg: u32, minimum: f64) {
     fn luminance(color: u32) -> f64 {
         let linear = |shift| {
             let srgb = f64::from((color >> shift) & 0xFF_u32) / 255.0;
@@ -147,13 +167,59 @@ mod tests {
         0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
     }
 
-    fn assert_contrast(fg: u32, bg: u32, minimum: f64) {
-        let (a, b) = (luminance(fg), luminance(bg));
-        let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-        assert!(
-            ratio >= minimum,
-            "#{fg:06X} on #{bg:06X} gives {ratio:.2}:1, expected at least {minimum}:1"
-        );
+    let (a, b) = (luminance(fg), luminance(bg));
+    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    assert!(
+        ratio >= minimum,
+        "#{fg:06X} on #{bg:06X} gives {ratio:.2}:1, expected at least {minimum}:1"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_colors_use_the_semantic_pair_for_every_status() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let neutral = StatusColors {
+                bg: theme.bg_surface_hover,
+                fg: theme.text_secondary,
+            };
+            for (status, expected) in [
+                (Status::Idle, neutral),
+                (Status::Working, theme.status_running),
+                (Status::NeedsYou, theme.status_attention),
+                (Status::Done, theme.status_done),
+                (Status::Failed, theme.status_failed),
+                (Status::Ended, neutral),
+            ] {
+                let actual = theme.status_colors(status);
+                assert_eq!(
+                    (actual.bg, actual.fg),
+                    (expected.bg, expected.fg),
+                    "{mode:?} {status:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timers_use_active_tones_and_secondary_for_inactive_statuses() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            for (status, expected) in [
+                (Status::Idle, theme.text_secondary),
+                (Status::Working, theme.status_running.fg),
+                (Status::NeedsYou, theme.status_attention.fg),
+                (Status::Done, theme.text_secondary),
+                (Status::Failed, theme.text_secondary),
+                (Status::Ended, theme.text_secondary),
+            ] {
+                assert_eq!(theme.timer_color(status), expected, "{mode:?} {status:?}");
+            }
+        }
     }
 
     #[test]

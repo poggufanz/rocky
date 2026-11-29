@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, Pixels, div, px, rgb, svg};
 use rocky_proto::pipe::Status;
 
-use crate::ui::status::{dot_el, status_dot_color};
+use crate::ui::status::dot_el;
 use crate::ui::theme::{ThemeMode, ThemePalette};
 
 const CLAUDE_COLOR: u32 = 0xD97757;
@@ -104,7 +104,7 @@ pub fn session_badge_with_theme(
         .justify_center()
         .child(harness_icon_with_theme(theme, kind, size))
         .child(
-            dot_el(status_dot_color(theme, status))
+            dot_el(theme.status_colors(status).fg)
                 .absolute()
                 .bottom_0()
                 .right_0()

@@ -16,7 +16,7 @@ use crate::atlas_model::sky::{RowKind, StarKind};
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
-use crate::ui::status::{failures_chip, status_pill, timer_color};
+use crate::ui::status::{failures_chip, status_pill};
 use crate::ui::theme::ThemePalette;
 use crate::view::{age_secs, short8};
 
@@ -312,7 +312,7 @@ fn header_meta<T: 'static>(
         )
         .child(mono_text(11.0, theme.text_secondary).child(session_text(view)))
         .child(status_pill(theme, lang, view.status))
-        .child(mono_text(11.5, timer_color(theme, view.status)).child(age))
+        .child(mono_text(11.5, theme.timer_color(view.status)).child(age))
         .child(
             div()
                 .whitespace_nowrap()

@@ -10,7 +10,7 @@ use crate::card_detail_model::format_step_dur;
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
-use crate::ui::status::{status_pill, timer_color};
+use crate::ui::status::status_pill;
 use crate::ui::theme::{StatusColors, ThemePalette};
 use crate::ui::tooltip::mono_font;
 use crate::view::{age_secs, short8};
@@ -238,7 +238,7 @@ fn turn_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail, now_ms: u64) 
                 .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(11.5))
-                .text_color(rgb(timer_color(theme, d.status)))
+                .text_color(rgb(theme.timer_color(d.status)))
                 .child(tr(lang, &Msg::Age { secs })),
         );
     }
