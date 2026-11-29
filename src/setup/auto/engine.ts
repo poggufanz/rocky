@@ -421,7 +421,11 @@ export function legacyCodexMcpRemovalNotes(ctx: AutoContext, record: ConsentReco
   const paths = new Map<string, string>();
   for (const { path, snippets } of expected.files) {
     const key = keyOf(path);
-    if (scopedPaths.has(key) && snippets.length > 0) paths.set(key, path);
+    // Codex MCP expectations store a TOML command line. Older homes can
+    // contain a different executable and may only appear in this list.
+    const codexMcpExpectation = key.endsWith("/config.toml")
+      && snippets.some((snippet) => /^command = ".*"$/.test(snippet));
+    if (codexMcpExpectation || (scopedPaths.has(key) && snippets.length > 0)) paths.set(key, path);
   }
   for (const [path, blocks] of Object.entries(expected.history)) {
     const key = keyOf(path);

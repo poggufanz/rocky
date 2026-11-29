@@ -406,20 +406,29 @@ for (const action of [["remove"], ["harness", "codex", "off"]]) {
     const previousHome = join(home, "previous");
     mkdirSync(previousHome);
     const previousToml = join(previousHome, "config.toml");
+    const expectedOnlyHome = join(home, "expected only");
+    mkdirSync(expectedOnlyHome);
+    const expectedOnlyToml = join(expectedOnlyHome, "config.toml");
     const legacyBlock = codexRockyBlock(ctx.registration);
+    const olderBlock = codexRockyBlock({ ...ctx.registration, command: "node" });
     const toml = Buffer.from(["# user configuration", ...legacyBlock, ""].join("\r\n"));
+    const olderToml = Buffer.from(["# previous user configuration", ...olderBlock, ""].join("\r\n"));
     writeFileSync(tomlPath, toml);
     writeFileSync(previousToml, toml);
+    writeFileSync(expectedOnlyToml, olderToml);
     writeExpected(ctx.rockyHome, {
       v: 1,
-      files: [{ path: tomlPath, snippets: [legacyBlock[1]] }],
+      files: [
+        { path: tomlPath, snippets: [legacyBlock[1]] },
+        { path: expectedOnlyToml, snippets: [olderBlock[1]] },
+      ],
       history: { [previousToml]: [legacyBlock.join("\n")] },
     });
 
     const result = await auto(...action);
-    for (const path of [tomlPath, previousToml]) {
+    for (const [path, before] of [[tomlPath, toml], [previousToml, toml], [expectedOnlyToml, olderToml]] as const) {
       assert.ok(result.notes.some((note) => note.includes(path) && /MCP.*explicit.*removal/i.test(note)), path);
-      assert.deepEqual(readFileSync(path), toml);
+      assert.deepEqual(readFileSync(path), before);
     }
     assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === tomlPath), false);
   });
