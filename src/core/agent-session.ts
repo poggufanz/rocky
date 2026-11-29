@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { AgentStamp } from "./memory-read.js";
 
 export const AGENT_SESSION_ENV = "ROCKY_AGENT_SESSION";
+export const WRAPPED_AGENT_ENV = "ROCKY_WRAPPED_AGENT";
 
 const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** Session ids longer than this get hashed instead of used verbatim as a filename. */
@@ -30,5 +31,10 @@ export function sanitizeSessionId(value: unknown): string | undefined {
 export function agentStampFromEnv(env: NodeJS.ProcessEnv): AgentStamp | undefined {
   const session = env[AGENT_SESSION_ENV];
   if (!isSafeSessionId(session)) return undefined;
-  return { vendor: "claude-code", session };
+  // A native SessionStart can replace the inherited wrapper's session ID.
+  const prefix = `${session}:`;
+  const wrappedAgent = env[WRAPPED_AGENT_ENV];
+  if (!wrappedAgent?.startsWith(prefix)) return { vendor: "claude-code", session };
+  const harness = wrappedAgent.slice(prefix.length);
+  return { vendor: harness === "claude-code" || harness === "codex" ? harness : "generic", session };
 }

@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { AGENT_SESSION_ENV } from "../core/agent-session.js";
+import { AGENT_SESSION_ENV, WRAPPED_AGENT_ENV } from "../core/agent-session.js";
 import { signalExit } from "../core/exec.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { resolvePlatformPackage } from "../setup/auto/binaries.js";
@@ -54,8 +54,10 @@ export async function wrap(argv: readonly string[]): Promise<number> {
   };
 
   let child: ReturnType<typeof spawn> | undefined;
-  // The foreground group receives console Ctrl-C. Keep the wrapper alive to emit Stop.
-  const onInterrupt = (): void => {};
+  // The Windows console delivers Ctrl-C itself. Node emulates kill there by terminating the child.
+  const onInterrupt = (): void => {
+    if (platform !== "win32") child?.kill("SIGINT");
+  };
   const onTerminate = (): void => { child?.kill("SIGTERM"); };
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
@@ -64,7 +66,7 @@ export async function wrap(argv: readonly string[]): Promise<number> {
     return await new Promise<number>((resolve) => {
       child = spawn(command, args, {
         stdio: "inherit",
-        env: { ...process.env, [AGENT_SESSION_ENV]: sessionId },
+        env: { ...process.env, [AGENT_SESSION_ENV]: sessionId, [WRAPPED_AGENT_ENV]: `${sessionId}:${harness}` },
       });
       child.once("error", (error) => {
         say(`Could not start the wrapped command. ${error.message}`);

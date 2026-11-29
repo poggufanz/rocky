@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +23,7 @@ function fixture(t: TestContext) {
       cwd, env, input, encoding: "utf8", timeout: 15_000,
     });
   }
-  return { cwd, home, run };
+  return { cwd, env, home, run };
 }
 
 function installDeskStub(cwd: string, home: string): void {
@@ -111,6 +112,37 @@ test("wrap sends Stop after a signal-derived exit", { skip: windows }, (t) => {
     ["generic", "SessionStart"], ["generic", "Stop"],
   ]);
 });
+
+test("wrap relays SIGINT sent to its PID and sends one Stop event", { skip: windows }, async (t) => {
+  const { cwd, env, home } = fixture(t);
+  installDeskStub(cwd, home);
+  const child = 'setTimeout(() => process.exit(91), 8_000); process.stdout.write("ready\\n");';
+  const wrapper = spawn(process.execPath, [entry, "wrap", "--", process.execPath, "-e", child], {
+    cwd, env, stdio: ["ignore", "pipe", "inherit"], timeout: 15_000, killSignal: "SIGKILL",
+  });
+  const interruptAfterReady = async (): Promise<void> => {
+    const [ready] = await once(wrapper.stdout, "data", { signal: AbortSignal.timeout(10_000) });
+    assert.equal(String(ready), "ready\n");
+    assert.equal(wrapper.kill("SIGINT"), true);
+  };
+  const [exit] = await Promise.all([once(wrapper, "close"), interruptAfterReady()]);
+  assert.deepEqual(exit, [130, null]);
+  const events = readFileSync(join(cwd, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(events.map(({ payload }) => payload.hook_event_name), ["SessionStart", "Stop"]);
+});
+
+for (const [harness, vendor] of [["custom-agent", "generic"], ["codex", "codex"]]) {
+  test(`wrap persists ${vendor} attribution when rocky run fails under ${harness}`, (t) => {
+    const { home, run } = fixture(t);
+    const result = run(["--harness", harness, "--", process.execPath, entry, "run", "exit 19"]);
+    assert.equal(result.status, 19, result.stderr);
+    const failure = readFileSync(join(home, "memory.jsonl"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line)).find((record) => record.kind === "failure");
+    assert.ok(failure);
+    assert.equal(failure.agent.vendor, vendor);
+    assert.match(failure.agent.session, /^[0-9a-f-]{36}$/);
+  });
+}
 
 test("wrap fails open when the Desk hook cannot spawn or times out", (t) => {
   const { cwd, home, run } = fixture(t);
