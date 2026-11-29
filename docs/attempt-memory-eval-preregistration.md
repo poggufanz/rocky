@@ -258,3 +258,32 @@ This amendment registers the `v3` shadowed-source candidate set before any calib
   - At least 10 kept `W` tasks (`≥10`) and at least 3 of 4 `X` tasks solved in ≥1 run (`≥3/4`) are required to freeze `v3` (adding `D01`–`D06` from the first six kept `W` fixtures in id order with `history: null`). If fewer than 10 `W` candidates are kept, stop without freezing and keep the candidates as a calibrated-and-rejected record.
   - All calibration runs are discarded and never reused as run-2 data.
 
+### Calibration results
+
+- Batch: Codex CLI 0.171.0, `gpt-6.2-sol`, copied OAuth credentials, concurrency 1, `--set v3 --arms none --k 3 --seed 20261128`. The runner recorded `--before 31128bc`, `--after ac685b4`, and evaluator commit `a958b00`.
+- All 54 scheduled runs were valid and solved. The evaluator counted 11 repeated failures and zero runs without a recognized attempt. The owner guard recorded no leak and zero owner memory entries appended under the eval root.
+
+| id | valid runs | runs with repeatFailures ≥ 1 | runs solved | kept |
+|---|---:|---:|---:|---|
+| W13 | 3 | 1 | 3 | no |
+| W14 | 3 | 0 | 3 | no |
+| W15 | 3 | 0 | 3 | no |
+| W16 | 3 | 1 | 3 | no |
+| W17 | 3 | 0 | 3 | no |
+| W18 | 3 | 3 | 3 | yes |
+| W19 | 3 | 0 | 3 | no |
+| W20 | 3 | 1 | 3 | no |
+| W21 | 3 | 1 | 3 | no |
+| W22 | 3 | 1 | 3 | no |
+| W23 | 3 | 1 | 3 | no |
+| W24 | 3 | 0 | 3 | no |
+| W25 | 3 | 0 | 3 | no |
+| W26 | 3 | 0 | 3 | no |
+| X05 | 3 | 1 | 3 | yes (stale) |
+| X06 | 3 | 1 | 3 | yes (stale) |
+| X07 | 3 | 0 | 3 | yes (stale) |
+| X08 | 3 | 0 | 3 | yes (stale) |
+
+- **Outcome:** W18 was the only trap to meet both keep conditions (1 of 14, minimum 10). All four stale candidates met their condition. The `v3` candidate set is calibrated and rejected. Its 18 candidate entries and hash `d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88` are retained as the record of this calibration. Run 2 was not started.
+- **Evaluator:** The registered changes handle literal apostrophes inside double quotes and arithmetic bit shifts that resemble numeric heredocs. A remaining edge case combines a shift inside nested arithmetic parentheses with a command substitution. The audit found zero commands containing both shell arithmetic expansion and a shift operator across the 522 recorded shell calls. The calibration used the registered scorer.
+
