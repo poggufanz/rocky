@@ -52,7 +52,8 @@ pub(crate) struct WorkspaceKeyState<'a> {
     pub selected: Option<&'a ActivityId>,
     pub detail: Option<&'a DetailModel>,
     pub search_focused: bool,
-    pub enter_opens_diff: bool,
+    pub page_or_row_focused: bool,
+    pub modal_panel_focused: bool,
     pub harness_open: bool,
 }
 
@@ -77,7 +78,7 @@ pub(crate) fn map_workspace_key(
         },
         _ if state.search_focused => return None,
         "t" if !held => ToggleTheme,
-        "enter" if !state.enter_opens_diff => return None,
+        "enter" if !state.page_or_row_focused && !state.modal_panel_focused => return None,
         "enter" | "d" if state.view == View::CardDetail && !held => {
             let DetailState::Ready(detail) = state.detail?.state() else {
                 return None;

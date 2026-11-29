@@ -162,13 +162,14 @@ impl DeskView {
                 selected: selected.as_ref(),
                 detail: self.card_detail.as_ref(),
                 search_focused: self.search_focus.is_focused(window),
-                enter_opens_diff: key == "enter"
+                page_or_row_focused: key == "enter"
                     && (self.root_focus.is_focused(window)
                         || activity
                             .zip(selected.as_ref())
                             .is_some_and(|(activity, selected)| {
                                 activity.selected_has_focus(selected, window)
                             })),
+                modal_panel_focused: self.modal_focus.is_focused(window),
                 harness_open: self.harness_modal != HarnessModal::Closed,
             },
         );

@@ -81,7 +81,7 @@ fn workspace_keys_open_the_first_available_block_diff() {
             WorkspaceKeyState {
                 view: View::CardDetail,
                 detail,
-                enter_opens_diff: true,
+                page_or_row_focused: true,
                 ..Default::default()
             },
         )
@@ -128,6 +128,41 @@ fn workspace_enter_yields_to_the_focused_second_file() {
         map_workspace_key("d", false, false, focused_control),
         Some(WorkspaceKeyAction::Card(CardAction::OpenDiff(7)))
     );
+}
+
+#[test]
+fn workspace_enter_opens_diff_when_the_compact_inspector_panel_has_focus() {
+    let (mut detail, _) = DetailModel::open("card".into(), 1, None);
+    detail.on_detail(
+        1,
+        sample_card("card"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        UiLang::En,
+    );
+
+    let panel = WorkspaceKeyState {
+        view: View::CardDetail,
+        detail: Some(&detail),
+        modal_panel_focused: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("enter", false, false, panel),
+        Some(WorkspaceKeyAction::Card(CardAction::OpenDiff(7)))
+    );
+    let child = WorkspaceKeyState {
+        modal_panel_focused: false,
+        ..panel
+    };
+    assert_eq!(map_workspace_key("enter", false, false, child), None);
+    let harness = WorkspaceKeyState {
+        view: View::Settings,
+        harness_open: true,
+        ..panel
+    };
+    assert_eq!(map_workspace_key("enter", false, false, harness), None);
 }
 
 #[test]
