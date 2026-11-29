@@ -5,7 +5,7 @@ import {
   hasOwnedAgentHooks,
   hasOwnedHookCommand,
   inspectCurrent,
-  isRockyCodexHookCommand,
+  isRetirableCodexCliHookCommand,
   operationDetail,
   ownedHookProjection,
   parseQuotedCommandPath,
@@ -294,6 +294,9 @@ export function codexDeskHookCommand(hookBin: string, fileExists: (path: string)
   const bin = requireSafeAbsolutePath(hookBin, "Codex desk hook");
   if (/["%!]/.test(bin)) throw new Error("Codex desk hook path is unsafe for command line");
   const windowsPath = win32.isAbsolute(bin) && !posix.isAbsolute(bin);
+  if (windowsPath && win32.parse(bin).root === "\\") {
+    throw new Error("Codex desk hook path must be absolute with a drive or UNC share");
+  }
   const name = windowsPath ? win32.basename(bin).toLowerCase() : posix.basename(bin);
   if (/[\\/]$/.test(bin) || (name !== "rocky-hook" && name !== "rocky-hook.exe")) {
     throw new Error("Codex desk hook path must be the rocky-hook binary");
@@ -329,7 +332,7 @@ export function buildCodexDeskHookEntries(command: string): Record<string, unkno
 export function mergeCodexDeskHooks(existing: Record<string, unknown>, command: string): Record<string, unknown> {
   return mergeCodexHooks(existing, buildCodexDeskHookEntries(command), (hook) =>
     matchesCodexHookCommand(hook, (candidate) =>
-      isRockyCodexDeskHookCommand(candidate) || isRockyCodexHookCommand(candidate)));
+      isRockyCodexDeskHookCommand(candidate) || isRetirableCodexCliHookCommand(candidate)));
 }
 
 export function removeCodexDeskHooks(existing: Record<string, unknown>): Record<string, unknown> {

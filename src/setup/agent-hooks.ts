@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import hostPath, { dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { PACKAGE_BINARY, PACKAGE_NAME } from "../core/package-info.js";
 import { resolveClaudeCodeUserConfig } from "./claude-code.js";
 import {
   atomicWriteJsonIfUnchanged,
@@ -324,6 +325,29 @@ export function isRockyCodexHookCommand(command: string): boolean {
   try {
     parseCodexHookCommand(command);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Require a recognizable Rocky entry path before Desk retires a Codex CLI hook. */
+export function isRetirableCodexCliHookCommand(command: string): boolean {
+  try {
+    const { executable, script } = parseCodexHookCommand(command);
+    const node = isWindowsCommandPath(executable)
+      ? win32.basename(executable).toLowerCase()
+      : posix.basename(executable);
+    if (executable !== process.execPath && node !== "node" && node !== "node.exe") return false;
+    if (script === defaultEntryPath()) return true;
+
+    const entryPath = isWindowsCommandPath(script) ? script.toLowerCase().replaceAll("\\", "/") : script;
+    const parts = entryPath.split("/");
+    const [directory, dist, entry] = parts.slice(-3);
+    if (dist !== "dist" || entry !== "index.js") return false;
+    if (parts.includes("node_modules")) {
+      return parts.at(-5) === "node_modules" && parts.slice(-4, -2).join("/") === PACKAGE_NAME;
+    }
+    return directory === PACKAGE_BINARY || directory === "rocky-cli";
   } catch {
     return false;
   }
