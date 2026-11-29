@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { rockyHookCommand } from "../setup/agent-hooks.js";
@@ -90,7 +92,6 @@ test("Codex Desk builds all nine hooks with the matchers accepted by Codex 0.171
 test("Codex Desk merge replaces owned hooks and preserves foreign groups and their order", () => {
   const cli = commandHandler(cliCommand);
   const npmCli = commandHandler('"/usr/bin/node" "/opt/lib/node_modules/@poggufanz/rocky-cli/dist/index.js" hook agent-event codex');
-  const sourceCli = commandHandler('"C:\\Program Files\\Node\\node.exe" "C:\\projects\\rocky\\dist\\index.js" hook agent-event codex');
   const previousDesk = commandHandler(previousDeskCommand);
   const foreign = commandHandler("echo foreign");
   const foreignCli = commandHandler('"/opt/team/bin/runner" "/opt/team/capture.js" hook agent-event codex');
@@ -106,7 +107,7 @@ test("Codex Desk merge replaces owned hooks and preserves foreign groups and the
     description,
     hooks: {
       PostToolUse: [mixed, { hooks: [previousDesk] }, later],
-      Stop: [{ hooks: [npmCli, sourceCli] }],
+      Stop: [{ hooks: [npmCli] }],
       SessionEnd: [{ hooks: [previousDesk] }, { hooks: [foreign] }],
     },
   };
@@ -123,6 +124,33 @@ test("Codex Desk merge replaces owned hooks and preserves foreign groups and the
   });
   assert.deepEqual(existing, before);
   assert.deepEqual(mergeCodexDeskHooks(merged, deskCommand), merged);
+});
+
+test("Codex Desk checks package identity before retiring hooks from other checkouts", (t) => {
+  const workspace = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-desk-checkout-")));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+
+  function checkoutHook(project: string, name?: string, built = true) {
+    const dist = join(project, "dist");
+    const script = join(dist, "index.js");
+    mkdirSync(dist, { recursive: true });
+    if (built) writeFileSync(script, "// checkout fixture\n");
+    if (name !== undefined) writeFileSync(join(project, "package.json"), JSON.stringify({ name }));
+    return commandHandler(rockyHookCommand("codex", process.execPath, script));
+  }
+
+  const foreign = checkoutHook(join(workspace, "team", "rocky"), "rocky");
+  const missingManifest = checkoutHook(join(workspace, "team", "rocky-cli"));
+  const missingBuild = checkoutHook(join(workspace, "unfinished", "rocky"), "@poggufanz/rocky-cli", false);
+  const sourceCli = checkoutHook(join(workspace, "custom checkout"), "@poggufanz/rocky-cli");
+  const existing = { hooks: { Stop: [{ hooks: [foreign, missingManifest, sourceCli, missingBuild] }] } };
+
+  assert.deepEqual(mergeCodexDeskHooks(existing, deskCommand), {
+    hooks: {
+      ...expectedEntries,
+      Stop: [{ hooks: [foreign, missingManifest, missingBuild] }, deskGroup()],
+    },
+  });
 });
 
 test("Codex Desk removal leaves CLI hooks, Windows overrides, and foreign hooks in place", () => {

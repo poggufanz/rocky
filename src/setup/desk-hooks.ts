@@ -330,9 +330,18 @@ export function buildCodexDeskHookEntries(command: string): Record<string, unkno
 }
 
 export function mergeCodexDeskHooks(existing: Record<string, unknown>, command: string): Record<string, unknown> {
+  // Reuse the ownership decision when the merge looks for the old group's slot.
+  const ownership = new Map<string, boolean>();
+  function ownsCommand(candidate: string): boolean {
+    const known = ownership.get(candidate);
+    if (known !== undefined) return known;
+    const owned = isRockyCodexDeskHookCommand(candidate) || isRetirableCodexCliHookCommand(candidate);
+    ownership.set(candidate, owned);
+    return owned;
+  }
+
   return mergeCodexHooks(existing, buildCodexDeskHookEntries(command), (hook) =>
-    matchesCodexHookCommand(hook, (candidate) =>
-      isRockyCodexDeskHookCommand(candidate) || isRetirableCodexCliHookCommand(candidate)));
+    matchesCodexHookCommand(hook, ownsCommand));
 }
 
 export function removeCodexDeskHooks(existing: Record<string, unknown>): Record<string, unknown> {
