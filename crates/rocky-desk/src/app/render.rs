@@ -13,6 +13,7 @@ use crate::card_detail_model::DetailState;
 use crate::cards_model::{
     ActivityGroups, ActivityId, InspectorPlacement, harness_for, workspace_project,
 };
+use crate::cards_nav::{WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::{remember_flow_project, workspace_projects};
 use crate::i18n::{Msg, tr};
@@ -29,7 +30,7 @@ use crate::ui::modal::card_modal;
 use crate::ui::notices::setup_diagnostics;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
-use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, sidebar};
+use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, sidebar};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
 use crate::view::is_active_status;
@@ -58,31 +59,37 @@ impl Render for DeskView {
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let card_overlay = placement == InspectorPlacement::Overlay
             && matches!(view, View::CardDetail | View::BlockDiff);
-        let body = match view {
-            View::Consent => consent_screen(
-                theme,
-                &self.consent,
-                lang,
-                cx.listener(|this, _, _, cx| {
-                    this.consent.autostart = !this.consent.autostart;
-                    cx.notify();
-                }),
-                cx.listener(|this, _, _, cx| this.agree_consent(cx)),
-                cx.listener(|this, _, _, cx| this.later_consent(cx)),
-                cx.listener(|this, _, _, cx| this.toggle_view(cx)),
-            )
-            .into_any_element(),
-            View::Removed => removed_screen(
-                theme,
-                lang,
-                &self.ctl.rocky_home.display().to_string(),
-                self.setup.removed_cleanup_errors(),
-                self.setup.notes(),
-                Self::finish_removed,
-                cx,
-            )
-            .into_any_element(),
-            _ => self.workspace(width, placement, now, cx).into_any_element(),
+        let (body, activity_rows) = match view {
+            View::Consent => (
+                consent_screen(
+                    theme,
+                    &self.consent,
+                    lang,
+                    cx.listener(|this, _, _, cx| {
+                        this.consent.autostart = !this.consent.autostart;
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| this.agree_consent(cx)),
+                    cx.listener(|this, _, _, cx| this.later_consent(cx)),
+                    cx.listener(|this, _, _, cx| this.toggle_view(cx)),
+                )
+                .into_any_element(),
+                None,
+            ),
+            View::Removed => (
+                removed_screen(
+                    theme,
+                    lang,
+                    &self.ctl.rocky_home.display().to_string(),
+                    self.setup.removed_cleanup_errors(),
+                    self.setup.notes(),
+                    Self::finish_removed,
+                    cx,
+                )
+                .into_any_element(),
+                None,
+            ),
+            _ => self.workspace(width, placement, now, cx),
         };
         let page = div()
             .id("desk-page")
@@ -107,9 +114,9 @@ impl Render for DeskView {
             .size_full()
             .bg(rgb(theme.bg_canvas))
             .text_color(rgb(theme.text_primary))
-            .on_key_down(
-                cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_root_key(ev, window, cx)),
-            )
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                this.on_root_key(ev, activity_rows.as_deref(), window, cx);
+            }))
             .child(title_bar(theme, !workspace, window))
             // A focusable ancestor would claim mouse-down from the Windows caption area.
             .child(page);
@@ -124,33 +131,59 @@ impl Render for DeskView {
 }
 
 impl DeskView {
-    fn on_root_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev.keystroke.key.as_str() {
-            "tab" => {
-                if ev.keystroke.modifiers.shift {
-                    window.focus_prev();
-                } else {
-                    window.focus_next();
-                }
+    fn on_root_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        activity_rows: Option<&[ActivityId]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = ev.keystroke.key.as_str();
+        let m = ev.keystroke.modifiers;
+        if key == "tab" {
+            if m.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            cx.notify();
+            return;
+        }
+
+        let slash = ev.keystroke.key_char.as_deref() == Some("/");
+        let action = map_workspace_key(
+            if slash { "/" } else { key },
+            m.control || m.alt || m.platform || m.function || (m.shift && !slash),
+            ev.is_held,
+            WorkspaceKeyState {
+                view: self.ctl.view,
+                activity_rows,
+                selected: self.selected_activity().as_ref(),
+                detail: self.card_detail.as_ref(),
+                search_focused: self.search_focus.is_focused(window),
+                harness_open: self.harness_modal != HarnessModal::Closed,
+            },
+        );
+        match action {
+            Some(WorkspaceKeyAction::Card(action)) => self.on_card_action(action, window, cx),
+            Some(WorkspaceKeyAction::CloseHarness) => {
+                self.show_harness_modal(HarnessModal::Closed, window, cx);
+            }
+            Some(WorkspaceKeyAction::LeaveSearch) => {
+                self.root_focus.focus(window);
                 cx.notify();
             }
-            "escape"
-                if self.ctl.view == View::Settings
-                    && self.harness_modal != HarnessModal::Closed =>
-            {
-                self.show_harness_modal(HarnessModal::Closed, window, cx);
-                cx.stop_propagation();
+            Some(WorkspaceKeyAction::ToggleTheme) => {
+                self.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
             }
-            "escape" if matches!(self.ctl.view, View::CardDetail | View::BlockDiff) => {
-                self.close_modal(window, cx);
-                cx.stop_propagation();
-            }
-            _ => {
+            None => {
                 if self.on_atlas_key(ev, window, cx) {
                     cx.stop_propagation();
                 }
+                return;
             }
         }
+        cx.stop_propagation();
     }
 
     fn workspace(
@@ -159,7 +192,7 @@ impl DeskView {
         placement: InspectorPlacement,
         now: u64,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> (AnyElement, Option<Vec<ActivityId>>) {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
@@ -197,6 +230,12 @@ impl DeskView {
             &self.linger,
             now,
         ));
+        let activity_rows = (tab == Tab::Agents).then(|| {
+            groups
+                .visible(self.activity_filter)
+                .flat_map(|(_, rows)| rows.iter().map(|row| row.id.clone()))
+                .collect()
+        });
         let selected = self.selected_activity();
         let warnings = self.ctl.model.warnings(&clock::local_hhmm);
         let connections = setup_status_summary(
@@ -309,7 +348,7 @@ impl DeskView {
                 .then(|| self.selected_inspector(theme, &groups, selected.as_ref(), now, cx));
             shell = shell.child(inspector_column(theme, lang, body));
         }
-        shell
+        (shell.into_any_element(), activity_rows)
     }
 
     fn settings_content(

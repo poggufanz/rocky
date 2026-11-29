@@ -48,10 +48,9 @@ pub(crate) fn harness_modal<T: 'static>(
         body = body.child(
             div().flex().child(
                 control(theme, "harness-modal-back", false)
-                    .child(workspace_text(
-                        lang,
-                        "‹ Connected agents",
-                        "‹ Agen terhubung",
+                    .child(format!(
+                        "‹ {}",
+                        tr(lang, &Msg::Setup(SetupMsg::Connections))
                     ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         navigate(this, HarnessModal::Picker, window, cx);
@@ -66,7 +65,7 @@ pub(crate) fn harness_modal<T: 'static>(
         div()
             .text_lg()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(workspace_text(lang, "Connected agents", "Agen terhubung")),
+            .child(tr(lang, &Msg::Setup(SetupMsg::Connections))),
     );
     for row in data.rows {
         let id = row.harness.clone();
@@ -143,9 +142,7 @@ fn harness_header(theme: &ThemePalette, lang: UiLang, row: &HarnessRow) -> Div {
     };
     let summary = match row.connection() {
         HarnessConnection::Off => tr(lang, &Msg::Setup(SetupMsg::HarnessOff)),
-        HarnessConnection::NeedsAttention => {
-            workspace_text(lang, "Review setup notes", "Lihat catatan pemasangan").into()
-        }
+        HarnessConnection::NeedsAttention => tr(lang, &Msg::Setup(SetupMsg::ReviewConnections)),
         _ => tr(lang, &row.state),
     };
     div()
@@ -322,7 +319,7 @@ fn harness_detail<T: 'static>(
     {
         let mut lines = div().flex().flex_col().gap_1().child(kit::section(
             theme,
-            workspace_text(lang, "Setup notes", "Catatan pemasangan").into(),
+            tr(lang, &Msg::Setup(SetupMsg::Connections)),
             None,
         ));
         for note in &row.diagnostics {

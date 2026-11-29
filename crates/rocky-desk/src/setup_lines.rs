@@ -3,7 +3,7 @@
 
 use rocky_proto::pipe::{ConsentState, FIGHT_LIMIT, SetupHealth, TargetHealth, TargetState};
 
-use crate::i18n::{Msg, SetupMsg, UiLang};
+use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::setup_settings::connected_agent_count;
 
 /// Summarizes current agent tool connections and the Settings notice list.
@@ -16,14 +16,10 @@ pub(crate) fn setup_status_summary(
     let agents = setup
         .filter(|s| s.consent_state == ConsentState::Approved && s.cli_found)
         .map_or(0, |s| connected_agent_count(&s.targets, harness_off));
-    match lang {
-        UiLang::En => {
-            let agent = if agents == 1 { "agent" } else { "agents" };
-            let notice = if notices == 1 { "notice" } else { "notices" };
-            format!("{agents} {agent} connected · {notices} {notice}")
-        }
-        UiLang::Id => format!("{agents} agen terhubung · {notices} catatan"),
-    }
+    tr(
+        lang,
+        &Msg::Setup(SetupMsg::ConnectionSummary { agents, notices }),
+    )
 }
 
 /// Setup lines in display order. The new-version line shows whatever the consent

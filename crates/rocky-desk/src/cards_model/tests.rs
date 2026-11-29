@@ -813,8 +813,8 @@ fn unrecorded_and_outside_repo_chips() {
 
     let id_rows = model.rows(UiLang::Id);
     assert_eq!(id_rows[0].edits[0].chip, "tidak direkam");
-    assert_eq!(id_rows[0].edits[1].chip, "di luar repo");
-    assert_eq!(id_rows[0].edits[2].chip, "di luar repo");
+    assert_eq!(id_rows[0].edits[1].chip, "File lain");
+    assert_eq!(id_rows[0].edits[2].chip, "File lain");
     assert!(
         id_rows[0].edits[0]
             .tooltip
@@ -824,8 +824,8 @@ fn unrecorded_and_outside_repo_chips() {
 
     let en_rows = model.rows(UiLang::En);
     assert_eq!(en_rows[0].edits[0].chip, "not recorded");
-    assert_eq!(en_rows[0].edits[1].chip, "outside repo");
-    assert_eq!(en_rows[0].edits[2].chip, "outside repo");
+    assert_eq!(en_rows[0].edits[1].chip, "Other files");
+    assert_eq!(en_rows[0].edits[2].chip, "Other files");
     assert!(
         en_rows[0].edits[0]
             .tooltip
@@ -1068,7 +1068,7 @@ fn symbol_kinds_single_format_only_and_windows_paths() {
     assert_eq!(rows[0].edits[0].chip, "1 files changed formatting only");
     assert_eq!(rows[0].edits[1].symbol.as_deref(), Some("Config"));
     assert_eq!(rows[0].edits[1].chip, "body changed");
-    assert_eq!(rows[0].edits[2].chip, "outside repo");
+    assert_eq!(rows[0].edits[2].chip, "Other files");
     assert_eq!(rows[0].more.as_deref(), Some("+1 more edits"));
 
     // First-page refresh (e.g. reconnect) keeps current rows while loading, then replaces them.
@@ -1241,23 +1241,23 @@ fn chip_row(seq: u32, chip: &str, high: bool) -> EditRow {
 #[test]
 fn shared_plain_chip_moves_to_the_card_once() {
     let mut rows = vec![
-        chip_row(1, "outside repo", false),
-        chip_row(2, "outside repo", false),
+        chip_row(1, "Other files", false),
+        chip_row(2, "Other files", false),
     ];
     assert_eq!(
         rows::hoist_shared_chip(&mut rows),
-        Some("outside repo".to_string())
+        Some("Other files".to_string())
     );
     assert!(rows.iter().all(|r| r.chip.is_empty()));
 }
 
 #[test]
 fn mixed_single_or_important_chips_stay_on_rows() {
-    let mut mixed = vec![chip_row(1, "outside repo", false), chip_row(2, "", false)];
+    let mut mixed = vec![chip_row(1, "Other files", false), chip_row(2, "", false)];
     assert_eq!(rows::hoist_shared_chip(&mut mixed), None);
-    assert_eq!(mixed[0].chip, "outside repo");
+    assert_eq!(mixed[0].chip, "Other files");
 
-    let mut single = vec![chip_row(1, "outside repo", false)];
+    let mut single = vec![chip_row(1, "Other files", false)];
     assert_eq!(rows::hoist_shared_chip(&mut single), None);
 
     let mut high = vec![

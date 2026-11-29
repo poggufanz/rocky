@@ -205,10 +205,6 @@ impl DeskView {
         {
             return false;
         }
-        if self.main_tab == Tab::Agents && ev.keystroke.key == "/" {
-            self.on_card_action(CardAction::FocusSearch, window, cx);
-            return true;
-        }
         if self.main_tab != Tab::Flow || self.atlas.session.is_none() {
             return false;
         }

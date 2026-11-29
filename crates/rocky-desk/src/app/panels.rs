@@ -56,7 +56,7 @@ impl DeskView {
             vec![
                 kit::row(
                     theme,
-                    workspace_text(lang, "Connected agents", "Agen terhubung").to_string(),
+                    tr(lang, &Msg::Setup(SetupMsg::Connections)),
                     Some(summary),
                     Some(
                         kit::button(

@@ -1051,7 +1051,7 @@ fn unrecorded_block_not_diffable() {
     assert_eq!(blocks[0].chips, vec![("tidak direkam".to_string(), false)]);
 
     assert!(!blocks[1].diffable);
-    assert_eq!(blocks[1].chips, vec![("di luar repo".to_string(), false)]);
+    assert_eq!(blocks[1].chips, vec![("File lain".to_string(), false)]);
 
     assert!(!blocks[2].diffable);
     assert_eq!(blocks[2].chips, vec![("terlalu besar".to_string(), false)]);

@@ -52,6 +52,13 @@ impl DeskView {
     ) {
         match action {
             CardAction::FocusSearch => {
+                let width = f32::from(window.viewport_size().width);
+                if self.ctl.view == View::CardDetail
+                    && InspectorPlacement::for_window(width, false) == InspectorPlacement::Overlay
+                {
+                    self.close_modal(window, cx);
+                }
+                self.activity_scroll.set_offset(Default::default());
                 self.search_focus.focus(window);
                 cx.notify();
             }

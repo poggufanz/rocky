@@ -10,7 +10,7 @@ use crate::atlas_model::ProjectId;
 use crate::cards_model::{ActivityGroups, StatusFilter};
 use crate::clock::relative_time;
 use crate::flow_model::{SessionTab, WorkspaceProject};
-use crate::i18n::{Msg, UiLang, tr, workspace_text};
+use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::notices::setup_status_chip;
 use crate::ui::status::dot_el;
@@ -166,7 +166,7 @@ pub(crate) fn sidebar<T: 'static>(
                 .when(!data.compact, |el| {
                     el.child(heading(
                         theme,
-                        workspace_text(data.lang, "Connections", "Koneksi"),
+                        tr(data.lang, &Msg::Setup(SetupMsg::Connections)),
                     ))
                 })
                 .child(setup_status_chip(
@@ -396,7 +396,7 @@ fn quiet_time(theme: &ThemePalette, lang: UiLang, now: u64, at: u64) -> Div {
         .child(relative_time(lang, now, at))
 }
 
-fn heading(theme: &ThemePalette, label: &'static str) -> Div {
+fn heading(theme: &ThemePalette, label: impl IntoElement) -> Div {
     div()
         .px_2()
         .text_xs()

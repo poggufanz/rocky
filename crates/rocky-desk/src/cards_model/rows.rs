@@ -118,7 +118,7 @@ fn build_file_chips(
     (chips, order.len().saturating_sub(MAX_FILE_CHIPS))
 }
 
-/// When every row carries the same plain chip ("outside repo" on each of
+/// When every row carries the same plain chip ("Other files" on each of
 /// four edits), it says one thing about the card, not about each row: move
 /// it to the meta line once. Important chips stay on their rows.
 pub(super) fn hoist_shared_chip(edits: &mut [EditRow]) -> Option<String> {

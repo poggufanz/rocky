@@ -1,14 +1,7 @@
 //! Search and grouped Activity cards.
 
-use gpui::prelude::*;
-use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful, Window, div, px,
-    rgb,
-};
-use rocky_proto::pipe::AgentKey;
-
-use crate::atlas_model::ProjectId;
 use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
+pub use crate::cards_nav::CardAction;
 use crate::clock::relative_time;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::GraceState;
@@ -21,19 +14,11 @@ use crate::ui::sidebar::{
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{mono_font, tooltip_view};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CardAction {
-    FocusSearch,
-    OpenDetail(String),
-    OpenLive(ProjectId, AgentKey),
-    LoadMore,
-    BackFromDetail,
-    OpenDiff(u32),
-    BackFromDiff,
-    DiffPage(u32),
-    ToggleOriginal(String),
-}
+use gpui::prelude::*;
+use gpui::{
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful, Window, div, px,
+    rgb,
+};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -257,10 +242,7 @@ fn activity_card<T: 'static>(
     let selected = data.selected == Some(&row.id);
     let lang = data.lang;
     let summary = &row.summary;
-    let action = match &row.id {
-        ActivityId::Card(id) => CardAction::OpenDetail(id.clone()),
-        ActivityId::Live(project, key) => CardAction::OpenLive(project.clone(), key.clone()),
-    };
+    let action = CardAction::open_activity(&row.id);
     let mut card = div()
         .id(SharedString::from(format!("activity:{row_id}")))
         .tab_index(0)

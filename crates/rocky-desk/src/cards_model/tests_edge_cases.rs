@@ -185,7 +185,7 @@ fn bash_group_rows_preserve_unrecorded_and_outside_repo_chips() {
         id_rows[1].edits[0].bash.as_ref().unwrap().before,
         "2 file berubah saat"
     );
-    assert_eq!(id_rows[1].edits[0].chip, "di luar repo");
+    assert_eq!(id_rows[1].edits[0].chip, "File lain");
 
     assert_eq!(id_rows[2].edits.len(), 3);
     assert_eq!(
@@ -202,14 +202,14 @@ fn bash_group_rows_preserve_unrecorded_and_outside_repo_chips() {
         id_rows[2].edits[2].bash.as_ref().unwrap().before,
         "1 file berubah saat"
     );
-    assert_eq!(id_rows[2].edits[2].chip, "di luar repo");
+    assert_eq!(id_rows[2].edits[2].chip, "File lain");
 
     let en_rows = model.rows(UiLang::En);
     assert_eq!(en_rows[0].edits[0].chip, "not recorded");
-    assert_eq!(en_rows[1].edits[0].chip, "outside repo");
+    assert_eq!(en_rows[1].edits[0].chip, "Other files");
     assert_eq!(en_rows[2].edits[0].chip, "");
     assert_eq!(en_rows[2].edits[1].chip, "not recorded");
-    assert_eq!(en_rows[2].edits[2].chip, "outside repo");
+    assert_eq!(en_rows[2].edits[2].chip, "Other files");
 }
 
 #[test]

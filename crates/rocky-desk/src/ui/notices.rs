@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{App, ClickEvent, Div, SharedString, Stateful, Window, div, rgb};
 
 use crate::cards_model::TooltipLine;
-use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr};
+use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::setup_settings::home_short_text;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
@@ -17,7 +17,7 @@ pub fn setup_status_chip(
     summary: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let label = TooltipLine::text(tr(lang, &Msg::ViewSettings));
+    let label = TooltipLine::text(tr(lang, &Msg::Setup(SetupMsg::Connections)));
     kit::button(
         theme,
         SharedString::from("setup-status"),
@@ -45,7 +45,10 @@ pub fn setup_diagnostics(
             kit::row(theme, text, None, None).into_any_element()
         })
         .collect();
-    let title = card_text(lang, &CardMsg::SetupNotes { n: warnings.len() });
+    let title = tr(
+        lang,
+        &Msg::Setup(SetupMsg::NoticeCount { n: warnings.len() }),
+    );
     div()
         .flex()
         .flex_col()

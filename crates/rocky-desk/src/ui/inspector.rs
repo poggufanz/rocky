@@ -116,7 +116,7 @@ pub(crate) fn inspector<T: 'static>(
                 kit::button(
                     theme,
                     SharedString::from("inspector-open-diff"),
-                    workspace_text(lang, "Open Diff", "Buka perubahan").into(),
+                    card_text(lang, &CardMsg::ViewFullDiff),
                     kit::Weight::Normal,
                     diff.is_some(),
                     cx.listener(move |this, _, window, cx| {
@@ -173,9 +173,7 @@ pub(crate) fn inspector<T: 'static>(
         if view.groups.iter().all(|group| group.quote.is_none()) {
             quotes = quotes.child(empty_text(
                 theme,
-                lang,
-                "No summary recorded",
-                "Ringkasan tidak tercatat",
+                workspace_text(lang, "No summary recorded", "Ringkasan tidak tercatat"),
             ));
         }
         let mut files = div().flex().flex_wrap().gap(px(6.0));
@@ -218,9 +216,11 @@ pub(crate) fn inspector<T: 'static>(
         .child(if view.file_count() == 0 {
             empty_text(
                 theme,
-                lang,
-                "No file edits recorded",
-                "Perubahan file tidak tercatat",
+                workspace_text(
+                    lang,
+                    "No file edits recorded",
+                    "Perubahan file tidak tercatat",
+                ),
             )
         } else {
             files
@@ -248,14 +248,7 @@ pub(crate) fn inspector<T: 'static>(
         }
         let earlier = model.related_rows(lang);
         content = content.child(if earlier.is_empty() {
-            empty_section(
-                theme,
-                lang,
-                "Earlier attempts",
-                "Upaya sebelumnya",
-                "No earlier attempts shown",
-                "Tidak ada upaya sebelumnya",
-            )
+            empty_attempts(theme, lang)
         } else {
             related_section(theme, lang, model.card_id(), &earlier)
         });
@@ -414,9 +407,7 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
     if live.steps.is_empty() {
         timeline = timeline.child(empty_text(
             theme,
-            lang,
-            "No steps recorded",
-            "Langkah tidak tercatat",
+            workspace_text(lang, "No steps recorded", "Langkah tidak tercatat"),
         ));
     }
     div()
@@ -434,14 +425,12 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
             "Perubahan file tidak tercatat",
         ))
         .child(timeline)
-        .child(empty_section(
-            theme,
-            lang,
-            "Earlier attempts",
-            "Upaya sebelumnya",
-            "No earlier attempts shown",
-            "Tidak ada upaya sebelumnya",
-        ))
+        .child(empty_attempts(theme, lang))
+}
+
+fn empty_attempts(theme: &ThemePalette, lang: UiLang) -> Div {
+    section(theme, &card_text(lang, &CardMsg::RelatedHeading))
+        .child(empty_text(theme, card_text(lang, &CardMsg::RelatedEmpty)))
 }
 
 fn section(theme: &ThemePalette, label: &str) -> Div {
@@ -466,15 +455,16 @@ fn empty_section(
     lang: UiLang,
     title: &str,
     title_id: &str,
-    en: &str,
-    id: &str,
+    en: &'static str,
+    id: &'static str,
 ) -> Div {
-    section(theme, workspace_text(lang, title, title_id)).child(empty_text(theme, lang, en, id))
+    section(theme, workspace_text(lang, title, title_id))
+        .child(empty_text(theme, workspace_text(lang, en, id)))
 }
 
-fn empty_text(theme: &ThemePalette, lang: UiLang, en: &str, id: &str) -> Div {
+fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
     div()
         .text_xs()
         .text_color(rgb(theme.text_secondary))
-        .child(workspace_text(lang, en, id).to_string())
+        .child(text)
 }

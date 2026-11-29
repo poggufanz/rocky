@@ -118,7 +118,7 @@ fn edit_step_titles_and_single_sided_line_facts() {
         view.timeline[2].subs,
         vec![
             ("hanya format".to_string(), String::new()),
-            ("di luar repo".to_string(), String::new()),
+            ("File lain".to_string(), String::new()),
         ]
     );
     assert_eq!(view.timeline_more.as_deref(), Some("+2 langkah"));

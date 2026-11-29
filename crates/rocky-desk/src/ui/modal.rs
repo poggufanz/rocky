@@ -4,8 +4,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    Context, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful, Window, div, px,
-    relative, rgb, rgba,
+    Context, FocusHandle, FontWeight, SharedString, Stateful, Window, div, px, relative, rgb, rgba,
 };
 
 use crate::i18n::{CardMsg, UiLang, card_text};
@@ -77,12 +76,6 @@ pub fn card_modal<T: 'static>(
         // Elevation marks the one layer above the page; nothing else casts it.
         .shadow_lg()
         .overflow_hidden()
-        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-            if ev.keystroke.key == "escape" {
-                on_close(this, window, cx);
-                cx.stop_propagation();
-            }
-        }))
         .child(
             div()
                 .flex()

@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::cards_model::TooltipLine;
-use crate::i18n::{Msg, UiLang, tr, workspace_text};
+use crate::i18n::{Msg, UiLang, tr};
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::tooltip::tooltip_view;
@@ -35,7 +35,7 @@ impl Tab {
 
     pub(crate) fn label(self, lang: UiLang) -> String {
         match self {
-            Tab::Agents => workspace_text(lang, "Activity", "Aktivitas").into(),
+            Tab::Agents => tr(lang, &Msg::ViewAgents),
             Tab::Flow => tr(lang, &Msg::ViewFlow),
             Tab::Settings => tr(lang, &Msg::ViewSettings),
         }

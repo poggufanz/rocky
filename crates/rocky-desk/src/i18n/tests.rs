@@ -669,6 +669,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::SequenceFixAfterFail { .. }
         | CardMsg::TimelineMoreSteps { .. }
         | CardMsg::RelatedHeading
+        | CardMsg::RelatedEmpty
         | CardMsg::RelatedFooter
         | CardMsg::AttemptOutcomeLabel { .. }
         | CardMsg::RelatedMoreFiles { .. }
@@ -678,7 +679,6 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::TaskNoticePrompt
         | CardMsg::CrossSessionPrompt
         | CardMsg::AgentSession
-        | CardMsg::SetupNotes { .. }
         | CardMsg::FailuresChip { .. }
         | CardMsg::FlowCaption { .. }
         | CardMsg::FlowLegendRead

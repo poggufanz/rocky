@@ -5,11 +5,97 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::ProjectId;
 use crate::card_detail_model::{DetailModel, DetailState, DiffModel};
-use crate::cards_model::{CardsModel, WorkspaceCards, workspace_project};
+use crate::cards_model::{ActivityId, CardsModel, WorkspaceCards, workspace_project};
 use crate::i18n::UiLang;
 use crate::now_model::SessionLinger;
 use crate::search_input::{Key, SearchInput};
 use crate::settings_view::View;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardAction {
+    FocusSearch,
+    OpenDetail(String),
+    OpenLive(ProjectId, AgentKey),
+    LoadMore,
+    BackFromDetail,
+    OpenDiff(u32),
+    BackFromDiff,
+    DiffPage(u32),
+    ToggleOriginal(String),
+}
+
+impl CardAction {
+    pub(crate) fn open_activity(id: &ActivityId) -> Self {
+        match id {
+            ActivityId::Card(id) => Self::OpenDetail(id.clone()),
+            ActivityId::Live(project, key) => Self::OpenLive(project.clone(), key.clone()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceKeyAction {
+    Card(CardAction),
+    CloseHarness,
+    LeaveSearch,
+    ToggleTheme,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WorkspaceKeyState<'a> {
+    pub view: View,
+    /// Rows in the order shown when Activity is visible.
+    pub activity_rows: Option<&'a [ActivityId]>,
+    pub selected: Option<&'a ActivityId>,
+    pub detail: Option<&'a DetailModel>,
+    pub search_focused: bool,
+    pub harness_open: bool,
+}
+
+pub(crate) fn map_workspace_key(
+    key: &str,
+    modified: bool,
+    held: bool,
+    state: WorkspaceKeyState<'_>,
+) -> Option<WorkspaceKeyAction> {
+    use WorkspaceKeyAction::{Card, CloseHarness, LeaveSearch, ToggleTheme};
+
+    if modified {
+        return None;
+    }
+    Some(match key {
+        "escape" if !held => match state.view {
+            View::Settings if state.harness_open => CloseHarness,
+            View::BlockDiff => Card(CardAction::BackFromDiff),
+            _ if state.search_focused => LeaveSearch,
+            View::CardDetail => Card(CardAction::BackFromDetail),
+            _ => return None,
+        },
+        _ if state.search_focused => return None,
+        "t" if !held => ToggleTheme,
+        "enter" | "d" if state.view == View::CardDetail && !held => {
+            let DetailState::Ready(detail) = state.detail?.state() else {
+                return None;
+            };
+            Card(CardAction::OpenDiff(detail.first_diff_seq()?))
+        }
+        _ if !matches!(state.view, View::Agents | View::CardDetail) => return None,
+        "/" if state.activity_rows.is_some() => Card(CardAction::FocusSearch),
+        "j" | "down" | "k" | "up" => {
+            let rows = state.activity_rows?;
+            let current = state
+                .selected
+                .and_then(|id| rows.iter().position(|row| row == id));
+            let next = match current {
+                None => rows.first(),
+                Some(i) if matches!(key, "j" | "down") => rows.get(i + 1),
+                Some(i) => rows.get(i.checked_sub(1)?),
+            }?;
+            Card(CardAction::open_activity(next))
+        }
+        _ => return None,
+    })
+}
 
 /// Pure result of handling one keydown on the card search box.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,5 +364,7 @@ pub(crate) fn promote_live_detail(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_keyboard;
 #[cfg(test)]
 mod tests_translate;
