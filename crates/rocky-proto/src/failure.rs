@@ -79,7 +79,7 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
     let mut signal: Option<&str> = None;
     let mut assertion: Option<&str> = None;
     for line in first_remaining.into_iter().chain(lines) {
-        if line.is_empty() {
+        if line.is_empty() || line == "Output:" {
             continue;
         }
         if assertion_regex().is_match(line) {
@@ -220,6 +220,14 @@ mod tests {
         assert_eq!(
             parse_command_failure("Exit code: 1\nOutput:\nAssertionError: boom\n", true),
             (Some(1), Some("AssertionError: boom".to_owned()))
+        );
+    }
+
+    #[test]
+    fn codex_silent_failure_keeps_only_exit_code() {
+        assert_eq!(
+            parse_command_failure("Exit code: 1\nOutput:\n", true),
+            (Some(1), None)
         );
     }
 }

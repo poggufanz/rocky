@@ -19,8 +19,8 @@
 use std::sync::OnceLock;
 
 use regex_lite::Regex;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, value::RawValue};
 
 use crate::failure::{is_command_tool, parse_command_failure};
 use crate::redact::{bound_prompt, bound_tool_text};
@@ -99,9 +99,11 @@ struct Raw {
     notification_type: Option<String>,
     tool_input: Option<RawToolInput>,
     prompt: Option<Value>,
-    last_assistant_message: Option<Value>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    last_assistant_message: Option<String>,
     error: Option<Value>,
-    tool_response: Option<Value>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    tool_response: Option<String>,
     is_interrupt: Option<bool>,
 }
 
@@ -111,6 +113,20 @@ struct RawToolInput {
     notebook_path: Option<String>,
     command: Option<Value>,
     description: Option<Value>,
+}
+
+fn string_or_ignored<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // Borrow the raw JSON so structured values are skipped without building a tree.
+    let json = <&RawValue>::deserialize(deserializer)?.get();
+    if json.starts_with('"') {
+        serde_json::from_str(json)
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    } else {
+        Ok(None)
+    }
 }
 
 fn truncate(s: &str, cap: usize) -> (&str, bool) {
@@ -134,13 +150,13 @@ fn cut_opt(s: Option<String>, cap: usize, truncated: &mut bool) -> Option<String
     s.map(|v| cut(v, cap, truncated))
 }
 
-/// Redact, bound, and flag one optional text value. Non-strings are dropped.
-fn bound_json_text(
-    value: Option<Value>,
+/// Redact, bound, and flag one optional text value.
+fn bound_text(
+    value: Option<&str>,
     truncated: &mut bool,
     bound_fn: fn(&str) -> (String, bool),
 ) -> Option<String> {
-    let (text, cut) = bound_fn(value?.as_str()?);
+    let (text, cut) = bound_fn(value?);
     *truncated |= cut;
     Some(text)
 }
@@ -152,11 +168,7 @@ fn extract_apply_patch_target(patch: &str) -> Option<String> {
             .expect("apply_patch marker pattern is valid")
     });
     patch.lines().find_map(|line| {
-        let path = marker
-            .captures(line)?
-            .get(1)?
-            .as_str()
-            .trim_matches([' ', '\t']);
+        let path = marker.captures(line)?.get(1)?.as_str().trim();
         (!path.is_empty() && !path.starts_with("@@") && !path.chars().any(char::is_control))
             .then(|| path.to_owned())
     })
@@ -177,43 +189,48 @@ pub fn parse_hook_payload_for(
         .tool_input
         .map(|t| (t.file_path.or(t.notebook_path), t.command, t.description))
         .unwrap_or_default();
+    let command = command.as_ref().and_then(Value::as_str);
+    let description = description.as_ref().and_then(Value::as_str);
     let (target_path, command, description) = if raw.tool_name.as_deref() == Some("apply_patch") {
-        let patch_target = command
-            .as_ref()
-            .and_then(Value::as_str)
-            .and_then(extract_apply_patch_target);
+        let patch_target = command.and_then(extract_apply_patch_target);
         (patch_target.or(target_path), None, None)
     } else if capture.tool_text {
         (
             target_path,
-            bound_json_text(command, &mut truncated, bound_tool_text),
-            bound_json_text(description, &mut truncated, bound_tool_text),
+            bound_text(command, &mut truncated, bound_tool_text),
+            bound_text(description, &mut truncated, bound_tool_text),
         )
     } else {
         (target_path, None, None)
     };
     let prompt = if capture.prompt && raw.hook_event_name == "UserPromptSubmit" {
-        bound_json_text(raw.prompt, &mut truncated, bound_prompt)
+        bound_text(
+            raw.prompt.as_ref().and_then(Value::as_str),
+            &mut truncated,
+            bound_prompt,
+        )
     } else {
         None
     };
     let last_assistant_message = if capture.prompt && raw.hook_event_name == "Stop" {
-        bound_json_text(raw.last_assistant_message, &mut truncated, bound_prompt)
+        bound_text(
+            raw.last_assistant_message.as_deref(),
+            &mut truncated,
+            bound_prompt,
+        )
     } else {
         None
     };
     let codex_result = harness == "codex" && raw.hook_event_name == "PostToolUse";
     let failure = match raw.hook_event_name.as_str() {
-        "PostToolUseFailure" => raw.error,
-        "PostToolUse" if codex_result => raw.tool_response,
+        "PostToolUseFailure" => raw.error.as_ref().and_then(Value::as_str),
+        "PostToolUse" if codex_result => raw.tool_response.as_deref(),
         _ => None,
     };
     let (exit_code, error_head) = if raw.is_interrupt != Some(true)
         && raw.tool_name.as_deref().is_some_and(is_command_tool)
     {
         failure
-            .as_ref()
-            .and_then(Value::as_str)
             .map(|text| parse_command_failure(text, capture.tool_text))
             .unwrap_or_default()
     } else {
@@ -556,11 +573,49 @@ mod tests {
         include_bytes!("../../../src/test/fixtures/codex-hooks/live-0171-stop.json");
 
     #[test]
+    fn claude_edit_survives_deeply_nested_tool_response() {
+        let (open, close) = (r#"{"value":"#.repeat(150), "}".repeat(150));
+        let raw = format!(
+            r#"{{"tool_response":{open}"DEEP_RESPONSE"{close},"hook_event_name":"PostToolUse","session_id":"s","tool_name":"Edit","tool_input":{{"file_path":"sample.txt"}}}}"#,
+        );
+        let event = parse_hook_payload(raw.as_bytes(), ALL_CAPTURE).unwrap();
+        assert_eq!(event.session_id, "s");
+        assert_eq!(event.target_path.as_deref(), Some("sample.txt"));
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains("DEEP_RESPONSE"), "{wire}");
+    }
+
+    #[test]
+    fn codex_stop_ignores_non_string_message_values() {
+        let deep = format!("{}null{}", "[".repeat(150), "]".repeat(150));
+        for value in [deep.as_str(), "null", "true", "1e400"] {
+            let raw = format!(
+                r#"{{"last_assistant_message":{value},"hook_event_name":"Stop","session_id":"s"}}"#,
+            );
+            let event = parse_hook_payload_for("codex", raw.as_bytes(), ALL_CAPTURE).unwrap();
+            assert_eq!(event.last_assistant_message, None);
+        }
+    }
+
+    #[test]
     fn live_codex_apply_patch_keeps_the_relative_path_only() {
         let event = parse_hook_payload_for("codex", CODEX_PATCH, ALL_CAPTURE).unwrap();
         assert_eq!(event.target_path.as_deref(), Some("sample.txt"));
         assert_eq!((event.exit_code, event.error_head), (None, None));
         assert_eq!((event.command, event.description), (None, None));
+    }
+
+    #[test]
+    fn codex_apply_patch_ignores_unicode_whitespace_only_path() {
+        let raw = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s",
+            "tool_name": "apply_patch",
+            "tool_input": { "command": "*** Update File: \u{00a0}\n" },
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let event = parse_hook_payload_for("codex", &bytes, ALL_CAPTURE).unwrap();
+        assert_eq!(event.target_path, None);
     }
 
     #[test]
