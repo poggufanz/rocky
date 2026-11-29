@@ -16,6 +16,10 @@ function codexFlags(taskDir, model, platform) {
     "-c",
     "features.skip_host_skill_discovery=true",
     "-c",
+    "skills.include_instructions=false",
+    "-c",
+    "features.skill_search=false",
+    "-c",
     "model_reasoning_effort=xhigh",
   ];
   if (platform === "win32") flags.push("-c", "windows.sandbox=unelevated");
