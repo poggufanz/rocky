@@ -158,7 +158,7 @@ test("Ctrl-C during the Desk SessionStart hook exits 130 before spawning the com
   `);
   const child = 'require("node:fs").writeFileSync("wrapped-child-started", "");';
   const driver = String.raw`
-import os, pty, signal, sys, time
+import os, pty, select, signal, sys, time
 
 node, entry, child = sys.argv[1:]
 wrapper, terminal = pty.fork()
@@ -171,7 +171,19 @@ try:
         assert time.monotonic() < deadline, "SessionStart hook did not become ready"
         time.sleep(0.01)
     os.write(terminal, b"\x03")
-    status = os.waitpid(wrapper, 0)[1]
+    exit_deadline = time.monotonic() + 8
+    status = None
+    while True:
+        pid, st = os.waitpid(wrapper, os.WNOHANG)
+        if pid == wrapper:
+            status = st
+            break
+        assert time.monotonic() < exit_deadline, "Wrapper did not exit after Ctrl-C"
+        if select.select([terminal], [], [], 0.02)[0]:
+            try:
+                os.read(terminal, 4096)
+            except OSError:
+                pass
     wrapper = 0
     assert os.WIFEXITED(status), f"Wrapper ended with wait status {status}"
     sys.exit(os.WEXITSTATUS(status))
