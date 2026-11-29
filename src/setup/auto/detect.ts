@@ -156,6 +156,9 @@ export function inspectCodexHome(
   if (resolved === undefined) return { ok: false, reason: "missing" };
   const home = realpath(d.home, realpathSync.native);
   if (home === undefined) return { ok: false, reason: "outside-home" };
+  // A nested bind mount can resolve beneath home while still referring to home itself.
+  const homeIdentity = directoryIdentity(d.home, d);
+  if (homeIdentity === undefined || identity === homeIdentity) return { ok: false, reason: "outside-home" };
   const homePrefix = home.endsWith(hostPath.sep) ? home : `${home}${hostPath.sep}`;
   return resolved !== home && resolved.startsWith(homePrefix) ? { ok: true, identity } : { ok: false, reason: "outside-home" };
 }

@@ -483,6 +483,25 @@ test("Codex validation rejects an outside path whose ancestor has the home's ide
   assert.deepEqual(readExpected(ctx.rockyHome).files, []);
 });
 
+test("Codex setup refuses a nested directory with the same identity as home", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  const candidate = join(home, "home-mount");
+  const hooksPath = join(candidate, "hooks.json");
+  const original = JSON.stringify(orcaHooks);
+  mkdirSync(candidate);
+  writeFileSync(hooksPath, original);
+  ctx.detect.env.CODEX_HOME = candidate;
+  // Simulate a bind mount of home without changing the candidate's resolved path.
+  ctx.detect.realPath = (path) => realpathSync.native(path === candidate ? home : path);
+
+  assert.deepEqual(validateConfigLocation("codex", candidate, ctx.detect), { ok: false, reason: "outside-home" });
+  const report = codexDeskReport(await auto("apply"), hooksPath);
+  assert.equal(report?.state, "refused");
+  assert.equal(report.detail, "outside-home");
+  assert.equal(readFileSync(hooksPath, "utf8"), original);
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
 test("auto removal finds both Codex homes without recorded expectations", async (t) => {
   const { ctx, home, auto } = autoFixture(t);
   delete ctx.detect.env.CODEX_HOME;
