@@ -598,6 +598,11 @@ test("Codex sandbox uses only eval keys and materializes AGENTS.md from the shar
       OPENAI_API_KEY: "owner-openai-key",
       ROCKY_EVAL_CODEX_API_KEY: undefined,
       ROCKY_EVAL_OPENAI_API_KEY: "fallback-eval-key",
+      AppData: join(owner, "roaming"),
+      LocalAppData: join(owner, "local"),
+      Temp: join(owner, "temp"),
+      Tmp: join(owner, "temp"),
+      git_config_nosystem: "0",
     };
     const sandbox = await createSandbox({
       ...options,
@@ -609,6 +614,16 @@ test("Codex sandbox uses only eval keys and materializes AGENTS.md from the shar
     assert.equal(sandbox.env.CODEX_API_KEY, "preferred-eval-key");
     assert.equal(sandbox.env.OPENAI_API_KEY, undefined);
     assert.equal(sandbox.env.CLAUDE_CONFIG_DIR, undefined);
+    if (process.platform === "win32") {
+      assert.equal(sandbox.env.APPDATA, join(sandbox.home, "AppData", "Roaming"));
+      assert.equal(sandbox.env.LOCALAPPDATA, join(sandbox.home, "AppData", "Local"));
+      assert.equal(sandbox.env.TEMP, join(sandbox.home, "tmp"));
+      assert.equal(sandbox.env.TMP, sandbox.env.TEMP);
+      assert.equal(sandbox.env.GIT_CONFIG_NOSYSTEM, "1");
+      for (const name of ["AppData", "LocalAppData", "Temp", "Tmp", "git_config_nosystem"]) {
+        assert.equal(sandbox.env[name], undefined);
+      }
+    }
     assert.equal(existsSync(join(sandbox.configDir, "auth.json")), false);
     assert.equal(existsSync(join(sandbox.configDir, "config.toml")), false);
     assert.equal(sandbox.prefixBin, null);
