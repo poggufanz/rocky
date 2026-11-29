@@ -6,6 +6,7 @@ import {
   hasOwnedHookCommand,
   inspectCurrent,
   isRetirableCodexCliHookCommand,
+  mergeJsonHooks,
   operationDetail,
   ownedHookProjection,
   parseQuotedCommandPath,
@@ -15,8 +16,6 @@ import {
   requireSafeAbsolutePath,
   removeOwnedHooks,
   resolveTarget,
-  stripOwnedGroups,
-  withHookArrays,
   writeMutation,
   type AgentHooksOperationResult,
   type AgentHooksRuntimeOptions,
@@ -24,6 +23,7 @@ import {
   type JsonObject,
 } from "./agent-hooks.js";
 import { matchesCodexHookCommand, mergeCodexHooks, validateCodexHooksRoot } from "./codex-hooks.js";
+import { isHarnessId, type HarnessId } from "./harness-registry.js";
 
 /** Ownership marker for the experimental desk hooks; the exact `rocky-hook` suffix. */
 export const DESK_MARKER = "desk-hook claude-code";
@@ -62,14 +62,25 @@ const GENERIC_ERROR = operationDetail(new Error("desk hooks"), "desk hooks");
  * anything that is not an existing, safe, absolute `rocky-hook` binary.
  */
 export function deskHookCommand(hookBin: string, fileExists: (path: string) => boolean = existsSync): string {
+  return deskHookCommandFor(hookBin, "claude-code", fileExists);
+}
+
+export function deskHookCommandFor(
+  hookBin: string,
+  harness: HarnessId,
+  fileExists?: (path: string) => boolean,
+): string {
+  if (!isHarnessId(harness)) throw new Error("unknown desk hook harness");
+  if (harness === "codex") return codexDeskHookCommand(hookBin, fileExists);
   const bin = requireSafeAbsolutePath(hookBin, "desk hook");
   if (/["%!]/.test(bin)) throw new Error("desk hook path is unsafe for command line");
-  if (!fileExists(bin)) throw new Error("desk hook path does not exist");
+  const exists = fileExists === undefined ? existsSync : fileExists;
+  if (!exists(bin)) throw new Error("desk hook path does not exist");
   const name = process.platform === "win32" ? basename(bin).toLowerCase() : basename(bin);
   if (name !== "rocky-hook" && name !== "rocky-hook.exe") {
     throw new Error("desk hook path must be the rocky-hook binary");
   }
-  return `${quotePath(bin)} ${DESK_MARKER}`;
+  return `${quotePath(bin)} desk-hook ${harness}`;
 }
 
 function deskHookCommandBin(command: string): string | undefined {
@@ -146,11 +157,11 @@ export function ownedDeskHookProjection(root: Record<string, unknown>): Record<s
 }
 
 /** Build the exact Claude Code event entries owned by the desk hook. */
-export function buildDeskHookEntries(command: string, asyncHooks: boolean): Record<string, unknown> {
+export function buildDeskHookEntries(command: string, asyncHooks: boolean): Record<string, unknown[]> {
   if (typeof command !== "string" || command.length === 0 || !isRockyDeskHookCommand(command)) {
     throw new Error("desk hook command is invalid");
   }
-  const entries: Record<string, unknown> = {};
+  const entries: Record<string, unknown[]> = {};
   for (const event of DESK_EVENTS) {
     const hook: Record<string, unknown> = { type: "command", command, timeout: 5 };
     if (asyncHooks) hook.async = true;
@@ -170,19 +181,7 @@ export function mergeDeskHooks(existing: Record<string, unknown>, command: strin
   if (typeof existing !== "object" || existing === null || Array.isArray(existing)) {
     throw new Error("Claude settings root must be an object");
   }
-  const entries = buildDeskHookEntries(command, asyncHooks);
-  return withHookArrays(existing, (hooks) => {
-    for (const event of DESK_EVENTS) {
-      const current = hooks[event];
-      const groups = current === undefined ? [] : current;
-      if (!Array.isArray(groups)) throw new Error("hook event must be an array");
-      const clean = stripOwnedGroups(groups, isRockyDeskHook);
-      const entry = entries[event];
-      if (!Array.isArray(entry) || entry.length !== 1) throw new Error("hook entry shape is invalid");
-      clean.push(entry[0]);
-      hooks[event] = clean;
-    }
-  });
+  return mergeJsonHooks(existing, buildDeskHookEntries(command, asyncHooks), isRockyDeskHook);
 }
 
 /** Remove desk-owned groups while preserving all foreign configuration. */

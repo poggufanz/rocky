@@ -101,6 +101,8 @@ export interface JsonObject {
   [key: string]: unknown;
 }
 
+export type JsonHookLayout = "grouped" | "flat";
+
 interface PathIdentity {
   path: string;
   dev: number;
@@ -517,7 +519,7 @@ export function printCodexAgentHooks(command = rockyHookCommand("codex")): void 
 /** Build the exact Claude Code event groups owned by Rocky. */
 export function buildClaudeHookEntries(
   commands: Omit<ClaudeHookCommands, "gate">,
-): Record<string, unknown> {
+): Record<string, unknown[]> {
   if (typeof commands.agent !== "string" || commands.agent.length === 0 || hasControl(commands.agent)) {
     throw new Error("hook command is invalid");
   }
@@ -562,12 +564,13 @@ function validateGroup(value: unknown): asserts value is JsonObject {
   for (const hook of value.hooks) validateHookItem(hook);
 }
 
-export function validateHooks(root: JsonObject): JsonObject | undefined {
+export function validateHooks(root: JsonObject, layout: JsonHookLayout = "grouped"): JsonObject | undefined {
   if (root.hooks === undefined) return undefined;
   if (!isObject(root.hooks)) throw new Error("hooks must be an object");
+  const validate: (value: unknown) => void = layout === "flat" ? validateHookItem : validateGroup;
   for (const value of Object.values(root.hooks)) {
     if (!Array.isArray(value)) throw new Error("hook event must be an array");
-    for (const group of value) validateGroup(group);
+    for (const entry of value) validate(entry);
   }
   return root.hooks;
 }
@@ -617,8 +620,12 @@ export function stripOwnedGroups(groups: readonly unknown[], isOwned: (hook: Jso
   return kept;
 }
 
-export function withHookArrays(root: JsonObject, callback: (hooks: JsonObject) => void): Record<string, unknown> {
-  const existingHooks = validateHooks(root);
+export function withHookArrays(
+  root: JsonObject,
+  callback: (hooks: JsonObject) => void,
+  layout: JsonHookLayout = "grouped",
+): Record<string, unknown> {
+  const existingHooks = validateHooks(root, layout);
   const result: JsonObject = { ...root };
   const hooks: JsonObject = existingHooks === undefined ? {} : { ...existingHooks };
   callback(hooks);
@@ -627,65 +634,61 @@ export function withHookArrays(root: JsonObject, callback: (hooks: JsonObject) =
   return result;
 }
 
+function stripOwnedEntries(entries: readonly unknown[], isOwned: (hook: JsonObject) => boolean, layout: JsonHookLayout): unknown[] {
+  return layout === "flat" ? entries.filter((entry) => !isOwned(entry as JsonObject)) : stripOwnedGroups(entries, isOwned);
+}
+
 /**
- * Remove old Rocky groups and append the current Rocky groups for each event.
- * Foreign root keys, events, groups, and nested hooks retain their order.
+ * Replace owned entries for the supplied events. An empty list retires
+ * the owned entries for that event while preserving foreign entries.
  */
+export function mergeJsonHooks(
+  existing: JsonObject,
+  entries: Record<string, readonly unknown[]>,
+  isOwned: (hook: JsonObject) => boolean,
+  layout: JsonHookLayout = "grouped",
+): JsonObject {
+  if (!isObject(existing)) throw new Error("Claude settings root must be an object");
+  validateHooks({ hooks: entries }, layout);
+  return withHookArrays(existing, (hooks) => {
+    for (const [event, additions] of Object.entries(entries)) {
+      const current = Object.getOwnPropertyDescriptor(hooks, event)?.value as unknown[] | undefined;
+      const merged = [...stripOwnedEntries(current ?? [], isOwned, layout), ...additions];
+      if (merged.length === 0) delete hooks[event];
+      else Object.defineProperty(hooks, event, { value: merged, enumerable: true, configurable: true, writable: true });
+    }
+  }, layout);
+}
+
 export function mergeClaudeHooks(
   existing: Record<string, unknown>,
   commands: ClaudeHookCommands,
 ): Record<string, unknown> {
-  if (!isObject(existing)) throw new Error("Claude settings root must be an object");
   const entries = buildClaudeHookEntries({
     agent: commands.agent,
     session: commands.session,
     toolResult: commands.toolResult,
   });
-  return withHookArrays(existing, (hooks) => {
-    for (const event of ["SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "Stop"] as const) {
-      const current = hooks[event];
-      const groups = current === undefined ? [] : current;
-      if (!Array.isArray(groups)) throw new Error("hook event must be an array");
-      const clean = stripOwnedGroups(groups, isRockyHook);
-      const entry = entries[event];
-      if (!Array.isArray(entry) || entry.length === 0) throw new Error("hook entry shape is invalid");
-      clean.push(...entry);
-      hooks[event] = clean;
-    }
-    // PreToolUse (the advisory PreToolUse hook) is opt-in: rewritten from scratch like
-    // the five events above, but only re-added when a gate command is
-    // supplied. A rerun with no gate command strips a previously installed
-    // gate entry instead of leaving it stale.
-    const currentPreToolUse = hooks.PreToolUse;
-    const preToolUseGroups = currentPreToolUse === undefined ? [] : currentPreToolUse;
-    if (!Array.isArray(preToolUseGroups)) throw new Error("hook event must be an array");
-    const cleanPreToolUse = stripOwnedGroups(preToolUseGroups, isRockyHook);
-    if (commands.gate !== undefined) cleanPreToolUse.push(buildGateHookGroup(commands.gate));
-    if (cleanPreToolUse.length === 0) delete hooks.PreToolUse;
-    else hooks.PreToolUse = cleanPreToolUse;
-  });
+  entries.PreToolUse = commands.gate === undefined ? [] : [buildGateHookGroup(commands.gate)];
+  return mergeJsonHooks(existing, entries, isRockyHook);
 }
 
 /** Remove owned groups while preserving all foreign configuration. */
 export function removeOwnedHooks(
   existing: Record<string, unknown>,
   isOwned: (hook: JsonObject) => boolean,
+  layout: JsonHookLayout = "grouped",
 ): Record<string, unknown> {
   if (!isObject(existing)) throw new Error("Claude settings root must be an object");
   return withHookArrays(existing, (hooks) => {
     for (const event of Object.keys(hooks)) {
-      const groups = hooks[event];
-      if (!Array.isArray(groups)) throw new Error("hook event must be an array");
-      const hadOwned = groups.some((groupValue) => {
-        const group = groupValue as JsonObject;
-        return isObject(group) && Array.isArray(group.hooks)
-          && (group.hooks as unknown[]).some((hook) => isObject(hook) && isOwned(hook));
-      });
-      const clean = stripOwnedGroups(groups, isOwned);
+      const groups = hooks[event] as unknown[];
+      const hadOwned = groups.some((entry) => ownsHookEntry(entry as JsonObject, isOwned, layout));
+      const clean = stripOwnedEntries(groups, isOwned, layout);
       if (hadOwned && clean.length === 0) delete hooks[event];
       else if (hadOwned) hooks[event] = clean;
     }
-  });
+  }, layout);
 }
 
 /** Remove Rocky-owned groups while preserving all foreign configuration. */
@@ -698,20 +701,20 @@ export function removeAgentEventHooks(existing: Record<string, unknown>): Record
   return removeOwnedHooks(existing, isRockyAgentHook);
 }
 
+function ownsHookEntry(entry: JsonObject, isOwned: (hook: JsonObject) => boolean, layout: JsonHookLayout): boolean {
+  return layout === "flat" ? isOwned(entry) : (entry.hooks as JsonObject[]).some((hook) => isOwned(hook));
+}
+
 function ownedHookGroupsByEvent(
   root: Record<string, unknown>,
   isOwned: (hook: JsonObject) => boolean,
+  layout: JsonHookLayout = "grouped",
 ): JsonObject {
-  const hooks = validateHooks(root) ?? {};
-  const owned: JsonObject = {};
-  for (const [event, groups] of Object.entries(hooks)) {
-    if (!Array.isArray(groups)) continue;
-    const kept = groups.filter((groupValue) => isObject(groupValue)
-      && Array.isArray(groupValue.hooks)
-      && (groupValue.hooks as unknown[]).some((hookValue) => isObject(hookValue) && isOwned(hookValue)));
-    if (kept.length > 0) owned[event] = kept;
-  }
-  return owned;
+  const hooks = validateHooks(root, layout) ?? {};
+  return Object.fromEntries(Object.entries(hooks).flatMap(([event, groups]) => {
+    const kept = (groups as JsonObject[]).filter((entry) => ownsHookEntry(entry, isOwned, layout));
+    return kept.length > 0 ? [[event, kept]] : [];
+  }));
 }
 
 /**
@@ -763,8 +766,9 @@ export function hasOwnedGateGroup(root: Record<string, unknown>): boolean {
 export function ownedHookProjection(
   root: Record<string, unknown>,
   isOwned: (hook: JsonObject) => boolean,
+  layout: JsonHookLayout = "grouped",
 ): Record<string, unknown> {
-  return { hooks: ownedHookGroupsByEvent(root, isOwned) };
+  return { hooks: ownedHookGroupsByEvent(root, isOwned, layout) };
 }
 
 /** Projection of the agent-event, session-start, tool-result, and gate families; desk groups are foreign here. */
@@ -854,7 +858,7 @@ function targetSnapshotMatches(topology: Topology, read: ReadableJsonResult): bo
     && topology.targetIdentity.ino === read.identity.ino;
 }
 
-export function inspectCurrent(path: string, requireParent = false): CurrentConfig {
+export function inspectCurrent(path: string, requireParent = false, layout: JsonHookLayout = "grouped"): CurrentConfig {
   let topology: Topology;
   try {
     topology = inspectTopology(path);
@@ -866,10 +870,10 @@ export function inspectCurrent(path: string, requireParent = false): CurrentConf
   const read = readJsonObject(path);
   if (read.status === "invalid") throw new Error(GENERIC_ERROR);
   if (!targetSnapshotMatches(topology, read)) throw new Error(GENERIC_ERROR);
-  // Validate Claude's hook containers before any caller displays proposed
+  // Validate the hook containers before any caller displays proposed
   // entries or asks for consent. A malformed existing settings file must
   // never be silently replaced by a merge.
-  validateHooks(read.value);
+  validateHooks(read.value, layout);
   return { read, topology };
 }
 

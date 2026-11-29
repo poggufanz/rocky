@@ -45,9 +45,7 @@ export interface SetupOptions {
   readonly harness?: readonly HarnessId[];
 }
 
-export type SetupClientId =
-  | "codex" | "claude-code" | "claude-desktop"
-  | "opencode" | "gemini-cli" | "copilot-cli";
+export type SetupClientId = HarnessId | "claude-desktop";
 
 export type SetupStatus =
   | "configured"

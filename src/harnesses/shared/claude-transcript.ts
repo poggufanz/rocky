@@ -1,6 +1,11 @@
+import { parseClaudeHookPayload } from "../../agent/adapters/claude-code.js";
 import type { CanonicalRationaleEvent } from "../../agent/logs/types.js";
-import { asFields, field } from "./field-extract.js";
-import { resultText } from "./tool-outcome.js";
+import { parseExitCodeHeader } from "../../core/tool-result.js";
+import type { TranscriptContext, TranscriptEvent, TranscriptReducer } from "../types.js";
+import {
+  asFields, field, parseFields, rememberPending, textField, transcriptTimestamp, type Fields,
+} from "./field-extract.js";
+import { editOutcome, exitCodeField, resultText, withExitEvidence } from "./tool-outcome.js";
 
 export function transcriptOutput(content: unknown): string | undefined {
   if (!Array.isArray(content)) return resultText(content);
@@ -61,4 +66,74 @@ export function claudeTranscriptRationales(
     }
   }
   return events;
+}
+
+interface PendingCall {
+  toolName: string;
+  input: Fields | undefined;
+  cwd?: string;
+  turnRef?: string;
+}
+
+export function createClaudeTranscriptReducer(ctx: TranscriptContext = {}): TranscriptReducer & {
+  consumeRecord(value: unknown): TranscriptEvent[];
+} {
+  const pending = new Map<string, PendingCall>();
+  function consumeRecord(value: unknown): TranscriptEvent[] {
+    const row = asFields(value);
+    if (!row || (row.type !== "assistant" && row.type !== "user")) return [];
+    const sessionId = textField(row, 256, "sessionId") ?? ctx.sessionId;
+    const cwd = textField(row, 4096, "cwd");
+    const turnRef = textField(row, 256, "uuid");
+    const content = field(asFields(row.message), "content");
+    if (!Array.isArray(content)) return [];
+    const events: TranscriptEvent[] = claudeTranscriptRationales(row, ctx.logPath ?? "", cwd)
+      .map((event) => ({ kind: "rationale", ...event }));
+    for (const value of content) {
+      const part = asFields(value);
+      if (!part) continue;
+      if (row.type === "assistant" && part.type === "tool_use") {
+        const id = textField(part, 256, "id");
+        const toolName = textField(part, 256, "name");
+        if (id && toolName) {
+          rememberPending(pending, JSON.stringify([sessionId, id]), {
+            toolName, input: asFields(part.input), cwd, turnRef,
+          });
+        }
+      }
+      if (row.type !== "user" || part.type !== "tool_result") continue;
+      const id = textField(part, 256, "tool_use_id");
+      if (!id) continue;
+      const key = JSON.stringify([sessionId, id]);
+      const call = pending.get(key);
+      if (!call) continue;
+      pending.delete(key);
+      const resultCwd = call.cwd ?? cwd;
+      const output = transcriptOutput(part.content);
+      const isError = typeof part.is_error === "boolean" ? part.is_error : undefined;
+      const ts = transcriptTimestamp(row.timestamp);
+      const edit = isError === false ? editOutcome(parseClaudeHookPayload({
+        hook_event_name: "PostToolUse", session_id: sessionId, prompt_id: call.turnRef,
+        cwd: resultCwd, tool_name: call.toolName, tool_input: call.input,
+      }, ts)) : undefined;
+      events.push({
+        kind: "tool-outcome", agent: "claude-code", toolName: call.toolName,
+        sessionId, turnRef: call.turnRef, ts, cwd: resultCwd, logPath: ctx.logPath,
+        outcome: withExitEvidence({
+          ...edit, edits: edit?.edits ?? [], cwd: resultCwd, toolUseId: id,
+          command: textField(call.input, 1024 * 1024, "command"),
+          exitCodeSource: "unknown", output, isError,
+        }, exitCodeField(part), isError === true && output !== undefined ? parseExitCodeHeader(output) : undefined),
+      });
+    }
+    return events;
+  }
+  return {
+    consume: (line) => consumeRecord(parseFields(line)),
+    consumeRecord,
+    finish() {
+      pending.clear();
+      return [];
+    },
+  };
 }
