@@ -103,11 +103,10 @@ pub enum CardMsg {
     NoticeConsent,
     TaskNoticePrompt,
     CrossSessionPrompt,
+    AgentSession,
     SetupNotes {
         n: usize,
     },
-    Show,
-    Hide,
     FailuresChip {
         n: u32,
     },
@@ -225,10 +224,9 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::NoticeConsent,
         CardMsg::TaskNoticePrompt,
         CardMsg::CrossSessionPrompt,
+        CardMsg::AgentSession,
         CardMsg::SetupNotes { n: 1 },
         CardMsg::SetupNotes { n: 3 },
-        CardMsg::Show,
-        CardMsg::Hide,
         CardMsg::FailuresChip { n: 2 },
         CardMsg::FlowCaption { turns: 1 },
         CardMsg::FlowCaption { turns: 20 },
@@ -352,11 +350,10 @@ fn card_en(msg: &CardMsg) -> String {
         }
         CardMsg::TaskNoticePrompt => "Background task notice".to_string(),
         CardMsg::CrossSessionPrompt => "Message from another session".to_string(),
+        CardMsg::AgentSession => "Agent session".to_string(),
         CardMsg::SetupNotes { n } => {
             format!("{n} {}", plural(*n as u64, "setup note", "setup notes"))
         }
-        CardMsg::Show => "Show".to_string(),
-        CardMsg::Hide => "Hide".to_string(),
         CardMsg::FailuresChip { n } => format!("{n} failed"),
         CardMsg::FlowCaption { turns } => format!(
             "What each agent read and changed in the last {turns} {}",
@@ -479,9 +476,8 @@ fn card_id(msg: &CardMsg) -> String {
         }
         CardMsg::TaskNoticePrompt => "Notifikasi task latar".to_string(),
         CardMsg::CrossSessionPrompt => "Pesan dari sesi lain".to_string(),
+        CardMsg::AgentSession => "Sesi agen".to_string(),
         CardMsg::SetupNotes { n } => format!("{n} catatan setup"),
-        CardMsg::Show => "Lihat".to_string(),
-        CardMsg::Hide => "Tutup".to_string(),
         CardMsg::FailuresChip { n } => format!("{n} gagal"),
         CardMsg::FlowCaption { turns } => {
             format!("Yang dibaca dan diubah tiap agent di {turns} turn terakhir")

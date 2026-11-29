@@ -1,11 +1,46 @@
-//! Health-strip lines for the setup guard: which problems with Rocky's config
+//! Settings diagnostics for the setup guard: which problems with Rocky's config
 //! entries the desk reports, and in what order.
+
+use std::collections::BTreeSet;
 
 use rocky_proto::pipe::{ConsentState, FIGHT_LIMIT, SetupHealth, TargetHealth, TargetState};
 
-use crate::i18n::{Msg, SetupMsg};
+use crate::i18n::{Msg, SetupMsg, UiLang};
+use crate::setup_settings::SHELL_HARNESS;
 
-/// Target lines the strip shows before the "more" summary.
+/// Summarizes current agent tool connections and the Settings notice list.
+pub(crate) fn setup_status_summary(
+    lang: UiLang,
+    setup: Option<&SetupHealth>,
+    harness_off: &[String],
+    notices: usize,
+) -> String {
+    let agents = setup
+        .filter(|s| s.consent_state == ConsentState::Approved && s.cli_found)
+        .map_or(0, |s| {
+            s.targets
+                .iter()
+                .filter(|t| {
+                    matches!(t.state, TargetState::Ok | TargetState::Written)
+                        && !t.harness.is_empty()
+                        && t.harness != SHELL_HARNESS
+                        && !harness_off.contains(&t.harness)
+                })
+                .map(|t| t.harness.as_str())
+                .collect::<BTreeSet<_>>()
+                .len()
+        });
+    match lang {
+        UiLang::En => {
+            let agent = if agents == 1 { "agent" } else { "agents" };
+            let notice = if notices == 1 { "notice" } else { "notices" };
+            format!("{agents} {agent} connected · {notices} {notice}")
+        }
+        UiLang::Id => format!("{agents} agen terhubung · {notices} catatan"),
+    }
+}
+
+/// Target lines Settings shows before the "more" summary.
 pub const SETUP_LINES: usize = 5;
 
 /// Setup lines in display order. The new-version line shows whatever the consent
@@ -82,6 +117,33 @@ mod tests {
             fights_10m: 0,
             error: None,
         }
+    }
+
+    #[test]
+    fn setup_chip_counts_connected_agent_tools_and_localizes_notices() {
+        let setup = approved(vec![
+            target(TargetState::Ok, "codex", "/home/me/codex.toml"),
+            target(TargetState::Written, "codex", "/home/me/codex-hooks.json"),
+            target(TargetState::Ok, "claude-code", "/home/me/claude.json"),
+            target(TargetState::Ok, "shell", "/home/me/.bashrc"),
+            target(TargetState::Refused, "gemini-cli", "/home/me/gemini.json"),
+        ]);
+        assert_eq!(
+            setup_status_summary(UiLang::En, Some(&setup), &[], 8),
+            "2 agents connected · 8 notices"
+        );
+        assert_eq!(
+            setup_status_summary(UiLang::Id, Some(&setup), &[], 8),
+            "2 agen terhubung · 8 catatan"
+        );
+        assert_eq!(
+            setup_status_summary(UiLang::En, Some(&setup), &["codex".into()], 1),
+            "1 agent connected · 1 notice"
+        );
+        assert_eq!(
+            setup_status_summary(UiLang::En, None, &[], 0),
+            "0 agents connected · 0 notices"
+        );
     }
 
     fn approved(targets: Vec<TargetHealth>) -> SetupHealth {

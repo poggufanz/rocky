@@ -15,11 +15,6 @@ fn now_card_copy_renders_en_and_id_with_plurals() {
         "3 catatan setup"
     );
 
-    assert_eq!(card_text(UiLang::En, &CardMsg::Show), "Show");
-    assert_eq!(card_text(UiLang::Id, &CardMsg::Show), "Lihat");
-    assert_eq!(card_text(UiLang::En, &CardMsg::Hide), "Hide");
-    assert_eq!(card_text(UiLang::Id, &CardMsg::Hide), "Tutup");
-
     assert_eq!(
         card_text(UiLang::En, &CardMsg::FailuresChip { n: 1 }),
         "1 failed"

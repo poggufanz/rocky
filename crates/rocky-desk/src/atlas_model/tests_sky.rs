@@ -334,7 +334,9 @@ fn turn_titles_come_from_the_live_prompt_and_matching_cards() {
     let k = key("s1", "");
     let mut a = agent("s1", "", Status::Working, NOW - 5_000);
     a.prompt = Some(PromptText {
-        text: "Add sky chart\nmore detail".into(),
+        text: "<t3_code_instructions>Internal worktree instructions</t3_code_instructions>\n\
+               <user_request>Add\n sky chart.</user_request>"
+            .into(),
         truncated: false,
     });
     let tl = vec![
@@ -356,7 +358,7 @@ fn turn_titles_come_from_the_live_prompt_and_matching_cards() {
     );
     let turns = &c.bands[0].turns;
     assert_eq!(turns[0].title.as_deref(), Some("Fix the bug"));
-    assert_eq!(turns[1].title.as_deref(), Some("Add sky chart"));
+    assert_eq!(turns[1].title.as_deref(), Some("Add sky chart."));
 }
 
 #[test]

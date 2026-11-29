@@ -1,7 +1,6 @@
 //! Main GPUI render tree for `DeskView`.
 //!
-//! Three layers, top to bottom: the title bar, the current page, and when a
-//! card is open, the card modal over that page.
+//! The title bar, focused page and status strip, and the card modal overlay.
 
 use gpui::prelude::*;
 use gpui::{
@@ -13,12 +12,13 @@ use crate::clock;
 use crate::flow_model;
 use crate::i18n::{Msg, tr};
 use crate::settings_view::View;
+use crate::setup_lines::setup_status_summary;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::consent::consent_screen;
 use crate::ui::flow_view::flow_section;
 use crate::ui::modal::card_modal;
-use crate::ui::notices::notices_card;
+use crate::ui::notices::{setup_diagnostics, setup_status_chip};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::theme::ThemePalette;
@@ -46,7 +46,48 @@ impl Render for DeskView {
             Self::select_tab,
             on_theme_toggle,
         );
-        let page = self.page(theme, window, cx);
+        let warnings = self.ctl.model.warnings(&clock::local_hhmm);
+        let body = self.page(theme, &warnings, window, cx);
+        let page = div()
+            .id(SharedString::from("desk-page"))
+            .track_focus(&self.root_focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0();
+        let page = if tabs.is_some() && self.ctl.view != View::Settings {
+            let model = &self.ctl.model;
+            let summary = setup_status_summary(
+                lang,
+                model.editable().then_some(&model.health().setup),
+                self.setup.harness_off(),
+                warnings.len(),
+            );
+            let chip = setup_status_chip(
+                theme,
+                lang,
+                summary,
+                cx.listener(|this, _, window, cx| {
+                    this.select_tab(Tab::Settings, window, cx);
+                    this.root_focus.focus(window);
+                }),
+            );
+            page.child(div().flex().flex_col().flex_1().min_h_0().child(body))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .border_t_1()
+                        .border_color(rgb(theme.border_subtle))
+                        .bg(rgb(theme.bg_sidebar))
+                        .px_3()
+                        .py_1()
+                        .child(chip),
+                )
+        } else {
+            page.child(body)
+        };
         // With nothing focused, gpui sends keys to the window root only, past
         // this view's handler; holding page focus keeps Tab and Escape working.
         if window.focused(cx).is_none() {
@@ -68,16 +109,7 @@ impl Render for DeskView {
             // The focus target is the page, never an ancestor of the title bar:
             // a focusable element claims mouse-down, and on Windows that would
             // swallow the caption buttons and the drag area.
-            .child(
-                div()
-                    .id(SharedString::from("desk-page"))
-                    .track_focus(&self.root_focus)
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(page),
-            );
+            .child(page);
 
         if matches!(self.ctl.view, View::CardDetail | View::BlockDiff) {
             let key = self
@@ -147,6 +179,7 @@ impl DeskView {
     fn page(
         &mut self,
         theme: &'static ThemePalette,
+        warnings: &[Msg],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -180,23 +213,19 @@ impl DeskView {
             .into_any_element();
         }
 
-        let warnings = self.ctl.model.warnings(&clock::local_hhmm);
         let mut page = div().flex().flex_col().gap_2().w_full();
         if let Some(banner) = self.banner(cx) {
             page = page.child(banner);
         }
-        if !warnings.is_empty() {
-            page = page.child(notices_card(
-                theme,
-                lang,
-                &warnings,
-                self.notices_open,
-                cx,
-                Self::on_toggle_notices,
-            ));
-        }
-
         if self.ctl.view == View::Settings {
+            if !warnings.is_empty() {
+                page = page.child(setup_diagnostics(
+                    theme,
+                    lang,
+                    warnings,
+                    self.home_dir.as_deref(),
+                ));
+            }
             // Outside the panel, which returns early while settings are
             // unknown: Quit must stay reachable when the daemon is down.
             let page = page

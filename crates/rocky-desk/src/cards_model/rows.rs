@@ -10,8 +10,8 @@ use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 use super::{BashRow, CardRow, EditRow, FileChip, TooltipLine};
 use crate::clock::local_hhmm;
 use crate::i18n::{CardMsg, UiLang, card_text, label_chip, label_full};
+use crate::plain_text::{TITLE_MAX_CHARS, clean_display_title, truncate_title};
 
-const TITLE_MAX_CHARS: usize = 80;
 const QUOTE_MAX_CHARS: usize = 200;
 const CMD_MAX_CHARS: usize = 80;
 const MAX_EDIT_ROWS: usize = 3;
@@ -31,17 +31,19 @@ pub(super) fn build_card_row(
     lang: UiLang,
     translations: Option<&HashMap<String, QuoteTranslation>>,
 ) -> CardRow {
-    let (display_prompt, _) = prompt_display(&card.prompt, lang);
-    let first_line = sanitize_single_line(first_non_empty_line(&display_prompt));
-    let raw_title = if !indent && !card.agent_type.is_empty() {
-        format!(
-            "{} \u{203a} {first_line}",
-            sanitize_single_line(&card.agent_type)
-        )
+    let title = prompt_title(&card.prompt, lang);
+    let title = if !indent && !card.agent_type.is_empty() {
+        let prefix = format!("{} \u{203a} ", sanitize_single_line(&card.agent_type));
+        let prefix_chars = prefix.chars().count();
+        if prefix_chars < TITLE_MAX_CHARS {
+            let prompt = truncate_title(&title, TITLE_MAX_CHARS - prefix_chars);
+            format!("{prefix}{prompt}")
+        } else {
+            title
+        }
     } else {
-        first_line
+        title
     };
-    let title = cut_with_ellipsis(&raw_title, TITLE_MAX_CHARS);
 
     let time = sanitize_single_line(&local_hhmm(card_sort_key(card)));
     let (meta, meta_high) = build_meta(card, lang);
@@ -143,6 +145,12 @@ pub(super) fn card_matches_query(card: &Card, needle_lower: &str) -> bool {
     card.blocks
         .iter()
         .any(|block| block_matches_query(block, needle_lower))
+}
+
+/// Formats a prompt for a card or timeline title.
+pub(crate) fn prompt_title(prompt: &str, lang: UiLang) -> String {
+    let (display, _) = prompt_display(prompt, lang);
+    clean_display_title(&display, lang)
 }
 
 /// Formats a card prompt for display and reports whether it is a background task notice.
@@ -532,24 +540,6 @@ pub(crate) fn last_path_segment(path: &str) -> String {
 
 fn block_matches_query(block: &Block, needle_lower: &str) -> bool {
     !needle_lower.is_empty() && block.path.to_lowercase().contains(needle_lower)
-}
-
-pub(crate) fn first_non_empty_line(text: &str) -> &str {
-    text.split(['\r', '\n'])
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-}
-
-/// Keeps up to `max_chars` characters and appends `…` if truncated (up to `max_chars + 1` chars).
-fn cut_with_ellipsis(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}\u{2026}")
-    } else {
-        head
-    }
 }
 
 /// Keeps the total output length at most `max_total` characters, using `…` when truncated.

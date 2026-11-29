@@ -232,7 +232,6 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 cards: CardsModel::new(),
                 card_detail: None,
                 block_diff: None,
-                notices_open: false,
                 search: SearchInput::default(),
                 search_debounce: Debounce::default(),
                 search_focus: cx.focus_handle(),

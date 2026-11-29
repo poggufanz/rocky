@@ -3,9 +3,9 @@
 use super::constellation::step_label;
 use super::time_scale::TimeScale;
 use super::{ProjectId, SkyWindow, StepRef, project_id};
-use crate::cards_model::{CardsModel, first_non_empty_line, prompt_display, sanitize_single_line};
+use crate::cards_model::{CardsModel, prompt_title};
 use crate::i18n::UiLang;
-use crate::now_model::tool_label;
+use crate::now_model::{session_title, tool_label};
 use crate::view::{Model, action_target, short8};
 use rocky_proto::pipe::{AgentKey, AgentStatus, Outcome, Status, TimelineEntry, TimelineKind};
 
@@ -173,14 +173,6 @@ pub(crate) fn is_live_status(status: Status) -> bool {
     matches!(status, Status::Working | Status::NeedsYou)
 }
 
-fn one_line(text: &str, lang: UiLang) -> Option<String> {
-    let (display, _) = prompt_display(text, lang);
-    let clean = sanitize_single_line(first_non_empty_line(&display))
-        .trim()
-        .to_string();
-    (!clean.is_empty()).then_some(clean)
-}
-
 fn card_title(cards: &CardsModel, session_id: &str, start_ms: u64, lang: UiLang) -> Option<String> {
     cards
         .items()
@@ -190,11 +182,10 @@ fn card_title(cards: &CardsModel, session_id: &str, start_ms: u64, lang: UiLang)
                 && c.agent_id.is_empty()
                 && c.started_ms.abs_diff(start_ms) <= TITLE_MATCH_MS
         })
-        .and_then(|c| one_line(&c.prompt, lang))
+        .map(|c| prompt_title(&c.prompt, lang))
 }
 
-/// Title of one turn: the live turn uses the agent's current prompt, a titled
-/// past turn looks up its prompt card, an untitled turn has none.
+/// The live turn uses the session title. A titled past turn looks up its prompt card.
 pub(crate) fn turn_title(
     agent: &AgentStatus,
     cards: &CardsModel,
@@ -204,7 +195,7 @@ pub(crate) fn turn_title(
     lang: UiLang,
 ) -> Option<String> {
     if is_live {
-        agent.prompt.as_ref().and_then(|p| one_line(&p.text, lang))
+        Some(session_title(agent, lang))
     } else if titled {
         card_title(cards, &agent.key.session_id, start_ms, lang)
     } else {

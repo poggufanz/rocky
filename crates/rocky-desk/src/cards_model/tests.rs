@@ -864,6 +864,20 @@ fn meta_splits_high_importance_part_cleanly() {
 }
 
 #[test]
+fn row_titles_clean_forwarded_prompts_without_rewriting_cards() {
+    let mut model = CardsModel::new();
+    let mut card = sample_card("c-forwarded", 1_000, Some(2_000));
+    card.prompt = r#"[T3 Code: the agent in T3 thread "802a7903-f216-4b4b-92a6-6ca2b1c0cad5" sent this message, not the user.]
+<user_request>Fix the cart total. Check rounding too.</user_request>"#
+        .to_string();
+    let original = card.prompt.clone();
+    model.on_push(card);
+
+    assert_eq!(model.rows(UiLang::En)[0].title, "Fix the cart total.");
+    assert_eq!(model.items()[0].prompt, original);
+}
+
+#[test]
 fn row_titles_format_harness_envelopes_and_plain_prompts() {
     let mut model = CardsModel::new();
     let _ = model.request_first_page(1);

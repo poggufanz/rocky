@@ -1,9 +1,15 @@
 //! Active timeline fetch scheduling and shared tool-label and path helpers for the desk.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rocky_proto::pipe::{AgentKey, ServerMsg, StatusOp};
+use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp};
 
-use crate::cards_model::sanitize_single_line;
+use crate::cards_model::{prompt_title, sanitize_single_line};
+use crate::i18n::UiLang;
+
+/// Title shown for the agent's live turn.
+pub(crate) fn session_title(agent: &AgentStatus, lang: UiLang) -> String {
+    prompt_title(agent.prompt.as_ref().map_or("", |p| p.text.as_str()), lang)
+}
 
 /// Minimum interval between timeline fetches for the same active agent key.
 pub const TIMELINE_DEBOUNCE_MS: u64 = 500;

@@ -231,8 +231,6 @@ struct DeskView {
     card_detail: Option<DetailModel>,
     /// Open paged unified diff view-model, when viewing a block diff.
     block_diff: Option<DiffModel>,
-    /// Whether the Notices collapsible card is expanded.
-    notices_open: bool,
     /// Current query text inside the change cards search box.
     search: SearchInput,
     /// 300 ms debounce state driving card search requests.
@@ -422,11 +420,6 @@ impl DeskView {
             &mut self.cards,
             self.card_detail.as_mut(),
         )
-    }
-
-    fn on_toggle_notices(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.notices_open = !self.notices_open;
-        cx.notify();
     }
 }
 

@@ -677,9 +677,8 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::NoticeConsent
         | CardMsg::TaskNoticePrompt
         | CardMsg::CrossSessionPrompt
+        | CardMsg::AgentSession
         | CardMsg::SetupNotes { .. }
-        | CardMsg::Show
-        | CardMsg::Hide
         | CardMsg::FailuresChip { .. }
         | CardMsg::FlowCaption { .. }
         | CardMsg::FlowLegendRead
@@ -698,7 +697,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    65
+    64
 }
 
 #[test]

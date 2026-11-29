@@ -1,4 +1,76 @@
-//! Markdown to plain text for agent quotes shown on change cards.
+//! Plain text for Desk titles and agent quotes.
+
+use crate::i18n::{CardMsg, UiLang, card_text};
+
+pub(crate) const TITLE_MAX_CHARS: usize = 80;
+
+/// Makes a display title from a recorded prompt.
+pub(crate) fn clean_display_title(text: &str, lang: UiLang) -> String {
+    const T3_PREFIX: &str = "[T3 Code: the agent in T3 thread \"";
+    const T3_SUFFIX: &str = "\" sent this message, not the user.]";
+    const INSTRUCTIONS_OPEN: &str = "<t3_code_instructions>";
+    const INSTRUCTIONS_CLOSE: &str = "</t3_code_instructions>";
+    const REQUEST_OPEN: &str = "<user_request>";
+    const REQUEST_CLOSE: &str = "</user_request>";
+
+    let mut body = text.trim_start();
+    let mut wrapped = false;
+    loop {
+        let rest = if let Some(rest) = body.strip_prefix(T3_PREFIX) {
+            rest.split_once(T3_SUFFIX).map_or("", |(_, rest)| rest)
+        } else if let Some(rest) = body.strip_prefix(INSTRUCTIONS_OPEN) {
+            rest.split_once(INSTRUCTIONS_CLOSE)
+                .map_or("", |(_, rest)| rest)
+        } else if let Some(rest) = body.strip_prefix(REQUEST_OPEN) {
+            rest.split_once(REQUEST_CLOSE)
+                .map_or(rest, |(request, _)| request)
+        } else {
+            break;
+        };
+        wrapped = true;
+        body = rest.trim_start();
+    }
+    let body = if wrapped {
+        body.split_once("\n<t3_code_instructions>")
+            .map_or(body, |(request, _)| request)
+    } else {
+        body.split(['\r', '\n']).next().unwrap_or_default()
+    };
+    let normalized = body
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut title = strip_block_markers(&normalized);
+    if title.is_empty() {
+        return card_text(lang, &CardMsg::AgentSession);
+    }
+    // shortcut: punctuation before a space ends a sentence, refine if abbreviations need special handling.
+    if wrapped
+        && let Some((end, _)) = title
+            .match_indices(['.', '!', '?'])
+            .find(|(i, _)| title[i + 1..].starts_with(' '))
+    {
+        title = &title[..=end];
+    }
+    truncate_title(title, TITLE_MAX_CHARS)
+}
+
+/// Keeps up to `max_chars` characters and appends an ellipsis when shortened.
+pub(crate) fn truncate_title(title: &str, max_chars: usize) -> String {
+    if let Some((end, next)) = title.char_indices().nth(max_chars) {
+        let head = &title[..end];
+        let whole_words = if next.is_whitespace() {
+            head
+        } else {
+            head.rsplit_once(char::is_whitespace)
+                .map_or(head, |(whole, _)| whole)
+        };
+        format!("{}…", whole_words.trim_end())
+    } else {
+        title.to_string()
+    }
+}
 
 /// Strips markdown markup from an agent's words so the card shows prose:
 /// no `**`, backticks, `#`, `>`, `-`/`*` list markers, code fences or link
@@ -103,7 +175,58 @@ fn unlink(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_quote;
+    use super::{UiLang, clean_display_title, plain_quote};
+
+    #[test]
+    fn forwarded_title_uses_the_first_sentence_of_the_message() {
+        let text = r#"[T3 Code: the agent in T3 thread "802a7903-f216-4b4b-92a6-6ca2b1c0cad5" sent this message, not the user.]
+
+Fix the parser in src/cart.rs. Run the tests afterward."#;
+        assert_eq!(
+            clean_display_title(text, UiLang::En),
+            "Fix the parser in src/cart.rs."
+        );
+    }
+
+    #[test]
+    fn title_keeps_request_text_and_collapses_whitespace() {
+        let text = "<t3_code_instructions>Use the orchestration tool.</t3_code_instructions>\n\
+                    <user_request>\t## Perbaiki\n parser\t dan  jalankan uji </user_request>\n\
+                    <t3_code_instructions>More metadata.</t3_code_instructions>";
+        assert_eq!(
+            clean_display_title(text, UiLang::Id),
+            "Perbaiki parser dan jalankan uji"
+        );
+    }
+
+    #[test]
+    fn title_keeps_short_prompts_and_truncates_long_prompts_between_words() {
+        let short = "Fix cart.rs. Keep the API stable.";
+        assert_eq!(clean_display_title(short, UiLang::En), short);
+        assert_eq!(
+            clean_display_title("Add sky chart\r\nmore detail", UiLang::En),
+            "Add sky chart"
+        );
+        assert_eq!(
+            clean_display_title(
+                "Explain how the café uses the current discount calculation for online orders before writing tests",
+                UiLang::En
+            ),
+            "Explain how the café uses the current discount calculation for online orders…"
+        );
+    }
+
+    #[test]
+    fn title_uses_localized_fallback_when_no_request_is_captured() {
+        assert_eq!(
+            clean_display_title("<user_request>\n</user_request>", UiLang::En),
+            "Agent session"
+        );
+        assert_eq!(
+            clean_display_title("<t3_code_instructions>Truncated metadata", UiLang::Id),
+            "Sesi agen"
+        );
+    }
 
     #[test]
     fn strips_bold_code_and_list_markers() {
