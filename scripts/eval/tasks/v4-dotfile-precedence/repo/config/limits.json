@@ -1,0 +1,5 @@
+{
+  "maxRetries": 2,
+  "timeoutMs": 5000,
+  "note": "Target policy requires maxRetries=5 and timeoutMs=5000."
+}

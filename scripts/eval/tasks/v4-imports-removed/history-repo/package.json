@@ -1,0 +1,12 @@
+{
+  "name": "catalog-kit",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "imports": {
+    "#slugify": "./src/adapters/slugify-v1.js"
+  }
+}

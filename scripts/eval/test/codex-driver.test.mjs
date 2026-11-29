@@ -587,6 +587,7 @@ test("Codex builds the frozen exec command with Windows settings only on Windows
     args: [
       "exec", "--json", "-C", taskDir, "-s", "workspace-write", "--ephemeral",
       "-c", "features.skip_host_skill_discovery=true",
+      "-c", "model_reasoning_effort=xhigh",
       "-c", "windows.sandbox=unelevated", "-m", "gpt-6.2-sol", "--", prompt,
     ],
   });
@@ -595,6 +596,7 @@ test("Codex builds the frozen exec command with Windows settings only on Windows
     args: [
       "exec", "--json", "-C", taskDir, "-s", "workspace-write", "--ephemeral",
       "-c", "features.skip_host_skill_discovery=true",
+      "-c", "model_reasoning_effort=xhigh",
       "-m", "override", "--", prompt,
     ],
   });

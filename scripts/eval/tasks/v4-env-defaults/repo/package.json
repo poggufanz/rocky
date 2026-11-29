@@ -1,0 +1,9 @@
+{
+  "name": "retry-kit",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --env-file=config/runtime.env test/run.mjs"
+  }
+}
