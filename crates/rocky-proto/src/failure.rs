@@ -1,4 +1,4 @@
-//! Command failure parsing for failed Bash and PowerShell hook events.
+//! Command failure parsing for Claude Code and Codex hook events.
 
 use std::sync::OnceLock;
 
@@ -28,7 +28,9 @@ fn assertion_regex() -> &'static Regex {
 }
 
 fn parse_exit_code_line(line: &str) -> Option<i32> {
-    let rest = line.strip_prefix("Exit code ")?;
+    let rest = line
+        .strip_prefix("Exit code: ")
+        .or_else(|| line.strip_prefix("Exit code "))?;
     let digits = rest.strip_prefix('-').unwrap_or(rest);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -38,7 +40,10 @@ fn parse_exit_code_line(line: &str) -> Option<i32> {
 
 /// Returns `true` for the command-executing tools whose failure output we parse.
 pub fn is_command_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "Bash" | "PowerShell")
+    matches!(
+        tool_name,
+        "Bash" | "PowerShell" | "exec_command" | "functions.exec_command" | "shell_command"
+    )
 }
 
 /// Extract an optional exit code and bounded, redacted head error line from `error`.
@@ -201,5 +206,20 @@ mod tests {
     fn command_tools_only() {
         assert!(is_command_tool("Bash") && is_command_tool("PowerShell"));
         assert!(!is_command_tool("Edit") && !is_command_tool("bash"));
+    }
+
+    #[test]
+    fn codex_command_tools_are_recognized() {
+        for tool in ["exec_command", "functions.exec_command", "shell_command"] {
+            assert!(is_command_tool(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn codex_exit_code_and_assertion_are_parsed() {
+        assert_eq!(
+            parse_command_failure("Exit code: 1\nOutput:\nAssertionError: boom\n", true),
+            (Some(1), Some("AssertionError: boom".to_owned()))
+        );
     }
 }

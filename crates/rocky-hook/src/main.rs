@@ -12,7 +12,7 @@ use std::io::Read as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rocky_proto::hook::{Capture, DropReason, ID_CAP, STDIN_CAP, parse_hook_payload};
+use rocky_proto::hook::{Capture, DropReason, ID_CAP, STDIN_CAP, parse_hook_payload_for};
 use rocky_proto::paths::{cards_off_marker, rocky_home, spool_dir, tool_text_off_marker};
 use rocky_proto::spool::{ENV_VALUE_CAP, SHELL_ENV_VARS, SPOOL_VERSION, SpoolBody, SpoolRecord};
 
@@ -51,7 +51,7 @@ fn desk_hook(harness: String) {
             reason: DropReason::Oversize,
             bytes: total,
         },
-        None => match parse_hook_payload(&data, capture) {
+        None => match parse_hook_payload_for(&harness, &data, capture) {
             Ok(event) => SpoolBody::Event { event },
             Err(reason) => SpoolBody::Dropped {
                 reason,
@@ -59,12 +59,10 @@ fn desk_hook(harness: String) {
             },
         },
     };
-    // Only Claude Code's config directory is reported; other harnesses never carry one.
-    let config_dir = if harness == "claude-code" {
-        env_value("CLAUDE_CONFIG_DIR")
-    } else {
-        None
-    };
+    let config_dir = SHELL_ENV_VARS
+        .iter()
+        .find(|&&(_, h)| h == harness)
+        .and_then(|&(var, _)| env_value(var));
     let rec = SpoolRecord {
         v: SPOOL_VERSION,
         harness,
