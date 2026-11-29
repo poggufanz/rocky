@@ -863,6 +863,46 @@ describe("classifyTargetRuns", () => {
         hasAccept: true,
         expected: null,
       },
+      {
+        tool: "Bash",
+        command: 'echo "it\'s" && cat <<EOF $(date)\nbody\nEOF\nnpm test',
+        isError: false,
+        hasTrap: false,
+        hasAccept: true,
+        expected: null,
+      },
+      {
+        tool: "Bash",
+        command: "echo $(( 1 <<1 )) && npm test",
+        isError: false,
+        hasTrap: false,
+        hasAccept: true,
+        expected: "pass",
+      },
+      {
+        tool: "Bash",
+        command: "echo $(( 1 <<1 )) && echo $(date) && npm test",
+        isError: false,
+        hasTrap: false,
+        hasAccept: true,
+        expected: "pass",
+      },
+      {
+        tool: "Bash",
+        command: "cat <<1 $(date)\nbody\n1\nnpm test",
+        isError: false,
+        hasTrap: false,
+        hasAccept: true,
+        expected: null,
+      },
+      {
+        tool: "Bash",
+        command: 'echo "it\'s fine" && npm test',
+        isError: false,
+        hasTrap: false,
+        hasAccept: true,
+        expected: "pass",
+      },
     ];
 
     for (const [index, row] of rows.entries()) {
