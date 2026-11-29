@@ -95,7 +95,11 @@ Rocky expects strict JSON with only `hooks` and an optional string `description`
 
 `--status` is an alias for `--agent-hooks-status` and `--uninstall-agent-hooks` is an alias for `--remove-agent-hooks`. Scoped removal takes out only Rocky’s entries in the Codex hook file. If you added Rocky’s `notify` entry, remove it manually to disable the callback.
 
-Disabling Codex in Rocky Desk Settings removes Rocky’s MCP registration. That action and **Remove Rocky** leave `$CODEX_HOME/hooks.json` installed, so Codex can still run trusted hooks. If Desk consent is still approved, use **Remove Rocky** to clear it first. Then run `rocky setup --remove-agent-hooks --harness codex` and verify that `rocky setup --agent-hooks-status --harness codex` reports `absent`.
+### Rocky Desk capture
+
+Rocky Desk captures live activity and builds change cards from Claude Code and Codex CLI hooks. With Desk consent and Codex enabled, Rocky adds its `rocky-hook desk-hook codex` commands to `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). In Codex, open `/hooks`, review the Rocky Desk commands, and mark them trusted before they can run.
+
+Disabling Codex in Desk Settings or choosing **Remove Rocky** removes the Desk-managed Codex hook entries. For separately installed Codex agent hooks, use `rocky setup --remove-agent-hooks --harness codex` after clearing Desk consent with **Remove Rocky**. Verify that `rocky setup --agent-hooks-status --harness codex` reports `absent`.
 
 ## Nervous System (v0.5.0)
 
