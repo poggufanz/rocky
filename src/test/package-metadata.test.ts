@@ -582,30 +582,24 @@ test("canonical release truth rejects drift in every release marker", async () =
     "README release markers and headings inside HTML comments must not satisfy truth",
   );
   const currentHeading = `## ${PACKAGE_VERSION}`;
-  const changelogHeadingRemoved = snapshot.changelog.replace(currentHeading, PACKAGE_VERSION);
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({
-      ...snapshot,
-      changelog: `${changelogHeadingRemoved}\n\`\`\`markdown\n## ${PACKAGE_VERSION} — fake\nFenced fake section.\n\`\`\`\n`,
-    }),
-    [],
-    "a fenced fake CHANGELOG release heading must not satisfy release truth",
-  );
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({
-      ...snapshot,
-      changelog: `${changelogHeadingRemoved}\n    ## ${PACKAGE_VERSION} — fake\n    Indented fake section.\n`,
-    }),
-    [],
-    "an indented fake CHANGELOG release heading must not satisfy release truth",
-  );
-  const htmlFakeChangelog = `${changelogHeadingRemoved}\n<pre>\n## ${PACKAGE_VERSION} — fake\nFake release section.\n</pre>\n`;
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({ ...snapshot, changelog: htmlFakeChangelog }),
-    [],
-    "CHANGELOG release headings inside raw HTML preformatted content must not satisfy truth",
-  );
-  const htmlCommentFakeChangelog = `${changelogHeadingRemoved}\n<!-- ## ${PACKAGE_VERSION} — fake\nFake release section. -->\n`;
+  const releaseHeading = snapshot.changelog.split(/\r?\n/).find((line) => line.startsWith(`${currentHeading} `));
+  assert.ok(releaseHeading, "the fixture must contain the current release heading");
+  const candidate = `${currentHeading} — test release`;
+  const validateHeading = (heading: string) => releaseCheck.validateReleaseTruth({
+    ...snapshot,
+    changelog: snapshot.changelog.replace(releaseHeading, heading),
+  });
+  assert.deepEqual(validateHeading(candidate), [], "a visible heading in the current release position must pass");
+  for (const [label, hiddenHeading] of [
+    ["fenced code", `\`\`\`markdown\n${candidate}\n\`\`\``],
+    ["indented code", `    ${candidate}`],
+    ["preformatted HTML", `<pre>\n${candidate}\n</pre>`],
+    ["multiline HTML tag", `<pre\n>\n${candidate}\n</pre>`],
+    ["HTML comment", `<!--\n${candidate}\n-->`],
+    ["unclosed HTML comment", `<!--\n${candidate}`],
+  ]) {
+    assert.deepEqual(validateHeading(hiddenHeading), ["CHANGELOG release status is stale"], label);
+  }
   for (const [tag, closing] of [
     ["details hidden", "details"],
     ["div hidden", "div"],
@@ -719,25 +713,6 @@ test("canonical release truth rejects drift in every release marker", async () =
     }),
     [],
     "raw HTML inside indented Markdown must remain ignored",
-  );
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({ ...snapshot, changelog: htmlCommentFakeChangelog }),
-    [],
-    "CHANGELOG release headings inside HTML comments must not satisfy truth",
-  );
-  const multilineHtmlFakeChangelog = `${changelogHeadingRemoved}\n<pre\n>\n## 0.6.0 — fake\nFake release section.\n</pre>\n`;
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({ ...snapshot, changelog: multilineHtmlFakeChangelog }),
-    [],
-    "CHANGELOG release headings inside a multiline raw HTML pre block must not satisfy truth",
-  );
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({
-      ...snapshot,
-      changelog: `${changelogHeadingRemoved}\n<!--\n## 0.6.0 — fake\nFake release section.\n`,
-    }),
-    [],
-    "an open-ended CHANGELOG comment must fail closed",
   );
   assert.notDeepEqual(
     releaseCheck.validateReleaseTruth({ ...snapshot, readme: `${snapshot.readme}\n\u0000\n` }),

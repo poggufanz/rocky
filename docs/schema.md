@@ -201,12 +201,13 @@ Shell record:
 ```
 
 `rocky-hook shell-env` writes it once per shell, when the shell hook loads. It
-reads no stdin. `env` holds only the variables of this list that are set,
-non-empty, and at most 4096 bytes: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-`OPENCODE_CONFIG`, `GEMINI_SETTINGS`, and `COPILOT_HOME`. When none qualifies,
-no record is written. The daemon maps each name to its harness (`claude-code`,
-`codex`, `opencode`, `gemini-cli`, `copilot-cli`) and hands the value to the
-setup guard as a config location to record.
+reads no stdin. The `env` object can hold `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`OPENCODE_CONFIG`, `PI_AGENT_DIR`, `OMP_HOME`, `GEMINI_SETTINGS`,
+`COPILOT_HOME`, and `CURSOR_HOME`. A value must be set, non-empty, and at
+most 4096 bytes. The hook writes a record only when at least one value qualifies.
+The daemon maps those names to `claude-code`, `codex`, `opencode`, `pi`, `omp`,
+`gemini-cli`, `copilot-cli`, and `cursor`, respectively, and passes each path
+to the setup guard for validation.
 
 Any record may carry `config_dir`, the config directory the hook saw for that
 event. `rocky-hook desk-hook claude-code` sets it to the value of
