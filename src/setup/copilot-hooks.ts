@@ -10,6 +10,11 @@ import { readJsonObject, type JsoncPathEdit } from "./json-config.js";
 
 const CLI_MARKER = " hook agent-event ";
 const COMMAND_KEYS = ["bash", "powershell", "command", "windows", "linux", "osx", "exec"] as const;
+const PLATFORM_COMMAND_KEYS = {
+  windows: ["powershell", "windows", "command"],
+  linux: ["bash", "linux", "command"],
+  osx: ["bash", "osx", "command"],
+} as const;
 const POWERSHELL_WRAPPER = "try { ";
 const POWERSHELL_END = " } catch {}; exit 0";
 const BASH_END = " || true";
@@ -72,7 +77,11 @@ function personalCommand(value: unknown, deskCommands: ReadonlySet<string>): str
 }
 
 function commandKeys(platformKey: "powershell" | "bash") {
-  return [platformKey, platformKey === "powershell" ? "windows" : process.platform === "darwin" ? "osx" : "linux", "command"] as const;
+  return PLATFORM_COMMAND_KEYS[platformKey === "powershell" ? "windows" : process.platform === "darwin" ? "osx" : "linux"];
+}
+
+function activeCommandKey(entry: JsonObject, keys: readonly string[], removed: readonly string[] = []) {
+  return keys.find((key) => entry[key] !== undefined && entry[key] !== null && !removed.includes(key));
 }
 
 export function copilotHookEdits(
@@ -106,19 +115,32 @@ export function copilotHookEdits(
           if (upgraded !== undefined) managed.set(key, upgraded);
         }
       }
-      const active = effectiveKeys.find((key) => entry[key] !== undefined && entry[key] !== null);
+      const active = activeCommandKey(entry, effectiveKeys);
       return { present, managed, active: active !== undefined && managed.has(active) ? active : undefined };
     });
     const mixedOverrides = ownership.filter(({ active, managed, present }) => active !== undefined && managed.size !== present.length);
     if ((migrateOnly || desired !== undefined) && mixedOverrides.length > 1) throw new Error("Multiple owned Copilot platform overrides");
-    const preferred = mixedOverrides[0] ?? (migrateOnly ? ownership.find(({ active }) => active === "command") : undefined);
+    const preferred = mixedOverrides[0] ?? (migrateOnly
+      ? ownership.find(({ active, managed }) => active !== undefined && managed.has("command"))
+        ?? ownership.find(({ active }) => active === "bash")
+      : undefined);
     const keep = desired === undefined && !migrateOnly ? -1 : ownership.findIndex((entry) =>
       preferred === undefined ? entry.active !== undefined : entry === preferred);
     if (migrateOnly) {
+      const redundantKeys = ownership.map(({ active, managed }, index) => index !== keep && active !== undefined
+        ? effectiveKeys.filter((key) => managed.has(key)) : []);
+      // A mixed entry can take precedence over a broader owned entry on this platform.
+      for (const keys of Object.values(PLATFORM_COMMAND_KEYS)) {
+        const hasOwnedHook = (removeDuplicates: boolean) => entries.some((entry, index) => {
+          const key = activeCommandKey(entry, keys, removeDuplicates ? redundantKeys[index] : undefined);
+          return key !== undefined && ownership[index].managed.has(key);
+        });
+        if (hasOwnedHook(false) && !hasOwnedHook(true)) throw new Error("Copilot hook migration would remove platform coverage");
+      }
       for (let index = entries.length - 1; index >= 0; index--) {
-        const { active, managed, present } = ownership[index];
-        if (index !== keep && active !== undefined) {
-          const redundant = effectiveKeys.filter((key) => managed.has(key));
+        const { managed, present } = ownership[index];
+        const redundant = redundantKeys[index];
+        if (redundant.length > 0) {
           if (redundant.length === present.length) {
             edits.push({ path: [...path, index], value: undefined });
             continue;
@@ -217,9 +239,8 @@ function hasRepoRockyHook(value: unknown, depth = 0): boolean {
   if (value === null || typeof value !== "object") return false;
   const entry = value as JsonObject;
   if (entry.type !== undefined && entry.type !== "command") return false;
-  const command = commandKeys(process.platform === "win32" ? "powershell" : "bash")
-    .map((key) => entry[key]).find((value) => value !== undefined && value !== null);
-  return repoRockyCommand(command) || (command === undefined && repoRockyExec(entry)) || hasRepoRockyHook(entry.hooks, depth + 1);
+  const key = activeCommandKey(entry, commandKeys(process.platform === "win32" ? "powershell" : "bash"));
+  return (key === undefined ? repoRockyExec(entry) : repoRockyCommand(entry[key])) || hasRepoRockyHook(entry.hooks, depth + 1);
 }
 
 function eventKey(name: string): string {
@@ -245,6 +266,7 @@ function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
   const files = readdirSync(folder).filter((name) => name.endsWith(".json"));
   if (files.length > 128) throw new Error("Too many hook files");
   let unsafe = false;
+  let conflict: string | undefined;
   for (const name of files) {
     const path = join(folder, name);
     const metadata = lstatSync(path, { throwIfNoEntry: false });
@@ -255,15 +277,22 @@ function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
     }
     const file = readJsonObject(path);
     if (!guard.unchanged()) throw new Error("Hook directories changed");
+    if (file.status === "missing" || (file.status === "invalid" && file.reason === "read")) {
+      unsafe = true;
+      continue;
+    }
     if (file.status !== "valid" || (file.value.version !== undefined && file.value.version !== 1)) continue;
     if (file.value.disableAllHooks === true) continue;
     const hooks = file.value.hooks;
     if (hooks === null || typeof hooks !== "object" || Array.isArray(hooks)) continue;
     if (Object.entries(hooks).some(([name, entries]) =>
-      (event === undefined || eventKey(name) === eventKey(event)) && hasRepoRockyHook(entries))) return path;
+      (event === undefined || eventKey(name) === eventKey(event)) && hasRepoRockyHook(entries))) {
+      if (event !== undefined) return path;
+      conflict ??= path;
+    }
   }
   if (!guard.unchanged() || unsafe) throw new Error("Unable to inspect hook files safely");
-  return undefined;
+  return conflict;
 }
 
 /** Check the current workspace's shared hook files without editing or running them. */

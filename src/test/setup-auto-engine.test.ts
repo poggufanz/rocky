@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,17 +13,19 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PACKAGE_NAME } from "../core/package-info.js";
+import { COPILOT_HOOK_EVENTS } from "../harnesses/decoders/copilot-cli.js";
 import { hostEventsPath } from "../listening/store-paths.js";
 import { applyAll, inspectAll, removeAll, removeCardData, removeHarness, type AutoContext } from "../setup/auto/engine.js";
 import { deskHookCommandFor } from "../setup/desk-hooks.js";
-import { copilotCliHookCommand, copilotEventCommand } from "../setup/copilot-hooks.js";
+import { copilotCliHookCommand, copilotEventCommand, copilotHookEdits } from "../setup/copilot-hooks.js";
 import { cursorCliHookCommand } from "../setup/cursor-hooks.js";
 import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
-import { editJsoncPathAtomicSync, readJsoncObject } from "../setup/json-config.js";
+import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
@@ -695,34 +697,76 @@ test("setup migrates and deduplicates legacy Copilot hooks from a conflicting re
   assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-commented", "repo-b-disabled"]);
 });
 
-test("Copilot setup reports a repository scan error even when personal hooks are current", async (t) => {
+test("Linux Copilot conflict migration keeps Bash coverage for macOS", (t) => {
+  const { root } = fixture(t);
+  const path = join(root, "rocky.json");
+  const platform = process.platform;
+  const bin = "/tmp/rocky-hook";
+  const base = deskHookCommandFor(bin, "copilot-cli", () => true);
+  const legacy = copilotEventCommand(base, "sessionStart", false);
+  const config = { version: 1, hooks: { sessionStart: [{ linux: legacy }, { bash: legacy }] } };
+  writeFileSync(path, JSON.stringify(config));
+  let plan: ReturnType<typeof copilotHookEdits>;
+  try {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    plan = copilotHookEdits(config, undefined, [bin], true);
+    const mixed = { version: 1, hooks: { sessionStart: [{ linux: legacy, command: "foreign" }, { bash: legacy }] } };
+    assert.throws(() => copilotHookEdits(mixed, undefined, [bin], true), /remove platform coverage/u);
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+  }
+  assert.equal(editJsoncPathsAtomicSync(path, plan.edits).status, "written");
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).hooks.sessionStart, [{ bash: copilotEventCommand(base, "sessionStart") }]);
+});
+
+test("Copilot setup reports repository scan errors even when personal hooks are current", async (t) => {
   const { root, home, ctx } = fixture(t);
   ctx.paths.entryPath = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
   const personalFile = join(home, ".copilot", "hooks", "rocky.json");
   mkdirSync(dirname(personalFile), { recursive: true });
   const key = process.platform === "win32" ? "powershell" : "bash";
   const cli = copilotCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
-  const bytes = JSON.stringify({ version: 1, hooks: { preToolUse: [{ [key]: copilotEventCommand(cli, "preToolUse") }] } });
+  const bytes = JSON.stringify({ version: 1, hooks: Object.fromEntries(COPILOT_HOOK_EVENTS.map((event) =>
+    [event, [{ [key]: copilotEventCommand(cli, event) }]])) });
   writeFileSync(personalFile, bytes);
   const repo = join(root, "repo");
   const hooks = join(repo, ".github", "hooks");
   mkdirSync(join(repo, ".git"), { recursive: true });
   mkdirSync(hooks, { recursive: true });
-  for (let i = 0; i <= 128; i++) writeFileSync(join(hooks, `${i}.json`), "{}");
+  const unreadable = join(hooks, "unreadable.json");
+  writeFileSync(unreadable, "{}");
   const record: ConsentRecord = {
     v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
   };
   const cwd = process.cwd();
+  const read = fs.readFileSync;
   try {
     process.chdir(repo);
-    for (const reports of [inspectAll(ctx, record), await applyAll(ctx, record)]) {
-      const hook = reports.find((report) => report.path === personalFile);
-      assert.equal(hook?.state, "error");
-      assert.match(hook.detail ?? "", /Unable to check repository/u);
-    }
-    assert.equal(readFileSync(personalFile, "utf8"), bytes);
-    assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === personalFile), false);
+    assert.equal(inspectAll(ctx, record).find((report) => report.path === personalFile)?.state, "ok");
+    const assertScanError = async () => {
+      for (const reports of [inspectAll(ctx, record), await applyAll(ctx, record)]) {
+        const hook = reports.find((report) => report.path === personalFile);
+        assert.equal(hook?.state, "error");
+        assert.match(hook.detail ?? "", /Unable to check repository/u);
+      }
+      assert.equal(readFileSync(personalFile, "utf8"), bytes);
+      assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === personalFile), false);
+    };
+    fs.readFileSync = ((...args: Parameters<typeof read>) => {
+      if (args[0] === unreadable) throw Object.assign(new Error("Test read failure"), { code: "EACCES" });
+      return read(...args);
+    }) as typeof read;
+    syncBuiltinESMExports();
+    await assertScanError();
+    writeFileSync(join(hooks, "conflict.json"), '{"hooks":{"preToolUse":[{"command":"rocky hook agent-event vscode"}]}}');
+    await assertScanError();
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
+    for (let i = 0; i < 127; i++) writeFileSync(join(hooks, `${i}.json`), "{}");
+    await assertScanError();
   } finally {
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
     process.chdir(cwd);
   }
 });

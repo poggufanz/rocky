@@ -34,7 +34,7 @@ import type {
 export type JsonReadResult =
   | { status: "missing"; value: Record<string, unknown> }
   | { status: "valid"; value: Record<string, unknown>; bytes: Buffer; mode?: number; identity?: FileIdentity }
-  | { status: "invalid"; error: string };
+  | { status: "invalid"; reason?: "read"; error: string };
 
 /**
  * Opaque authority to mutate a previously validated filesystem topology.
@@ -79,20 +79,20 @@ function readConfigBytes(path: string): BytesReadResult | Extract<JsonReadResult
   try {
     const before = lstatSync(path);
     if (!before.isFile() || before.isSymbolicLink()) {
-      return { status: "invalid", error: "Unable to read JSON config metadata" };
+      return { status: "invalid", reason: "read", error: "Unable to read JSON config metadata" };
     }
     bytes = readFileSync(path);
     const after = lstatSync(path);
     if (!after.isFile() || after.isSymbolicLink()
       || after.dev !== before.dev
       || after.ino !== before.ino) {
-      return { status: "invalid", error: "Unable to read JSON config metadata" };
+      return { status: "invalid", reason: "read", error: "Unable to read JSON config metadata" };
     }
     metadata = after;
   } catch (error) {
     return errorCode(error) === "ENOENT"
       ? { status: "missing" }
-      : { status: "invalid", error: "Unable to read JSON config" };
+      : { status: "invalid", reason: "read", error: "Unable to read JSON config" };
   }
   return { status: "valid", bytes, mode: metadata.mode & 0o777, identity: { dev: metadata.dev, ino: metadata.ino } };
 }
