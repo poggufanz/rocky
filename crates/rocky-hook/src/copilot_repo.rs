@@ -173,7 +173,7 @@ fn normalize_shell_spacing(command: &str) -> String {
     let mut quote = None;
     let mut escaped = false;
     let mut space = false;
-    for ch in command.trim().chars() {
+    for ch in command.chars() {
         if quote.is_none() && matches!(ch, ' ' | '\t') {
             space = true;
             continue;
@@ -197,6 +197,7 @@ fn normalize_shell_spacing(command: &str) -> String {
 }
 
 fn rocky_shell(command: &str) -> bool {
+    let command = command.trim();
     if command.contains(['\r', '\n']) {
         return false;
     }

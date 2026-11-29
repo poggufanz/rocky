@@ -16,7 +16,7 @@ interface JsonHookAdapterOptions {
   edits(root: JsonObject, command: string | undefined, ctx: AutoHookContext): HookEdits;
   snippets?(command: string): string[];
   createParent?: boolean;
-  conflict?(ctx: AutoHookContext): string | undefined;
+  conflict?(ctx: AutoHookContext): { kind: "conflict" | "error"; detail: string } | undefined;
   migrateConflict?(root: JsonObject, ctx: AutoHookContext): HookEdits;
 }
 
@@ -37,14 +37,17 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
 
   try {
     const conflict = action === "remove" ? undefined : options.conflict?.(ctx);
+    if (conflict?.kind === "error") {
+      return { report: { ...report, state: "error" as const, detail: conflict.detail } };
+    }
     const migrate = conflict === undefined ? undefined : options.migrateConflict;
-    if (conflict !== undefined && migrate === undefined) return { report: { ...report, detail: conflict } };
+    if (conflict !== undefined && migrate === undefined) return { report: { ...report, detail: conflict.detail } };
     const command = action === "remove" || migrate !== undefined ? undefined : desk === undefined
       ? options.cliCommand(ctx.paths.nodePath, ctx.paths.entryPath)
       : deskHookCommandFor(desk, harness, (bin) => statSync(bin, { throwIfNoEntry: false })?.isFile() === true);
     let topology = inspectHookDirectories(path);
     if (topology.missing.length > 0) {
-      if (conflict !== undefined) return { report: { ...report, detail: conflict } };
+      if (conflict !== undefined) return { report: { ...report, detail: conflict.detail } };
       if (!options.createParent || topology.missing.length !== 1 || topology.missing[0] !== dirname(path)) {
         return { report: { ...report, detail: "parent directory is missing" } };
       }
@@ -84,7 +87,7 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
     if (action !== "remove" && disabled) {
       return { report: { ...report, detail: `${settings} disable this hook.` } };
     }
-    if (conflict !== undefined && !owned) return { report: { ...report, detail: conflict } };
+    if (conflict !== undefined && !owned) return { report: { ...report, detail: conflict.detail } };
     if (edits.length === 0) report.state = "ok";
     else if (action === "inspect") report.state = owned ? "stale" : "missing";
     else {

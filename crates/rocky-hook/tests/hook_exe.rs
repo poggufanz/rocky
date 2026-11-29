@@ -284,7 +284,7 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
     );
     let listener = serde_json::json!({
         "version": 1,
-        "hooks": { "PreToolUse": [{ "hooks": [{ "command": "rocky  hook\tlisten-event  vscode  --surface local" }] }] },
+        "hooks": { "PreToolUse": [{ "hooks": [{ "command": "\nrocky  hook\tlisten-event  vscode  --surface local\r\n" }] }] },
     });
     fs::write(&config_path, listener.to_string()).unwrap();
     assert_eq!(

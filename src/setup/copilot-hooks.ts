@@ -86,7 +86,8 @@ export function copilotHookEdits(
   const edits: JsoncPathEdit[] = [];
   const snippets: string[] = [];
   if (command !== undefined && root.version === undefined) edits.push({ path: ["version"], value: 1 });
-  const key = command?.startsWith("& ") ? "powershell" : "bash";
+  const windows = command === undefined ? process.platform === "win32" : command.startsWith("& ");
+  const key = windows ? "powershell" : "bash";
   const effectiveKeys = commandKeys(key);
   let owned = false;
   for (const event of new Set([...Object.keys(hooks), ...COPILOT_HOOK_EVENTS])) {
@@ -108,8 +109,25 @@ export function copilotHookEdits(
       const active = effectiveKeys.find((key) => entry[key] !== undefined && entry[key] !== null);
       return { present, managed, active: active !== undefined && managed.has(active) ? active : undefined };
     });
+    const mixedOverrides = ownership.filter(({ active, managed, present }) => active !== undefined && managed.size !== present.length);
+    if ((migrateOnly || desired !== undefined) && mixedOverrides.length > 1) throw new Error("Multiple owned Copilot platform overrides");
+    const preferred = mixedOverrides[0] ?? (migrateOnly ? ownership.find(({ active }) => active === "command") : undefined);
+    const keep = desired === undefined && !migrateOnly ? -1 : ownership.findIndex((entry) =>
+      preferred === undefined ? entry.active !== undefined : entry === preferred);
     if (migrateOnly) {
-      for (const [index, { managed }] of ownership.entries()) {
+      for (let index = entries.length - 1; index >= 0; index--) {
+        const { active, managed, present } = ownership[index];
+        if (index !== keep && active !== undefined) {
+          const redundant = effectiveKeys.filter((key) => managed.has(key));
+          if (redundant.length === present.length) {
+            edits.push({ path: [...path, index], value: undefined });
+            continue;
+          }
+          for (const key of redundant) {
+            edits.push({ path: [...path, index, key], value: undefined });
+            managed.delete(key);
+          }
+        }
         for (const [key, upgraded] of managed) {
           snippets.push(JSON.stringify(upgraded));
           if (entries[index][key] !== upgraded) edits.push({ path: [...path, index, key], value: upgraded });
@@ -117,10 +135,6 @@ export function copilotHookEdits(
       }
       continue;
     }
-    const mixedOverrides = ownership.filter(({ active, managed, present }) => active !== undefined && managed.size !== present.length);
-    if (desired !== undefined && mixedOverrides.length > 1) throw new Error("Multiple owned Copilot platform overrides");
-    const keep = desired === undefined ? -1 : ownership.findIndex((entry) =>
-      mixedOverrides.length === 1 ? entry === mixedOverrides[0] : entry.active !== undefined);
     let kept = keep !== -1;
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index];
@@ -160,8 +174,10 @@ function repoLane(args: string): string | undefined {
 }
 
 function repoRockyCommand(value: unknown): boolean {
-  if (typeof value !== "string" || /[\r\n]/u.test(value)) return false;
-  const invocation = unwrapCommand(value.trim().replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[ \t]+/gu,
+  if (typeof value !== "string") return false;
+  const command = value.trim();
+  if (/[\r\n]/u.test(command)) return false;
+  const invocation = unwrapCommand(command.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[ \t]+/gu,
     (token) => token.startsWith(" ") || token.startsWith("\t") ? " " : token));
   const match = /^(.*) ((?:hook (?:agent-event|listen-event)|desk-hook) .+)$/u.exec(invocation.trim());
   if (match === null) return false;
@@ -251,12 +267,14 @@ function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
 }
 
 /** Check the current workspace's shared hook files without editing or running them. */
-export function copilotRepoHookConflict(cwd: string): string | undefined {
+export function copilotRepoHookConflict(cwd: string): { kind: "conflict" | "error"; detail: string } | undefined {
   try {
     const path = copilotRepoHookFile(cwd);
-    return path === undefined ? undefined : `Repository hook file already registers Rocky for Copilot or VS Code: ${path}`;
+    return path === undefined ? undefined : {
+      kind: "conflict", detail: `Repository hook file already registers Rocky for Copilot or VS Code: ${path}`,
+    };
   } catch {
-    return "Unable to check repository Copilot and VS Code hook files safely.";
+    return { kind: "error", detail: "Unable to check repository Copilot and VS Code hook files safely." };
   }
 }
 
