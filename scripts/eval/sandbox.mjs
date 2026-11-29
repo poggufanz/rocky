@@ -698,12 +698,14 @@ export async function createSandbox({
 
     if (platform === "win32" && provider === "codex") {
       const tmp = join(home, "tmp");
+      const driveMatch = /^([A-Za-z]:)(.*)$/.exec(home);
       const profile = {
         APPDATA: join(home, "AppData", "Roaming"),
         LOCALAPPDATA: join(home, "AppData", "Local"),
         TEMP: tmp,
         TMP: tmp,
         GIT_CONFIG_NOSYSTEM: "1",
+        ...(driveMatch ? { HOMEDRIVE: driveMatch[1], HOMEPATH: driveMatch[2] || "\\" } : {}),
       };
       for (const key of Object.keys(sandboxEnv)) {
         if (Object.hasOwn(profile, key.toUpperCase()) || GIT_CONFIG_ENV_RE.test(key)) {
