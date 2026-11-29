@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 import { redactSecretsAtBoundary, stripInvisibleControls } from "../../core/redact.js";
 
 const fixtureRoot = fileURLToPath(new URL("../../../src/test/fixtures/harnesses/", import.meta.url));
-const hostPath = /\b[a-z]:[\\/]|\\\\[^\\/\s]+[\\/]|(?:^|[\s"'(=])\/{1,2}[^/\s]|\bfile:\/\/\//iu;
+const windowsPath = /\b[a-z]:[\\/]|\\\\[^\\/\s]+[\\/]|(?:^|[\s"'(=;])\/\/[^/\s]/iu;
+// Two characters after the slash distinguish paths from switches like /c.
+const posixPath = /(?:^|[\s"'(=:;])\/[^/\s"'\\:;)][^\s"'\\:;)]|\bfile:\/\/\//iu;
 const email = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/u;
 const googleCredential = /\b(?:AIza[\w-]{35}|ya29\.[\w-]+|1\/\/[\w-]{20,})/u;
 
@@ -26,27 +28,42 @@ function parseJson(text: string, label: string): unknown {
   }
 }
 
-function assertRedactedText(value: unknown, label: string): void {
-  if (typeof value === "string") {
-    const text = stripInvisibleControls(value);
-    assert.ok(!hostPath.test(text), label + " contains an absolute host path");
-    assert.ok(!email.test(text), label + " contains an email address");
-    assert.ok(!googleCredential.test(text) && redactSecretsAtBoundary(value) === value,
+function assertFixtureJson(text: string, label: string): void {
+  parseJson(text, label);
+  // Scan string literals in the source so overwritten keys remain visible.
+  const normalized = text.replace(/"(?:[^"\\]|\\.)*"/gu, (literal) => {
+    const value = JSON.parse(literal) as string;
+    const decoded = stripInvisibleControls(value);
+    assert.ok(!windowsPath.test(decoded) && !posixPath.test(decoded), label + " contains an absolute host path");
+    assert.ok(!email.test(decoded), label + " contains an email address");
+    assert.ok(!googleCredential.test(decoded) && redactSecretsAtBoundary(value) === value,
       label + " contains a possible credential");
-  } else if (value !== null && typeof value === "object") {
-    for (const [key, member] of Object.entries(value)) {
-      assertRedactedText(key, label);
-      assertRedactedText(member, label);
-    }
-  }
+    return JSON.stringify(value);
+  });
+  assert.ok(redactSecretsAtBoundary(normalized) === normalized, label + " contains a possible credential");
 }
 
-function assertFixtureJson(text: string, label: string): void {
-  const value = parseJson(text, label);
-  const serialized = JSON.stringify(value);
-  assert.ok(redactSecretsAtBoundary(serialized) === serialized, label + " contains a possible credential");
-  assertRedactedText(value, label);
-}
+test("fixture privacy finds POSIX paths after separators and accepts cmd switches", () => {
+  for (const command of [
+    "PATH=<WORKSPACE>/bin:/home/alice/bin",
+    "PATH=<WORKSPACE>/bin;/Users/alice/bin",
+    "HOME=/home/alice",
+    "cd '/Users/alice'",
+    "cd /home/alice",
+  ]) {
+    assert.throws(() => assertFixtureJson(JSON.stringify({ command }), "fixture"), /contains an absolute host path/u);
+  }
+  assert.doesNotThrow(() => assertFixtureJson('{"command":"cmd /c echo ok"}', "fixture"));
+});
+
+test("fixture privacy scans values overwritten by duplicate JSON keys", () => {
+  for (const source of [
+    '{"cwd":"/home/alice","cwd":"<WORKSPACE>"}',
+    String.raw`{"cwd":"\u002fhome\u002falice","cwd":"<WORKSPACE>"}`,
+  ]) {
+    assert.throws(() => assertFixtureJson(source, "fixture"), /contains an absolute host path/u);
+  }
+});
 
 test("harness fixtures are valid JSON and redact host data", () => {
   const files = fixtureFiles(fixtureRoot);
