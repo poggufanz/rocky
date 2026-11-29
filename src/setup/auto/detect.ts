@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, posix, win32 } from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
@@ -102,7 +102,7 @@ export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
 
 const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
-  codex: ["config.toml"],
+  codex: ["config.toml", "hooks.json"],
   "copilot-cli": ["config.json"],
 };
 
@@ -167,6 +167,14 @@ export function validateConfigLocation(
     return { ok: false, reason: "outside-home" };
   }
 
+  // Codex can use hooks.json as its first config file in an existing default home.
+  if (harness === "codex" && value === resolveCodexHome(resolverInput(d))) {
+    try {
+      if (lstatSync(value, { throwIfNoEntry: false })?.isDirectory()) return { ok: true, location: value };
+    } catch {
+      return { ok: false, reason: "missing" };
+    }
+  }
   if (markers !== undefined && !markers.some((marker) => d.fileExists(api.join(value, marker)))) {
     return { ok: false, reason: "no-harness-file" };
   }

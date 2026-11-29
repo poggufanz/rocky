@@ -5,14 +5,14 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rocky_proto::pipe::{ConsentState, ServerMsg, SetupAction, TargetState};
-use rockyd::guard::check::{Debounce, missing_paths, watch_dirs};
+use rockyd::guard::check::{Debounce, missing_paths, read_guarded_file, watch_dirs};
 use rockyd::guard::node::{AutoResult, NODE_TIMEOUT, RunError, run_setup};
 use rockyd::guard::records::{
     CliRecord, Expected, cli_status, read_bin_version, read_cli, read_consent, read_expected,
@@ -111,7 +111,7 @@ impl GuardLoop {
             _ => false,
         };
         let missing = if consent.state == ConsentState::Approved {
-            missing_paths(expected, &mut |path: &Path| std::fs::read(path).ok())
+            missing_paths(expected, &mut read_guarded_file)
         } else {
             Vec::new()
         };

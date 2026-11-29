@@ -1,14 +1,19 @@
 //! Turn and tool-window tracking for change cards.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rocky_proto::failure::is_command_tool;
 use rocky_proto::hook::HookEvent;
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, RepoInfo};
 
+use super::attribute::resolve_edit_target;
+
 /// How long after a turn closes late events still update that turn.
 pub const REVISION_WINDOW_MS: u64 = 60_000;
+
+/// Number of expired patch IDs retained across all agents for replay protection.
+const EXPIRED_PATCH_ID_CAP: usize = 4_096;
 
 /// Prompt text captured from a `UserPromptSubmit` hook event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +50,26 @@ pub struct ToolWindow {
     pub error_head: Option<String>,
 }
 
+impl ToolWindow {
+    fn observed(ev: &HookEvent, agent: &AgentKey, tool: String, recv_ms: u64) -> Self {
+        Self {
+            tool_use_id: ev.tool_use_id.clone().unwrap_or_default(),
+            agent: agent.clone(),
+            kind: classify_tool(&tool),
+            tool,
+            target_path: ev.target_path.clone(),
+            command: ev.command.clone(),
+            cwd: ev.cwd.clone(),
+            description: ev.description.clone(),
+            pre_ms: recv_ms,
+            post_ms: None,
+            ok: None,
+            exit_code: None,
+            error_head: None,
+        }
+    }
+}
+
 /// Lifecycle state of a tracked turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEnd {
@@ -58,6 +83,7 @@ pub enum TurnEnd {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub agent: AgentKey,
+    pub turn_id: Option<String>,
     pub agent_type: String,
     pub parent: Option<AgentKey>,
     pub cwd: Option<String>,
@@ -67,6 +93,8 @@ pub struct Turn {
     pub ended_ms: Option<u64>,
     pub status: TurnEnd,
     pub transcript_path: Option<String>,
+    /// Redacted Stop text available for a shared card quote.
+    pub last_assistant_message: Option<String>,
     pub windows: Vec<ToolWindow>,
 }
 
@@ -92,6 +120,42 @@ struct WindowRef {
     window_idx: usize,
 }
 
+#[derive(Debug)]
+struct CompletedPatch {
+    window: WindowRef,
+    standalone: Option<StandalonePatch>,
+}
+
+#[derive(Debug)]
+struct StandalonePatch {
+    /// Keep the original spelling for resolution when the pre-hook supplies a cwd.
+    post_target: Option<String>,
+    flushed: bool,
+}
+
+#[derive(Debug, Default)]
+struct ExpiredPatchIds {
+    ids: HashSet<(AgentKey, String)>,
+    order: VecDeque<(AgentKey, String)>,
+}
+
+impl ExpiredPatchIds {
+    fn contains(&self, key: &(AgentKey, String)) -> bool {
+        self.ids.contains(key)
+    }
+
+    fn insert(&mut self, key: (AgentKey, String)) {
+        if self.ids.insert(key.clone()) {
+            self.order.push_back(key);
+            if self.order.len() > EXPIRED_PATCH_ID_CAP
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+}
+
 /// Tracks open turns per agent and keeps closed turns for their 60 s revision window.
 #[derive(Debug, Default)]
 pub struct Tracker {
@@ -108,6 +172,10 @@ pub struct Tracker {
     expire_index: BTreeSet<(u64, u64)>,
     /// Outstanding (unclosed) tool windows indexed by `(AgentKey, tool_use_id)`.
     open_windows: HashMap<(AgentKey, String), Vec<WindowRef>>,
+    /// Completed `apply_patch` IDs across open and retained closed turns.
+    completed_patches: HashMap<(AgentKey, String), CompletedPatch>,
+    /// Recent completed IDs whose turns can no longer be revised.
+    expired_patches: ExpiredPatchIds,
 }
 
 impl Tracker {
@@ -213,6 +281,7 @@ impl Tracker {
                 if self.close_open_if_not_newer(&key, recv_ms, &mut signals) {
                     self.insert_open_turn(Turn {
                         agent: key,
+                        turn_id: ev.turn_id.clone(),
                         agent_type: ev.agent_type.clone().unwrap_or_default(),
                         parent: None,
                         cwd: ev.cwd.clone(),
@@ -222,6 +291,7 @@ impl Tracker {
                         ended_ms: None,
                         status: TurnEnd::Open,
                         transcript_path: ev.transcript_path.clone(),
+                        last_assistant_message: None,
                         windows: Vec::new(),
                     });
                 }
@@ -245,6 +315,22 @@ impl Tracker {
                     &mut signals,
                 );
             }
+            "Interrupt" => {
+                if ev.turn_id.is_some() {
+                    self.handle_terminal(
+                        key,
+                        recv_ms,
+                        TurnEnd::Failed,
+                        None,
+                        ev,
+                        repo,
+                        &mut signals,
+                    );
+                } else if let Some(turn_id) = self.open_turn_for(&key, recv_ms) {
+                    self.move_open_to_closed(&key, turn_id, recv_ms, TurnEnd::Failed);
+                    signals.push(TrackerSignal::TurnClosed(key));
+                }
+            }
             "SubagentStart" => {
                 if key.agent_id.is_empty() {
                     return signals;
@@ -256,6 +342,7 @@ impl Tracker {
                     };
                     self.insert_open_turn(Turn {
                         agent: key,
+                        turn_id: ev.turn_id.clone(),
                         agent_type: ev.agent_type.clone().unwrap_or_default(),
                         parent: Some(parent),
                         cwd: ev.cwd.clone(),
@@ -265,6 +352,7 @@ impl Tracker {
                         ended_ms: None,
                         status: TurnEnd::Open,
                         transcript_path: None,
+                        last_assistant_message: None,
                         windows: Vec::new(),
                     });
                 }
@@ -320,42 +408,57 @@ impl Tracker {
                 let Some(tool) = ev.tool_name.clone() else {
                     return signals;
                 };
-                let (turn_id, is_late) = if let Some(id) = self.open_turn_for(&key, recv_ms) {
-                    (id, false)
-                } else if let Some(id) = self.closed_turn_for(&key, recv_ms) {
-                    (id, true)
-                } else {
+                if tool == "apply_patch"
+                    && let Some(id) = ev.tool_use_id.as_deref().filter(|id| !id.is_empty())
+                {
+                    let lookup_key = (key.clone(), id.to_owned());
+                    if let Some(patch) = self.completed_patches.get_mut(&lookup_key) {
+                        let WindowRef {
+                            turn_id,
+                            window_idx,
+                        } = patch.window;
+                        if let Some(turn) = self.turns.get_mut(&turn_id)
+                            && (turn.status == TurnEnd::Open
+                                || within_revision_window(turn, recv_ms))
+                            && let Some(standalone) = patch.standalone.take()
+                        {
+                            let edit_signal = reconcile_patch_pre(
+                                turn, window_idx, ev, recv_ms, repo, standalone,
+                            );
+                            if turn.status != TurnEnd::Open {
+                                signals.push(TrackerSignal::Late {
+                                    agent: key,
+                                    started_ms: turn.started_ms,
+                                });
+                            }
+                            signals.extend(edit_signal);
+                        }
+                        return signals;
+                    }
+                    if self.open_windows.contains_key(&lookup_key)
+                        || self.expired_patches.contains(&lookup_key)
+                    {
+                        return signals;
+                    }
+                }
+                let Some((turn_id, is_late)) = self.turn_for_event(&key, recv_ms, ev, true) else {
                     return signals;
                 };
-                let tool_use_id = ev.tool_use_id.clone().unwrap_or_default();
-                let window = ToolWindow {
-                    tool_use_id: tool_use_id.clone(),
-                    agent: key.clone(),
-                    kind: classify_tool(&tool),
-                    tool,
-                    target_path: ev.target_path.clone(),
-                    command: ev.command.clone(),
-                    cwd: ev.cwd.clone(),
-                    description: ev.description.clone(),
-                    pre_ms: recv_ms,
-                    post_ms: None,
-                    ok: None,
-                    exit_code: None,
-                    error_head: None,
-                };
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
+                    let mut window = ToolWindow::observed(ev, &key, tool, recv_ms);
+                    resolve_patch_target(&mut window, None, turn.cwd.as_deref());
                     fill_metadata(turn, ev, repo);
                     let window_idx = turn.windows.len();
-                    turn.windows.push(window);
-                    if !tool_use_id.is_empty() {
+                    if !window.tool_use_id.is_empty() {
                         self.open_windows
-                            .entry((key.clone(), tool_use_id))
+                            .entry((key.clone(), window.tool_use_id.clone()))
                             .or_default()
                             .push(WindowRef {
                                 turn_id,
                                 window_idx,
                             });
                     }
+                    turn.windows.push(window);
                     if is_late {
                         signals.push(TrackerSignal::Late {
                             agent: key,
@@ -365,32 +468,83 @@ impl Tracker {
                 }
             }
             "PostToolUse" | "PostToolUseFailure" => {
-                let ok = ev.hook_event_name == "PostToolUse";
+                let ok = ev.hook_event_name == "PostToolUse"
+                    && ev.exit_code.is_none_or(|code| code == 0);
                 let Some(tool_use_id) = ev.tool_use_id.as_deref().filter(|id| !id.is_empty())
                 else {
                     return signals;
                 };
                 let lookup_key = (key.clone(), tool_use_id.to_owned());
-                let Some(refs) = self.open_windows.get_mut(&lookup_key) else {
+                if self.completed_patches.contains_key(&lookup_key)
+                    || self.expired_patches.contains(&lookup_key)
+                {
                     return signals;
-                };
-                let Some(pos) = refs.iter().rposition(|wref| {
-                    self.turns.get(&wref.turn_id).is_some_and(|turn| {
-                        turn.status == TurnEnd::Open || within_revision_window(turn, recv_ms)
-                    })
-                }) else {
-                    return signals;
-                };
-                let wref = refs.remove(pos);
-                if refs.is_empty() {
-                    self.open_windows.remove(&lookup_key);
                 }
+                let (wref, standalone) = match self.open_windows.get_mut(&lookup_key) {
+                    Some(refs) => {
+                        let Some(pos) = refs.iter().rposition(|wref| {
+                            self.turns.get(&wref.turn_id).is_some_and(|turn| {
+                                (turn.status == TurnEnd::Open
+                                    || within_revision_window(turn, recv_ms))
+                                    && (ev.turn_id.is_none()
+                                        || turn.turn_id.is_none()
+                                        || ev.turn_id == turn.turn_id)
+                            })
+                        }) else {
+                            return signals;
+                        };
+                        let wref = refs.remove(pos);
+                        if refs.is_empty() {
+                            self.open_windows.remove(&lookup_key);
+                        }
+                        (wref, false)
+                    }
+                    None if ev.hook_event_name == "PostToolUse"
+                        && ev.tool_name.as_deref() == Some("apply_patch") =>
+                    {
+                        let Some((turn_id, _)) = self.turn_for_event(&key, recv_ms, ev, true)
+                        else {
+                            return signals;
+                        };
+                        let Some(turn) = self.turns.get_mut(&turn_id) else {
+                            return signals;
+                        };
+                        // The completion is the only observed time for this edit.
+                        let window_idx = turn.windows.len();
+                        turn.windows.push(ToolWindow::observed(
+                            ev,
+                            &key,
+                            "apply_patch".into(),
+                            recv_ms,
+                        ));
+                        (
+                            WindowRef {
+                                turn_id,
+                                window_idx,
+                            },
+                            true,
+                        )
+                    }
+                    None => return signals,
+                };
                 let Some(turn) = self.turns.get_mut(&wref.turn_id) else {
                     return signals;
                 };
                 let is_late = turn.status != TurnEnd::Open;
                 let started_ms = turn.started_ms;
                 let edit_signal = close_window_at(turn, wref.window_idx, recv_ms, ok, ev, repo);
+                if turn.windows[wref.window_idx].tool == "apply_patch" {
+                    self.completed_patches.insert(
+                        lookup_key,
+                        CompletedPatch {
+                            window: wref,
+                            standalone: standalone.then(|| StandalonePatch {
+                                post_target: ev.target_path.clone(),
+                                flushed: edit_signal.is_some(),
+                            }),
+                        },
+                    );
+                }
                 if is_late {
                     signals.push(TrackerSignal::Late {
                         agent: key,
@@ -441,7 +595,10 @@ impl Tracker {
                 }
             }
             for w in &turn.windows {
-                if w.post_ms.is_none() && !w.tool_use_id.is_empty() {
+                if w.tool_use_id.is_empty() {
+                    continue;
+                }
+                if w.post_ms.is_none() {
                     let lookup = (turn.agent.clone(), w.tool_use_id.clone());
                     if let Some(refs) = self.open_windows.get_mut(&lookup) {
                         refs.retain(|wref| wref.turn_id != turn_id);
@@ -449,6 +606,12 @@ impl Tracker {
                             self.open_windows.remove(&lookup);
                         }
                     }
+                } else if w.tool == "apply_patch"
+                    && let Some((key, _)) = self
+                        .completed_patches
+                        .remove_entry(&(turn.agent.clone(), w.tool_use_id.clone()))
+                {
+                    self.expired_patches.insert(key);
                 }
             }
             expired.push(turn);
@@ -536,6 +699,42 @@ impl Tracker {
         within_revision_window(turn, recv_ms).then_some(turn_id)
     }
 
+    /// ID-bearing events match an identified turn before any timestamp fallback.
+    /// Tool events may identify an open turn whose prompt did not include an ID.
+    fn turn_for_event(
+        &self,
+        key: &AgentKey,
+        recv_ms: u64,
+        ev: &HookEvent,
+        bind_open: bool,
+    ) -> Option<(u64, bool)> {
+        let open = self.open_turn_for(key, recv_ms);
+        let Some(id) = &ev.turn_id else {
+            return open
+                .map(|id| (id, false))
+                .or_else(|| self.closed_turn_for(key, recv_ms).map(|id| (id, true)));
+        };
+        if let Some(open) = open
+            && self.turns[&open].turn_id.as_ref() == Some(id)
+        {
+            return Some((open, false));
+        }
+        if let Some(closed) = self.closed_by_agent.get(key).and_then(|turns| {
+            turns
+                .range(..=(recv_ms, u64::MAX))
+                .rev()
+                .find_map(|(_, &candidate)| {
+                    let turn = self.turns.get(&candidate)?;
+                    (turn.turn_id.as_ref() == Some(id) && within_revision_window(turn, recv_ms))
+                        .then_some(candidate)
+                })
+        }) {
+            return Some((closed, true));
+        }
+        open.filter(|id| bind_open && self.turns[id].turn_id.is_none())
+            .map(|id| (id, false))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_terminal(
         &mut self,
@@ -547,33 +746,34 @@ impl Tracker {
         repo: &RepoInfo,
         signals: &mut Vec<TrackerSignal>,
     ) {
-        let (turn_id, signal) = if let Some(open_id) = self.open_turn_for(&key, recv_ms) {
-            self.move_open_to_closed(&key, open_id, recv_ms, status);
-            (open_id, TrackerSignal::TurnClosed(key))
-        } else if let Some(closed_id) = self.closed_turn_for(&key, recv_ms) {
-            let Some(turn) = self.turns.get_mut(&closed_id) else {
+        let Some((turn_id, is_late)) = self.turn_for_event(&key, recv_ms, ev, false) else {
+            return;
+        };
+        let signal = if is_late {
+            let Some(turn) = self.turns.get_mut(&turn_id) else {
                 return;
             };
             if let Some(old_ended) = turn.ended_ms {
-                self.expire_index.remove(&(old_ended, closed_id));
+                self.expire_index.remove(&(old_ended, turn_id));
             }
             turn.ended_ms = Some(recv_ms);
             turn.status = status;
-            self.expire_index.insert((recv_ms, closed_id));
-            (
-                closed_id,
-                TrackerSignal::Late {
-                    agent: key,
-                    started_ms: turn.started_ms,
-                },
-            )
+            self.expire_index.insert((recv_ms, turn_id));
+            TrackerSignal::Late {
+                agent: key,
+                started_ms: turn.started_ms,
+            }
         } else {
-            return;
+            self.move_open_to_closed(&key, turn_id, recv_ms, status);
+            TrackerSignal::TurnClosed(key)
         };
 
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             if let Some(path) = transcript_path {
                 turn.transcript_path = Some(path.clone());
+            }
+            if ev.hook_event_name == "Stop" && ev.last_assistant_message.is_some() {
+                turn.last_assistant_message = ev.last_assistant_message.clone();
             }
             fill_metadata(turn, ev, repo);
         }
@@ -590,7 +790,7 @@ fn agent_key(ev: &HookEvent) -> AgentKey {
 
 fn classify_tool(name: &str) -> ToolKind {
     match name {
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => ToolKind::Edit,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => ToolKind::Edit,
         _ if is_command_tool(name) => ToolKind::Bash,
         _ => ToolKind::Other,
     }
@@ -602,11 +802,70 @@ fn within_revision_window(turn: &Turn, recv_ms: u64) -> bool {
 }
 
 fn fill_metadata(turn: &mut Turn, ev: &HookEvent, repo: &RepoInfo) {
+    if turn.turn_id.is_none() {
+        turn.turn_id = ev.turn_id.clone();
+    }
     if turn.cwd.is_none() && ev.cwd.is_some() {
         turn.cwd = ev.cwd.clone();
     }
     if turn.repo.root.is_none() && repo.root.is_some() {
         turn.repo = repo.clone();
+    }
+}
+
+fn resolve_patch_target(window: &mut ToolWindow, cwd: Option<&str>, turn_cwd: Option<&str>) {
+    if window.tool == "apply_patch"
+        && let Some(path) = window.target_path.as_deref()
+    {
+        window.target_path = Some(resolve_edit_target(
+            path,
+            [cwd, window.cwd.as_deref(), turn_cwd],
+        ));
+    }
+}
+
+fn reconcile_patch_pre(
+    turn: &mut Turn,
+    window_idx: usize,
+    ev: &HookEvent,
+    recv_ms: u64,
+    repo: &RepoInfo,
+    standalone: StandalonePatch,
+) -> Option<TrackerSignal> {
+    let window = &mut turn.windows[window_idx];
+    window.pre_ms = window.pre_ms.min(recv_ms);
+    let post_target = standalone.post_target.as_deref();
+    let post_cwd = window.cwd.as_deref();
+    let pre_cwd = ev.cwd.as_deref();
+    let post_target_is_specific = post_target.is_some_and(|target| {
+        normalize_absolute_lexical(target).is_some()
+            || post_cwd.and_then(normalize_absolute_lexical).is_some()
+    });
+    if !post_target_is_specific {
+        let pre_target = ev.target_path.as_deref().filter(|target| {
+            post_target.is_none()
+                || normalize_absolute_lexical(target).is_some()
+                || pre_cwd.and_then(normalize_absolute_lexical).is_some()
+        });
+        window.target_path = pre_target
+            .or(post_target)
+            .map(|path| resolve_edit_target(path, [pre_cwd, post_cwd, turn.cwd.as_deref()]));
+    }
+    if ev.cwd.is_some() {
+        window.cwd = ev.cwd.clone();
+    }
+    if window.command.is_none() {
+        window.command = ev.command.clone();
+    }
+    if window.description.is_none() {
+        window.description = ev.description.clone();
+    }
+    fill_metadata(turn, ev, repo);
+
+    if standalone.flushed {
+        None
+    } else {
+        edit_done_signal(turn, &turn.windows[window_idx])
     }
 }
 
@@ -625,13 +884,14 @@ fn close_window_at(
     if window.target_path.is_none() && ev.target_path.is_some() {
         window.target_path = ev.target_path.clone();
     }
+    resolve_patch_target(window, ev.cwd.as_deref(), turn.cwd.as_deref());
     if window.command.is_none() && ev.command.is_some() {
         window.command = ev.command.clone();
     }
     if window.description.is_none() && ev.description.is_some() {
         window.description = ev.description.clone();
     }
-    if !ok && window.kind == ToolKind::Bash {
+    if !ok && (window.kind == ToolKind::Bash || window.tool == "apply_patch") {
         if window.exit_code.is_none() && ev.exit_code.is_some() {
             window.exit_code = ev.exit_code;
         }
@@ -639,26 +899,22 @@ fn close_window_at(
             window.error_head = ev.error_head.clone();
         }
     }
-    let kind = window.kind;
-    let target_path = window.target_path.clone();
     fill_metadata(turn, ev, repo);
+    edit_done_signal(turn, &turn.windows[window_idx])
+}
 
-    if ok && kind == ToolKind::Edit {
-        let root = turn.repo.root.as_deref().or(repo.root.as_deref());
-        match (root, target_path.as_deref()) {
-            (Some(root), Some(target)) if path_under_root(target, root) => {
-                Some(TrackerSignal::EditDone {
-                    agent: turn.agent.clone(),
-                    started_ms: turn.started_ms,
-                    root: root.to_string(),
-                    post_ms: recv_ms,
-                })
-            }
-            _ => None,
-        }
-    } else {
-        None
+fn edit_done_signal(turn: &Turn, window: &ToolWindow) -> Option<TrackerSignal> {
+    let root = turn.repo.root.as_deref()?;
+    let target = window.target_path.as_deref()?;
+    if window.ok != Some(true) || window.kind != ToolKind::Edit || !path_under_root(target, root) {
+        return None;
     }
+    Some(TrackerSignal::EditDone {
+        agent: turn.agent.clone(),
+        started_ms: turn.started_ms,
+        root: root.to_string(),
+        post_ms: window.post_ms?,
+    })
 }
 
 fn normalize_absolute_lexical(path: &str) -> Option<String> {
@@ -777,6 +1033,374 @@ mod tests {
         e.target_path = target.map(str::to_string);
         e.command = command.map(str::to_string);
         e
+    }
+
+    #[test]
+    fn codex_tracks_patch_flush_failed_command_and_terminal_events() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/work/demo"));
+        let agent = key("codex-session", "");
+        let mut prompt = ev("UserPromptSubmit", &agent.session_id, None);
+        prompt.cwd = Some("/work/demo/sub".into());
+        tracker.on_event(&prompt, 1_000, &r);
+
+        let mut patch = tool_ev(
+            "PreToolUse",
+            &agent.session_id,
+            None,
+            "apply_patch",
+            "patch-1",
+            Some("../src/./sample.txt"),
+            None,
+        );
+        patch.cwd = None;
+        tracker.on_event(&patch, 1_100, &r);
+        patch.hook_event_name = "PostToolUse".into();
+        assert_eq!(
+            tracker.on_event(&patch, 1_200, &r),
+            vec![TrackerSignal::EditDone {
+                agent: agent.clone(),
+                started_ms: 1_000,
+                root: "/work/demo".into(),
+                post_ms: 1_200,
+            }]
+        );
+
+        let mut cmd = tool_ev(
+            "PreToolUse",
+            &agent.session_id,
+            None,
+            "exec_command",
+            "cmd-1",
+            None,
+            Some("cargo test"),
+        );
+        tracker.on_event(&cmd, 1_300, &r);
+        cmd.hook_event_name = "PostToolUse".into();
+        cmd.exit_code = Some(1);
+        cmd.error_head = Some("test failed".into());
+        tracker.on_event(&cmd, 1_400, &r);
+
+        let mut stop = ev("Stop", &agent.session_id, None);
+        stop.last_assistant_message = Some("Updated sample.txt.".into());
+        assert_eq!(
+            tracker.on_event(&stop, 1_500, &r),
+            vec![TrackerSignal::TurnClosed(agent.clone())]
+        );
+        let closed = tracker.closed_turn(&agent).expect("closed Codex turn");
+        assert_eq!(closed.status, TurnEnd::Done);
+        assert_eq!(
+            closed.last_assistant_message.as_deref(),
+            Some("Updated sample.txt.")
+        );
+        assert_eq!(closed.windows[0].kind, ToolKind::Edit);
+        assert_eq!(
+            closed.windows[0].target_path.as_deref(),
+            Some("/work/demo/src/sample.txt")
+        );
+        assert_eq!(closed.windows[1].ok, Some(false));
+        assert_eq!(closed.windows[1].exit_code, Some(1));
+        assert_eq!(closed.windows[1].error_head.as_deref(), Some("test failed"));
+
+        tracker.on_event(&prompt, 2_000, &r);
+        assert_eq!(
+            tracker.on_event(&ev("Interrupt", &agent.session_id, None), 2_100, &r),
+            vec![TrackerSignal::TurnClosed(agent.clone())]
+        );
+        assert!(tracker.open_turn(&agent).is_none());
+        let interrupted = tracker.closed_turn(&agent).expect("interrupted Codex turn");
+        assert_eq!(interrupted.status, TurnEnd::Failed);
+        assert_eq!(interrupted.ended_ms, Some(2_100));
+    }
+
+    #[test]
+    fn codex_parsed_failures_produce_failed_windows_without_flushing_edits() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+        let parse = |raw: &str| {
+            parse_hook_payload_for(
+                "codex",
+                raw.as_bytes(),
+                Capture {
+                    tool_text: true,
+                    prompt: true,
+                },
+            )
+            .unwrap()
+        };
+        let mut tracker = Tracker::new();
+        let repo = repo(Some("/work/demo"));
+        tracker.on_event(&parse(r#"{"hook_event_name":"UserPromptSubmit","session_id":"s","turn_id":"a","cwd":"/work/demo"}"#), 1000, &repo);
+        tracker.on_event(&parse(r#"{"hook_event_name":"PreToolUse","session_id":"s","turn_id":"a","tool_name":"exec_command","tool_use_id":"exec","tool_input":{"cmd":"npm test"}}"#), 1100, &repo);
+        tracker.on_event(&parse(r#"{"hook_event_name":"PostToolUse","session_id":"s","turn_id":"a","tool_name":"exec_command","tool_use_id":"exec","tool_response":{"metadata":{"exit_code":7}}}"#), 1200, &repo);
+        assert!(tracker.on_event(&parse(r#"{"hook_event_name":"PostToolUse","session_id":"s","turn_id":"a","tool_name":"apply_patch","tool_use_id":"patch","tool_input":{"command":"*** Update File: file.txt\n"},"tool_response":"Exit code: 1\nOutput:\nPatch rejected"}"#), 1300, &repo).is_empty());
+        assert!(tracker.on_event(&parse(r#"{"hook_event_name":"PreToolUse","session_id":"s","turn_id":"a","tool_name":"apply_patch","tool_use_id":"patch","tool_input":{"command":"*** Update File: file.txt\n"}}"#), 1250, &repo).is_empty());
+
+        let windows = &tracker.open_turn(&key("s", "")).unwrap().windows;
+        assert_eq!(windows[0].command.as_deref(), Some("npm test"));
+        assert_eq!(
+            (windows[0].ok, windows[0].exit_code),
+            (Some(false), Some(7))
+        );
+        assert_eq!(
+            (windows[1].ok, windows[1].exit_code),
+            (Some(false), Some(1))
+        );
+        assert_eq!(
+            windows[1].target_path.as_deref(),
+            Some("/work/demo/file.txt")
+        );
+    }
+
+    #[test]
+    fn delayed_codex_terminal_events_match_their_own_turn_id() {
+        for terminal in ["Stop", "Interrupt"] {
+            let mut tracker = Tracker::new();
+            let repo = repo(Some("/work/demo"));
+            let agent = key("s", "");
+            let mut prompt = ev("UserPromptSubmit", "s", None);
+            prompt.turn_id = Some("t-a".into());
+            tracker.on_event(&prompt, 1_000, &repo);
+            prompt.turn_id = Some("t-b".into());
+            tracker.on_event(&prompt, 2_000, &repo);
+
+            let mut delayed = ev(terminal, "s", None);
+            delayed.turn_id = Some("t-a".into());
+            delayed.last_assistant_message = Some("A's quote".into());
+            assert_eq!(
+                tracker.on_event(&delayed, 2_100, &repo),
+                [TrackerSignal::Late {
+                    agent: agent.clone(),
+                    started_ms: 1_000
+                }]
+            );
+            let open = tracker.open_turn(&agent).unwrap();
+            assert_eq!(open.turn_id.as_deref(), Some("t-b"));
+            assert_eq!(open.last_assistant_message, None);
+            let closed = tracker.closed_turn(&agent).unwrap();
+            assert_eq!(
+                closed.last_assistant_message.as_deref(),
+                (terminal == "Stop").then_some("A's quote")
+            );
+
+            delayed.turn_id = Some("unknown".into());
+            assert!(tracker.on_event(&delayed, 2_200, &repo).is_empty());
+            delayed.turn_id = Some("t-b".into());
+            delayed.last_assistant_message = None;
+            assert_eq!(
+                tracker.on_event(&delayed, 2_300, &repo),
+                [TrackerSignal::TurnClosed(agent)]
+            );
+        }
+    }
+
+    #[test]
+    fn codex_post_relative_patch_target_uses_paired_tool_cwd() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/repo"));
+        let agent = key("codex-session", "");
+        let mut prompt = ev("UserPromptSubmit", &agent.session_id, None);
+        prompt.cwd = Some("/repo".into());
+        tracker.on_event(&prompt, 1_000, &r);
+
+        let mut patch = tool_ev(
+            "PreToolUse",
+            &agent.session_id,
+            None,
+            "apply_patch",
+            "patch-1",
+            None,
+            None,
+        );
+        patch.cwd = Some("/repo/sub".into());
+        tracker.on_event(&patch, 1_100, &r);
+
+        patch.hook_event_name = "PostToolUse".into();
+        patch.cwd = None;
+        patch.target_path = Some("sample.txt".into());
+        tracker.on_event(&patch, 1_200, &r);
+
+        let turn = tracker.open_turn(&agent).unwrap();
+        assert_eq!(turn.windows.len(), 1);
+        assert_eq!(
+            turn.windows[0].target_path.as_deref(),
+            Some("/repo/sub/sample.txt")
+        );
+    }
+
+    #[test]
+    fn codex_replayed_patch_completion_does_not_edit_the_next_turn() {
+        for with_pre in [false, true] {
+            let mut tracker = Tracker::new();
+            let r = repo(Some("C:/repo"));
+            let agent = key("codex-session", "");
+            let prompt = ev("UserPromptSubmit", &agent.session_id, None);
+            tracker.on_event(&prompt, 1_000, &r);
+            let mut patch = tool_ev(
+                "PreToolUse",
+                &agent.session_id,
+                None,
+                "apply_patch",
+                "patch-1",
+                Some("sample.txt"),
+                None,
+            );
+            if with_pre {
+                tracker.on_event(&patch, 1_100, &r);
+            }
+            patch.hook_event_name = "PostToolUse".into();
+            assert!(matches!(
+                tracker.on_event(&patch, 1_200, &r).as_slice(),
+                [TrackerSignal::EditDone {
+                    started_ms: 1_000,
+                    ..
+                }]
+            ));
+            tracker.on_event(&ev("Stop", &agent.session_id, None), 1_300, &r);
+            tracker.on_event(&prompt, 1_400, &r);
+
+            assert!(tracker.on_event(&patch, 1_500, &r).is_empty());
+            assert!(tracker.open_turn(&agent).unwrap().windows.is_empty());
+            assert_eq!(tracker.closed_turn(&agent).unwrap().windows.len(), 1);
+        }
+    }
+
+    #[test]
+    fn codex_replayed_patch_stays_ignored_after_its_turn_expires() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("C:/repo"));
+        let agent = key("codex-session", "");
+        let prompt = ev("UserPromptSubmit", &agent.session_id, None);
+        tracker.on_event(&prompt, 1_000, &r);
+        let mut patch = tool_ev(
+            "PostToolUse",
+            &agent.session_id,
+            None,
+            "apply_patch",
+            "patch-1",
+            Some("sample.txt"),
+            None,
+        );
+        assert!(matches!(
+            tracker.on_event(&patch, 1_200, &r).as_slice(),
+            [TrackerSignal::EditDone {
+                started_ms: 1_000,
+                ..
+            }]
+        ));
+        tracker.on_event(&ev("Stop", &agent.session_id, None), 1_300, &r);
+        tracker.on_event(&prompt, 1_400, &r);
+        let expired_at = 1_301 + super::REVISION_WINDOW_MS;
+        let expired = tracker.expire(expired_at);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].started_ms, 1_000);
+        assert!(tracker.closed_turn(&agent).is_none());
+
+        assert!(tracker.on_event(&patch, expired_at + 1, &r).is_empty());
+        patch.hook_event_name = "PreToolUse".into();
+        assert!(tracker.on_event(&patch, expired_at + 2, &r).is_empty());
+        let open = tracker.open_turn(&agent).unwrap();
+        assert_eq!(open.started_ms, 1_400);
+        assert!(open.windows.is_empty());
+    }
+
+    #[test]
+    fn codex_delayed_relative_patch_pre_keeps_absolute_completion_target() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/repo"));
+        let agent = key("codex-session", "");
+        let mut prompt = ev("UserPromptSubmit", &agent.session_id, None);
+        prompt.cwd = Some("/repo".into());
+        tracker.on_event(&prompt, 1_000, &r);
+
+        let mut patch = tool_ev(
+            "PostToolUse",
+            &agent.session_id,
+            None,
+            "apply_patch",
+            "patch-1",
+            Some("/repo/sub/sample.txt"),
+            None,
+        );
+        patch.cwd = Some("/repo/sub".into());
+        assert!(matches!(
+            tracker.on_event(&patch, 1_200, &r).as_slice(),
+            [TrackerSignal::EditDone { .. }]
+        ));
+
+        patch.hook_event_name = "PreToolUse".into();
+        patch.cwd = None;
+        patch.target_path = Some("sample.txt".into());
+        assert!(tracker.on_event(&patch, 1_100, &r).is_empty());
+
+        let turn = tracker.open_turn(&agent).unwrap();
+        assert_eq!(turn.windows.len(), 1);
+        let window = &turn.windows[0];
+        assert_eq!(window.target_path.as_deref(), Some("/repo/sub/sample.txt"));
+        assert_eq!(window.cwd.as_deref(), Some("/repo/sub"));
+        assert_eq!((window.pre_ms, window.post_ms), (1_100, Some(1_200)));
+    }
+
+    #[test]
+    fn codex_delayed_patch_pre_enriches_the_original_completed_window() {
+        for (pre_ms, post_path) in [
+            (1_100, Some("sample.txt")),
+            (1_500, Some("sample.txt")),
+            (1_100, None),
+        ] {
+            let mut tracker = Tracker::new();
+            let r = repo(Some("/repo"));
+            let agent = key("codex-session", "");
+            let mut prompt = ev("UserPromptSubmit", &agent.session_id, None);
+            prompt.cwd = Some("/repo".into());
+            tracker.on_event(&prompt, 1_000, &r);
+            let mut post = tool_ev(
+                "PostToolUse",
+                &agent.session_id,
+                None,
+                "apply_patch",
+                "patch-1",
+                post_path,
+                None,
+            );
+            post.cwd = None;
+            let flush = TrackerSignal::EditDone {
+                agent: agent.clone(),
+                started_ms: 1_000,
+                root: "/repo".into(),
+                post_ms: 1_200,
+            };
+            let initial = tracker.on_event(&post, 1_200, &r);
+            assert_eq!(initial, post_path.map(|_| flush.clone()).as_slice());
+            tracker.on_event(&ev("Stop", &agent.session_id, None), 1_300, &r);
+            tracker.on_event(&prompt, 1_400, &r);
+
+            let mut pre = post.clone();
+            pre.hook_event_name = "PreToolUse".into();
+            pre.cwd = Some("/repo/sub".into());
+            pre.target_path = post_path.is_none().then(|| "sample.txt".into());
+            pre.description = Some("Update sample".into());
+            let mut expected = vec![TrackerSignal::Late {
+                agent: agent.clone(),
+                started_ms: 1_000,
+            }];
+            if post_path.is_none() {
+                expected.push(flush);
+            }
+            assert_eq!(tracker.on_event(&pre, pre_ms, &r), expected);
+            assert!(tracker.open_turn(&agent).unwrap().windows.is_empty());
+
+            let turn = tracker.closed_turn(&agent).unwrap();
+            assert_eq!(turn.windows.len(), 1);
+            let window = &turn.windows[0];
+            assert_eq!(window.pre_ms, pre_ms.min(1_200));
+            assert_eq!(window.post_ms, Some(1_200));
+            assert_eq!(window.ok, Some(true));
+            assert_eq!(window.cwd.as_deref(), Some("/repo/sub"));
+            assert_eq!(window.target_path.as_deref(), Some("/repo/sub/sample.txt"));
+            assert_eq!(window.description.as_deref(), Some("Update sample"));
+            assert!(tracker.on_event(&post, 1_600, &r).is_empty());
+        }
     }
 
     #[test]

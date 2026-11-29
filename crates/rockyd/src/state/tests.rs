@@ -102,6 +102,57 @@ fn post_tool_failure_counts() {
 }
 
 #[test]
+fn codex_nonzero_exit_and_interrupt_update_live_status() {
+    let mut st = StatusState::new();
+    let key = main_key("codex-session");
+    st.set_session_harness(&key.session_id, "codex");
+    st.apply(&ev("SessionStart", &key.session_id, None), 1, &mut repo);
+    st.apply(&ev("UserPromptSubmit", &key.session_id, None), 2, &mut repo);
+    let mut pre = tool_ev(
+        "PreToolUse",
+        &key.session_id,
+        None,
+        "exec_command",
+        "cmd-1",
+        None,
+    );
+    st.apply(&pre, 3, &mut repo);
+    let mut post = pre.clone();
+    post.hook_event_name = "PostToolUse".into();
+    post.exit_code = Some(1);
+    st.apply(&post, 4, &mut repo);
+    assert_eq!(st.get(&key).unwrap().action, None);
+
+    pre.tool_use_id = Some("cmd-2".into());
+    st.apply(&pre, 5, &mut repo);
+    let working = st.get(&key).unwrap();
+    assert_eq!(working.status, Working);
+    assert!(working.action.is_some());
+    st.apply(&ev("Interrupt", &key.session_id, None), 6, &mut repo);
+
+    let agent = st.get(&key).unwrap();
+    assert_eq!(agent.harness.as_deref(), Some("codex"));
+    assert_eq!(
+        (agent.status, agent.action, agent.failures),
+        (Idle, None, 1)
+    );
+    let timeline = st.timeline(&key);
+    assert!(timeline.iter().any(|step| {
+        step.tool_name.as_deref() == Some("exec_command")
+            && step.ms == 3
+            && step.outcome == Some(Outcome::Failed)
+    }));
+    assert_eq!(timeline.last().unwrap().kind, TimelineKind::TurnFailed);
+
+    pre.tool_use_id = Some("cmd-3".into());
+    st.apply(&pre, 7, &mut repo);
+    post.tool_use_id = pre.tool_use_id;
+    post.exit_code = Some(0);
+    st.apply(&post, 8, &mut repo);
+    assert_eq!(st.get(&key).unwrap().action, None);
+}
+
+#[test]
 fn permission_request_needs_you_then_cleared_by_pre_tool() {
     let mut st = StatusState::new();
     let mut perm = ev("PermissionRequest", "S1", None);

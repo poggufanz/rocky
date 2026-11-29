@@ -3,11 +3,47 @@
 //! check. File bytes arrive through an injected reader; nothing here writes one.
 
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rocky_proto::paths::{bin_dir, setup_dir};
+use serde_json::Value;
 
 use super::records::{Expected, ExpectedFile};
+
+const CODEX_HOOKS_CAP: usize = 8 * 1024 * 1024;
+// Keep in sync with CODEX_DESK_EVENTS in src/setup/desk-hooks.ts.
+const CODEX_DESK_EVENTS: [&str; 9] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "Interrupt",
+];
+
+fn is_hooks_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "hooks.json")
+}
+
+pub fn read_guarded_file(path: &Path) -> Option<Vec<u8>> {
+    if !is_hooks_file(path) {
+        return std::fs::read(path).ok();
+    }
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(CODEX_HOOKS_CAP as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= CODEX_HOOKS_CAP).then_some(bytes)
+}
 
 /// Expected files that `read` cannot return, or whose bytes lack at least one
 /// snippet, in `expected` order. `read` is injected so tests can supply bytes.
@@ -24,13 +60,49 @@ pub fn missing_paths(
 }
 
 fn is_missing(file: &ExpectedFile, read: &mut dyn FnMut(&Path) -> Option<Vec<u8>>) -> bool {
-    match read(&file.path) {
-        None => true,
-        Some(bytes) => file
-            .snippets
-            .iter()
-            .any(|snippet| !contains(&bytes, snippet.as_bytes())),
+    let Some(bytes) = read(&file.path) else {
+        return true;
+    };
+    let mut hooks = None;
+    for snippet in &file.snippets {
+        // Existing expected.json records store the JSON-encoded command once.
+        let command = is_hooks_file(&file.path)
+            .then(|| serde_json::from_str::<String>(snippet).ok())
+            .flatten()
+            .filter(|command| command.ends_with(" desk-hook codex"));
+        let present = match command {
+            Some(command) => hooks
+                .get_or_insert_with(|| {
+                    (bytes.len() <= CODEX_HOOKS_CAP)
+                        .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+                        .flatten()
+                })
+                .as_ref()
+                .is_some_and(|root| all_codex_events_match(root, &command)),
+            None => contains(&bytes, snippet.as_bytes()),
+        };
+        if !present {
+            return true;
+        }
     }
+    false
+}
+
+fn all_codex_events_match(root: &Value, command: &str) -> bool {
+    CODEX_DESK_EVENTS.iter().all(|event| {
+        root["hooks"][*event].as_array().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group["hooks"].as_array().is_some_and(|handlers| {
+                    handlers.iter().any(|handler| {
+                        handler["type"] == "command"
+                            && handler["command"] == command
+                            && handler.get("commandWindows").is_none()
+                            && handler.get("command_windows").is_none()
+                    })
+                })
+            })
+        })
+    })
 }
 
 // ponytail: naive byte search; guarded files are a few KiB.
@@ -126,6 +198,40 @@ mod tests {
             missing_paths(&expected, &mut read),
             vec![PathBuf::from("/unreadable"), PathBuf::from("/only-a")]
         );
+    }
+
+    #[test]
+    fn codex_hook_drift_requires_every_event_to_have_the_expected_command_without_overrides() {
+        let path = PathBuf::from("profile/hooks.json");
+        let command = "\"/opt/Rocky Desk/rocky-hook\" desk-hook codex";
+        let expected = Expected {
+            files: vec![ExpectedFile {
+                path: path.clone(),
+                snippets: vec![serde_json::to_string(command).unwrap()],
+            }],
+        };
+        let group = serde_json::json!([{"hooks": [{"type": "command", "command": command}]}]);
+        let hooks: serde_json::Map<_, _> = CODEX_DESK_EVENTS
+            .into_iter()
+            .map(|event| (event.to_string(), group.clone()))
+            .collect();
+        let complete = serde_json::json!({"hooks": hooks});
+        let mut partial = complete.clone();
+        partial["hooks"] = serde_json::json!({"Stop": group});
+        assert!(missing_paths(&expected, &mut |_| serde_json::to_vec(&complete).ok()).is_empty());
+        assert_eq!(
+            missing_paths(&expected, &mut |_| serde_json::to_vec(&partial).ok()).as_slice(),
+            std::slice::from_ref(&path)
+        );
+        for field in ["commandWindows", "command_windows"] {
+            let mut overridden = complete.clone();
+            overridden["hooks"]["PreToolUse"][0]["hooks"][0][field] = serde_json::json!("other");
+            assert_eq!(
+                missing_paths(&expected, &mut |_| serde_json::to_vec(&overridden).ok()).as_slice(),
+                std::slice::from_ref(&path),
+                "{field}"
+            );
+        }
     }
 
     #[test]

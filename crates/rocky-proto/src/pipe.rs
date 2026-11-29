@@ -415,6 +415,8 @@ pub enum ServerMsg {
         error: Option<String>,
         #[serde(default)]
         cleanup_errors: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     ConsentPlan {
         id: u64,
@@ -845,6 +847,7 @@ mod tests {
                 ok: true,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
         ];
         for m in msgs {
@@ -859,6 +862,7 @@ mod tests {
                 ok: true,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
         let with_cleanup = ServerMsg::Ack {
@@ -866,6 +870,7 @@ mod tests {
             ok: true,
             error: None,
             cleanup_errors: 2,
+            notes: Vec::new(),
         };
         assert_eq!(
             decode::<ServerMsg>(encode(&with_cleanup).trim_end()).unwrap(),

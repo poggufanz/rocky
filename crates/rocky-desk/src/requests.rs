@@ -39,6 +39,7 @@ pub enum Outcome {
         ok: bool,
         error: Option<String>,
         cleanup_errors: u32,
+        notes: Vec<String>,
     },
     Expired,
 }
@@ -130,12 +131,14 @@ impl Requests {
                 ok,
                 error,
                 cleanup_errors,
+                notes,
             } => (
                 *id,
                 Outcome::Done {
                     ok: *ok,
                     error: error.clone(),
                     cleanup_errors: *cleanup_errors,
+                    notes: notes.clone(),
                 },
             ),
             _ => return None,
@@ -211,6 +214,7 @@ mod tests {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         };
         assert!(r.on_message(&unknown).is_none());
         let ack = ServerMsg::Ack {
@@ -218,6 +222,7 @@ mod tests {
             ok: false,
             error: Some("no".into()),
             cleanup_errors: 2,
+            notes: vec!["Review Codex /hooks.".into()],
         };
         assert_eq!(
             r.on_message(&ack),
@@ -227,6 +232,7 @@ mod tests {
                     ok: false,
                     error: Some("no".into()),
                     cleanup_errors: 2,
+                    notes: vec!["Review Codex /hooks.".into()],
                 }
             ))
         );
@@ -278,6 +284,7 @@ mod tests {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         };
         assert!(r.on_message(&late).is_none());
         assert!(r.start(RequestKind::Apply, 3, 200_000));

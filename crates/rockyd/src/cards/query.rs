@@ -293,6 +293,7 @@ impl CardQueryLoop {
                 ok: false,
                 error: Some("query worker unavailable".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             });
         }
     }
@@ -333,6 +334,7 @@ fn query_worker_loop(
                         ok: false,
                         error: Some("internal".to_string()),
                         cleanup_errors: 0,
+                        notes: Vec::new(),
                     },
                     Vec::new(),
                 )
@@ -427,6 +429,7 @@ fn not_found_ack(id: u64) -> ServerMsg {
         ok: false,
         error: Some("not_found".to_string()),
         cleanup_errors: 0,
+        notes: Vec::new(),
     }
 }
 
@@ -591,6 +594,7 @@ mod tests {
                 ok: false,
                 error: Some("not_found".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
 
@@ -603,6 +607,7 @@ mod tests {
                 ok: false,
                 error: Some("not_found".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
     }
@@ -773,6 +778,7 @@ mod tests {
                 ok: false,
                 error: Some("internal".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
         assert_eq!(queries.worker_panics(), 1);
@@ -790,6 +796,7 @@ mod tests {
                 ok: false,
                 error: Some("internal".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
         assert_eq!(queries.take_worker_panics(), 2);
@@ -1064,6 +1071,7 @@ mod tests {
                 ok: false,
                 error: Some("not_found".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
     }
@@ -1140,6 +1148,7 @@ mod tests {
                 ok: false,
                 error: Some("not_found".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
 

@@ -24,7 +24,7 @@ use crate::cards::windows::{ToolKind, ToolWindow, Turn, TurnEnd};
 
 const WINDOW_CAP_MS: u64 = 30_000;
 const MAX_BASH_ATTR_MS: u64 = 120_000;
-const QUOTE_MAX_CHARS: usize = 500;
+pub(super) const QUOTE_MAX_CHARS: usize = 500;
 const PROMPT_MAX_CHARS: usize = 1_000;
 
 /// Inputs required to attribute capture versions and build one card revision.
@@ -528,6 +528,13 @@ fn collect_windows(
     }
 
     (edits, bashes)
+}
+
+/// Resolves a hook's relative edit path with the same path rules as card attribution.
+pub(super) fn resolve_edit_target(path: &str, cwds: [Option<&str>; 3]) -> String {
+    cwds.into_iter()
+        .find_map(|cwd| AbsPath::resolve(path, cwd))
+        .map_or_else(|| path.to_owned(), |resolved| resolved.format_slash())
 }
 
 /// Extracts normalized `(repo_rel_key, pre_ms, end_ms)` edit windows from `turn` within `session_root_raw`.
@@ -1449,6 +1456,7 @@ mod tests {
     fn base_turn(windows: Vec<ToolWindow>) -> Turn {
         Turn {
             agent: main_agent("sess-1"),
+            turn_id: None,
             agent_type: String::new(),
             parent: None,
             cwd: Some(test_root().to_string()),
@@ -1468,6 +1476,7 @@ mod tests {
             ended_ms: Some(20_000),
             status: TurnEnd::Done,
             transcript_path: None,
+            last_assistant_message: None,
             windows,
         }
     }

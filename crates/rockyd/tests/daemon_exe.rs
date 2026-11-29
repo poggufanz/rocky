@@ -3,6 +3,7 @@
 
 #![cfg(windows)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
 use interprocess::os::windows::named_pipe::{PipeStream, RecvPipeStream, SendPipeStream};
+use rocky_proto::cards::{BlockVia, CardStatus};
 use rocky_proto::paths::{
     cards_off_marker, desk_dir, log_path, pipe_name, settings_path, spool_dir, tool_text_off_marker,
 };
@@ -84,9 +86,26 @@ impl Drop for KillOnDrop {
     }
 }
 
+fn fixture_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    // Callers can export Git repository paths or inject configuration for child Git processes.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .as_encoded_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_"))
+        {
+            command.env_remove(&key);
+        }
+    }
+    command.env("GIT_CONFIG_NOSYSTEM", "1");
+    command.env("GIT_CONFIG_GLOBAL", "NUL");
+    command
+}
+
 fn spawn_daemon(home: &Path) -> KillOnDrop {
     KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_rockyd"))
+        fixture_command(env!("CARGO_BIN_EXE_rockyd"))
             .env("ROCKY_HOME", home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -227,9 +246,13 @@ fn seed_spool(spool: &Path, fixture: &str) -> usize {
 }
 
 fn run_hook(home: &Path, payload: &str) {
+    run_desk_hook(home, "claude-code", payload);
+}
+
+fn run_desk_hook(home: &Path, harness: &str, payload: &str) {
     let mut child = KillOnDrop(
-        Command::new(hook_exe())
-            .args(["desk-hook", "claude-code"])
+        fixture_command(hook_exe())
+            .args(["desk-hook", harness])
             .env("ROCKY_HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -316,6 +339,122 @@ fn live_spool_file_reaches_subscriber() {
         }
     };
     assert_eq!(seen.status, Status::Idle);
+}
+
+#[test]
+fn codex_desk_hooks_build_a_card_with_a_redacted_stop_quote() {
+    let home = home();
+    let repo = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let output = fixture_command("git")
+            .args(["-c", "core.hooksPath=.git/no-hooks"])
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let sample = repo.path().join("sample.txt");
+    git(&["init", "--quiet", "--template="]);
+    fs::write(&sample, "before\n").unwrap();
+    git(&["add", "--", "sample.txt"]);
+    git(&[
+        "-c",
+        "user.name=Rocky",
+        "-c",
+        "user.email=rocky@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "Add sample fixture",
+    ]);
+
+    let mut prompt: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../src/test/fixtures/codex-hooks/live-0171-user-prompt-submit.json"
+    ))
+    .unwrap();
+    let mut edit: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../src/test/fixtures/codex-hooks/live-0171-post-tool-use.json"
+    ))
+    .unwrap();
+    let mut stop: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../src/test/fixtures/codex-hooks/live-0171-stop.json"
+    ))
+    .unwrap();
+
+    let stop_message = stop["last_assistant_message"].as_str().unwrap();
+    let expected_quote = format!("{stop_message} Reference [redacted github token].");
+    stop["last_assistant_message"] = serde_json::json!(format!(
+        "{stop_message} Reference ghp_abcdefghijklmnopqrstuvwxyz0123456789."
+    ));
+    let repo_root = fs::canonicalize(repo.path()).unwrap();
+    let repo_root_str = repo_root.to_str().unwrap();
+    let cwd = repo_root_str.strip_prefix(r"\\?\").unwrap_or(repo_root_str);
+    for event in [&mut prompt, &mut edit, &mut stop] {
+        event["cwd"] = serde_json::json!(cwd);
+    }
+
+    run_desk_hook(home.path(), "codex", &prompt.to_string());
+    fs::write(&sample, "hello\n").unwrap();
+    run_desk_hook(home.path(), "codex", &edit.to_string());
+    run_desk_hook(home.path(), "codex", &stop.to_string());
+
+    let key = main_key(prompt["session_id"].as_str().unwrap());
+    let daemon = Daemon::spawn(home);
+    let mut client = connect(&pipe_name(daemon.home()));
+    let first = client.hello_subscribe();
+    let snapshot = snapshot_until(
+        &mut client,
+        first,
+        "Codex agent snapshot",
+        |msg| matches!(msg, ServerMsg::Snapshot { agents, .. } if agents.iter().any(|a| a.key == key)),
+    );
+    let ServerMsg::Snapshot { agents, .. } = snapshot else {
+        unreachable!();
+    };
+    let agent = agents.iter().find(|agent| agent.key == key).unwrap();
+    assert_eq!(agent.harness.as_deref(), Some("codex"));
+
+    // The card worker can finish after the startup snapshot.
+    let request = encode(&ClientMsg::Cards {
+        id: 1,
+        query: None,
+        before: None,
+        limit: 10,
+        translate_to: None,
+    });
+    client.send(&request);
+    let start = Instant::now();
+    let card = loop {
+        let msg: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
+        if let ServerMsg::Cards { id: 1, items, .. } = msg {
+            if let Some(card) = items
+                .into_iter()
+                .find(|item| item.session_id == key.session_id)
+            {
+                break card;
+            }
+            thread::sleep(Duration::from_millis(25));
+            client.send(&request);
+        }
+        assert!(start.elapsed() < GUARD, "Codex card never appeared");
+    };
+    assert_eq!(card.status, CardStatus::Done);
+    assert_eq!(card.prompt, prompt["prompt"].as_str().unwrap());
+    let block = card
+        .blocks
+        .iter()
+        .find(|block| block.path == "sample.txt" && block.via == BlockVia::Edit)
+        .unwrap_or_else(|| panic!("sample.txt edit block missing from {card:?}"));
+    let quote = block.quote.as_ref().expect("shared Stop quote");
+    assert_eq!(quote.text, expected_quote);
+    assert!(quote.shared);
 }
 
 #[test]
@@ -431,6 +570,7 @@ fn stop_cmd_exits_zero_and_hook_keeps_spooling() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 
@@ -484,6 +624,7 @@ fn quit_exits_the_daemon_process() {
             ok: true,
             error: None,
             cleanup_errors: 0,
+            notes: Vec::new(),
         }
     );
 

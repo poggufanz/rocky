@@ -149,10 +149,14 @@ export function inspectCodexInlineHooksConflict(configTomlPath: string): "clear"
   }
 }
 
-function isRockyCodexHook(hook: JsonObject): boolean {
+export function matchesCodexHookCommand(hook: JsonObject, matches: (command: string) => boolean): boolean {
   return hook.type === "command"
     && !Object.hasOwn(hook, "commandWindows") && !Object.hasOwn(hook, "command_windows")
-    && typeof hook.command === "string" && isRockyCodexHookCommand(hook.command);
+    && typeof hook.command === "string" && matches(hook.command);
+}
+
+function isRockyCodexHook(hook: JsonObject): boolean {
+  return matchesCodexHookCommand(hook, isRockyCodexHookCommand);
 }
 
 function resolveCodexHookCommand(options: CodexHookCommandOptions): string {
@@ -183,15 +187,21 @@ function hasCurrentCodexHooks(owned: CodexHookArrays, entries: Record<string, un
   return isDeepStrictEqual(owned, entries);
 }
 
-function mergeCodexHooks(current: CodexHooksConfig, entries: Record<string, unknown[]>): JsonObject {
-  const foreign = removeOwnedHooks(current.read.value, isRockyCodexHook);
+export function mergeCodexHooks(
+  existing: JsonObject,
+  entries: Record<string, unknown>,
+  isOwned: (hook: JsonObject) => boolean,
+): JsonObject {
+  const current = validateCodexHooksRoot(existing);
+  const foreign = removeOwnedHooks(existing, isOwned);
   return withHookArrays(foreign, (hooks) => {
     for (const [event, groups] of Object.entries(entries)) {
+      if (!Array.isArray(groups)) throw new Error("Codex hook event must be an array");
       const existingGroups = (hooks[event] as unknown[] | undefined) ?? [];
       // The first wholly owned group is the first removed slot. Reuse it so
       // subsequent groups keep the indices Codex uses to look up hook trust.
-      const ownedIndex = current.hooks[event]?.findIndex((group) =>
-        group.hooks.length > 0 && group.hooks.every(isRockyCodexHook)) ?? -1;
+      const ownedIndex = current?.[event]?.findIndex((group) =>
+        group.hooks.length > 0 && group.hooks.every(isOwned)) ?? -1;
       const index = ownedIndex === -1 ? existingGroups.length : ownedIndex;
       hooks[event] = [...existingGroups.slice(0, index), ...groups, ...existingGroups.slice(index)];
     }
@@ -210,7 +220,7 @@ function decimalValue(token: string): string {
   return sign + significant + "e" + power;
 }
 
-async function canRewriteCodexNumbers(read: CurrentConfig["read"]): Promise<boolean> {
+export async function canRewriteCodexNumbers(read: CurrentConfig["read"]): Promise<boolean> {
   if (read.status === "missing") return true;
   const { createScanner, SyntaxKind } = await import("jsonc-parser");
   const scanner = createScanner(read.bytes.toString("utf8"), true);
@@ -283,7 +293,8 @@ export async function installCodexAgentHooks(
     const current = inspectCodexHooks(target, true);
     if (hasCurrentCodexHooks(ownedCodexHookGroups(current.hooks), entries)) return { status: "unchanged" };
     if (!await canRewriteCodexNumbers(current.read)) return { status: "error", detail: UNSAFE_NUMBER_ERROR };
-    const result = writeCodexHooks(target, current, mergeCodexHooks(current, entries), options);
+    const merged = mergeCodexHooks(current.read.value, entries, isRockyCodexHook);
+    const result = writeCodexHooks(target, current, merged, options);
     if (result.status === "written") {
       options.detail?.(CODEX_HOOK_TRUST_NOTICE);
       options.detail?.("Add the following notify entry to Codex config.toml manually.");

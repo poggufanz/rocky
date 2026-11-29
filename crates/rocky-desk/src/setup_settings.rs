@@ -511,6 +511,7 @@ pub struct SetupSettings {
     repos: Vec<RepoEntry>,
     pending: Vec<PendingRepo>,
     errors: Vec<(Control, String)>,
+    notes: Vec<String>,
     purge_ask: Option<String>,
     removed_cleanup_errors: u32,
 }
@@ -531,6 +532,7 @@ impl Default for SetupSettings {
             repos: Vec::new(),
             pending: Vec::new(),
             errors: Vec::new(),
+            notes: Vec::new(),
             purge_ask: None,
             removed_cleanup_errors: 0,
         }
@@ -538,6 +540,10 @@ impl Default for SetupSettings {
 }
 
 impl SetupSettings {
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
     /// Non-target card cleanup error count carried by the completed Remove ack.
     pub fn removed_cleanup_errors(&self) -> u32 {
         self.removed_cleanup_errors
@@ -668,6 +674,7 @@ impl SetupSettings {
         }
         let error = disable().err();
         self.removed_cleanup_errors = 0;
+        self.notes.clear();
         self.remove = RemoveFlow::Removing;
         Some(error)
     }
@@ -685,6 +692,7 @@ impl SetupSettings {
                 ok: false,
                 error: Some(expired.to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             other => other,
         };
@@ -713,8 +721,10 @@ impl SetupSettings {
                     ok,
                     error,
                     cleanup_errors,
+                    notes,
                 },
             ) => {
+                self.notes = notes;
                 if ok {
                     self.remove = RemoveFlow::Idle;
                     self.removed_cleanup_errors = cleanup_errors;
@@ -724,10 +734,21 @@ impl SetupSettings {
                     self.remove = RemoveFlow::Failed(error.unwrap_or_default());
                 }
             }
-            (kind, Outcome::Done { ok, error, .. }) => {
+            (
+                kind,
+                Outcome::Done {
+                    ok, error, notes, ..
+                },
+            ) => {
                 let Some(control) = control_of(&kind) else {
                     return step;
                 };
+                if matches!(
+                    kind,
+                    RequestKind::Apply | RequestKind::HarnessOn(_) | RequestKind::HarnessOff(_)
+                ) {
+                    self.notes = notes;
+                }
                 if ok {
                     self.clear_error(&control);
                 } else {

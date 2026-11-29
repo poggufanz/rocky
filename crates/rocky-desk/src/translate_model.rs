@@ -494,6 +494,7 @@ mod tests {
                 ok: false,
                 error: Some("busy".into()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "expired",
         );
@@ -504,6 +505,7 @@ mod tests {
                 ok: false,
                 error: Some("disk full".into()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "expired",
         );
@@ -517,6 +519,7 @@ mod tests {
                 ok: false,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "expired",
         );
@@ -534,6 +537,7 @@ mod tests {
                     ok: false,
                     error: Some(code.into()),
                     cleanup_errors: 0,
+                    notes: Vec::new(),
                 },
                 "expired",
             );
@@ -551,6 +555,7 @@ mod tests {
                 ok: true,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             "expired",
         );

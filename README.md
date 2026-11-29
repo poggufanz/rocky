@@ -28,6 +28,8 @@ rocky
 
 On Windows x64 and Linux x64, `npm` also installs an optional platform package with the desktop app, its background process, and the hook binary. The first bare `rocky` copies them into `<ROCKY_HOME>/bin/` and opens the desktop app; elsewhere, and when the desktop app cannot start, the same command opens the browser view. For a machine without a desktop, use the `rocky setup` flags shown under What ships.
 
+Rocky Desk captures live activity and builds change cards from Claude Code and Codex CLI hooks. When you enable Codex in Desk Settings, Rocky configures the Desk hooks in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). Open `/hooks` in Codex to review and trust the Rocky Desk hooks before they can run. See the [Desk capture reference](docs/reference.md#rocky-desk-capture).
+
 Requires Node.js 18 or newer. The package name is `@poggufanz/rocky-cli`; the unrelated unscoped `rocky-cli` package is not this project.
 
 Current release: `@poggufanz/rocky-cli@2.0.0`. See the [release notes](https://github.com/poggufanz/rocky/releases/tag/v2.0.0) or the full [changelog](CHANGELOG.md).

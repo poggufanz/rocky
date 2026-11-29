@@ -9,6 +9,7 @@ import { resolveRockyPaths } from "../../core/state-paths.js";
 import { purgeRepoCapture, setRepoCapture } from "../../listening/consent.js";
 import { readRepoDecision } from "../../listening/repo-consent-read.js";
 import { defaultAgentHooksEntryPath } from "../agent-hooks.js";
+import { CODEX_HOOK_TRUST_NOTICE } from "../codex-hooks.js";
 import { resolveMcpRegistration } from "../registration.js";
 import { detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
@@ -16,6 +17,7 @@ import {
   applyShellOnly,
   AUTO_MCP_HARNESSES,
   inspectAll,
+  legacyCodexMcpRemovalNotes,
   refusalReports,
   removeAll,
   removeCardData,
@@ -130,7 +132,7 @@ export async function runAutoCommand(
   };
 
   try {
-    executeAction(parsed, ctx, result, record);
+    await executeAction(parsed, ctx, result, record);
     syncScopeFields(ctx, result);
   } catch (error) {
     // A valid action owes the caller one result object even when a Rocky-home
@@ -179,21 +181,28 @@ function syncScopeFields(ctx: AutoContext, result: AutoResult): void {
   result.shell_hook = read.status === "valid" ? read.record.shell_hook : true;
 }
 
-function executeAction(
+async function applyScope(ctx: AutoContext, result: AutoResult, record: ConsentRecord): Promise<void> {
+  result.targets = await applyAll(ctx, record);
+  if (result.targets.some((target) => target.harness === "codex" && target.kind === "desk-hooks"
+    && (target.state === "written" || target.state === "ok"))) {
+    result.notes.push(CODEX_HOOK_TRUST_NOTICE);
+  }
+}
+
+async function executeAction(
   parsed: Parsed,
   ctx: AutoContext,
   result: AutoResult,
   record: ConsentRecord | undefined,
-): void {
+): Promise<void> {
   switch (parsed.kind) {
     case "plan":
     case "status":
       result.targets = inspectAll(ctx, record);
       break;
     case "apply":
-      result.targets = record?.state === "approved"
-        ? applyAll(ctx, record)
-        : refusalReports(inspectAll(ctx, record));
+      if (record?.state === "approved") await applyScope(ctx, result, record);
+      else result.targets = refusalReports(inspectAll(ctx, record));
       break;
     case "remove": {
       // Record the decision first: a daemon re-applies while consent reads
@@ -201,9 +210,11 @@ function executeAction(
       // itself is safe in any consent state.
       writeConsentRecord(ctx.rockyHome, consentRecord(record, "removed", ctx.now()));
       result.consent = "removed";
-      result.targets = removeAll(ctx, record);
+      result.notes.push(...legacyCodexMcpRemovalNotes(ctx, record));
+      result.targets = await removeAll(ctx, record);
       const cardData = removeCardData(ctx.rockyHome);
       if (cardData.errors > 0) {
+        result.cleanup_errors = cardData.errors;
         result.notes.push(
           cardData.errors === 1
             ? "1 card data entry could not be removed"
@@ -217,7 +228,7 @@ function executeAction(
         const next = consentRecord(record, "approved", ctx.now());
         writeConsentRecord(ctx.rockyHome, next);
         result.consent = "approved";
-        result.targets = applyAll(ctx, next);
+        await applyScope(ctx, result, next);
       } else {
         writeConsentRecord(ctx.rockyHome, consentRecord(record, "later", ctx.now()));
         result.consent = "later";
@@ -234,13 +245,14 @@ function executeAction(
           harness_off: record.harness_off.filter((harness) => harness !== parsed.harness),
         };
         writeConsentRecord(ctx.rockyHome, next);
-        result.targets = applyAll(ctx, next);
+        await applyScope(ctx, result, next);
       } else {
         const next: ConsentRecord = record.harness_off.includes(parsed.harness)
           ? { ...record, harness_off: [...record.harness_off] }
           : { ...record, harness_off: [...record.harness_off, parsed.harness] };
         writeConsentRecord(ctx.rockyHome, next);
-        result.targets = removeHarness(ctx, next, parsed.harness);
+        if (parsed.harness === "codex") result.notes.push(...legacyCodexMcpRemovalNotes(ctx, next));
+        result.targets = await removeHarness(ctx, next, parsed.harness);
       }
       break;
     }
@@ -290,7 +302,7 @@ function executeAction(
         // anything for a harness detection does not report.
         result.notes.push(`harness not detected: ${parsed.harness}`);
       }
-      result.targets = applyAll(ctx, next);
+      await applyScope(ctx, result, next);
       break;
     }
     case "repo": {

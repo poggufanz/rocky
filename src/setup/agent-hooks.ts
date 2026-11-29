@@ -1,7 +1,9 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import hostPath, { dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveClaudeCodeUserConfig } from "./claude-code.js";
+import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, sameFilesystemIdentity } from "../core/fs-safety.js";
+import { PACKAGE_NAME } from "../core/package-info.js";
+import { isCanonicalAbsoluteFile, resolveClaudeCodeUserConfig } from "./claude-code.js";
 import {
   atomicWriteJsonIfUnchanged,
   inspectJsonTransaction,
@@ -22,6 +24,7 @@ const GATE_MATCHER = "Edit|Write|MultiEdit";
 const AGENT_HOOK_CONFIRMATION = "Install agent hooks for Claude Code now?";
 const GENERIC_ERROR = "Claude Code agent hooks update cannot complete";
 const GENERIC_ERROR_NOUN: HookErrorNoun = "agent hooks";
+const MAX_CHECKOUT_MANIFEST_BYTES = 1024 * 1024;
 
 /** Which hook family names the user-facing error detail. No default: every caller chooses. */
 export type HookErrorNoun = "agent hooks" | "desk hooks";
@@ -324,6 +327,63 @@ export function isRockyCodexHookCommand(command: string): boolean {
   try {
     parseCodexHookCommand(command);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasRockyCheckoutManifest(script: string): boolean {
+  if (/^[\\/]{2}/.test(script) || !isCanonicalAbsoluteFile(script, hostPath)) return false;
+  const topology = inspectHookDirectories(script);
+  if (topology.missing.length > 0) return false;
+  const entry = lstatSync(script, { bigint: true });
+  if (!entry.isFile()) return false;
+
+  const manifest = join(dirname(dirname(script)), "package.json");
+  const before = lstatSync(manifest, { bigint: true });
+  if (!before.isFile() || before.size > MAX_CHECKOUT_MANIFEST_BYTES) return false;
+
+  const descriptor = openSync(manifest, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
+  try {
+    const opened = fstatSync(descriptor, { bigint: true });
+    if (!sameFilesystemIdentity(before, opened) || opened.size > MAX_CHECKOUT_MANIFEST_BYTES) return false;
+    const bytes = Buffer.alloc(Number(opened.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(descriptor, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) return false;
+      offset += count;
+    }
+
+    const after = lstatSync(manifest, { bigint: true });
+    if (!sameFilesystemIdentity(opened, after) || opened.size !== after.size
+      || opened.mtimeNs !== after.mtimeNs || opened.ctimeNs !== after.ctimeNs
+      || !sameFilesystemIdentity(entry, lstatSync(script, { bigint: true }))
+      || !topologyGuard(topology).unchanged()) return false;
+
+    const value: unknown = JSON.parse(bytes.toString("utf8"));
+    return isObject(value) && value.name === PACKAGE_NAME;
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/** Verify Rocky's package identity before Desk retires a Codex CLI hook. */
+export function isRetirableCodexCliHookCommand(command: string): boolean {
+  try {
+    const { executable, script } = parseCodexHookCommand(command);
+    const node = isWindowsCommandPath(executable)
+      ? win32.basename(executable).toLowerCase()
+      : posix.basename(executable);
+    if (executable !== process.execPath && node !== "node" && node !== "node.exe") return false;
+    if (script === defaultEntryPath()) return true;
+
+    const entryPath = isWindowsCommandPath(script) ? script.toLowerCase().replaceAll("\\", "/") : script;
+    const parts = entryPath.split("/");
+    const [dist, entry] = parts.slice(-2);
+    if (dist !== "dist" || entry !== "index.js") return false;
+    if (parts.at(-5) === "node_modules" && parts.slice(-4, -2).join("/") === PACKAGE_NAME) return true;
+    return hasRockyCheckoutManifest(script);
   } catch {
     return false;
   }

@@ -351,6 +351,7 @@ fn main() {
                         ok: true,
                         error: None,
                         cleanup_errors: 0,
+                        notes: Vec::new(),
                     })
                     .is_ok()
                 {
@@ -896,6 +897,7 @@ fn handle_set(
                 ok: false,
                 error: Some(e.to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             },
             Ok(next) => match settings::save(&settings_path(home), &next) {
                 Err(e) => {
@@ -905,6 +907,7 @@ fn handle_set(
                         ok: false,
                         error: Some("save failed".into()),
                         cleanup_errors: 0,
+                        notes: Vec::new(),
                     }
                 }
                 Ok(()) => {
@@ -941,6 +944,7 @@ fn handle_set(
                         ok: true,
                         error: None,
                         cleanup_errors: 0,
+                        notes: Vec::new(),
                     }
                 }
             },
@@ -1072,12 +1076,14 @@ fn handle_control(
                     ok: true,
                     error: None,
                     cleanup_errors: 0,
+                    notes: Vec::new(),
                 },
                 Err(err) => ServerMsg::Ack {
                     id,
                     ok: false,
                     error: Some(err.to_string()),
                     cleanup_errors: 0,
+                    notes: Vec::new(),
                 },
             };
             let _ = reply.send(ack);
@@ -1105,6 +1111,7 @@ fn handle_control(
                         ok: false,
                         error: Some(err.to_string()),
                         cleanup_errors: 0,
+                        notes: Vec::new(),
                     });
                     broadcast_translate_change(translator, shared, hub);
                 }
@@ -1471,6 +1478,7 @@ mod tests {
                     ok: false,
                     error: Some("internal".to_string()),
                     cleanup_errors: 0,
+                    notes: Vec::new(),
                 })
             );
             assert!(matches!(reply2, Some(ServerMsg::CardDetail { id: 11, .. })));
@@ -3505,6 +3513,7 @@ mod tests {
                 ok: true,
                 error: None,
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
         assert!(!shared.lock().unwrap().settings.translate_quotes);
@@ -3566,6 +3575,7 @@ mod tests {
                 ok: false,
                 error: Some("disabled".to_string()),
                 cleanup_errors: 0,
+                notes: Vec::new(),
             }
         );
         // A refused install leaves the status as desks already have it, so nothing is broadcast.

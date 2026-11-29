@@ -145,6 +145,7 @@ impl DeskView {
                 lang,
                 &home,
                 self.setup.removed_cleanup_errors(),
+                self.setup.notes(),
                 Self::finish_removed,
                 cx,
             )

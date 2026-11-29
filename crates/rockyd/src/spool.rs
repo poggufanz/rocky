@@ -103,7 +103,7 @@ pub struct IngestOutput {
     pub changes: Changes,
     pub gaps: Vec<Gap>,
     pub history_errors: u64,
-    /// `(harness, location)` pairs from shell records and claude-code events, in file-name order.
+    /// `(harness, location)` pairs from shell records and known harness events, in file-name order.
     pub config_locations: Vec<(String, String)>,
     pub prompts: Vec<PromptIn>,
     pub events: Vec<(HookEvent, u64)>,
@@ -168,23 +168,31 @@ impl Ingestor {
                 Ok(rec) if rec.v == SPOOL_VERSION => {
                     match rec.body {
                         SpoolBody::Event { mut event } => {
-                            let config_dir = rec
-                                .config_dir
-                                .as_deref()
-                                .filter(|_| rec.harness == "claude-code");
-                            if let Some(dir) = config_dir {
-                                config_locations.push(("claude-code".to_string(), dir.to_string()));
-                            }
-                            let prompt_text = if state.prompts_enabled()
-                                && event.hook_event_name == "UserPromptSubmit"
+                            if let Some(dir) = rec.config_dir
+                                && SHELL_ENV_VARS.iter().any(|&(_, id)| id == rec.harness)
                             {
-                                event.prompt.take()
+                                config_locations.push((rec.harness.clone(), dir));
+                            }
+                            let cards_enabled = state.prompts_enabled();
+                            let prompt_text =
+                                if cards_enabled && event.hook_event_name == "UserPromptSubmit" {
+                                    event.prompt.take()
+                                } else {
+                                    None
+                                };
+                            // Like prompts, Codex Stop quotes are card inputs kept out of history.
+                            let last_assistant_message = if cards_enabled
+                                && rec.harness == "codex"
+                                && event.hook_event_name == "Stop"
+                            {
+                                event.last_assistant_message.take()
                             } else {
                                 None
                             };
                             let prompt_truncated = event.truncated;
                             let event = HookEvent {
                                 prompt: None,
+                                last_assistant_message: None,
                                 ..event
                             };
                             let ev = state.prepare(event);
@@ -212,7 +220,13 @@ impl Ingestor {
                             } else {
                                 self.health.late_events += 1;
                             }
-                            events.push((ev.clone(), rec.recv_ms));
+                            events.push((
+                                HookEvent {
+                                    last_assistant_message,
+                                    ..ev.clone()
+                                },
+                                rec.recv_ms,
+                            ));
                             let line = HistoryLine {
                                 v: HISTORY_VERSION,
                                 body: HistoryBody::Event {
@@ -406,6 +420,90 @@ mod tests {
     use super::Ingestor;
     use crate::history::{HISTORY_CAP_BYTES, History};
     use crate::state::StatusState;
+
+    #[test]
+    fn codex_event_reports_its_config_location() {
+        let spool = tempfile::tempdir().unwrap();
+        let history_dir = tempfile::tempdir().unwrap();
+        let mut history = History::open(history_dir.path(), HISTORY_CAP_BYTES, true);
+        let mut state = StatusState::new();
+        let record = r#"{"v":1,"harness":"codex","recv_ms":1,"config_dir":"/home/u/.codex","kind":"event","event":{"hook_event_name":"SessionStart","session_id":"codex-session"}}"#;
+        fs::write(spool.path().join("0000000000001-1.json"), record).unwrap();
+
+        let out = Ingestor::new().ingest_once(
+            spool.path(),
+            &mut state,
+            &mut |_| RepoInfo {
+                root: None,
+                main_root: None,
+                name: "repo".into(),
+                branch: None,
+            },
+            &mut history,
+            1_700_000_000_000,
+        );
+
+        assert_eq!(state.agents()[0].harness.as_deref(), Some("codex"));
+        assert_eq!(
+            out.config_locations,
+            vec![("codex".into(), "/home/u/.codex".into())]
+        );
+    }
+
+    #[test]
+    fn codex_stop_quote_only_reaches_enabled_card_ingest() {
+        for (harness, enabled, expected_quote) in [
+            ("codex", true, Some("Updated sample.txt.")),
+            ("codex", false, None),
+            ("claude-code", true, None),
+        ] {
+            let spool = tempfile::tempdir().unwrap();
+            let history_dir = tempfile::tempdir().unwrap();
+            let mut history = History::open(history_dir.path(), HISTORY_CAP_BYTES, true);
+            let mut state = StatusState::new();
+            state.set_prompts_enabled(enabled);
+            let record = serde_json::json!({
+                "v": 1, "harness": harness, "recv_ms": 1, "kind": "event",
+                "event": {
+                    "hook_event_name": "Stop",
+                    "session_id": "session",
+                    "last_assistant_message": "Updated sample.txt."
+                }
+            });
+            fs::write(
+                spool.path().join("0000000000001-1.json"),
+                record.to_string(),
+            )
+            .unwrap();
+
+            let out = Ingestor::new().ingest_once(
+                spool.path(),
+                &mut state,
+                &mut |_| RepoInfo {
+                    root: None,
+                    main_root: None,
+                    name: "repo".into(),
+                    branch: None,
+                },
+                &mut history,
+                1_700_000_000_000,
+            );
+            assert_eq!(
+                out.events[0].0.last_assistant_message.as_deref(),
+                expected_quote
+            );
+            assert_eq!(out.history_errors, 0);
+            let history_text = fs::read_dir(history_dir.path())
+                .unwrap()
+                .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect::<String>();
+            assert!(history_text.contains(r#""hook_event_name":"Stop""#));
+            assert!(
+                !history_text.contains("last_assistant_message"),
+                "{history_text}"
+            );
+        }
+    }
 
     #[test]
     fn ingest_collects_config_locations_and_deletes_shell_env() {

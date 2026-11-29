@@ -413,6 +413,7 @@ fn handle_client<S>(
                             ok: true,
                             error: None,
                             cleanup_errors: 0,
+                            notes: Vec::new(),
                         },
                     ) {
                         break;
@@ -546,6 +547,7 @@ fn handle_client<S>(
                             ok: false,
                             error: Some("daemon stopping".into()),
                             cleanup_errors: 0,
+                            notes: Vec::new(),
                         });
                         if write_line(&stream, ack.as_bytes()).is_err() {
                             break;
@@ -564,6 +566,7 @@ fn handle_client<S>(
                                 ok: false,
                                 error: Some("daemon stopping".into()),
                                 cleanup_errors: 0,
+                                notes: Vec::new(),
                             });
                             if write_line(&stream, ack.as_bytes()).is_err() {
                                 break;
@@ -597,6 +600,7 @@ fn daemon_stopping(id: u64) -> ServerMsg {
         ok: false,
         error: Some("daemon stopping".into()),
         cleanup_errors: 0,
+        notes: Vec::new(),
     }
 }
 

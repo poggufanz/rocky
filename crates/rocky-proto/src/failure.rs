@@ -1,4 +1,4 @@
-//! Command failure parsing for failed Bash and PowerShell hook events.
+//! Command failure parsing for Claude Code and Codex hook events.
 
 use std::sync::OnceLock;
 
@@ -28,7 +28,9 @@ fn assertion_regex() -> &'static Regex {
 }
 
 fn parse_exit_code_line(line: &str) -> Option<i32> {
-    let rest = line.strip_prefix("Exit code ")?;
+    let rest = line
+        .strip_prefix("Exit code: ")
+        .or_else(|| line.strip_prefix("Exit code "))?;
     let digits = rest.strip_prefix('-').unwrap_or(rest);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -38,7 +40,10 @@ fn parse_exit_code_line(line: &str) -> Option<i32> {
 
 /// Returns `true` for the command-executing tools whose failure output we parse.
 pub fn is_command_tool(tool_name: &str) -> bool {
-    matches!(tool_name, "Bash" | "PowerShell")
+    matches!(
+        tool_name,
+        "Bash" | "PowerShell" | "exec_command" | "functions.exec_command" | "shell_command"
+    )
 }
 
 /// Extract an optional exit code and bounded, redacted head error line from `error`.
@@ -54,9 +59,11 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
         .map(|line| line.strip_suffix('\r').unwrap_or(line).trim());
 
     let mut first_remaining: Option<&str> = None;
+    let mut envelope = false;
     let exit_code = match lines.next() {
         Some(first) => {
             if let Some(code) = parse_exit_code_line(first) {
+                envelope = first.starts_with("Exit code: ");
                 Some(code)
             } else {
                 first_remaining = Some(first);
@@ -74,7 +81,10 @@ pub fn parse_command_failure(error: &str, keep_text: bool) -> (Option<i32>, Opti
     let mut signal: Option<&str> = None;
     let mut assertion: Option<&str> = None;
     for line in first_remaining.into_iter().chain(lines) {
-        if line.is_empty() {
+        if line.is_empty() || (envelope && line.starts_with("Wall time: ")) {
+            continue;
+        }
+        if std::mem::take(&mut envelope) && line == "Output:" {
             continue;
         }
         if assertion_regex().is_match(line) {
@@ -201,5 +211,48 @@ mod tests {
     fn command_tools_only() {
         assert!(is_command_tool("Bash") && is_command_tool("PowerShell"));
         assert!(!is_command_tool("Edit") && !is_command_tool("bash"));
+    }
+
+    #[test]
+    fn codex_command_tools_are_recognized() {
+        for tool in ["exec_command", "functions.exec_command", "shell_command"] {
+            assert!(is_command_tool(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn codex_exit_code_and_assertion_are_parsed() {
+        assert_eq!(
+            parse_command_failure("Exit code: 1\nOutput:\nAssertionError: boom\n", true),
+            (Some(1), Some("AssertionError: boom".to_owned()))
+        );
+    }
+
+    #[test]
+    fn codex_silent_failure_keeps_only_exit_code() {
+        for text in [
+            "Exit code: 1\nOutput:\n",
+            "Exit code: 1\nWall time: 0.1 seconds\nOutput:\n",
+            "Exit code: 1\n\nWall time: 0.1 seconds\n\nOutput:\n",
+        ] {
+            assert_eq!(parse_command_failure(text, true), (Some(1), None));
+        }
+    }
+
+    #[test]
+    fn only_the_codex_envelope_marker_is_skipped() {
+        for text in [
+            "Exit code: 1\nOutput:\nOutput:\n",
+            "Exit code: 1\n\nOutput:\nOutput:\n",
+            "Exit code: 1\nWall time: 0.1 seconds\nOutput:\nOutput:\n",
+            "Exit code 1\nOutput:\n",
+            "Exit code 1\nWall time: 0.1 seconds\nOutput:\n",
+            "Exit code: 1\nordinary text\nOutput:\n",
+        ] {
+            assert_eq!(
+                parse_command_failure(text, true),
+                (Some(1), Some("Output:".to_owned()))
+            );
+        }
     }
 }
