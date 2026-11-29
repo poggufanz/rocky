@@ -87,7 +87,7 @@ export async function wrap(argv: readonly string[]): Promise<number> {
   };
 
   let child: ReturnType<typeof spawn> | undefined;
-  // The foreground process group already receives Ctrl-C. Windows delivers its own console event.
+  // shortcut: foreground Ctrl-C and PID-directed SIGINT look alike in Node, revisit if signal metadata becomes available.
   const onInterrupt = (): void => {
     if (platform !== "win32" && !isForegroundControllingTty()) child?.kill("SIGINT");
   };
