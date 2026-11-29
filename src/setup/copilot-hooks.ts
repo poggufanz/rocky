@@ -6,7 +6,7 @@ import {
   requireSafeAbsolutePath, topologyGuard, validateHooks, type JsonObject,
 } from "./agent-hooks.js";
 import { deskHookCommandFor } from "./desk-hooks.js";
-import { readJsoncObject, readJsonObject, type JsoncPathEdit } from "./json-config.js";
+import { readJsonObject, type JsoncPathEdit } from "./json-config.js";
 
 const CLI_MARKER = " hook agent-event ";
 const COMMAND_KEYS = ["bash", "powershell", "command", "windows", "linux", "osx", "exec"] as const;
@@ -48,35 +48,46 @@ function cliPaths(launcher: string): [string, string] | undefined {
   return entry.next === launcher.length ? [node.value, entry.value] : undefined;
 }
 
-function ownsCommand(value: unknown, deskCommands: ReadonlySet<string>): boolean {
-  if (typeof value !== "string") return false;
+function personalCommand(value: unknown, deskCommands: ReadonlySet<string>): string | undefined {
+  if (typeof value !== "string") return undefined;
   const unwrapped = unwrapCommand(value);
   const personal = unwrapped.endsWith(PERSONAL_ARG);
   const invocation = personal ? unwrapped.slice(0, -PERSONAL_ARG.length) : unwrapped;
   const event = invocation.slice(invocation.lastIndexOf(" ") + 1);
-  if (!COPILOT_HOOK_EVENTS.includes(event)) return false;
+  if (!COPILOT_HOOK_EVENTS.includes(event)) return undefined;
   const base = invocation.slice(0, -event.length - 1);
-  if (value !== copilotEventCommand(base, event, personal)) return false;
-  if (deskCommands.has(base)) return true;
+  if (value !== copilotEventCommand(base, event, personal)) return undefined;
+  if (deskCommands.has(base)) return copilotEventCommand(base, event);
   const suffix = CLI_MARKER + "copilot-cli";
-  if (!base.endsWith(suffix)) return false;
+  if (!base.endsWith(suffix)) return undefined;
   try {
     const paths = cliPaths(base.slice(0, -suffix.length));
-    return paths !== undefined && copilotCliHookCommand(...paths) === base && isRockyCliHookEntry(...paths);
+    if (paths !== undefined && copilotCliHookCommand(...paths) === base && isRockyCliHookEntry(...paths)) {
+      return copilotEventCommand(base, event);
+    }
   } catch {
-    return false;
+    return undefined;
   }
+  return undefined;
 }
 
-export function copilotHookEdits(root: JsonObject, command: string | undefined, deskBins: readonly string[]) {
+function commandKeys(platformKey: "powershell" | "bash") {
+  return [platformKey, platformKey === "powershell" ? "windows" : process.platform === "darwin" ? "osx" : "linux", "command"] as const;
+}
+
+export function copilotHookEdits(
+  root: JsonObject, command: string | undefined, deskBins: readonly string[], migrateOnly = false,
+) {
   const disabled = root.disableAllHooks === true;
-  if (disabled && command !== undefined) return { edits: [], owned: false, disabled };
+  if (disabled && (command !== undefined || migrateOnly)) return { edits: [], owned: false, disabled };
   if (root.version !== undefined && root.version !== 1) throw new Error("Unsupported Copilot hooks version");
   const hooks = validateHooks(root, "flat") ?? {};
   const deskCommands = new Set(deskBins.map((bin) => deskHookCommandFor(bin, "copilot-cli", () => true)));
   const edits: JsoncPathEdit[] = [];
+  const snippets: string[] = [];
   if (command !== undefined && root.version === undefined) edits.push({ path: ["version"], value: 1 });
   const key = command?.startsWith("& ") ? "powershell" : "bash";
+  const effectiveKeys = commandKeys(key);
   let owned = false;
   for (const event of new Set([...Object.keys(hooks), ...COPILOT_HOOK_EVENTS])) {
     const path = ["hooks", event];
@@ -86,32 +97,48 @@ export function copilotHookEdits(root: JsonObject, command: string | undefined, 
       ? undefined : copilotEventCommand(command, event);
     const ownership = entries.map((entry) => {
       const present = COMMAND_KEYS.filter((key) => Object.hasOwn(entry, key));
-      const managed = entry.type === undefined || entry.type === "command"
-        ? present.filter((key) => key !== "exec" && ownsCommand(entry[key], deskCommands)) : [];
-      return { present, managed };
+      const managed = new Map<string, string>();
+      if (entry.type === undefined || entry.type === "command") {
+        for (const key of present) {
+          if (key === "exec") continue;
+          const upgraded = personalCommand(entry[key], deskCommands);
+          if (upgraded !== undefined) managed.set(key, upgraded);
+        }
+      }
+      const active = effectiveKeys.find((key) => entry[key] !== undefined && entry[key] !== null);
+      return { present, managed, active: active !== undefined && managed.has(active) ? active : undefined };
     });
-    const mixedOverrides = ownership.filter(({ managed, present }) => managed.includes(key) && managed.length !== present.length);
+    if (migrateOnly) {
+      for (const [index, { managed }] of ownership.entries()) {
+        for (const [key, upgraded] of managed) {
+          snippets.push(JSON.stringify(upgraded));
+          if (entries[index][key] !== upgraded) edits.push({ path: [...path, index, key], value: upgraded });
+        }
+      }
+      continue;
+    }
+    const mixedOverrides = ownership.filter(({ active, managed, present }) => active !== undefined && managed.size !== present.length);
     if (desired !== undefined && mixedOverrides.length > 1) throw new Error("Multiple owned Copilot platform overrides");
     const keep = desired === undefined ? -1 : ownership.findIndex((entry) =>
-      mixedOverrides.length === 1 ? entry === mixedOverrides[0] : entry.managed.includes(key));
+      mixedOverrides.length === 1 ? entry === mixedOverrides[0] : entry.active !== undefined);
     let kept = keep !== -1;
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index];
-      const { present, managed } = ownership[index];
-      if (managed.length === 0) continue;
+      const { present, managed, active } = ownership[index];
+      if (managed.size === 0) continue;
       owned = true;
-      if (index === keep) {
-        // Keep the override in its entry so a foreign fallback stays shadowed.
-        if (entry[key] !== desired) edits.push({ path: [...path, index, key], value: desired });
-      } else if (managed.length !== present.length) {
+      if (index === keep && active !== undefined) {
+        // Update the effective field in place to preserve the other platform's command.
+        if (entry[active] !== desired) edits.push({ path: [...path, index, active], value: desired });
+      } else if (managed.size !== present.length) {
         if (desired === undefined) {
-          for (const key of managed) edits.push({ path: [...path, index, key], value: undefined });
+          for (const key of managed.keys()) edits.push({ path: [...path, index, key], value: undefined });
         }
       } else if (desired === undefined || kept) {
         edits.push({ path: [...path, index], value: undefined });
       } else {
         kept = true;
-        for (const old of managed) {
+        for (const old of managed.keys()) {
           if (old !== key) edits.push({ path: [...path, index, old], value: undefined });
         }
         if (entry[key] !== desired) edits.push({ path: [...path, index, key], value: desired });
@@ -124,7 +151,7 @@ export function copilotHookEdits(root: JsonObject, command: string | undefined, 
         : { path: [...path, entries.length], value: hook, insert: true });
     }
   }
-  return { edits, owned, disabled };
+  return { edits, owned: owned || snippets.length > 0, disabled, snippets };
 }
 
 function repoLane(args: string): string | undefined {
@@ -133,8 +160,9 @@ function repoLane(args: string): string | undefined {
 }
 
 function repoRockyCommand(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const invocation = unwrapCommand(value);
+  if (typeof value !== "string" || /[\r\n]/u.test(value)) return false;
+  const invocation = unwrapCommand(value.trim().replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[ \t]+/gu,
+    (token) => token.startsWith(" ") || token.startsWith("\t") ? " " : token));
   const match = /^(.*) ((?:hook (?:agent-event|listen-event)|desk-hook) .+)$/u.exec(invocation.trim());
   if (match === null) return false;
   const [, launcher, args] = match;
@@ -173,8 +201,8 @@ function hasRepoRockyHook(value: unknown, depth = 0): boolean {
   if (value === null || typeof value !== "object") return false;
   const entry = value as JsonObject;
   if (entry.type !== undefined && entry.type !== "command") return false;
-  const command = (process.platform === "win32" ? entry.powershell ?? entry.windows
-    : entry.bash ?? (process.platform === "darwin" ? entry.osx : entry.linux)) ?? entry.command;
+  const command = commandKeys(process.platform === "win32" ? "powershell" : "bash")
+    .map((key) => entry[key]).find((value) => value !== undefined && value !== null);
   return repoRockyCommand(command) || (command === undefined && repoRockyExec(entry)) || hasRepoRockyHook(entry.hooks, depth + 1);
 }
 
@@ -209,7 +237,7 @@ function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
       unsafe = true;
       continue;
     }
-    const file = event === undefined ? readJsoncObject(path) : readJsonObject(path);
+    const file = readJsonObject(path);
     if (!guard.unchanged()) throw new Error("Hook directories changed");
     if (file.status !== "valid" || (file.value.version !== undefined && file.value.version !== 1)) continue;
     if (file.value.disableAllHooks === true) continue;

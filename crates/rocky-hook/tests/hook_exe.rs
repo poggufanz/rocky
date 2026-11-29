@@ -284,7 +284,7 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
     );
     let listener = serde_json::json!({
         "version": 1,
-        "hooks": { "PreToolUse": [{ "hooks": [{ "command": "rocky hook listen-event vscode --surface local" }] }] },
+        "hooks": { "PreToolUse": [{ "hooks": [{ "command": "rocky  hook\tlisten-event  vscode  --surface local" }] }] },
     });
     fs::write(&config_path, listener.to_string()).unwrap();
     assert_eq!(
@@ -292,6 +292,16 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
         allowed
     );
     assert_eq!(sessions().len(), 2);
+    fs::write(&config_path, format!("// Commented JSON\n{listener}")).unwrap();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-commented"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), 3);
     config["disableAllHooks"] = true.into();
     fs::write(&config_path, config.to_string()).unwrap();
     assert_eq!(
@@ -302,6 +312,7 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
         sessions(),
         [
             ("copilot-cli".into(), "repo-a".into()),
+            ("copilot-cli".into(), "repo-b-commented".into()),
             ("copilot-cli".into(), "repo-b-disabled".into()),
             ("vscode".into(), "repo-b".into())
         ]

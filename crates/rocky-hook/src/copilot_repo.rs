@@ -168,8 +168,40 @@ fn rocky_exec(exe: &str, args: &[&str]) -> bool {
         || matches!(args, [script, rest @ ..] if lane(rest) == Some(Lane::Cli) && rocky_node_entry(exe, script))
 }
 
+fn normalize_shell_spacing(command: &str) -> String {
+    let mut normalized = String::with_capacity(command.len());
+    let mut quote = None;
+    let mut escaped = false;
+    let mut space = false;
+    for ch in command.trim().chars() {
+        if quote.is_none() && matches!(ch, ' ' | '\t') {
+            space = true;
+            continue;
+        }
+        if space {
+            normalized.push(' ');
+            space = false;
+        }
+        normalized.push(ch);
+        if escaped {
+            escaped = false;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if quote == Some('"') && ch == '\\' {
+            escaped = true;
+        }
+    }
+    normalized
+}
+
 fn rocky_shell(command: &str) -> bool {
-    let command = command.trim();
+    if command.contains(['\r', '\n']) {
+        return false;
+    }
+    let normalized = normalize_shell_spacing(command);
+    let command = normalized.as_str();
     let command = command
         .strip_prefix("try { ")
         .and_then(|body| body.strip_suffix(" } catch {}; exit 0"))

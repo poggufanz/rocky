@@ -13,10 +13,18 @@ interface JsonHookAdapterOptions {
   settings: string;
   targets(ctx: AutoHookContext, locations: readonly string[]): McpTarget[];
   cliCommand(node: string, entry: string): string;
-  edits(root: JsonObject, command: string | undefined, ctx: AutoHookContext): { edits: JsoncPathEdit[]; owned: boolean; disabled: boolean };
+  edits(root: JsonObject, command: string | undefined, ctx: AutoHookContext): HookEdits;
   snippets?(command: string): string[];
   createParent?: boolean;
   conflict?(ctx: AutoHookContext): string | undefined;
+  migrateConflict?(root: JsonObject, ctx: AutoHookContext): HookEdits;
+}
+
+interface HookEdits {
+  edits: JsoncPathEdit[];
+  owned: boolean;
+  disabled: boolean;
+  snippets?: string[];
 }
 
 function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "inspect" | "apply" | "remove", options: JsonHookAdapterOptions) {
@@ -29,12 +37,14 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
 
   try {
     const conflict = action === "remove" ? undefined : options.conflict?.(ctx);
-    if (conflict !== undefined) return { report: { ...report, detail: conflict } };
-    const command = action === "remove" ? undefined : desk === undefined
+    const migrate = conflict === undefined ? undefined : options.migrateConflict;
+    if (conflict !== undefined && migrate === undefined) return { report: { ...report, detail: conflict } };
+    const command = action === "remove" || migrate !== undefined ? undefined : desk === undefined
       ? options.cliCommand(ctx.paths.nodePath, ctx.paths.entryPath)
       : deskHookCommandFor(desk, harness, (bin) => statSync(bin, { throwIfNoEntry: false })?.isFile() === true);
     let topology = inspectHookDirectories(path);
     if (topology.missing.length > 0) {
+      if (conflict !== undefined) return { report: { ...report, detail: conflict } };
       if (!options.createParent || topology.missing.length !== 1 || topology.missing[0] !== dirname(path)) {
         return { report: { ...report, detail: "parent directory is missing" } };
       }
@@ -68,10 +78,13 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
     if (prior.status === "invalid" || !guard.unchanged()) {
       return { report: { ...report, detail: `Unable to read ${settings} safely.` } };
     }
-    const { edits, owned, disabled } = options.edits(prior.value, command, ctx);
-    if (command !== undefined && disabled) {
+    const plan = (root: JsonObject) => migrate === undefined ? options.edits(root, command, ctx) : migrate(root, ctx);
+    const planned = plan(prior.value);
+    const { edits, owned, disabled } = planned;
+    if (action !== "remove" && disabled) {
       return { report: { ...report, detail: `${settings} disable this hook.` } };
     }
+    if (conflict !== undefined && !owned) return { report: { ...report, detail: conflict } };
     if (edits.length === 0) report.state = "ok";
     else if (action === "inspect") report.state = owned ? "stale" : "missing";
     else {
@@ -82,7 +95,32 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
         report.detail = `Previous ${settings} retained at ${result.recoveryPath}`;
       }
     }
-    return { report, command, guard };
+    if (action !== "apply" || (report.state !== "written" && report.state !== "ok")) return { report };
+    const snippets = command === undefined
+      ? planned.snippets ?? []
+      : options.snippets?.(command) ?? [JSON.stringify(command)];
+    return {
+      report,
+      candidate: {
+        path, snippets,
+        verification: {
+          readBytes() {
+            try {
+              if (!guard.unchanged()) return undefined;
+              const after = readJsoncObject(path);
+              if (after.status === "valid" && guard.unchanged()) {
+                const { disabled, edits } = plan(after.value);
+                if (!disabled && edits.length === 0) return after.bytes.toString("utf8");
+              }
+            } catch {
+              // A concurrent settings edit can invalidate the hook layout.
+            }
+            return undefined;
+          },
+          failureDetail: `Unable to verify ${label} hook events after apply.`,
+        },
+      },
+    };
   } catch {
     return { report: { ...report, detail: `Unable to configure ${label} hooks safely.` } };
   }
@@ -98,29 +136,9 @@ export function createJsonHookAdapter(options: JsonHookAdapterOptions): AutoHook
           apply() {
             if (locations === undefined) return;
             for (const target of options.targets(ctx, locations)) {
-              const { report, command, guard } = operate(ctx, target, "apply", options);
+              const { report, candidate } = operate(ctx, target, "apply", options);
               run.reports.push(report);
-              if ((report.state !== "written" && report.state !== "ok") || command === undefined) continue;
-              run.candidates.push({
-                path: target.path,
-                snippets: options.snippets?.(command) ?? [JSON.stringify(command)],
-                verification: {
-                  readBytes() {
-                    try {
-                      if (!guard?.unchanged()) return undefined;
-                      const after = readJsoncObject(target.path);
-                      if (after.status === "valid" && guard.unchanged()) {
-                        const { disabled, edits } = options.edits(after.value, command, ctx);
-                        if (!disabled && edits.length === 0) return after.bytes.toString("utf8");
-                      }
-                    } catch {
-                      // A concurrent settings edit can invalidate the hook layout.
-                    }
-                    return undefined;
-                  },
-                  failureDetail: `Unable to verify ${options.label} hook events after apply.`,
-                },
-              });
+              if (candidate !== undefined) run.candidates.push(candidate);
             }
           },
         }),

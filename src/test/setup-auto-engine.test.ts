@@ -486,6 +486,10 @@ test("Copilot auto setup creates a personal hook file, migrates Rocky to Desk an
   }
   config.hooks.sessionStart[0][key] = copilotEventCommand(cli, "sessionStart", false);
   config.hooks.sessionStart[0].command = "foreign-fallback";
+  config.hooks.sessionEnd = [
+    { type: "command", command: copilotEventCommand(cli, "sessionEnd", false), [otherKey]: "foreign-platform" },
+    ...config.hooks.sessionEnd,
+  ];
   const foreignCli = {
     [key]: copilotEventCommand(copilotCliHookCommand(ctx.paths.nodePath, join(root, "foreign", "dist", "index.js")), "sessionStart"),
   };
@@ -509,7 +513,10 @@ test("Copilot auto setup creates a personal hook file, migrates Rocky to Desk an
   const effective = (entry: Record<string, string>, platform: string) => entry[platform] ?? entry.command;
   assert.equal(effective(installedHooks.sessionStart[0], otherKey), effective(config.hooks.sessionStart[0], otherKey));
   assert.equal(effective(installedHooks.sessionStart[0], key), copilotEventCommand(desk, "sessionStart"));
-  for (const event of events.filter((event) => event !== "sessionStart")) {
+  assert.deepEqual(installedHooks.sessionEnd, [
+    { type: "command", command: copilotEventCommand(desk, "sessionEnd"), [otherKey]: "foreign-platform" },
+  ]);
+  for (const event of events.filter((event) => event !== "sessionStart" && event !== "sessionEnd")) {
     assert.deepEqual(installedHooks[event].at(-1), { type: "command", [key]: copilotEventCommand(desk, event) });
   }
   assert.equal(readExpected(ctx.rockyHome).files.find((file) => file.path === path)?.snippets.length, events.length);
@@ -541,8 +548,13 @@ test("Copilot auto setup refuses duplicate repository hooks without editing the 
   try {
     process.chdir(nested);
     assert.equal(inspectAll(ctx, record).find(({ kind }) => kind === "agent-hooks")?.state, "missing");
+    const commented = '// Rocky repo hook\n{"version":1,"hooks":{"SessionStart":[{"command":"rocky  hook agent-event vscode"}]}}';
+    writeFileSync(path, commented);
+    assert.equal(inspectAll(ctx, record).find(({ kind }) => kind === "agent-hooks")?.state, "missing");
+    assert.equal(readFileSync(path, "utf8"), commented);
     for (const command of [
       { command: "rocky hook agent-event vscode" },
+      { command: "rocky  hook\tlisten-event  vscode  --surface local" },
       { exec: "rocky-hook", args: ["desk-hook", "copilot-cli", "sessionStart"] },
       { hooks: [{ command: "rocky hook agent-event vscode" }] },
       { hooks: [{ command: "rocky hook listen-event vscode --surface local" }] },
@@ -587,7 +599,7 @@ test("Copilot setup leaves a disabled personal hook file untouched", async (t) =
   assert.equal(readFileSync(path, "utf8"), bytes);
 });
 
-test("an installed Copilot hook yields to the repository's hook after switching workspaces", async (t) => {
+test("setup migrates a legacy Copilot hook from a conflicting repo and it yields at runtime", async (t) => {
   const { root, home, ctx } = fixture(t);
   const repoA = join(root, "repo-a");
   const repoB = join(root, "repo-b");
@@ -613,9 +625,28 @@ test("an installed Copilot hook yields to the repository's hook after switching 
     version: 1,
     hooks: { PreToolUse: [{ hooks: [{ exec: process.execPath, args: repoArgs }] }] },
   };
-  writeFileSync(repoFile, JSON.stringify(repoConfig));
+  const repoBytes = JSON.stringify(repoConfig);
+  writeFileSync(repoFile, repoBytes);
   const key = process.platform === "win32" ? "powershell" : "bash";
-  const installed = JSON.parse(readFileSync(personalFile, "utf8")).hooks.preToolUse[0][key];
+  const cli = copilotCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
+  const foreign = { command: "foreign-hook" };
+  const legacy = { version: 1, hooks: { preToolUse: [{ [key]: copilotEventCommand(cli, "preToolUse", false) }, foreign] } };
+  writeFileSync(personalFile, JSON.stringify(legacy));
+  try {
+    process.chdir(nested);
+    const personalReport = (reports: ReturnType<typeof inspectAll>) => reports.find((report) => report.path === personalFile);
+    assert.equal(personalReport(inspectAll(ctx, record))?.state, "stale");
+    assert.equal(personalReport(await applyAll(ctx, record))?.state, "written");
+    assert.equal(personalReport(await applyAll(ctx, record))?.state, "ok");
+  } finally {
+    process.chdir(cwd);
+  }
+  const installed = copilotEventCommand(cli, "preToolUse");
+  assert.deepEqual(JSON.parse(readFileSync(personalFile, "utf8")), {
+    version: 1, hooks: { preToolUse: [{ [key]: installed }, foreign] },
+  });
+  assert.deepEqual(readExpected(ctx.rockyHome).files.find((file) => file.path === personalFile)?.snippets, [JSON.stringify(installed)]);
+  assert.equal(readFileSync(repoFile, "utf8"), repoBytes);
   const [shell, ...shellArgs] = process.platform === "win32"
     ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", installed] : ["bash", "-c", installed];
   const env = { ...process.env, ROCKY_HOME: ctx.rockyHome, ROCKY_LISTEN_HOSTS: "copilot-cli,vscode" };
@@ -635,9 +666,17 @@ test("an installed Copilot hook yields to the repository's hook after switching 
   assert.deepEqual(sessions("copilot-cli"), ["repo-a"]);
   assert.deepEqual(sessions("vscode"), ["repo-b"]);
 
+  const command = cli.replace(/ hook agent-event copilot-cli$/u, "  hook\tlisten-event  vscode  --surface local");
+  const shellConfig = { version: 1, hooks: { PreToolUse: [{ command }] } };
+  writeFileSync(repoFile, JSON.stringify(shellConfig));
+  assert.equal(runHook(shell, shellArgs, nested, "repo-b-spaced"), allow);
+  assert.deepEqual(sessions("copilot-cli"), ["repo-a"]);
+
+  writeFileSync(repoFile, `// Commented JSON\n${JSON.stringify(shellConfig)}`);
+  assert.equal(runHook(shell, shellArgs, nested, "repo-b-commented"), allow);
   writeFileSync(repoFile, JSON.stringify({ ...repoConfig, disableAllHooks: true }));
   assert.equal(runHook(shell, shellArgs, nested, "repo-b-disabled"), allow);
-  assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-disabled"]);
+  assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-commented", "repo-b-disabled"]);
 });
 
 test("a disabled Gemini CLI hook stays disabled when Desk becomes available", async (t) => {
