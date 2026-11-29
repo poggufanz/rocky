@@ -531,9 +531,9 @@ fn collect_windows(
 }
 
 /// Resolves a hook's relative edit path with the same path rules as card attribution.
-pub(super) fn resolve_edit_target(path: &str, cwd: Option<&str>, turn_cwd: Option<&str>) -> String {
-    AbsPath::resolve(path, cwd)
-        .or_else(|| AbsPath::resolve(path, turn_cwd))
+pub(super) fn resolve_edit_target(path: &str, cwds: [Option<&str>; 3]) -> String {
+    cwds.into_iter()
+        .find_map(|cwd| AbsPath::resolve(path, cwd))
         .map_or_else(|| path.to_owned(), |resolved| resolved.format_slash())
 }
 

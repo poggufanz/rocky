@@ -1526,6 +1526,15 @@ mod tests {
 
     #[test]
     fn codex_stop_supplies_shared_card_quote_without_a_transcript() {
+        assert_codex_patch_card(true);
+    }
+
+    #[test]
+    fn codex_standalone_patch_flushes_and_builds_quoted_edit() {
+        assert_codex_patch_card(false);
+    }
+
+    fn assert_codex_patch_card(with_pre: bool) {
         use rocky_proto::cards::{BlockVia, CoverageReason};
 
         let mut tracker = Tracker::new();
@@ -1542,18 +1551,35 @@ mod tests {
         };
         let event = |name| test_hook_event(name, &agent.session_id, Some(root));
         tracker.on_event(&event("UserPromptSubmit"), 1_000, &repo);
-        let mut edit = event("PreToolUse");
+        let mut edit = event("PostToolUse");
         edit.tool_name = Some("apply_patch".into());
         edit.tool_use_id = Some("patch-1".into());
-        tracker.on_event(&edit, 1_100, &repo);
-        edit.hook_event_name = "PostToolUse".into();
+        if with_pre {
+            let mut pre = edit.clone();
+            pre.hook_event_name = "PreToolUse".into();
+            tracker.on_event(&pre, 1_100, &repo);
+        }
         edit.target_path = Some("sample.txt".into());
-        tracker.on_event(&edit, 1_200, &repo);
+        assert_eq!(
+            tracker.on_event(&edit, 1_200, &repo),
+            vec![TrackerSignal::EditDone {
+                agent: agent.clone(),
+                started_ms: 1_000,
+                root: root.into(),
+                post_ms: 1_200,
+            }]
+        );
+        assert!(tracker.on_event(&edit, 1_201, &repo).is_empty());
         let mut stop = event("Stop");
         stop.last_assistant_message = Some("Updated sample.txt.".into());
         tracker.on_event(&stop, 1_300, &repo);
         let turn = tracker.closed_turn(&agent).unwrap().clone();
         assert_eq!(turn.transcript_path, None);
+        assert_eq!(turn.windows.len(), 1);
+        let window = &turn.windows[0];
+        assert_eq!(window.pre_ms, if with_pre { 1_100 } else { 1_200 });
+        assert_eq!(window.post_ms, Some(1_200));
+        assert_eq!(window.ok, Some(true));
 
         let job = BuildJob {
             generation: 0,
