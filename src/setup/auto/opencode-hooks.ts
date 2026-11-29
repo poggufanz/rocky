@@ -1,4 +1,4 @@
-import { manageOpencodePlugin, removeOpencodePlugins } from "../opencode-plugin.js";
+import { applyOpencodePlugin, manageOpencodePlugin, removeOpencodePlugins } from "../opencode-plugin.js";
 import type { AutoHookAdapter } from "./hook-adapters.js";
 
 export const opencodeHookAdapter: AutoHookAdapter = {
@@ -9,15 +9,13 @@ export const opencodeHookAdapter: AutoHookAdapter = {
       prepareApply(run) {
         return {
           apply() {
-            if (locations !== undefined) run.reports.push(manageOpencodePlugin(ctx, "apply"));
+            if (locations !== undefined) applyOpencodePlugin(ctx, run);
           },
         };
       },
     };
   },
   prepareRemoval(ctx, _locations, run) {
-    return () => {
-      run.reports.push(...removeOpencodePlugins(ctx));
-    };
+    return () => removeOpencodePlugins(ctx, run);
   },
 };

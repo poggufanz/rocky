@@ -16,12 +16,12 @@ function piHookAdapter(harness: PiExtensionHost): AutoHookAdapter {
       return {
         inspect: () => paths.map((path) => plugin.manage(ctx, "inspect", path)),
         prepareApply(run) {
-          return { apply: () => { run.reports.push(...paths.map((path) => plugin.manage(ctx, "apply", path))); } };
+          return { apply: () => { for (const path of paths) plugin.apply(ctx, run, path); } };
         },
       };
     },
     prepareRemoval(ctx, _locations, run) {
-      return () => { run.reports.push(...plugin.removeAll(ctx)); };
+      return () => plugin.remove(ctx, run);
     },
   };
 }

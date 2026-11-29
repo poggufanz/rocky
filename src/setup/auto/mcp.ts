@@ -24,7 +24,7 @@ import {
 } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
 import { antigravityMcpPaths, resolveAntigravityMcpPath } from "../harness-antigravity.js";
-import { hasPiMcpAdapter, piAgentDir, piMcpPath } from "../harness-pi.js";
+import { fromPiEntry, hasPiMcpAdapter, piAgentDir, piMcpPath, toPiEntry } from "../harness-pi.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
 import { resolveCursorMcpPath, toCursorEntry } from "../harness-cursor.js";
 import {
@@ -39,7 +39,8 @@ import {
   registrationKey,
   type RegistrationOwnership,
 } from "../registration.js";
-import { validateConfigLocation, validateDefaultParent, type DetectEnv } from "./detect.js";
+import { validateDefaultParent } from "../config-path.js";
+import { validateConfigLocation, type DetectEnv } from "./detect.js";
 import type { AutoHarnessId } from "./state.js";
 import type { AutoState, AutoTargetReport } from "./types.js";
 
@@ -98,6 +99,7 @@ function jsonHarnessFor(harness: AutoHarnessId): {
     case "copilot-cli":
       return { containerKey: "mcpServers", toEntry: toCopilotEntry, fromEntry: entryToStoredRegistration };
     case "pi":
+      return { containerKey: "mcpServers", toEntry: toPiEntry, fromEntry: fromPiEntry };
     case "gemini-cli":
     case "antigravity":
       return { containerKey: "mcpServers", toEntry: toGeminiEntry, fromEntry: entryToStoredRegistration };

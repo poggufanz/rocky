@@ -820,6 +820,36 @@ fn harness_off_reports_incomplete_removal_and_keeps_the_failed_target() {
 }
 
 #[test]
+fn harness_off_reports_edited_plugin_path_and_ignores_foreign_plugins() {
+    for (harness, path) in [
+        ("opencode", "/config/plugins/rocky-opencode.js"),
+        ("pi", "/pi/agent/extensions/rocky.ts"),
+        ("omp", "/omp/agent/extensions/rocky.ts"),
+    ] {
+        let mut guard = guard_with_targets(vec![harness_target(harness, path, TargetState::Ok)]);
+        let action = SetupAction::HarnessOff {
+            harness: harness.into(),
+        };
+        let failed = SetupTarget {
+            kind: "desk-hooks".into(),
+            ..harness_target(harness, path, TargetState::Error)
+        };
+        let foreign = SetupTarget {
+            kind: "desk-hooks".into(),
+            ..harness_target(harness, "/foreign", TargetState::Foreign)
+        };
+        assert_eq!(
+            run_setup(&mut guard, action, result_with(vec![failed, foreign], &[])),
+            ack(
+                false,
+                Some(&format!("1 entry was not removed. Review {path}."))
+            )
+        );
+        assert_eq!(paths_of(&guard, harness), [path]);
+    }
+}
+
+#[test]
 fn harness_on_replaces_only_that_harness_in_the_cache() {
     let mut guard = guard_with_targets(vec![
         harness_target("codex", "/old", TargetState::Missing),

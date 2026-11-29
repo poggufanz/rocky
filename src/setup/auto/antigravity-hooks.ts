@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ANTIGRAVITY_HOOK_EVENTS, antigravityCliHookCommand, antigravityHookEdits, antigravityRepoHookConflict } from "../antigravity-hooks.js";
-import { validateDefaultParent } from "./detect.js";
+import { validateDefaultParent } from "../config-path.js";
 import type { AutoHookContext } from "./hook-adapters.js";
 import { createJsonHookAdapter } from "./json-hooks.js";
 import { hookBinPath } from "./state.js";

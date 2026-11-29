@@ -1,8 +1,8 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, posix, win32 } from "node:path";
 import * as hostPath from "node:path";
-import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
+import { isStrictlyUnder, realpath, type LocationRefusal } from "../config-path.js";
 import { resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveCodexHome } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot-cli.js";
@@ -30,8 +30,6 @@ export interface DetectedHarness {
   id: AutoHarnessId;
   via: "binary" | "config-only";
 }
-
-export type LocationRefusal = "not-canonical" | "outside-home" | "symlink" | "missing" | "no-harness-file";
 
 const WINDOWS_SUFFIXES = [".exe", ".com", ".cmd"] as const;
 
@@ -253,39 +251,6 @@ export function validateCodexConfigLocation(
     : value === resolveCodexHome(resolverInput(d))
       || CODEX_DIRECTORY_MARKERS.some((marker) => d.fileExists(join(value, marker)));
   return valid ? { ...checked, requireMarker } : { ok: false, reason: "no-harness-file" };
-}
-
-function realpath(value: string, resolve: (path: string) => string = realpathSync): string | undefined {
-  try {
-    return resolve(value);
-  } catch {
-    return undefined;
-  }
-}
-
-function isStrictlyUnder(child: string, parent: string, platform: NodeJS.Platform): boolean {
-  const api = platform === "win32" ? win32 : posix;
-  const relative = api.relative(parent, child);
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${api.sep}`) && !api.isAbsolute(relative);
-}
-
-/**
- * A default (non-env) target is created under a directory Rocky derives itself.
- * That parent must be a canonical absolute path, its own real path, and inside
- * the user's home; a missing parent stays for the caller's existence check.
- */
-export function validateDefaultParent(parent: string, d: DetectEnv): LocationRefusal | undefined {
-  const api = d.platform === "win32" ? win32 : posix;
-  if (!isCanonicalAbsoluteDirectory(parent, api)) return "not-canonical";
-  const real = realpath(parent);
-  if (real === undefined) return undefined;
-  if (canonicalPath(real, { platform: d.platform }) !== canonicalPath(parent, { platform: d.platform })) {
-    return "symlink";
-  }
-  const homeReal = realpath(d.home);
-  if (homeReal === undefined) return "outside-home";
-  const atHome = canonicalPath(real, { platform: d.platform }) === canonicalPath(homeReal, { platform: d.platform });
-  return atHome || isStrictlyUnder(real, homeReal, d.platform) ? undefined : "outside-home";
 }
 
 /**

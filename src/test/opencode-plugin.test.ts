@@ -87,6 +87,7 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   const sent: Array<{ command: string; argv: string[]; payload: Record<string, unknown> }> = [];
   let deskAvailable = false;
   let nodeThrows = false;
+  let finishPre: (() => void) | undefined;
   const original = childProcess.spawn;
   const previousHosts = process.env.ROCKY_LISTEN_HOSTS;
   t.after(() => {
@@ -104,8 +105,12 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
     const child = Object.assign(new EventEmitter(), {
       stdin: Object.assign(new EventEmitter(), {
         end(bytes: string) {
-          if (!unavailable) sent.push({ command, argv, payload: JSON.parse(bytes) });
-          queueMicrotask(() => child.emit(unavailable ? "error" : "spawn", new Error("ENOENT")));
+          const payload = JSON.parse(bytes);
+          if (!unavailable) sent.push({ command, argv, payload });
+          const finish = () => unavailable ? child.emit("error", new Error("ENOENT")) : child.emit("close", 0);
+          if (command === desk && payload.eventName === "PreToolUse" && payload.toolUseId === "call_2") {
+            finishPre = finish;
+          } else queueMicrotask(finish);
         },
       }),
       unref() {},
@@ -139,6 +144,19 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   assert.doesNotMatch(JSON.stringify(sent), /secret/);
 
   sent.length = 0;
+  const v1Event = (type: string) => v1.event({ event: { type, properties: { sessionID: shell.sessionID } } });
+  await v1["chat.message"](shell);
+  await v1Event("session.error");
+  await v1Event("session.idle");
+  await v1["chat.message"](shell);
+  await v1Event("session.idle");
+  await setImmediate();
+  assert.deepEqual(sent.map(({ payload }) => payload.eventName), ["UserPromptSubmit", "StopFailure", "UserPromptSubmit", "Stop"]);
+  assert.equal(sent[1].payload.turnId, sent[0].payload.turnId);
+  assert.equal(sent[3].payload.turnId, sent[2].payload.turnId);
+  assert.notEqual(sent[0].payload.turnId, sent[2].payload.turnId);
+
+  sent.length = 0;
   deskAvailable = true;
   const hooks = new Map<string, (event: unknown) => void>();
   let subscription: AbortSignal | undefined;
@@ -161,6 +179,7 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   const edit = { sessionID: "ses_V2", tool: "edit", id: "call_2", messageID: "msg_2", input: { path: "a.ts", args: "secret" } };
   hooks.get("execute.before")?.(edit);
   hooks.get("execute.after")?.({ ...edit, status: "completed", result: { output: "secret" } });
+  hooks.get("execute.before")?.({ ...edit, sessionID: "ses_other", id: "call_other" });
   hooks.get("execute.after")?.({
     tool: "shell", id: "call_3", sessionID: "ses_V2", messageID: "msg_2", input: { command: "exit 7" },
     status: "completed", result: {
@@ -169,8 +188,13 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
     },
   });
   await setImmediate();
+  assert.ok(finishPre, "the first Desk child is running");
+  assert.ok(sent.some(({ payload }) => payload.sessionId === "ses_other"), "an unrelated session can deliver");
+  assert.deepEqual(sent.filter(({ payload }) => payload.toolUseId === "call_2").map(({ payload }) => payload.eventName), ["PreToolUse"]);
+  finishPre();
   await setImmediate();
-  const deskEvents = sent.filter(({ command }) => command === desk);
+  await setImmediate();
+  const deskEvents = sent.filter(({ command, payload }) => command === desk && payload.sessionId === "ses_V2");
   assert.deepEqual(deskEvents.map(({ payload }) => payload.eventName).sort(),
     ["PostToolUse", "PostToolUseFailure", "PreToolUse", "SessionEnd", "SessionStart", "StopFailure", "UserPromptSubmit"]);
   assert.ok(deskEvents.every(({ argv, payload }) =>
@@ -181,7 +205,7 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
     "session.created", "session.execution.started", "session.execution.succeeded",
     "session.execution.failed", "session.execution.interrupted", "session.deleted",
   ]);
-  assert.equal(sent.filter(({ argv }) => argv.includes("listen-event")).length, deskEvents.length);
+  assert.equal(sent.filter(({ argv, payload }) => argv.includes("listen-event") && payload.sessionId === "ses_V2").length, deskEvents.length);
   assert.doesNotMatch(JSON.stringify(sent), /secret/);
   const decoder = await loadHarnessDecoder("opencode");
   const failure = deskEvents.find(({ payload }) => payload.eventName === "PostToolUseFailure")?.payload;
@@ -259,16 +283,17 @@ test("the OpenCode CLI lane records only witnessed shell outcomes under the Open
     sessionId: "ses_opencode", toolName: "shell", toolUseId: "call_1", cwd: home,
     command: "rocky-opencode-test", exitCode: 3, errorHead: "Error: synthetic command failure",
   };
-  const send = (eventName: string) => {
+  const send = (eventName: string, command = payload.command) => {
     const result = spawnSync(process.execPath, [entry, "hook", "agent-event", "opencode"], {
       cwd: home, env: { ...process.env, ROCKY_HOME: home, ROCKY_LISTEN_HOSTS: "" },
-      input: JSON.stringify({ ...payload, eventName }), encoding: "utf8",
+      input: JSON.stringify({ ...payload, command, eventName }), encoding: "utf8",
     });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, "");
   };
   const memory = join(home, "memory.jsonl");
   send("PreToolUse");
+  send("PostToolUseFailure", 'rocky run "npm test"');
   assert.equal(existsSync(memory), false);
   send("PostToolUseFailure");
   const [failure] = readFileSync(memory, "utf8").trim().split("\n").map((line) => JSON.parse(line));

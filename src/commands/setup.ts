@@ -34,6 +34,7 @@ import { defaultAutoContext, deskHookBinFor, runAutoSetup } from "../setup/auto/
 import { consentApproved } from "../setup/auto/state.js";
 import { opencodePluginPath } from "../setup/harness-opencode.js";
 import { isPluginHarness } from "../harnesses/plugin-harness.js";
+import { getHarnessDefinition } from "../setup/harness-registry.js";
 import { piPluginPath, piPlugins } from "../setup/pi-plugin.js";
 import { createOpencodePluginAdapter } from "../setup/opencode-plugin.js";
 import { createPlatformServices, type PlatformServices } from "../setup/platform.js";
@@ -329,12 +330,12 @@ function consentQuestion(
   mode: Exclude<SetupMode, "check">,
   mcpWork: boolean,
   legacyHosts: readonly LegacyVoiceSkillTarget["host"][],
-  pluginWork: boolean,
+  pluginLabels: readonly string[],
 ): string {
-  if (pluginWork) {
+  if (pluginLabels.length > 0) {
     const targets = [
       ...(mcpWork ? ["Rocky MCP registrations"] : []),
-      "the Rocky OpenCode plugin",
+      ...pluginLabels,
       ...(legacyHosts.length > 0 ? [`the legacy voice skill (${legacyHosts.join(", ")})`] : []),
     ];
     return `${mode === "configure" ? "Configure" : "Remove"} ${targets.join(" and ")} now?`;
@@ -379,11 +380,14 @@ async function consentResults(
   const available = [...inspections].filter(([, inspection]) =>
     inspection.state !== "blocked" && inspection.state !== "unreadable");
   const mcpWork = available.some(([adapter]) => adapter.kind !== "agent-hooks");
-  const pluginWork = available.some(([adapter]) => adapter.kind === "agent-hooks");
-  if (!mcpWork && !pluginWork && legacyHosts.length === 0) {
+  const pluginLabels = available.flatMap(([adapter]) =>
+    adapter.kind === "agent-hooks" && isPluginHarness(adapter.id)
+      ? [`the Rocky ${getHarnessDefinition(adapter.id).label} ${adapter.id === "opencode" ? "plugin" : "extension"}`]
+      : []);
+  if (!mcpWork && pluginLabels.length === 0 && legacyHosts.length === 0) {
     return { results: orderedResults(), inspectionFailures, declined: false };
   }
-  const allowed = await confirmation.confirm(consentQuestion(mode, mcpWork, legacyHosts, pluginWork));
+  const allowed = await confirmation.confirm(consentQuestion(mode, mcpWork, legacyHosts, pluginLabels));
   if (allowed) return { inspectionFailures, declined: false };
   const instruction = mode === "configure" ? "rocky setup --yes" : "rocky setup --remove --yes";
   const results = orderedResults();

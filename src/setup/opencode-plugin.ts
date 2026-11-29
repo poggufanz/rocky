@@ -14,7 +14,8 @@ export function renderOpencodePlugin(ctx: Pick<AutoHookContext, "paths" | "rocky
 
 export const {
   manage: manageOpencodePlugin,
-  removeAll: removeOpencodePlugins,
+  apply: applyOpencodePlugin,
+  remove: removeOpencodePlugins,
   createAdapter: createOpencodePluginAdapter,
 } = createManagedPlugin({
   id: "opencode", label: "OpenCode", fileName: NAME, directoryName: "plugins",

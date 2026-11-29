@@ -130,7 +130,7 @@ export function createJsonMcpAdapter(
   deps: { runner: ProcessRunner; platform: PlatformServices },
   config: JsonMcpAdapterConfig,
 ): SetupClientAdapter {
-  const { id: client, label, target, containerKey, fromEntry } = config;
+  const { id: client, label, containerKey, fromEntry } = config;
   const ownership = { mode: "exact" } as const;
   const missing = config.missingDetail ?? `${label} CLI is not installed`;
   const conflict = `${label} already has a different rocky registration`;
@@ -200,6 +200,7 @@ export function createJsonMcpAdapter(
     id: client,
     async inspect(registration, mode) {
       if (!await findHost(mode ?? "check")) return { state: "blocked", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { state: "unreadable", detail: target.inspectDetail };
       return mode === "configure" ? inspectConfig(target, readJsoncObject(target), registration)
         : inspectTargets(target, registration);
@@ -207,6 +208,7 @@ export function createJsonMcpAdapter(
     async configure(registration, replace) {
       const exe = await findHost("configure");
       if (!exe) return { client, status: "skipped", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
       const prior = readJsoncObject(target);
       const inspection = inspectConfig(target, prior, registration);
@@ -238,6 +240,7 @@ export function createJsonMcpAdapter(
     },
     async remove(registration) {
       if (!await findHost("remove")) return { client, status: "skipped", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { client, status: "failed", detail: target.mutationDetail };
       const results = [target, ...(config.alternateTargets ?? [])].map((path) => removeAt(path, registration));
       return results.find(({ status }) => status === "failed") ?? results.find(({ status }) => status === "removed")
@@ -245,6 +248,7 @@ export function createJsonMcpAdapter(
     },
     async check(registration) {
       if (!await findHost("check")) return { client, status: "skipped", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
       const inspection = inspectTargets(target, registration);
       if (inspection.state === "identical") return { client, status: "healthy", healthRegistration: registration };

@@ -446,6 +446,10 @@ fn parse_flat_family(
 struct PluginFields<'a> {
     event_name: Option<String>,
     session_id: Option<String>,
+    #[serde(rename = "hook_event_name")]
+    legacy_event_name: Option<String>,
+    #[serde(rename = "session_id")]
+    legacy_session_id: Option<String>,
     turn_id: Option<String>,
     cwd: Option<String>,
     tool_name: Option<String>,
@@ -459,7 +463,10 @@ struct PluginFields<'a> {
 
 fn parse_plugin_normalized(bytes: &[u8], capture: Capture) -> Result<HookEvent, DropReason> {
     let plugin: PluginFields<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
-    let name = plugin.event_name.ok_or(DropReason::Parse)?;
+    let name = plugin
+        .event_name
+        .or(plugin.legacy_event_name)
+        .ok_or(DropReason::Parse)?;
     if !matches!(
         name.as_str(),
         "PreToolUse"
@@ -493,7 +500,10 @@ fn parse_plugin_normalized(bytes: &[u8], capture: Capture) -> Result<HookEvent, 
     };
     let raw = Raw {
         hook_event_name: Some(name),
-        session_id: plugin.session_id.filter(|id| !id.is_empty()),
+        session_id: plugin
+            .session_id
+            .or(plugin.legacy_session_id)
+            .filter(|id| !id.is_empty()),
         turn_id: plugin.turn_id,
         cwd: plugin.cwd,
         tool_name: tool,
@@ -859,6 +869,23 @@ mod tests {
 
     fn parse(harness: &str, json: Value, capture: Capture) -> super::HookEvent {
         parse_hook_payload_for(harness, &serde_json::to_vec(&json).unwrap(), capture).unwrap()
+    }
+
+    #[test]
+    fn plugin_harnesses_accept_wrap_and_plugin_lifecycle_payloads() {
+        for harness in ["opencode", "pi", "omp"] {
+            for name in ["SessionStart", "Stop"] {
+                for payload in [
+                    json!({"hook_event_name": name, "session_id": "wrap_session"}),
+                    json!({"eventName": name, "sessionId": "wrap_session"}),
+                    json!({"eventName": name, "sessionId": "wrap_session", "hook_event_name": name, "session_id": "wrap_session"}),
+                ] {
+                    let event = parse(harness, payload, ALL_CAPTURE);
+                    assert_eq!(event.hook_event_name, name);
+                    assert_eq!(event.session_id, "wrap_session");
+                }
+            }
+        }
     }
 
     #[test]

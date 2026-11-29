@@ -2,7 +2,7 @@ import { isSafeSessionId } from "../../core/agent-session.js";
 import { asFields, textField } from "./field-extract.js";
 import { createJsonHookDecoder, type JsonHookDecoderOptions } from "./json-hook-decoder.js";
 import type { PluginHarnessId } from "../plugin-harness.js";
-import { exitCodeField } from "./tool-outcome.js";
+import { exitCodeField, withShellSkip } from "./tool-outcome.js";
 import type { HarnessDecoder } from "../types.js";
 
 const events = new Set([
@@ -21,7 +21,7 @@ export function createManagedPluginDecoder(id: PluginHarnessId): HarnessDecoder 
     readOutcome(record, event, shellTool) {
       if (!shellTool) return undefined;
       const exitCode = exitCodeField(record);
-      return {
+      return withShellSkip({
         command: textField(record, 4096, "command"),
         cwd: textField(record, 4096, "cwd"),
         toolUseId: textField(record, 256, "toolUseId"),
@@ -30,7 +30,7 @@ export function createManagedPluginDecoder(id: PluginHarnessId): HarnessDecoder 
         exitCode,
         exitCodeSource: exitCode === undefined ? "unknown" : "structured",
         edits: [],
-      };
+      });
     },
   });
 

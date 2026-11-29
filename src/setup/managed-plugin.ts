@@ -5,9 +5,10 @@ import {
   inspectManagedPluginFile, readPluginReceipt, removeManagedPluginFile, writeManagedPluginFile,
 } from "../harnesses/shared/plugin-file-store.js";
 import { canonicalPath } from "../core/memory-read.js";
-import { validateDefaultParent, type DetectEnv } from "./auto/detect.js";
+import type { DetectEnv } from "./auto/detect.js";
+import { validateDefaultParent } from "./config-path.js";
 import { atomicWriteJson, AtomicJsonWriteError } from "./json-config.js";
-import type { AutoHookContext } from "./auto/hook-adapters.js";
+import type { AutoHookContext, HookApplyState, HookRemovalState } from "./auto/hook-adapters.js";
 import type { AutoTargetReport } from "./auto/types.js";
 import type { InspectionResult, SetupClientAdapter } from "./clients.js";
 import type { PluginHarnessId } from "../harnesses/plugin-harness.js";
@@ -122,14 +123,15 @@ export function createManagedPlugin(plugin: ManagedPlugin) {
       const owned = receipt?.digest;
       const current = inspectManagedPluginFile(path);
       if (current.status === "changed" || (current.status === "present" && current.digest !== owned)) {
+        if (action === "remove" && receipt) return report("error", `${label} plugin was edited and needs manual removal`);
         return report("foreign", `${label} plugin was edited or is unmanaged`);
       }
       if (action === "remove") {
         if (receipt !== undefined) {
           const removed = removeManagedPluginFile(path, receipt.digest);
-          if (removed.status === "changed") return report("refused", removed.recoveryPath ?? `${label} plugin changed during removal`);
+          if (removed.status === "changed") return report("error", removed.recoveryPath ?? `${label} plugin changed during removal`);
           const cleared = removeManagedPluginFile(receiptFile, receipt.receiptDigest);
-          if (cleared.status === "changed") return report("refused", cleared.recoveryPath ?? "Plugin ownership changed during removal");
+          if (cleared.status === "changed") return report("error", cleared.recoveryPath ?? "Plugin ownership changed during removal");
           return report(removed.status === "removed" ? "written" : "ok");
         }
         return report("ok");
@@ -201,5 +203,20 @@ export function createManagedPlugin(plugin: ManagedPlugin) {
     };
   }
 
-  return { manage, removeAll, createAdapter };
+  function apply(ctx: AutoHookContext, run: HookApplyState, path?: string): void {
+    const result = manage(ctx, "apply", path);
+    run.reports.push(result);
+    if (result.state === "written" || result.state === "ok") {
+      run.candidates.push({ path: result.path, snippets: ["// Managed by Rocky setup."] });
+    }
+  }
+
+  function remove(ctx: AutoHookContext, run: HookRemovalState): void {
+    for (const result of removeAll(ctx)) {
+      run.reports.push(result);
+      if (result.state === "written" || result.state === "ok") run.touched.add(result.path);
+    }
+  }
+
+  return { manage, apply, remove, createAdapter };
 }

@@ -10,6 +10,7 @@ import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { hostEventsPath } from "../listening/store-paths.js";
+import { piAgentDir } from "../setup/harness-pi.js";
 import { renderPiPlugin } from "../setup/pi-plugin.js";
 
 const entry = fileURLToPath(new URL("../index.js", import.meta.url));
@@ -20,6 +21,35 @@ function isolated(t: TestContext): string {
   t.after(() => rmSync(home, { recursive: true, force: true }));
   return home;
 }
+
+test("OMP resolves PI_CONFIG_DIR under home and honors direct agent and OMP root overrides", (t) => {
+  const home = isolated(t);
+  const env: NodeJS.ProcessEnv = { PI_CONFIG_DIR: ".custom" };
+  assert.equal(piAgentDir("omp", { env, home }), join(home, ".custom", "agent"));
+  env.PI_CODING_AGENT_DIR = join(home, "agent-override");
+  assert.equal(piAgentDir("omp", { env, home }), env.PI_CODING_AGENT_DIR);
+  env.OMP_HOME = join(home, "omp-override");
+  assert.equal(piAgentDir("omp", { env, home }), join(env.OMP_HOME, "agent"));
+});
+
+test("explicit Pi MCP setup refuses a PI_AGENT_DIR outside home", (t) => {
+  const root = isolated(t);
+  const home = join(root, "home");
+  const agent = join(root, "external");
+  mkdirSync(home);
+  mkdirSync(agent);
+  writeFileSync(join(agent, "settings.json"), '{"packages":["npm:pi-mcp-adapter"]}');
+  const mcp = join(agent, "mcp.json");
+  const original = '{"mcpServers":{"other":{"command":"other"}}}';
+  writeFileSync(mcp, original);
+  const result = spawnSync(process.execPath, [entry, "setup", "--harness", "pi", "--mcp", "--yes"], {
+    cwd: home, encoding: "utf8", timeout: 20_000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, ROCKY_HOME: join(home, ".rocky"), PI_AGENT_DIR: agent },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /Pi MCP config path refused.*outside-home/u);
+  assert.equal(readFileSync(mcp, "utf8"), original);
+});
 
 for (const id of ids) {
   test("explicit " + id + " setup checks, updates, and protects the extension", (t) => {
@@ -69,7 +99,10 @@ for (const id of ids) {
     writeFileSync(target, edited);
     assert.match(run("--check").stderr, /edited or is unmanaged/u);
     assert.match(run("--yes").stderr, /edited or is unmanaged/u);
-    assert.match(run("--remove", "--yes").stderr, /edited or is unmanaged/u);
+    const removal = run("--remove", "--yes");
+    assert.equal(removal.status, 1);
+    assert.match(removal.stderr, /edited and needs manual removal/u);
+    assert.ok(removal.stderr.includes(target));
     assert.equal(readFileSync(target, "utf8"), edited);
     writeFileSync(target, updated);
     checked("--remove", "--yes");
@@ -103,6 +136,10 @@ for (const id of ids) {
     const memory = join(home, "memory.jsonl");
     assert.equal(existsSync(memory), false);
     call("agent-event", {
+      ...payload, eventName: "PostToolUseFailure", command: 'rocky run "npm test"', exitCode: 7,
+    }, id);
+    assert.equal(existsSync(memory), false);
+    call("agent-event", {
       ...payload, eventName: "PostToolUseFailure", toolUseId: "bash_1", exitCode: 7, errorHead: "Error: test failed",
     }, id);
     const logged = readFileSync(listening, "utf8");
@@ -131,6 +168,7 @@ test("the shared extension asynchronously forwards lifecycle and tool events to 
   process.env.ROCKY_LISTEN_HOSTS = "pi";
   const sent: Array<{ argv: string[]; data: Record<string, unknown> }> = [];
   let deskAvailable = true;
+  let finishPre: (() => void) | undefined;
   childProcess.spawn = ((command: string, argv: string[], options: childProcess.SpawnOptions) => {
     assert.equal(options.shell, undefined);
     assert.equal(options.env?.ROCKY_HOME, home);
@@ -138,8 +176,12 @@ test("the shared extension asynchronously forwards lifecycle and tool events to 
     const child = Object.assign(new EventEmitter(), {
       stdin: Object.assign(new EventEmitter(), {
         end(bytes: string) {
-          if (!unavailable) sent.push({ argv, data: JSON.parse(bytes) });
-          queueMicrotask(() => child.emit(unavailable ? "error" : "close", unavailable ? new Error("ENOENT") : 0));
+          const data = JSON.parse(bytes);
+          if (!unavailable) sent.push({ argv, data });
+          const finish = () => unavailable ? child.emit("error", new Error("ENOENT")) : child.emit("close", 0);
+          if (!unavailable && data.eventName === "PreToolUse" && data.toolUseId === "edit_1") {
+            finishPre = finish;
+          } else queueMicrotask(finish);
         },
       }),
     });
@@ -163,14 +205,22 @@ test("the shared extension asynchronously forwards lifecycle and tool events to 
     send("turn_start", { prompt: "PRIVATE_PROMPT" });
     send("tool_call", edit);
     send("tool_result", { ...edit, isError: false });
+    hooks.get("session_start")?.({}, { ...ctx, sessionManager: { getSessionId: () => "ses_other" } });
     send("tool_call", bash);
     send("tool_result", { ...bash, isError: true, details: { exitCode: 8 }, content: [{ type: "text", text: "Error: failed" }] });
     send("turn_end", { message: { stopReason: "error", content: "PRIVATE_MODEL" } });
-    const shutdown = hooks.get("session_shutdown")?.({}, ctx);
     assert.equal(sent.length, 0, "extension returns before spawning");
+    await setImmediate();
+    assert.ok(finishPre, "the first child is running");
+    assert.ok(sent.some(({ data }) => data.sessionId === "ses_other"), "an unrelated session can deliver");
+    assert.deepEqual(sent.filter(({ data }) => data.toolUseId === "edit_1").map(({ data }) => data.eventName), ["PreToolUse"]);
+    finishPre();
+    finishPre = undefined;
+    const shutdown = hooks.get("session_shutdown")?.({}, ctx);
     await shutdown;
     await setImmediate();
-    const captured = sent.filter(({ argv }) => argv[1] === id || argv[2] === "agent-event").map(({ data }) => data);
+    const captured = sent.filter(({ argv, data }) => data.sessionId === "ses_1"
+      && (argv[1] === id || argv[2] === "agent-event")).map(({ data }) => data);
     assert.deepEqual(captured.map(({ eventName }) => eventName), [
       "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreToolUse", "PostToolUseFailure", "StopFailure", "SessionEnd",
     ]);
@@ -181,7 +231,7 @@ test("the shared extension asynchronously forwards lifecycle and tool events to 
     assert.equal(captured[5].cwd, join(home, "subdir"));
     assert.equal(captured[5].exitCode, 8);
     assert.doesNotMatch(JSON.stringify(sent), /PRIVATE_/u);
-    const listening = sent.filter(({ argv }) => argv[2] === "listen-event");
+    const listening = sent.filter(({ argv, data }) => argv[2] === "listen-event" && data.sessionId === "ses_1");
     assert.equal(listening.length, id === "pi" ? captured.length : 0);
     assert.doesNotMatch(JSON.stringify(listening), /command|filePath|errorHead|cwd/u);
     sent.length = 0;

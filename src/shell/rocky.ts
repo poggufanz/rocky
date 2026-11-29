@@ -54,8 +54,7 @@ function launch(rocky: Config, command: string, args: string[], data: object): P
         env: { ...process.env, ROCKY_HOME: rocky.home },
       });
       const timer = setTimeout(() => {
-        child.kill();
-        done(false);
+        child.kill("SIGKILL");
       }, 4_000);
       child.once("error", () => {
         clearTimeout(timer);
@@ -76,11 +75,11 @@ function launch(rocky: Config, command: string, args: string[], data: object): P
 export default function rockyExtension(api: ExtensionAPI): void {
   if (!config) return;
   const rocky: Config = config;
-  let queue = Promise.resolve();
+  const queues = new Map<string, Promise<void>>();
   let pending = 0;
-  let turn: { sessionId: string; id: string } | undefined;
+  const turns = new Map<string, string>();
 
-  function observe(name: NativeEventName, event: NativeEvent, ctx: ExtensionContext): void {
+  function observe(name: NativeEventName, event: NativeEvent, ctx: ExtensionContext): Promise<void> | undefined {
     const sessionId = ctx.sessionManager.getSessionId();
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(sessionId)) return;
     let cwd = text(ctx.cwd, 4096);
@@ -95,14 +94,14 @@ export default function rockyExtension(api: ExtensionAPI): void {
     switch (name) {
       case "session_start":
         eventName = "SessionStart";
-        turn = undefined;
+        turns.delete(sessionId);
         break;
       case "session_shutdown":
         eventName = "SessionEnd";
         break;
       case "turn_start":
         eventName = "UserPromptSubmit";
-        turn = { sessionId, id: randomUUID() };
+        turns.set(sessionId, randomUUID());
         break;
       case "turn_end":
         eventName = event.outcome === "failed" || event.outcome === "aborted"
@@ -150,15 +149,15 @@ export default function rockyExtension(api: ExtensionAPI): void {
       }
     }
 
-    const turnId = turn?.sessionId === sessionId ? turn.id : undefined;
-    if (name === "turn_end" || name === "session_shutdown") turn = undefined;
-    if (pending >= 64) return;
+    const turnId = turns.get(sessionId);
+    if (name === "turn_end" || name === "session_shutdown") turns.delete(sessionId);
+    if (pending >= 64) return queues.get(sessionId);
     const nativeId = toolUseId ? [eventName, toolUseId].join(":") : turnId && [eventName, turnId].join(":");
     const listening = { eventName, sessionId, toolName, nativeId, ts: Date.now() };
     const data = { ...listening, turnId, toolUseId, cwd, filePath, command, exitCode, errorHead };
     pending++;
     // Keep lifecycle and tool writes ordered without delaying an extension hook.
-    queue = queue.then(async () => {
+    const tail = (queues.get(sessionId) ?? Promise.resolve()).then(async () => {
       const cli = (action: string, payload: object) => launch(rocky, rocky.node,
         [rocky.entry, "hook", action, rocky.id], payload);
       // The snake-case fields also let a previously installed Desk hook read the event.
@@ -171,17 +170,22 @@ export default function rockyExtension(api: ExtensionAPI): void {
         await cli("agent-event", data);
       } else if (process.env.ROCKY_LISTEN_HOSTS?.split(",").some((id) => id.trim() === rocky.id)) {
         // Listening also checks its own consent at ingress.
-        void cli("listen-event", listening);
+        await cli("listen-event", listening);
       }
-    }).catch(() => {}).finally(() => { pending--; });
+    }).catch(() => {}).finally(() => {
+      pending--;
+      if (queues.get(sessionId) === tail) queues.delete(sessionId);
+    });
+    queues.set(sessionId, tail);
+    return tail;
   }
 
   for (const name of ["tool_call", "tool_result", "turn_start", "turn_end", "session_start", "session_shutdown"] as const) {
     try {
       api.on(name, (event, ctx) => {
         try {
-          observe(name, event, ctx);
-          if (name === "session_shutdown") return Promise.race([queue, delay(750, undefined, { ref: false })]);
+          const delivery = observe(name, event, ctx);
+          if (name === "session_shutdown" && delivery) return Promise.race([delivery, delay(750, undefined, { ref: false })]);
         } catch {
           // Capture must never change a host action or tool result.
         }

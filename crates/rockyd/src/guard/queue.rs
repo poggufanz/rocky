@@ -160,7 +160,24 @@ impl Guard {
                 setup_ack(id, Ok(()), 0, result.notes)
             }
             SetupAction::HarnessOff { harness } => {
-                let outcome = removal_outcome(&result.targets);
+                let outcome = removal_outcome(&result.targets).map_err(|summary| {
+                    let plugin_paths = result
+                        .targets
+                        .iter()
+                        .filter(|target| {
+                            target.harness == *harness
+                                && matches!(harness.as_str(), "opencode" | "pi" | "omp")
+                                && matches!(target.kind.as_str(), "agent-hooks" | "desk-hooks")
+                                && incomplete_removal(target)
+                        })
+                        .map(|target| target.path.as_str())
+                        .collect::<Vec<_>>();
+                    if plugin_paths.is_empty() {
+                        summary
+                    } else {
+                        format!("{summary} Review {}.", plugin_paths.join(", "))
+                    }
+                });
                 self.targets.retain(|t| t.harness != *harness);
                 self.targets
                     .extend(result.targets.into_iter().filter(incomplete_removal));
