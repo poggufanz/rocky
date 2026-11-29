@@ -17,6 +17,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { addHookBlockBytes, removeHookBlockBytes } from "../core/hook-block.js";
 import { PACKAGE_NAME } from "../core/package-info.js";
 import { COPILOT_HOOK_EVENTS } from "../harnesses/decoders/copilot-cli.js";
 import { hostEventsPath } from "../listening/store-paths.js";
@@ -133,6 +134,43 @@ test("registered hook adapters plan and apply in detection order, and remove eve
   assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), {});
   assert.deepEqual(JSON.parse(readFileSync(hooks, "utf8")), {});
   assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
+test("removeAll isolates a corrupt OpenCode receipt and continues MCP and shell cleanup", async (t) => {
+  const { ctx, home, record } = hookFixture(t);
+  const config = join(home, ".config", "opencode");
+  mkdirSync(config, { recursive: true });
+  record.harness_on = ["opencode"];
+  const plugin = opencodePluginPath(ctx.detect);
+  await applyAll(ctx, record);
+  const originalPlugin = readFileSync(plugin);
+  const receipts = join(ctx.rockyHome, "setup", "plugins", "opencode");
+  const [receipt] = readdirSync(receipts);
+  const receiptFile = join(receipts, receipt);
+  writeFileSync(receiptFile, "{corrupt");
+
+  const mcp = join(home, ".claude.json");
+  assert.ok(JSON.parse(readFileSync(mcp, "utf8")).mcpServers.rocky);
+  const bashrc = ctx.shell.bashrcPath();
+  const originalShell = Buffer.from("export USER_SETTING=1\n\n");
+  const installedShell = addHookBlockBytes(originalShell);
+  assert.notDeepEqual(installedShell, originalShell);
+  writeFileSync(bashrc, installedShell);
+  ctx.shell.uninstall = () => {
+    writeFileSync(bashrc, removeHookBlockBytes(readFileSync(bashrc)));
+    return 0;
+  };
+
+  // The unreadable receipt belongs to a previous plugin location.
+  ctx.detect.env = { OPENCODE_CONFIG_DIR: join(home, "new-opencode-config") };
+  const reports = await removeAll(ctx, record);
+  assert.ok(reports.some(({ harness, path, state, detail }) =>
+    harness === "opencode" && path === receiptFile && state === "error" && detail?.includes("ownership")));
+  assert.deepEqual(readFileSync(plugin), originalPlugin);
+  assert.equal(readFileSync(receiptFile, "utf8"), "{corrupt");
+  assert.equal(JSON.parse(readFileSync(mcp, "utf8")).mcpServers.rocky, undefined);
+  assert.ok(reports.some(({ kind, state }) => kind === "shell-hook" && state === "missing"));
+  assert.deepEqual(readFileSync(bashrc), removeHookBlockBytes(installedShell));
 });
 
 for (const disabled of ["claude-code", "codex"] as const) {

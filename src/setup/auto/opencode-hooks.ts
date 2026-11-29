@@ -1,4 +1,4 @@
-import { manageOpencodePlugin, opencodePluginRemovalPaths } from "../opencode-plugin.js";
+import { manageOpencodePlugin, removeOpencodePlugins } from "../opencode-plugin.js";
 import type { AutoHookAdapter } from "./hook-adapters.js";
 
 export const opencodeHookAdapter: AutoHookAdapter = {
@@ -17,9 +17,7 @@ export const opencodeHookAdapter: AutoHookAdapter = {
   },
   prepareRemoval(ctx, _locations, run) {
     return () => {
-      for (const path of opencodePluginRemovalPaths(ctx)) {
-        run.reports.push(manageOpencodePlugin(ctx, "remove", path));
-      }
+      run.reports.push(...removeOpencodePlugins(ctx));
     };
   },
 };

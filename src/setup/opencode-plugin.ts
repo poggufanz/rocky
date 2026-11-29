@@ -14,6 +14,7 @@ import { opencodePluginPath } from "./harness-opencode.js";
 
 const NAME = "rocky-opencode.js";
 const TEMPLATE = new URL(`../shell/${NAME}`, import.meta.url);
+const UNREADABLE_RECEIPT = "OpenCode plugin ownership record is unreadable";
 
 export function renderOpencodePlugin(ctx: Pick<AutoHookContext, "paths" | "rockyHome">): string {
   const { nodePath: node, entryPath: entry, deskHookBin: desk } = ctx.paths;
@@ -45,28 +46,47 @@ function readReceipt(path: string): { path: string; digest: string; receiptDiges
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
   }
-  throw new Error("OpenCode plugin ownership record is unreadable");
+  throw new Error(UNREADABLE_RECEIPT);
 }
 
-export function opencodePluginRemovalPaths(ctx: AutoHookContext): string[] {
+function pluginReport(
+  ctx: AutoHookContext,
+  path: string,
+  state: AutoTargetReport["state"],
+  detail?: string,
+): AutoTargetReport {
+  return {
+    harness: "opencode", kind: ctx.paths.deskHookBin ? "desk-hooks" : "agent-hooks", path, state, detail,
+  };
+}
+
+export function removeOpencodePlugins(ctx: AutoHookContext): AutoTargetReport[] {
   const current = opencodePluginPath(ctx.detect);
+  const currentReceipt = receiptPath(ctx, current);
   const paths = new Map([[pathKey(ctx, current), current]]);
   const dir = receiptsDir(ctx.rockyHome);
+  const errors: AutoTargetReport[] = [];
   let files: string[];
   try {
     files = readdirSync(dir);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [current];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [manageOpencodePlugin(ctx, "remove", current)];
+    return [pluginReport(ctx, dir, "error", "Cannot list OpenCode plugin ownership records")];
   }
   for (const file of files) {
     if (!/^[a-f0-9]{64}\.json$/u.test(file)) continue;
-    const receipt = readReceipt(join(dir, file));
-    if (receipt && receiptPath(ctx, receipt.path) === join(dir, file)) {
+    const receiptFile = join(dir, file);
+    if (receiptFile === currentReceipt) continue;
+    try {
+      const receipt = readReceipt(receiptFile);
+      if (!receipt) continue;
+      if (receiptPath(ctx, receipt.path) !== receiptFile) throw new Error(UNREADABLE_RECEIPT);
       paths.set(pathKey(ctx, receipt.path), receipt.path);
+    } catch {
+      errors.push(pluginReport(ctx, receiptFile, "error", UNREADABLE_RECEIPT));
     }
   }
-  return [...paths.values()];
+  return [...paths.values()].map((path) => manageOpencodePlugin(ctx, "remove", path)).concat(errors);
 }
 
 function validateParent(path: string, detect: DetectEnv): string | undefined {
@@ -85,15 +105,13 @@ export function manageOpencodePlugin(
   action: "inspect" | "apply" | "remove",
   path = opencodePluginPath(ctx.detect),
 ): AutoTargetReport {
-  const report = (state: AutoTargetReport["state"], detail?: string): AutoTargetReport => ({
-    harness: "opencode", kind: ctx.paths.deskHookBin ? "desk-hooks" : "agent-hooks", path, state, detail,
-  });
+  const report = (state: AutoTargetReport["state"], detail?: string) => pluginReport(ctx, path, state, detail);
   try {
     const refusal = validateParent(path, ctx.detect);
     if (refusal !== undefined) return report("refused", refusal);
     const receiptFile = receiptPath(ctx, path);
-    const recorded = readReceipt(receiptFile);
-    const receipt = recorded && pathKey(ctx, recorded.path) === pathKey(ctx, path) ? recorded : undefined;
+    const receipt = readReceipt(receiptFile);
+    if (receipt && pathKey(ctx, receipt.path) !== pathKey(ctx, path)) return report("error", UNREADABLE_RECEIPT);
     const owned = receipt?.digest;
     const current = inspectManagedPluginFile(path);
     if (current.status === "changed" || (current.status === "present" && current.digest !== owned)) {
@@ -168,7 +186,7 @@ export function createOpencodePluginAdapter(ctx: AutoHookContext, detected: bool
       return { client: id, status, detail: result.detail };
     },
     async remove() {
-      const results = opencodePluginRemovalPaths(ctx).map((path) => manageOpencodePlugin(ctx, "remove", path));
+      const results = removeOpencodePlugins(ctx);
       const failures = results.filter(({ state }) => state !== "ok" && state !== "written");
       const status = failures.length > 0 ? "failed"
         : results.some(({ state }) => state === "written") ? "removed" : "not-configured";

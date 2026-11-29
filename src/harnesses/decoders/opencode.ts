@@ -9,7 +9,7 @@ const events = new Set([
 ]);
 const decoder = createPluginEventDecoder({
   id: "opencode",
-  shellTools: ["bash", "powershell"],
+  shellTools: ["bash", "powershell", "shell"],
   readOutcome(record, event, shellTool) {
     if (!shellTool) return undefined;
     const exitCode = exitCodeField(record);

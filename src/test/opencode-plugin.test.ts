@@ -81,9 +81,15 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   }) as unknown as typeof childProcess.spawn;
   syncBuiltinESMExports();
 
-  const plugin = (await import(pathToFileURL(pluginPath).href)).default;
-  assert.equal(plugin.id, "rocky.opencode");
-  const v1 = await plugin.server({ directory });
+  const pluginUrl = pathToFileURL(pluginPath);
+  const v1Module = await import(pluginUrl.href);
+  const legacyHooks = [];
+  for (const [, initialize] of Object.entries(v1Module)) {
+    assert.ok(typeof initialize === "function");
+    legacyHooks.push(await initialize({ directory }));
+  }
+  assert.equal(legacyHooks.length, 1);
+  const [v1] = legacyHooks;
   const shell = { sessionID: "ses_V1", tool: "bash", callID: "call_1", args: { command: "pwd", prompt: "secret" } };
   await v1["tool.execute.before"](shell, { args: shell.args });
   assert.equal(sent.length, 0, "hook returns before spawning Rocky");
@@ -103,38 +109,71 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   deskAvailable = true;
   const hooks = new Map<string, (event: unknown) => void>();
   let subscription: AbortSignal | undefined;
-  const dispose = await plugin.setup({
+  let subscribedTypes: string[] | undefined;
+  pluginUrl.searchParams.set("__opencode_reload", "1");
+  const v2Module = await import(pluginUrl.href);
+  assert.equal(v2Module.default.id, "rocky.opencode");
+  assert.equal(v2Module.default.setup, v2Module.default.server);
+  const dispose = await v2Module.default.server({
     location: { directory },
     tool: { async hook(name: string, callback: (event: unknown) => void) { hooks.set(name, callback); } },
-    event: { async *subscribe({ signal }: { signal: AbortSignal }) {
+    event: { async *subscribe({ signal, types }: { signal: AbortSignal; types: string[] }) {
       subscription = signal;
+      subscribedTypes = types;
       for (const type of ["session.created", "session.execution.started", "session.execution.failed", "session.deleted"]) {
         yield { type, id: `evt_${type}`, data: { sessionID: "ses_V2", thinking: "secret" } };
       }
     } },
   });
-  const edit = { sessionID: "ses_V2", tool: "edit", id: "call_2", messageID: "msg_2", input: { filePath: "a.ts", args: "secret" } };
+  const edit = { sessionID: "ses_V2", tool: "edit", id: "call_2", messageID: "msg_2", input: { path: "a.ts", args: "secret" } };
   hooks.get("execute.before")?.(edit);
   hooks.get("execute.after")?.({ ...edit, status: "completed", result: { output: "secret" } });
+  hooks.get("execute.after")?.({
+    tool: "shell", id: "call_3", sessionID: "ses_V2", messageID: "msg_2", input: { command: "exit 7" },
+    status: "completed", result: {
+      output: { exitCode: 7, output: "Error: synthetic failure", wallTimeSeconds: 0.1 },
+      metadata: { status: "completed" },
+    },
+  });
   await setImmediate();
   await setImmediate();
   const deskEvents = sent.filter(({ command }) => command === desk);
   assert.deepEqual(deskEvents.map(({ payload }) => payload.eventName).sort(),
-    ["PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"]);
+    ["PostToolUse", "PostToolUseFailure", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"]);
   assert.ok(deskEvents.every(({ argv, payload }) =>
     argv.join(" ") === "desk-hook opencode" && payload.session_id === "ses_V2" && payload.hook_event_name === payload.eventName));
   assert.equal(deskEvents.find(({ payload }) => payload.eventName === "PreToolUse")?.payload.tool_input, undefined);
   assert.deepEqual(deskEvents.find(({ payload }) => payload.eventName === "PostToolUse")?.payload.tool_input, { file_path: "a.ts" });
+  assert.deepEqual(subscribedTypes, [
+    "session.created", "session.execution.started", "session.execution.succeeded",
+    "session.execution.failed", "session.execution.interrupted", "session.deleted",
+  ]);
   assert.equal(sent.filter(({ argv }) => argv.includes("listen-event")).length, deskEvents.length);
   assert.doesNotMatch(JSON.stringify(sent), /secret/);
   const decoder = await loadHarnessDecoder("opencode");
-  assert.equal(decoder?.decodeHook(deskEvents[0].payload)?.sessionId, "ses_V2");
+  const failure = deskEvents.find(({ payload }) => payload.eventName === "PostToolUseFailure")?.payload;
+  assert.ok(failure);
+  assert.equal(failure.command, "exit 7");
+  assert.equal(failure.exitCode, 7);
+  assert.equal(failure.errorHead, "Error: synthetic failure");
+  const decoded = decoder?.decodeHook(failure);
+  assert.equal(decoded?.sessionId, "ses_V2");
+  assert.equal(decoded?.outcome?.command, "exit 7");
+  assert.equal(decoded?.outcome?.exitCode, 7);
+
+  sent.length = 0;
+  deskAvailable = false;
+  hooks.get("execute.after")?.({
+    ...edit, tool: "write", id: "call_4", input: { path: "b.ts" }, status: "completed", result: {},
+  });
+  await setImmediate();
+  assert.deepEqual(sent[0]?.argv, [entry, "hook", "agent-event", "opencode"]);
+  assert.equal(sent[0]?.payload.filePath, "b.ts");
   dispose();
   assert.equal(subscription?.aborted, true);
 
-  deskAvailable = false;
   nodeThrows = true;
-  const partial = await plugin.setup({ tool: { hook() { throw new Error("hook unavailable"); } } });
+  const partial = await v2Module.default.setup({ tool: { hook() { throw new Error("hook unavailable"); } } });
   await v1["tool.execute.before"](shell);
   await setImmediate();
   partial();
@@ -162,7 +201,7 @@ test("the OpenCode CLI lane records only witnessed shell outcomes under the Open
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const entry = fileURLToPath(new URL("../index.js", import.meta.url));
   const payload = {
-    sessionId: "ses_opencode", toolName: "bash", toolUseId: "call_1", cwd: home,
+    sessionId: "ses_opencode", toolName: "shell", toolUseId: "call_1", cwd: home,
     command: "rocky-opencode-test", exitCode: 3, errorHead: "Error: synthetic command failure",
   };
   const send = (eventName: string) => {

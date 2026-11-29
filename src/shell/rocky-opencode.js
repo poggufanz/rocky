@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
 
 const rocky = /* ROCKY_PLUGIN_CONFIG */ null;
-const shellTools = new Set(["bash", "powershell"]);
+const shellTools = new Set(["bash", "powershell", "shell"]);
 const deskEdits = new Map([["edit", "Edit"], ["write", "Write"], ["multiedit", "MultiEdit"]]);
 
 function text(value, max) {
@@ -75,18 +75,21 @@ function observeTool(directory, after, input, output, version) {
         if (workdir && !/\p{Cc}/u.test(workdir)) {
           cwd = isAbsolute(workdir) ? workdir : directory && resolve(directory, workdir);
         }
-        const exitCode = result?.metadata?.exitCode ?? result?.metadata?.exit;
+        const structured = result?.output;
+        const exitCode = structured?.exitCode !== undefined
+          ? structured.exitCode : result?.metadata?.exitCode ?? result?.metadata?.exit;
         if (Number.isInteger(exitCode) && exitCode >= -2147483648 && exitCode <= 2147483647) {
           tool.exitCode = exitCode;
           failed ||= exitCode !== 0;
         }
         tool.command = text(args?.command, 4096);
         if (failed) {
-          const outputText = result?.metadata?.output ?? result?.output ?? input.error?.message;
+          const outputText = structured?.output ?? result?.metadata?.output
+            ?? (typeof structured === "string" ? structured : input.error?.message);
           if (typeof outputText === "string") tool.errorHead = outputText.slice(0, 2048);
         }
       } else if (!failed && deskEdits.has(toolName)) {
-        tool.filePath = text(args?.filePath, 4096);
+        tool.filePath = text(args?.path ?? args?.filePath ?? args?.file_path, 4096);
       }
     }
     const event = after ? failed ? "PostToolUseFailure" : "PostToolUse" : "PreToolUse";
@@ -110,43 +113,46 @@ const v2Events = new Map([
   ["session.deleted", "SessionEnd"],
 ]);
 
-// V1 uses server(); V2 reads the same module's id and setup().
-export default {
-  id: "rocky.opencode",
-  async server(ctx) {
-    const directory = ctx?.directory;
-    return {
-      "tool.execute.before": async (input) => observeTool(directory, false, input),
-      "tool.execute.after": async (input, output) => observeTool(directory, true, input, output, 1),
-      "chat.message": async (input) => emit("UserPromptSubmit", input?.sessionID, directory),
-      event: async (input) => {
-        const event = input?.event;
-        const phase = v1Events.get(event?.type);
-        const info = event?.properties?.info;
-        if (phase) emit(phase, info?.id ?? event?.properties?.sessionID, info?.directory ?? directory);
-      },
-    };
-  },
-  async setup(ctx) {
-    const directory = ctx?.location?.directory;
-    for (const [name, after] of [["execute.before", false], ["execute.after", true]]) {
-      try {
-        await ctx?.tool?.hook(name, (event) => observeTool(directory, after, event));
-      } catch {
-        // Keep any other hooks this OpenCode version supports.
-      }
+async function legacyPlugin(ctx) {
+  const directory = ctx?.directory;
+  return {
+    "tool.execute.before": async (input) => observeTool(directory, false, input),
+    "tool.execute.after": async (input, output) => observeTool(directory, true, input, output, 1),
+    "chat.message": async (input) => emit("UserPromptSubmit", input?.sessionID, directory),
+    event: async (input) => {
+      const event = input?.event;
+      const phase = v1Events.get(event?.type);
+      const info = event?.properties?.info;
+      if (phase) emit(phase, info?.id ?? event?.properties?.sessionID, info?.directory ?? directory);
+    },
+  };
+}
+
+async function setup(ctx) {
+  const directory = ctx?.location?.directory;
+  for (const [name, after] of [["execute.before", false], ["execute.after", true]]) {
+    try {
+      await ctx?.tool?.hook(name, (event) => observeTool(directory, after, event));
+    } catch {
+      // Keep any other hooks this OpenCode version supports.
     }
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        for await (const event of ctx?.event?.subscribe({ signal: controller.signal })) {
-          const phase = v2Events.get(event.type);
-          if (phase) emit(phase, event.data?.sessionID, directory, { nativeId: text(event.id, 256) });
-        }
-      } catch {
-        // Older hosts or a closed stream can omit lifecycle capture.
+  }
+  const controller = new AbortController();
+  void (async () => {
+    try {
+      for await (const event of ctx?.event?.subscribe({ types: [...v2Events.keys()], signal: controller.signal })) {
+        const phase = v2Events.get(event.type);
+        if (phase) emit(phase, event.data?.sessionID, directory, { nativeId: text(event.id, 256) });
       }
-    })();
-    return () => controller.abort();
-  },
-};
+    } catch {
+      // Older hosts or a closed stream can omit lifecycle capture.
+    }
+  })();
+  return () => controller.abort();
+}
+
+// V2's Node loader tags local imports for reloads, and its Bun loader provides the V2 SDK.
+const v2 = new URL(import.meta.url).searchParams.has("__opencode_reload")
+  || (typeof globalThis.Bun !== "undefined" && await import("@opencode/plugin")
+    .then((sdk) => typeof sdk.Plugin?.define === "function", () => false));
+export default v2 ? { id: "rocky.opencode", setup, server: setup } : legacyPlugin;
