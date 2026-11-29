@@ -74,22 +74,77 @@ fn valid_payload_writes_one_record() {
 }
 
 #[test]
-fn oversize_writes_dropped() {
+fn generic_spools_wrap_lifecycle_events() {
+    for name in ["SessionStart", "Stop"] {
+        let home = tempfile::tempdir().unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": name,
+            "session_id": "wrap-session",
+            "cwd": "/repo",
+            "future_field": {"private": "IGNORED"},
+        }))
+        .unwrap();
+        assert_eq!(
+            run(&["desk-hook", "generic"], &payload, home.path()),
+            (0, vec![], vec![])
+        );
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let rec = read_record(&files[0]);
+        assert_eq!(rec.harness, "generic");
+        assert_eq!(rec.config_dir, None);
+        let event = event(rec);
+        assert_eq!(event.hook_event_name, name);
+        assert_eq!(event.session_id, "wrap-session");
+        assert_eq!(event.cwd.as_deref(), Some("/repo"));
+        assert!(!fs::read_to_string(&files[0]).unwrap().contains("IGNORED"));
+    }
+}
+
+#[test]
+fn generic_parse_and_spool_errors_are_silent() {
     let home = tempfile::tempdir().unwrap();
-    let big = vec![b'x'; STDIN_CAP + 1];
-    let (code, out, err) = run(&["desk-hook", "claude-code"], &big, home.path());
-    assert_eq!((code, out.len(), err.len()), (0, 0, 0));
+    assert_eq!(
+        run(&["desk-hook", "generic"], b"{}", home.path()),
+        (0, vec![], vec![])
+    );
     let files = spool_files(home.path());
     assert_eq!(files.len(), 1);
-    let rec = read_record(&files[0]);
-    assert_eq!(rec.harness, "claude-code");
     assert!(matches!(
-        rec.body,
+        read_record(&files[0]).body,
         SpoolBody::Dropped {
-            reason: DropReason::Oversize,
-            bytes,
-        } if bytes == (STDIN_CAP + 1) as u64
+            reason: DropReason::Parse,
+            bytes: 2
+        }
     ));
+    let broken = tempfile::tempdir().unwrap();
+    fs::write(broken.path().join("desk"), b"not a dir").unwrap();
+    let start = br#"{"hook_event_name":"SessionStart","session_id":"s"}"#;
+    assert_eq!(
+        run(&["desk-hook", "generic"], start, broken.path()),
+        (0, vec![], vec![])
+    );
+}
+
+#[test]
+fn oversize_writes_dropped() {
+    let big = vec![b'x'; STDIN_CAP + 1];
+    for harness in ["claude-code", "generic"] {
+        let home = tempfile::tempdir().unwrap();
+        let (code, out, err) = run(&["desk-hook", harness], &big, home.path());
+        assert_eq!((code, out.len(), err.len()), (0, 0, 0));
+        let files = spool_files(home.path());
+        assert_eq!(files.len(), 1);
+        let rec = read_record(&files[0]);
+        assert_eq!(rec.harness, harness);
+        assert!(matches!(
+            rec.body,
+            SpoolBody::Dropped {
+                reason: DropReason::Oversize,
+                bytes,
+            } if bytes == (STDIN_CAP + 1) as u64
+        ));
+    }
 }
 
 #[test]

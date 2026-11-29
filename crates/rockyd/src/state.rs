@@ -191,6 +191,7 @@ impl StatusState {
         self.repos.insert(ev.session_id.clone(), repo);
     }
 
+    /// Applies a hook event whose vendor names were normalized before spooling.
     pub fn apply(
         &mut self,
         ev: &HookEvent,

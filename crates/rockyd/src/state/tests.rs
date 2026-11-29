@@ -66,6 +66,39 @@ fn session_start_is_idle() {
 }
 
 #[test]
+fn vendor_hooks_drive_the_existing_lifecycle() {
+    use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+    let mut st = StatusState::new();
+    let key = main_key("s");
+    let capture = Capture {
+        tool_text: true,
+        prompt: true,
+    };
+    let lifecycle = [
+        (br#"{"event":"TaskStart","taskId":"s","cwd":"C:/r"}"#.as_slice(), Idle),
+        (br#"{"event":"beforeSubmitPrompt","sessionId":"s","prompt":"check it"}"#, Working),
+        (br#"{"event":"preToolUse","sessionId":"s","toolName":"execute","toolUseId":"t"}"#, Working),
+        (br#"{"event":"postToolUse","sessionId":"s","toolName":"execute","toolUseId":"t","exitCode":1}"#, Working),
+        (br#"{"event":"TaskComplete","taskId":"s"}"#, Done),
+    ];
+    st.set_session_harness("s", "cline");
+    for (i, (raw, status)) in lifecycle.into_iter().enumerate() {
+        let event = parse_hook_payload_for("cline", raw, capture).unwrap();
+        st.apply(&event, 100 + i as u64, &mut repo);
+        assert_eq!(st.get(&key).unwrap().status, status);
+        if i == 2 {
+            assert_eq!(st.get(&key).unwrap().action.unwrap().tool_name, "Bash");
+        } else if i == 3 {
+            assert_eq!(st.get(&key).unwrap().action, None);
+        }
+    }
+    let agent = st.get(&key).unwrap();
+    assert_eq!(agent.failures, 1);
+    assert_eq!(agent.harness.as_deref(), Some("cline"));
+}
+
+#[test]
 fn prompt_then_pre_tool_is_working_with_action() {
     let mut st = StatusState::new();
     st.apply(&ev("SessionStart", "S1", None), 1, &mut repo);

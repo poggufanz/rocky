@@ -31,6 +31,7 @@ impl HarnessKind {
         match self {
             HarnessKind::ClaudeCode => "Claude Code".to_string(),
             HarnessKind::Codex => "Codex".to_string(),
+            HarnessKind::Other(id) if id == "generic" => "Generic CLI".to_string(),
             HarnessKind::Other(id) if id.is_empty() => "Agent".to_string(),
             HarnessKind::Other(id) => id.clone(),
         }
@@ -117,5 +118,12 @@ mod tests {
             HarnessKind::from_id(Some("opencode")).display_name(),
             "opencode"
         );
+    }
+
+    #[test]
+    fn generic_uses_the_letter_circle_and_a_friendly_name() {
+        let kind = HarnessKind::from_id(Some("generic"));
+        assert_eq!(kind, HarnessKind::Other("generic".into()));
+        assert_eq!(kind.display_name(), "Generic CLI");
     }
 }

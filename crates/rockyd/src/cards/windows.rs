@@ -790,7 +790,8 @@ fn agent_key(ev: &HookEvent) -> AgentKey {
 
 fn classify_tool(name: &str) -> ToolKind {
     match name {
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => ToolKind::Edit,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" | "write_file"
+        | "replace" | "edit_file" | "str_replace_editor" => ToolKind::Edit,
         _ if is_command_tool(name) => ToolKind::Bash,
         _ => ToolKind::Other,
     }
@@ -1033,6 +1034,49 @@ mod tests {
         e.target_path = target.map(str::to_string);
         e.command = command.map(str::to_string);
         e
+    }
+
+    #[test]
+    fn vendor_edit_tools_are_classified_on_the_wire() {
+        for name in [
+            "write_file",
+            "replace",
+            "edit_file",
+            "apply_patch",
+            "str_replace_editor",
+        ] {
+            assert_eq!(classify_tool(name), ToolKind::Edit, "{name}");
+        }
+    }
+
+    #[test]
+    fn normalized_gemini_edit_closes_a_card_window() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/work/demo"));
+        let capture = Capture {
+            tool_text: false,
+            prompt: false,
+        };
+        for (i, bytes) in [
+            br#"{"hook_event_name":"BeforeAgent","session_id":"s","cwd":"/work/demo"}"#.as_slice(),
+            br#"{"hook_event_name":"BeforeTool","session_id":"s","tool_name":"write_file","tool_use_id":"t","tool_input":{"file_path":"/work/demo/a.txt"}}"#,
+            br#"{"hook_event_name":"AfterTool","session_id":"s","tool_name":"write_file","tool_use_id":"t"}"#,
+            br#"{"hook_event_name":"AfterAgent","session_id":"s"}"#,
+        ].into_iter().enumerate() {
+            let event = parse_hook_payload_for("gemini-cli", bytes, capture).unwrap();
+            tracker.on_event(&event, 1000 + i as u64, &r);
+        }
+        let closed = tracker.closed_turn(&key("s", "")).unwrap();
+        assert_eq!(closed.status, TurnEnd::Done);
+        assert_eq!(closed.windows.len(), 1);
+        assert_eq!(closed.windows[0].kind, ToolKind::Edit);
+        assert_eq!(closed.windows[0].ok, Some(true));
+        assert_eq!(
+            closed.windows[0].target_path.as_deref(),
+            Some("/work/demo/a.txt")
+        );
     }
 
     #[test]
