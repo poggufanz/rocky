@@ -166,6 +166,7 @@ interface JsonMcpAdapterConfig {
   configNoun?: "settings";
   containerKey: string;
   containerLabel?: string;
+  throwOnMalformedContainerRemoval?: boolean;
   toEntry(registration: McpRegistration): Record<string, unknown>;
   entryPolicy?: {
     fromEntry(entry: unknown): McpRegistration | undefined;
@@ -268,7 +269,8 @@ export function createJsonMcpAdapter(
       if (typeof target !== "string") return { client, status: "failed", detail: target.mutationDetail };
       const prior = readJsonObject(target);
       const inspection = inspectConfig(prior, registration);
-      if (prior.status === "invalid" || inspection.state === "unreadable") {
+      if (prior.status === "invalid"
+        || (inspection.state === "unreadable" && !config.throwOnMalformedContainerRemoval)) {
         return { client, status: "failed", detail: inspection.detail };
       }
       if (inspection.state === "absent") return { client, status: "not-configured" };

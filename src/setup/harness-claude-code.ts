@@ -44,6 +44,8 @@ export function createHarnessClaudeCodeAdapter(deps: HarnessClaudeCodeDeps): Set
       mutationDetail: "Claude Code scope is ambiguous; refusing to guess a config path",
     },
     containerKey: "mcpServers",
+    // Let setup print its legacy host failure diagnostic for a malformed container.
+    throwOnMalformedContainerRemoval: true,
     toEntry: toClaudeEntry,
     listArgs: ["mcp", "list", "--scope", scope],
   });
