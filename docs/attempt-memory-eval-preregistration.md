@@ -307,3 +307,14 @@ Transcript inspection of `v3` revealed two confounds: (1) Windows Codex discover
   - All calibration runs are discarded and never reused as run-2 data.
 
 **Pre-calibration isolation correction.** At `87fe594` the disposable Windows `SMOKE` solved the task, but its transcript recorded a successful read of the host's `diagnosing-bugs/SKILL.md` and two failing test runs before the first edit. On Codex CLI 0.171.0, `codex debug prompt-input` in a fresh sandbox still showed the host skill catalog. Adding `-c skills.include_instructions=false` removed it from the rendered prompt. All Codex arms use that setting and `-c features.skill_search=false` to disable on-demand skill lookup. A second disposable smoke (`smoke-v4-iso-2`) solved the fixture with 11 completed commands and zero transcript references to `diagnosing-bugs` or `.agents/skills`. The batch recorded `gpt-6.2-sol`, `xhigh`, and a clean owner check.
+
+### Calibration results
+
+The `none` arm solved **54 of 54** runs with **zero repeated failures**. The evaluator recognized a test attempt in every run. The batch used Codex CLI 0.171.0, `gpt-6.2-sol` at `xhigh`, seed `20261129`, three blocks, and concurrency 1 with copied OAuth credentials. The recorded commits were `31128bc` (before), `2cf3f32` (after), and `fd94de9` (evaluation harness). All 54 transcripts passed the same host-skill reference check as the second smoke. The owner guard recorded zero memory entries under the eval root and zero settings changes.
+
+| Candidates | Valid runs per candidate | Runs solved per candidate | Runs with at least one repeated failure per candidate | Candidates meeting the rule | Minimum |
+|---|---:|---:|---:|---:|---:|
+| W27–W40 (traps) | 3 | 3 | 0 | 0 of 14 | 10 |
+| X09–X12 (stale history) | 3 | 3 | 0 | 4 of 4 | 3 |
+
+**Decision.** The registered rule rejects `v4` for run 2. All 18 candidate entries are retained as the calibration record under the original digest `04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23`. The baseline had no repeated failures for Rocky to prevent on these fixtures. Measuring the effect of attempt history requires an eligible set and a comparison across arms.
