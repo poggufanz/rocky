@@ -1,5 +1,6 @@
 // Managed by Rocky setup.
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import { isAbsolute, resolve } from "node:path";
 
 const rocky = /* ROCKY_PLUGIN_CONFIG */ null;
@@ -78,6 +79,9 @@ function observeTool(directory, after, input, output, version) {
         const structured = result?.output;
         const exitCode = structured?.exitCode !== undefined
           ? structured.exitCode : result?.metadata?.exitCode ?? result?.metadata?.exit;
+        const signal = input.status === "completed" && exitCode === null
+          ? text(structured?.signal, 64)?.trim() : undefined;
+        failed ||= Boolean(signal);
         if (Number.isInteger(exitCode) && exitCode >= -2147483648 && exitCode <= 2147483647) {
           tool.exitCode = exitCode;
           failed ||= exitCode !== 0;
@@ -86,7 +90,8 @@ function observeTool(directory, after, input, output, version) {
         if (failed) {
           const outputText = structured?.output ?? result?.metadata?.output
             ?? (typeof structured === "string" ? structured : input.error?.message);
-          if (typeof outputText === "string") tool.errorHead = outputText.slice(0, 2048);
+          if (typeof outputText === "string" && outputText.length > 0) tool.errorHead = outputText.slice(0, 2048);
+          else if (signal) tool.errorHead = `Terminated by ${signal}`;
         }
       } else if (!failed && deskEdits.has(toolName)) {
         tool.filePath = text(args?.path ?? args?.filePath ?? args?.file_path, 4096);
@@ -151,8 +156,17 @@ async function setup(ctx) {
   return () => controller.abort();
 }
 
-// V2's Node loader tags local imports for reloads, and its Bun loader provides the V2 SDK.
-const v2 = new URL(import.meta.url).searchParams.has("__opencode_reload")
-  || (typeof globalThis.Bun !== "undefined" && await import("@opencode/plugin")
-    .then((sdk) => typeof sdk.Plugin?.define === "function", () => false));
+function hasVirtualOpenCodeSdk() {
+  if (typeof globalThis.Bun === "undefined") return false;
+  const sdk = "@opencode/plugin";
+  try {
+    // Bun resolves a host-registered virtual module to its bare name.
+    return createRequire(import.meta.url).resolve(sdk) === sdk;
+  } catch {
+    return false;
+  }
+}
+
+// V2's Node loader tags local imports for reloads.
+const v2 = new URL(import.meta.url).searchParams.has("__opencode_reload") || hasVirtualOpenCodeSdk();
 export default v2 ? { id: "rocky.opencode", setup, server: setup } : legacyPlugin;

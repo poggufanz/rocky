@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import childProcess, { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -38,6 +38,39 @@ test("plugin template has zero imports besides node:child_process", () => {
   const imports = [...text.matchAll(/from\s+["']([^"']+)["']/gu)].map((m) => m[1]);
   for (const spec of imports) {
     assert.ok(spec === "node:child_process", `unexpected dependency ${spec}`);
+  }
+});
+
+test("the OpenCode 1.2.0 loader calls the managed export when a local V2 SDK is installed", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "rocky-opencode-legacy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
+  const sdk = join(directory, "node_modules", "@opencode", "plugin");
+  mkdirSync(sdk, { recursive: true });
+  writeFileSync(join(sdk, "package.json"), '{"type":"module","exports":"./index.js"}');
+  writeFileSync(join(sdk, "index.js"), "export const Plugin = { define() {} };");
+  const pluginPath = join(directory, "rocky-opencode.js");
+  writeFileSync(pluginPath, renderOpencodePlugin({
+    rockyHome: directory, paths: { nodePath: process.execPath, entryPath: join(directory, "index.js") },
+  }));
+  const pluginUrl = pathToFileURL(pluginPath);
+  assert.notEqual(createRequire(pluginUrl).resolve("@opencode/plugin"), "@opencode/plugin");
+
+  const bun = Object.getOwnPropertyDescriptor(globalThis, "Bun");
+  Object.defineProperty(globalThis, "Bun", { value: {}, configurable: true });
+  try {
+    const exports = Object.entries(await import(pluginUrl.href));
+    assert.equal(exports.length, 1);
+    for (const [, initialize] of exports) {
+      assert.ok(typeof initialize === "function");
+      const hooks = await initialize({ directory });
+      for (const name of ["tool.execute.before", "tool.execute.after", "event"]) {
+        assert.equal(typeof hooks[name], "function");
+      }
+    }
+  } finally {
+    if (bun) Object.defineProperty(globalThis, "Bun", bun);
+    else Reflect.deleteProperty(globalThis, "Bun");
   }
 });
 
@@ -166,9 +199,31 @@ test("the managed file executes the V1 and V2 hooks and sends bounded observatio
   hooks.get("execute.after")?.({
     ...edit, tool: "write", id: "call_4", input: { path: "b.ts" }, status: "completed", result: {},
   });
+  const shellOutcomes = {
+    call_sigterm: { exitCode: null, signal: "SIGTERM", output: "captured before termination" },
+    call_no_output: { exitCode: null, signal: "SIGTERM", output: "" },
+    call_background: { exitCode: null, shellID: "shell_background", output: "" },
+  };
+  for (const [id, output] of Object.entries(shellOutcomes)) {
+    hooks.get("execute.after")?.({
+      tool: "shell", id, sessionID: "ses_V2", messageID: "msg_2", input: { command: "sleep 1" },
+      status: "completed", result: { output },
+    });
+  }
   await setImmediate();
   assert.deepEqual(sent[0]?.argv, [entry, "hook", "agent-event", "opencode"]);
   assert.equal(sent[0]?.payload.filePath, "b.ts");
+  const signaled = sent.find(({ payload }) => payload.toolUseId === "call_sigterm")?.payload;
+  assert.equal(signaled?.eventName, "PostToolUseFailure");
+  assert.equal(signaled?.exitCode, undefined);
+  assert.equal(signaled?.errorHead, "captured before termination");
+  assert.equal(decoder?.decodeHook(signaled)?.outcome?.exitCodeSource, "unknown");
+  const silent = sent.find(({ payload }) => payload.toolUseId === "call_no_output")?.payload;
+  assert.equal(silent?.eventName, "PostToolUseFailure");
+  assert.equal(silent?.errorHead, "Terminated by SIGTERM");
+  const background = sent.find(({ payload }) => payload.toolUseId === "call_background")?.payload;
+  assert.equal(background?.eventName, "PostToolUse");
+  assert.equal(background?.errorHead, undefined);
   dispose();
   assert.equal(subscription?.aborted, true);
 
