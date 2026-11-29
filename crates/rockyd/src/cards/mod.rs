@@ -27,10 +27,10 @@ use sha2::{Digest, Sha256};
 
 use crate::capture::CaptureResult;
 use crate::cards::attribute::{
-    BuildInput, build_card, collect_edit_windows_for_turn, select_prompt,
+    BuildInput, QUOTE_MAX_CHARS, build_card, collect_edit_windows_for_turn, select_prompt,
 };
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
-use crate::cards::transcript::{TranscriptRead, read_quotes, validate_transcript_path};
+use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
 use crate::cards::windows::{PromptIn, ToolKind, ToolWindow, Tracker, TrackerSignal, Turn};
 use crate::spool::IngestOutput;
 
@@ -1391,7 +1391,20 @@ fn run_job(
 
 fn read_turn_quotes(turn: &Turn, config_dirs: &[PathBuf]) -> TranscriptRead {
     let Some(raw_path) = turn.transcript_path.as_deref() else {
-        return unreadable_transcript();
+        let mut fallback = unreadable_transcript();
+        if let Some(message) = turn.last_assistant_message.as_deref() {
+            let quote = Quote {
+                text: message.chars().take(QUOTE_MAX_CHARS).collect(),
+                shared: true,
+            };
+            fallback.quotes.extend(
+                turn.windows
+                    .iter()
+                    .filter(|window| window.kind == ToolKind::Edit)
+                    .map(|window| (window.tool_use_id.clone(), quote.clone())),
+            );
+        }
+        return fallback;
     };
     let Some(safe_path) = validate_transcript_path(raw_path, config_dirs) else {
         return unreadable_transcript();
@@ -1509,6 +1522,85 @@ mod tests {
             truncated: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn codex_stop_supplies_shared_card_quote_without_a_transcript() {
+        use rocky_proto::cards::{BlockVia, CoverageReason};
+
+        let mut tracker = Tracker::new();
+        let agent = AgentKey {
+            session_id: "codex-session".into(),
+            agent_id: String::new(),
+        };
+        let root = "/work/demo";
+        let repo = RepoInfo {
+            root: Some(root.into()),
+            main_root: Some(root.into()),
+            name: "demo".into(),
+            branch: None,
+        };
+        let event = |name| test_hook_event(name, &agent.session_id, Some(root));
+        tracker.on_event(&event("UserPromptSubmit"), 1_000, &repo);
+        let mut edit = event("PreToolUse");
+        edit.tool_name = Some("apply_patch".into());
+        edit.tool_use_id = Some("patch-1".into());
+        tracker.on_event(&edit, 1_100, &repo);
+        edit.hook_event_name = "PostToolUse".into();
+        edit.target_path = Some("sample.txt".into());
+        tracker.on_event(&edit, 1_200, &repo);
+        let mut stop = event("Stop");
+        stop.last_assistant_message = Some("Updated sample.txt.".into());
+        tracker.on_event(&stop, 1_300, &repo);
+        let turn = tracker.closed_turn(&agent).unwrap().clone();
+        assert_eq!(turn.transcript_path, None);
+
+        let job = BuildJob {
+            generation: 0,
+            prompt: Arc::new(Mutex::new(None)),
+            had_prompt: false,
+            turn_id: (agent, turn.started_ms),
+            turn,
+            card_id: "codex-card".into(),
+            rev: 1,
+            session_root: Some(root.into()),
+            recorded: false,
+            store_dir: None,
+            results: Vec::new(),
+            other_bash: Vec::new(),
+            other_edits: Vec::new(),
+            gaps: Vec::new(),
+            capture_state: None,
+            user_home: None,
+            config_dirs: Vec::new(),
+            parent_card_id: None,
+            versions_through_ms: 1_300,
+            retain_versions_from_ms: 0,
+        };
+        let built = run_job(job, &Mutex::new(HashMap::new()), None).expect("card build");
+        assert_eq!(built.card.blocks.len(), 1);
+        let block = &built.card.blocks[0];
+        assert_eq!(block.via, BlockVia::Edit);
+        assert_eq!(block.path, "sample.txt");
+        let quote = block.quote.as_ref().expect("shared Stop quote");
+        assert_eq!(quote.text, "Updated sample.txt.");
+        assert!(quote.shared);
+        assert!(
+            built
+                .card
+                .coverage
+                .reasons
+                .contains(&CoverageReason::TranscriptUnreadable)
+        );
+
+        let mut turn = built.input.turn;
+        turn.last_assistant_message = Some("é".repeat(501));
+        let quotes = read_turn_quotes(&turn, &[]);
+        assert_eq!(quotes.quotes["patch-1"].text, "é".repeat(500));
+        assert!(!quotes.complete);
+
+        turn.transcript_path = Some("invalid.jsonl".into());
+        assert!(read_turn_quotes(&turn, &[]).quotes.is_empty());
     }
 
     #[test]
@@ -1644,6 +1736,7 @@ mod tests {
                 ended_ms: Some(2_000),
                 status: crate::cards::windows::TurnEnd::Done,
                 transcript_path: None,
+                last_assistant_message: None,
                 windows: Vec::new(),
             },
             card_id: "card-drop-test".to_string(),

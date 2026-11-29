@@ -323,7 +323,9 @@ impl StatusState {
                 agent.status.action = current_action(agent);
             }
             "PostToolUse" | "PostToolUseFailure" => {
-                if ev.hook_event_name == "PostToolUseFailure" {
+                let failed = ev.hook_event_name == "PostToolUseFailure"
+                    || ev.exit_code.is_some_and(|code| code != 0);
+                if failed {
                     agent.status.failures += 1;
                 }
                 remove_in_flight(&mut agent.in_flight, ev.tool_use_id.as_deref());
@@ -332,11 +334,7 @@ impl StatusState {
                     agent.status.status = Status::Working;
                     agent.status.summary = None;
                 }
-                let outcome = if ev.hook_event_name == "PostToolUse" {
-                    Outcome::Ok
-                } else {
-                    Outcome::Failed
-                };
+                let outcome = if failed { Outcome::Failed } else { Outcome::Ok };
                 resolve_pending(agent, ev.tool_use_id.as_deref(), outcome, recv_ms);
             }
             "PermissionRequest" => {
@@ -387,6 +385,13 @@ impl StatusState {
             }
             "StopFailure" => {
                 agent.status.status = Status::Failed;
+                agent.status.action = None;
+                agent.in_flight.clear();
+                agent.push_entry(TimelineRecord::new(recv_ms, TimelineKind::TurnFailed));
+            }
+            "Interrupt" => {
+                agent.status.status = Status::Idle;
+                agent.status.summary = None;
                 agent.status.action = None;
                 agent.in_flight.clear();
                 agent.push_entry(TimelineRecord::new(recv_ms, TimelineKind::TurnFailed));
