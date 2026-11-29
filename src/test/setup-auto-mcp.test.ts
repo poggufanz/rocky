@@ -418,3 +418,24 @@ test("auto mcp: Copilot writes only the MCP file and preserves JSONC siblings", 
   assert.equal(readFileSync(copilot.path, "utf8"), prefix + '}\n}\n');
   assert.equal(readFileSync(otherConfig, "utf8"), '{"theme":"dark"}');
 });
+
+test("auto mcp: Copilot custom COPILOT_HOME with only config.json allows first mcp-config.json install", (t) => {
+  const f = fixture(t);
+  const customHome = join(f.home, "copilot-first-install");
+  const configJson = join(customHome, "config.json");
+  const mcpConfigJson = join(customHome, "mcp-config.json");
+  writeJson(configJson, { theme: "dark" });
+
+  const envDetect = { ...f.d, env: { COPILOT_HOME: customHome } };
+  const targets = mcpTargets("copilot-cli", envDetect, []);
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].path, mcpConfigJson);
+  assert.equal(targets[0].refusal, undefined);
+
+  const out = applyMcp(targets[0], f.reg, []);
+  assert.equal(out.report.state, "written");
+  const written = readJsoncObject(mcpConfigJson);
+  assert.equal(written.status, "valid");
+  assert.equal(JSON.stringify(container(written.value, "mcpServers")), JSON.stringify({ rocky: toCopilotEntry(f.reg) }));
+  assert.equal(readFileSync(configJson, "utf8"), JSON.stringify({ theme: "dark" }));
+});

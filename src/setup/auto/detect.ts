@@ -115,7 +115,7 @@ const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
 
 const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
-  "copilot-cli": [COPILOT_MCP_CONFIG],
+  "copilot-cli": [COPILOT_MCP_CONFIG, "config.json"],
 };
 
 function orcaCodexRuntimeHome(d: DetectEnv): string {
