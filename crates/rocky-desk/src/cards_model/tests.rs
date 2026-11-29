@@ -7,6 +7,61 @@ use rocky_proto::pipe::ClientMsg;
 use super::*;
 
 #[test]
+fn workspace_round_three_search_hides_grace_replaced_by_saved_history() {
+    use rocky_proto::pipe::{PromptText, StatusOp};
+
+    let mut agent = workspace_agent("/work/rocky");
+    agent.prompt = Some(PromptText {
+        text: "Investigate the transient handoff".into(),
+        truncated: false,
+    });
+    let previous = [(agent.key.clone(), agent.clone())].into_iter().collect();
+    agent.status = Status::Done;
+    agent.last_event_ms = 2_000;
+    let mut linger = crate::now_model::SessionLinger::default();
+    linger.observe(
+        &ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent,
+        },
+        &previous,
+        2_000,
+    );
+    let mut cards = WorkspaceCards::default();
+    assert!(cards.search("transient handoff".into(), None, 1).is_some());
+    cards
+        .search
+        .as_mut()
+        .unwrap()
+        .on_cards(1, Vec::new(), None, Vec::new());
+    let activity = |cards: &WorkspaceCards| {
+        cards.activity(
+            UiLang::En,
+            (None, None),
+            &Default::default(),
+            &linger,
+            2_100,
+        )
+    };
+    let rows = activity(&cards);
+    assert_eq!(rows.len(), 1);
+    assert!(matches!(rows[0].id, ActivityId::Live(..)));
+    assert!(rows[0].grace.is_some());
+    let saved = sample_card("saved", 1_000, Some(2_000));
+    let push = ServerMsg::Card {
+        item: saved.clone(),
+    };
+    cards.listing_for(&push).on_push(saved);
+    assert!(cards.activity_list().items().is_empty());
+    assert_eq!(cards.history.items()[0].card_id, "saved");
+    assert!(activity(&cards).is_empty());
+    assert!(cards.search(String::new(), None, 2).is_none());
+    let rows = activity(&cards);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, ActivityId::Card("saved".into()));
+}
+
+#[test]
 fn workspace_round_two_saved_turn_replaces_offline_grace_after_remove_or_snapshot() {
     use rocky_proto::pipe::{Health, ServerMsg, StatusOp};
 

@@ -190,7 +190,7 @@ impl DeskView {
             .session_scope
             .as_deref()
             .filter(|_| scope == self.atlas.project);
-        let groups = ActivityGroups::new(self.cards.activity_list().activity(
+        let groups = ActivityGroups::new(self.cards.activity(
             lang,
             (scope.as_ref(), session),
             self.ctl.model.agents(),

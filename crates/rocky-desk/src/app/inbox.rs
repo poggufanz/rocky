@@ -21,6 +21,7 @@ impl DeskView {
         let mut open_consent = false;
         let mut health_seen = false;
         let mut pending_lang = None;
+        let mut live_handoff = None;
         let mut quit = false;
         if let Some(inbox) = self.ctl.inbox.take() {
             let mut alive = true;
@@ -70,6 +71,14 @@ impl DeskView {
                         );
                         self.linger.observe(&msg, self.ctl.model.agents(), now);
                         let legacy_requests = self.ctl.model.apply(msg);
+                        if self.ctl.view == View::CardDetail {
+                            cards_nav::remember_live_handoff(
+                                &mut live_handoff,
+                                self.live_detail.as_ref(),
+                                &self.cards,
+                                &self.linger,
+                            );
+                        }
                         for key in self.ctl.collect_timeline_requests(
                             &for_notify,
                             legacy_requests,
@@ -160,19 +169,17 @@ impl DeskView {
             changed = true;
         }
         if self.ctl.view == View::CardDetail && self.live_detail.is_some() {
-            let target = self.translate_target();
-            let cards = self.cards.history.items().iter().chain(
-                self.cards
-                    .search
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|search| search.items()),
+            cards_nav::remember_live_handoff(
+                &mut live_handoff,
+                self.live_detail.as_ref(),
+                &self.cards,
+                &self.linger,
             );
+            let target = self.translate_target();
             if let Some(msg) = cards_nav::promote_live_detail(
                 &mut self.live_detail,
                 &mut self.card_detail,
-                cards,
-                &self.linger,
+                live_handoff,
                 target,
                 || self.ctl.next_id(),
             ) {

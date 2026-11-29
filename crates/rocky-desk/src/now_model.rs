@@ -222,9 +222,14 @@ impl SessionLinger {
     }
 
     pub fn visible(&self, now_ms: u64) -> impl Iterator<Item = (&AgentStatus, GraceState)> {
+        self.visible_entries(now_ms)
+            .map(|entry| (&entry.agent, entry.state))
+    }
+
+    pub(crate) fn visible_entries(&self, now_ms: u64) -> impl Iterator<Item = &GraceEntry> {
         self.entries
-            .keys()
-            .filter_map(move |key| self.get(key, now_ms))
+            .values()
+            .filter(move |entry| now_ms < entry.until)
     }
 }
 

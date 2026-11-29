@@ -5,7 +5,7 @@ use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 
-use super::{CardsModel, FileChip, StatusFilter, repo_name, sanitize_single_line};
+use super::{CardsModel, FileChip, StatusFilter, WorkspaceCards, repo_name, sanitize_single_line};
 use crate::atlas_model::{ProjectId, project_id};
 use crate::i18n::UiLang;
 use crate::now_model::{GraceEntry, GraceState, SessionLinger, session_title};
@@ -184,20 +184,61 @@ pub(crate) fn harness_for<'a>(
         })
 }
 
+impl WorkspaceCards {
+    pub(crate) fn saved_turn(&self, entry: &GraceEntry) -> Option<&Card> {
+        self.history
+            .items()
+            .iter()
+            .chain(self.search.iter().flat_map(|search| search.items()))
+            .find(|card| entry.matches_saved_turn(card))
+    }
+
+    pub(crate) fn activity(
+        &self,
+        lang: UiLang,
+        scope: (Option<&ProjectId>, Option<&str>),
+        agents: &BTreeMap<AgentKey, AgentStatus>,
+        linger: &SessionLinger,
+        now_ms: u64,
+    ) -> Vec<ActivityRow> {
+        self.activity_list().activity_with_saved_turns(
+            lang,
+            scope,
+            agents,
+            linger,
+            now_ms,
+            |entry| self.saved_turn(entry).is_some(),
+        )
+    }
+}
+
 impl CardsModel {
     /// The scoped feed shares the existing daemon search and nested history projection.
     pub fn activity(
+        &self,
+        lang: UiLang,
+        scope: (Option<&ProjectId>, Option<&str>),
+        agents: &BTreeMap<AgentKey, AgentStatus>,
+        linger: &SessionLinger,
+        now_ms: u64,
+    ) -> Vec<ActivityRow> {
+        self.activity_with_saved_turns(lang, scope, agents, linger, now_ms, |entry| {
+            self.items.iter().any(|card| entry.matches_saved_turn(card))
+        })
+    }
+
+    fn activity_with_saved_turns(
         &self,
         lang: UiLang,
         (project, session): (Option<&ProjectId>, Option<&str>),
         agents: &BTreeMap<AgentKey, AgentStatus>,
         linger: &SessionLinger,
         now_ms: u64,
+        has_saved_turn: impl Fn(&GraceEntry) -> bool,
     ) -> Vec<ActivityRow> {
         let cards: HashMap<&str, &Card> =
             self.items.iter().map(|c| (c.card_id.as_str(), c)).collect();
         let mut open = BTreeSet::new();
-        let mut saved_completions = BTreeSet::new();
         let mut rows = Vec::new();
         for row in self.rows(lang) {
             let card = cards[row.card_id.as_str()];
@@ -220,8 +261,6 @@ impl CardsModel {
                             .map(|agent| agent.status)
                     })
                     .unwrap_or(Status::Idle);
-            } else if lingering.is_some_and(|entry| entry.matches_saved_turn(card)) {
-                saved_completions.insert((summary_project.clone(), summary.key.clone()));
             }
             rows.push(ActivityRow {
                 id: ActivityId::Card(row.card_id),
@@ -239,12 +278,14 @@ impl CardsModel {
             .values()
             .filter(|a| is_active_status(a.status))
             .map(|a| (a, None));
-        let grace = linger.visible(now_ms).map(|(a, state)| (a, Some(state)));
+        let grace = linger
+            .visible_entries(now_ms)
+            .filter(|entry| !has_saved_turn(entry))
+            .map(|entry| (&entry.agent, Some(entry.state)));
         for (agent, grace) in active.chain(grace) {
             let project_id = workspace_project(agent);
             let scoped_key = (project_id.clone(), agent.key.clone());
             if open.contains(&scoped_key)
-                || (grace.is_some() && saved_completions.contains(&scoped_key))
                 || !matches_scope(&project_id, &agent.key.session_id, project, session)
             {
                 continue;

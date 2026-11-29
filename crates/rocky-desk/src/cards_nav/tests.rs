@@ -3,6 +3,85 @@ use rocky_proto::pipe::{BlockSnippet, DiffLine, DiffLineKind, SnippetLine};
 
 use super::*;
 
+fn working_for_card(card: &Card) -> rocky_proto::pipe::AgentStatus {
+    use rocky_proto::pipe::{AgentStatus, RepoInfo, Status};
+    AgentStatus {
+        key: AgentKey {
+            session_id: card.session_id.clone(),
+            agent_id: card.agent_id.clone(),
+        },
+        agent_type: None,
+        status: Status::Working,
+        action: None,
+        summary: None,
+        description: None,
+        failures: 0,
+        last_event_ms: 1_700,
+        quiet_10m: false,
+        repo: RepoInfo {
+            root: Some(card.root.clone()),
+            main_root: None,
+            name: "repo".into(),
+            branch: None,
+        },
+        prompt: None,
+        harness: None,
+    }
+}
+
+#[test]
+fn workspace_round_three_a_saved_turn_wins_before_the_next_turn_in_the_same_drain() {
+    use crate::view::Model;
+    use rocky_proto::pipe::{Status, StatusOp};
+
+    let a = sample_card("turn-a");
+    let mut b = working_for_card(&a);
+    let key = b.key.clone();
+    let mut live = Some((crate::cards_model::workspace_project(&b), key.clone()));
+    let upsert = |agent| ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent,
+    };
+    let mut model = Model::new();
+    model.apply(upsert(b.clone()));
+    let mut stopped = b.clone();
+    stopped.status = Status::Done;
+    stopped.last_event_ms = 2_000;
+    b.last_event_ms = 2_100;
+    let mut cards = WorkspaceCards::default();
+    let mut linger = SessionLinger::default();
+    let mut view = View::CardDetail;
+    let mut detail = None;
+    let mut diff = None;
+    let mut handoff = None;
+    for msg in [upsert(stopped), ServerMsg::Card { item: a }, upsert(b)] {
+        route_card_msg(
+            &msg,
+            &mut view,
+            cards.listing_for(&msg),
+            &mut detail,
+            &mut diff,
+            UiLang::En,
+        );
+        linger.observe(&msg, model.agents(), 2_100);
+        model.apply(msg);
+        remember_live_handoff(&mut handoff, live.as_ref(), &cards, &linger);
+    }
+    assert_eq!(model.agents()[&key].status, Status::Working);
+    assert!(linger.get(&key, 2_100).is_none());
+    let request = promote_live_detail(&mut live, &mut detail, handoff, None, || 10);
+    assert_eq!(
+        request,
+        Some(ClientMsg::CardDetail {
+            id: 10,
+            card_id: "turn-a".into(),
+            translate_to: None
+        })
+    );
+    assert_eq!(detail.as_ref().unwrap().card_id(), "turn-a");
+    assert!(live.is_none());
+}
+
 #[test]
 fn workspace_round_two_revision_reply_survives_disabling_translation() {
     let mut view = View::Agents;
@@ -55,32 +134,11 @@ fn workspace_round_two_revision_reply_survives_disabling_translation() {
 
 #[test]
 fn workspace_round_two_selected_grace_promotes_to_the_matching_saved_detail() {
-    use rocky_proto::pipe::{AgentStatus, RepoInfo, Status, StatusOp};
+    use rocky_proto::pipe::{Status, StatusOp};
 
     let mut card = sample_card("saved");
-    let key = AgentKey {
-        session_id: card.session_id.clone(),
-        agent_id: card.agent_id.clone(),
-    };
-    let agent = AgentStatus {
-        key: key.clone(),
-        agent_type: None,
-        status: Status::Working,
-        action: None,
-        summary: None,
-        description: None,
-        failures: 0,
-        last_event_ms: 1_700,
-        quiet_10m: false,
-        repo: RepoInfo {
-            root: Some(card.root.clone()),
-            main_root: None,
-            name: "repo".into(),
-            branch: None,
-        },
-        prompt: None,
-        harness: None,
-    };
+    let agent = working_for_card(&card);
+    let key = agent.key.clone();
     let project = crate::cards_model::workspace_project(&agent);
     let previous = [(key.clone(), agent.clone())].into_iter().collect();
     let mut finished = agent.clone();
@@ -104,30 +162,18 @@ fn workspace_round_two_selected_grace_promotes_to_the_matching_saved_detail() {
         let mut linger = SessionLinger::default();
         linger.observe(&event, &previous, 3_000);
         let mut live = Some((project.clone(), key.clone()));
-        let mut detail = None;
-        assert_eq!(
-            promote_live_detail(
-                &mut live,
-                &mut detail,
-                std::slice::from_ref(&older),
-                &linger,
-                None,
-                || 4
-            ),
-            None
-        );
-        assert!(live.is_some());
+        let mut cards = WorkspaceCards::default();
+        cards.history.on_push(older.clone());
+        let mut handoff = None;
+        remember_live_handoff(&mut handoff, live.as_ref(), &cards, &linger);
+        assert!(handoff.is_none());
         // The inbox matches a saved card before sweeping grace on the expiry tick.
         assert!(linger.get(&key, 15_000).is_none());
+        cards.history.on_push(card.clone());
+        remember_live_handoff(&mut handoff, live.as_ref(), &cards, &linger);
+        let mut detail = None;
         assert_eq!(
-            promote_live_detail(
-                &mut live,
-                &mut detail,
-                &[older.clone(), card.clone()],
-                &linger,
-                Some(QuoteLang::En),
-                || 5
-            ),
+            promote_live_detail(&mut live, &mut detail, handoff, Some(QuoteLang::En), || 5),
             Some(ClientMsg::CardDetail {
                 id: 5,
                 card_id: "saved".into(),

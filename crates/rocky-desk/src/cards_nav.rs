@@ -1,12 +1,11 @@
 //! Pure navigation, reconnect refresh, and inbox routing helpers for change card views.
 
-use rocky_proto::cards::Card;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::ProjectId;
 use crate::card_detail_model::{DetailModel, DetailState, DiffModel};
-use crate::cards_model::CardsModel;
+use crate::cards_model::{CardsModel, WorkspaceCards, workspace_project};
 use crate::i18n::UiLang;
 use crate::now_model::SessionLinger;
 use crate::search_input::{Key, SearchInput};
@@ -243,24 +242,35 @@ pub fn back_from_detail(
     *view = View::Agents;
 }
 
+/// Keeps the match even if a later message starts another turn on the same agent.
+pub(crate) fn remember_live_handoff(
+    handoff: &mut Option<String>,
+    live: Option<&(ProjectId, AgentKey)>,
+    cards: &WorkspaceCards,
+    linger: &SessionLinger,
+) {
+    if handoff.is_none()
+        && let Some((project, key)) = live
+        && let Some(entry) = linger.retained_entry(key)
+        && workspace_project(&entry.agent) == *project
+        && let Some(card) = cards.saved_turn(entry)
+    {
+        *handoff = Some(card.card_id.clone());
+    }
+}
+
 /// Opens the same saved turn that replaces the selected live row in Activity.
-pub(crate) fn promote_live_detail<'a>(
+pub(crate) fn promote_live_detail(
     live: &mut Option<(ProjectId, AgentKey)>,
     detail: &mut Option<DetailModel>,
-    cards: impl IntoIterator<Item = &'a Card>,
-    linger: &SessionLinger,
+    handoff: Option<String>,
     target: Option<QuoteLang>,
     next_id: impl FnOnce() -> u64,
 ) -> Option<ClientMsg> {
-    let (project, key) = live.as_ref()?;
-    let grace = linger.retained_entry(key)?;
-    if detail.is_some() || crate::cards_model::workspace_project(&grace.agent) != *project {
+    if live.is_none() || detail.is_some() {
         return None;
     }
-    let card = cards
-        .into_iter()
-        .find(|card| grace.matches_saved_turn(card))?;
-    let (selected, request) = DetailModel::open(card.card_id.clone(), next_id(), target);
+    let (selected, request) = DetailModel::open(handoff?, next_id(), target);
     *detail = Some(selected);
     *live = None;
     Some(request)
