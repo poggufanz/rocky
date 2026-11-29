@@ -2,6 +2,7 @@ import { parseExitCodeHeader } from "../../core/tool-result.js";
 import { asFields, field, parseFields, textField } from "../shared/field-extract.js";
 import { createFlatJsonDecoder } from "../shared/flat-json-decoder.js";
 import { exitCodeField, resultText, withExitEvidence, withShellSkip } from "../shared/tool-outcome.js";
+import type { NormalizedToolOutcome } from "../types.js";
 
 const EVENT_NAMES = {
   sessionStart: "SessionStart",
@@ -27,6 +28,14 @@ export function createCopilotDecoder(id: "copilot-cli" | "vscode") {
       const input = typeof args === "string" ? parseFields(args) : asFields(args);
       const command = textField(input, 32_768, "command");
       if (command === undefined) return undefined;
+      const outcome: NormalizedToolOutcome = {
+        command,
+        cwd: textField(record, 4096, "cwd"),
+        toolUseId: textField(record, 256, "toolUseId", "tool_use_id"),
+        exitCodeSource: "unknown",
+        edits: [],
+      };
+      if (field(record, "is_interrupt") === true) return withShellSkip({ ...outcome, interrupted: true });
       const result = asFields(field(record, "toolResult") ?? field(record, "tool_result") ?? field(record, "tool_response"));
       const error = resultText(field(record, "error"));
       const text = resultText(field(result, "textResultForLlm") ?? field(result, "text_result_for_llm"));
@@ -36,13 +45,9 @@ export function createCopilotDecoder(id: "copilot-cli" | "vscode") {
       // A successful result's display text can be arbitrary command output.
       const header = exitHeader(successful ? undefined : text) ?? exitHeader(error);
       return withShellSkip(withExitEvidence({
-        command,
-        cwd: textField(record, 4096, "cwd"),
-        toolUseId: textField(record, 256, "toolUseId", "tool_use_id"),
-        exitCodeSource: "unknown",
+        ...outcome,
         output: error ?? text,
         isError: event === "PostToolUseFailure",
-        edits: [],
       }, exitCodeField(record) ?? exitCodeField(result), header));
     },
   });

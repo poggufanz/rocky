@@ -68,6 +68,11 @@ test("Copilot projects the same native shell failure that Desk replays", async (
     kind: "failure", cmd: "npm test", cwd: "/work/demo", exitCode: 7, body: "error: test failed",
     agent: { vendor: "copilot-cli", session: "copilot-session", toolUseId: "shell-1" },
   });
+  const interrupted = decoder?.decodeHook({ ...payload, configuredEvent, is_interrupt: true });
+  assert.ok(interrupted);
+  assert.equal(interrupted.outcome?.exitCode, undefined);
+  assert.equal(interrupted.outcome?.exitCodeSource, "unknown");
+  assert.deepEqual(projectToToolResult(interrupted), { kind: "skip", reason: "interrupt" });
 });
 
 test("Copilot CLI hook keeps pre-tool permissions open and projects only safe metadata to Listening", async (t) => {

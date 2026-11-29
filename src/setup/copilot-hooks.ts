@@ -19,7 +19,8 @@ const POWERSHELL_WRAPPER = "try { ";
 const POWERSHELL_END = " } catch {}; exit 0";
 const BASH_END = " || true";
 const PERSONAL_ARG = " --personal";
-const REPO_HOOK_ARGS = /^(?:(hook agent-event|desk-hook) (?:copilot-cli|vscode)(?: [a-zA-Z]+)?|(hook listen-event) (?:copilot-cli|vscode) --surface local)$/u;
+const REPO_HOOK_ARGS = /^(?:(hook agent-event|desk-hook) (?:copilot-cli|vscode)(?: [a-zA-Z]+)?|(hook listen-event) (copilot-cli|vscode) --surface local)$/u;
+type ListenConsent = (harness: string) => boolean;
 
 export function copilotCliHookCommand(node: string, entry: string): string {
   const prefix = win32.isAbsolute(node) && !posix.isAbsolute(node) ? "& " : "";
@@ -166,8 +167,12 @@ export function copilotHookEdits(
       if (managed.size === 0) continue;
       owned = true;
       if (index === keep && active !== undefined) {
-        // Update the effective field in place to preserve the other platform's command.
-        if (entry[active] !== desired) edits.push({ path: [...path, index, active], value: desired });
+        // Keep shared POSIX launchers used by either POSIX platform.
+        const sharedPosix = windows && active === "command" && !unwrapCommand(managed.get(active)!).startsWith("& ")
+          && [PLATFORM_COMMAND_KEYS.linux, PLATFORM_COMMAND_KEYS.osx]
+            .some((keys) => activeCommandKey(entry, keys) === "command");
+        const updateKey = sharedPosix ? key : active;
+        if (entry[updateKey] !== desired) edits.push({ path: [...path, index, updateKey], value: desired });
       } else {
         const remove = desired === undefined ? [...managed.keys()] : redundantKeys[index];
         if (remove.length === present.length) {
@@ -187,12 +192,13 @@ export function copilotHookEdits(
   return { edits, owned: owned || snippets.length > 0, disabled, snippets };
 }
 
-function repoLane(args: string): string | undefined {
+function repoLane(args: string, listenConsent?: ListenConsent): string | undefined {
   const match = REPO_HOOK_ARGS.exec(args);
+  if (match?.[3] !== undefined && listenConsent?.(match[3]) === false) return undefined;
   return match?.[1] ?? match?.[2];
 }
 
-function repoRockyCommand(value: unknown): boolean {
+function repoRockyCommand(value: unknown, listenConsent?: ListenConsent): boolean {
   if (typeof value !== "string") return false;
   const command = value.trim();
   if (/[\r\n]/u.test(command)) return false;
@@ -201,7 +207,7 @@ function repoRockyCommand(value: unknown): boolean {
   const match = /^(.*) ((?:hook (?:agent-event|listen-event)|desk-hook) .+)$/u.exec(invocation.trim());
   if (match === null) return false;
   const [, launcher, args] = match;
-  const lane = repoLane(args);
+  const lane = repoLane(args, listenConsent);
   if (lane === undefined) return false;
   const plain = launcher.replace(/^& /u, "");
   const executable = /^"([^"]+)"$|^'((?:[^']|'')+)'$|^(\S+)$/u.exec(plain)?.slice(1).find(Boolean);
@@ -220,25 +226,25 @@ function repoRockyLauncher(executable: string, lane: string): boolean {
   return lane === "desk-hook" ? /^rocky-hook(?:\.exe)?$/u.test(name) : /^rocky(?:\.cmd|\.exe)?$/u.test(name);
 }
 
-function repoRockyExec({ exec, args }: JsonObject): boolean {
+function repoRockyExec({ exec, args }: JsonObject, listenConsent?: ListenConsent): boolean {
   if (typeof exec !== "string" || !Array.isArray(args) || args.some((arg) => typeof arg !== "string")) return false;
-  const lane = repoLane(args.join(" "));
+  const lane = repoLane(args.join(" "), listenConsent);
   if (lane !== undefined && repoRockyLauncher(exec, lane)) return true;
   const [script, ...rest] = args;
-  const scriptLane = repoLane(rest.join(" "));
+  const scriptLane = repoLane(rest.join(" "), listenConsent);
   return typeof script === "string" && (scriptLane === "hook agent-event" || scriptLane === "hook listen-event")
     && isRockyCliHookEntry(exec, script);
 }
 
-function hasRepoRockyHook(value: unknown, matches: (matcher: unknown) => boolean, depth = 0): boolean {
+function hasRepoRockyHook(value: unknown, matches: (matcher: unknown) => boolean, listenConsent?: ListenConsent, depth = 0): boolean {
   if (depth === 16) return false;
-  if (Array.isArray(value)) return value.some((entry) => hasRepoRockyHook(entry, matches, depth + 1));
+  if (Array.isArray(value)) return value.some((entry) => hasRepoRockyHook(entry, matches, listenConsent, depth + 1));
   if (value === null || typeof value !== "object") return false;
   const entry = value as JsonObject;
   if ((entry.type !== undefined && entry.type !== "command") || !matches(entry.matcher)) return false;
   const key = activeCommandKey(entry, commandKeys(process.platform === "win32" ? "powershell" : "bash"));
-  return (key === undefined ? repoRockyExec(entry) : repoRockyCommand(entry[key]))
-    || hasRepoRockyHook(entry.hooks, matches, depth + 1);
+  return (key === undefined ? repoRockyExec(entry, listenConsent) : repoRockyCommand(entry[key], listenConsent))
+    || hasRepoRockyHook(entry.hooks, matches, listenConsent, depth + 1);
 }
 
 function eventKey(name: string): string {
@@ -247,7 +253,7 @@ function eventKey(name: string): string {
   return key === "userpromptsubmitted" ? "userpromptsubmit" : key;
 }
 
-function copilotRepoHookFile(cwd: string, event?: string, toolName?: string): string | undefined {
+function copilotRepoHookFile(cwd: string, event?: string, toolName?: string, listenConsent?: ListenConsent): string | undefined {
   if (!isAbsolute(cwd) || /^[\\/]{2}/u.test(cwd) || /\p{Cc}/u.test(cwd) || cwd.split(/[\\/]/u).includes("..")) return undefined;
   let root = cwd;
   while (!lstatSync(join(root, ".git"), { throwIfNoEntry: false })) {
@@ -288,7 +294,7 @@ function copilotRepoHookFile(cwd: string, event?: string, toolName?: string): st
     const hooks = file.value.hooks;
     if (hooks === null || typeof hooks !== "object" || Array.isArray(hooks)) continue;
     if (Object.entries(hooks).some(([name, entries]) =>
-      (event === undefined || eventKey(name) === eventKey(event)) && hasRepoRockyHook(entries, matches))) {
+      (event === undefined || eventKey(name) === eventKey(event)) && hasRepoRockyHook(entries, matches, listenConsent))) {
       if (event !== undefined) return path;
       conflict ??= path;
     }
@@ -309,9 +315,9 @@ export function copilotRepoHookConflict(cwd: string): { kind: "conflict" | "erro
   }
 }
 
-export function copilotRepoOwnsEvent(cwd: string, event: string, toolName?: string): boolean {
+export function copilotRepoOwnsEvent(cwd: string, event: string, toolName?: string, listenConsent?: ListenConsent): boolean {
   try {
-    return copilotRepoHookFile(cwd, event, toolName) !== undefined;
+    return copilotRepoHookFile(cwd, event, toolName, listenConsent) !== undefined;
   } catch {
     return false;
   }

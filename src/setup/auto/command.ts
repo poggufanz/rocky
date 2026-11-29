@@ -16,7 +16,7 @@ import { AUTO_MCP_HARNESSES, detectHarnesses, validateConfigLocation, type Detec
 import {
   applyAll,
   applyShellOnly,
-  harnessEnabled,
+  harnessAllowsNewTargets,
   inspectAll,
   refusalReports,
   removeAll,
@@ -181,7 +181,9 @@ function syncScopeFields(ctx: AutoContext, result: AutoResult): void {
   const record = read.status === "valid" ? read.record : undefined;
   result.harness_off = [...(record?.harness_off ?? [])];
   if (result.action === "plan" || result.action === "status") {
-    const off = detectHarnesses(ctx.detect).map(({ id }) => id).filter((id) => !harnessEnabled(id, record));
+    const planned = new Set(result.targets.map(({ harness }) => harness));
+    const off = detectHarnesses(ctx.detect).map(({ id }) => id)
+      .filter((id) => !harnessAllowsNewTargets(id, record) && !planned.has(id));
     result.harness_off = [...new Set([...result.harness_off, ...off])];
   }
   result.shell_hook = record?.shell_hook ?? true;

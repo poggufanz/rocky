@@ -26,6 +26,8 @@ import { copilotCliHookCommand, copilotEventCommand, copilotHookEdits } from "..
 import { cursorCliHookCommand, cursorHookEdits } from "../setup/cursor-hooks.js";
 import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
 import { antigravityCliHookCommand } from "../setup/antigravity-hooks.js";
+import { antigravityMcpPaths } from "../setup/harness-antigravity.js";
+import { toGeminiEntry } from "../setup/harness-gemini-cli.js";
 import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
@@ -330,6 +332,34 @@ for (const [profile, folder] of [["antigravity-cli", "config"], ["antigravity-id
     assert.deepEqual(mcpReport(await applyAll(ctx, record)), { ...target, state: "written" });
   });
 }
+
+test("Antigravity still tracks and removes the CLI MCP registration after the IDE appears", async (t) => {
+  const { ctx, home, record } = hookFixture(t);
+  const [ide, cli] = antigravityMcpPaths(home);
+  const other = { command: "keep" };
+  const config = JSON.stringify({ mcpServers: { other, rocky: toGeminiEntry(ctx.registration) } });
+  mkdirSync(dirname(cli), { recursive: true });
+  writeFileSync(cli, config);
+  mkdirSync(dirname(ide));
+  const emptyIde = JSON.stringify({ mcpServers: { other } });
+  writeFileSync(ide, emptyIde);
+
+  const forAntigravity = (reports: ReturnType<typeof inspectAll>) =>
+    reports.filter(({ harness }) => harness === "antigravity");
+  const current = [{ harness: "antigravity", kind: "mcp", path: cli, state: "ok" }];
+  assert.deepEqual(forAntigravity(inspectAll(ctx, record)), current);
+  assert.deepEqual(forAntigravity(await applyAll(ctx, record)), current);
+  assert.equal(readFileSync(ide, "utf8"), emptyIde);
+  assert.ok(readExpected(ctx.rockyHome).files.some(({ path }) => path === cli));
+
+  for (const remove of [() => removeHarness(ctx, record, "antigravity"), () => removeAll(ctx, record)]) {
+    for (const path of [ide, cli]) writeFileSync(path, config);
+    const removed = forAntigravity(await remove()).filter(({ kind, state }) => kind === "mcp" && state === "written");
+    assert.deepEqual(removed.map(({ path }) => path), [ide, cli]);
+    for (const path of [ide, cli]) assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { mcpServers: { other } });
+    assert.equal(readExpected(ctx.rockyHome).files.some(({ path }) => path === cli || path === ide), false);
+  }
+});
 
 test("Antigravity migrates hooks to Desk in place and leaves conflicting workspace hooks read-only", async (t) => {
   const { root, home, ctx } = fixture(t);
@@ -824,9 +854,20 @@ test("setup migrates and deduplicates legacy Copilot hooks from a conflicting re
   const stopArgs = [ctx.paths.entryPath, "hook", "agent-event", "copilot-cli", "agentStop", "--personal"];
   assert.equal(runHook(process.execPath, stopArgs, nested, "repo-b-stop"), "");
   assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-commented", "repo-b-disabled", "repo-b-bash"]);
+
+  env.ROCKY_LISTEN_HOSTS = "copilot-cli";
+  for (const [session, config] of [["unconsented-exec", repoConfig], ["unconsented-shell", shellConfig]] as const) {
+    writeFileSync(repoFile, JSON.stringify(config));
+    assert.equal(runHook(shell, shellArgs, nested, session), allow);
+    assert.equal(runHook(process.execPath, repoArgs, nested, session), "");
+  }
+  assert.deepEqual(sessions("copilot-cli"), [
+    "repo-a", "repo-b-commented", "repo-b-disabled", "repo-b-bash", "unconsented-exec", "unconsented-shell",
+  ]);
+  assert.deepEqual(sessions("vscode"), ["repo-b"]);
 });
 
-test("ordinary Copilot apply preserves each platform's separate hook", (t) => {
+test("ordinary Copilot apply preserves separate hooks and shared POSIX launchers", (t) => {
   const { root } = fixture(t);
   const path = join(root, "rocky.json");
   const windows = copilotCliHookCommand("C:\\node.exe", "C:\\node_modules\\@poggufanz\\rocky-cli\\dist\\index.js");
@@ -846,6 +887,11 @@ test("ordinary Copilot apply preserves each platform's separate hook", (t) => {
   assert.deepEqual(afterPosix.hooks.sessionStart, [
     { powershell: copilotEventCommand(windows, event) }, { bash: copilotEventCommand(posix, event) },
   ]);
+  const shared = { version: 1, hooks: { sessionStart: [{ command: oldBash }] } };
+  writeFileSync(path, JSON.stringify(shared));
+  const updated = apply(shared, windows);
+  assert.deepEqual(updated.hooks.sessionStart, [{ command: oldBash, powershell: copilotEventCommand(windows, event) }]);
+  assert.deepEqual(copilotHookEdits(updated, windows, []).edits, []);
 });
 
 test("Desk's replay fixtures contain exactly the installed Cursor and Copilot events", (t) => {

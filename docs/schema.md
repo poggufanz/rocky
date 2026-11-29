@@ -504,8 +504,10 @@ guard messages.
 both must be 1. `state` is `approved`, `later`, or `removed`. `at` is epoch
 milliseconds. `harness_off` lists explicit opt-outs. `harness_on` lists
 explicit opt-ins and defaults to empty in older records. Desk auto-setup
-requires an opt-in for detected harnesses whose Rocky status is below
-`verified`. `shell_hook` says whether the shell hook is in scope.
+requires an opt-in before adding targets for a detected harness whose Rocky
+status is below `verified`. Under an existing approval, owned MCP targets
+stay in scope until the harness is switched off. `shell_hook` says whether
+the shell hook is in scope.
 
 `config_dirs` holds the locations a harness was found at, each with the
 epoch-millisecond `last_seen` of the last sighting. An entry is a directory

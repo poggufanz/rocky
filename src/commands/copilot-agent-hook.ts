@@ -12,6 +12,7 @@ export async function copilotAgentHook(
   started: number,
   recordListening?: (fields: ListeningHookFields) => void | Promise<void>,
   personal = false,
+  listenConsent?: (harness: string) => boolean,
 ): Promise<string> {
   let allow = configuredEvent === "preToolUse" || configuredEvent === "PreToolUse";
   try {
@@ -24,7 +25,7 @@ export async function copilotAgentHook(
       const event = decoded.eventName;
       const matchedRepoHook = cwd !== undefined && event !== undefined
         && (await import("../setup/copilot-hooks.js")).copilotRepoOwnsEvent(cwd, event,
-          textField(payload, 256, "tool_name", "toolName", "tool"));
+          textField(payload, 256, "tool_name", "toolName", "tool"), listenConsent);
       if (!matchedRepoHook) {
         await recordListening?.(decoded.listening);
         if (!allow && (event === "PostToolUse" || event === "PostToolUseFailure")) {

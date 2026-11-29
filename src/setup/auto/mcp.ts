@@ -23,7 +23,7 @@ import {
   type TomlBlock,
 } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
-import { resolveAntigravityMcpPath } from "../harness-antigravity.js";
+import { antigravityMcpPaths, resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
 import { resolveCursorMcpPath, toCursorEntry } from "../harness-cursor.js";
 import {
@@ -47,6 +47,8 @@ export interface McpTarget {
   path: string;
   format: "json" | "toml";
   legacy?: boolean;
+  /** Retain an existing registration here without installing a second copy by default. */
+  existingOnly?: boolean;
   /** The environment value or recorded location this path was derived from. */
   source?: string;
   /** A security refusal decided when the target was resolved, before any write. */
@@ -175,13 +177,14 @@ export function mcpTargets(
   const format = harness === "codex" ? "toml" as const : "json" as const;
   const targets: McpTarget[] = [];
   const seen = new Set<string>();
-  const push = (path: string, extra: { legacy?: boolean; source?: string } = {}): void => {
+  const push = (path: string, extra: Pick<McpTarget, "legacy" | "source" | "existingOnly"> = {}): void => {
     const key = canonicalPath(path, { platform: d.platform });
     if (key.length === 0 || seen.has(key)) return;
     seen.add(key);
     const target: McpTarget = { harness, path, format };
     if (extra.legacy === true) target.legacy = true;
     if (extra.source !== undefined) target.source = extra.source;
+    if (extra.existingOnly === true) target.existingOnly = true;
     const refusal = refusalOf(target, d);
     if (refusal !== undefined) target.refusal = refusal;
     targets.push(target);
@@ -202,6 +205,9 @@ export function mcpTargets(
   const cursorHome = harness === "cursor" ? d.env.CURSOR_HOME : undefined;
   if (cursorHome) push(locationTargetPath(harness, cursorHome), { source: cursorHome });
   for (const location of locations) push(locationTargetPath(harness, location), { source: location });
+  if (harness === "antigravity") {
+    for (const path of antigravityMcpPaths(d.home)) push(path, { existingOnly: true });
+  }
   return targets;
 }
 

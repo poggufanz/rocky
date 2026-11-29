@@ -42,6 +42,7 @@ import {
   type ConsentRecord,
   type ConsentState,
   type ExpectedFile,
+  type ExpectedRecord,
   type McpHarnessId,
 } from "./state.js";
 import type { AutoTargetReport } from "./types.js";
@@ -92,28 +93,46 @@ function readyMcpTargets(harness: McpHarnessId, d: DetectEnv, locations: readonl
   return targets.filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
 }
 
-export function harnessEnabled(harness: McpHarnessId, record: ConsentRecord | undefined): boolean {
+export function harnessAllowsNewTargets(harness: McpHarnessId, record: ConsentRecord | undefined): boolean {
   return !record?.harness_off.includes(harness) && (getHarnessDefinition(harness).matrix.rockyStatus === "verified"
     || record?.harness_on?.includes(harness) === true);
 }
 
-function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
-  const harnesses = detectHarnesses(ctx.detect).map(({ id }) => id).filter((id) => harnessEnabled(id, record));
+function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: ExpectedRecord): Scope {
+  const harnesses: McpHarnessId[] = [];
+  const mcp: McpTarget[] = [];
+  for (const { id } of detectHarnesses(ctx.detect)) {
+    const enabled = harnessAllowsNewTargets(id, record);
+    if (record?.harness_off.includes(id) || (!enabled && record?.state !== "approved")) continue;
+    const targets = readyMcpTargets(id, ctx.detect, locationsOf(record, id)).filter((target) => {
+      if (enabled && !target.existingOnly) return true;
+      // Keep an already monitored registration in scope when its entry drifts.
+      const snippets = mcpSnippets(target, ctx.registration);
+      if (expected.files.some((file) => file.path === target.path
+        && snippets.every((snippet) => file.snippets.includes(snippet)))) return true;
+      const { state } = inspectMcp(target, ctx.registration, expected.history[target.path] ?? []);
+      return state === "ok" || state === "stale";
+    });
+    if (enabled || targets.length > 0) harnesses.push(id);
+    mcp.push(...targets);
+  }
   return {
     harnesses,
     hooks: AUTO_HOOK_ADAPTERS.map(({ harness, plan }) => ({
       harness,
-      plan: plan(ctx, harnesses.includes(harness) ? locationsOf(record, harness) : undefined),
+      plan: plan(ctx, harnesses.includes(harness) && harnessAllowsNewTargets(harness, record)
+        ? locationsOf(record, harness) : undefined),
     })),
-    mcp: harnesses.flatMap((harness) => readyMcpTargets(harness, ctx.detect, locationsOf(record, harness))),
+    mcp,
     shell: record === undefined || record.shell_hook,
   };
 }
 
 /** Read-only plan over every in-scope target; writes nothing. */
 export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined): AutoTargetReport[] {
-  const scope = scopeOf(ctx, record);
-  const { history } = readExpected(ctx.rockyHome);
+  const expected = readExpected(ctx.rockyHome);
+  const scope = scopeOf(ctx, record, expected);
+  const { history } = expected;
   const reports: AutoTargetReport[] = [];
   for (const harness of scope.harnesses) {
     const hook = scope.hooks.find((hook) => hook.harness === harness);
@@ -203,7 +222,7 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
   }
   const run: HookApplyState = { expected: readExpected(ctx.rockyHome), reports: [], candidates: [] };
   const { reports, candidates } = run;
-  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs });
+  const scope = scopeOf(ctx, { ...record, config_dirs: configDirs }, run.expected);
   const hooks = scope.hooks.map(({ harness, plan }) => ({
     harness,
     ...plan.prepareApply(run, locationsOf(record, harness)),

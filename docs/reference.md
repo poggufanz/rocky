@@ -83,7 +83,7 @@ Older releases could install a managed voice skill for Codex and Claude Code. Th
 
 Gemini CLI's Rocky MCP registration uses `~/.gemini/settings.json` on Windows, macOS, and Linux. Antigravity uses `~/.gemini/config/mcp_config.json` when a CLI profile or shared config directory is present. An existing `~/.gemini/antigravity` directory takes precedence and uses its own `mcp_config.json`.
 
-Desk approval enables automatic setup for detected, verified harnesses. Use the individual harness control in Desk Settings to opt into a detected harness awaiting verification.
+Desk approval enables automatic setup for detected, verified harnesses and keeps existing owned MCP registrations in scope. Use the individual harness control in Desk Settings to add new targets for a detected harness awaiting verification.
 
 ### Codex agent hooks
 

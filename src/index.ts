@@ -652,7 +652,7 @@ function runCopilotAgentEvent(
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
         handle: (bytes) => copilotAgentHook(harness, bytes, event, started,
-          listeningRecorder(harness, bytes.byteLength), personal),
+          listeningRecorder(harness, bytes.byteLength), personal, listenHostConsent),
       };
     },
     onReadError: "drop",
