@@ -1,0 +1,142 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test, type TestContext } from "node:test";
+import { hookBinPath } from "../setup/auto/state.js";
+import { disposeSharedFakeHook, installFakeHook, removeTreeWithRetry } from "./shell-env-fixture.js";
+
+const entry = join(process.cwd(), "dist", "index.js");
+const windows = process.platform === "win32";
+
+after(disposeSharedFakeHook);
+
+function fixture(t: TestContext) {
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-wrap-")));
+  t.after(() => removeTreeWithRetry(cwd));
+  const home = join(cwd, "rocky home");
+  const env = { ...process.env, ROCKY_HOME: home, ROCKY_AGENT_SESSION: "old-session" };
+  function run(args: readonly string[], input?: string) {
+    return spawnSync(process.execPath, [entry, "wrap", ...args], {
+      cwd, env, input, encoding: "utf8", timeout: 15_000,
+    });
+  }
+  return { cwd, home, run };
+}
+
+function installDeskStub(cwd: string, home: string): void {
+  if (windows) {
+    installFakeHook(home);
+  } else {
+    const bin = hookBinPath(home, process.platform);
+    mkdirSync(join(home, "bin"), { recursive: true });
+    const node = process.execPath.replaceAll("'", "'\"'\"'");
+    writeFileSync(bin, `#!/bin/sh\nexec '${node}' "$@"\n`, { mode: 0o755 });
+  }
+  writeFileSync(join(cwd, "desk-hook"), `
+    const fs = require("node:fs");
+    const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync("events.jsonl", JSON.stringify({ argv: process.argv.slice(2), payload }) + "\\n");
+    process.stdout.write("hook stdout");
+    process.stderr.write("hook stderr");
+    process.exitCode = 8;
+  `);
+}
+
+test("wrap shows help and rejects invalid arguments on stderr", (t) => {
+  const { run } = fixture(t);
+  const help = run(["--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  assert.equal(help.stdout, "");
+  assert.match(help.stderr, /^rocky: Launch an agent in a Rocky session\./);
+  for (const args of [[], ["node"], ["--"], ["--", ""], ["--harness", "--", "node"],
+    ["--harness", "invalid name", "--", "node"], ["--harness", "one", "--harness", "two", "--", "node"]]) {
+    const result = run(args);
+    assert.equal(result.status, 2, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /^rocky: /);
+    assert.match(result.stderr, /usage: rocky wrap \[--harness <name>\] -- <cmd> \[args\.\.\.\]/);
+  }
+});
+
+test("wrap preserves streams, argv and exit code with Desk absent", (t) => {
+  const { run } = fixture(t);
+  const args = ["--harness", "", "two words", 'a"b', "& echo literal"];
+  const input = "input from stdin\n";
+  const child = `
+    process.stdout.write(JSON.stringify({ args: process.argv.slice(1), input: require("node:fs").readFileSync(0, "utf8") }));
+    process.stderr.write("child stderr\\n");
+    process.exitCode = 42;
+  `;
+  const result = run(["--", process.execPath, "-e", child, "--", ...args], input);
+  assert.equal(result.status, 42, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { args, input });
+  assert.equal(result.stderr, "child stderr\n");
+});
+
+for (const harness of ["generic", "custom-agent"]) {
+  test(`wrap sends ordered ${harness} Desk events with the child's session ID and cwd`, (t) => {
+    const { cwd, home, run } = fixture(t);
+    installDeskStub(cwd, home);
+    const child = `
+      const start = JSON.parse(require("node:fs").readFileSync("events.jsonl", "utf8").trim());
+      if (start.payload.session_id !== process.env.ROCKY_AGENT_SESSION) process.exit(1);
+      process.stdout.write(process.env.ROCKY_AGENT_SESSION);
+      process.exitCode = 17;
+    `;
+    const options = harness === "generic" ? [] : ["--harness", harness];
+    const result = run([...options, "--", process.execPath, "-e", child]);
+    assert.equal(result.status, 17, result.stderr);
+    assert.equal(result.stderr, "");
+    const session_id = result.stdout;
+    assert.match(session_id, /^[0-9a-f-]{36}$/);
+    const events = readFileSync(join(cwd, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events, ["SessionStart", "Stop"].map((hook_event_name) => ({
+      argv: [harness],
+      payload: { hook_event_name, session_id, cwd },
+    })));
+  });
+}
+
+test("wrap sends Stop after a signal-derived exit", { skip: windows }, (t) => {
+  const { cwd, home, run } = fixture(t);
+  installDeskStub(cwd, home);
+  const result = run(["--", process.execPath, "-e", 'process.kill(process.pid, "SIGINT")']);
+  assert.equal(result.status, 130, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, "");
+  const events = readFileSync(join(cwd, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((event) => [event.argv[0], event.payload.hook_event_name]), [
+    ["generic", "SessionStart"], ["generic", "Stop"],
+  ]);
+});
+
+test("wrap fails open when the Desk hook cannot spawn or times out", (t) => {
+  const { cwd, home, run } = fixture(t);
+  mkdirSync(join(home, "bin"), { recursive: true });
+  writeFileSync(hookBinPath(home, process.platform), "invalid executable");
+  const args = ["--", process.execPath, "-e", 'process.stdout.write("started"); process.exitCode = 5'];
+  const broken = run(args);
+  assert.equal(broken.status, 5, broken.stderr);
+  assert.equal(broken.stdout, "started");
+  assert.equal(broken.stderr, "");
+
+  const timeoutHome = join(home, "timeout");
+  installDeskStub(cwd, timeoutHome);
+  writeFileSync(join(cwd, "desk-hook"), "setInterval(() => {}, 1000);");
+  const timedOut = spawnSync(process.execPath, [entry, "wrap", ...args], {
+    cwd, env: { ...process.env, ROCKY_HOME: timeoutHome }, encoding: "utf8", timeout: 15_000,
+  });
+  assert.equal(timedOut.status, 5, timedOut.stderr);
+  assert.equal(timedOut.stdout, "started");
+  assert.equal(timedOut.stderr, "");
+});
+
+test("wrap reports a missing wrapped executable", (t) => {
+  const { cwd, run } = fixture(t);
+  const result = run(["--", join(cwd, "missing-executable")]);
+  assert.equal(result.status, 127, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /^rocky: Could not start the wrapped command\./);
+});
