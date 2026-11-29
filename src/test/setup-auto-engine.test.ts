@@ -28,7 +28,7 @@ import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
 import { antigravityCliHookCommand } from "../setup/antigravity-hooks.js";
 import { antigravityMcpPaths } from "../setup/harness-antigravity.js";
 import { toGeminiEntry } from "../setup/harness-gemini-cli.js";
-import { toOpencodeEntry } from "../setup/harness-opencode.js";
+import { opencodePluginPath, toOpencodeEntry } from "../setup/harness-opencode.js";
 import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
 import { AUTO_HOOK_ADAPTERS } from "../setup/auto/hook-adapters.js";
 import { mcpTargets } from "../setup/auto/mcp.js";
@@ -102,7 +102,9 @@ function hookFixture(t: test.TestContext) {
 
 test("registered hook adapters plan and apply in detection order, and remove even when disabled", async (t) => {
   const { ctx, home, record, settings, hooks } = hookFixture(t);
-  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), ["claude-code", "codex", "gemini-cli", "cursor", "copilot-cli", "antigravity"]);
+  assert.deepEqual(AUTO_HOOK_ADAPTERS.map(({ harness }) => harness), [
+    "claude-code", "codex", "gemini-cli", "cursor", "copilot-cli", "antigravity", "opencode",
+  ]);
   const orderedTargets = [
     ["claude-code", "agent-hooks", settings],
     ["claude-code", "desk-hooks", settings],
@@ -124,7 +126,10 @@ test("registered hook adapters plan and apply in detection order, and remove eve
 
   record.harness_off = ["claude-code", "codex"];
   const removed = (await removeAll(ctx, record)).map(targetOrder);
-  assert.deepEqual(removed.slice(0, 4), [orderedTargets[0], orderedTargets[1], orderedTargets[3], orderedTargets[2]]);
+  assert.deepEqual(removed.slice(0, 5), [
+    orderedTargets[0], orderedTargets[1], orderedTargets[3],
+    ["opencode", "desk-hooks", opencodePluginPath(ctx.detect)], orderedTargets[2],
+  ]);
   assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), {});
   assert.deepEqual(JSON.parse(readFileSync(hooks, "utf8")), {});
   assert.deepEqual(readExpected(ctx.rockyHome).files, []);

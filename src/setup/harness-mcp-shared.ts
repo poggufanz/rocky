@@ -119,7 +119,7 @@ interface JsonMcpAdapterConfig {
   containerKey: string;
   containerLabel?: string;
   throwOnMalformedContainerRemoval?: boolean;
-  toEntry(registration: McpRegistration): Record<string, unknown>;
+  toEntry(registration: McpRegistration, existing?: unknown): Record<string, unknown>;
   fromEntry?(entry: unknown): McpRegistration | undefined;
   listArgs?: readonly string[];
 }
@@ -211,14 +211,15 @@ export function createJsonMcpAdapter(
         return { client, status: "failed", detail: inspection.detail };
       }
       if (inspection.state === "identical") return { client, status: "already-configured" };
+      const existing = prior.status === "valid" ? (prior.value[containerKey] as Record<string, unknown> | undefined)?.rocky : undefined;
       if (inspection.state === "conflict") {
         if (!replace) return { client, status: "requires-confirmation", detail: conflict, manualRegistration: registration };
-        const stored = storedEntry((prior.value[containerKey] as Record<string, unknown>).rocky, true);
+        const stored = storedEntry(existing, true);
         if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
           return { client, status: "failed", detail: "refusing to replace a rocky entry not owned by Rocky; resolve manually" };
         }
       }
-      const written = writeRockyMcpEntry(target, containerKey, config.toEntry(registration), prior, true);
+      const written = writeRockyMcpEntry(target, containerKey, config.toEntry(registration, existing), prior, true);
       if (written.status !== "written") {
         return { client, status: "failed", detail: `${label} write stopped before mutation (${written.status}); target unchanged` };
       }

@@ -14,7 +14,7 @@ import {
 test("registry preserves the existing ID order and appends generic", () => {
   assert.deepEqual(HARNESS_IDS, [
     "claude-code", "codex", "opencode", "antigravity", "cursor", "devin",
-    "omp", "dsh", "vscode", "copilot-cli", "gemini-cli", "generic",
+    "omp", "pi", "dsh", "vscode", "copilot-cli", "gemini-cli", "generic",
   ]);
   assert.equal(isHarnessId("claude-desktop"), false);
   assert.equal(isHarnessId("codex"), true);
@@ -26,7 +26,7 @@ test("all harnesses declare their family and Desk support", () => {
     "claude-json": ["claude-code", "codex"],
     "gemini-json": ["antigravity", "gemini-cli"],
     "flat-json": ["cursor", "devin", "vscode", "copilot-cli"],
-    "js-plugin": ["opencode", "omp"],
+    "js-plugin": ["opencode", "omp", "pi"],
     "toml-yaml": [],
     "mcp-only": ["dsh"],
     generic: ["generic"],
@@ -36,12 +36,17 @@ test("all harnesses declare their family and Desk support", () => {
     assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.family === family).map((def) => def.id), ids);
   }
   assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.deskSupported).map((def) => def.id), [
-    "claude-code", "codex", "antigravity", "cursor", "vscode", "copilot-cli", "gemini-cli", "generic",
+    "claude-code", "codex", "opencode", "antigravity", "cursor", "omp", "pi", "vscode", "copilot-cli",
+    "gemini-cli", "generic",
   ]);
   assert.equal(getHarnessDefinition("cursor").matrix.rockyStatus, "documented");
   assert.equal(getHarnessDefinition("antigravity").matrix.rockyStatus, "documented");
   assert.equal(getHarnessDefinition("copilot-cli").matrix.rockyStatus, "probe-required");
   assert.equal(getHarnessDefinition("vscode").matrix.rockyStatus, "unverified");
+  for (const id of ["opencode", "omp", "pi"] as const) {
+    assert.equal(getHarnessDefinition(id).matrix.rockyStatus, "documented");
+  }
+  assert.deepEqual(surfacesFor("pi"), ["cli"]);
 });
 
 test("registry exposes literal MCP configuration hints", () => {

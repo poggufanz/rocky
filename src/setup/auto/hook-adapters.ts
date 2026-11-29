@@ -4,6 +4,7 @@ import { geminiHookAdapter } from "./gemini-hooks.js";
 import { cursorHookAdapter } from "./cursor-hooks.js";
 import { copilotHookAdapter } from "./copilot-hooks.js";
 import { antigravityHookAdapter } from "./antigravity-hooks.js";
+import { opencodeHookAdapter } from "./opencode-hooks.js";
 import type { DetectEnv } from "./detect.js";
 import type { ExpectedFile, ExpectedRecord, McpHarnessId } from "./state.js";
 import type { AutoTargetReport, Paths } from "./types.js";
@@ -53,4 +54,5 @@ export interface AutoHookAdapter {
 /** Hook removal follows registration order, including for undetected or disabled harnesses. */
 export const AUTO_HOOK_ADAPTERS: readonly AutoHookAdapter[] = [
   claudeHookAdapter, codexHookAdapter, geminiHookAdapter, cursorHookAdapter, copilotHookAdapter, antigravityHookAdapter,
+  opencodeHookAdapter,
 ];

@@ -1,8 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import childProcess, { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { setImmediate } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { renderOpencodePlugin } from "../setup/opencode-plugin.js";
+import { loadHarnessDecoder } from "../harnesses/index.js";
+import { projectToListening } from "../harnesses/projections/to-listening.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const template = join(here, "..", "shell", "opencode-rocky-plugin.ts");
@@ -31,4 +39,145 @@ test("plugin template has zero imports besides node:child_process", () => {
   for (const spec of imports) {
     assert.ok(spec === "node:child_process", `unexpected dependency ${spec}`);
   }
+});
+
+test("the managed file executes the V1 and V2 hooks and sends bounded observations to Desk or CLI", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "rocky-opencode-runtime-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
+  const pluginPath = join(directory, "rocky-opencode.js");
+  const entry = join(directory, "index.js");
+  const desk = join(directory, "rocky-hook.exe");
+  writeFileSync(pluginPath, renderOpencodePlugin({
+    rockyHome: directory, paths: { nodePath: process.execPath, entryPath: entry, deskHookBin: desk },
+  }));
+  const sent: Array<{ command: string; argv: string[]; payload: Record<string, unknown> }> = [];
+  let deskAvailable = false;
+  let nodeThrows = false;
+  const original = childProcess.spawn;
+  const previousHosts = process.env.ROCKY_LISTEN_HOSTS;
+  t.after(() => {
+    childProcess.spawn = original;
+    syncBuiltinESMExports();
+    if (previousHosts === undefined) delete process.env.ROCKY_LISTEN_HOSTS;
+    else process.env.ROCKY_LISTEN_HOSTS = previousHosts;
+  });
+  process.env.ROCKY_LISTEN_HOSTS = "opencode";
+  childProcess.spawn = ((command: string, argv: string[], options: childProcess.SpawnOptions) => {
+    assert.equal(options.shell, undefined);
+    assert.equal(options.detached, true);
+    if (command === process.execPath && nodeThrows) throw new Error("spawn denied");
+    const unavailable = command === desk && !deskAvailable;
+    const child = Object.assign(new EventEmitter(), {
+      stdin: Object.assign(new EventEmitter(), {
+        end(bytes: string) {
+          if (!unavailable) sent.push({ command, argv, payload: JSON.parse(bytes) });
+          queueMicrotask(() => child.emit(unavailable ? "error" : "spawn", new Error("ENOENT")));
+        },
+      }),
+      unref() {},
+    });
+    return child;
+  }) as unknown as typeof childProcess.spawn;
+  syncBuiltinESMExports();
+
+  const plugin = (await import(pathToFileURL(pluginPath).href)).default;
+  assert.equal(plugin.id, "rocky.opencode");
+  const v1 = await plugin.server({ directory });
+  const shell = { sessionID: "ses_V1", tool: "bash", callID: "call_1", args: { command: "pwd", prompt: "secret" } };
+  await v1["tool.execute.before"](shell, { args: shell.args });
+  assert.equal(sent.length, 0, "hook returns before spawning Rocky");
+  await v1["tool.execute.after"](shell, { metadata: { exit: 2 }, output: "Error: failed", response: "secret" });
+  await v1["chat.message"]({ sessionID: "ses_V1", prompt: "secret" });
+  await v1.event({ event: { type: "session.idle", properties: { sessionID: "ses_V1" } } });
+  await setImmediate();
+  assert.deepEqual(sent.map(({ argv }) => argv), Array.from({ length: 4 }, () => [entry, "hook", "agent-event", "opencode"]));
+  assert.deepEqual(sent.map(({ payload }) => payload.eventName), ["PreToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop"]);
+  assert.equal(sent[0].payload.command, undefined);
+  assert.equal(sent[1].payload.command, "pwd");
+  assert.equal(sent[1].payload.exitCode, 2);
+  assert.equal(sent[1].payload.errorHead, "Error: failed");
+  assert.doesNotMatch(JSON.stringify(sent), /secret/);
+
+  sent.length = 0;
+  deskAvailable = true;
+  const hooks = new Map<string, (event: unknown) => void>();
+  let subscription: AbortSignal | undefined;
+  const dispose = await plugin.setup({
+    location: { directory },
+    tool: { async hook(name: string, callback: (event: unknown) => void) { hooks.set(name, callback); } },
+    event: { async *subscribe({ signal }: { signal: AbortSignal }) {
+      subscription = signal;
+      for (const type of ["session.created", "session.execution.started", "session.execution.failed", "session.deleted"]) {
+        yield { type, id: `evt_${type}`, data: { sessionID: "ses_V2", thinking: "secret" } };
+      }
+    } },
+  });
+  const edit = { sessionID: "ses_V2", tool: "edit", id: "call_2", messageID: "msg_2", input: { filePath: "a.ts", args: "secret" } };
+  hooks.get("execute.before")?.(edit);
+  hooks.get("execute.after")?.({ ...edit, status: "completed", result: { output: "secret" } });
+  await setImmediate();
+  await setImmediate();
+  const deskEvents = sent.filter(({ command }) => command === desk);
+  assert.deepEqual(deskEvents.map(({ payload }) => payload.eventName).sort(),
+    ["PostToolUse", "PreToolUse", "SessionEnd", "SessionStart", "Stop", "UserPromptSubmit"]);
+  assert.ok(deskEvents.every(({ argv, payload }) =>
+    argv.join(" ") === "desk-hook opencode" && payload.session_id === "ses_V2" && payload.hook_event_name === payload.eventName));
+  assert.equal(deskEvents.find(({ payload }) => payload.eventName === "PreToolUse")?.payload.tool_input, undefined);
+  assert.deepEqual(deskEvents.find(({ payload }) => payload.eventName === "PostToolUse")?.payload.tool_input, { file_path: "a.ts" });
+  assert.equal(sent.filter(({ argv }) => argv.includes("listen-event")).length, deskEvents.length);
+  assert.doesNotMatch(JSON.stringify(sent), /secret/);
+  const decoder = await loadHarnessDecoder("opencode");
+  assert.equal(decoder?.decodeHook(deskEvents[0].payload)?.sessionId, "ses_V2");
+  dispose();
+  assert.equal(subscription?.aborted, true);
+
+  deskAvailable = false;
+  nodeThrows = true;
+  const partial = await plugin.setup({ tool: { hook() { throw new Error("hook unavailable"); } } });
+  await v1["tool.execute.before"](shell);
+  await setImmediate();
+  partial();
+});
+
+test("OpenCode rejects unknown events and strips extra fields and file claims before Listening", async () => {
+  const decoder = await loadHarnessDecoder("opencode");
+  const payload = {
+    eventName: "PreToolUse", sessionId: "ses_opencode", toolName: "bash", command: "private",
+    prompt: "private", args: { private: true }, response: "private", transcript: "private", thinking: "private",
+    repoRoot: process.cwd(), fileRel: "private", episode: "private", summaryRef: "private",
+  };
+  const decoded = decoder?.decodeHook(payload);
+  assert.ok(decoded);
+  assert.equal(decoded.outcome, undefined);
+  assert.equal(decoder?.decodeHook({ ...payload, eventName: "constructor" }), undefined);
+  assert.equal(decoder?.decodeHook({ ...payload, sessionId: "../invalid" }), undefined);
+  const listening = projectToListening(decoded, { hostConsent: true, repoConsent: true, surface: "cli" });
+  assert.deepEqual(listening?.refs, { session: payload.sessionId });
+  assert.doesNotMatch(JSON.stringify(listening), /private|direct|wrote_version/);
+});
+
+test("the OpenCode CLI lane records only witnessed shell outcomes under the OpenCode agent stamp", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-opencode-agent-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const entry = fileURLToPath(new URL("../index.js", import.meta.url));
+  const payload = {
+    sessionId: "ses_opencode", toolName: "bash", toolUseId: "call_1", cwd: home,
+    command: "rocky-opencode-test", exitCode: 3, errorHead: "Error: synthetic command failure",
+  };
+  const send = (eventName: string) => {
+    const result = spawnSync(process.execPath, [entry, "hook", "agent-event", "opencode"], {
+      cwd: home, env: { ...process.env, ROCKY_HOME: home, ROCKY_LISTEN_HOSTS: "" },
+      input: JSON.stringify({ ...payload, eventName }), encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+  };
+  const memory = join(home, "memory.jsonl");
+  send("PreToolUse");
+  assert.equal(existsSync(memory), false);
+  send("PostToolUseFailure");
+  const [failure] = readFileSync(memory, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(failure.exitCode, 3);
+  assert.deepEqual(failure.agent, { vendor: "opencode", session: "ses_opencode", toolUseId: "call_1" });
 });

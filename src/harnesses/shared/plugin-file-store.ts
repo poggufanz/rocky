@@ -53,6 +53,7 @@ function snapshot(path: string): Snapshot {
 /** The caller persists the digest returned by a successful write as ownership evidence. */
 export function writeManagedPluginFile(
   path: string, content: string | Buffer, managedDigest?: string,
+  persistDigest?: (digest: string) => void,
 ): ManagedPluginWriteResult {
   if (/[\\/]$/u.test(path)) return { status: "changed" };
   const suppliedParent = dirname(path);
@@ -78,18 +79,43 @@ export function writeManagedPluginFile(
   const prior = snapshot(target);
   const bytes = Buffer.from(content);
   const digest = digestOf(bytes);
+  const finish = (result: ConditionalBytesWriteResult): ManagedPluginWriteResult => {
+    if (result.status !== "written") return result;
+    try {
+      persistDigest?.(digest);
+    } catch (error) {
+      if (guard.unchanged()) {
+        if (prior.status === "missing") removeManagedPluginFile(target, digest);
+        if (prior.status === "valid") {
+          const current = snapshot(target);
+          if (current.status === "valid" && digestOf(current.bytes) === digest) {
+            writeManagedPluginFile(target, prior.bytes, digest);
+          }
+        }
+      }
+      throw error;
+    }
+    return { ...result, digest };
+  };
   if (prior.status === "missing") {
-    const result = atomicWriteBytesIfUnchanged(target, bytes, { status: "missing" }, guard);
-    return result.status === "written" ? { ...result, digest } : result;
+    return finish(atomicWriteBytesIfUnchanged(target, bytes, { status: "missing" }, guard));
   }
   if (prior.status !== "valid" || digestOf(prior.bytes) !== managedDigest) return { status: "changed" };
   if (prior.bytes.equals(bytes)) return guard.unchanged() ? { status: "written", digest } : { status: "changed" };
   const { dev, ino, mode } = prior.metadata;
-  const result = atomicWriteBytesIfUnchanged(target, bytes, {
+  return finish(atomicWriteBytesIfUnchanged(target, bytes, {
     status: "valid", bytes: prior.bytes, mode: Number(mode & 0o777n),
     identity: { dev: Number(dev), ino: Number(ino) },
-  }, guard);
-  return result.status === "written" ? { ...result, digest } : result;
+  }, guard));
+}
+
+export function inspectManagedPluginFile(path: string):
+  | { status: "present"; digest: string } | { status: "missing" | "changed" } {
+  if (/[\\/]$/u.test(path)) return { status: "changed" };
+  const current = snapshot(path);
+  return current.status === "valid"
+    ? { status: "present", digest: digestOf(current.bytes) }
+    : current;
 }
 
 function sameDirectory(path: string, expected: BigIntStats): boolean {

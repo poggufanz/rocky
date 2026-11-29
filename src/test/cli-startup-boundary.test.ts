@@ -185,7 +185,7 @@ test("hook tool-result keeps memory out of its static import closure", () => {
 
 test("CLI startup and the hook lanes load harness decoders lazily", () => {
   for (const path of ["index.js", "commands/agent-hook.js", "commands/tool-result-hook.js",
-    "commands/listen-event-hook.js", "listening/hook-ingress.js"]) {
+    "commands/listen-event-hook.js", "commands/opencode-agent-hook.js", "listening/hook-ingress.js"]) {
     const closure = staticClosure(join(compiledRoot, path));
     const decoders = [...closure.keys()].filter((file) => file.startsWith("harnesses/decoders/"));
     assert.deepEqual(decoders.map((file) => importChain(closure, file)), [], `${path} loads harness decoders eagerly`);
@@ -231,6 +231,53 @@ test("installed Cursor preToolUse allows the action when the hook module cannot 
   const result = runInstalledEntry(root, ["hook", "agent-event", "cursor", "preToolUse"], "{");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '{"continue":true}');
+});
+
+test("OpenCode hook lanes require explicit host consent and allowlist Listening arguments", (t) => {
+  const root = installStartupClosure(t);
+  for (const path of ["commands/listen-event-hook.js", "commands/opencode-agent-hook.js", "harnesses/shared/field-extract.js"]) {
+    for (const file of staticClosure(join(compiledRoot, path)).keys()) {
+      mkdirSync(dirname(join(root, file)), { recursive: true });
+      copyFileSync(join(compiledRoot, file), join(root, file));
+    }
+  }
+  const decoders = pathToFileURL(join(compiledRoot, "harnesses", "index.js")).href;
+  writeFileSync(join(root, "harnesses", "index.js"), `export { loadHarnessDecoder } from ${JSON.stringify(decoders)};\n`);
+  mkdirSync(join(root, "listening"));
+  writeFileSync(join(root, "listening", "hook-ingress.js"), `
+    import { appendFileSync } from "node:fs";
+    export function recordHookListeningEvent(harness, fields, surface, consent) {
+      appendFileSync("opencode-listening.jsonl", JSON.stringify([harness, fields, surface, consent]) + "\\n");
+    }
+  `);
+  const payload = {
+    eventName: "PreToolUse", sessionId: "ses_opencode", toolName: "edit", nativeId: "call_1", ts: 1,
+    prompt: "private", args: "private", response: "private", transcript: "private", thinking: "private",
+    fileRel: "private", repoRoot: "private",
+  };
+  const capture = join(root, "opencode-listening.jsonl");
+  for (const lane of ["agent-event", "listen-event"]) {
+    const invoke = (hosts: string, event: unknown) => {
+      const result = runInstalledEntry(root, ["hook", lane, "opencode"], JSON.stringify(event), {
+        ROCKY_LISTEN_HOSTS: hosts,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "");
+    };
+    invoke("cursor", payload);
+    invoke("opencode", { ...payload, eventName: "unknown" });
+  }
+  assert.equal(existsSync(capture), false);
+  for (const lane of ["agent-event", "listen-event"]) {
+    const result = runInstalledEntry(root, ["hook", lane, "opencode"], JSON.stringify(payload), {
+      ROCKY_LISTEN_HOSTS: "opencode",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+  }
+  const calls = readFileSync(capture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(calls, Array.from({ length: 2 }, () =>
+    ["opencode", { sessionId: "ses_opencode", toolName: "edit", nativeId: "call_1", ts: 1 }, "cli", true]));
 });
 
 test("Antigravity keeps each stdout contract when the hook module cannot load", (t) => {

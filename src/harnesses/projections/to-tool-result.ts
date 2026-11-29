@@ -9,7 +9,7 @@ export function projectToToolResult(decoded: DecodedHookInput): ToolResultEvent 
   if (decoded.shellTool !== true) return undefined;
   const vendor = decoded.harnessId;
   if (vendor !== "claude-code" && vendor !== "codex" && vendor !== "gemini-cli" && vendor !== "cursor"
-    && vendor !== "copilot-cli" && vendor !== "vscode") return undefined;
+    && vendor !== "copilot-cli" && vendor !== "vscode" && vendor !== "opencode") return undefined;
 
   const outcome = decoded.outcome;
   const session = decoded.sessionId;

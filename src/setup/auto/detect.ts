@@ -9,7 +9,7 @@ import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot
 import { CURSOR_EXECUTABLES, isCursorInstallPath, resolveCursorMcpPath } from "../harness-cursor.js";
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
-import { resolveOpencodeConfigPath } from "../harness-opencode.js";
+import { opencodePluginPath, resolveOpencodeConfigPath } from "../harness-opencode.js";
 import type { HarnessId } from "../harness-registry.js";
 import type { McpHarnessId } from "./state.js";
 
@@ -87,7 +87,8 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   opencode: {
     binaries: ["opencode"],
-    configPresent: (d) => d.fileExists(dirname(resolveOpencodeConfigPath(resolverInput(d)))),
+    configPresent: (d) => d.fileExists(dirname(resolveOpencodeConfigPath(resolverInput(d))))
+      || d.fileExists(dirname(dirname(opencodePluginPath(d)))),
   },
   "gemini-cli": {
     binaries: ["gemini"],

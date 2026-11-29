@@ -27,7 +27,7 @@ import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
 import { consentFile, hookBinPath, readConsentRecord, readExpected, writeConsentRecord, writeExpected } from "../setup/auto/state.js";
 import { claudeCodeMcpConfigPath } from "../setup/harness-claude-code.js";
-import { toOpencodeEntry } from "../setup/harness-opencode.js";
+import { opencodePluginPath, toOpencodeEntry } from "../setup/harness-opencode.js";
 import { isRepoCaptureAllowed, normalizeRepoRoot, readRepoDecision } from "../listening/repo-consent-read.js";
 import { consentsPath } from "../listening/store-paths.js";
 
@@ -194,6 +194,44 @@ test("auto command: apply without consent writes nothing", async (t) => {
   assert.deepEqual(snapshotTree(f.home), beforeHome);
   assert.deepEqual(snapshotTree(f.rh), beforeRocky);
   assert.equal(existsSync(consentFile(f.rh)), false);
+});
+
+test("OpenCode plugin auto setup requires opt-in and respects recorded digests on update and removal", async (t) => {
+  const f = fixture(t);
+  const configDir = join(f.home, ".config", "opencode");
+  mkdirSync(configDir, { recursive: true });
+  const env = { OPENCODE_CONFIG: join(configDir, "opencode.json") };
+  f.ctx.detect.env = env;
+  writeFileSync(env.OPENCODE_CONFIG, JSON.stringify({
+    mcp: { rocky: { ...toOpencodeEntry(f.ctx.registration), enabled: false } },
+  }));
+  const path = opencodePluginPath(f.ctx.detect);
+  await run(f, ["consent", "approve", "--json"]);
+  assert.equal(existsSync(path), false);
+  const installed = await run(f, ["harness", "opencode", "on", "--json"]);
+  const stateAt = (result: Awaited<ReturnType<typeof run>>) =>
+    result.json.targets?.find((target) => target.path === path)?.state;
+  assert.equal(stateAt(installed), "written");
+  const original = readFileSync(path, "utf8");
+  assert.match(original, /^\/\/ Managed by Rocky setup\./u);
+  assert.equal(stateAt(await run(f, ["status", "--json"])), "ok");
+  assert.equal(JSON.parse(readFileSync(env.OPENCODE_CONFIG, "utf8")).mcp.rocky.enabled, false);
+
+  f.ctx.paths.entryPath = join(f.root, "updated-entry.js");
+  assert.equal(stateAt(await run(f, ["plan", "--json"])), "stale");
+  assert.equal(stateAt(await run(f, ["apply", "--json"])), "written");
+  const updated = readFileSync(path, "utf8");
+  assert.notEqual(updated, original);
+  const tampered = `${updated}\n// local edit\n`;
+  writeFileSync(path, tampered);
+  assert.equal(stateAt(await run(f, ["apply", "--json"])), "foreign");
+  assert.equal(stateAt(await run(f, ["harness", "opencode", "off", "--json"])), "foreign");
+  assert.equal(readFileSync(path, "utf8"), tampered);
+
+  writeFileSync(path, updated);
+  f.ctx.detect.env = { ...env, OPENCODE_CONFIG_DIR: join(f.home, "another-config") };
+  assert.equal(stateAt(await run(f, ["remove", "--json"])), "written");
+  assert.equal(existsSync(path), false);
 });
 
 test("auto command: corrupt consent record blocks apply and is left untouched", async (t) => {
