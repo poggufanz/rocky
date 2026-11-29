@@ -72,7 +72,9 @@ pub(crate) fn inspector<T: 'static>(
     let title = summary
         .map(|s| s.title.clone())
         .unwrap_or_else(|| workspace_text(lang, "Activity details", "Rincian aktivitas").into());
-    let diff = ready.and_then(|(_, view)| view.first_diff_seq());
+    let diff = ready
+        .filter(|(model, _)| !model.revision_is_stale())
+        .and_then(|(_, view)| view.first_diff_seq());
     let header = div()
         .flex()
         .flex_col()
@@ -125,7 +127,7 @@ pub(crate) fn inspector<T: 'static>(
                         }
                     }),
                 )
-                .tab_index(0),
+                .when(diff.is_some(), |button| button.tab_index(0)),
             ),
         );
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
@@ -185,7 +187,7 @@ pub(crate) fn inspector<T: 'static>(
                 None => name,
             };
             let chip = div().max_w_full().min_w_0().truncate().child(label);
-            let file = if block.diffable {
+            let file = if block.diffable && !model.revision_is_stale() {
                 let path = TooltipLine::text(&block.path);
                 control(theme, format!("inspector-file:{seq}"), false)
                     .max_w_full()

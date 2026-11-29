@@ -28,7 +28,10 @@ pub fn card_detail_view<T: 'static>(
     let card_id = detail.map(DetailModel::card_id).unwrap_or("none");
     let mut out = div().flex().flex_col().gap_2();
 
-    match detail.map(|d| (d, d.state())) {
+    match detail
+        .filter(|d| !d.revision_is_stale())
+        .map(|d| (d, d.state()))
+    {
         None | Some((_, DetailState::Loading)) => {
             let loading = div()
                 .text_sm()

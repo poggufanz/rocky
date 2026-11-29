@@ -357,11 +357,11 @@ fn sub_lanes(
         return Vec::new();
     }
     let mut lanes = Vec::new();
-    for child in model
-        .agents()
-        .values()
-        .filter(|a| a.key.session_id == parent.key.session_id && !a.key.agent_id.is_empty())
-    {
+    for child in model.agents().values().filter(|a| {
+        a.key.session_id == parent.key.session_id
+            && !a.key.agent_id.is_empty()
+            && a.key != parent.key
+    }) {
         let entries = model.timeline(&child.key).unwrap_or(&[]);
         let steps: Vec<&TimelineEntry> = split_turns(entries)
             .into_iter()

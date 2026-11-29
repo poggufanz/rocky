@@ -7,7 +7,7 @@
 //! from the card's Read-tool paths, changes from its blocks.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::pipe::{AgentStatus, Status, TimelineKind};
@@ -19,7 +19,7 @@ use crate::cards_model::{
 };
 use crate::i18n::UiLang;
 use crate::now_model::SessionLinger;
-use crate::view::{Model, is_active_status};
+use crate::view::{Model, is_active_status, session_agent_rank};
 
 /// Most lanes drawn; older agents beyond this are counted, not drawn.
 pub const MAX_LANES: usize = 8;
@@ -117,24 +117,33 @@ pub fn workspace_projects(
             },
         );
     }
-    let live = model.agents().values().map(|a| (a, a.status));
-    let offline = linger
+    let mut live_sessions = BTreeMap::<_, (&AgentStatus, Status)>::new();
+    for agent in model.agents().values() {
+        live_sessions
+            .entry((workspace_project(agent), agent.key.session_id.as_str()))
+            .and_modify(|best| {
+                if session_agent_rank(agent) < session_agent_rank(best.0) {
+                    *best = (agent, agent.status);
+                }
+            })
+            .or_insert((agent, agent.status));
+    }
+    for (agent, _) in linger
         .visible(now_ms)
         .filter(|(a, _)| !model.agents().contains_key(&a.key))
-        .map(|(a, _)| (a, Status::Ended));
-    let mut seen = BTreeSet::new();
-    for (agent, status) in live.chain(offline) {
-        let project = workspace_project(agent);
-        // Agent keys put each primary first, with a live child available as a fallback.
-        if seen.insert((project.clone(), agent.key.session_id.as_str())) {
-            merge_live_session(
-                projects.entry(project).or_default(),
-                model,
-                agent,
-                status,
-                lang,
-            );
-        }
+    {
+        live_sessions
+            .entry((workspace_project(agent), agent.key.session_id.as_str()))
+            .or_insert((agent, Status::Ended));
+    }
+    for ((project, _), (agent, status)) in live_sessions {
+        merge_live_session(
+            projects.entry(project).or_default(),
+            model,
+            agent,
+            status,
+            lang,
+        );
     }
     let mut rows: Vec<_> = projects
         .into_iter()
@@ -162,7 +171,8 @@ pub(crate) fn session_agent<'a>(
     model
         .agents()
         .values()
-        .find(|a| a.key.session_id == session && workspace_project(a) == *project)
+        .filter(|a| a.key.session_id == session && workspace_project(a) == *project)
+        .min_by(|a, b| session_agent_rank(a).cmp(&session_agent_rank(b)))
 }
 
 fn merge_live_session(

@@ -309,16 +309,16 @@ impl CardsModel {
         true
     }
 
-    /// Applies a `ServerMsg::Cards` reply if its `id` matches the latest pending request.
+    /// Applies a matching list reply and returns whether it was accepted.
     pub fn on_cards(
         &mut self,
         id: u64,
         items: Vec<Card>,
         next: Option<String>,
         translations: Vec<QuoteTranslation>,
-    ) {
+    ) -> bool {
         if self.pending_id != Some(id) {
-            return;
+            return false;
         }
         self.pending_id = None;
         self.loading = false;
@@ -374,6 +374,7 @@ impl CardsModel {
         for pushed in pending_pushes {
             self.apply_push(pushed);
         }
+        true
     }
 
     /// Applies a pushed card: updates a known card in place on higher `rev`, or inserts matching new cards.

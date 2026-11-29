@@ -203,6 +203,81 @@ fn final_review_child_only_session_has_a_live_timeline_tab() {
     assert!(chart.subs.is_empty());
 }
 
+#[test]
+fn residual_review_sky_plots_a_child_only_sessions_step_once() {
+    use crate::atlas_model::SkyWindow;
+    use crate::atlas_model::sky::sky_chart_from;
+    use crate::atlas_model::test_support::model_with;
+    use crate::flow_model::session_agent;
+
+    let child = test_agent_with_id("child-session", "child", Status::Working, 950);
+    let key = child.key.clone();
+    let project = crate::cards_model::workspace_project(&child);
+    let model = model_with(vec![child], vec![(key.clone(), vec![tool_step(940)])], true);
+    let agent = session_agent(&model, &project, &key.session_id).unwrap();
+    let chart = sky_chart_from(
+        &model,
+        &CardsModel::new(),
+        [agent],
+        SkyWindow::Min10,
+        1_000,
+        UiLang::En,
+    );
+    let band = &chart.bands[0];
+    assert_eq!(band.stars.len(), 1);
+    assert_eq!(band.stars[0].step, step_at(&key, 940));
+    assert!(band.subs.is_empty());
+}
+
+#[test]
+fn residual_review_working_child_supplies_the_session_tab_and_timeline() {
+    use crate::atlas_model::AtlasState;
+    use crate::flow_model::{session_tabs, workspace_projects};
+
+    let (mut ctl, rx) = test_controller();
+    let idle = test_agent_with_id("child-session", "a-idle", Status::Idle, 980);
+    let older = test_agent_with_id("child-session", "b-older", Status::Working, 900);
+    let working = test_agent_with_id("child-session", "c-working", Status::Working, 950);
+    let tied = test_agent_with_id("child-session", "d-tied", Status::NeedsYou, 950);
+    let key = working.key.clone();
+    apply_at(
+        &mut ctl,
+        working_snapshot(vec![idle, older, working, tied]),
+        1_000,
+    );
+    ctl.model.apply(ServerMsg::Timeline {
+        id: 1,
+        key: key.clone(),
+        entries: vec![tool_step(940)],
+    });
+    let projects = workspace_projects(
+        &[],
+        &ctl.model,
+        &SessionLinger::default(),
+        1_000,
+        UiLang::En,
+    );
+    let project = &projects[0];
+    let tabs = session_tabs(&project.sessions, None, 1_000);
+    let [session] = project.sessions.as_slice() else {
+        panic!("expected one tab for the session");
+    };
+    assert_eq!(session.status, Status::Working);
+    assert_eq!(session.last_step_ms, Some(940));
+    assert_eq!(drain_timelines(&rx), vec![key.clone()]);
+    let selected = tabs.selected.unwrap();
+    let state = AtlasState {
+        session: Some((project.id.clone(), selected.id.clone())),
+        ..AtlasState::default()
+    };
+    assert_eq!(
+        atlas_wiring::resolve_detail(&state, &ctl.model, None)
+            .unwrap()
+            .step,
+        step_at(&key, 940)
+    );
+}
+
 fn upsert(agent: AgentStatus) -> ServerMsg {
     ServerMsg::Status {
         op: rocky_proto::pipe::StatusOp::Upsert,

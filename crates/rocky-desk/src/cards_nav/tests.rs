@@ -105,7 +105,9 @@ fn assert_selected_turn_handoff(saved_first: bool) {
             UiLang::En,
         );
         linger.observe(&msg, model.agents(), 2_100);
-        live.as_mut().unwrap().track_grace(&linger, &model, 2_100);
+        live.as_mut()
+            .unwrap()
+            .track_grace(&linger, &model, 2_100, Some(&msg));
         model.apply(msg);
         remember_live_handoff(&mut handoff, live.as_ref(), &cards);
     }
@@ -134,15 +136,26 @@ fn assert_selected_turn_handoff(saved_first: bool) {
 
 #[test]
 fn final_review_card_push_closes_a_diff_when_its_sequence_changes_path() {
-    assert_new_revision_closes_diff(true);
+    assert_new_revision_closes_diff(RevisionSource::Push);
 }
 
 #[test]
 fn final_review_detail_reply_closes_a_diff_when_its_sequence_changes_path() {
-    assert_new_revision_closes_diff(false);
+    assert_new_revision_closes_diff(RevisionSource::Detail);
 }
 
-fn assert_new_revision_closes_diff(announce: bool) {
+#[test]
+fn residual_review_card_list_reply_closes_a_diff_and_refreshes_the_selected_card() {
+    assert_new_revision_closes_diff(RevisionSource::List);
+}
+
+enum RevisionSource {
+    Push,
+    Detail,
+    List,
+}
+
+fn assert_new_revision_closes_diff(source: RevisionSource) {
     let mut view = View::CardDetail;
     let mut cards = CardsModel::new();
     let original = sample_card("changed");
@@ -184,11 +197,28 @@ fn assert_new_revision_closes_diff(announce: bool) {
     let mut revised = original;
     revised.rev += 1;
     revised.blocks[0].path = "src/late.rs".into();
-    if announce {
+    let announcement = match source {
+        RevisionSource::Push => Some(ServerMsg::Card {
+            item: revised.clone(),
+        }),
+        RevisionSource::Detail => None,
+        RevisionSource::List => {
+            cards.request_first_page(7);
+            let reply = |id| ServerMsg::Cards {
+                id,
+                items: vec![revised.clone()],
+                next: None,
+                translations: vec![],
+            };
+            route(&reply(6), &mut view, &mut cards, &mut detail, &mut diff);
+            assert_eq!(view, View::BlockDiff);
+            assert!(diff.is_some());
+            Some(reply(7))
+        }
+    };
+    if let Some(announcement) = announcement {
         assert!(route(
-            &ServerMsg::Card {
-                item: revised.clone()
-            },
+            &announcement,
             &mut view,
             &mut cards,
             &mut detail,
@@ -197,7 +227,28 @@ fn assert_new_revision_closes_diff(announce: bool) {
         assert_eq!(view, View::CardDetail);
         assert!(diff.is_none());
         assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 3).is_none());
-        assert!(detail.as_mut().unwrap().refresh_revision(|| 4).is_some());
+        assert_eq!(
+            detail.as_mut().unwrap().refresh_revision(|| 4),
+            Some(ClientMsg::CardDetail {
+                id: 4,
+                card_id: revised.card_id.clone(),
+                translate_to: None,
+            })
+        );
+        assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 3).is_none());
+        assert_eq!(
+            map_workspace_key(
+                "d",
+                false,
+                false,
+                WorkspaceKeyState {
+                    view,
+                    detail: detail.as_ref(),
+                    ..WorkspaceKeyState::default()
+                },
+            ),
+            None
+        );
     } else {
         assert!(
             detail
@@ -318,7 +369,7 @@ fn workspace_round_two_selected_grace_promotes_to_the_matching_saved_detail() {
         let mut live = Some(LiveSelection::new(project.clone(), key.clone()));
         live.as_mut()
             .unwrap()
-            .track_grace(&linger, &Model::new(), 3_000);
+            .track_grace(&linger, &Model::new(), 3_000, None);
         let mut cards = WorkspaceCards::default();
         cards.history.on_push(older.clone());
         let mut handoff = None;

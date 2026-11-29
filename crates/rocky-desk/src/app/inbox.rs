@@ -71,7 +71,7 @@ impl DeskView {
                         );
                         self.linger.observe(&msg, self.ctl.model.agents(), now);
                         if let Some(live) = self.live_detail.as_mut() {
-                            live.track_grace(&self.linger, &self.ctl.model, now);
+                            live.track_grace(&self.linger, &self.ctl.model, now, Some(&msg));
                         }
                         let legacy_requests = self.ctl.model.apply(msg);
                         if self.ctl.view == View::CardDetail {

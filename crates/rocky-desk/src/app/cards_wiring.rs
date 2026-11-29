@@ -84,7 +84,7 @@ impl DeskView {
             CardAction::OpenLive(project, key) => {
                 let now = now_ms();
                 let mut live = LiveSelection::new(project, key.clone());
-                live.track_grace(&self.linger, &self.ctl.model, now);
+                live.track_grace(&self.linger, &self.ctl.model, now, None);
                 self.ctl.set_inspected_timeline(Some(key), now);
                 self.card_detail = None;
                 self.block_diff = None;

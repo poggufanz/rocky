@@ -21,7 +21,7 @@ fn final_review_working_to_idle_enters_grace() {
         },
     };
     linger.observe(&idle, model.agents(), 2_000);
-    selected.track_grace(&linger, &model, 2_000);
+    selected.track_grace(&linger, &model, 2_000, Some(&idle));
     model.apply(idle);
     assert_eq!(model.agents()[&key].status, Status::Idle);
     assert_eq!(
@@ -66,6 +66,160 @@ fn final_review_absent_live_timeline_stays_distinct_from_empty_reply() {
     }
 }
 
+fn apply_selected(
+    model: &mut Model,
+    linger: &mut SessionLinger,
+    selected: &mut LiveSelection,
+    msg: ServerMsg,
+    now_ms: u64,
+) {
+    linger.observe(&msg, model.agents(), now_ms);
+    selected.track_grace(linger, model, now_ms, Some(&msg));
+    model.apply(msg);
+}
+
+fn child_grace(entries: Vec<TimelineEntry>) -> (Model, SessionLinger, LiveSelection, AgentStatus) {
+    let child = agent("session", "child", Status::Working, 1_000);
+    let mut model = Model::new();
+    model.apply(snapshot(vec![child.clone()]));
+    model.set_inspected(Some(child.key.clone()));
+    model.apply(timeline_msg(child.key.clone(), entries));
+    let mut linger = SessionLinger::default();
+    let mut selected = LiveSelection::new(workspace_project(&child), child.key.clone());
+    let ended = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: AgentStatus {
+            status: Status::Done,
+            last_event_ms: 1_100,
+            ..child.clone()
+        },
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, ended, 2_000);
+    (model, linger, selected, child)
+}
+
+const GRACE_COMMAND: &str = "echo recorded command";
+
+fn grace_command(text: Option<&str>) -> TimelineEntry {
+    step_entry(
+        1_050,
+        TimelineKind::Tool,
+        Some("Bash"),
+        text,
+        Some(Outcome::Ok),
+        None,
+    )
+}
+
+#[test]
+fn residual_review_child_grace_displays_a_late_timeline_for_its_selected_turn() {
+    let (mut model, mut linger, mut selected, child) = child_grace(vec![]);
+    assert_eq!(
+        selected
+            .detail(&model, UiLang::En, 2_000)
+            .unwrap()
+            .timeline_notice(UiLang::En),
+        Some("No steps recorded")
+    );
+    let reply = timeline_msg(child.key.clone(), vec![grace_command(Some(GRACE_COMMAND))]);
+    apply_selected(&mut model, &mut linger, &mut selected, reply, 2_010);
+    let expected = Some(vec![(1_050, GRACE_COMMAND.into())]);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_010).unwrap().steps,
+        expected
+    );
+
+    let key = child.key.clone();
+    let next = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: AgentStatus {
+            last_event_ms: 1_200,
+            ..child
+        },
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, next, 2_020);
+    let next_reply = timeline_msg(
+        key,
+        vec![TimelineEntry {
+            ms: 1_220,
+            ..grace_command(Some("echo next turn"))
+        }],
+    );
+    apply_selected(&mut model, &mut linger, &mut selected, next_reply, 2_030);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_030).unwrap().steps,
+        expected
+    );
+}
+
+#[test]
+fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
+    use rocky_proto::settings::Settings;
+
+    let path = step_entry(
+        1_070,
+        TimelineKind::Tool,
+        Some("Read"),
+        Some("src/lib.rs"),
+        None,
+        None,
+    );
+    let entries = vec![grace_command(Some(GRACE_COMMAND)), path];
+    let (mut model, mut linger, mut selected, child) = child_grace(entries.clone());
+    assert_eq!(
+        selected
+            .detail(&model, UiLang::En, 2_000)
+            .unwrap()
+            .steps
+            .unwrap()[0]
+            .1,
+        GRACE_COMMAND
+    );
+    let settings = ServerMsg::Settings {
+        settings: Settings {
+            tool_text: false,
+            ..Settings::default()
+        },
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, settings, 2_010);
+    let expected = Some(vec![(1_050, "Bash".into()), (1_070, "Read".into())]);
+    assert_eq!(
+        selected.detail(&model, UiLang::Id, 2_010).unwrap().steps,
+        expected
+    );
+
+    // A queued reply can still carry the text captured before the setting took effect.
+    let reply = timeline_msg(child.key.clone(), entries);
+    apply_selected(&mut model, &mut linger, &mut selected, reply, 2_020);
+    assert_eq!(
+        selected.detail(&model, UiLang::Id, 2_020).unwrap().steps,
+        expected
+    );
+
+    let on = ServerMsg::Settings {
+        settings: Settings::default(),
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, on, 2_030);
+    let mut reopened = LiveSelection::new(workspace_project(&child), child.key);
+    reopened.track_grace(&linger, &model, 2_030, None);
+    assert_eq!(
+        reopened.detail(&model, UiLang::Id, 2_030).unwrap().steps,
+        expected
+    );
+}
+
+#[test]
+fn residual_review_scrubbed_timeline_reply_replaces_text_in_grace() {
+    let (mut model, mut linger, mut selected, child) =
+        child_grace(vec![grace_command(Some(GRACE_COMMAND))]);
+    let scrubbed = timeline_msg(child.key, vec![grace_command(None)]);
+    apply_selected(&mut model, &mut linger, &mut selected, scrubbed, 2_010);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_010).unwrap().steps,
+        Some(vec![(1_050, "Bash".into())])
+    );
+}
+
 #[test]
 fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
     use rocky_proto::pipe::PromptText;
@@ -87,7 +241,7 @@ fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
         agent: ended,
     };
     linger.observe(&ended, model.agents(), 2_000);
-    selected.track_grace(&linger, &model, 2_000);
+    selected.track_grace(&linger, &model, 2_000, Some(&ended));
     model.apply(ended);
     assert!(linger.get(&running.key, 2_000).unwrap().0.prompt.is_some());
 
@@ -98,7 +252,7 @@ fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
         },
     };
     linger.observe(&off, model.agents(), 2_100);
-    selected.track_grace(&linger, &model, 2_100);
+    selected.track_grace(&linger, &model, 2_100, Some(&off));
     model.apply(off);
     let (cached, grace) = linger.get(&running.key, 2_100).unwrap();
     assert_eq!(grace, GraceState::JustFinished);

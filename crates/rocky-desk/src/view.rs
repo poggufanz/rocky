@@ -5,6 +5,7 @@ use rocky_proto::pipe::{
 };
 use rocky_proto::settings::Settings;
 use rocky_proto::translate::TranslateStatus;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::capture_lines::capture_lines;
@@ -262,27 +263,21 @@ impl Model {
     }
 
     pub(crate) fn active_primary_keys(&self) -> BTreeSet<AgentKey> {
-        let mut by_session: BTreeMap<&str, &AgentKey> = BTreeMap::new();
-        for k in self.agents.keys() {
+        let mut by_session: BTreeMap<&str, &AgentStatus> = BTreeMap::new();
+        for agent in self.agents.values() {
             by_session
-                .entry(k.session_id.as_str())
+                .entry(agent.key.session_id.as_str())
                 .and_modify(|best| {
-                    if (!k.agent_id.is_empty(), &k.agent_id)
-                        < (!best.agent_id.is_empty(), &best.agent_id)
-                    {
-                        *best = k;
+                    if session_agent_rank(agent) < session_agent_rank(best) {
+                        *best = agent;
                     }
                 })
-                .or_insert(k);
+                .or_insert(agent);
         }
         by_session
             .into_values()
-            .filter(|k| {
-                self.agents
-                    .get(*k)
-                    .is_some_and(|a| is_active_status(a.status))
-            })
-            .cloned()
+            .filter(|agent| is_active_status(agent.status))
+            .map(|agent| agent.key.clone())
             .collect()
     }
 
@@ -391,11 +386,28 @@ fn priority(s: Status) -> u8 {
     }
 }
 
-/// First 8 chars, char-safe.
+/// Primary first, then the most active and recent child.
+pub(crate) fn session_agent_rank(agent: &AgentStatus) -> (bool, u8, Reverse<u64>, &str) {
+    let activity = match agent.status {
+        Status::Working | Status::NeedsYou => 0,
+        Status::Failed => 1,
+        Status::Done => 2,
+        Status::Idle => 3,
+        Status::Ended => 4,
+    };
+    (
+        !agent.key.agent_id.is_empty(),
+        activity,
+        Reverse(agent.last_event_ms),
+        &agent.key.agent_id,
+    )
+}
+
 pub(crate) fn is_active_status(status: Status) -> bool {
     matches!(status, Status::NeedsYou | Status::Working)
 }
 
+/// First 8 chars, char-safe.
 pub(crate) fn short8(s: &str) -> String {
     s.chars().take(8).collect()
 }

@@ -104,6 +104,7 @@ pub enum GraceState {
 pub struct SessionLinger {
     duration_ms: u64,
     capture_prompts: bool,
+    capture_tool_text: bool,
     entries: BTreeMap<AgentKey, GraceEntry>,
 }
 
@@ -113,6 +114,7 @@ pub(crate) struct GraceEntry {
     pub state: GraceState,
     pub finished_ms: Option<u64>,
     until: u64,
+    tool_text_scrubbed: bool,
 }
 
 impl GraceEntry {
@@ -143,16 +145,29 @@ impl LiveSelection {
         }
     }
 
-    /// Pin the selected turn before the shared live row can move to another turn.
-    pub(crate) fn track_grace(&mut self, linger: &SessionLinger, model: &Model, now_ms: u64) {
+    /// Pin the selected turn before the model changes, and accept replies while it is current.
+    pub(crate) fn track_grace(
+        &mut self,
+        linger: &SessionLinger,
+        model: &Model,
+        now_ms: u64,
+        msg: Option<&ServerMsg>,
+    ) {
         let entry = self.list_grace(linger, now_ms);
         if let Some(grace) = &mut self.grace {
-            if !linger.capture_prompts
-                || entry.is_some_and(|entry| {
-                    entry.same_turn(&grace.entry) && entry.agent.prompt.is_none()
-                })
+            let current = entry.filter(|entry| entry.same_turn(&grace.entry));
+            if !linger.capture_prompts || current.is_some_and(|entry| entry.agent.prompt.is_none())
             {
                 grace.entry.agent.prompt = None;
+            }
+            // An empty reply may come from a daemon that has already dropped the agent.
+            if current.is_some()
+                && let Some(ServerMsg::Timeline { key, entries, .. }) = msg
+                && *key == self.key
+                && model.accepts_timeline(key)
+                && (!entries.is_empty() || grace.timeline.as_ref().is_none_or(Vec::is_empty))
+            {
+                grace.timeline = Some(entries.clone());
             }
         } else if let Some(entry) = entry {
             let timeline = model
@@ -165,6 +180,22 @@ impl LiveSelection {
                 entry: entry.clone(),
                 timeline,
             });
+        }
+        if let Some(grace) = &mut self.grace {
+            grace.entry.tool_text_scrubbed |= !linger.capture_tool_text;
+            if grace.entry.tool_text_scrubbed
+                && let Some(entries) = &mut grace.timeline
+            {
+                // Cached timeline text has no provenance to distinguish commands from paths.
+                for entry in entries.iter_mut().filter(|entry| {
+                    matches!(
+                        entry.kind,
+                        TimelineKind::Tool | TimelineKind::NeedsYou | TimelineKind::SubagentStart
+                    )
+                }) {
+                    entry.text = None;
+                }
+            }
         }
     }
 
@@ -223,6 +254,7 @@ impl SessionLinger {
         Self {
             duration_ms,
             capture_prompts: true,
+            capture_tool_text: true,
             entries: BTreeMap::new(),
         }
     }
@@ -236,9 +268,13 @@ impl SessionLinger {
     ) {
         if let ServerMsg::Snapshot { settings, .. } | ServerMsg::Settings { settings } = msg {
             self.capture_prompts = settings.cards;
-            if !settings.cards {
+            self.capture_tool_text = settings.tool_text;
+            if !settings.cards || !settings.tool_text {
                 for entry in self.entries.values_mut() {
-                    entry.agent.prompt = None;
+                    if !settings.cards {
+                        entry.agent.prompt = None;
+                    }
+                    entry.tool_text_scrubbed |= !settings.tool_text;
                 }
             }
         }
@@ -325,6 +361,7 @@ impl SessionLinger {
                 state,
                 finished_ms,
                 until: now_ms.saturating_add(self.duration_ms),
+                tool_text_scrubbed: !self.capture_tool_text,
             },
         );
     }

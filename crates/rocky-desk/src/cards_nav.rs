@@ -80,7 +80,8 @@ pub(crate) fn map_workspace_key(
         "t" if !held => ToggleTheme,
         "enter" if !state.page_or_row_focused && !state.modal_panel_focused => return None,
         "enter" | "d" if state.view == View::CardDetail && !held => {
-            let DetailState::Ready(detail) = state.detail?.state() else {
+            let model = state.detail.filter(|detail| !detail.revision_is_stale())?;
+            let DetailState::Ready(detail) = model.state() else {
                 return None;
             };
             Card(CardAction::OpenDiff(detail.first_diff_seq()?))
@@ -194,7 +195,17 @@ pub fn route_card_msg(
             next,
             translations,
         } => {
-            cards.on_cards(*id, items.clone(), next.clone(), translations.clone());
+            if cards.on_cards(*id, items.clone(), next.clone(), translations.clone())
+                && let Some(d) = detail.as_mut()
+                && let Some(item) = cards
+                    .items()
+                    .iter()
+                    .find(|item| item.card_id == d.card_id())
+                && d.observe_revision(item)
+                && *view == View::BlockDiff
+            {
+                back_from_diff(view, diff);
+            }
             true
         }
         ServerMsg::Card { item } => {
