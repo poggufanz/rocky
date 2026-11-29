@@ -1,10 +1,11 @@
 import { existsSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, posix, win32 } from "node:path";
 import {
   defaultConfirmation,
   hasOwnedAgentHooks,
   hasOwnedHookCommand,
   inspectCurrent,
+  isRockyCodexHookCommand,
   operationDetail,
   ownedHookProjection,
   parseQuotedCommandPath,
@@ -22,6 +23,7 @@ import {
   type AgentHooksTarget,
   type JsonObject,
 } from "./agent-hooks.js";
+import { matchesCodexHookCommand, mergeCodexHooks, validateCodexHooksRoot } from "./codex-hooks.js";
 
 /** Ownership marker for the experimental desk hooks; the exact `rocky-hook` suffix. */
 export const DESK_MARKER = "desk-hook claude-code";
@@ -263,4 +265,74 @@ export async function uninstallDeskHooks(
   } catch {
     return { status: "error", detail: GENERIC_ERROR };
   }
+}
+
+export const CODEX_DESK_MARKER = "desk-hook codex";
+
+export const CODEX_DESK_EVENTS = [
+  "SessionStart",
+  "UserPromptSubmit",
+  "PreToolUse",
+  "PermissionRequest",
+  "PostToolUse",
+  "SubagentStart",
+  "SubagentStop",
+  "Stop",
+  "Interrupt",
+] as const;
+
+const CODEX_DESK_MATCHER_EVENTS = new Set<string>([
+  "SessionStart",
+  "PreToolUse",
+  "PermissionRequest",
+  "PostToolUse",
+  "SubagentStart",
+  "SubagentStop",
+]);
+
+export function codexDeskHookCommand(hookBin: string, fileExists: (path: string) => boolean = isRegularFile): string {
+  const bin = requireSafeAbsolutePath(hookBin, "Codex desk hook");
+  if (/["%!]/.test(bin)) throw new Error("Codex desk hook path is unsafe for command line");
+  const windowsPath = win32.isAbsolute(bin) && !posix.isAbsolute(bin);
+  const name = windowsPath ? win32.basename(bin).toLowerCase() : posix.basename(bin);
+  if (/[\\/]$/.test(bin) || (name !== "rocky-hook" && name !== "rocky-hook.exe")) {
+    throw new Error("Codex desk hook path must be the rocky-hook binary");
+  }
+  if (!fileExists(bin)) throw new Error("Codex desk hook path does not exist");
+  return quotePath(bin) + " " + CODEX_DESK_MARKER;
+}
+
+export function isRockyCodexDeskHookCommand(command: string): boolean {
+  const suffix = " " + CODEX_DESK_MARKER;
+  if (typeof command !== "string" || !command.endsWith(suffix)) return false;
+  try {
+    const parsed = parseQuotedCommandPath(command, 0);
+    return command.slice(parsed.next) === suffix && codexDeskHookCommand(parsed.value, () => true) === command;
+  } catch {
+    return false;
+  }
+}
+
+export function buildCodexDeskHookEntries(command: string): Record<string, unknown> {
+  if (!isRockyCodexDeskHookCommand(command)) throw new Error("Codex desk hook command is invalid");
+  const entries: Record<string, unknown> = {};
+  for (const event of CODEX_DESK_EVENTS) {
+    // Codex CLI 0.171.0 lists async command hooks and caps Interrupt at 3 seconds.
+    const hook = { type: "command", command, timeout: event === "Interrupt" ? 3 : 5, async: true };
+    entries[event] = CODEX_DESK_MATCHER_EVENTS.has(event)
+      ? [{ matcher: "*", hooks: [hook] }]
+      : [{ hooks: [hook] }];
+  }
+  return entries;
+}
+
+export function mergeCodexDeskHooks(existing: Record<string, unknown>, command: string): Record<string, unknown> {
+  return mergeCodexHooks(existing, buildCodexDeskHookEntries(command), (hook) =>
+    matchesCodexHookCommand(hook, (candidate) =>
+      isRockyCodexDeskHookCommand(candidate) || isRockyCodexHookCommand(candidate)));
+}
+
+export function removeCodexDeskHooks(existing: Record<string, unknown>): Record<string, unknown> {
+  validateCodexHooksRoot(existing);
+  return removeOwnedHooks(existing, (hook) => matchesCodexHookCommand(hook, isRockyCodexDeskHookCommand));
 }
