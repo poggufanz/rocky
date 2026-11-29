@@ -71,11 +71,7 @@ pub(crate) fn step_label(entry: &TimelineEntry, root: Option<&str>, home: Option
 /// The turn to show when nothing valid is picked: the live turn of the first
 /// working or waiting band, else the newest turn of the newest band.
 pub(crate) fn default_turn(model: &Model, project: &ProjectId) -> Option<(AgentKey, u64)> {
-    let newest_turn = |agent: &AgentStatus| {
-        let entries = model.timeline(&agent.key)?;
-        let start = split_turns(entries).last()?.start_ms;
-        Some((agent.key.clone(), start))
-    };
+    let newest_turn = |agent: &AgentStatus| newest_session_turn(model, &agent.key);
     let agents = band_agents(model, project);
     agents
         .iter()
@@ -84,14 +80,26 @@ pub(crate) fn default_turn(model: &Model, project: &ProjectId) -> Option<(AgentK
         .or_else(|| agents.iter().find_map(|a| newest_turn(a)))
 }
 
+pub(crate) fn newest_session_turn(model: &Model, key: &AgentKey) -> Option<(AgentKey, u64)> {
+    let start = split_turns(model.timeline(key)?).last()?.start_ms;
+    Some((key.clone(), start))
+}
+
 pub(crate) fn turn_exists(model: &Model, project: &ProjectId, pick: &(AgentKey, u64)) -> bool {
-    // Only primary agents have turns to show; a subagent's steps hang off its parent.
-    let in_project = pick.0.agent_id.is_empty()
+    let in_project = model
+        .agents()
+        .get(&pick.0)
+        .is_some_and(|a| project_id(&a.repo) == *project);
+    let has_primary = !pick.0.agent_id.is_empty()
         && model
             .agents()
-            .get(&pick.0)
+            .get(&AgentKey {
+                session_id: pick.0.session_id.clone(),
+                agent_id: String::new(),
+            })
             .is_some_and(|a| project_id(&a.repo) == *project);
     in_project
+        && !has_primary
         && model
             .timeline(&pick.0)
             .is_some_and(|e| split_turns(e).iter().any(|s| s.start_ms == pick.1))
@@ -198,6 +206,16 @@ pub fn constellation(
         .filter(|p| turn_exists(model, project, p))
         .cloned()
         .or_else(|| default_turn(model, project))?;
+    constellation_for_turn(model, cards, &target, home, lang)
+}
+
+pub(crate) fn constellation_for_turn(
+    model: &Model,
+    cards: &CardsModel,
+    target: &(AgentKey, u64),
+    home: Option<&str>,
+    lang: UiLang,
+) -> Option<ConstellationView> {
     let agent = model.agents().get(&target.0)?;
     let slices = split_turns(model.timeline(&agent.key)?);
     let idx = slices.iter().position(|s| s.start_ms == target.1)?;
@@ -232,13 +250,17 @@ pub fn constellation(
         title: turn_title(agent, cards, is_live, slice.titled, slice.start_ms, lang),
         start_ms: slice.start_ms,
         failed: stars.iter().filter(|s| s.kind == StarKind::Failed).count(),
-        subs: sub_lanes(
-            model,
-            agent,
-            (slice.start_ms, next_start),
-            &slice.steps,
-            home,
-        ),
+        subs: if agent.key.agent_id.is_empty() {
+            sub_lanes(
+                model,
+                agent,
+                (slice.start_ms, next_start),
+                &slice.steps,
+                home,
+            )
+        } else {
+            Vec::new()
+        },
         stars,
         prev_turn: idx.checked_sub(1).map(|i| slices[i].start_ms),
         next_turn: next_start,

@@ -18,11 +18,9 @@ use crate::atlas_model::time_scale::{BREAK_W, hidden_text};
 use crate::atlas_model::{SkyWindow, StepRef};
 use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
-use crate::ui::harness::{HarnessKind, session_badge};
-use crate::ui::tooltip::{
-    BORDER_LIGHT, BORDER_SUBTLE, CARD_BG, ROW_HOVER_BG, STATUS_FAILED, STATUS_NEEDS_YOU,
-    STATUS_WORKING, SURFACE_SUBTLE, TEXT_BODY, TEXT_DARK, TEXT_MUTED, mono_font,
-};
+use crate::ui::harness::{HarnessKind, session_badge_with_theme};
+use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::mono_font;
 
 pub const BAND_LABEL_W: f32 = 64.0;
 /// Floor for very narrow windows; the plot otherwise fills the card.
@@ -50,6 +48,7 @@ const WINDOWS: [(SkyWindow, &str); 3] = [
 /// The Sky chart card for `chart`; `avail_w` is the card's inner width. `repo` names the project in the subtitle.
 #[allow(clippy::too_many_arguments)]
 pub fn sky_card<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     chart: &SkyChart,
     repo: &str,
@@ -58,26 +57,35 @@ pub fn sky_card<T: 'static>(
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Div {
-    card_shell()
-        .child(header(lang, chart.window, repo, cx, on))
-        .child(plot_scroller().child(plot_row(lang, chart, selected, plot_width(avail_w), cx, on)))
-        .child(legend(lang))
+    card_shell(theme)
+        .child(header(theme, lang, chart.window, repo, cx, on))
+        .child(plot_scroller().child(plot_row(
+            theme,
+            lang,
+            chart,
+            selected,
+            plot_width(avail_w),
+            cx,
+            on,
+        )))
+        .child(legend(theme, lang))
 }
 
 /// The padded, bordered card both atlas views sit in.
-pub(super) fn card_shell() -> Div {
+pub(super) fn card_shell(theme: &ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
         .gap(px(10.0))
         .p(px(CARD_PAD))
         .rounded(px(10.0))
-        .bg(rgb(CARD_BG))
+        .bg(rgb(theme.bg_surface))
         .border_1()
-        .border_color(rgb(BORDER_SUBTLE))
+        .border_color(rgb(theme.border_subtle))
 }
 
 fn header<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     window: SkyWindow,
     repo: &str,
@@ -94,14 +102,14 @@ fn header<T: 'static>(
                 .truncate()
                 .text_size(px(15.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(TEXT_DARK))
+                .text_color(rgb(theme.text_primary))
                 .child(atlas_text(lang, &AtlasMsg::SkyChart)),
         )
         .child(
             div()
                 .truncate()
                 .text_size(px(12.0))
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(theme.text_secondary))
                 .child(atlas_text(
                     lang,
                     &AtlasMsg::SkySub {
@@ -115,8 +123,10 @@ fn header<T: 'static>(
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(rgb(SURFACE_SUBTLE))
-        .children(WINDOWS.map(|(target, key)| window_segment(lang, window, target, key, cx, on)));
+        .bg(rgb(theme.bg_sidebar))
+        .children(
+            WINDOWS.map(|(target, key)| window_segment(theme, lang, window, target, key, cx, on)),
+        );
     div()
         .flex()
         .items_center()
@@ -126,6 +136,7 @@ fn header<T: 'static>(
 }
 
 fn window_segment<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     current: SkyWindow,
     target: SkyWindow,
@@ -146,14 +157,14 @@ fn window_segment<T: 'static>(
             on(this, AtlasAction::SetWindow(target), window, cx);
         }));
     let seg = if current == target {
-        seg.bg(rgb(CARD_BG))
-            .border_color(rgb(BORDER_LIGHT))
-            .text_color(rgb(TEXT_DARK))
+        seg.bg(rgb(theme.bg_selected))
+            .border_color(rgb(theme.border_strong))
+            .text_color(rgb(theme.text_primary))
             .font_weight(FontWeight::SEMIBOLD)
     } else {
         seg.border_color(gpui::transparent_black())
-            .text_color(rgb(TEXT_MUTED))
-            .hover(|s| s.text_color(rgb(TEXT_DARK)))
+            .text_color(rgb(theme.text_secondary))
+            .hover(|s| s.text_color(rgb(theme.text_primary)))
     };
     seg.child(atlas_text(lang, &AtlasMsg::Window(target)))
 }
@@ -173,6 +184,7 @@ fn plot_surface(height: f32) -> Div {
 }
 
 fn plot_row<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     chart: &SkyChart,
     selected: Option<&StepRef>,
@@ -187,14 +199,22 @@ fn plot_row<T: 'static>(
         .flex()
         .flex_col()
         .child(div().h(px(TICK_STRIP_H)))
-        .child(label_column(lang, chart, height));
+        .child(label_column(theme, lang, chart, height));
     let plot = div()
         .flex()
         .flex_col()
         .flex_none()
         .w(px(plot_w))
-        .child(tick_strip(lang, chart, drawable_width(plot_w)))
-        .child(plot_body(lang, chart, selected, (height, plot_w), cx, on));
+        .child(tick_strip(theme, lang, chart, drawable_width(plot_w)))
+        .child(plot_body(
+            theme,
+            lang,
+            chart,
+            selected,
+            (height, plot_w),
+            cx,
+            on,
+        ));
     div()
         .flex()
         .min_w(px(BAND_LABEL_W + plot_w))
@@ -210,11 +230,11 @@ pub(super) fn mono_text(size: f32, color: u32) -> Div {
         .text_color(rgb(color))
 }
 
-fn tick_strip(lang: UiLang, chart: &SkyChart, d: f32) -> Div {
+fn tick_strip(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, d: f32) -> Div {
     let breaks = chart.scale.breaks(d);
     let ticks = chart.scale.ticks(d);
     let ticks = visible_ticks(&ticks, &breaks, d).into_iter().map(|t| {
-        mono_text(10.5, TEXT_MUTED)
+        mono_text(10.5, theme.text_secondary)
             .absolute()
             .top(px(3.0))
             .left(px(t.x - TICK_LABEL_W / 2.0))
@@ -224,7 +244,7 @@ fn tick_strip(lang: UiLang, chart: &SkyChart, d: f32) -> Div {
             .child(local_hhmm(t.ms))
     });
     let gaps = breaks.iter().map(|b| {
-        mono_text(10.5, TEXT_MUTED)
+        mono_text(10.5, theme.text_secondary)
             .absolute()
             .top(px(3.0))
             .left(px(b.x))
@@ -234,7 +254,7 @@ fn tick_strip(lang: UiLang, chart: &SkyChart, d: f32) -> Div {
             .italic()
             .child(hidden_text(b.hidden_ms))
     });
-    let now = mono_text(10.5, TEXT_DARK)
+    let now = mono_text(10.5, theme.text_primary)
         .absolute()
         .top(px(3.0))
         .right_0()
@@ -247,13 +267,13 @@ fn tick_strip(lang: UiLang, chart: &SkyChart, d: f32) -> Div {
     )
 }
 
-fn label_column(lang: UiLang, chart: &SkyChart, height: f32) -> Div {
+fn label_column(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, height: f32) -> Div {
     let tops = band_tops(chart);
     let bands = chart
         .bands
         .iter()
         .zip(tops)
-        .map(|(band, top)| band_label(lang, band, top));
+        .map(|(band, top)| band_label(theme, lang, band, top));
     div().relative().h(px(height)).children(bands)
 }
 
@@ -271,7 +291,7 @@ fn row_name(lang: UiLang, band: &SkyBand, row: RowKind) -> String {
 }
 
 /// One band's left cell: harness icon with status dot, branch, row names.
-fn band_label(lang: UiLang, band: &SkyBand, top: f32) -> Div {
+fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> Div {
     let kind = HarnessKind::from_id(band.harness.as_deref());
     let mut cell = div()
         .absolute()
@@ -279,14 +299,21 @@ fn band_label(lang: UiLang, band: &SkyBand, top: f32) -> Div {
         .left_0()
         .w(px(BAND_LABEL_W - 2.0))
         .h(px(band_height(band)))
-        .child(div().absolute().top(px(6.0)).left_0().child(session_badge(
-            &kind,
-            band.status,
-            px(BADGE_ICON),
-        )));
+        .child(
+            div()
+                .absolute()
+                .top(px(6.0))
+                .left_0()
+                .child(session_badge_with_theme(
+                    theme,
+                    &kind,
+                    band.status,
+                    px(BADGE_ICON),
+                )),
+        );
     if let Some(branch) = &band.branch {
         cell = cell.child(
-            mono_text(10.5, TEXT_DARK)
+            mono_text(10.5, theme.text_primary)
                 .absolute()
                 .top(px(30.0))
                 .left_0()
@@ -303,7 +330,7 @@ fn band_label(lang: UiLang, band: &SkyBand, top: f32) -> Div {
         .into_iter()
         .chain((0..band.subs.len()).map(RowKind::Sub));
     cell.children(rows.map(|row| {
-        mono_text(11.0, TEXT_MUTED)
+        mono_text(11.0, theme.text_secondary)
             .absolute()
             .top(px(row_y(0.0, row) - 7.0))
             .right_0()
@@ -314,6 +341,7 @@ fn band_label(lang: UiLang, band: &SkyBand, top: f32) -> Div {
 }
 
 fn plot_body<T: 'static>(
+    theme: &ThemePalette,
     lang: UiLang,
     chart: &SkyChart,
     selected: Option<&StepRef>,
@@ -322,7 +350,7 @@ fn plot_body<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     let d = drawable_width(plot_w);
-    let segs: Vec<Seg> = sky_segments(chart, d);
+    let segs: Vec<Seg> = sky_segments(theme, chart, d);
     let lines = canvas(
         move |_, _, _| (),
         move |bounds, (), window, _| paint_segs(bounds, &segs, window),
@@ -333,16 +361,16 @@ fn plot_body<T: 'static>(
     .size_full();
     let mut layer = drawable_layer().child(lines);
     for (band_idx, (band, top)) in chart.bands.iter().zip(band_tops(chart)).enumerate() {
-        layer = layer.children(band_notes(lang, band, top, chart.window));
+        layer = layer.children(band_notes(theme, lang, band, top, chart.window));
         let axis = Axis {
             scale: &chart.scale,
             d,
         };
-        layer = layer.children(band_captions(lang, band, top, axis));
+        layer = layer.children(band_captions(theme, lang, band, top, axis));
         for (i, star) in band.stars.iter().enumerate() {
             let at = (axis.x(star), row_y(top, star.row));
             let on_it = selected == Some(&star.step);
-            layer = layer.child(star_button(band_idx, i, star, at, on_it, cx, on));
+            layer = layer.child(star_button(theme, (band_idx, i), star, at, on_it, cx, on));
         }
     }
     plot_surface(height).child(layer)
@@ -380,7 +408,13 @@ fn hung(text: Div, (x, d): (f32, f32), top: f32, (side, max_w): (Side, f32)) -> 
 }
 
 /// Quiet and earlier notes of one band.
-fn band_notes(lang: UiLang, band: &SkyBand, top: f32, window: SkyWindow) -> Vec<Div> {
+fn band_notes(
+    theme: &ThemePalette,
+    lang: UiLang,
+    band: &SkyBand,
+    top: f32,
+    window: SkyWindow,
+) -> Vec<Div> {
     let note = |text: String, y: f32| {
         div()
             .absolute()
@@ -388,7 +422,7 @@ fn band_notes(lang: UiLang, band: &SkyBand, top: f32, window: SkyWindow) -> Vec<
             .top(px(top + y))
             .italic()
             .text_size(px(11.5))
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(theme.text_secondary))
             .child(text)
     };
     let mut out = Vec::new();
@@ -419,14 +453,21 @@ fn band_notes(lang: UiLang, band: &SkyBand, top: f32, window: SkyWindow) -> Vec<
     out
 }
 
-fn turn_title(turn: &Turn, band: &SkyBand, top: f32, ax: Axis<'_>, placed: &Placed) -> Option<Div> {
+fn turn_title(
+    theme: &ThemePalette,
+    turn: &Turn,
+    band: &SkyBand,
+    top: f32,
+    ax: Axis<'_>,
+    placed: &Placed,
+) -> Option<Div> {
     let title = turn.title.clone()?;
     let first = &band.stars[*turn.stars.first()?];
     let el = div()
         .whitespace_nowrap()
         .italic()
         .text_size(px(12.5))
-        .text_color(rgb(TEXT_BODY))
+        .text_color(rgb(theme.text_primary))
         .child(title);
     Some(hung(
         el,
@@ -437,6 +478,7 @@ fn turn_title(turn: &Turn, band: &SkyBand, top: f32, ax: Axis<'_>, placed: &Plac
 }
 
 fn star_caption_for(
+    theme: &ThemePalette,
     star: &Star,
     (lang, top, ax): (UiLang, f32, Axis<'_>),
     placed: &Placed,
@@ -446,11 +488,11 @@ fn star_caption_for(
     let (text, color, above) = match star.kind {
         StarKind::Failed => (
             format!("{label} {}", atlas_text(lang, &AtlasMsg::LegendFailed)),
-            STATUS_FAILED,
+            theme.status_failed.fg,
             false,
         ),
-        StarKind::Running => (label, STATUS_WORKING, true),
-        StarKind::Waiting => (label, STATUS_NEEDS_YOU, true),
+        StarKind::Running => (label, theme.status_running.fg, true),
+        StarKind::Waiting => (label, theme.status_attention.fg, true),
         StarKind::Plain => return None,
     };
     let y = if above {
@@ -468,29 +510,35 @@ fn star_caption_for(
 }
 
 /// Turn titles and failed or live star captions of one band that fit.
-fn band_captions(lang: UiLang, band: &SkyBand, top: f32, ax: Axis<'_>) -> Vec<Div> {
+fn band_captions(
+    theme: &ThemePalette,
+    lang: UiLang,
+    band: &SkyBand,
+    top: f32,
+    ax: Axis<'_>,
+) -> Vec<Div> {
     let caps = visible_captions(band, ax);
     let titles = visible_titles(band, ax, &caps)
         .into_iter()
-        .filter_map(|p| turn_title(&band.turns[p.idx], band, top, ax, &p));
+        .filter_map(|p| turn_title(theme, &band.turns[p.idx], band, top, ax, &p));
     let captions = caps
         .iter()
-        .filter_map(|p| star_caption_for(&band.stars[p.idx], (lang, top, ax), p));
+        .filter_map(|p| star_caption_for(theme, &band.stars[p.idx], (lang, top, ax), p));
     titles.chain(captions).collect()
 }
 
 /// The clickable box of a star, centered on the star's position `(x, y)`.
-fn star_hit_box(star: &Star, (x, y): (f32, f32), selected: bool) -> Div {
+fn star_hit_box(theme: &ThemePalette, star: &Star, (x, y): (f32, f32), selected: bool) -> Div {
     let side = hit_side(star.radius);
-    hit_box(star.kind, star.radius, selected)
+    hit_box(theme, star.kind, star.radius, selected)
         .absolute()
         .left(px(x - side / 2.0))
         .top(px(y - side / 2.0))
 }
 
 fn star_button<T: 'static>(
-    band_idx: usize,
-    star_idx: usize,
+    theme: &ThemePalette,
+    (band_idx, star_idx): (usize, usize),
     star: &Star,
     at: (f32, f32),
     selected: bool,
@@ -498,29 +546,29 @@ fn star_button<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Stateful<Div> {
     let step = star.step.clone();
-    star_hit_box(star, at, selected)
+    star_hit_box(theme, star, at, selected)
         .id(SharedString::from(format!(
             "atlas-star-{band_idx}-{star_idx}"
         )))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(ROW_HOVER_BG)))
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectStep(step.clone()), window, cx);
         }))
 }
 
-fn legend(lang: UiLang) -> Div {
+fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
     let note = |msg: AtlasMsg| {
         div()
             .text_size(px(11.5))
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(theme.text_secondary))
             .child(atlas_text(lang, &msg))
     };
     div()
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .child(legend_swatches(lang))
+        .child(legend_swatches(theme, lang))
         .child(note(AtlasMsg::LegendLines))
         .child(note(AtlasMsg::LegendGaps))
         .child(note(AtlasMsg::ClickStar))
@@ -542,6 +590,9 @@ mod tests {
     };
     use crate::atlas_model::time_scale::TimeScale;
     use crate::ui::atlas::sky_paint::{ROW_H, TITLE_H, band_height, plot_height, row_y, title_y};
+    use crate::ui::theme::ThemePalette;
+
+    const THEME: &ThemePalette = &ThemePalette::dark();
 
     fn key() -> AgentKey {
         AgentKey {
@@ -640,7 +691,7 @@ mod tests {
 
     #[test]
     fn small_stars_still_get_a_clickable_box() {
-        let mut hit = star_hit_box(&star(2.5), (30.0, 40.0), false);
+        let mut hit = star_hit_box(THEME, &star(2.5), (30.0, 40.0), false);
         let size = hit.style().size.clone();
         assert_eq!(size.width, size.height);
         assert!(size.width.is_some());

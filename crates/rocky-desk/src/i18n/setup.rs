@@ -40,10 +40,6 @@ pub enum SetupMsg {
         path: String,
         n: u32,
     },
-    /// Target lines cut from the strip.
-    More {
-        n: u64,
-    },
     /// `error` is data from the daemon and is shown as received. It may be empty.
     Failed {
         root: String,
@@ -88,6 +84,15 @@ pub enum SetupMsg {
     ConsentInstall,
     /// A Settings request could not be sent because the daemon is unreachable.
     NotConnected,
+    Connections,
+    ReviewConnections,
+    NoticeCount {
+        n: usize,
+    },
+    ConnectionSummary {
+        agents: usize,
+        notices: usize,
+    },
     SettingsAgentTools,
     HarnessOk,
     /// `time` is a local `HH:MM`.
@@ -234,8 +239,6 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
             path: "C:/Users/me/.claude/settings.json".into(),
             n: 6,
         },
-        SetupMsg::More { n: 3 },
-        SetupMsg::More { n: 1 },
         SetupMsg::Failed {
             root: "C:/work/app".into(),
             error: "Node could not start.".into(),
@@ -273,6 +276,14 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::ConsentNotConnected,
         SetupMsg::ConsentInstall,
         SetupMsg::NotConnected,
+        SetupMsg::Connections,
+        SetupMsg::ReviewConnections,
+        SetupMsg::NoticeCount { n: 1 },
+        SetupMsg::NoticeCount { n: 3 },
+        SetupMsg::ConnectionSummary {
+            agents: 2,
+            notices: 3,
+        },
         SetupMsg::SettingsAgentTools,
         SetupMsg::HarnessOk,
         SetupMsg::HarnessRestored {
@@ -412,7 +423,6 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::Fighting { path, n } => {
             format!("{path} keeps losing Rocky entries ({n} times in 10 minutes).")
         }
-        SetupMsg::More { n } => format!("{n} more setup {}.", plural(*n, "problem", "problems")),
         SetupMsg::Failed { root, error } => {
             format!("Capture for {root} failed{}.", error_suffix(error))
         }
@@ -449,6 +459,14 @@ pub fn setup_en(m: &SetupMsg) -> String {
         }
         SetupMsg::ConsentInstall => "Install".to_string(),
         SetupMsg::NotConnected => "Rocky is not connected yet.".to_string(),
+        SetupMsg::Connections => "Connections".to_string(),
+        SetupMsg::ReviewConnections => "Review connections".to_string(),
+        SetupMsg::NoticeCount { n } => format!("{n} {}", plural(*n as u64, "notice", "notices")),
+        SetupMsg::ConnectionSummary { agents, notices } => format!(
+            "{agents} {} connected · {notices} {}",
+            plural(*agents as u64, "agent", "agents"),
+            plural(*notices as u64, "notice", "notices"),
+        ),
         SetupMsg::SettingsAgentTools => "Agent tools".to_string(),
         SetupMsg::HarnessOk => "connected".to_string(),
         SetupMsg::HarnessRestored { time } => format!("restored at {time}"),
@@ -618,7 +636,6 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::Fighting { path, n } => {
             format!("{path} terus kehilangan entri Rocky ({n} kali dalam 10 menit).")
         }
-        SetupMsg::More { n } => format!("{n} masalah setup lain."),
         SetupMsg::Failed { root, error } => {
             format!("Capture untuk {root} gagal{}.", error_suffix(error))
         }
@@ -654,6 +671,12 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::ConsentInstall => "Pasang".to_string(),
         SetupMsg::NotConnected => "Rocky belum terhubung.".to_string(),
+        SetupMsg::Connections => "Koneksi".to_string(),
+        SetupMsg::ReviewConnections => "Lihat koneksi".to_string(),
+        SetupMsg::NoticeCount { n } => format!("{n} catatan"),
+        SetupMsg::ConnectionSummary { agents, notices } => {
+            format!("{agents} agen terhubung · {notices} catatan")
+        }
         SetupMsg::SettingsAgentTools => "Alat agen".to_string(),
         SetupMsg::HarnessOk => "terhubung".to_string(),
         SetupMsg::HarnessRestored { time } => format!("dipulihkan pukul {time}"),

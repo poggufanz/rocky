@@ -7,19 +7,21 @@
 //! connect/spawn/retry work runs on a background worker thread so the UI never
 //! blocks, and its result comes back through a second channel the pump drains.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{Context, FocusHandle, Window, WindowHandle};
+use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowHandle};
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
 use rocky_proto::settings::Lang;
 use rocky_proto::translate::QuoteLang;
 
-use crate::atlas_model::AtlasState;
+use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::CardsModel;
+use crate::cards_model::{StatusFilter, WorkspaceCards};
+use crate::cards_nav;
 use crate::client::Outbox;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
@@ -28,7 +30,7 @@ use crate::desklog::LogOnce;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
-use crate::now_model::TimelineFetch;
+use crate::now_model::{LiveSelection, SessionLinger, TimelineFetch};
 use crate::os_notice::OsNotices;
 use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
@@ -38,8 +40,12 @@ use crate::spawn::daemon_exe_name;
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
 use crate::ui::flow_view::FlowHover;
+use crate::ui::harness_modal::HarnessModal;
+use crate::ui::sidebar::WorkspaceAction;
+use crate::ui::theme::ThemeMode;
 use crate::ui::title_bar::Tab;
 use crate::view::{Conn, Model};
+use crate::workspace_model::WorkspaceState;
 
 mod atlas_wiring;
 mod autostart_wiring;
@@ -112,6 +118,16 @@ impl Controller {
             id: self.cmd_id,
             key,
         });
+    }
+
+    fn set_inspected_timeline(&mut self, key: Option<AgentKey>, now_ms: u64) {
+        if let Some(key) = self.model.set_inspected(key)
+            && self
+                .timeline_fetch
+                .on_wanted(&key, &self.model.active_timeline_keys(), now_ms)
+        {
+            self.request_timeline(key);
+        }
     }
 
     /// Collects due timeline keys after `self.model.apply(msg)`.
@@ -225,19 +241,20 @@ struct DeskView {
     /// Last resolved quote translation target language, for change detection.
     last_target: Option<QuoteLang>,
     /// Paginated, searchable change cards list state.
-    cards: CardsModel,
+    cards: WorkspaceCards,
+    linger: SessionLinger,
     /// Open change card detail view-model, when viewing a card.
     card_detail: Option<DetailModel>,
+    live_detail: Option<LiveSelection>,
     /// Open paged unified diff view-model, when viewing a block diff.
     block_diff: Option<DiffModel>,
-    /// Whether the Notices collapsible card is expanded.
-    notices_open: bool,
     /// Current query text inside the change cards search box.
     search: SearchInput,
     /// 300 ms debounce state driving card search requests.
     search_debounce: Debounce,
     /// Keyboard focus handle for the cards search input.
     search_focus: FocusHandle,
+    activity_scroll: ScrollHandle,
     /// When the final screen gives up waiting for the daemon's quit broadcast.
     removed_quit_at: Option<u64>,
     /// User home directory resolved once at startup for atlas step paths.
@@ -249,9 +266,15 @@ struct DeskView {
     /// start's minimize retries. Only that retry reads it.
     #[cfg(not(windows))]
     user_shown: bool,
-    /// Page under `View::Agents`: the agent list or the Flow graph. A card
-    /// modal opens over it and closing returns to it.
-    main_tab: Tab,
+    workspace_state: WorkspaceState,
+    flow_project: Option<ProjectId>,
+    activity_filter: StatusFilter,
+    expanded_projects: BTreeSet<ProjectId>,
+    compact_projects_open: bool,
+    earlier_open: bool,
+    harness_modal: HarnessModal,
+    last_clock_minute: u64,
+    theme_mode: ThemeMode,
     /// Flow row under the pointer, whose strands are drawn forward.
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
@@ -308,13 +331,14 @@ impl DeskView {
     fn toggle_view(&mut self, cx: &mut Context<Self>) {
         self.ctl.view = match self.ctl.view {
             View::Agents | View::CardDetail | View::BlockDiff => {
-                self.card_detail = None;
-                self.block_diff = None;
+                self.clear_detail();
                 View::Settings
             }
             View::Settings | View::Consent => View::Agents,
             View::Removed => View::Removed,
         };
+        self.workspace_state.set_inspector_open(false);
+        self.harness_modal = HarnessModal::Closed;
         if self.ctl.view == View::Settings {
             self.read_autostart();
             self.refresh_setup();
@@ -322,40 +346,99 @@ impl DeskView {
         cx.notify();
     }
 
-    /// The tab the title bar shows as current.
     fn active_tab(&self) -> Tab {
-        match self.ctl.view {
-            View::Settings => Tab::Settings,
-            _ => self.main_tab,
+        self.workspace_state.active_tab(self.ctl.view)
+    }
+
+    fn clear_detail(&mut self) {
+        self.clear_live_detail();
+        cards_nav::back_from_detail(
+            &mut self.ctl.view,
+            &mut self.card_detail,
+            &mut self.block_diff,
+        );
+    }
+
+    fn clear_live_detail(&mut self) {
+        if self.live_detail.take().is_some() {
+            self.ctl.set_inspected_timeline(None, now_ms());
         }
     }
 
-    /// Title bar tab click: any open card closes, then the page switches.
-    fn select_tab(&mut self, tab: Tab, _window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.ctl.view, View::Consent | View::Removed) {
+    fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace_state.select_tab(tab, &mut self.ctl.view) {
             return;
         }
-        self.card_detail = None;
-        self.block_diff = None;
+        self.clear_detail();
+        self.harness_modal = HarnessModal::Closed;
         self.flow_hover = None;
-        match tab {
-            Tab::Agents | Tab::Flow => {
-                self.main_tab = tab;
-                self.ctl.view = View::Agents;
+        if tab == Tab::Settings {
+            self.read_autostart();
+            self.refresh_setup();
+        }
+        self.root_focus.focus(window);
+        cx.notify();
+    }
+
+    fn on_workspace_action(
+        &mut self,
+        action: WorkspaceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WorkspaceAction::Navigate(tab) => self.select_tab(tab, window, cx),
+            WorkspaceAction::Filter(filter) => {
+                self.activity_filter = filter;
+                self.select_tab(Tab::Agents, window, cx);
             }
-            Tab::Settings => {
-                if self.ctl.view != View::Settings {
-                    self.ctl.view = View::Settings;
-                    self.read_autostart();
-                    self.refresh_setup();
+            WorkspaceAction::Project(project) => self.select_scope(project, None, window),
+            WorkspaceAction::Session(project, session) => {
+                self.expanded_projects.insert(project.clone());
+                self.select_scope(Some(project), Some(session), window);
+            }
+            WorkspaceAction::ToggleProject(project) => {
+                if !self.expanded_projects.remove(&project) {
+                    self.expanded_projects.insert(project);
                 }
+            }
+            WorkspaceAction::ToggleProjects => {
+                self.compact_projects_open = !self.compact_projects_open
+            }
+            WorkspaceAction::ToggleEarlier => self.earlier_open = !self.earlier_open,
+            WorkspaceAction::ToggleInspector => self.workspace_state.toggle_inspector(),
+            WorkspaceAction::ToggleTheme => self.theme_mode = self.theme_mode.toggle(),
+            WorkspaceAction::Connections => {
+                self.show_harness_modal(HarnessModal::Picker, window, cx)
             }
         }
         cx.notify();
     }
 
-    /// Escape, the backdrop, or Close: a diff steps back to its card, a card
-    /// closes to the page underneath.
+    fn select_scope(
+        &mut self,
+        project: Option<ProjectId>,
+        session: Option<String>,
+        window: &mut Window,
+    ) {
+        if self.workspace_state.project != project {
+            self.earlier_open = false;
+        }
+        if project.is_some() {
+            self.flow_project.clone_from(&project);
+        }
+        self.workspace_state
+            .select_scope(project, session, &mut self.ctl.view);
+        self.clear_detail();
+        self.harness_modal = HarnessModal::Closed;
+        self.atlas.session = None;
+        self.atlas.step = None;
+        self.atlas.turn = None;
+        self.flow_hover = None;
+        self.root_focus.focus(window);
+    }
+
+    /// The diff steps back to its card. Closing the inspector keeps selection.
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let action = if self.ctl.view == View::BlockDiff {
             CardAction::BackFromDiff
@@ -363,9 +446,6 @@ impl DeskView {
             CardAction::BackFromDetail
         };
         self.on_card_action(action, window, cx);
-        if self.ctl.view != View::BlockDiff && self.ctl.view != View::CardDetail {
-            self.root_focus.focus(window);
-        }
     }
 
     fn on_flow_hover(&mut self, row: FlowHover, entered: bool, cx: &mut Context<Self>) {
@@ -415,16 +495,18 @@ impl DeskView {
 
     /// Re-requests open views if the active translation target language changed.
     fn sync_translate_target(&mut self) -> bool {
-        self.ctl.sync_translate_target(
+        let changed = self.ctl.sync_translate_target(
             &mut self.last_target,
-            &mut self.cards,
+            &mut self.cards.history,
             self.card_detail.as_mut(),
-        )
-    }
-
-    fn on_toggle_notices(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.notices_open = !self.notices_open;
-        cx.notify();
+        );
+        if changed
+            && let Some(search) = self.cards.search.as_mut()
+            && let Some(msg) = search.set_target(self.last_target, self.ctl.next_id())
+        {
+            self.send_card_msg(msg);
+        }
+        changed
     }
 }
 

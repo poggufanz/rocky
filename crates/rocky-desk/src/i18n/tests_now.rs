@@ -1,25 +1,65 @@
 use super::*;
 
 #[test]
+fn workspace_copy_explains_activity_timeline_and_other_files_in_both_languages() {
+    for (lang, activity, timeline, other_files) in [
+        (UiLang::En, "Activity", "Timeline", "Other files"),
+        (UiLang::Id, "Aktivitas", "Linimasa", "File lain"),
+    ] {
+        assert_eq!(tr(lang, &Msg::ViewAgents), activity);
+        assert_eq!(tr(lang, &Msg::ViewFlow), timeline);
+        assert_eq!(card_text(lang, &CardMsg::OutsideRepo), other_files);
+    }
+}
+
+#[test]
+fn connections_copy_localizes_the_label_and_status_counts() {
+    for (lang, label, notices, summary) in [
+        (
+            UiLang::En,
+            "Connections",
+            "3 notices",
+            "1 agent connected · 3 notices",
+        ),
+        (
+            UiLang::Id,
+            "Koneksi",
+            "3 catatan",
+            "1 agen terhubung · 3 catatan",
+        ),
+    ] {
+        assert_eq!(tr(lang, &Msg::Setup(SetupMsg::Connections)), label);
+        assert_eq!(
+            tr(lang, &Msg::Setup(SetupMsg::NoticeCount { n: 3 })),
+            notices
+        );
+        assert_eq!(
+            tr(
+                lang,
+                &Msg::Setup(SetupMsg::ConnectionSummary {
+                    agents: 1,
+                    notices: 3
+                })
+            ),
+            summary
+        );
+    }
+}
+
+#[test]
+fn empty_attempts_copy_describes_only_what_is_shown() {
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::RelatedEmpty),
+        "No earlier attempts shown"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::RelatedEmpty),
+        "Tidak ada upaya sebelumnya yang ditampilkan"
+    );
+}
+
+#[test]
 fn now_card_copy_renders_en_and_id_with_plurals() {
-    assert_eq!(
-        card_text(UiLang::En, &CardMsg::SetupNotes { n: 1 }),
-        "1 setup note"
-    );
-    assert_eq!(
-        card_text(UiLang::En, &CardMsg::SetupNotes { n: 3 }),
-        "3 setup notes"
-    );
-    assert_eq!(
-        card_text(UiLang::Id, &CardMsg::SetupNotes { n: 3 }),
-        "3 catatan setup"
-    );
-
-    assert_eq!(card_text(UiLang::En, &CardMsg::Show), "Show");
-    assert_eq!(card_text(UiLang::Id, &CardMsg::Show), "Lihat");
-    assert_eq!(card_text(UiLang::En, &CardMsg::Hide), "Hide");
-    assert_eq!(card_text(UiLang::Id, &CardMsg::Hide), "Tutup");
-
     assert_eq!(
         card_text(UiLang::En, &CardMsg::FailuresChip { n: 1 }),
         "1 failed"

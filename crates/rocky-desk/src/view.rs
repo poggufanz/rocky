@@ -5,6 +5,7 @@ use rocky_proto::pipe::{
 };
 use rocky_proto::settings::Settings;
 use rocky_proto::translate::TranslateStatus;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::capture_lines::capture_lines;
@@ -41,8 +42,9 @@ pub struct Model {
     settings: Option<Settings>,
     /// Timeline entries last received per agent.
     timelines: BTreeMap<AgentKey, Vec<TimelineEntry>>,
-    /// Keys the chart draws; their timelines are kept.
+    /// Keys the chart draws and the independently selected live inspector key.
     wanted: BTreeSet<AgentKey>,
+    inspected: Option<AgentKey>,
     /// Ids of `set` messages awaiting their ack.
     sent: BTreeSet<u64>,
     /// Error from the last failed `set`, shown until the next settings broadcast.
@@ -70,18 +72,19 @@ impl Model {
                 ..
             } => {
                 self.agents = agents.into_iter().map(|a| (a.key.clone(), a)).collect();
+                self.sync_prompts(settings.cards);
                 self.health = health;
                 self.settings = Some(settings);
                 self.translate = translate;
                 self.retain_timelines();
                 // A snapshot follows every (re)connect, so wanted rows ask again.
-                self.wanted
-                    .iter()
+                self.wanted_timeline_keys()
                     .filter(|k| self.agents.contains_key(*k))
                     .cloned()
                     .collect()
             }
             ServerMsg::Settings { settings } => {
+                self.sync_prompts(settings.cards);
                 self.settings = Some(settings);
                 self.set_error = None;
                 Vec::new()
@@ -92,14 +95,17 @@ impl Model {
                 }
                 Vec::new()
             }
-            ServerMsg::Status { op, agent } => match op {
+            ServerMsg::Status { op, mut agent } => match op {
                 StatusOp::Upsert => {
+                    if self.settings.as_ref().is_some_and(|s| !s.cards) {
+                        agent.prompt = None;
+                    }
                     let key = agent.key.clone();
                     let idle = !is_active_status(agent.status);
                     self.agents.insert(key.clone(), agent);
                     self.retain_timelines();
                     // Active rows ask through the debounced fetch scheduler.
-                    if idle && self.wanted.contains(&key) {
+                    if idle && self.wants_timeline(&key) {
                         vec![key]
                     } else {
                         Vec::new()
@@ -138,18 +144,51 @@ impl Model {
         }
     }
 
+    fn sync_prompts(&mut self, cards_enabled: bool) {
+        if !cards_enabled {
+            for agent in self.agents.values_mut() {
+                agent.prompt = None;
+            }
+        }
+    }
+
     /// Stores the keys the chart needs timelines for. Returns the newly added
     /// keys that are not active primaries, which the caller requests.
     pub fn set_wanted(&mut self, keys: BTreeSet<AgentKey>) -> Vec<AgentKey> {
         let active = self.active_primary_keys();
         let added = keys
             .iter()
-            .filter(|k| !self.wanted.contains(*k) && !active.contains(*k))
+            .filter(|k| !self.wants_timeline(k) && !active.contains(*k))
             .cloned()
             .collect();
         self.wanted = keys;
         self.retain_timelines();
         added
+    }
+
+    pub(crate) fn set_inspected(&mut self, key: Option<AgentKey>) -> Option<AgentKey> {
+        if self.inspected == key {
+            return None;
+        }
+        let added = key
+            .as_ref()
+            .filter(|k| self.agents.contains_key(*k) && !self.accepts_timeline(k))
+            .cloned();
+        self.inspected = key;
+        self.retain_timelines();
+        added
+    }
+
+    fn wants_timeline(&self, key: &AgentKey) -> bool {
+        self.inspected.as_ref() == Some(key) || self.wanted.contains(key)
+    }
+
+    fn wanted_timeline_keys(&self) -> impl Iterator<Item = &AgentKey> {
+        self.wanted.iter().chain(
+            self.inspected
+                .iter()
+                .filter(|key| !self.wanted.contains(*key)),
+        )
     }
 
     pub fn set_conn(&mut self, c: Conn) {
@@ -194,12 +233,13 @@ impl Model {
 
     fn retain_timelines(&mut self) {
         let active = self.active_primary_keys();
-        self.timelines
-            .retain(|k, _| active.contains(k) || self.wanted.contains(k));
+        self.timelines.retain(|k, _| {
+            active.contains(k) || self.wanted.contains(k) || self.inspected.as_ref() == Some(k)
+        });
     }
 
     pub(crate) fn accepts_timeline(&self, key: &AgentKey) -> bool {
-        self.wanted.contains(key) || self.active_primary_keys().contains(key)
+        self.wants_timeline(key) || self.active_primary_keys().contains(key)
     }
 
     /// Keys whose timeline refreshes on each status event, debounced: active
@@ -207,8 +247,7 @@ impl Model {
     pub(crate) fn active_timeline_keys(&self) -> BTreeSet<AgentKey> {
         let mut keys = self.active_primary_keys();
         keys.extend(
-            self.wanted
-                .iter()
+            self.wanted_timeline_keys()
                 .filter(|k| {
                     self.agents
                         .get(*k)
@@ -224,27 +263,21 @@ impl Model {
     }
 
     pub(crate) fn active_primary_keys(&self) -> BTreeSet<AgentKey> {
-        let mut by_session: BTreeMap<&str, &AgentKey> = BTreeMap::new();
-        for k in self.agents.keys() {
+        let mut by_session: BTreeMap<&str, &AgentStatus> = BTreeMap::new();
+        for agent in self.agents.values() {
             by_session
-                .entry(k.session_id.as_str())
+                .entry(agent.key.session_id.as_str())
                 .and_modify(|best| {
-                    if (!k.agent_id.is_empty(), &k.agent_id)
-                        < (!best.agent_id.is_empty(), &best.agent_id)
-                    {
-                        *best = k;
+                    if session_agent_rank(agent) < session_agent_rank(best) {
+                        *best = agent;
                     }
                 })
-                .or_insert(k);
+                .or_insert(agent);
         }
         by_session
             .into_values()
-            .filter(|k| {
-                self.agents
-                    .get(*k)
-                    .is_some_and(|a| is_active_status(a.status))
-            })
-            .cloned()
+            .filter(|agent| is_active_status(agent.status))
+            .map(|agent| agent.key.clone())
             .collect()
     }
 
@@ -353,11 +386,28 @@ fn priority(s: Status) -> u8 {
     }
 }
 
-/// First 8 chars, char-safe.
+/// Primary first, then the most active and recent child.
+pub(crate) fn session_agent_rank(agent: &AgentStatus) -> (bool, u8, Reverse<u64>, &str) {
+    let activity = match agent.status {
+        Status::Working | Status::NeedsYou => 0,
+        Status::Failed => 1,
+        Status::Done => 2,
+        Status::Idle => 3,
+        Status::Ended => 4,
+    };
+    (
+        !agent.key.agent_id.is_empty(),
+        activity,
+        Reverse(agent.last_event_ms),
+        &agent.key.agent_id,
+    )
+}
+
 pub(crate) fn is_active_status(status: Status) -> bool {
     matches!(status, Status::NeedsYou | Status::Working)
 }
 
+/// First 8 chars, char-safe.
 pub(crate) fn short8(s: &str) -> String {
     s.chars().take(8).collect()
 }

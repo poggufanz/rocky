@@ -1,0 +1,360 @@
+//! Connection picker and harness-specific settings inside the modal.
+
+use gpui::prelude::*;
+use gpui::{Context, Div, FontWeight, SharedString, Window, div, px, rgb};
+
+use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
+use crate::requests::{RequestKind, Requests};
+use crate::setup_settings::{
+    Control, HarnessConnection, HarnessRow, SHELL_HARNESS, SetupSettings, Tone, harness_name,
+    home_short, home_short_text,
+};
+use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
+use crate::ui::settings_kit as kit;
+use crate::ui::setup_settings::{OnAction, SettingsAction, action_button, error_line};
+use crate::ui::sidebar::control;
+use crate::ui::theme::ThemePalette;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) enum HarnessModal {
+    #[default]
+    Closed,
+    Picker,
+    Detail(String),
+}
+
+pub(crate) type OnHarnessModal<T> = fn(&mut T, HarnessModal, &mut Window, &mut Context<T>);
+
+pub(crate) struct HarnessPanel<'a> {
+    pub lang: UiLang,
+    pub selected: &'a HarnessModal,
+    pub model: &'a SetupSettings,
+    pub requests: &'a Requests,
+    pub rows: &'a [HarnessRow],
+    pub notices: &'a [Msg],
+    pub home: Option<&'a str>,
+    pub editable: bool,
+}
+
+pub(crate) fn harness_modal<T: 'static>(
+    theme: &'static ThemePalette,
+    data: HarnessPanel<'_>,
+    cx: &mut Context<T>,
+    navigate: OnHarnessModal<T>,
+    action: OnAction<T>,
+) -> Div {
+    let lang = data.lang;
+    let mut body = div().flex().flex_col().gap_3();
+    if let HarnessModal::Detail(id) = data.selected {
+        body = body.child(
+            div().flex().child(
+                control(theme, "harness-modal-back", false)
+                    .child(format!(
+                        "‹ {}",
+                        tr(lang, &Msg::Setup(SetupMsg::Connections))
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        navigate(this, HarnessModal::Picker, window, cx);
+                    })),
+            ),
+        );
+        if let Some(row) = data.rows.iter().find(|row| &row.harness == id) {
+            return body.child(harness_detail(theme, &data, row, cx, action));
+        }
+    }
+    body = body.child(
+        div()
+            .text_lg()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(tr(lang, &Msg::Setup(SetupMsg::Connections))),
+    );
+    for row in data.rows {
+        let id = row.harness.clone();
+        body = body.child(
+            control(theme, format!("harness-picker:{id}"), false)
+                .w_full()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .child(harness_header(theme, lang, row))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    navigate(this, HarnessModal::Detail(id.clone()), window, cx);
+                })),
+        );
+    }
+    if !data.notices.is_empty() {
+        body = body.child(crate::ui::notices::setup_diagnostics(
+            theme,
+            lang,
+            data.notices,
+            data.home,
+        ));
+    } else if data.rows.is_empty() {
+        let pending = data.requests.pending(&RequestKind::Plan);
+        let label = if pending {
+            workspace_text(lang, "Checking connections…", "Memeriksa koneksi…")
+        } else {
+            workspace_text(lang, "No agents detected", "Tidak ada agen terdeteksi")
+        };
+        body = body.child(kit::note_line(theme, label.into()));
+    }
+    if data.model.shows_agent_tools() {
+        let busy = Control::Reinstall.busy(data.requests);
+        let label = if busy {
+            SetupMsg::SwitchWorking
+        } else {
+            SetupMsg::ReinstallAll
+        };
+        body = body.child(kit::row(
+            theme,
+            tr(lang, &Msg::Setup(SetupMsg::SettingsReinstallNote)),
+            None,
+            Some(
+                action_button(
+                    theme,
+                    "harness-reinstall-all".into(),
+                    tr(lang, &Msg::Setup(label)),
+                    data.editable && !busy,
+                    SettingsAction::Reinstall,
+                    cx,
+                    action,
+                )
+                .into_any_element(),
+            ),
+        ));
+        if let Some(error) = data.model.error(&Control::Reinstall) {
+            body = body.child(error_line(theme, lang, error));
+        }
+    }
+    body
+}
+
+fn harness_header(theme: &ThemePalette, lang: UiLang, row: &HarnessRow) -> Div {
+    let icon = HarnessKind::from_id(Some(&row.harness));
+    let name = if row.harness == SHELL_HARNESS {
+        tr(lang, &Msg::Setup(SetupMsg::SettingsShell))
+    } else {
+        harness_name(&row.harness)
+    };
+    let (copy, tone) = match row.connection() {
+        HarnessConnection::Connected => (workspace_text(lang, "Connected", "Terhubung"), Tone::Ok),
+        HarnessConnection::Detected => (
+            workspace_text(lang, "Detected", "Terdeteksi"),
+            Tone::Neutral,
+        ),
+        HarnessConnection::Off => (workspace_text(lang, "Off", "Mati"), Tone::Neutral),
+        HarnessConnection::NeedsAttention => (
+            workspace_text(lang, "Needs attention", "Butuh perhatian"),
+            Tone::Warn,
+        ),
+    };
+    let summary = match row.connection() {
+        HarnessConnection::Off => tr(lang, &Msg::Setup(SetupMsg::HarnessOff)),
+        HarnessConnection::NeedsAttention => tr(lang, &Msg::Setup(SetupMsg::ReviewConnections)),
+        _ => tr(lang, &row.state),
+    };
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .w_full()
+        .min_w_0()
+        .child(harness_icon_with_theme(theme, &icon, px(24.0)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .child(kit::note_line(theme, summary)),
+        )
+        .child(kit::chip(theme, copy.into(), tone))
+}
+
+fn harness_detail<T: 'static>(
+    theme: &'static ThemePalette,
+    data: &HarnessPanel<'_>,
+    row: &HarnessRow,
+    cx: &mut Context<T>,
+    on_action: OnAction<T>,
+) -> Div {
+    let lang = data.lang;
+    let shell = row.harness == SHELL_HARNESS;
+    let id = row.harness.clone();
+    let control = if shell {
+        Control::Shell
+    } else {
+        Control::Harness(id.clone())
+    };
+    let busy = control.busy(data.requests)
+        || Control::Reinstall.busy(data.requests)
+        || data.requests.pending(&RequestKind::Plan);
+    let editable = data.editable && data.model.shows_agent_tools() && !busy;
+    let set = |on: bool| {
+        // SettingsAction records the switch's previous state.
+        if shell {
+            SettingsAction::Shell { on: !on }
+        } else {
+            SettingsAction::Harness {
+                harness: id.clone(),
+                on: !on,
+            }
+        }
+    };
+    let toggle = set(!row.on);
+    let mut detail = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_3()
+        .rounded(px(8.0))
+        .bg(rgb(theme.bg_surface))
+        .border_1()
+        .border_color(rgb(theme.border_subtle))
+        .child(harness_header(theme, lang, row))
+        .child(
+            kit::toggle_row(
+                theme,
+                SharedString::from(format!("manage-harness-toggle:{id}")),
+                workspace_text(lang, "Rocky connection", "Koneksi Rocky").into(),
+                None,
+                row.on,
+                editable,
+                cx.listener(move |this, _, _, cx| on_action(this, toggle.clone(), cx)),
+            )
+            .when(editable, |toggle| toggle.tab_index(0)),
+        );
+    detail = detail.child(kit::section(
+        theme,
+        workspace_text(lang, "Config path", "Lokasi konfigurasi").into(),
+        None,
+    ));
+    if row.paths.is_empty() {
+        detail = detail.child(kit::note_line(
+            theme,
+            workspace_text(lang, "Unavailable", "Tidak tersedia").into(),
+        ));
+    }
+    for path in &row.paths {
+        detail = detail.child(
+            div()
+                .text_sm()
+                .font_family(crate::ui::tooltip::mono_font())
+                .child(home_short(path, data.home)),
+        );
+    }
+    if let Some(version) = row.version_notice(lang) {
+        detail = detail.child(kit::row(
+            theme,
+            workspace_text(lang, "Detected version", "Versi terdeteksi"),
+            Some(version.into()),
+            None,
+        ));
+    }
+    if !shell {
+        detail = detail.child(kit::note_line(
+            theme,
+            workspace_text(
+                lang,
+                "Enabling or installing this connection also re-syncs all enabled agents.",
+                "Mengaktifkan atau memasang koneksi ini juga menyinkronkan semua agen aktif.",
+            )
+            .into(),
+        ));
+    }
+
+    let label = if busy {
+        tr(lang, &Msg::Setup(SetupMsg::SwitchWorking))
+    } else if row.on
+        && matches!(
+            row.connection(),
+            HarnessConnection::Connected | HarnessConnection::NeedsAttention
+        )
+    {
+        if shell {
+            workspace_text(lang, "Re-sync", "Sinkronkan ulang").into()
+        } else {
+            workspace_text(
+                lang,
+                "Re-sync all enabled agents",
+                "Sinkronkan semua agen aktif",
+            )
+            .into()
+        }
+    } else {
+        workspace_text(lang, "Install", "Pasang").into()
+    };
+    let mut buttons = div().flex().flex_wrap().gap_2().child(action_button(
+        theme,
+        format!("manage-harness-install:{id}"),
+        label,
+        editable,
+        set(true),
+        cx,
+        on_action,
+    ));
+    if row.on {
+        buttons = buttons.child(action_button(
+            theme,
+            format!("manage-harness-remove:{id}"),
+            workspace_text(lang, "Remove", "Hapus").into(),
+            editable,
+            set(false),
+            cx,
+            on_action,
+        ));
+    }
+    detail = detail.child(buttons);
+    let notes = data.model.harness_notes(&row.harness);
+    let fallback_foreign = row
+        .foreign_path
+        .as_ref()
+        .filter(|_| row.diagnostics.is_empty());
+    let error = data
+        .model
+        .error(&control)
+        .or_else(|| row.error.as_deref().filter(|_| row.diagnostics.is_empty()));
+    if !row.diagnostics.is_empty()
+        || !notes.is_empty()
+        || error.is_some()
+        || fallback_foreign.is_some()
+    {
+        let mut lines = div().flex().flex_col().gap_1().child(kit::section(
+            theme,
+            tr(lang, &Msg::Setup(SetupMsg::Connections)),
+            None,
+        ));
+        for note in &row.diagnostics {
+            lines = lines.child(kit::note_line(
+                theme,
+                home_short_text(&tr(lang, note), data.home),
+            ));
+        }
+        for note in notes {
+            lines = lines.child(kit::note_line(theme, home_short_text(note, data.home)));
+        }
+        if let Some(path) = fallback_foreign {
+            lines = lines.child(kit::note_line(
+                theme,
+                tr(
+                    lang,
+                    &Msg::Setup(SetupMsg::Foreign {
+                        harness: harness_name(&row.harness),
+                        path: home_short(path, data.home),
+                    }),
+                ),
+            ));
+        }
+        if let Some(error) = error {
+            lines = lines.child(error_line(theme, lang, &home_short_text(error, data.home)));
+        }
+        detail = detail.child(lines);
+    }
+    detail
+}

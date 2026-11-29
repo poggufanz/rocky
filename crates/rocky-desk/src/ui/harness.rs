@@ -4,8 +4,8 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, Pixels, div, px, rgb, svg};
 use rocky_proto::pipe::Status;
 
-use crate::ui::status::{dot_el, status_dot_color};
-use crate::ui::tooltip::{BORDER_LIGHT, TEXT_DARK, TEXT_MUTED};
+use crate::ui::status::dot_el;
+use crate::ui::theme::{ThemeMode, ThemePalette};
 
 const CLAUDE_COLOR: u32 = 0xD97757;
 const BADGE_BOX: f32 = 22.0;
@@ -40,6 +40,14 @@ impl HarnessKind {
 
 /// The harness mark at `size`. Known harnesses draw an SVG mask; others a letter circle.
 pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
+    harness_icon_with_theme(ThemeMode::default().palette(), kind, size)
+}
+
+pub fn harness_icon_with_theme(
+    theme: &ThemePalette,
+    kind: &HarnessKind,
+    size: Pixels,
+) -> AnyElement {
     match kind {
         HarnessKind::ClaudeCode => svg()
             .path("icons/claude.svg")
@@ -51,7 +59,7 @@ pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
             .path("icons/codex.svg")
             .size(size)
             .flex_shrink_0()
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
             .into_any_element(),
         HarnessKind::Other(id) => {
             let letter = id
@@ -67,8 +75,8 @@ pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
                 .justify_center()
                 .rounded_full()
                 .border_1()
-                .border_color(rgb(BORDER_LIGHT))
-                .text_color(rgb(TEXT_MUTED))
+                .border_color(rgb(theme.border_strong))
+                .text_color(rgb(theme.text_secondary))
                 .text_size(size * 0.55)
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(letter)
@@ -79,6 +87,15 @@ pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
 
 /// A 22 px box holding the harness icon with a status dot at its corner.
 pub fn session_badge(kind: &HarnessKind, status: Status, size: Pixels) -> Div {
+    session_badge_with_theme(ThemeMode::default().palette(), kind, status, size)
+}
+
+pub fn session_badge_with_theme(
+    theme: &ThemePalette,
+    kind: &HarnessKind,
+    status: Status,
+    size: Pixels,
+) -> Div {
     div()
         .relative()
         .size(px(BADGE_BOX))
@@ -86,9 +103,9 @@ pub fn session_badge(kind: &HarnessKind, status: Status, size: Pixels) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .child(harness_icon(kind, size))
+        .child(harness_icon_with_theme(theme, kind, size))
         .child(
-            dot_el(status_dot_color(status))
+            dot_el(theme.status_colors(status).fg)
                 .absolute()
                 .bottom_0()
                 .right_0()

@@ -63,6 +63,7 @@ pub enum CardMsg {
     },
     /// Prefix rendered before a Bash command span in tooltips.
     ViaBash,
+    CommandLinkedEdit,
     /// Prefix rendered before a Bash command span in a Bash group row.
     BashGroupBefore {
         n: usize,
@@ -88,6 +89,7 @@ pub enum CardMsg {
     },
     /// Heading of the earlier attempts section in card detail.
     RelatedHeading,
+    RelatedEmpty,
     /// Footer under the earlier attempts rows.
     RelatedFooter,
     /// Outcome label for one earlier attempt row.
@@ -103,11 +105,7 @@ pub enum CardMsg {
     NoticeConsent,
     TaskNoticePrompt,
     CrossSessionPrompt,
-    SetupNotes {
-        n: usize,
-    },
-    Show,
-    Hide,
+    AgentSession,
     FailuresChip {
         n: u32,
     },
@@ -177,6 +175,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::OtherRepo,
         CardMsg::FormatCollapse { n: 3 },
         CardMsg::ViaBash,
+        CardMsg::CommandLinkedEdit,
         CardMsg::BashGroupBefore { n: 2 },
         CardMsg::BashGroupAfter,
         CardMsg::BashUncertain,
@@ -200,6 +199,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         },
         CardMsg::TimelineMoreSteps { n: 5 },
         CardMsg::RelatedHeading,
+        CardMsg::RelatedEmpty,
         CardMsg::RelatedFooter,
         CardMsg::AttemptOutcomeLabel {
             outcome: AttemptOutcome::Passed,
@@ -225,10 +225,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::NoticeConsent,
         CardMsg::TaskNoticePrompt,
         CardMsg::CrossSessionPrompt,
-        CardMsg::SetupNotes { n: 1 },
-        CardMsg::SetupNotes { n: 3 },
-        CardMsg::Show,
-        CardMsg::Hide,
+        CardMsg::AgentSession,
         CardMsg::FailuresChip { n: 2 },
         CardMsg::FlowCaption { turns: 1 },
         CardMsg::FlowCaption { turns: 20 },
@@ -293,7 +290,7 @@ fn card_en(msg: &CardMsg) -> String {
             coverage_partial("Partial", reasons, UiLang::En)
         }
         CardMsg::OutsideFiles { n } => format!("{n} files changed outside the agent"),
-        CardMsg::ViewFullDiff => "View full diff".to_string(),
+        CardMsg::ViewFullDiff => "View changes".to_string(),
         CardMsg::DiffNotStored => "The code for this edit is no longer stored".to_string(),
         CardMsg::DiffPage { page, total } => format!("Page {page} of {total}"),
         CardMsg::CardNotFound => "This card no longer exists".to_string(),
@@ -303,10 +300,11 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::UnrecordedTooltip => {
             "Repo not allowed yet. Only the path is recorded.".to_string()
         }
-        CardMsg::OutsideRepo => "outside repo".to_string(),
+        CardMsg::OutsideRepo => "Other files".to_string(),
         CardMsg::OtherRepo => "other repo".to_string(),
         CardMsg::FormatCollapse { n } => format!("{n} files changed formatting only"),
         CardMsg::ViaBash => "via Bash".to_string(),
+        CardMsg::CommandLinkedEdit => "Command-linked edit".into(),
         CardMsg::BashGroupBefore { n } => format!("{n} files changed while"),
         CardMsg::BashGroupAfter => "ran".to_string(),
         CardMsg::BashUncertain => "\u{00b7} agent uncertain".to_string(),
@@ -333,6 +331,7 @@ fn card_en(msg: &CardMsg) -> String {
         }
         CardMsg::TimelineMoreSteps { n } => format!("+{n} more steps"),
         CardMsg::RelatedHeading => "Earlier attempts".to_string(),
+        CardMsg::RelatedEmpty => "No earlier attempts shown".to_string(),
         CardMsg::RelatedFooter => "Rocky records order, not cause.".to_string(),
         CardMsg::AttemptOutcomeLabel { outcome } => match outcome {
             AttemptOutcome::Passed => "passed",
@@ -352,11 +351,7 @@ fn card_en(msg: &CardMsg) -> String {
         }
         CardMsg::TaskNoticePrompt => "Background task notice".to_string(),
         CardMsg::CrossSessionPrompt => "Message from another session".to_string(),
-        CardMsg::SetupNotes { n } => {
-            format!("{n} {}", plural(*n as u64, "setup note", "setup notes"))
-        }
-        CardMsg::Show => "Show".to_string(),
-        CardMsg::Hide => "Hide".to_string(),
+        CardMsg::AgentSession => "Agent session".to_string(),
         CardMsg::FailuresChip { n } => format!("{n} failed"),
         CardMsg::FlowCaption { turns } => format!(
             "What each agent read and changed in the last {turns} {}",
@@ -420,7 +415,7 @@ fn card_id(msg: &CardMsg) -> String {
             coverage_partial("Sebagian", reasons, UiLang::Id)
         }
         CardMsg::OutsideFiles { n } => format!("{n} file berubah di luar agent"),
-        CardMsg::ViewFullDiff => "Lihat diff penuh".to_string(),
+        CardMsg::ViewFullDiff => "Lihat perubahan".to_string(),
         CardMsg::DiffNotStored => "Kode edit ini sudah tidak tersimpan".to_string(),
         CardMsg::DiffPage { page, total } => format!("Halaman {page}/{total}"),
         CardMsg::CardNotFound => "Kartu ini sudah tidak ada".to_string(),
@@ -430,10 +425,11 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::UnrecordedTooltip => {
             "Repo belum diizinkan. Hanya path yang tercatat.".to_string()
         }
-        CardMsg::OutsideRepo => "di luar repo".to_string(),
+        CardMsg::OutsideRepo => "File lain".to_string(),
         CardMsg::OtherRepo => "repo lain".to_string(),
         CardMsg::FormatCollapse { n } => format!("{n} file hanya berubah format"),
         CardMsg::ViaBash => "lewat Bash".to_string(),
+        CardMsg::CommandLinkedEdit => "Edit terkait perintah".into(),
         CardMsg::BashGroupBefore { n } => format!("{n} file berubah saat"),
         CardMsg::BashGroupAfter => "berjalan".to_string(),
         CardMsg::BashUncertain => "\u{00b7} agent tidak pasti".to_string(),
@@ -460,6 +456,7 @@ fn card_id(msg: &CardMsg) -> String {
         }
         CardMsg::TimelineMoreSteps { n } => format!("+{n} langkah"),
         CardMsg::RelatedHeading => "Percobaan sebelumnya".to_string(),
+        CardMsg::RelatedEmpty => "Tidak ada upaya sebelumnya yang ditampilkan".to_string(),
         CardMsg::RelatedFooter => "Rocky mencatat urutan, bukan sebab.".to_string(),
         CardMsg::AttemptOutcomeLabel { outcome } => match outcome {
             AttemptOutcome::Passed => "lolos",
@@ -479,9 +476,7 @@ fn card_id(msg: &CardMsg) -> String {
         }
         CardMsg::TaskNoticePrompt => "Notifikasi task latar".to_string(),
         CardMsg::CrossSessionPrompt => "Pesan dari sesi lain".to_string(),
-        CardMsg::SetupNotes { n } => format!("{n} catatan setup"),
-        CardMsg::Show => "Lihat".to_string(),
-        CardMsg::Hide => "Tutup".to_string(),
+        CardMsg::AgentSession => "Sesi agen".to_string(),
         CardMsg::FailuresChip { n } => format!("{n} gagal"),
         CardMsg::FlowCaption { turns } => {
             format!("Yang dibaca dan diubah tiap agent di {turns} turn terakhir")

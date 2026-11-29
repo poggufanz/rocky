@@ -659,6 +659,7 @@ fn timeline_steps_with_subs_and_facts() {
         Step {
             ok: true,
             kind: FlowKind::Cmd,
+            command_edit: false,
             title: "cargo test -p rocky-desk".to_string(),
             dur: "8s".to_string(),
             exit: None,
@@ -671,6 +672,7 @@ fn timeline_steps_with_subs_and_facts() {
         Step {
             ok: false,
             kind: FlowKind::Edit,
+            command_edit: false,
             title: "src/auth.rs \u{203a} login".to_string(),
             dur: "1m 5s".to_string(),
             exit: None,
@@ -1051,7 +1053,7 @@ fn unrecorded_block_not_diffable() {
     assert_eq!(blocks[0].chips, vec![("tidak direkam".to_string(), false)]);
 
     assert!(!blocks[1].diffable);
-    assert_eq!(blocks[1].chips, vec![("di luar repo".to_string(), false)]);
+    assert_eq!(blocks[1].chips, vec![("File lain".to_string(), false)]);
 
     assert!(!blocks[2].diffable);
     assert_eq!(blocks[2].chips, vec![("terlalu besar".to_string(), false)]);
@@ -1134,7 +1136,7 @@ fn detail_prompt_formats_harness_envelopes_and_plain_prompts() {
         card.prompt = prompt.to_string();
         model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), lang);
         match model.state() {
-            DetailState::Ready(view) => view.clone(),
+            DetailState::Ready(view) => view.as_ref().clone(),
             other => panic!("expected Ready state, got {other:?}"),
         }
     };
