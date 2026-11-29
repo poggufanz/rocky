@@ -103,6 +103,8 @@ Rocky expects strict JSON with only `hooks` and an optional string `description`
 
 Rocky Desk captures live activity and builds change cards from Claude Code and Codex CLI hooks. With Desk consent and Codex enabled, Rocky adds its `rocky-hook desk-hook codex` commands to `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). In Codex, open `/hooks`, review the Rocky Desk commands, and mark them trusted before they can run.
 
+Rocky also provides JSON hook adapters for Gemini CLI, Cursor, Copilot CLI, and Antigravity, with shared repository-hook handling for Copilot CLI and VS Code Local. OpenCode uses a managed plugin, and Pi and oh-my-pi use managed extensions. Gemini CLI 0.49.0 has a fixture captured with offline model replay. For the other new adapters, live capture coverage remains unverified. Use each detected harness's control in Desk Settings to enable new targets that await verification.
+
 Disabling Codex in Desk Settings or choosing **Remove Rocky** removes the Desk-managed Codex hook entries. For separately installed Codex agent hooks, use `rocky setup --remove-agent-hooks --harness codex` after clearing Desk consent with **Remove Rocky**. Verify that `rocky setup --agent-hooks-status --harness codex` reports `absent`.
 
 ## Nervous System (v0.5.0)
@@ -207,6 +209,8 @@ The CLI contains no telemetry. The CLI itself runs no daemon in the current impl
 ### `rocky wrap`
 
 `rocky wrap [--harness <name>] -- <cmd> [args...]` runs an agent with inherited stdin, stdout, and stderr and returns its exit status. On POSIX, the foreground process group receives terminal Ctrl-C even if the agent's stdin is redirected. Rocky suppresses its `SIGINT` relay while in that foreground group, so a `SIGINT` addressed only to the wrapper PID leaves the agent running in that case. Supervisors can send `SIGTERM` to the wrapper PID for shutdown. To relay a PID-directed `SIGINT`, launch the wrapper in a new session without a controlling terminal.
+
+The wrapper gives the child a Rocky session identifier and sends best-effort start and stop events when a Desk hook binary is available. Per-tool activity and stated rationale still require a supported capture integration or explicit reporting. On Windows, pass an interpreter for agents launched by a script.
 
 ## MCP tools
 
@@ -573,7 +577,7 @@ External network requests are documented by feature: `rocky check`'s consent-gat
 
 `rocky brief` shipped in v0.6 and is no longer deferred. BYOK annotation and `attest` remain deferred. The memory circuit breaker ships as an advisory, not an enforcer: a failure-cycle gate note plus `rocky stats --cycles`, fail-open, never blocking. Codex and Gemini agent-log adapters are deferred too — Codex's local session format drifted to a SQLite hybrid, and Gemini persists no thoughts to read. The earlier `rocky explain` idea is superseded; teach mode uses `rocky teach` and `explain` records.
 
-The package version is v2.0.0; the Nervous System, rationale-capture, teach mode, local GUI, and MCP sections above describe the surfaces it ships.
+The package version is v2.1.0. The sections above describe what it ships.
 
 ## Contributing
 
