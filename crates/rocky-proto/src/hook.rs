@@ -24,8 +24,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use crate::failure::{
-    canonical_command_tool, has_vendor_result_error, integer_code, is_command_tool,
-    parse_command_failure, parse_vendor_command_failure, parse_vendor_command_result,
+    has_vendor_result_error, integer_code, is_command_tool, parse_command_failure,
+    parse_vendor_command_failure, parse_vendor_command_result,
 };
 use crate::redact::{bound_prompt, bound_tool_text};
 
@@ -560,8 +560,10 @@ fn project_hook(
         let canonical = match tool.as_str() {
             "write_file" => Some("Write"),
             "replace" | "edit_file" | "str_replace_editor" => Some("Edit"),
-            "run_commands" => Some("Bash"),
-            name => canonical_command_tool(name),
+            "bash" | "run_shell_command" | "Shell" | "shell" | "execute" | "Execute"
+            | "terminal" | "run_command" | "run_commands" => Some("Bash"),
+            "powershell" => Some("PowerShell"),
+            _ => None,
         };
         if let Some(canonical) = canonical
             && canonical != tool
@@ -853,6 +855,27 @@ mod tests {
                 assert_eq!(event.error_head, None);
             }
         }
+    }
+
+    #[test]
+    fn lowercase_bash_is_a_vendor_only_command_alias() {
+        let raw = json!({
+            "hook_event_name": "PostToolUseFailure", "session_id": "s",
+            "tool_name": "bash", "error": "Exit code: 2\nerror: command failed",
+        });
+        for harness in ["claude-code", "codex"] {
+            let event = parse(harness, raw.clone(), ALL_CAPTURE);
+            assert_eq!(event.tool_name.as_deref(), Some("bash"), "{harness}");
+            assert_eq!(
+                (event.exit_code, event.error_head),
+                (None, None),
+                "{harness}"
+            );
+        }
+        let event = parse("droid", raw, ALL_CAPTURE);
+        assert_eq!(event.tool_name.as_deref(), Some("Bash"));
+        assert_eq!(event.exit_code, Some(2));
+        assert_eq!(event.error_head.as_deref(), Some("error: command failed"));
     }
 
     #[test]

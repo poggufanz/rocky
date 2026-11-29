@@ -49,19 +49,10 @@ fn parse_exit_code_line(line: &str, vendor: bool) -> Option<i32> {
 
 /// Returns `true` for the command-executing tools whose failure output we parse.
 pub fn is_command_tool(tool_name: &str) -> bool {
-    canonical_command_tool(tool_name).is_some()
-}
-
-pub(crate) fn canonical_command_tool(name: &str) -> Option<&'static str> {
-    match name {
-        "Bash" | "bash" | "run_shell_command" | "Shell" | "shell" | "execute" | "Execute"
-        | "terminal" | "run_command" => Some("Bash"),
-        "PowerShell" | "powershell" => Some("PowerShell"),
-        "exec_command" => Some("exec_command"),
-        "functions.exec_command" => Some("functions.exec_command"),
-        "shell_command" => Some("shell_command"),
-        _ => None,
-    }
+    matches!(
+        tool_name,
+        "Bash" | "PowerShell" | "exec_command" | "functions.exec_command" | "shell_command"
+    )
 }
 
 #[derive(Deserialize)]
@@ -363,8 +354,7 @@ mod tests {
             "terminal",
             "run_command",
         ] {
-            assert!(is_command_tool(tool), "{tool}");
-            assert_eq!(canonical_command_tool(tool), Some("Bash"));
+            assert!(!is_command_tool(tool), "{tool}");
         }
     }
 

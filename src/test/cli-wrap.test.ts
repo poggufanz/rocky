@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -141,6 +141,55 @@ test("wrap relays SIGINT sent to its PID and sends one Stop event", { skip: wind
   assert.deepEqual(exit, [130, null]);
   const events = readFileSync(join(cwd, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(events.map(({ payload }) => payload.hook_event_name), ["SessionStart", "Stop"]);
+});
+
+test("Ctrl-C during the Desk SessionStart hook exits 130 before spawning the command", { skip: windows }, (t) => {
+  const { cwd, home, runPty } = fixture(t);
+  installDeskStub(cwd, home);
+  writeFileSync(join(cwd, "desk-hook"), `
+    const fs = require("node:fs");
+    const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync("events.jsonl", JSON.stringify(payload) + "\\n");
+    if (payload.hook_event_name === "SessionStart") {
+      process.once("SIGINT", () => setTimeout(() => process.exit(0), 100));
+      fs.writeFileSync("hook-ready", "");
+      setInterval(() => {}, 1000);
+    }
+  `);
+  const child = 'require("node:fs").writeFileSync("wrapped-child-started", "");';
+  const driver = String.raw`
+import os, pty, signal, sys, time
+
+node, entry, child = sys.argv[1:]
+wrapper, terminal = pty.fork()
+if wrapper == 0:
+    assert os.tcgetpgrp(0) == os.getpgrp()
+    os.execv(node, [node, entry, "wrap", "--", node, "-e", child])
+try:
+    deadline = time.monotonic() + 8
+    while not os.path.exists("hook-ready"):
+        assert time.monotonic() < deadline, "SessionStart hook did not become ready"
+        time.sleep(0.01)
+    os.write(terminal, b"\x03")
+    status = os.waitpid(wrapper, 0)[1]
+    wrapper = 0
+    assert os.WIFEXITED(status), f"Wrapper ended with wait status {status}"
+    sys.exit(os.WEXITSTATUS(status))
+finally:
+    if wrapper:
+        try:
+            os.killpg(wrapper, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(wrapper, 0)
+    os.close(terminal)
+  `;
+  const result = runPty(driver, child);
+  if (result === undefined) return;
+  assert.equal(result.status, 130, result.stderr);
+  assert.equal(existsSync(join(cwd, "wrapped-child-started")), false);
+  const events = readFileSync(join(cwd, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((event) => event.hook_event_name), ["SessionStart", "Stop"]);
 });
 
 for (const stdin of ["terminal", "null"]) {

@@ -261,6 +261,28 @@ async function captureStderr(run: () => Promise<number>): Promise<{ code: number
   }
 }
 
+test("generic rejects automated Listening, removal, and Desk setup before dispatch", async () => {
+  const adapters = (["codex", "claude-code", "claude-desktop"] as const).map((id) => new FakeAdapter(id, {}));
+  const deps = dependencies(adapters);
+  const dispatches: string[] = [];
+  for (const flags of [
+    ["--listening"],
+    ["--listening", "--remove"],
+    ["--remove"],
+    ["--desk-hooks", entryPath],
+    ["--uninstall-desk-hooks"],
+  ]) {
+    const output = await captureStderr(() => setup(["--harness", "generic", ...flags, "--yes"], deps, async () => {
+      dispatches.push("record config location");
+    }));
+    assert.equal(output.code, 2, output.stderr);
+    assert.equal(output.stdout, "");
+    assert.match(output.stderr, /^rocky: (The generic harness supports only manual MCP setup|Desk hook setup supports only the claude-code harness)\./);
+  }
+  assert.deepEqual(adapters.flatMap(({ calls }) => calls), []);
+  assert.deepEqual(dispatches, []);
+});
+
 test("configure exit table aggregates every host and prints every typed result", async (t) => {
   const cases: Array<{
     name: string;

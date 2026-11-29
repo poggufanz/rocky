@@ -995,7 +995,7 @@ export async function setup(
   if (!stdinTTY && options.harnesses.length === 0 && options.agentHooksAction === undefined && options.deskHooksAction === undefined) {
     say("Setup stopped: explicit harness targets are now required.");
     detail("Example: rocky setup --harness codex --yes (MCP only)");
-    detail("Example: rocky setup --harness codex --listening --yes (Listening)");
+    detail("Example: rocky setup --repo <path> --allow-capture (Listening)");
     detail("A broad setup without --harness no longer configures hosts.");
     return 2;
   }
@@ -1011,6 +1011,10 @@ export async function setup(
       options.rationaleGate ?? true,
       options.harnesses,
     );
+  }
+  if (!options.mcp) {
+    say("Set up Listening per repository with rocky setup --repo <path> --allow-capture.");
+    return 2;
   }
 
   let registration: McpRegistration;
@@ -1052,7 +1056,7 @@ export async function setup(
     if (manualOnly) return 0;
   }
 
-  const harnessAdapters = options.harnesses.length > 0 && options.mcp
+  const harnessAdapters = options.harnesses.length > 0
     ? createHarnessMcpAdapters(options.harnesses, {
       runner: dependencies.runner,
       platform: dependencies.platform,

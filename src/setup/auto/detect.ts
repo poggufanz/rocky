@@ -4,7 +4,7 @@ import * as hostPath from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
 import { resolveCodexHome } from "../harness-codex.js";
-import { resolveCopilotConfigPath } from "../harness-copilot-cli.js";
+import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot-cli.js";
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
 import { resolveOpencodeConfigPath } from "../harness-opencode.js";
@@ -115,7 +115,7 @@ const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
 
 const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
-  "copilot-cli": ["config.json"],
+  "copilot-cli": [COPILOT_MCP_CONFIG],
 };
 
 function orcaCodexRuntimeHome(d: DetectEnv): string {

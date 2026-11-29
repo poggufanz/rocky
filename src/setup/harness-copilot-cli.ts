@@ -4,6 +4,8 @@ import type { PlatformServices } from "./platform.js";
 import type { ProcessRunner } from "./process.js";
 import { createJsonMcpAdapter } from "./harness-mcp-shared.js";
 
+export const COPILOT_MCP_CONFIG = "mcp-config.json";
+
 export interface HarnessCopilotDeps {
   runner: ProcessRunner;
   platform: PlatformServices;
@@ -28,9 +30,9 @@ export function resolveCopilotConfigPath(input: {
   appData?: string;
 }): string {
   if (typeof input.env.COPILOT_HOME === "string" && input.env.COPILOT_HOME.length > 0) {
-    return join(input.env.COPILOT_HOME, "config.json");
+    return join(input.env.COPILOT_HOME, COPILOT_MCP_CONFIG);
   }
-  return join(input.home, ".copilot", "config.json");
+  return join(input.home, ".copilot", COPILOT_MCP_CONFIG);
 }
 
 function configPathFor(deps: HarnessCopilotDeps): string {

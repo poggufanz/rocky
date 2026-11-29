@@ -71,15 +71,20 @@ export async function wrap(argv: readonly string[]): Promise<number> {
   const { platform, arch } = process;
   const hook = deskHookBinFor(resolveRockyPaths().home, platform)
     ?? resolvePlatformPackage(platform, arch)?.binaries["rocky-hook"];
-  const emit = (hook_event_name: "SessionStart" | "Stop"): void => {
+  const emit = async (hook_event_name: "SessionStart" | "Stop"): Promise<void> => {
     if (hook === undefined) return;
     try {
-      spawnSync(hook, ["desk-hook", harness], {
-        input: JSON.stringify({ hook_event_name, session_id: sessionId, cwd }),
+      const delivery = spawn(hook, ["desk-hook", harness], {
         stdio: ["pipe", "ignore", "ignore"],
         windowsHide: true,
         timeout: DESK_HOOK_TIMEOUT_MS,
         killSignal: "SIGKILL",
+      });
+      await new Promise<void>((resolve) => {
+        delivery.once("close", resolve);
+        delivery.on("error", () => {});
+        delivery.stdin.on("error", () => {});
+        delivery.stdin.end(JSON.stringify({ hook_event_name, session_id: sessionId, cwd }));
       });
     } catch {
       // Desk delivery is best effort.
@@ -87,15 +92,21 @@ export async function wrap(argv: readonly string[]): Promise<number> {
   };
 
   let child: ReturnType<typeof spawn> | undefined;
+  let cancelled: NodeJS.Signals | undefined;
   // shortcut: foreground Ctrl-C and PID-directed SIGINT look alike in Node, revisit if signal metadata becomes available.
   const onInterrupt = (): void => {
-    if (platform !== "win32" && !isForegroundControllingTty()) child?.kill("SIGINT");
+    if (child === undefined) cancelled ??= "SIGINT";
+    else if (platform !== "win32" && !isForegroundControllingTty()) child.kill("SIGINT");
   };
-  const onTerminate = (): void => { child?.kill("SIGTERM"); };
+  const onTerminate = (): void => {
+    if (child === undefined) cancelled ??= "SIGTERM";
+    else child.kill("SIGTERM");
+  };
   process.on("SIGINT", onInterrupt);
   process.on("SIGTERM", onTerminate);
   try {
-    emit("SessionStart");
+    await emit("SessionStart");
+    if (cancelled !== undefined) return signalExit(cancelled);
     return await new Promise<number>((resolve) => {
       child = spawn(command, args, {
         stdio: "inherit",
@@ -108,7 +119,7 @@ export async function wrap(argv: readonly string[]): Promise<number> {
       child.once("close", (code, signal) => resolve(code ?? signalExit(signal)));
     });
   } finally {
-    emit("Stop");
+    await emit("Stop");
     process.off("SIGTERM", onTerminate);
     process.off("SIGINT", onInterrupt);
   }

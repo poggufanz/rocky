@@ -6,12 +6,12 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createJsonMcpAdapter,
-  mergeRockyMcpServer,
-  removeRockyMcpServer,
   parseVersionOutput,
   notFoundDetection,
   verifyMcpAfterWrite,
+  writeRockyMcpEntry,
 } from "../setup/harness-mcp-shared.js";
+import { readJsoncObject } from "../setup/json-config.js";
 import type { McpRegistration } from "../setup/clients.js";
 import { createPlatformServices } from "../setup/platform.js";
 import { processRunner, type ProcessRunner } from "../setup/process.js";
@@ -27,28 +27,17 @@ function stdioEntry(r: McpRegistration): Record<string, unknown> {
   return { type: "stdio", command: r.command, args: [...r.args], env: { ...r.env } };
 }
 
-test("merge preserves foreign servers and key order, appends rocky last", () => {
-  const existing = { mcpServers: { other: { command: "x" } } };
-  const { value, changed } = mergeRockyMcpServer(existing, "mcpServers", REGISTRATION, stdioEntry, { mode: "exact" });
-  assert.equal(changed, true);
-  assert.deepEqual(Object.keys((value.mcpServers as Record<string, unknown>)), ["other", "rocky"]);
-  assert.deepEqual((value.mcpServers as Record<string, unknown>).other, { command: "x" });
-});
-
-test("merge is a no-op when an identical rocky entry already exists", () => {
-  const existing = { mcpServers: { rocky: stdioEntry(REGISTRATION) } };
-  const { changed } = mergeRockyMcpServer(existing, "mcpServers", REGISTRATION, stdioEntry, { mode: "exact" });
-  assert.equal(changed, false);
-});
-
-test("remove deletes only the rocky-owned entry and reports ownership", () => {
-  const existing = {
-    mcpServers: { other: { command: "x" }, rocky: { command: "impostor" } },
-  };
-  const { value, changed, owned } = removeRockyMcpServer(existing, "mcpServers", REGISTRATION, { mode: "exact" });
-  assert.equal(changed, false);
-  assert.equal(owned, false);
-  assert.deepEqual(Object.keys((value.mcpServers as Record<string, unknown>)), ["other", "rocky"]);
+test("writing an MCP entry refuses a config changed since ownership was checked", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-json-mcp-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const path = join(home, "mcp.json");
+  writeFileSync(path, JSON.stringify({ mcpServers: { rocky: stdioEntry(REGISTRATION) } }));
+  const prior = readJsoncObject(path);
+  assert.equal(prior.status, "valid");
+  const foreign = '{"mcpServers":{"rocky":{"command":"other"}}}';
+  writeFileSync(path, foreign);
+  assert.equal(writeRockyMcpEntry(path, "mcpServers", undefined, prior, false).status, "changed");
+  assert.equal(readFileSync(path, "utf8"), foreign);
 });
 
 test("parseVersionOutput takes the first semver token and never invents one", () => {
@@ -154,7 +143,7 @@ test("JSON adapter uses its declared container, entry format, and list command",
   assert.equal(listProbes, 2);
 
   assert.deepEqual(await adapter.remove(registration), { client: "cursor", status: "removed" });
-  assert.equal(readFileSync(configPath, "utf8"), jsonBytes(foreign));
+  assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), foreign);
 
   const malformed = jsonBytes({ servers: null });
   writeFileSync(configPath, malformed);

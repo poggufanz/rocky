@@ -22,19 +22,14 @@ import {
   scanCodexRockyBlock,
   type TomlBlock,
 } from "../harness-codex.js";
-import { resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
+import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath, toCopilotEntry } from "../harness-copilot-cli.js";
 import { resolveGeminiSettingsPath, toGeminiEntry } from "../harness-gemini-cli.js";
 import {
   fromOpencodeEntry,
   resolveOpencodeConfigPath,
   toOpencodeEntry,
 } from "../harness-opencode.js";
-import {
-  entryToStoredRegistration,
-  mergeRockyMcpServer,
-  removeRockyMcpServer,
-  writeMergedJsonConfig,
-} from "../harness-mcp-shared.js";
+import { entryToStoredRegistration, writeRockyMcpEntry } from "../harness-mcp-shared.js";
 import { readJsoncObject, recoverJsonTransaction, type JsonReadResult } from "../json-config.js";
 import {
   isOwnedRockyRegistration,
@@ -151,7 +146,7 @@ function refusalOf(t: McpTarget, d: DetectEnv): string | undefined {
 
 function locationTargetPath(harness: McpHarnessId, location: string): string {
   if (harness === "codex") return join(location, "config.toml");
-  if (harness === "copilot-cli") return join(location, "config.json");
+  if (harness === "copilot-cli") return join(location, COPILOT_MCP_CONFIG);
   return location;
 }
 
@@ -221,14 +216,15 @@ function pathRefusal(t: McpTarget): Refusal | undefined {
   return undefined;
 }
 
+type ValidJsonRead = Exclude<JsonReadResult, { status: "invalid" }>;
+
 type JsonTarget =
   | { status: "refused"; detail?: string }
   | { status: "error"; detail: string }
-  | { status: "missing"; prior: JsonReadResult }
+  | { status: "missing"; prior: ValidJsonRead }
   | {
     status: "present";
-    prior: JsonReadResult;
-    value: Record<string, unknown>;
+    prior: ValidJsonRead;
     container: Record<string, unknown>;
   };
 
@@ -250,7 +246,6 @@ function readJsonTarget(t: McpTarget): JsonTarget {
   return {
     status: "present",
     prior,
-    value: prior.value,
     container: raw === undefined ? {} : raw as Record<string, unknown>,
   };
 }
@@ -298,52 +293,6 @@ function inspectJsonTarget(
   return { report: report(t, "stale"), read, stored: ownershipOf.stored };
 }
 
-function containerObject(existing: Record<string, unknown>, key: string): Record<string, unknown> {
-  const container = existing[key];
-  if (container === undefined) return {};
-  if (typeof container !== "object" || container === null || Array.isArray(container)) {
-    throw new Error(`MCP container ${key} is not an object`);
-  }
-  return { ...(container as Record<string, unknown>) };
-}
-
-/**
- * OpenCode stores the command as an argv array, which the shared JSON merge
- * cannot parse, so its container is merged here under the same ownership rule.
- */
-function mergeOpencode(
-  existing: Record<string, unknown>,
-  registration: McpRegistration,
-  ownership: RegistrationOwnership,
-): { value: Record<string, unknown>; changed: boolean } {
-  const container = containerObject(existing, "mcp");
-  const stored = container.rocky === undefined ? undefined : fromOpencodeEntry(container.rocky);
-  if (stored !== undefined && isOwnedRockyRegistration(stored, registration, ownership)
-    && JSON.stringify(container.rocky) === JSON.stringify(toOpencodeEntry(registration))) {
-    return { value: { ...existing, mcp: container }, changed: false };
-  }
-  return {
-    value: { ...existing, mcp: { ...container, rocky: toOpencodeEntry(registration) } },
-    changed: true,
-  };
-}
-
-function removeOpencode(
-  existing: Record<string, unknown>,
-  registration: McpRegistration,
-  ownership: RegistrationOwnership,
-): { value: Record<string, unknown>; changed: boolean } {
-  const container = containerObject(existing, "mcp");
-  if (container.rocky === undefined) return { value: { ...existing, mcp: container }, changed: false };
-  const stored = fromOpencodeEntry(container.rocky);
-  if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
-    return { value: { ...existing, mcp: container }, changed: false };
-  }
-  const { rocky: _removed, ...rest } = container;
-  void _removed;
-  return { value: { ...existing, mcp: rest }, changed: true };
-}
-
 /** Install only an owned or absent entry; a foreign entry is never replaced. */
 export function applyMcp(
   t: McpTarget,
@@ -372,13 +321,13 @@ export function applyMcp(
   const registration = inspected.report.state === "stale"
     ? withStoredExposure(reg, inspected.stored?.env.ROCKY_MCP_EXPOSURE)
     : reg;
-  const value = read.status === "present" ? read.value : {};
   try {
-    const merged = t.harness === "opencode"
-      ? mergeOpencode(value, registration, ownership)
-      : mergeRockyMcpServer(value, jsonHarnessFor(t.harness).containerKey, registration, jsonHarnessFor(t.harness).toEntry, ownership);
-    if (!merged.changed) return { report: report(t, "ok") };
-    const outcome = writeMergedJsonConfig(t.path, merged.value, read.prior, { backup: false });
+    const { containerKey, toEntry } = jsonHarnessFor(t.harness);
+    const entry = toEntry(registration);
+    if (read.status === "present" && JSON.stringify(read.container.rocky) === JSON.stringify(entry)) {
+      return { report: report(t, "ok") };
+    }
+    const outcome = writeRockyMcpEntry(t.path, containerKey, entry, read.prior, false);
     if (outcome.status === "written") {
       return { report: report(t, "written"), wroteKey: registrationKey(registration) };
     }
@@ -423,37 +372,17 @@ function removeJsonEntry(
   }
   if (read.container.rocky === undefined) return report(t, "ok");
   try {
-    if (t.harness === "opencode") {
-      const removed = removeOpencode(read.value, registration, ownership);
-      return removed.changed
-        ? writeRemoval(t, removed.value, read.prior, detail)
-        : report(t, "foreign");
+    if (!entryOwnership(read.container.rocky, t.harness, registration, ownership).owned) {
+      return report(t, "foreign");
     }
-    const removed = removeRockyMcpServer(
-      read.value,
-      jsonHarnessFor(t.harness).containerKey,
-      registration,
-      ownership,
-    );
-    if (!removed.owned) return report(t, "foreign");
-    return removed.changed
-      ? writeRemoval(t, removed.value, read.prior, detail)
-      : report(t, "ok", detail);
+    const { containerKey } = jsonHarnessFor(t.harness);
+    const outcome = writeRockyMcpEntry(t.path, containerKey, undefined, read.prior, false);
+    if (outcome.status === "written") return report(t, "written", detail);
+    if (outcome.status === "changed") return report(t, "changed", detail);
+    return report(t, "error", MANUAL_RECOVERY);
   } catch (error) {
     return report(t, "error", messageOf(error));
   }
-}
-
-function writeRemoval(
-  t: McpTarget,
-  value: Record<string, unknown>,
-  prior: JsonReadResult,
-  detail: string | undefined,
-): AutoTargetReport {
-  const outcome = writeMergedJsonConfig(t.path, value, prior, { backup: false });
-  if (outcome.status === "written") return report(t, "written", detail);
-  if (outcome.status === "changed") return report(t, "changed", detail);
-  return report(t, "error", MANUAL_RECOVERY);
 }
 
 const ABSENT_BLOCK: TomlBlock = { status: "absent", start: -1, end: -1 };

@@ -10,13 +10,11 @@ import type { ProcessRunner } from "./process.js";
 import type { PlatformServices } from "./platform.js";
 import { checkMcpRegistration } from "./health.js";
 import {
-  atomicWriteJsonIfUnchanged,
-  backupFile,
-  readJsonObject,
-  recoverJsonTransaction,
+  editJsoncPathAtomicSync,
+  readJsoncObject,
   type JsonReadResult,
 } from "./json-config.js";
-import { isIdenticalMcpRegistration, isOwnedRockyRegistration, type RegistrationOwnership } from "./registration.js";
+import { isIdenticalMcpRegistration, isOwnedRockyRegistration } from "./registration.js";
 
 export interface CanonicalExecutable {
   path: string;
@@ -109,55 +107,6 @@ function readStdioRegistration(entry: unknown, allowLegacyEnvArray: boolean): Mc
   return { name: "rocky", command: record.command, args: record.args as string[], env };
 }
 
-function containerOf(existing: Record<string, unknown>, containerKey: string): Record<string, unknown> {
-  const container = existing[containerKey];
-  if (container === undefined) return {};
-  if (typeof container !== "object" || container === null || Array.isArray(container)) {
-    throw new Error(`MCP container ${containerKey} is not an object`);
-  }
-  return { ...(container as Record<string, unknown>) };
-}
-
-export function mergeRockyMcpServer(
-  existing: Record<string, unknown>,
-  containerKey: string,
-  registration: McpRegistration,
-  toEntry: (r: McpRegistration) => Record<string, unknown>,
-  ownership: RegistrationOwnership,
-): { value: Record<string, unknown>; changed: boolean } {
-  const container = containerOf(existing, containerKey);
-  const stored = container.rocky === undefined
-    ? undefined
-    : entryToStoredRegistration(container.rocky);
-  if (stored !== undefined && isOwnedRockyRegistration(stored, registration, ownership)
-    && JSON.stringify(container.rocky) === JSON.stringify(toEntry(registration))) {
-    return { value: { ...existing, [containerKey]: container }, changed: false };
-  }
-  return { value: { ...existing, [containerKey]: { ...container, rocky: toEntry(registration) } }, changed: true };
-}
-
-export function removeRockyMcpServer(
-  existing: Record<string, unknown>,
-  containerKey: string,
-  registration: McpRegistration,
-  ownership: RegistrationOwnership,
-  ownsEntry = (entry: unknown) => {
-    const stored = entryToStoredRegistration(entry);
-    return stored !== undefined && isOwnedRockyRegistration(stored, registration, ownership);
-  },
-): { value: Record<string, unknown>; changed: boolean; owned: boolean } {
-  const container = containerOf(existing, containerKey);
-  if (container.rocky === undefined) {
-    return { value: { ...existing, [containerKey]: container }, changed: false, owned: false };
-  }
-  if (!ownsEntry(container.rocky)) {
-    return { value: { ...existing, [containerKey]: container }, changed: false, owned: false };
-  }
-  const { rocky: _removed, ...rest } = container;
-  void _removed;
-  return { value: { ...existing, [containerKey]: rest }, changed: true, owned: true };
-}
-
 interface JsonMcpAdapterConfig {
   id: HarnessId;
   label: string;
@@ -168,11 +117,7 @@ interface JsonMcpAdapterConfig {
   containerLabel?: string;
   throwOnMalformedContainerRemoval?: boolean;
   toEntry(registration: McpRegistration): Record<string, unknown>;
-  entryPolicy?: {
-    fromEntry(entry: unknown): McpRegistration | undefined;
-    identical(stored: McpRegistration, expected: McpRegistration): boolean;
-    owned(stored: McpRegistration, expected: McpRegistration): boolean;
-  };
+  fromEntry?(entry: unknown): McpRegistration | undefined;
   listArgs?: readonly string[];
 }
 
@@ -180,7 +125,7 @@ export function createJsonMcpAdapter(
   deps: { runner: ProcessRunner; platform: PlatformServices },
   config: JsonMcpAdapterConfig,
 ): SetupClientAdapter {
-  const { id: client, label, target, containerKey, entryPolicy } = config;
+  const { id: client, label, target, containerKey, fromEntry } = config;
   const ownership = { mode: "exact" } as const;
   const missing = `${label} CLI is not installed`;
   const conflict = `${label} already has a different rocky registration`;
@@ -197,15 +142,8 @@ export function createJsonMcpAdapter(
     return executable?.path;
   }
 
-  function storedEntry(entry: unknown): McpRegistration | undefined {
-    // Keep legacy inspect/replace behavior for string-valued env arrays.
-    return entryPolicy === undefined ? readStdioRegistration(entry, true) : entryPolicy.fromEntry(entry);
-  }
-
-  function ownsEntry(entry: unknown, registration: McpRegistration): boolean {
-    const stored = storedEntry(entry);
-    return stored !== undefined && (entryPolicy?.owned(stored, registration)
-      ?? isOwnedRockyRegistration(stored, registration, ownership));
+  function storedEntry(entry: unknown, allowLegacyEnvArray: boolean): McpRegistration | undefined {
+    return fromEntry === undefined ? readStdioRegistration(entry, allowLegacyEnvArray) : fromEntry(entry);
   }
 
   function inspectConfig(read: JsonReadResult, registration: McpRegistration): InspectionResult {
@@ -217,8 +155,8 @@ export function createJsonMcpAdapter(
     }
     const entry = (container as Record<string, unknown> | undefined)?.rocky;
     if (entry === undefined) return { state: "absent" };
-    const stored = storedEntry(entry);
-    if (stored !== undefined && (entryPolicy?.identical(stored, registration) ?? isIdenticalMcpRegistration(stored, registration))) {
+    const stored = storedEntry(entry, true);
+    if (stored !== undefined && isIdenticalMcpRegistration(stored, registration)) {
       return { state: "identical" };
     }
     return { state: "conflict", detail: conflict };
@@ -229,13 +167,13 @@ export function createJsonMcpAdapter(
     async inspect(registration) {
       if (await executablePath() === undefined) return { state: "blocked", detail: missing };
       if (typeof target !== "string") return { state: "unreadable", detail: target.inspectDetail };
-      return inspectConfig(readJsonObject(target), registration);
+      return inspectConfig(readJsoncObject(target), registration);
     },
     async configure(registration, replace) {
       const exe = await executablePath();
       if (exe === undefined) return { client, status: "skipped", detail: missing };
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
-      const prior = readJsonObject(target);
+      const prior = readJsoncObject(target);
       const inspection = inspectConfig(prior, registration);
       if (prior.status === "invalid" || inspection.state === "unreadable") {
         return { client, status: "failed", detail: inspection.detail };
@@ -243,14 +181,12 @@ export function createJsonMcpAdapter(
       if (inspection.state === "identical") return { client, status: "already-configured" };
       if (inspection.state === "conflict") {
         if (!replace) return { client, status: "requires-confirmation", detail: conflict, manualRegistration: registration };
-        const entry = (prior.value[containerKey] as Record<string, unknown>).rocky;
-        if (!ownsEntry(entry, registration)) {
+        const stored = storedEntry((prior.value[containerKey] as Record<string, unknown>).rocky, true);
+        if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
           return { client, status: "failed", detail: "refusing to replace a rocky entry not owned by Rocky; resolve manually" };
         }
       }
-      const merged = mergeRockyMcpServer(prior.value, containerKey, registration, config.toEntry, ownership);
-      if (!merged.changed) return { client, status: "already-configured" };
-      const written = writeMergedJsonConfig(target, merged.value, prior);
+      const written = writeRockyMcpEntry(target, containerKey, config.toEntry(registration), prior, true);
       if (written.status !== "written") {
         return { client, status: "failed", detail: `${label} write stopped before mutation (${written.status}); target unchanged` };
       }
@@ -267,17 +203,19 @@ export function createJsonMcpAdapter(
     async remove(registration) {
       if (await executablePath() === undefined) return { client, status: "skipped", detail: missing };
       if (typeof target !== "string") return { client, status: "failed", detail: target.mutationDetail };
-      const prior = readJsonObject(target);
+      const prior = readJsoncObject(target);
       const inspection = inspectConfig(prior, registration);
-      if (prior.status === "invalid"
-        || (inspection.state === "unreadable" && !config.throwOnMalformedContainerRemoval)) {
+      if (prior.status === "invalid") return { client, status: "failed", detail: inspection.detail };
+      if (inspection.state === "unreadable") {
+        if (config.throwOnMalformedContainerRemoval) throw new Error(inspection.detail);
         return { client, status: "failed", detail: inspection.detail };
       }
       if (inspection.state === "absent") return { client, status: "not-configured" };
-      const removed = removeRockyMcpServer(prior.value, containerKey, registration, ownership,
-        entryPolicy === undefined ? undefined : (entry) => ownsEntry(entry, registration));
-      if (!removed.changed) return { client, status: "failed", detail: "refusing to remove a rocky entry not owned by Rocky" };
-      const written = writeMergedJsonConfig(target, removed.value, prior);
+      const stored = storedEntry((prior.value[containerKey] as Record<string, unknown>).rocky, false);
+      if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
+        return { client, status: "failed", detail: "refusing to remove a rocky entry not owned by Rocky" };
+      }
+      const written = writeRockyMcpEntry(target, containerKey, undefined, prior, true);
       return written.status === "written"
         ? { client, status: "removed" }
         : { client, status: "failed", detail: `${label} removal stopped before mutation (${written.status}); target unchanged` };
@@ -285,7 +223,7 @@ export function createJsonMcpAdapter(
     async check(registration) {
       if (await executablePath() === undefined) return { client, status: "skipped", detail: missing };
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
-      const inspection = inspectConfig(readJsonObject(target), registration);
+      const inspection = inspectConfig(readJsoncObject(target), registration);
       if (inspection.state === "identical") return { client, status: "healthy", healthRegistration: registration };
       if (inspection.state === "absent") return { client, status: "not-configured" };
       return { client, status: "failed", detail: inspection.detail };
@@ -293,23 +231,14 @@ export function createJsonMcpAdapter(
   };
 }
 
-export function writeMergedJsonConfig(
+export function writeRockyMcpEntry(
   path: string,
-  value: Record<string, unknown>,
-  prior: JsonReadResult,
-  options: { backup?: boolean } = {},
-): { status: "written" | "changed" | "recovery-required"; backupPath?: string } {
-  const recovery = recoverJsonTransaction(path);
-  if (recovery.status === "manual") {
-    return { status: "recovery-required" };
-  }
-  let backupPath: string | undefined;
-  if (options.backup !== false && prior.status === "valid") {
-    backupPath = backupFile(path);
-  }
-  const outcome = atomicWriteJsonIfUnchanged(path, value, prior);
-  if (outcome.status === "written") return { status: "written", backupPath };
-  return { status: outcome.status };
+  containerKey: string,
+  entry: Record<string, unknown> | undefined,
+  prior: Exclude<JsonReadResult, { status: "invalid" }>,
+  backup: boolean,
+) {
+  return editJsoncPathAtomicSync(path, [containerKey, "rocky"], entry, { prior, backup });
 }
 
 export async function verifyMcpAfterWrite(options: {

@@ -211,8 +211,14 @@ export function parseSetupArgs(argv: readonly string[]): SetupOptions {
   }
 
   if (deskHooksAction !== undefined) {
-    if (modeOption !== undefined || replace || exposureProvided) {
+    if (harnesses.some((harness) => harness !== "claude-code")) {
+      throw new SetupUsageError("Desk hook setup supports only the claude-code harness");
+    }
+    if (modeOption !== undefined || replace || exposureProvided || mcp) {
       throw new SetupUsageError("desk hook actions cannot combine with MCP options");
+    }
+    if (listening) {
+      throw new SetupUsageError("desk hook actions cannot combine with --listening");
     }
     if (rationaleGateProvided) {
       throw new SetupUsageError("--no-rationale-gate is valid only with --agent-hooks");
@@ -232,6 +238,10 @@ export function parseSetupArgs(argv: readonly string[]): SetupOptions {
 
   if (rationaleGateProvided) {
     throw new SetupUsageError("--no-rationale-gate is valid only with --agent-hooks");
+  }
+
+  if (harnesses.includes("generic") && (listening || mode !== "configure")) {
+    throw new SetupUsageError("The generic harness supports only manual MCP setup. Run rocky setup --harness generic");
   }
 
   return { mode, exposure, replace, yes, harnesses, ...(harnesses.length > 0 ? { harness: [...harnesses] } : {}), mcp: mcp || !listening, listening, rawTrace };

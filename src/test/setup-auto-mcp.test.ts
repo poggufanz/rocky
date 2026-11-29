@@ -19,7 +19,7 @@ import { claudeCodeMcpConfigPath, toClaudeEntry } from "../setup/harness-claude-
 import { codexRockyBlock } from "../setup/harness-codex.js";
 import { toCopilotEntry } from "../setup/harness-copilot-cli.js";
 import { toGeminiEntry } from "../setup/harness-gemini-cli.js";
-import { stripJsonComments } from "../setup/json-config.js";
+import { readJsoncObject } from "../setup/json-config.js";
 import { toOpencodeEntry } from "../setup/harness-opencode.js";
 import { registrationKey } from "../setup/registration.js";
 import type { DetectEnv } from "../setup/auto/detect.js";
@@ -391,24 +391,30 @@ test("auto mcp: snippets carry the command and first argument", (t) => {
   ]);
 });
 
-test("json comments are stripped outside strings only", () => {
-  const text = '// head\n{ "a": "x//y", /* note */ "b": "q\\"//r", "c": 1 // tail\n}\n';
-  assert.deepEqual(JSON.parse(stripJsonComments(text)), { a: "x//y", b: "q\"//r", c: 1 });
-  assert.equal(stripJsonComments('{ "a": 1 /* open'), '{ "a": 1 /* open');
-});
-
-test("auto mcp: a JSON config with comments is rewritten as plain JSON with the rocky entry", (t) => {
+test("auto mcp: Copilot writes only the MCP file and preserves JSONC siblings", (t) => {
   const f = fixture(t);
   const copilot = targetOf(f, "copilot-cli");
+  assert.equal(copilot.path, join(f.home, ".copilot", "mcp-config.json"));
+  const customHome = join(f.home, "custom-copilot");
+  const customPath = join(customHome, "mcp-config.json");
+  writeJson(customPath, {});
+  assert.equal(mcpTargets("copilot-cli", { ...f.d, env: { COPILOT_HOME: customHome } }, [])[0].path, customPath);
+  assert.equal(mcpTargets("copilot-cli", f.d, [customHome])[1].path, customPath);
   mkdirSync(dirname(copilot.path), { recursive: true });
-  writeFileSync(copilot.path, '// User settings\n{\n  "theme": "dark", // kept\n  "url": "http://x//y"\n}\n');
+  const otherConfig = join(dirname(copilot.path), "config.json");
+  writeFileSync(otherConfig, '{"theme":"dark"}');
+  const prefix = '// User settings\n{\n  "url": "http://x//y",\n  "quota": 9007199254740993, // kept\n  "mcpServers": {';
+  writeFileSync(copilot.path, prefix + '}\n}\n');
 
   assert.equal(inspectMcp(copilot, f.reg, []).state, "missing");
   const out = applyMcp(copilot, f.reg, []);
 
   assert.equal(out.report.state, "written");
-  const written = readJson(copilot.path);
-  assert.equal(written.theme, "dark");
-  assert.equal(written.url, "http://x//y");
-  assert.deepEqual(container(written, "mcpServers"), { rocky: toCopilotEntry(f.reg) });
+  const written = readJsoncObject(copilot.path);
+  assert.equal(written.status, "valid");
+  assert.equal(JSON.stringify(container(written.value, "mcpServers")), JSON.stringify({ rocky: toCopilotEntry(f.reg) }));
+  assert.ok(readFileSync(copilot.path, "utf8").startsWith(prefix));
+  assert.equal(removeMcp(copilot, f.reg, []).state, "written");
+  assert.equal(readFileSync(copilot.path, "utf8"), prefix + '}\n}\n');
+  assert.equal(readFileSync(otherConfig, "utf8"), '{"theme":"dark"}');
 });

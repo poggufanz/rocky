@@ -37,12 +37,6 @@ export function fromOpencodeEntry(entry: unknown): McpRegistration | undefined {
   return { name: "rocky", command, args, env };
 }
 
-function sameRegistration(left: McpRegistration, right: McpRegistration): boolean {
-  return left.command === right.command
-    && JSON.stringify(left.args) === JSON.stringify(right.args)
-    && JSON.stringify(left.env) === JSON.stringify(right.env);
-}
-
 export function resolveOpencodeConfigPath(input: {
   env: NodeJS.ProcessEnv;
   home: string;
@@ -75,10 +69,6 @@ export function createHarnessOpencodeAdapter(deps: HarnessOpencodeDeps): SetupCl
     containerKey: "mcp",
     containerLabel: "mcp container",
     toEntry: toOpencodeEntry,
-    entryPolicy: {
-      fromEntry: fromOpencodeEntry,
-      identical: sameRegistration,
-      owned: (stored, expected) => stored.command === expected.command,
-    },
+    fromEntry: fromOpencodeEntry,
   });
 }
