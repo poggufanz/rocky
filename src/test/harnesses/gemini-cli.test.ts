@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { batchKey } from "../../agent/schema.js";
-import { appendEvent, listOrphanBatches, ORPHAN_AGE_MS } from "../../agent/spool.js";
+import { appendEvent, listOrphanBatches, ORPHAN_AGE_MS, readBatch } from "../../agent/spool.js";
 import { loadMemory } from "../../core/memory-read.js";
 import { resolveRockyPaths } from "../../core/state-paths.js";
 import { loadHarnessDecoder } from "../../harnesses/index.js";
@@ -172,4 +172,40 @@ test("Gemini edit outcomes require tool completion and exclude failed writes", a
     assert.deepEqual(decoder.decodeHook({ ...edit, hook_event_name: "AfterTool" })?.outcome?.edits, [{ path: "sample.txt" }]);
     assert.deepEqual(decoder.decodeHook({ ...edit, hook_event_name: "AfterTool", tool_response: { error: {} } })?.outcome?.edits, []);
   }
+});
+
+test("Gemini lifecycle events queued behind the memory lock are flushed by _annotate", (t) => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-gemini-lock-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = { ...process.env, ROCKY_HOME: home };
+  const paths = resolveRockyPaths(env);
+  const lock = `${paths.memory}.triple.lock`;
+  writeFileSync(lock, "", { mode: 0o600 });
+
+  const sessionId = "gemini-locked-session";
+  const hook = spawnSync(process.execPath, [entry, "hook", "agent-event", "gemini-cli"], {
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: sessionId }),
+    env, encoding: "utf8", timeout: 30_000, windowsHide: true,
+  });
+  assert.ifError(hook.error);
+  assert.equal(hook.status, 0, hook.stderr);
+  assert.equal(hook.stdout.trim(), "{}");
+  assert.deepEqual(loadMemory(paths.memory), []);
+
+  const key = batchKey("gemini-cli", sessionId, "lifecycle");
+  const [event, extra] = readBatch(key, paths);
+  assert.equal(extra, undefined);
+  assert.equal(event?.kind, "lifecycle");
+  assert.equal(event.sessionId, sessionId);
+  assert.equal(event.phase, "SessionStart");
+  assert.ok(event.id);
+
+  unlinkSync(lock);
+  const sweep = spawnSync(process.execPath, [entry, "_annotate", key], {
+    env, encoding: "utf8", timeout: 30_000, windowsHide: true,
+  });
+  assert.ifError(sweep.error);
+  assert.equal(sweep.status, 0, sweep.stderr);
+  assert.deepEqual(loadMemory(paths.memory), [event]);
+  assert.deepEqual(readBatch(key, paths), []);
 });

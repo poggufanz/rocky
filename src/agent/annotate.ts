@@ -590,9 +590,9 @@ export async function annotateBatch(key: string, deps: AnnotateDeps = {}): Promi
     const spoolMayBeTruncated = claim.stats.size >= MAX_BATCH_BYTES - SPOOL_COMPLETENESS_MARGIN_BYTES;
     const events = claimRead.events;
     if (events.length > 0 && events.every((event) => event.kind === "lifecycle")) {
-      // The claim ID and row index survive retries after an interrupted write.
+      // Legacy rows need IDs that survive retries of their claim.
       const { id } = claim;
-      recordGeminiLifecycle(events.map((event, index) => ({ ...event, id: `lifecycle-${id}-${index}` })), paths);
+      recordGeminiLifecycle(events.map((event, index) => ({ ...event, id: event.id ?? `lifecycle-${id}-${index}` })), paths);
       if (removeClaim(claim, paths)) removeClaimCoverage(claim, paths);
       return undefined;
     }

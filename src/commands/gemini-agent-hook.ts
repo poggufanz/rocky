@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { batchKey } from "../agent/schema.js";
 import { isSafeSessionId } from "../core/agent-session.js";
-import { canonicalPath, isHookLifecyclePhase, pathIdentityHash, type TripleFile } from "../core/memory-read.js";
+import { canonicalPath, isHookLifecyclePhase, pathIdentityHash, type GeminiLifecycleRecord, type TripleFile } from "../core/memory-read.js";
 import { redactSecretsAtBoundary } from "../core/redact.js";
 import { loadHarnessDecoder } from "../harnesses/index.js";
 import { handleToolResult, TOOL_RESULT_STDIN_CAP_BYTES } from "./tool-result-hook.js";
@@ -21,10 +22,16 @@ export async function geminiAgentHook(stdin: Uint8Array, started = performance.n
     const { eventName, sessionId } = decoded;
 
     if (isHookLifecyclePhase(eventName)) {
-      const { recordGeminiLifecycle } = await import("../core/memory.js");
-      recordGeminiLifecycle([{
+      const event: GeminiLifecycleRecord = {
         v: 1, agent: AGENT, kind: "lifecycle", id: randomUUID(), ts: Date.now(), sessionId, phase: eventName,
-      }]);
+      };
+      try {
+        const { recordGeminiLifecycle } = await import("../core/memory.js");
+        recordGeminiLifecycle([event]);
+      } catch {
+        const { appendEvent } = await import("../agent/spool.js");
+        appendEvent(batchKey(AGENT, sessionId, "lifecycle"), event);
+      }
     } else if (decoded.shellTool) {
       return await handleToolResult(decoder, decoded, started);
     } else if (eventName === "PostToolUse") {
