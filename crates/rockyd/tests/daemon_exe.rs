@@ -3,6 +3,7 @@
 
 #![cfg(windows)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -85,9 +86,26 @@ impl Drop for KillOnDrop {
     }
 }
 
+fn fixture_command(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    // Git hooks can export repository paths that override the fixture's cwd.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 fn spawn_daemon(home: &Path) -> KillOnDrop {
     KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_rockyd"))
+        fixture_command(env!("CARGO_BIN_EXE_rockyd"))
             .env("ROCKY_HOME", home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -233,7 +251,7 @@ fn run_hook(home: &Path, payload: &str) {
 
 fn run_desk_hook(home: &Path, harness: &str, payload: &str) {
     let mut child = KillOnDrop(
-        Command::new(hook_exe())
+        fixture_command(hook_exe())
             .args(["desk-hook", harness])
             .env("ROCKY_HOME", home)
             .stdin(Stdio::piped())
@@ -328,7 +346,7 @@ fn codex_desk_hooks_build_a_card_with_a_redacted_stop_quote() {
     let home = home();
     let repo = TempDir::new().unwrap();
     let git = |args: &[&str]| {
-        let output = Command::new("git")
+        let output = fixture_command("git")
             .args(args)
             .current_dir(repo.path())
             .output()
