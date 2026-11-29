@@ -51,6 +51,15 @@ pub struct WorkspaceProject {
     pub sessions: Vec<SessionTab>,
 }
 
+pub(crate) fn remember_flow_project(
+    project: &mut Option<ProjectId>,
+    projects: &[WorkspaceProject],
+) {
+    if project.is_none() {
+        *project = projects.first().map(|row| row.id.clone());
+    }
+}
+
 #[derive(Default)]
 struct ProjectSessions {
     name: Option<String>,
@@ -664,6 +673,66 @@ fn short_path(path: &str) -> String {
 mod tests {
     use super::*;
     use rocky_proto::cards::{Block, BlockVia, Coverage, CoverageState, Importance};
+
+    #[test]
+    fn workspace_review_activity_search_keeps_flow_history_cursor_and_project_selection() {
+        use crate::cards_model::WorkspaceCards;
+        use rocky_proto::pipe::{ClientMsg, ServerMsg};
+
+        let mut lists = WorkspaceCards::default();
+        let archived = card("archive", "first", "", 100, &["a.rs"], &[]);
+        let first_project = card_project(&archived);
+        lists.history.request_first_page(1);
+        lists
+            .history
+            .on_cards(1, vec![archived], Some("before:100".into()), Vec::new());
+        let projects = |lists: &WorkspaceCards| {
+            workspace_projects(
+                lists.history.items(),
+                &Model::new(),
+                &SessionLinger::default(),
+                100,
+                UiLang::En,
+            )
+        };
+        let mut selected = None;
+        remember_flow_project(&mut selected, &projects(&lists));
+        assert_eq!(selected.as_ref(), Some(&first_project));
+        assert!(matches!(
+            lists.search("no matches".into(), None, 2),
+            Some(ClientMsg::Cards { query: Some(_), .. })
+        ));
+        let response = ServerMsg::Cards {
+            id: 2,
+            items: Vec::new(),
+            next: None,
+            translations: Vec::new(),
+        };
+        lists
+            .listing_for(&response)
+            .on_cards(2, Vec::new(), None, Vec::new());
+        assert!(lists.activity_list().items().is_empty());
+        assert_eq!(
+            session_cards(lists.history.items(), &first_project, "first").len(),
+            1
+        );
+
+        let mut newer = card("new", "second", "", 200, &["b.rs"], &[]);
+        newer.root = "C:/work/other".into();
+        let push = ServerMsg::Card {
+            item: newer.clone(),
+        };
+        lists.listing_for(&push).on_push(newer);
+        let reordered = projects(&lists);
+        assert_ne!(reordered[0].id, first_project);
+        remember_flow_project(&mut selected, &reordered);
+        assert_eq!(selected.as_ref(), Some(&first_project));
+        assert!(
+            matches!(lists.request_more(true, 3), Some(ClientMsg::Cards { query: None, before: Some(cursor), .. }) if cursor == "before:100")
+        );
+        assert!(lists.search(String::new(), None, 4).is_none());
+        assert_eq!(lists.activity_list().items().len(), 2);
+    }
 
     #[test]
     fn workspace_history_tabs_and_charts_stay_within_the_selected_project() {

@@ -9,6 +9,7 @@ use crate::cards_nav::{self, SearchKeyAction};
 use crate::search_input::Key;
 use crate::settings_view::View;
 use crate::ui::cards_view::CardAction;
+use crate::ui::title_bar::Tab;
 
 impl DeskView {
     pub(super) fn send_card_msg(&self, msg: ClientMsg) {
@@ -21,8 +22,8 @@ impl DeskView {
         let target = self.translate_target();
         self.last_target = target;
         let mut cmd_id = self.ctl.cmd_id;
-        let msgs = cards_nav::on_reconnect(
-            &mut self.cards,
+        let mut msgs = cards_nav::on_reconnect(
+            &mut self.cards.history,
             self.card_detail.as_mut(),
             self.block_diff.as_mut(),
             target,
@@ -31,6 +32,14 @@ impl DeskView {
                 cmd_id
             },
         );
+        if let Some(search) = self.cards.search.as_mut() {
+            cmd_id += 1;
+            msgs.push(
+                search
+                    .set_target(target, cmd_id)
+                    .unwrap_or_else(|| search.request_first_page(cmd_id)),
+            );
+        }
         self.ctl.cmd_id = cmd_id;
         msgs
     }
@@ -64,16 +73,16 @@ impl DeskView {
                 }
                 cx.notify();
             }
-            CardAction::OpenLive(key) => {
+            CardAction::OpenLive(project, key) => {
                 self.clear_detail();
-                self.live_detail = Some(key);
+                self.live_detail = Some((project, key));
                 self.ctl.view = View::CardDetail;
                 self.focus_card(window);
                 cx.notify();
             }
             CardAction::LoadMore => {
                 let id = self.next_id();
-                if let Some(msg) = self.cards.request_more(id) {
+                if let Some(msg) = self.cards.request_more(self.main_tab == Tab::Flow, id) {
                     self.send_card_msg(msg);
                     cx.notify();
                 }
@@ -165,10 +174,14 @@ impl DeskView {
     }
 
     pub(super) fn poll_search_debounce(&mut self, cx: &mut Context<Self>) {
-        if self.search_debounce.take(now_ms()) && self.search.text != self.cards.query() {
+        if self.search_debounce.take(now_ms())
+            && self.search.text != self.cards.activity_list().query()
+        {
             let id = self.next_id();
-            let msg = self.cards.set_query(self.search.text.clone(), id);
-            self.send_card_msg(msg);
+            let target = self.translate_target();
+            if let Some(msg) = self.cards.search(self.search.text.clone(), target, id) {
+                self.send_card_msg(msg);
+            }
             cx.notify();
         }
     }

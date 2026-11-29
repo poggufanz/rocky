@@ -7,7 +7,7 @@ use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, px, rg
 use rocky_proto::pipe::Status;
 
 use crate::atlas_model::ProjectId;
-use crate::cards_model::{ActivityRow, StatusFilter};
+use crate::cards_model::{ActivityGroups, StatusFilter};
 use crate::clock::relative_time;
 use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
@@ -39,7 +39,7 @@ pub(crate) struct Sidebar<'a> {
     pub lang: UiLang,
     pub active: Tab,
     pub filter: StatusFilter,
-    pub rows: &'a [ActivityRow],
+    pub groups: &'a ActivityGroups,
     pub projects: &'a [WorkspaceProject],
     pub project: Option<&'a ProjectId>,
     pub session: Option<&'a str>,
@@ -145,7 +145,7 @@ pub(crate) fn sidebar<T: 'static>(
                         .child(status_filters(
                             theme,
                             data.lang,
-                            data.rows,
+                            data.groups,
                             (data.active == Tab::Agents).then_some(data.filter),
                             !data.compact,
                             cx,
@@ -201,7 +201,7 @@ pub(crate) fn group_color(theme: &ThemePalette, filter: StatusFilter) -> u32 {
 pub(crate) fn status_filters<T: 'static>(
     theme: &ThemePalette,
     lang: UiLang,
-    rows: &[ActivityRow],
+    groups: &ActivityGroups,
     selected: Option<StatusFilter>,
     column: bool,
     cx: &mut Context<T>,
@@ -213,11 +213,7 @@ pub(crate) fn status_filters<T: 'static>(
     } else {
         filters.flex_wrap()
     };
-    for filter in StatusFilter::ALL {
-        let count = rows
-            .iter()
-            .filter(|r| filter.matches(r.summary.status))
-            .count();
+    for (filter, count) in groups.counts() {
         filters = filters.child(
             control(
                 theme,

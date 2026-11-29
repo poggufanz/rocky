@@ -3,6 +3,7 @@ use rocky_proto::settings::Settings;
 use rocky_proto::translate::{TranslatePair, TranslateStatus};
 
 use super::*;
+use crate::cards_model::CardsModel;
 use crate::requests::RequestKind;
 
 fn test_controller() -> (Controller, Receiver<ClientMsg>) {

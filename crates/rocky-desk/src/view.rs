@@ -70,6 +70,7 @@ impl Model {
                 ..
             } => {
                 self.agents = agents.into_iter().map(|a| (a.key.clone(), a)).collect();
+                self.sync_prompts(settings.cards);
                 self.health = health;
                 self.settings = Some(settings);
                 self.translate = translate;
@@ -82,6 +83,7 @@ impl Model {
                     .collect()
             }
             ServerMsg::Settings { settings } => {
+                self.sync_prompts(settings.cards);
                 self.settings = Some(settings);
                 self.set_error = None;
                 Vec::new()
@@ -92,8 +94,11 @@ impl Model {
                 }
                 Vec::new()
             }
-            ServerMsg::Status { op, agent } => match op {
+            ServerMsg::Status { op, mut agent } => match op {
                 StatusOp::Upsert => {
+                    if self.settings.as_ref().is_some_and(|s| !s.cards) {
+                        agent.prompt = None;
+                    }
                     let key = agent.key.clone();
                     let idle = !is_active_status(agent.status);
                     self.agents.insert(key.clone(), agent);
@@ -135,6 +140,14 @@ impl Model {
             | ServerMsg::CardDetail { .. }
             | ServerMsg::BlockDiff { .. } => Vec::new(),
             _ => Vec::new(),
+        }
+    }
+
+    fn sync_prompts(&mut self, cards_enabled: bool) {
+        if !cards_enabled {
+            for agent in self.agents.values_mut() {
+                agent.prompt = None;
+            }
         }
     }
 

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rocky_proto::cards::Card;
 use rocky_proto::paths::canonical_path;
-use rocky_proto::pipe::{ClientMsg, Status};
+use rocky_proto::pipe::{ClientMsg, ServerMsg, Status};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
 use crate::atlas_model::ProjectId;
@@ -17,8 +17,8 @@ use rows::{build_card_row, card_matches_query, card_sort_key};
 
 mod activity;
 mod rows;
+pub(crate) use activity::{ActivityGroups, card_project, harness_for, workspace_project};
 pub use activity::{ActivityId, ActivityRow, ActivitySummary};
-pub(crate) use activity::{card_project, harness_for, workspace_project};
 
 /// Number of cards requested per page from the daemon.
 pub const PAGE_LIMIT: u32 = 20;
@@ -152,6 +152,61 @@ pub struct CardsModel {
     requested: bool,
     target: Option<QuoteLang>,
     translations: HashMap<String, HashMap<String, QuoteTranslation>>,
+}
+
+/// The unfiltered inventory and the temporary Activity search page have their own cursors.
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceCards {
+    pub history: CardsModel,
+    pub search: Option<CardsModel>,
+}
+
+impl WorkspaceCards {
+    pub(crate) fn activity_list(&self) -> &CardsModel {
+        self.search.as_ref().unwrap_or(&self.history)
+    }
+
+    pub(crate) fn search(
+        &mut self,
+        query: String,
+        target: Option<QuoteLang>,
+        id: u64,
+    ) -> Option<ClientMsg> {
+        if query.is_empty() {
+            self.search = None;
+            return None;
+        }
+        let mut list = CardsModel {
+            query,
+            target,
+            ..CardsModel::default()
+        };
+        let request = list.request_first_page(id);
+        self.search = Some(list);
+        Some(request)
+    }
+
+    pub(crate) fn listing_for(&mut self, msg: &ServerMsg) -> &mut CardsModel {
+        if let Some(search) = self.search.as_mut() {
+            match msg {
+                ServerMsg::Cards { id, .. } | ServerMsg::Ack { id, .. }
+                    if search.pending_id == Some(*id) =>
+                {
+                    return search;
+                }
+                ServerMsg::Card { item } => search.on_push(item.clone()),
+                _ => {}
+            }
+        }
+        &mut self.history
+    }
+
+    pub(crate) fn request_more(&mut self, flow: bool, id: u64) -> Option<ClientMsg> {
+        if !flow && let Some(search) = self.search.as_mut() {
+            return search.request_more(id);
+        }
+        self.history.request_more(id)
+    }
 }
 
 impl CardsModel {

@@ -39,6 +39,7 @@ pub struct DetailModel {
     reopened: bool,
     state: DetailState,
     rev: Option<u32>,
+    refresh_rev: Option<u32>,
     related: Vec<RelatedAttempt>,
     related_early: Option<(u32, Vec<RelatedAttempt>)>,
     target: Option<QuoteLang>,
@@ -62,6 +63,7 @@ impl DetailModel {
             reopened: false,
             state: DetailState::Loading,
             rev: None,
+            refresh_rev: None,
             related: Vec::new(),
             related_early: None,
             target,
@@ -125,6 +127,31 @@ impl DetailModel {
     /// Pending request id awaiting a `CardDetail` or `Ack` reply.
     pub fn pending_id(&self) -> Option<u64> {
         self.pending_id
+    }
+
+    pub(crate) fn observe_revision(&mut self, card: &Card) {
+        if card.card_id == self.card_id && self.rev.is_none_or(|rev| card.rev > rev) {
+            self.refresh_rev = self.refresh_rev.max(Some(card.rev));
+        }
+    }
+
+    /// Coalesce pushes arriving while a detail request is in flight.
+    pub(crate) fn refresh_revision(&mut self, next_id: impl FnOnce() -> u64) -> Option<ClientMsg> {
+        if self.pending_id.is_some() {
+            return None;
+        }
+        let rev = self.refresh_rev.take()?;
+        if self.rev.is_some_and(|loaded| loaded >= rev) {
+            return None;
+        }
+        let id = next_id();
+        self.pending_id = Some(id);
+        self.reopened = false;
+        Some(ClientMsg::CardDetail {
+            id,
+            card_id: self.card_id.clone(),
+            translate_to: self.target,
+        })
     }
 
     /// True if a reconnect re-open ended with `DetailState::NotFound`.

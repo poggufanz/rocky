@@ -330,7 +330,7 @@ fn card(id: &str, session: &str, started_ms: u64, prompt: &str) -> Card {
 }
 
 #[test]
-fn turn_titles_come_from_the_live_prompt_and_matching_cards() {
+fn workspace_review_turn_titles_come_from_the_live_prompt_and_matching_project_cards() {
     let k = key("s1", "");
     let mut a = agent("s1", "", Status::Working, NOW - 5_000);
     a.prompt = Some(PromptText {
@@ -348,6 +348,10 @@ fn turn_titles_come_from_the_live_prompt_and_matching_cards() {
     let model = model_with(vec![a], vec![(k, tl)], false);
     let mut cards = CardsModel::new();
     cards.on_push(card("c1", "s1", NOW - 102_000, "Fix the bug"));
+    let mut other = card("c2", "s1", NOW - 100_000, "Other project's prompt");
+    other.root = "/repos/other".into();
+    other.main_root = None;
+    cards.on_push(other);
     let c = sky_chart(
         &model,
         &cards,

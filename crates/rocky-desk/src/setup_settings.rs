@@ -9,7 +9,7 @@ use rocky_proto::pipe::{
     ServerMsg, SetupHealth, SetupTarget, TargetHealth, TargetState,
 };
 
-use crate::i18n::{Msg, SetupMsg};
+use crate::i18n::{Msg, SetupMsg, UiLang, workspace_text};
 use crate::requests::{Outcome, RequestKind, Requests};
 use crate::root_match::same_root;
 use crate::settings_view::View;
@@ -54,6 +54,14 @@ pub enum HarnessConnection {
 }
 
 impl HarnessRow {
+    pub(crate) fn version_notice(&self, lang: UiLang) -> Option<&'static str> {
+        (self.harness != SHELL_HARNESS).then_some(workspace_text(
+            lang,
+            "Not reported by daemon",
+            "Tidak dilaporkan oleh daemon",
+        ))
+    }
+
     pub fn connection(&self) -> HarnessConnection {
         if !self.on {
             return HarnessConnection::Off;
@@ -712,7 +720,7 @@ impl SetupSettings {
             "Review and trust Rocky's command hooks through Codex /hooks before they run.";
         let harness = match kind {
             RequestKind::HarnessOn(id) | RequestKind::HarnessOff(id) => Some(id.as_str()),
-            RequestKind::Apply => None,
+            RequestKind::Apply | RequestKind::Approve => None,
             _ => return,
         };
         if let Some(harness) = harness {
@@ -832,6 +840,9 @@ impl SetupSettings {
                 });
             }
             (RequestKind::RepoList, Outcome::Repos(repos)) => self.repos = repos,
+            (RequestKind::Approve, Outcome::Done { notes, .. }) => {
+                self.apply_notes(&RequestKind::Approve, notes);
+            }
             (
                 RequestKind::Remove,
                 Outcome::Done {

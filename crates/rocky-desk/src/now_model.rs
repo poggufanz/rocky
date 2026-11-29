@@ -6,7 +6,9 @@ use rocky_proto::pipe::{
 };
 
 use crate::atlas_model::constellation::step_label;
-use crate::cards_model::{ActivitySummary, prompt_display, prompt_title, sanitize_single_line};
+use crate::cards_model::{
+    ActivitySummary, prompt_display, prompt_title, sanitize_single_line, workspace_project,
+};
 use crate::i18n::UiLang;
 use crate::view::is_active_status;
 
@@ -20,7 +22,7 @@ pub(crate) struct LiveDetail {
     pub harness: Option<String>,
     pub grace: Option<GraceState>,
     pub prompt: String,
-    pub quote: Option<String>,
+    pub status_note: Option<String>,
     pub steps: Vec<(u64, String)>,
 }
 
@@ -47,11 +49,11 @@ pub(crate) fn live_detail(
         harness: agent.harness.clone(),
         grace,
         prompt: prompt_display(prompt, lang).0,
-        quote: agent
+        status_note: agent
             .summary
             .as_deref()
-            .map(crate::plain_text::plain_quote)
-            .filter(|quote| !quote.trim().is_empty()),
+            .map(sanitize_single_line)
+            .filter(|note| !note.trim().is_empty()),
         steps: steps.into_iter().rev().collect(),
     }
 }
@@ -67,7 +69,16 @@ pub enum GraceState {
 #[derive(Debug)]
 pub struct SessionLinger {
     duration_ms: u64,
-    entries: BTreeMap<AgentKey, (AgentStatus, GraceState, u64)>,
+    capture_prompts: bool,
+    entries: BTreeMap<AgentKey, GraceEntry>,
+}
+
+#[derive(Debug)]
+pub(crate) struct GraceEntry {
+    pub agent: AgentStatus,
+    pub state: GraceState,
+    pub finished_ms: Option<u64>,
+    until: u64,
 }
 
 impl Default for SessionLinger {
@@ -80,6 +91,7 @@ impl SessionLinger {
     pub fn new(duration_ms: u64) -> Self {
         Self {
             duration_ms,
+            capture_prompts: true,
             entries: BTreeMap::new(),
         }
     }
@@ -91,31 +103,50 @@ impl SessionLinger {
         previous: &BTreeMap<AgentKey, AgentStatus>,
         now_ms: u64,
     ) {
-        let active = |key: &AgentKey| previous.get(key).filter(|a| is_active_status(a.status));
+        if let ServerMsg::Snapshot { settings, .. } | ServerMsg::Settings { settings } = msg {
+            self.capture_prompts = settings.cards;
+            if !settings.cards {
+                for entry in self.entries.values_mut() {
+                    entry.agent.prompt = None;
+                }
+            }
+        }
+        let active = |agent: &AgentStatus| {
+            previous.get(&agent.key).filter(|old| {
+                is_active_status(old.status) && workspace_project(old) == workspace_project(agent)
+            })
+        };
         match msg {
             ServerMsg::Status {
                 op: StatusOp::Upsert,
                 agent,
             } => {
-                self.upsert(agent, active(&agent.key), now_ms);
+                self.upsert(agent, active(agent), now_ms);
             }
             ServerMsg::Status {
                 op: StatusOp::Remove,
                 agent,
             } => {
-                if let Some(old) = active(&agent.key) {
-                    self.insert(old, GraceState::Offline, now_ms);
+                let old = active(agent).or_else(|| {
+                    (!previous.contains_key(&agent.key) && is_active_status(agent.status))
+                        .then_some(agent)
+                });
+                if let Some(old) = old
+                    && !self.entries.contains_key(&agent.key)
+                {
+                    self.insert(old, GraceState::Offline, None, now_ms);
                 }
+                self.clear_prompt_if_missing(agent);
             }
             ServerMsg::Snapshot { agents, .. } => {
                 let keys: BTreeSet<_> = agents.iter().map(|a| &a.key).collect();
                 for old in previous.values().filter(|a| is_active_status(a.status)) {
                     if !keys.contains(&old.key) {
-                        self.insert(old, GraceState::Offline, now_ms);
+                        self.insert(old, GraceState::Offline, None, now_ms);
                     }
                 }
                 for agent in agents {
-                    self.upsert(agent, active(&agent.key), now_ms);
+                    self.upsert(agent, active(agent), now_ms);
                 }
             }
             _ => {}
@@ -128,30 +159,60 @@ impl SessionLinger {
         } else if matches!(agent.status, Status::Done | Status::Failed | Status::Ended)
             && let Some(old) = old
         {
-            self.insert(old, GraceState::JustFinished, now_ms);
+            self.insert(
+                old,
+                GraceState::JustFinished,
+                Some(agent.last_event_ms),
+                now_ms,
+            );
+        }
+        self.clear_prompt_if_missing(agent);
+    }
+
+    fn clear_prompt_if_missing(&mut self, agent: &AgentStatus) {
+        if agent.prompt.is_none()
+            && let Some(entry) = self.entries.get_mut(&agent.key)
+            && workspace_project(&entry.agent) == workspace_project(agent)
+        {
+            entry.agent.prompt = None;
         }
     }
 
-    fn insert(&mut self, agent: &AgentStatus, state: GraceState, now_ms: u64) {
+    fn insert(
+        &mut self,
+        agent: &AgentStatus,
+        state: GraceState,
+        finished_ms: Option<u64>,
+        now_ms: u64,
+    ) {
+        let mut agent = agent.clone();
+        if !self.capture_prompts {
+            agent.prompt = None;
+        }
         self.entries.insert(
             agent.key.clone(),
-            (
-                agent.clone(),
+            GraceEntry {
+                agent,
                 state,
-                now_ms.saturating_add(self.duration_ms),
-            ),
+                finished_ms,
+                until: now_ms.saturating_add(self.duration_ms),
+            },
         );
     }
 
     pub fn expire(&mut self, now_ms: u64) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|_, (_, _, until)| now_ms < *until);
+        self.entries.retain(|_, entry| now_ms < entry.until);
         self.entries.len() != before
     }
 
     pub fn get(&self, key: &AgentKey, now_ms: u64) -> Option<(&AgentStatus, GraceState)> {
-        let (agent, state, until) = self.entries.get(key)?;
-        (now_ms < *until).then_some((agent, *state))
+        self.entry(key, now_ms)
+            .map(|entry| (&entry.agent, entry.state))
+    }
+
+    pub(crate) fn entry(&self, key: &AgentKey, now_ms: u64) -> Option<&GraceEntry> {
+        self.entries.get(key).filter(|entry| now_ms < entry.until)
     }
 
     pub fn visible(&self, now_ms: u64) -> impl Iterator<Item = (&AgentStatus, GraceState)> {

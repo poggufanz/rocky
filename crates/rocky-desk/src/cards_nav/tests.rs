@@ -4,6 +4,72 @@ use rocky_proto::pipe::{BlockSnippet, DiffLine, DiffLineKind, SnippetLine};
 use super::*;
 
 #[test]
+fn workspace_review_pushes_refresh_selected_detail_and_coalesce_inflight_revisions() {
+    let mut view = View::Agents;
+    let mut cards = CardsModel::new();
+    let mut detail = None;
+    let mut diff = None;
+    let _ = open_detail(&mut view, &mut detail, &mut diff, "picked".into(), 1, None);
+    let mut route = |msg, detail: &mut Option<DetailModel>| {
+        route_card_msg(&msg, &mut view, &mut cards, detail, &mut diff, UiLang::En)
+    };
+    let reply = |id, card| ServerMsg::CardDetail {
+        id,
+        card,
+        snippets: Vec::new(),
+        translations: Vec::new(),
+        pending: Vec::new(),
+    };
+    let mut rev = sample_card("picked");
+    assert!(route(reply(1, rev.clone()), &mut detail));
+    let mut unrelated = sample_card("other");
+    unrelated.rev = 10;
+    assert!(route(ServerMsg::Card { item: unrelated }, &mut detail));
+    assert_eq!(detail.as_mut().unwrap().refresh_revision(|| 2), None);
+
+    rev.rev = 2;
+    rev.blocks[0].path = "src/new.rs".into();
+    assert!(route(ServerMsg::Card { item: rev.clone() }, &mut detail));
+    assert_eq!(
+        detail.as_mut().unwrap().refresh_revision(|| 2),
+        Some(ClientMsg::CardDetail {
+            id: 2,
+            card_id: "picked".into(),
+            translate_to: None,
+        })
+    );
+
+    let mut latest = rev.clone();
+    latest.rev = 3;
+    latest.blocks[0].path = "src/latest.rs".into();
+    assert!(route(
+        ServerMsg::Card {
+            item: latest.clone()
+        },
+        &mut detail
+    ));
+    assert_eq!(detail.as_mut().unwrap().refresh_revision(|| 3), None);
+    assert!(route(reply(2, rev), &mut detail));
+    assert_eq!(
+        detail.as_mut().unwrap().refresh_revision(|| 3),
+        Some(ClientMsg::CardDetail {
+            id: 3,
+            card_id: "picked".into(),
+            translate_to: None,
+        })
+    );
+    assert!(route(reply(3, latest.clone()), &mut detail));
+    assert!(route(ServerMsg::Card { item: latest }, &mut detail));
+    let detail = detail.as_mut().unwrap();
+    assert_eq!(detail.refresh_revision(|| 4), None);
+    let DetailState::Ready(ready) = detail.state() else {
+        panic!("expected refreshed detail")
+    };
+    assert_eq!(ready.blocks().next().unwrap().path, "src/latest.rs");
+    assert_eq!(view, View::CardDetail);
+}
+
+#[test]
 fn workspace_selecting_a_card_preserves_search_and_an_open_selection() {
     let mut cards = CardsModel::new();
     let _ = cards.set_query("cart validation".into(), 1);

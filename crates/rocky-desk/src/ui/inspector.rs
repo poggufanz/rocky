@@ -387,21 +387,13 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
         workspace_text(lang, "What was asked", "Yang diminta"),
     )
     .child(div().text_sm().child(live.prompt.clone()));
-    let summary = section(
-        theme,
-        workspace_text(lang, "Agent summary", "Ringkasan agen"),
-    )
-    .child(live.quote.as_ref().map_or_else(
-        || {
-            empty_text(
-                theme,
-                lang,
-                "No summary recorded",
-                "Ringkasan tidak tercatat",
-            )
-        },
-        |quote| div().text_sm().child(quote.clone()),
-    ));
+    let note = live.status_note.as_ref().map(|note| {
+        section(
+            theme,
+            workspace_text(lang, "Activity note", "Catatan aktivitas"),
+        )
+        .child(div().text_sm().child(note.clone()))
+    });
     let mut timeline = section(theme, workspace_text(lang, "Timeline", "Linimasa"));
     for (at, step) in &live.steps {
         timeline = timeline.child(
@@ -432,8 +424,24 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
         .flex_col()
         .gap_3()
         .child(asked)
-        .child(summary)
+        .children(note)
+        .child(empty_section(
+            theme,
+            lang,
+            "Files changed",
+            "File yang diubah",
+            "No file edits recorded",
+            "Perubahan file tidak tercatat",
+        ))
         .child(timeline)
+        .child(empty_section(
+            theme,
+            lang,
+            "Earlier attempts",
+            "Upaya sebelumnya",
+            "No earlier attempts shown",
+            "Tidak ada upaya sebelumnya",
+        ))
 }
 
 fn section(theme: &ThemePalette, label: &str) -> Div {

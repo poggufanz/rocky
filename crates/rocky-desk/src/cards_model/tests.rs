@@ -6,6 +6,156 @@ use rocky_proto::pipe::ClientMsg;
 
 use super::*;
 
+fn workspace_agent(root: &str) -> rocky_proto::pipe::AgentStatus {
+    use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo};
+    AgentStatus {
+        key: AgentKey {
+            session_id: "sess-1".into(),
+            agent_id: String::new(),
+        },
+        agent_type: None,
+        status: Status::Working,
+        action: None,
+        summary: None,
+        description: None,
+        failures: 0,
+        last_event_ms: 1_500,
+        quiet_10m: false,
+        repo: RepoInfo {
+            root: Some(root.into()),
+            main_root: None,
+            name: root.into(),
+            branch: None,
+        },
+        prompt: None,
+        harness: Some("codex".into()),
+    }
+}
+
+#[test]
+fn workspace_review_an_open_card_does_not_claim_another_projects_live_agent() {
+    let mut cards = CardsModel::new();
+    let mut card = sample_card("old", 1_000, None);
+    card.status = CardStatus::Open;
+    cards.on_push(card);
+    let agent = workspace_agent("/work/other");
+    let agents = [(agent.key.clone(), agent)].into_iter().collect();
+    let rows = cards.activity(
+        UiLang::En,
+        (None, None),
+        &agents,
+        &Default::default(),
+        2_000,
+    );
+    assert_eq!(rows.len(), 2);
+    let history = rows
+        .iter()
+        .find(|row| row.id == ActivityId::Card("old".into()))
+        .unwrap();
+    assert_eq!(history.summary.status, Status::Idle);
+    assert_eq!(history.harness, None);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.summary.status == Status::Working)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn workspace_review_activity_groups_share_counts_with_every_filter() {
+    let mut cards = CardsModel::new();
+    cards.on_push(sample_card("completed", 10, Some(20)));
+    let mut failed = sample_card("failed", 20, Some(30));
+    failed.status = CardStatus::Failed;
+    cards.on_push(failed);
+    let running = workspace_agent("/work/rocky");
+    let mut waiting = workspace_agent("/work/other");
+    waiting.key.session_id = "waiting".into();
+    waiting.status = Status::NeedsYou;
+    let agents = [
+        (running.key.clone(), running),
+        (waiting.key.clone(), waiting),
+    ]
+    .into_iter()
+    .collect();
+    let groups = ActivityGroups::new(cards.activity(
+        UiLang::En,
+        (None, None),
+        &agents,
+        &Default::default(),
+        2_000,
+    ));
+    let counts: Vec<_> = groups.counts().collect();
+    assert_eq!(
+        counts,
+        [
+            (StatusFilter::All, 4),
+            (StatusFilter::Running, 1),
+            (StatusFilter::NeedsYou, 1),
+            (StatusFilter::Done, 2)
+        ]
+    );
+    for (filter, count) in counts {
+        let visible: Vec<_> = groups.visible(filter).flat_map(|(_, rows)| rows).collect();
+        assert_eq!(visible.len(), count);
+        assert!(visible.iter().all(|row| filter.matches(row.summary.status)));
+    }
+    let done: Vec<_> = groups
+        .visible(StatusFilter::Done)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| &row.id)
+        .collect();
+    assert_eq!(
+        done,
+        [
+            &ActivityId::Card("failed".into()),
+            &ActivityId::Card("completed".into())
+        ]
+    );
+}
+
+#[test]
+fn workspace_review_a_saved_turn_replaces_its_grace_row_and_keeps_other_turns() {
+    use rocky_proto::pipe::{ServerMsg, StatusOp};
+
+    let mut cards = CardsModel::new();
+    cards.on_push(sample_card("earlier", 100, Some(900)));
+    let mut live = workspace_agent("/work/rocky");
+    let previous = [(live.key.clone(), live.clone())].into_iter().collect();
+    let mut linger = crate::now_model::SessionLinger::default();
+    live.status = Status::Done;
+    live.last_event_ms = 2_000;
+    linger.observe(
+        &ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent: live.clone(),
+        },
+        &previous,
+        2_150,
+    );
+    let agents = [(live.key.clone(), live.clone())].into_iter().collect();
+    let rows = cards.activity(UiLang::En, (None, None), &agents, &linger, 2_200);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].grace,
+        Some(crate::now_model::GraceState::JustFinished)
+    );
+
+    let mut other = sample_card("other-project", 1_000, Some(2_000));
+    other.root = "/work/other".into();
+    other.main_root = None;
+    cards.on_push(other);
+    let rows = cards.activity(UiLang::En, (None, None), &agents, &linger, 2_250);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().filter(|row| row.grace.is_some()).count(), 1);
+
+    cards.on_push(sample_card("finished", 1_000, Some(2_000)));
+    let rows = cards.activity(UiLang::En, (None, None), &agents, &linger, 2_300);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| matches!(row.id, ActivityId::Card(_))));
+}
+
 #[test]
 fn workspace_filters_running_waiting_and_closed_cards() {
     let statuses = [

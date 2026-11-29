@@ -244,13 +244,23 @@ fn harness_detail<T: 'static>(
                 .child(home_short(path, data.home)),
         );
     }
-    // Setup targets report config state; the wire format has no harness version.
-    if !shell {
+    if let Some(version) = row.version_notice(lang) {
         detail = detail.child(kit::row(
             theme,
             workspace_text(lang, "Detected version", "Versi terdeteksi"),
-            Some(workspace_text(lang, "Unavailable", "Tidak tersedia").into()),
+            Some(version.into()),
             None,
+        ));
+    }
+    if !shell {
+        detail = detail.child(kit::note_line(
+            theme,
+            workspace_text(
+                lang,
+                "Enabling or installing this connection also re-syncs all enabled agents.",
+                "Mengaktifkan atau memasang koneksi ini juga menyinkronkan semua agen aktif.",
+            )
+            .into(),
         ));
     }
 
@@ -262,7 +272,16 @@ fn harness_detail<T: 'static>(
             HarnessConnection::Connected | HarnessConnection::NeedsAttention
         )
     {
-        workspace_text(lang, "Re-sync", "Sinkronkan ulang").into()
+        if shell {
+            workspace_text(lang, "Re-sync", "Sinkronkan ulang").into()
+        } else {
+            workspace_text(
+                lang,
+                "Re-sync all enabled agents",
+                "Sinkronkan semua agen aktif",
+            )
+            .into()
+        }
     } else {
         workspace_text(lang, "Install", "Pasang").into()
     };

@@ -3,6 +3,50 @@ use crate::i18n::SetupMsg;
 use rocky_proto::pipe::{TargetHealth, WorktreeEntry};
 
 #[test]
+fn workspace_review_approval_routes_the_codex_trust_note() {
+    let mut setup = SetupSettings::default();
+    let trust = "Review and trust Rocky's command hooks through Codex /hooks before they run.";
+    setup.route(
+        RequestKind::Approve,
+        Outcome::Done {
+            ok: true,
+            error: None,
+            cleanup_errors: 0,
+            notes: vec![trust.into()],
+        },
+        "late",
+    );
+    assert_eq!(setup.harness_notes("codex"), [trust]);
+}
+
+#[test]
+fn workspace_review_harness_version_projection_names_the_daemon_limit() {
+    let rows = harness_rows(
+        &[
+            plan_target("codex", TargetState::Ok),
+            plan_target(SHELL_HARNESS, TargetState::Ok),
+        ],
+        &[],
+        &SetupHealth::default(),
+        &crate::clock::utc_hhmm,
+    );
+    let codex = rows.iter().find(|row| row.harness == "codex").unwrap();
+    assert_eq!(
+        codex.version_notice(UiLang::En),
+        Some("Not reported by daemon")
+    );
+    assert_eq!(
+        codex.version_notice(UiLang::Id),
+        Some("Tidak dilaporkan oleh daemon")
+    );
+    let shell = rows
+        .iter()
+        .find(|row| row.harness == SHELL_HARNESS)
+        .unwrap();
+    assert_eq!(shell.version_notice(UiLang::En), None);
+}
+
+#[test]
 fn workspace_picker_groups_live_harnesses_with_their_own_notes() {
     let mut targets = (0..27)
         .map(|n| live(&format!("harness-{n}"), TargetState::Ok, None))

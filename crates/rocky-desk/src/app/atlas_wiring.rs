@@ -253,8 +253,14 @@ impl DeskView {
                 } else {
                     now
                 };
-                let chart =
-                    sky_chart_from(model, &self.cards, [agent], self.atlas.window, anchor, lang);
+                let chart = sky_chart_from(
+                    model,
+                    &self.cards.history,
+                    [agent],
+                    self.atlas.window,
+                    anchor,
+                    lang,
+                );
                 sky_card(
                     theme,
                     lang,
@@ -278,7 +284,7 @@ impl DeskView {
                 let view = turn.and_then(|pick| {
                     constellation_for_turn(
                         model,
-                        &self.cards,
+                        &self.cards.history,
                         &pick,
                         self.home_dir.as_deref(),
                         lang,
@@ -373,7 +379,8 @@ impl DeskView {
                 let earlier = tabs.earlier.contains(&session);
                 let chart =
                     self.flow_timeline(&project.id, session, (now, earlier), content_width, cx);
-                let cards = flow_model::session_cards(self.cards.items(), &project.id, &session.id);
+                let cards =
+                    flow_model::session_cards(self.cards.history.items(), &project.id, &session.id);
                 if let Some(chart) = chart {
                     page = page.child(chart);
                 } else if cards.is_empty() {
@@ -404,7 +411,7 @@ impl DeskView {
                             theme,
                             lang,
                             &graph,
-                            self.cards.loading(),
+                            self.cards.history.loading(),
                             None,
                             self.flow_hover,
                             cx,
@@ -425,16 +432,19 @@ impl DeskView {
             self.atlas.session = None;
             page = page.child(kit::note_line(
                 theme,
-                card_text(lang, &self.cards.empty_msg_for(self.atlas.project.as_ref())),
+                card_text(
+                    lang,
+                    &self.cards.history.empty_msg_for(self.flow_project.as_ref()),
+                ),
             ));
         }
-        if self.cards.has_more() {
+        if self.cards.history.has_more() {
             page = page.child(div().flex().child(kit::button(
                 theme,
                 SharedString::from("flow-load-more"),
                 card_text(lang, &CardMsg::LoadMore),
                 kit::Weight::Normal,
-                !self.cards.loading(),
+                !self.cards.history.loading(),
                 cx.listener(|this, _, window, cx| {
                     this.on_card_action(CardAction::LoadMore, window, cx)
                 }),

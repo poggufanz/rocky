@@ -20,7 +20,7 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::{CardsModel, StatusFilter};
+use crate::cards_model::{StatusFilter, WorkspaceCards};
 use crate::client::Outbox;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
@@ -229,11 +229,11 @@ struct DeskView {
     /// Last resolved quote translation target language, for change detection.
     last_target: Option<QuoteLang>,
     /// Paginated, searchable change cards list state.
-    cards: CardsModel,
+    cards: WorkspaceCards,
     linger: SessionLinger,
     /// Open change card detail view-model, when viewing a card.
     card_detail: Option<DetailModel>,
-    live_detail: Option<AgentKey>,
+    live_detail: Option<(ProjectId, AgentKey)>,
     /// Open paged unified diff view-model, when viewing a block diff.
     block_diff: Option<DiffModel>,
     /// Current query text inside the change cards search box.
@@ -256,6 +256,7 @@ struct DeskView {
     user_shown: bool,
     /// Workspace page underneath the selected card or diff.
     main_tab: Tab,
+    flow_project: Option<ProjectId>,
     activity_filter: StatusFilter,
     session_scope: Option<String>,
     expanded_projects: BTreeSet<ProjectId>,
@@ -424,6 +425,9 @@ impl DeskView {
         if self.atlas.project != project {
             self.earlier_open = false;
         }
+        if project.is_some() {
+            self.flow_project.clone_from(&project);
+        }
         self.atlas.project = project;
         self.atlas.step = None;
         self.atlas.turn = None;
@@ -493,11 +497,18 @@ impl DeskView {
 
     /// Re-requests open views if the active translation target language changed.
     fn sync_translate_target(&mut self) -> bool {
-        self.ctl.sync_translate_target(
+        let changed = self.ctl.sync_translate_target(
             &mut self.last_target,
-            &mut self.cards,
+            &mut self.cards.history,
             self.card_detail.as_mut(),
-        )
+        );
+        if changed
+            && let Some(search) = self.cards.search.as_mut()
+            && let Some(msg) = search.set_target(self.last_target, self.ctl.next_id())
+        {
+            self.send_card_msg(msg);
+        }
+        changed
     }
 }
 

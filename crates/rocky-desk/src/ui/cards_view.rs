@@ -7,7 +7,8 @@ use gpui::{
 };
 use rocky_proto::pipe::AgentKey;
 
-use crate::cards_model::{ActivityId, ActivityRow, FileChip, StatusFilter};
+use crate::atlas_model::ProjectId;
+use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
 use crate::clock::relative_time;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::GraceState;
@@ -25,7 +26,7 @@ use crate::ui::tooltip::{mono_font, tooltip_view};
 pub enum CardAction {
     FocusSearch,
     OpenDetail(String),
-    OpenLive(AgentKey),
+    OpenLive(ProjectId, AgentKey),
     LoadMore,
     BackFromDetail,
     OpenDiff(u32),
@@ -40,7 +41,7 @@ pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
 pub(crate) struct Activity<'a> {
     pub lang: UiLang,
     pub title: String,
-    pub rows: &'a [ActivityRow],
+    pub groups: &'a ActivityGroups,
     pub selected: Option<&'a ActivityId>,
     pub filter: StatusFilter,
     pub search: &'a SearchInput,
@@ -84,7 +85,7 @@ pub(crate) fn cards_section<T: 'static>(
             .child(div().id("activity-filters").child(status_filters(
                 theme,
                 lang,
-                data.rows,
+                data.groups,
                 Some(data.filter),
                 false,
                 cx,
@@ -93,18 +94,7 @@ pub(crate) fn cards_section<T: 'static>(
     );
 
     let mut empty = true;
-    for group in StatusFilter::GROUPS {
-        if data.filter != StatusFilter::All && data.filter != group {
-            continue;
-        }
-        let rows: Vec<_> = data
-            .rows
-            .iter()
-            .filter(|row| group.matches(row.summary.status))
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
+    for (group, rows) in data.groups.visible(data.filter) {
         empty = false;
         let color = group_color(theme, group);
         let mut group_rows = div()
@@ -269,7 +259,7 @@ fn activity_card<T: 'static>(
     let summary = &row.summary;
     let action = match &row.id {
         ActivityId::Card(id) => CardAction::OpenDetail(id.clone()),
-        ActivityId::Live(key) => CardAction::OpenLive(key.clone()),
+        ActivityId::Live(project, key) => CardAction::OpenLive(project.clone(), key.clone()),
     };
     let mut card = div()
         .id(SharedString::from(format!("activity:{row_id}")))

@@ -173,14 +173,21 @@ pub(crate) fn is_live_status(status: Status) -> bool {
     matches!(status, Status::Working | Status::NeedsYou)
 }
 
-fn card_title(cards: &CardsModel, session_id: &str, start_ms: u64, lang: UiLang) -> Option<String> {
+fn card_title(
+    cards: &CardsModel,
+    agent: &AgentStatus,
+    start_ms: u64,
+    lang: UiLang,
+) -> Option<String> {
+    let project = crate::cards_model::workspace_project(agent);
     cards
         .items()
         .iter()
         .find(|c| {
-            c.session_id == session_id
+            c.session_id == agent.key.session_id
                 && c.agent_id.is_empty()
                 && c.started_ms.abs_diff(start_ms) <= TITLE_MATCH_MS
+                && crate::cards_model::card_project(c) == project
         })
         .map(|c| prompt_title(&c.prompt, lang))
 }
@@ -197,7 +204,7 @@ pub(crate) fn turn_title(
     if is_live {
         Some(session_title(agent, lang))
     } else if titled {
-        card_title(cards, &agent.key.session_id, start_ms, lang)
+        card_title(cards, agent, start_ms, lang)
     } else {
         None
     }

@@ -5,6 +5,74 @@ use super::*;
 use crate::view::Model;
 
 #[test]
+fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
+    use rocky_proto::pipe::PromptText;
+    use rocky_proto::settings::Settings;
+
+    let mut model = Model::new();
+    let mut running = agent("one", "", Status::Working, 1_000);
+    running.prompt = Some(PromptText {
+        text: "private live prompt".into(),
+        truncated: false,
+    });
+    model.apply(snapshot(vec![running.clone()]));
+    let mut linger = SessionLinger::default();
+    let mut ended = running.clone();
+    ended.status = Status::Done;
+    let ended = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: ended,
+    };
+    linger.observe(&ended, model.agents(), 2_000);
+    model.apply(ended);
+    assert!(linger.get(&running.key, 2_000).unwrap().0.prompt.is_some());
+
+    let off = ServerMsg::Settings {
+        settings: Settings {
+            cards: false,
+            ..Settings::default()
+        },
+    };
+    linger.observe(&off, model.agents(), 2_100);
+    model.apply(off);
+    let (cached, grace) = linger.get(&running.key, 2_100).unwrap();
+    assert_eq!(grace, GraceState::JustFinished);
+    assert!(cached.prompt.is_none());
+    assert!(model.agents()[&running.key].prompt.is_none());
+    assert!(
+        !live_detail(cached, &[], UiLang::En, Some(grace))
+            .prompt
+            .contains("private live prompt")
+    );
+}
+
+#[test]
+fn workspace_review_remove_keeps_last_working_status_without_extending_its_grace() {
+    let mut linger = SessionLinger::default();
+    let running = agent("gone", "", Status::Working, 1_000);
+    let removed = ServerMsg::Status {
+        op: StatusOp::Remove,
+        agent: running.clone(),
+    };
+    linger.observe(&removed, &BTreeMap::new(), 2_000);
+    linger.observe(&removed, &BTreeMap::new(), 2_100);
+    assert_eq!(
+        linger.get(&running.key, 13_999),
+        Some((&running, GraceState::Offline))
+    );
+    assert_eq!(linger.get(&running.key, 14_000), None);
+}
+
+#[test]
+fn workspace_review_permission_tool_is_projected_as_an_activity_note() {
+    let mut waiting = agent("waiting", "", Status::NeedsYou, 1_000);
+    waiting.summary = Some("Bash".into());
+    let detail = live_detail(&waiting, &[], UiLang::En, None);
+    assert_eq!(detail.status_note.as_deref(), Some("Bash"));
+    assert_eq!(detail.summary.status, Status::NeedsYou);
+}
+
+#[test]
 fn workspace_offline_card_stays_in_scope_through_grace_and_leaves_on_expiry() {
     use crate::cards_model::{ActivityId, CardsModel, workspace_project};
 
@@ -25,7 +93,10 @@ fn workspace_offline_card_stays_in_scope_through_grace_and_leaves_on_expiry() {
         13_999,
     );
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id, ActivityId::Live(running.key.clone()));
+    assert_eq!(
+        rows[0].id,
+        ActivityId::Live(project.clone(), running.key.clone())
+    );
     assert_eq!(rows[0].grace, Some(GraceState::Offline));
     assert_eq!(rows[0].summary.status, Status::Working);
     assert!(

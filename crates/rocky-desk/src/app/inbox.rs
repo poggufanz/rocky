@@ -9,7 +9,6 @@ use super::{DeskView, now_ms};
 use crate::cards_nav;
 use crate::i18n::resolve_lang;
 use crate::settings_view::View;
-use crate::view::is_active_status;
 
 impl DeskView {
     pub(super) fn on_inbox(&mut self, cx: &mut Context<Self>, window_active: bool) {
@@ -64,7 +63,7 @@ impl DeskView {
                         cards_nav::route_card_msg(
                             &for_notify,
                             &mut self.ctl.view,
-                            &mut self.cards,
+                            self.cards.listing_for(&for_notify),
                             &mut self.card_detail,
                             &mut self.block_diff,
                             card_lang,
@@ -154,16 +153,14 @@ impl DeskView {
         if self.sync_translate_target() {
             changed = true;
         }
+        if let Some(detail) = self.card_detail.as_mut()
+            && let Some(msg) = detail.refresh_revision(|| self.ctl.next_id())
+        {
+            self.send_card_msg(msg);
+            changed = true;
+        }
         changed |= self.linger.expire(now);
-        if self.live_detail.as_ref().is_some_and(|key| {
-            self.linger.get(key, now).is_none()
-                && !self
-                    .ctl
-                    .model
-                    .agents()
-                    .get(key)
-                    .is_some_and(|a| is_active_status(a.status))
-        }) {
+        if self.live_detail.is_some() && self.live_selection(now).is_none() {
             self.live_detail = None;
             if self.ctl.view == View::CardDetail {
                 self.ctl.view = View::Agents;
@@ -173,7 +170,8 @@ impl DeskView {
         let minute = now / 60_000;
         if minute != self.last_clock_minute {
             self.last_clock_minute = minute;
-            changed |= !self.ctl.model.agents().is_empty() || !self.cards.items().is_empty();
+            changed |=
+                !self.ctl.model.agents().is_empty() || !self.cards.history.items().is_empty();
         }
         if changed {
             cx.notify();

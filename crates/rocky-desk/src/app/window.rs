@@ -17,7 +17,6 @@ use rocky_proto::pipe::{ClientMsg, CmdName, Status};
 
 use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, daemon_exe};
 use crate::autostart::RunOptions;
-use crate::cards_model::CardsModel;
 use crate::conn::{ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
 use crate::consent_view::ConsentModel;
@@ -229,7 +228,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 setup: SetupSettings::default(),
                 translate: TranslateFlow::default(),
                 last_target: None,
-                cards: CardsModel::new(),
+                cards: Default::default(),
                 linger: Default::default(),
                 card_detail: None,
                 live_detail: None,
@@ -239,6 +238,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 search_focus: cx.focus_handle(),
                 activity_scroll: Default::default(),
                 main_tab: Default::default(),
+                flow_project: None,
                 activity_filter: Default::default(),
                 session_scope: None,
                 expanded_projects: Default::default(),

@@ -90,6 +90,9 @@ pub fn route_card_msg(
         }
         ServerMsg::Card { item } => {
             cards.on_push(item.clone());
+            if let Some(detail) = detail.as_mut() {
+                detail.observe_revision(item);
+            }
             true
         }
         ServerMsg::CardDetail {

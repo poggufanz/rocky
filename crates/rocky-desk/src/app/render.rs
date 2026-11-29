@@ -6,13 +6,17 @@ use gpui::{
     div, px, rgb,
 };
 
+use rocky_proto::pipe::AgentStatus;
+
 use super::{DeskView, now_ms};
 use crate::card_detail_model::DetailState;
-use crate::cards_model::{ActivityId, ActivityRow, InspectorPlacement, harness_for};
+use crate::cards_model::{
+    ActivityGroups, ActivityId, InspectorPlacement, harness_for, workspace_project,
+};
 use crate::clock;
-use crate::flow_model::workspace_projects;
+use crate::flow_model::{remember_flow_project, workspace_projects};
 use crate::i18n::{Msg, tr};
-use crate::now_model::{LiveDetail, live_detail};
+use crate::now_model::{GraceState, LiveDetail, live_detail};
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::ui::block_diff::block_diff_view;
@@ -163,21 +167,27 @@ impl DeskView {
         let side_inspector = placement == InspectorPlacement::Side && !settings;
         let compact = width < COMPACT_BELOW;
         let content_width = workspace_content_width(width, compact, side_inspector);
-        let projects =
-            workspace_projects(self.cards.items(), &self.ctl.model, &self.linger, now, lang);
-        let scope = self.atlas.project.clone().or_else(|| {
-            (tab == Tab::Flow)
-                .then(|| projects.first().map(|p| p.id.clone()))
-                .flatten()
-        });
+        let projects = workspace_projects(
+            self.cards.history.items(),
+            &self.ctl.model,
+            &self.linger,
+            now,
+            lang,
+        );
+        let scope = if tab == Tab::Flow {
+            remember_flow_project(&mut self.flow_project, &projects);
+            self.flow_project.clone()
+        } else {
+            self.atlas.project.clone()
+        };
         let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
-        let rows = self.cards.activity(
+        let groups = ActivityGroups::new(self.cards.activity_list().activity(
             lang,
             (scope.as_ref(), self.session_scope.as_deref()),
             self.ctl.model.agents(),
             &self.linger,
             now,
-        );
+        ));
         let selected = self.selected_activity();
         let warnings = self.ctl.model.warnings(&clock::local_hhmm);
         let connections = setup_status_summary(
@@ -202,6 +212,7 @@ impl DeskView {
             if tab == Tab::Flow {
                 page.child(self.flow_content(project, content_width, now, cx))
             } else {
+                let list = self.cards.activity_list();
                 let title = project
                     .and_then(|p| {
                         p.sessions
@@ -222,14 +233,14 @@ impl DeskView {
                     Activity {
                         lang,
                         title,
-                        rows: &rows,
+                        groups: &groups,
                         selected: selected.as_ref(),
                         filter: self.activity_filter,
                         search: &self.search,
                         search_focus: &self.search_focus,
-                        loading: self.cards.loading(),
-                        empty: self.cards.empty_msg_for(scope.as_ref()),
-                        has_more: self.cards.has_more(),
+                        loading: list.loading(),
+                        empty: list.empty_msg_for(scope.as_ref()),
+                        has_more: list.has_more(),
                         now_ms: now,
                     },
                     cx,
@@ -262,7 +273,7 @@ impl DeskView {
                 lang,
                 active: tab,
                 filter: self.activity_filter,
-                rows: &rows,
+                groups: &groups,
                 projects: &projects,
                 project: scope.as_ref(),
                 session: if tab == Tab::Flow {
@@ -286,7 +297,7 @@ impl DeskView {
         shell = shell.child(side).child(center);
         if side_inspector {
             let body = (self.ctl.view == View::CardDetail)
-                .then(|| self.selected_inspector(theme, &rows, selected.as_ref(), now, cx));
+                .then(|| self.selected_inspector(theme, &groups, selected.as_ref(), now, cx));
             shell = shell.child(inspector_column(theme, lang, body));
         }
         shell
@@ -344,40 +355,50 @@ impl DeskView {
         self.card_detail
             .as_ref()
             .map(|d| ActivityId::Card(d.card_id().into()))
-            .or_else(|| self.live_detail.clone().map(ActivityId::Live))
+            .or_else(|| {
+                self.live_detail
+                    .clone()
+                    .map(|(project, key)| ActivityId::Live(project, key))
+            })
+    }
+
+    pub(super) fn live_selection(&self, now: u64) -> Option<(&AgentStatus, Option<GraceState>)> {
+        let (project, key) = self.live_detail.as_ref()?;
+        self.linger
+            .get(key, now)
+            .filter(|(a, _)| workspace_project(a) == *project)
+            .map(|(a, g)| (a, Some(g)))
+            .or_else(|| {
+                self.ctl
+                    .model
+                    .agents()
+                    .get(key)
+                    .filter(|a| is_active_status(a.status) && workspace_project(a) == *project)
+                    .map(|a| (a, None))
+            })
     }
 
     fn current_live_detail(&self, now: u64) -> Option<LiveDetail> {
-        let key = self.live_detail.as_ref()?;
+        let (agent, grace) = self.live_selection(now)?;
         let model = &self.ctl.model;
-        let (agent, grace) = self
-            .linger
-            .get(key, now)
-            .map(|(a, g)| (a, Some(g)))
-            .or_else(|| {
-                model
-                    .agents()
-                    .get(key)
-                    .filter(|a| is_active_status(a.status))
-                    .map(|a| (a, None))
-            })?;
-        Some(live_detail(
-            agent,
-            model.timeline(key).unwrap_or_default(),
-            self.ctl.ui_lang,
-            grace,
-        ))
+        let timeline = model
+            .agents()
+            .get(&agent.key)
+            .filter(|current| workspace_project(current) == workspace_project(agent))
+            .and_then(|_| model.timeline(&agent.key))
+            .unwrap_or_default();
+        Some(live_detail(agent, timeline, self.ctl.ui_lang, grace))
     }
 
     fn selected_inspector(
         &self,
         theme: &'static ThemePalette,
-        rows: &[ActivityRow],
+        groups: &ActivityGroups,
         selected: Option<&ActivityId>,
         now: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let preview = rows.iter().find(|row| selected == Some(&row.id));
+        let preview = selected.and_then(|id| groups.find(id));
         let live = self.current_live_detail(now);
         let harness = preview
             .and_then(|row| row.harness.as_deref())
@@ -386,7 +407,11 @@ impl DeskView {
                 let DetailState::Ready(view) = self.card_detail.as_ref()?.state() else {
                     return None;
                 };
-                harness_for(self.ctl.model.agents(), &view.summary.key)
+                harness_for(
+                    self.ctl.model.agents(),
+                    &view.summary.project_id,
+                    &view.summary.key,
+                )
             });
         inspector(
             theme,

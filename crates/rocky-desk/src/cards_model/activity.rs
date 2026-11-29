@@ -5,7 +5,7 @@ use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 
-use super::{CardsModel, FileChip, repo_name, sanitize_single_line};
+use super::{CardsModel, FileChip, StatusFilter, repo_name, sanitize_single_line};
 use crate::atlas_model::{ProjectId, project_id};
 use crate::i18n::UiLang;
 use crate::now_model::{GraceState, SessionLinger, session_title};
@@ -14,12 +14,13 @@ use crate::view::is_active_status;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActivityId {
     Card(String),
-    Live(AgentKey),
+    Live(ProjectId, AgentKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivitySummary {
     pub key: AgentKey,
+    pub project_id: ProjectId,
     pub title: String,
     pub project: Option<String>,
     pub status: Status,
@@ -29,6 +30,7 @@ pub struct ActivitySummary {
 impl ActivitySummary {
     pub(crate) fn card(card: &Card, title: String) -> Self {
         Self {
+            project_id: card_project(card),
             key: AgentKey {
                 session_id: card.session_id.clone(),
                 agent_id: card.agent_id.clone(),
@@ -46,6 +48,7 @@ impl ActivitySummary {
 
     pub(crate) fn agent(agent: &AgentStatus, lang: UiLang) -> Self {
         Self {
+            project_id: workspace_project(agent),
             key: agent.key.clone(),
             title: session_title(agent, lang),
             project: agent_project_name(agent),
@@ -63,6 +66,49 @@ pub struct ActivityRow {
     pub grace: Option<GraceState>,
     pub files: Vec<FileChip>,
     pub files_more: usize,
+}
+
+/// One partition drives the list and both sets of filter counts.
+pub(crate) struct ActivityGroups {
+    groups: [Vec<ActivityRow>; 3],
+}
+
+impl ActivityGroups {
+    pub(crate) fn new(rows: Vec<ActivityRow>) -> Self {
+        let mut groups: [Vec<ActivityRow>; 3] = Default::default();
+        for row in rows {
+            let index = match row.summary.status {
+                Status::Working => 0,
+                Status::NeedsYou => 1,
+                _ => 2,
+            };
+            groups[index].push(row);
+        }
+        Self { groups }
+    }
+
+    pub(crate) fn counts(&self) -> impl Iterator<Item = (StatusFilter, usize)> {
+        let [running, waiting, done] = self.groups.each_ref().map(Vec::len);
+        StatusFilter::ALL
+            .into_iter()
+            .zip([running + waiting + done, running, waiting, done])
+    }
+
+    pub(crate) fn visible(
+        &self,
+        filter: StatusFilter,
+    ) -> impl Iterator<Item = (StatusFilter, &[ActivityRow])> {
+        StatusFilter::GROUPS
+            .into_iter()
+            .zip(self.groups.iter().map(Vec::as_slice))
+            .filter(move |(group, rows)| {
+                !rows.is_empty() && (filter == StatusFilter::All || filter == *group)
+            })
+    }
+
+    pub(crate) fn find(&self, id: &ActivityId) -> Option<&ActivityRow> {
+        self.groups.iter().flatten().find(|row| &row.id == id)
+    }
 }
 
 pub(crate) fn workspace_project(agent: &AgentStatus) -> ProjectId {
@@ -100,10 +146,13 @@ pub(crate) fn matches_scope(
 
 pub(crate) fn harness_for<'a>(
     agents: &'a BTreeMap<AgentKey, AgentStatus>,
+    project: &ProjectId,
     key: &AgentKey,
 ) -> Option<&'a str> {
+    let in_project = |agent: &&AgentStatus| workspace_project(agent) == *project;
     agents
         .get(key)
+        .filter(in_project)
         .and_then(|agent| agent.harness.as_deref())
         .or_else(|| {
             agents
@@ -111,6 +160,7 @@ pub(crate) fn harness_for<'a>(
                     session_id: key.session_id.clone(),
                     agent_id: String::new(),
                 })
+                .filter(in_project)
                 .and_then(|agent| agent.harness.as_deref())
         })
 }
@@ -128,28 +178,42 @@ impl CardsModel {
         let cards: HashMap<&str, &Card> =
             self.items.iter().map(|c| (c.card_id.as_str(), c)).collect();
         let mut open = BTreeSet::new();
+        let mut saved_completions = BTreeSet::new();
         let mut rows = Vec::new();
         for row in self.rows(lang) {
             let card = cards[row.card_id.as_str()];
-            if !matches_scope(&card_project(card), &card.session_id, project, session) {
+            let summary_project = card_project(card);
+            if !matches_scope(&summary_project, &card.session_id, project, session) {
                 continue;
             }
             let mut summary = ActivitySummary::card(card, row.title);
-            let lingering = (card.status == CardStatus::Open)
-                .then(|| linger.get(&summary.key, now_ms))
-                .flatten();
+            let lingering = linger
+                .entry(&summary.key, now_ms)
+                .filter(|entry| workspace_project(&entry.agent) == summary_project);
             if card.status == CardStatus::Open {
-                open.insert(summary.key.clone());
+                open.insert((summary_project.clone(), summary.key.clone()));
                 summary.status = lingering
-                    .map(|(agent, _)| agent.status)
-                    .or_else(|| agents.get(&summary.key).map(|a| a.status))
+                    .map(|entry| entry.agent.status)
+                    .or_else(|| {
+                        agents
+                            .get(&summary.key)
+                            .filter(|agent| workspace_project(agent) == summary_project)
+                            .map(|agent| agent.status)
+                    })
                     .unwrap_or(Status::Idle);
+            } else if let Some(entry) = lingering
+                && entry.finished_ms.is_some()
+                && entry.finished_ms == card.ended_ms
+            {
+                saved_completions.insert((summary_project.clone(), summary.key.clone()));
             }
             rows.push(ActivityRow {
                 id: ActivityId::Card(row.card_id),
-                harness: harness_for(agents, &summary.key).map(str::to_owned),
+                harness: harness_for(agents, &summary_project, &summary.key).map(str::to_owned),
                 summary,
-                grace: lingering.map(|(_, grace)| grace),
+                grace: lingering
+                    .filter(|_| card.status == CardStatus::Open)
+                    .map(|entry| entry.state),
                 files: row.files,
                 files_more: row.files_more,
             });
@@ -161,13 +225,11 @@ impl CardsModel {
             .map(|a| (a, None));
         let grace = linger.visible(now_ms).map(|(a, state)| (a, Some(state)));
         for (agent, grace) in active.chain(grace) {
-            if open.contains(&agent.key)
-                || !matches_scope(
-                    &workspace_project(agent),
-                    &agent.key.session_id,
-                    project,
-                    session,
-                )
+            let project_id = workspace_project(agent);
+            let scoped_key = (project_id.clone(), agent.key.clone());
+            if open.contains(&scoped_key)
+                || (grace.is_some() && saved_completions.contains(&scoped_key))
+                || !matches_scope(&project_id, &agent.key.session_id, project, session)
             {
                 continue;
             }
@@ -182,8 +244,8 @@ impl CardsModel {
                 continue;
             }
             rows.push(ActivityRow {
-                id: ActivityId::Live(agent.key.clone()),
-                harness: harness_for(agents, &agent.key)
+                id: ActivityId::Live(project_id.clone(), agent.key.clone()),
+                harness: harness_for(agents, &project_id, &agent.key)
                     .map(str::to_owned)
                     .or_else(|| agent.harness.clone()),
                 summary,
