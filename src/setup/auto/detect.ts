@@ -140,27 +140,29 @@ export function inspectCodexHome(
   if (!isCanonicalAbsoluteDirectory(value, hostPath)) return { ok: false, reason: "not-canonical" };
   const identity = directoryIdentity(value, d);
   if (identity === undefined) return { ok: false, reason: "missing" };
-  const homeIdentity = directoryIdentity(d.home, d);
-  let insideHome = false;
   try {
     for (let path = value; ; path = dirname(path)) {
       const entry = lstatSync(path);
       if (entry.isSymbolicLink()) return { ok: false, reason: "symlink" };
       if (!entry.isDirectory()) return { ok: false, reason: "no-harness-file" };
-      if (path !== value && !insideHome && homeIdentity !== undefined) {
-        insideHome = directoryIdentity(path, d) === homeIdentity;
-      }
       if (dirname(path) === path) break;
     }
   } catch {
     return { ok: false, reason: "missing" };
   }
-  return insideHome && identity !== homeIdentity ? { ok: true, identity } : { ok: false, reason: "outside-home" };
+
+  // Directory identities can be shared across mounts, so confinement uses resolved paths.
+  const resolved = realpath(value, realpathSync.native);
+  if (resolved === undefined) return { ok: false, reason: "missing" };
+  const home = realpath(d.home, realpathSync.native);
+  if (home === undefined) return { ok: false, reason: "outside-home" };
+  const homePrefix = home.endsWith(hostPath.sep) ? home : `${home}${hostPath.sep}`;
+  return resolved !== home && resolved.startsWith(homePrefix) ? { ok: true, identity } : { ok: false, reason: "outside-home" };
 }
 
-function realpath(value: string): string | undefined {
+function realpath(value: string, resolve: (path: string) => string = realpathSync): string | undefined {
   try {
-    return realpathSync(value);
+    return resolve(value);
   } catch {
     return undefined;
   }

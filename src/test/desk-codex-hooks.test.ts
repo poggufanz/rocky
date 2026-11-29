@@ -465,6 +465,24 @@ test("auto setup ignores an Orca Codex home outside the user's home", async (t) 
   assert.equal(readFileSync(hooksPath, "utf8"), original);
 });
 
+test("Codex validation rejects an outside path whose ancestor has the home's identity", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  const outsideAlias = `${home}-mount`;
+  const candidate = join(outsideAlias, "codex profile");
+  const hooksPath = join(candidate, "hooks.json");
+  const original = JSON.stringify(orcaHooks);
+  mkdirSync(candidate, { recursive: true });
+  writeFileSync(hooksPath, original);
+  ctx.detect.env.CODEX_HOME = candidate;
+  // Simulate the ancestor identity of a bind mount while retaining its outside path.
+  ctx.detect.realPath = (path) => realpathSync.native(path === outsideAlias ? home : path);
+
+  assert.deepEqual(validateConfigLocation("codex", candidate, ctx.detect), { ok: false, reason: "outside-home" });
+  assert.equal(codexDeskReport(await auto("apply"), hooksPath)?.detail, "outside-home");
+  assert.equal(readFileSync(hooksPath, "utf8"), original);
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
 test("auto removal finds both Codex homes without recorded expectations", async (t) => {
   const { ctx, home, auto } = autoFixture(t);
   delete ctx.detect.env.CODEX_HOME;
