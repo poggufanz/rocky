@@ -209,12 +209,11 @@ The daemon maps those names to `claude-code`, `codex`, `opencode`, `pi`, `omp`,
 `gemini-cli`, `copilot-cli`, and `cursor`, respectively, and passes each path
 to the setup guard for validation.
 
-Any record may carry `config_dir`, the config directory the hook saw for that
-event. `rocky-hook desk-hook claude-code` sets it to the value of
-`CLAUDE_CONFIG_DIR` when that is set, non-empty, and at most 4096 bytes, and
-leaves the field out otherwise. Other harnesses never carry it. The value is
-what the shell held, not a checked path: setup validates a reported location
-before it records or writes anything there.
+On each `desk-hook` spool record, including a dropped event, `config_dir` can
+hold the value of the variable mapped to that harness above. For example, a
+Cursor record can carry `CURSOR_HOME`. The field is omitted when the harness
+has no mapped variable or its value is unset, empty, or exceeds 4096 bytes.
+Setup validates the reported path before accepting it as a config location.
 
 ### Version rule
 

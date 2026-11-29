@@ -118,7 +118,7 @@ The experimental desk shows subagents under their main agent and opens a timelin
 
 The experimental desk and its daemon run on Linux: a per-user Unix socket with lock files beside it, autostart at login through an XDG autostart file, and desktop notifications on the session bus. CI builds and tests the Rust workspace on Linux. The desk's Settings view has a Quit row, so the desk can be closed on a desktop that shows no tray icon.
 
-- The desktop app runs `rocky setup --auto <action> --json` without prompts. With recorded consent, setup writes directly to enabled harness profiles and can create the hook, plugin, and extension directories they use. The `remove` action cleans up Rocky-owned entries.
+- The desktop app runs `rocky setup --auto <action> --json` without prompts. With recorded consent, setup can create Copilot's `hooks/` directory or Antigravity's `~/.gemini/config/`. Installing a managed plugin or extension can create missing profile directories, including Pi's full `~/.pi/agent/extensions/` tree. The `remove` action cleans up Rocky-owned entries.
 - Claude Code MCP registration under `CLAUDE_CONFIG_DIR` now writes `.claude.json`, the file Claude Code reads there.
 - An empty `ROCKY_HOME` is treated as unset.
 - Repo capture consent can record a decline, and a Git worktree follows its main repository's decision.
