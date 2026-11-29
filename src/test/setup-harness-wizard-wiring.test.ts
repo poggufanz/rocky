@@ -137,8 +137,8 @@ test("menu redraws in place on a TTY output instead of stacking copies", async (
   await pending;
   const titleCount = text.split("Select your Harness").length - 1;
   assert.equal(titleCount, 2, "one initial draw plus one redraw");
-  // title + 11 harness rows + hint line = 13 lines to rewind before the redraw
-  assert.ok(text.includes("\u001b[13A\u001b[J"), "redraw must rewind the whole menu");
+  // title + 12 harness rows + hint line
+  assert.ok(text.includes("\u001b[14A\u001b[J"), "redraw must rewind the whole menu");
 });
 
 test("picker lists only given ids and every pick is MCP with no feature phase", async () => {

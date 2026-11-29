@@ -3,18 +3,62 @@ import assert from "node:assert/strict";
 import {
   HARNESS_IDS,
   HARNESS_REGISTRY,
+  getHarnessDefinition,
   isHarnessId,
   surfacesFor,
   type HarnessEvidence,
+  type HarnessFamily,
+  type HarnessId,
 } from "../setup/harness-registry.js";
 
-test("registry holds exactly the 11 locked IDs, no claude-desktop", () => {
-  assert.deepEqual([...HARNESS_IDS].sort(), [
-    "antigravity", "claude-code", "codex", "copilot-cli", "cursor",
-    "devin", "dsh", "gemini-cli", "omp", "opencode", "vscode",
+test("registry preserves the existing ID order and appends generic", () => {
+  assert.deepEqual(HARNESS_IDS, [
+    "claude-code", "codex", "opencode", "antigravity", "cursor", "devin",
+    "omp", "dsh", "vscode", "copilot-cli", "gemini-cli", "generic",
   ]);
   assert.equal(isHarnessId("claude-desktop"), false);
   assert.equal(isHarnessId("codex"), true);
+  assert.equal(isHarnessId("generic"), true);
+});
+
+test("all harnesses declare their family and Desk support", () => {
+  const families = {
+    "claude-json": ["claude-code", "codex"],
+    "gemini-json": ["antigravity", "gemini-cli"],
+    "flat-json": ["cursor", "devin", "vscode", "copilot-cli"],
+    "js-plugin": ["opencode", "omp"],
+    "toml-yaml": [],
+    "mcp-only": ["dsh"],
+    generic: ["generic"],
+  } satisfies Record<HarnessFamily, readonly HarnessId[]>;
+
+  for (const [family, ids] of Object.entries(families)) {
+    assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.family === family).map((def) => def.id), ids);
+  }
+  assert.deepEqual(HARNESS_REGISTRY.filter((def) => def.deskSupported).map((def) => def.id), [
+    "claude-code", "codex", "generic",
+  ]);
+});
+
+test("registry exposes literal MCP configuration hints", () => {
+  const claude = getHarnessDefinition("claude-code");
+  assert.deepEqual(claude.envVars, ["CLAUDE_CONFIG_DIR"]);
+  assert.deepEqual(claude.mcpConfigPathHints, ["~/.claude.json", "$CLAUDE_CONFIG_DIR/.claude.json"]);
+
+  const devin = getHarnessDefinition("devin");
+  assert.deepEqual(devin.envVars, []);
+  assert.deepEqual(devin.mcpConfigPathHints, ["~/.config/devin/config.json", "%APPDATA%\\devin\\config.json"]);
+});
+
+test("generic describes a CLI fallback with manual MCP configuration", () => {
+  const generic = getHarnessDefinition("generic");
+  assert.equal(generic.label, "Any other CLI agent");
+  assert.deepEqual(surfacesFor("generic"), ["cli"]);
+  assert.deepEqual(generic.envVars, []);
+  assert.deepEqual(generic.mcpConfigPathHints, []);
+  assert.equal(generic.matrix.configFormat, "none");
+  assert.equal(generic.matrix.syncResponse, "unsupported");
+  assert.equal(generic.matrix.rockyStatus, "documented");
 });
 
 test("one evidence row per (id, surface)", () => {

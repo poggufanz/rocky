@@ -26,7 +26,7 @@ test("dispatch maps each MCP-adapter harness id to exactly one adapter with the 
 
 test("dispatch deduplicates repeated ids and drops ids that have no MCP adapter without claiming them", () => {
   const adapters = createHarnessMcpAdapters(
-    ["codex", "codex", "cursor", "vscode"] as HarnessId[],
+    ["codex", "codex", "cursor", "vscode", "generic"],
     fakeDeps() as never,
   );
   assert.deepEqual(adapters.map((a) => a.id), ["codex"]);

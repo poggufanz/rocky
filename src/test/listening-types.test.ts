@@ -27,8 +27,8 @@ test("v1 basis allowlist excludes runtime_observed and observer_hypothesis", () 
   assert.equal((V1_LINK_BASES as readonly string[]).length, 6);
 });
 
-test("registry holds exactly 11 closed harness ids", () => {
-  assert.equal(HARNESS_IDS.length, 11);
+test("registry holds exactly 12 closed harness ids", () => {
+  assert.equal(HARNESS_IDS.length, 12);
   assert.equal(isHarnessId("claude-desktop"), false);
   assert.equal(isHarnessId("codex"), true);
 });

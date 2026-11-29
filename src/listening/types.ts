@@ -7,7 +7,7 @@
  * candidate_link is weak non-causal context and is never promoted.
  */
 import type { HarnessId } from "../setup/harness-registry.js";
-export { HARNESS_IDS, isHarnessId, type HarnessId } from "../setup/harness-registry.js";
+export { HARNESS_IDS, isHarnessId, type HarnessFamily, type HarnessId } from "../setup/harness-registry.js";
 
 export type ListeningSource = "watcher" | "adapter" | "git" | "hook";
 
