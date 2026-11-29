@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isSafeSessionId } from "../core/agent-session.js";
-import { canonicalPath, isTripleAgent, type TripleRecord } from "../core/memory-read.js";
+import { canonicalPath, isHookLifecyclePhase, isTripleAgent, type GeminiLifecycleRecord, type TripleRecord } from "../core/memory-read.js";
 
 export type AgentName = TripleRecord["agent"];
 
@@ -66,22 +66,8 @@ export interface RationaleEvent {
   text: string;
 }
 
-const LIFECYCLE_PHASES = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"] as const;
-
-export interface HookLifecycleEvent {
-  v: 1;
-  agent: "gemini-cli";
-  kind: "lifecycle";
-  ts: number;
-  sessionId: string;
-  phase: typeof LIFECYCLE_PHASES[number];
-}
-
-export function isHookLifecyclePhase(value: unknown): value is HookLifecycleEvent["phase"] {
-  return LIFECYCLE_PHASES.some((phase) => phase === value);
-}
-
-export type AgentEvent = IntentEvent | MechanismEvent | RationaleEvent | HookLifecycleEvent;
+// Earlier Gemini hooks wrote these rows to the agent spool.
+export type AgentEvent = IntentEvent | MechanismEvent | RationaleEvent | Omit<GeminiLifecycleRecord, "id">;
 
 export const MAX_INTENT_CHARS = 2000;
 export const MAX_RATIONALE_CHARS = 2000;

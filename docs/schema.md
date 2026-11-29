@@ -26,6 +26,7 @@ existing kind.
 | `association` | `memory.jsonl` | v0.5 | active | like `fix` (including `agent?`, written by `rocky run` and `rocky hook tool-result claude-code` under the same rules), weak-evidence links only |
 | `note` | `memory.jsonl` | v0.5 | active | `cwd, cmd, file, line, subject, answer` |
 | `triple` | `memory.jsonl` | v0.5 | active | intent/mechanism/rationale triple, `schemaV: 1`, agent-hook origin |
+| `lifecycle` | `memory.jsonl` | v2.0 | active | `agent` (`gemini-cli`), `sessionId`, and normalized hook `phase`. Metadata only. |
 | `journal` | `journal.jsonl` | v0.6 | active | `note` (single line, ≤500 chars) |
 | `brief_run` | `memory.jsonl` | v0.6 | active | `cwd, sinceTs, commits, files` |
 | `invariant_touch` | `memory.jsonl` | v0.6 | active | `cwd, invariant, path` |

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { batchKey } from "../../agent/schema.js";
-import { readBatch } from "../../agent/spool.js";
+import { appendEvent, listOrphanBatches, ORPHAN_AGE_MS } from "../../agent/spool.js";
 import { loadMemory } from "../../core/memory-read.js";
 import { resolveRockyPaths } from "../../core/state-paths.js";
 import { loadHarnessDecoder } from "../../harnesses/index.js";
@@ -52,7 +52,9 @@ test("live Gemini CLI 0.49.0 events replay through the decoder and CLI hook", as
     assert.equal(typeof JSON.parse(stdout), "object");
     assert.equal(invoke(stdin), "{}");
   }
-  assert.ok(!readdirSync(home).includes("memory.jsonl"));
+  assert.deepEqual(loadMemory(join(home, "memory.jsonl")).map((record) => record.kind === "lifecycle" ? record.phase : record.kind), [
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd",
+  ]);
 
   const command = geminiCliHookCommand(process.execPath, entry);
   const configured = process.platform === "win32"
@@ -72,7 +74,7 @@ test("live Gemini CLI 0.49.0 events replay through the decoder and CLI hook", as
     agent: { vendor: "gemini-cli", session: shell.session_id },
   });
   assert.equal(invoke(shell), "{}");
-  const [record] = loadMemory(join(home, "memory.jsonl"));
+  const record = loadMemory(join(home, "memory.jsonl")).find((record) => record.kind === "failure");
   assert.equal(record?.kind, "failure");
   assert.equal(record.exitCode, 2);
   assert.deepEqual(record.agent, { vendor: "gemini-cli", session: shell.session_id });
@@ -90,7 +92,7 @@ test("live Gemini CLI 0.49.0 events replay through the decoder and CLI hook", as
   assert.equal(renderSyncResponse(decoder, "a".repeat(2048)), "{}");
 });
 
-test("installed Gemini CLI command records lifecycle and completed file evidence", (t) => {
+test("installed Gemini CLI lifecycle and completed file evidence survive an aged annotation sweep", (t) => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-gemini-edit-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const env = { ...process.env, ROCKY_HOME: home };
@@ -121,20 +123,43 @@ test("installed Gemini CLI command records lifecycle and completed file evidence
   invoke("BeforeAgent", { prompt: "private-prompt" });
   invoke("BeforeTool", { ...edit, targetPaths: ["sample.txt"] });
   invoke("AfterTool", { ...edit, tool_response: { error: { message: "write failed" } } });
-  assert.deepEqual(loadMemory(paths.memory), []);
+  assert.ok(loadMemory(paths.memory).every((record) => record.kind === "lifecycle"));
 
   invoke("AfterTool", edit);
   invoke("AfterAgent", { prompt_response: "private-agent-response" });
-  const lifecycle = readBatch(batchKey("gemini-cli", sessionId, "lifecycle"), paths);
-  assert.deepEqual(lifecycle.map((event) => event.kind === "lifecycle" ? event.phase : event.kind), [
+  const captured = loadMemory(paths.memory);
+  const lifecycle = captured.filter((record) => record.kind === "lifecycle");
+  assert.ok(lifecycle.every((record) => record.agent === "gemini-cli" && record.sessionId === sessionId));
+  assert.deepEqual(lifecycle.map((event) => event.phase), [
     "SessionStart", "UserPromptSubmit", "PreToolUse", "Stop",
   ]);
-  const [record, extra] = loadMemory(paths.memory);
+
+  const legacySession = "gemini-legacy-session";
+  const legacyKey = batchKey("gemini-cli", legacySession, "lifecycle");
+  const aged = new Date(Date.now() - ORPHAN_AGE_MS - 5_000);
+  for (const phase of ["SessionStart", "Stop"] as const) {
+    assert.equal(appendEvent(legacyKey, {
+      v: 1, kind: "lifecycle", agent: "gemini-cli", ts: aged.getTime(), sessionId: legacySession, phase,
+    }, paths), true);
+  }
+  const legacyPath = join(paths.spoolDir, `${legacyKey}.jsonl`);
+  utimesSync(legacyPath, aged, aged);
+  assert.deepEqual(listOrphanBatches(Date.now(), paths), [legacyKey]);
+  const sweep = spawnSync(process.execPath, [entry, "_annotate"], { env, encoding: "utf8", timeout: 30_000, windowsHide: true });
+  assert.ifError(sweep.error);
+  assert.equal(sweep.status, 0, sweep.stderr);
+  assert.equal(existsSync(legacyPath), false);
+
+  const durable = loadMemory(paths.memory);
+  const legacy = durable.filter((record) => record.kind === "lifecycle" && record.sessionId === legacySession);
+  assert.deepEqual(legacy.map((record) => record.kind === "lifecycle" ? record.phase : record.kind), ["SessionStart", "Stop"]);
+  assert.deepEqual(durable.filter((record) => !legacy.includes(record)), captured);
+  const [record, extra] = durable.filter((record) => record.kind === "triple");
   assert.equal(extra, undefined);
   assert.equal(record?.kind, "triple");
   assert.equal(record.agent, "gemini-cli");
   assert.deepEqual(record.mechanism.files.map(({ path, provenance }) => [path, provenance]), [["sample.txt", "tool-observed"]]);
-  assert.doesNotMatch(JSON.stringify([lifecycle, record]), /private-/u);
+  assert.doesNotMatch(readFileSync(paths.memory, "utf8"), /private-/u);
   assert.ok(!readdirSync(home).includes("listening"));
 });
 

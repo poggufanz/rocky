@@ -22,6 +22,22 @@ export interface AgentStamp {
   toolUseId?: string;
 }
 
+const GEMINI_LIFECYCLE_PHASES = ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "SessionEnd"] as const;
+
+export interface GeminiLifecycleRecord {
+  v: 1;
+  kind: "lifecycle";
+  id: string;
+  ts: number;
+  agent: "gemini-cli";
+  sessionId: string;
+  phase: typeof GEMINI_LIFECYCLE_PHASES[number];
+}
+
+export function isHookLifecyclePhase(value: unknown): value is GeminiLifecycleRecord["phase"] {
+  return GEMINI_LIFECYCLE_PHASES.some((phase) => phase === value);
+}
+
 export interface FailureRecord {
   kind: "failure";
   id: string;
@@ -649,7 +665,7 @@ export function boundTripleRecord(record: TripleRecord): TripleRecord {
   };
 }
 
-export type MemoryRecord = FailureRecord | FixRecord | AssociationRecord | NoteRecord | TripleRecord | BriefRunRecord | InvariantTouchRecord | RationaleRecord | AliasRecord | ExplainRecord | GuardRecord;
+export type MemoryRecord = FailureRecord | FixRecord | AssociationRecord | NoteRecord | TripleRecord | BriefRunRecord | InvariantTouchRecord | RationaleRecord | AliasRecord | ExplainRecord | GuardRecord | GeminiLifecycleRecord;
 
 /** Future-dated evidence stays readable but is inert for operational answers. */
 export function isOperationalMemoryRecord(record: Pick<MemoryRecord, "ts">, now = Date.now()): boolean {
@@ -887,6 +903,11 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
   const record = objectValue(value);
   if (!record || typeof record.id !== "string" || record.id.length === 0 || record.id.length > 512 ||
       /[\u0000-\u001f\u007f-\u009f]/u.test(record.id) || !isSafeNonNegativeInteger(record.ts)) return undefined;
+  if (record.kind === "lifecycle") {
+    const { v, agent, sessionId, phase, id, ts } = record;
+    return v === 1 && agent === "gemini-cli" && isStampString(sessionId) && isHookLifecyclePhase(phase)
+      ? { v, kind: "lifecycle", id, ts, agent, sessionId, phase } : undefined;
+  }
   if (record.kind === "alias") {
     if (record.v !== 1 ||
         typeof record.alias !== "string" || record.alias.length === 0 || record.alias.length > MAX_RECORD_ITEM_CHARS ||
