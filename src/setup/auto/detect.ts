@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, posix, win32 } from "node:path";
 import * as hostPath from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
@@ -19,6 +19,8 @@ export interface DetectEnv {
   isFile(path: string): boolean;
   /** An injected resolver must return the same path for aliases of an existing directory. */
   realPath?(path: string): string | undefined;
+  /** Supplies Linux-format mount information in tests. */
+  readMountInfo?(): string;
 }
 
 export interface DetectedHarness {
@@ -119,7 +121,7 @@ function orcaCodexRuntimeHome(d: DetectEnv): string {
 
 export function knownCodexRuntimeHomes(d: DetectEnv): string[] {
   const candidate = orcaCodexRuntimeHome(d);
-  return d.fileExists(candidate) && validateConfigLocation("codex", candidate, d).ok ? [candidate] : [];
+  return d.fileExists(candidate) && validateCodexConfigLocation(candidate, d).ok ? [candidate] : [];
 }
 
 function directoryIdentity(path: string, d: DetectEnv): string | undefined {
@@ -131,6 +133,25 @@ function directoryIdentity(path: string, d: DetectEnv): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function crossesMountBoundary(resolved: string, home: string, d: DetectEnv): boolean {
+  const mountInfo = d.readMountInfo?.()
+    ?? (process.platform === "linux" ? readFileSync("/proc/self/mountinfo", "utf8") : "");
+  const mountPoints = new Set<string>();
+  for (const line of mountInfo.split("\n")) {
+    const mountPoint = line.split(" ", 5)[4];
+    if (mountPoint !== undefined) {
+      mountPoints.add(mountPoint.replace(/\\([0-7]{3})/gu, (_, octal: string) =>
+        String.fromCharCode(Number.parseInt(octal, 8))));
+    }
+  }
+
+  const { dev } = statSync(home, { bigint: true });
+  for (let path = resolved; path !== home; path = dirname(path)) {
+    if (mountPoints.has(path) || statSync(path, { bigint: true }).dev !== dev) return true;
+  }
+  return false;
 }
 
 export function inspectCodexHome(
@@ -160,7 +181,41 @@ export function inspectCodexHome(
   const homeIdentity = directoryIdentity(d.home, d);
   if (homeIdentity === undefined || identity === homeIdentity) return { ok: false, reason: "outside-home" };
   const homePrefix = home.endsWith(hostPath.sep) ? home : `${home}${hostPath.sep}`;
-  return resolved !== home && resolved.startsWith(homePrefix) ? { ok: true, identity } : { ok: false, reason: "outside-home" };
+  if (resolved !== home && resolved.startsWith(homePrefix)) {
+    try {
+      // Same-device bind mounts still appear in Linux mountinfo.
+      if (!crossesMountBoundary(resolved, home, d)) return { ok: true, identity };
+    } catch {
+      // Confinement could not be established.
+    }
+  }
+  return { ok: false, reason: "outside-home" };
+}
+
+export function hasCodexHomeMarker(home: string): boolean {
+  return CODEX_DIRECTORY_MARKERS.some((marker) => {
+    try {
+      return lstatSync(join(home, marker), { throwIfNoEntry: false })?.isFile() === true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function validateCodexConfigLocation(
+  value: string,
+  d: DetectEnv,
+): { ok: true; identity: string; requireMarker: boolean } | { ok: false; reason: LocationRefusal } {
+  const checked = inspectCodexHome(value, d);
+  if (!checked.ok) return checked;
+  const orcaPath = orcaCodexRuntimeHome(d);
+  const orcaHome = value === orcaPath ? checked : inspectCodexHome(orcaPath, d);
+  const requireMarker = orcaHome.ok && orcaHome.identity === checked.identity;
+  // Codex can create hooks.json in an ordinary default home. Orca needs a marker first.
+  const valid = requireMarker ? hasCodexHomeMarker(value)
+    : value === resolveCodexHome(resolverInput(d))
+      || CODEX_DIRECTORY_MARKERS.some((marker) => d.fileExists(join(value, marker)));
+  return valid ? { ...checked, requireMarker } : { ok: false, reason: "no-harness-file" };
 }
 
 function realpath(value: string, resolve: (path: string) => string = realpathSync): string | undefined {
@@ -206,17 +261,8 @@ export function validateConfigLocation(
   d: DetectEnv,
 ): { ok: true; location: string } | { ok: false; reason: LocationRefusal } {
   if (harness === "codex") {
-    const checked = inspectCodexHome(value, d);
-    if (!checked.ok) return checked;
-    const orcaHome = inspectCodexHome(orcaCodexRuntimeHome(d), d);
-    const isOrca = orcaHome.ok && orcaHome.identity === checked.identity;
-    // Codex can create hooks.json in an ordinary default home. Orca needs a marker first.
-    if (!isOrca && value === resolveCodexHome(resolverInput(d))) return { ok: true, location: value };
-    const hasMarker = CODEX_DIRECTORY_MARKERS.some((marker) => {
-      const path = join(value, marker);
-      return isOrca ? d.isFile(path) : d.fileExists(path);
-    });
-    return hasMarker ? { ok: true, location: value } : { ok: false, reason: "no-harness-file" };
+    const checked = validateCodexConfigLocation(value, d);
+    return checked.ok ? { ok: true, location: value } : checked;
   }
 
   const api = d.platform === "win32" ? win32 : posix;

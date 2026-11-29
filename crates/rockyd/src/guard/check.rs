@@ -99,6 +99,7 @@ fn all_codex_events_match(root: &Value, command: &str) -> bool {
                     handlers.iter().any(|handler| {
                         handler["type"] == "command"
                             && handler["command"] == command
+                            && handler.get("async").is_none()
                             && handler.get("commandWindows").is_none()
                             && handler.get("command_windows").is_none()
                     })
@@ -246,6 +247,17 @@ mod tests {
     fn codex_hook_drift_flags_a_legacy_wildcard_matcher() {
         let (expected, mut hooks_file) = codex_hook_fixture();
         hooks_file["hooks"]["PostToolUse"][0]["matcher"] = serde_json::json!("*");
+
+        assert_eq!(
+            missing_paths(&expected, &mut |_| serde_json::to_vec(&hooks_file).ok()).as_slice(),
+            std::slice::from_ref(&expected.files[0].path)
+        );
+    }
+
+    #[test]
+    fn codex_hook_drift_flags_an_asynchronous_stop_handler() {
+        let (expected, mut hooks_file) = codex_hook_fixture();
+        hooks_file["hooks"]["Stop"][0]["hooks"][0]["async"] = serde_json::json!(true);
 
         assert_eq!(
             missing_paths(&expected, &mut |_| serde_json::to_vec(&hooks_file).ok()).as_slice(),

@@ -28,7 +28,14 @@ import {
   readVerifiedCodexHookBytes,
   removeCodexHooks,
 } from "./codex-hooks.js";
-import { detectHarnesses, inspectCodexHome, knownCodexRuntimeHomes, validateConfigLocation, type DetectEnv } from "./detect.js";
+import {
+  detectHarnesses,
+  inspectCodexHome,
+  knownCodexRuntimeHomes,
+  validateCodexConfigLocation,
+  validateConfigLocation,
+  type DetectEnv,
+} from "./detect.js";
 import {
   applyMcp,
   inspectMcp,
@@ -219,12 +226,25 @@ function codexHooksTargets(
 }
 
 /** Recheck each location just before its operation, including between awaited writes. */
-function codexHooksRefusal(target: CodexTarget, d: DetectEnv): AutoTargetReport | undefined {
+function checkCodexHooksTarget(target: CodexTarget, d: DetectEnv) {
   const checked = target.refusal === undefined
-    ? validateConfigLocation("codex", target.codexHome, d)
+    ? validateCodexConfigLocation(target.codexHome, d)
     : { ok: false as const, reason: target.refusal };
-  if (checked.ok) return undefined;
-  return { harness: "codex", kind: "desk-hooks", path: target.hooksPath, state: "refused", detail: checked.reason };
+  if (checked.ok) {
+    return {
+      ...checked,
+      homeUnchanged: () => {
+        const current = inspectCodexHome(target.codexHome, d);
+        return current.ok && current.identity === checked.identity;
+      },
+    };
+  }
+  return {
+    ok: false as const,
+    report: {
+      harness: "codex", kind: "desk-hooks", path: target.hooksPath, state: "refused", detail: checked.reason,
+    } satisfies AutoTargetReport,
+  };
 }
 
 function isCodexDeskExpectation(file: ExpectedFile): boolean {
@@ -279,10 +299,10 @@ export function inspectAll(ctx: AutoContext, record: ConsentRecord | undefined):
       }
     } else if (harness === "codex") {
       for (const target of scope.codexHooks) {
-        const refusal = codexHooksRefusal(target, ctx.detect);
-        reports.push(...(refusal === undefined
+        const checked = checkCodexHooksTarget(target, ctx.detect);
+        reports.push(...(checked.ok
           ? inspectCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths)
-          : [refusal]));
+          : [checked.report]));
       }
     }
     for (const target of scope.mcp) {
@@ -398,13 +418,13 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
       }
     } else if (harness === "codex") {
       for (const target of scope.codexHooks) {
-        const refusal = codexHooksRefusal(target, ctx.detect);
-        if (refusal !== undefined) {
-          reports.push(refusal);
+        const checked = checkCodexHooksTarget(target, ctx.detect);
+        if (!checked.ok) {
+          reports.push(checked.report);
           continue;
         }
         const snippets = codexHooksSnippets(ctx.paths);
-        const hookReports = await applyCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths);
+        const hookReports = await applyCodexHooks(target, ctx.paths, checked);
         reports.push(...hookReports);
         if (hookReports.some((report) => report.state === "ok" || report.state === "written")) {
           const key = codexHomeKey(target.codexHome, ctx.detect);
@@ -417,7 +437,7 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
           candidates.push({
             path: target.hooksPath,
             snippets,
-            readVerifiedBytes: () => codexHooksRefusal(target, ctx.detect) === undefined
+            readVerifiedBytes: () => checked.homeUnchanged()
               ? readVerifiedCodexHookBytes(target.hooksPath, ctx.paths)
               : undefined,
           });
@@ -527,24 +547,24 @@ async function removeCodexTargets(
   const locations = [...locationsOf(record, "codex"), ...managedHomes.values()];
   for (const target of codexHooksTargets(ctx.detect, locations, { includeMissingDefault: true })) {
     const key = codexHomeKey(target.codexHome, ctx.detect);
-    const refusal = codexHooksRefusal(target, ctx.detect);
-    if (refusal !== undefined) {
+    const checked = checkCodexHooksTarget(target, ctx.detect);
+    if (!checked.ok) {
       // Validation also reports unreadable locations as missing. Only ENOENT
       // means that deletion has already taken care of this home.
-      if (refusal.detail === "missing" && safeLstat(target.codexHome).status === "missing") {
+      if (checked.report.detail === "missing" && safeLstat(target.codexHome).status === "missing") {
         managedHomes.delete(key);
       } else {
-        reports.push(refusal);
+        reports.push(checked.report);
       }
       continue;
     }
-    const removed = await removeCodexHooks(target.hooksPath, ctx.paths);
+    const removed = await removeCodexHooks(target.hooksPath, checked.homeUnchanged);
     reports.push(...removed);
-    if (removed.some((report) => report.state === "ok" || report.state === "written")
-      && codexHooksRefusal(target, ctx.detect) === undefined) {
-      pruneSupersededTransactions(target.hooksPath);
-      managedHomes.delete(key);
-    }
+    if (!removed.some((report) => report.state === "ok" || report.state === "written")) continue;
+    const after = validateCodexConfigLocation(target.codexHome, ctx.detect);
+    if (!after.ok || after.identity !== checked.identity) continue;
+    pruneSupersededTransactions(target.hooksPath);
+    managedHomes.delete(key);
   }
   return reports;
 }

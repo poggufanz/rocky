@@ -31,7 +31,7 @@ export const CODEX_HOOK_TRUST_NOTICE =
 
 export type CodexHooksStatus = "current" | "outdated" | "absent" | "conflict" | "unreadable";
 type CodexHookCommandOptions = Pick<AgentHooksRuntimeOptions, "command" | "nodePath" | "entryPath">;
-type CodexHookArrays = Record<string, { hooks: JsonObject[] }[]>;
+type CodexHookArrays = Record<string, { matcher?: unknown; hooks: JsonObject[] }[]>;
 type CodexHooksConfig = CurrentConfig & { hooks: CodexHookArrays };
 
 export type CodexHooksTarget = { codexHome: string; hooksPath: string; configTomlPath: string };

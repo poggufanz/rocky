@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -369,6 +369,28 @@ test("auto apply requires a marker when CODEX_HOME is the Orca runtime home", as
   assert.deepEqual(readExpected(ctx.rockyHome).files.map(({ path }) => path), [hooksPath]);
 });
 
+test("auto apply refuses to create Orca hooks.json when the sole marker disappears after validation", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  const orcaHome = orcaRuntimeHome(ctx);
+  const hooksPath = join(orcaHome, "hooks.json");
+  const tomlPath = join(orcaHome, "config.toml");
+  mkdirSync(orcaHome, { recursive: true });
+  writeFileSync(tomlPath, "# Orca profile\n");
+  assert.deepEqual(validateConfigLocation("codex", orcaHome, ctx.detect), { ok: true, location: orcaHome });
+
+  // Apply reaches the pre-write await after it has validated the target and read hooks.json.
+  const applying = auto("apply");
+  unlinkSync(tomlPath);
+  const applied = await applying;
+  const report = codexDeskReport(applied, hooksPath);
+  assert.equal(report?.state, "refused");
+  assert.match(report.detail ?? "", /no longer has a regular config.toml or hooks.json/);
+  assert.deepEqual(readdirSync(orcaHome), []);
+  const expected = readExpected(ctx.rockyHome);
+  assert.deepEqual(expected.files, []);
+  assert.deepEqual(expected.managed_codex_homes ?? [], []);
+});
+
 test("auto apply keeps distinct Codex targets whose paths differ by a zero-width character", async (t) => {
   const { ctx, auto } = autoFixture(t);
   const orcaHome = orcaRuntimeHome(ctx);
@@ -502,6 +524,52 @@ test("Codex setup refuses a nested directory with the same identity as home", as
   assert.deepEqual(readExpected(ctx.rockyHome).files, []);
 });
 
+for (const boundary of ["profile", "ancestor"] as const) {
+  test(`Codex validation and setup refuse a same-device bind mount at an Orca ${boundary}`, async (t) => {
+    const { ctx, home, auto } = autoFixture(t);
+    const orcaHome = orcaRuntimeHome(ctx);
+    const hooksPath = join(orcaHome, "hooks.json");
+    ctx.detect.env.CODEX_HOME = orcaHome;
+    mkdirSync(orcaHome, { recursive: true });
+    assert.ok(ctx.paths.deskHookBin);
+    const entries = buildCodexDeskHookEntries(codexDeskHookCommand(ctx.paths.deskHookBin));
+    const original = JSON.stringify({ hooks: { Stop: entries.Stop } });
+    writeFileSync(hooksPath, original);
+
+    const mount = boundary === "profile" ? orcaHome : dirname(orcaHome);
+    assert.equal(statSync(mount).dev, statSync(home).dev);
+    const escaped = realpathSync.native(mount).replace(/[ \\]/gu, (char) => char === " " ? "\\040" : "\\134");
+    ctx.detect.readMountInfo = () => `42 1 0:1 /outside ${escaped} rw - ext4 /dev/test rw\n`;
+
+    assert.deepEqual(validateConfigLocation("codex", orcaHome, ctx.detect), { ok: false, reason: "outside-home" });
+    for (const action of ["apply", "remove"]) {
+      const report = codexDeskReport(await auto(action), hooksPath);
+      assert.equal(report?.state, "refused", action);
+      assert.equal(report.detail, "outside-home", action);
+      assert.equal(readFileSync(hooksPath, "utf8"), original, action);
+      assert.deepEqual(readExpected(ctx.rockyHome).files, [], action);
+    }
+  });
+}
+
+test("auto apply rechecks mount boundaries before publishing Codex hooks", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  const orcaHome = orcaRuntimeHome(ctx);
+  const hooksPath = join(orcaHome, "hooks.json");
+  const tomlPath = join(orcaHome, "config.toml");
+  mkdirSync(orcaHome, { recursive: true });
+  writeFileSync(tomlPath, "# Orca profile\n");
+
+  const applying = auto("apply");
+  const escaped = realpathSync.native(orcaHome).replace(/[ \\]/gu, (char) => char === " " ? "\\040" : "\\134");
+  ctx.detect.readMountInfo = () => `42 1 0:1 /outside ${escaped} rw - ext4 /dev/test rw\n`;
+  const report = codexDeskReport(await applying, hooksPath);
+  assert.equal(report?.state, "refused");
+  assert.match(report.detail ?? "", /Codex home changed/);
+  assert.deepEqual(readdirSync(orcaHome), ["config.toml"]);
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
 test("auto removal finds both Codex homes without recorded expectations", async (t) => {
   const { ctx, home, auto } = autoFixture(t);
   delete ctx.detect.env.CODEX_HOME;
@@ -630,6 +698,32 @@ test("auto apply rejects a Codex hook set stripped after the write and repairs i
   assert.ok(retried.notes.includes(CODEX_HOOK_TRUST_NOTICE));
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(hooksPath, "utf8")).hooks), Object.keys(expectedEntries));
 });
+
+for (const field of ["matcher", "async"] as const) {
+  test(`auto apply refuses to publish expectations when Codex Stop gains ${field} after the write`, async (t) => {
+    const { ctx, codexHome, auto, hooksPath } = autoFixture(t);
+    mkdirSync(codexHome);
+    const consent = readConsentRecord(ctx.rockyHome);
+    assert.equal(consent.status, "valid");
+    writeConsentRecord(ctx.rockyHome, { ...consent.record, shell_hook: true });
+
+    ctx.shell.install = () => {
+      const value = JSON.parse(readFileSync(hooksPath, "utf8"));
+      const group = value.hooks.Stop[0];
+      if (field === "matcher") group.matcher = "*";
+      else group.hooks[0].async = true;
+      writeFileSync(hooksPath, JSON.stringify(value));
+      return 0;
+    };
+
+    const applied = await auto("apply");
+    const report = codexDeskReport(applied, hooksPath);
+    assert.equal(report?.state, "error");
+    assert.match(report.detail ?? "", /verify all Codex Desk hook events/);
+    assert.equal(applied.notes.includes(CODEX_HOOK_TRUST_NOTICE), false);
+    assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+  });
+}
 
 test("auto removal clears Codex Desk hooks while preserving foreign hooks and config.toml", async (t) => {
   const { ctx, codexHome, auto, hooksPath, tomlPath } = autoFixture(t);
