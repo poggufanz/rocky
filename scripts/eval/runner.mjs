@@ -2936,7 +2936,7 @@ async function main() {
     return;
   }
 
-  if (opts.auth === "copy-credentials") {
+  if (opts.auth === "copy-credentials" && opts.provider !== "codex") {
     process.stderr.write(`Error: ${COPY_CREDENTIALS_DISABLED_MESSAGE}\n`);
     process.exit(2);
   }
@@ -2957,7 +2957,7 @@ async function main() {
   }
 
   if (!opts.set) {
-    usageError("--set <v1|v2> is required");
+    usageError("--set <v1|v2|v3> is required");
   }
   if (!opts.out) {
     usageError("--out <dir> is required");
@@ -2971,21 +2971,39 @@ async function main() {
   if (!opts.after) {
     usageError("--after <sha> is required");
   }
-  if (opts.auth !== "token") {
-    usageError("--auth must be 'token'");
+  const isCodexCopyAuth = opts.provider === "codex" && opts.auth === "copy-credentials";
+  if (opts.auth !== "token" && !isCodexCopyAuth) {
+    usageError("--auth must be 'token' (or 'copy-credentials' with --provider codex)");
   }
-  if (opts.from) {
-    usageError("--from is not supported: batches use --auth token only");
+  if (opts.from && !isCodexCopyAuth) {
+    usageError("--from is only supported with --provider codex --auth copy-credentials");
+  }
+  if (isCodexCopyAuth) {
+    if (!opts.from) {
+      usageError("--from <path-to-auth.json> is required with --provider codex --auth copy-credentials");
+    }
+    if (opts.concurrency !== 1) {
+      usageError("Codex --auth copy-credentials requires --concurrency 1 to avoid concurrent OAuth token refresh");
+    }
   }
 
   const driver = getEvalDriver(opts.provider);
-  const token = getEvalToken(driver);
-  const secrets = token ? [token] : [];
-  /** @type {{ kind: "token" }} */
-  const auth = { kind: "token" };
+  const token = isCodexCopyAuth ? null : getEvalToken(driver);
+  /** @type {{ kind: "token" } | { kind: "copy-credentials", from: string }} */
+  const auth = isCodexCopyAuth
+    ? { kind: "copy-credentials", from: resolve(opts.from) }
+    : { kind: "token" };
+  let secrets = token ? [token] : [];
 
   try {
-    if (!token) {
+    if (isCodexCopyAuth) {
+      if (!existsSync(auth.from) || !lstatSync(auth.from).isFile()) {
+        process.stderr.write(`Error: Credentials file does not exist or is not a file: ${auth.from}\n`);
+        process.exitCode = 2;
+        return;
+      }
+      secrets = driver.extractAuthSecrets ? driver.extractAuthSecrets(auth) : [];
+    } else if (!token) {
       // Validate resumability even on hosts without the requested provider's key.
       const batchPath = join(outDir, "batch.json");
       assertSavedProvider(readBatchProvenance(batchPath), driver.id, batchPath);

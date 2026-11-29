@@ -612,13 +612,33 @@ test("Codex sandbox uses only eval keys and materializes AGENTS.md from the shar
       env: { ...env, ROCKY_EVAL_OPENAI_API_KEY: undefined },
     });
     assert.equal(unauthenticated.env.CODEX_API_KEY, undefined);
+    const copiedAuthSrc = join(owner, "auth.json");
+    writeFileSync(
+      copiedAuthSrc,
+      JSON.stringify({ tokens: { access_token: "fixture-access-token-1234", refresh_token: "fixture-refresh-token-5678" } }),
+      "utf8",
+    );
+    const copiedSandbox = await createSandbox({
+      ...options,
+      runId: "copy",
+      auth: { kind: "copy-credentials", from: copiedAuthSrc },
+    });
+    assert.equal(copiedSandbox.env.CODEX_API_KEY, undefined);
+    assert.equal(
+      readFileSync(join(copiedSandbox.configDir, "auth.json"), "utf8"),
+      readFileSync(copiedAuthSrc, "utf8"),
+    );
+    assert.deepEqual(
+      getEvalDriver("codex").extractAuthSecrets({ kind: "copy-credentials", from: copiedAuthSrc }).sort(),
+      ["fixture-access-token-1234", "fixture-refresh-token-5678"],
+    );
     await assert.rejects(
       createSandbox({
         ...options,
-        runId: "copy",
-        auth: { kind: "copy-credentials", from: join(owner, "auth.json") },
+        runId: "copy-missing",
+        auth: { kind: "copy-credentials", from: join(owner, "missing-auth.json") },
       }),
-      /Codex.*copy-credentials/,
+      /Credentials file does not exist/,
     );
 
     await materializeTask({ fixture: "smoke", history: null }, sandbox, "none");

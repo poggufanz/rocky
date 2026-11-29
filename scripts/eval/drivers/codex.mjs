@@ -1,3 +1,4 @@
+import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const CODEX_MODEL = "gpt-6.2-sol";
@@ -38,6 +39,30 @@ function decodeCommand(command) {
   return { name: isPowerShell ? "PowerShell" : "Bash", command: inner ?? command };
 }
 
+function collectAuthSecrets(value, out) {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectAuthSecrets(item, out);
+    return;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string" && entry.length >= 12 && /token|key|secret/i.test(key)) {
+      out.add(entry);
+    } else if (entry && typeof entry === "object") {
+      collectAuthSecrets(entry, out);
+    }
+  }
+}
+
+export function extractCodexAuthSecrets(authPath) {
+  if (typeof authPath !== "string" || authPath.length === 0) return [];
+  const raw = readFileSync(authPath, "utf8");
+  const parsed = JSON.parse(raw);
+  const secrets = new Set();
+  collectAuthSecrets(parsed, secrets);
+  return [...secrets];
+}
+
 /** @type {import("./index.mjs").EvalDriver} */
 export const codexDriver = Object.freeze({
   id: "codex",
@@ -53,7 +78,28 @@ export const codexDriver = Object.freeze({
     return { file: "codex", args: ["exec", ...codexFlags(taskDir, model, platform), "--", prompt] };
   },
 
-  setupSandbox({ env, sandboxEnv, auth, installRocky }) {
+  extractAuthSecrets(auth) {
+    if (auth?.kind === "copy-credentials") {
+      return extractCodexAuthSecrets(auth.from);
+    }
+    return [];
+  },
+
+  setupSandbox({ configDir, env, sandboxEnv, auth, platform, installRocky }) {
+    if (auth?.kind === "copy-credentials") {
+      if (typeof auth.from !== "string" || auth.from.length === 0) {
+        throw new Error("copy-credentials auth requires a 'from' file path");
+      }
+      if (!existsSync(auth.from) || !lstatSync(auth.from).isFile()) {
+        throw new Error(`Credentials file does not exist or is not a file: ${auth.from}`);
+      }
+      // Keep credentials out of the package install and MCP registration children.
+      installRocky();
+      const dest = join(configDir, "auth.json");
+      copyFileSync(auth.from, dest);
+      if (platform !== "win32") chmodSync(dest, 0o600);
+      return;
+    }
     if (auth !== undefined && auth.kind !== "token") {
       throw new Error(`Unsupported Codex auth kind: ${String(auth.kind)}`);
     }
