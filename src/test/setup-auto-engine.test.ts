@@ -556,6 +556,32 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
   assert.deepEqual(commands(), []);
 });
 
+test("Gemini keeps newly verified hook expectations when MCP fails on the same file", async (t) => {
+  const { root, home, ctx } = fixture(t);
+  const path = join(home, ".gemini", "settings.json");
+  mkdirSync(dirname(path));
+  const record: ConsentRecord = {
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+  };
+  assert.deepEqual((await applyAll(ctx, record)).map(({ kind, state }) => [kind, state]), [
+    ["agent-hooks", "written"], ["mcp", "written"],
+  ]);
+  const prior = readExpected(ctx.rockyHome).files.find((file) => file.path === path);
+  assert.ok(prior);
+
+  assert.equal(editJsoncPathAtomicSync(path, ["mcpServers"], []).status, "written");
+  ctx.paths.deskHookBin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
+  writeFileSync(ctx.paths.deskHookBin, "");
+  const snippet = JSON.stringify(deskHookCommandFor(ctx.paths.deskHookBin, "gemini-cli"));
+  const reports = await applyAll(ctx, record);
+  assert.deepEqual(reports.map(({ kind, path, state }) => [kind, path, state]), [
+    ["desk-hooks", path, "written"], ["mcp", path, "error"],
+  ]);
+  assert.match(reports[1].detail ?? "", /MCP container mcpServers is not an object/u);
+  assert.ok(readFileSync(path, "utf8").includes(snippet));
+  assert.deepEqual(readExpected(ctx.rockyHome).files, [{ path, snippets: [...prior.snippets, snippet] }]);
+});
+
 test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreign JSONC", async (t) => {
   const { root, home, ctx } = fixture(t);
   const dir = join(home, ".cursor");

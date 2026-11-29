@@ -106,10 +106,8 @@ function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined, expected: 
     if (record?.harness_off.includes(id) || (!enabled && record?.state !== "approved")) continue;
     const targets = readyMcpTargets(id, ctx.detect, locationsOf(record, id)).filter((target) => {
       if (enabled && !target.existingOnly) return true;
-      // Keep an already monitored registration in scope when its entry drifts.
-      const snippets = mcpSnippets(target, ctx.registration);
-      if (expected.files.some((file) => file.path === target.path
-        && snippets.every((snippet) => file.snippets.includes(snippet)))) return true;
+      // Monitoring follows the path even when the runtime command changes.
+      if (expected.files.some((file) => file.path === target.path)) return true;
       const { state } = inspectMcp(target, ctx.registration, expected.history[target.path] ?? []);
       return state === "ok" || state === "stale";
     });
@@ -212,8 +210,10 @@ function expectedFilesAfterWrite(
     if (present.length > 0) files.set(path, { path, snippets: present });
   }
   const failedPaths = new Set(reports.filter(({ state }) => state === "error").map(({ path }) => path));
-  for (const file of previous) {
-    if (failedPaths.has(file.path)) files.set(file.path, file);
+  for (const { path, snippets } of previous) {
+    if (!failedPaths.has(path)) continue;
+    const verified = files.get(path)?.snippets ?? [];
+    files.set(path, { path, snippets: [...new Set([...snippets, ...verified])] });
   }
   return [...files.values()];
 }
@@ -242,8 +242,8 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
       if (outcome.wroteKey !== undefined) {
         run.expected = withHistory(run.expected, target.path, outcome.wroteKey);
       }
-      // A legacy claude.json is only ever cleared, never kept; no bytes there are expected.
-      if (target.legacy !== true) {
+      // A failed registration must not interfere with verification of a successful hook in the same file.
+      if (target.legacy !== true && (outcome.report.state === "ok" || outcome.report.state === "written")) {
         candidates.push({ path: target.path, snippets: mcpSnippets(target, ctx.registration) });
       }
     }
