@@ -23,7 +23,18 @@ function fixture(t: TestContext) {
       cwd, env, input, encoding: "utf8", timeout: 15_000,
     });
   }
-  return { cwd, env, home, run };
+  function runPty(driver: string, child: string, ...args: string[]) {
+    const result = spawnSync("python3", ["-c", driver, process.execPath, entry, child, ...args], {
+      cwd, env, encoding: "utf8", timeout: 15_000,
+    });
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      t.skip("Python 3 is needed to allocate a POSIX PTY");
+      return undefined;
+    }
+    assert.ifError(result.error);
+    return result;
+  }
+  return { cwd, env, home, run, runPty };
 }
 
 function installDeskStub(cwd: string, home: string): void {
@@ -117,8 +128,9 @@ test("wrap relays SIGINT sent to its PID and sends one Stop event", { skip: wind
   const { cwd, env, home } = fixture(t);
   installDeskStub(cwd, home);
   const child = 'setTimeout(() => process.exit(91), 8_000); process.stdout.write("ready\\n");';
+  // A terminal test runner can share its controlling terminal even with redirected stdio.
   const wrapper = spawn(process.execPath, [entry, "wrap", "--", process.execPath, "-e", child], {
-    cwd, env, stdio: ["ignore", "pipe", "inherit"], timeout: 15_000, killSignal: "SIGKILL",
+    cwd, env, detached: true, stdio: ["ignore", "pipe", "inherit"], timeout: 15_000, killSignal: "SIGKILL",
   });
   const interruptAfterReady = async (): Promise<void> => {
     const [ready] = await once(wrapper.stdout, "data", { signal: AbortSignal.timeout(10_000) });
@@ -131,27 +143,33 @@ test("wrap relays SIGINT sent to its PID and sends one Stop event", { skip: wind
   assert.deepEqual(events.map(({ payload }) => payload.hook_event_name), ["SessionStart", "Stop"]);
 });
 
-test("one Ctrl-C in a foreground PTY delivers one SIGINT to the wrapped child", { skip: windows }, (t) => {
-  const { cwd, env } = fixture(t);
-  const child = `
-    if (!process.stdin.isTTY) process.exit(91);
-    let interrupts = 0;
-    process.on("SIGINT", () => {
-      interrupts++;
-      process.stdout.write("interrupt\\n");
-    });
-    process.once("SIGTERM", () => {
-      process.stdout.write("SIGINT count: " + interrupts + "\\nfinished\\n", () => process.exit(0));
-    });
-    setTimeout(() => process.exit(92), 10_000);
-    process.stdout.write("ready\\n");
-  `;
-  const driver = String.raw`
+for (const stdin of ["terminal", "null"]) {
+  const stdinLabel = stdin === "terminal" ? "terminal stdin" : "stdin redirected from /dev/null";
+  test(`one Ctrl-C in a foreground PTY delivers one SIGINT with ${stdinLabel}`, { skip: windows }, (t) => {
+    const { runPty } = fixture(t);
+    const child = `
+      if (Boolean(process.stdin.isTTY) !== ${stdin === "terminal"}) process.exit(91);
+      let interrupts = 0;
+      process.on("SIGINT", () => {
+        interrupts++;
+        process.stdout.write("interrupt\\n");
+      });
+      process.once("SIGTERM", () => {
+        process.stdout.write("SIGINT count: " + interrupts + "\\nfinished\\n", () => process.exit(0));
+      });
+      setTimeout(() => process.exit(92), 10_000);
+      process.stdout.write("ready\\n");
+    `;
+    const driver = String.raw`
 import os, pty, select, signal, sys, time
 
-node, entry, child = sys.argv[1:]
+node, entry, child, stdin = sys.argv[1:]
 wrapper, terminal = pty.fork()
 if wrapper == 0:
+    assert os.tcgetpgrp(0) == os.getpgrp()
+    if stdin == "null":
+        with open(os.devnull, "rb") as devnull:
+            os.dup2(devnull.fileno(), 0)
     os.execv(node, [node, entry, "wrap", "--", node, "-e", child])
 
 def read_until(marker):
@@ -186,17 +204,49 @@ finally:
             pass
         os.waitpid(wrapper, 0)
     os.close(terminal)
-  `;
-  const result = spawnSync("python3", ["-c", driver, process.execPath, entry, child], {
-    cwd, env, encoding: "utf8", timeout: 15_000,
+    `;
+    const result = runPty(driver, child, stdin);
+    if (result === undefined) return;
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "SIGINT count: 1\nfinished\n");
   });
-  if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
-    t.skip("Python 3 is needed to allocate a POSIX PTY");
-    return;
-  }
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "SIGINT count: 1\nfinished\n");
+}
+
+test("wrap relays direct SIGINT with PTY stdin in a session without a controlling terminal", { skip: windows }, (t) => {
+  const { cwd, home, runPty } = fixture(t);
+  installDeskStub(cwd, home);
+  const child = `
+    if (!process.stdin.isTTY) process.exit(91);
+    setTimeout(() => process.exit(92), 5_000);
+    process.stdout.write("ready\\n");
+  `;
+  const driver = String.raw`
+import os, pty, select, signal, subprocess, sys
+
+node, entry, child = sys.argv[1:]
+master, slave = pty.openpty()
+wrapper = subprocess.Popen([node, entry, "wrap", "--", node, "-e", child],
+    stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+os.close(slave)
+try:
+    assert select.select([wrapper.stdout], [], [], 8)[0], "Wrapped child did not become ready"
+    assert wrapper.stdout.readline() == b"ready\n", "Wrapped child requires PTY stdin"
+    wrapper.send_signal(signal.SIGINT)
+    output, error = wrapper.communicate(timeout=8)
+    sys.stdout.buffer.write(output)
+    sys.stderr.buffer.write(error)
+    sys.exit(wrapper.returncode)
+finally:
+    if wrapper.poll() is None:
+        os.killpg(wrapper.pid, signal.SIGKILL)
+        wrapper.wait()
+    os.close(master)
+  `;
+  const result = runPty(driver, child);
+  if (result === undefined) return;
+  assert.equal(result.status, 130, result.stderr);
+  const events = readFileSync(join(cwd, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(events.map(({ payload }) => payload.hook_event_name), ["SessionStart", "Stop"]);
 });
 
 for (const [harness, vendor] of [["custom-agent", "generic"], ["codex", "codex"]]) {

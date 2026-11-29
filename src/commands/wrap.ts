@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { AGENT_SESSION_ENV, WRAPPED_AGENT_ENV } from "../core/agent-session.js";
 import { signalExit } from "../core/exec.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -10,6 +11,38 @@ import { CliUsageError } from "./cli-args.js";
 
 const USAGE = "rocky wrap [--harness <name>] -- <cmd> [args...]";
 const DESK_HOOK_TIMEOUT_MS = 2_000;
+
+function isForegroundControllingTty(): boolean {
+  let group: string | undefined;
+  let foregroundGroup: string | undefined;
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync("/proc/self/stat", "utf8");
+      // The parenthesized command name can itself contain spaces and parentheses.
+      const commandEnd = stat.lastIndexOf(")");
+      if (commandEnd !== -1) {
+        const fields = stat.slice(commandEnd + 1).trim().split(/\s+/u);
+        group = fields[2];
+        foregroundGroup = fields[5];
+      }
+    } catch {
+      // procfs can be unavailable in a restricted environment.
+    }
+  }
+  if (group === undefined || foregroundGroup === undefined) {
+    const ps = spawnSync("/bin/ps", ["-o", "pgid=", "-o", "tpgid=", "-p", String(process.pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 500,
+      maxBuffer: 1024,
+    });
+    if (ps.status === 0) [group, foregroundGroup] = ps.stdout.trim().split(/\s+/u);
+  }
+  const pgrp = Number(group);
+  const tpgid = Number(foregroundGroup);
+  if (!Number.isInteger(pgrp) || !Number.isInteger(tpgid)) return process.stdin.isTTY === true;
+  return tpgid > 0 && tpgid === pgrp;
+}
 
 function parseWrapArgs(argv: readonly string[]) {
   const [first, name] = argv;
@@ -56,7 +89,7 @@ export async function wrap(argv: readonly string[]): Promise<number> {
   let child: ReturnType<typeof spawn> | undefined;
   // The foreground process group already receives Ctrl-C. Windows delivers its own console event.
   const onInterrupt = (): void => {
-    if (platform !== "win32" && !process.stdin.isTTY) child?.kill("SIGINT");
+    if (platform !== "win32" && !isForegroundControllingTty()) child?.kill("SIGINT");
   };
   const onTerminate = (): void => { child?.kill("SIGTERM"); };
   process.on("SIGINT", onInterrupt);
