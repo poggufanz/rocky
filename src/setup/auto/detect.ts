@@ -1,5 +1,6 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, posix, win32 } from "node:path";
+import * as hostPath from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
 import { resolveCodexHome } from "../harness-codex.js";
@@ -16,6 +17,8 @@ export interface DetectEnv {
   appData?: string;
   fileExists(path: string): boolean;
   isFile(path: string): boolean;
+  /** An injected resolver must return the same path for aliases of an existing directory. */
+  realPath?(path: string): string | undefined;
 }
 
 export interface DetectedHarness {
@@ -104,7 +107,6 @@ const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
 
 const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
-  codex: CODEX_DIRECTORY_MARKERS,
   "copilot-cli": ["config.json"],
 };
 
@@ -118,6 +120,42 @@ function orcaCodexRuntimeHome(d: DetectEnv): string {
 export function knownCodexRuntimeHomes(d: DetectEnv): string[] {
   const candidate = orcaCodexRuntimeHome(d);
   return d.fileExists(candidate) && validateConfigLocation("codex", candidate, d).ok ? [candidate] : [];
+}
+
+function directoryIdentity(path: string, d: DetectEnv): string | undefined {
+  try {
+    if (d.realPath !== undefined) return d.realPath(path);
+    const { dev, ino } = statSync(path, { bigint: true });
+    // A resolved spelling alone may differ for aliases on a case-insensitive volume.
+    return dev !== 0n && ino !== 0n ? `inode:${dev}:${ino}` : realpathSync.native(path);
+  } catch {
+    return undefined;
+  }
+}
+
+export function inspectCodexHome(
+  value: string,
+  d: DetectEnv,
+): { ok: true; identity: string } | { ok: false; reason: LocationRefusal } {
+  if (!isCanonicalAbsoluteDirectory(value, hostPath)) return { ok: false, reason: "not-canonical" };
+  const identity = directoryIdentity(value, d);
+  if (identity === undefined) return { ok: false, reason: "missing" };
+  const homeIdentity = directoryIdentity(d.home, d);
+  let insideHome = false;
+  try {
+    for (let path = value; ; path = dirname(path)) {
+      const entry = lstatSync(path);
+      if (entry.isSymbolicLink()) return { ok: false, reason: "symlink" };
+      if (!entry.isDirectory()) return { ok: false, reason: "no-harness-file" };
+      if (path !== value && !insideHome && homeIdentity !== undefined) {
+        insideHome = directoryIdentity(path, d) === homeIdentity;
+      }
+      if (dirname(path) === path) break;
+    }
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  return insideHome && identity !== homeIdentity ? { ok: true, identity } : { ok: false, reason: "outside-home" };
 }
 
 function realpath(value: string): string | undefined {
@@ -162,6 +200,20 @@ export function validateConfigLocation(
   value: string,
   d: DetectEnv,
 ): { ok: true; location: string } | { ok: false; reason: LocationRefusal } {
+  if (harness === "codex") {
+    const checked = inspectCodexHome(value, d);
+    if (!checked.ok) return checked;
+    const orcaHome = inspectCodexHome(orcaCodexRuntimeHome(d), d);
+    const isOrca = orcaHome.ok && orcaHome.identity === checked.identity;
+    // Codex can create hooks.json in an ordinary default home. Orca needs a marker first.
+    if (!isOrca && value === resolveCodexHome(resolverInput(d))) return { ok: true, location: value };
+    const hasMarker = CODEX_DIRECTORY_MARKERS.some((marker) => {
+      const path = join(value, marker);
+      return isOrca ? d.isFile(path) : d.fileExists(path);
+    });
+    return hasMarker ? { ok: true, location: value } : { ok: false, reason: "no-harness-file" };
+  }
+
   const api = d.platform === "win32" ? win32 : posix;
   const markers = DIRECTORY_MARKERS[harness];
   const canonical = markers === undefined
@@ -178,24 +230,6 @@ export function validateConfigLocation(
     return { ok: false, reason: "outside-home" };
   }
 
-  if (harness === "codex") {
-    const orcaHome = orcaCodexRuntimeHome(d);
-    // The managed home needs a marker even when CODEX_HOME points to it.
-    if (api.isAbsolute(orcaHome) && api.relative(orcaHome, value) === "") {
-      return CODEX_DIRECTORY_MARKERS.some((marker) => d.isFile(api.join(value, marker)))
-        ? { ok: true, location: value }
-        : { ok: false, reason: "no-harness-file" };
-    }
-  }
-
-  // Codex can use hooks.json as its first config file in an existing default home.
-  if (harness === "codex" && value === resolveCodexHome(resolverInput(d))) {
-    try {
-      if (lstatSync(value, { throwIfNoEntry: false })?.isDirectory()) return { ok: true, location: value };
-    } catch {
-      return { ok: false, reason: "missing" };
-    }
-  }
   if (markers !== undefined && !markers.some((marker) => d.fileExists(api.join(value, marker)))) {
     return { ok: false, reason: "no-harness-file" };
   }

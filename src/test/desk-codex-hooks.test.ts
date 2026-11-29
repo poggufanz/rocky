@@ -391,6 +391,49 @@ test("auto apply keeps distinct Codex targets whose paths differ by a zero-width
   assert.deepEqual(expected.managed_codex_homes, [otherHome, orcaHome]);
 });
 
+test("case-insensitive macOS requires an Orca marker and plans one target for case aliases", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  ctx.detect.platform = "darwin";
+  const orcaHome = orcaRuntimeHome(ctx);
+  const alias = join(dirname(orcaHome), "HOME");
+  const hooksPath = join(alias, "hooks.json");
+  ctx.detect.env.CODEX_HOME = alias;
+  Object.assign(ctx.detect, { realPath: (path: string) => realpathSync.native(path === alias ? orcaHome : path) });
+  mkdirSync(orcaHome, { recursive: true });
+  if (!existsSync(alias)) mkdirSync(alias);
+
+  const empty = await auto("apply");
+  assert.deepEqual(readdirSync(alias), []);
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+  assert.equal(codexDeskReport(empty, hooksPath)?.detail, "no-harness-file");
+
+  for (const home of [orcaHome, alias]) writeFileSync(join(home, "config.toml"), '# Orca profile\n');
+  const plan = await auto("plan");
+  assert.deepEqual(plan.targets.filter(({ kind }) => kind === "desk-hooks").map(({ path, state }) => [path, state]), [
+    [hooksPath, "missing"],
+  ]);
+  assert.equal(codexDeskReport(await auto("apply"), hooksPath)?.state, "written");
+  assert.deepEqual(readExpected(ctx.rockyHome).files.map(({ path }) => path), [hooksPath]);
+});
+
+test("case-sensitive Windows plans distinct Codex profiles whose directory names differ only by case", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  ctx.detect.platform = "win32";
+  const orcaHome = orcaRuntimeHome(ctx);
+  const otherHome = join(dirname(orcaHome), "HOME");
+  ctx.detect.env.CODEX_HOME = otherHome;
+  Object.assign(ctx.detect, { realPath: (path: string) => path === otherHome ? otherHome : realpathSync.native(path) });
+  mkdirSync(orcaHome, { recursive: true });
+  if (!existsSync(otherHome)) mkdirSync(otherHome);
+  for (const home of [orcaHome, otherHome]) writeFileSync(join(home, "config.toml"), '# Codex profile\n');
+
+  const plan = await auto("plan");
+  assert.deepEqual(plan.targets.filter(({ kind }) => kind === "desk-hooks").map(({ path, state }) => [path, state]), [
+    [join(otherHome, "hooks.json"), "missing"],
+    [join(orcaHome, "hooks.json"), "missing"],
+  ]);
+});
+
 test("auto setup ignores a symlinked Orca Codex home", async (t) => {
   const { ctx, home, auto } = autoFixture(t);
   const orcaHome = orcaRuntimeHome(ctx);

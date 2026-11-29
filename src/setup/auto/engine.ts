@@ -5,7 +5,7 @@
  * expected bytes were found after the write is reported as healthy.
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, type Stats } from "node:fs";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, dirname, join, normalize } from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
 import { defaultAgentHooksTarget, hasOwnedGateGroup } from "../agent-hooks.js";
 import type { McpRegistration } from "../clients.js";
@@ -28,7 +28,7 @@ import {
   readVerifiedCodexHookBytes,
   removeCodexHooks,
 } from "./codex-hooks.js";
-import { detectHarnesses, knownCodexRuntimeHomes, validateConfigLocation, type DetectEnv } from "./detect.js";
+import { detectHarnesses, inspectCodexHome, knownCodexRuntimeHomes, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
   applyMcp,
   inspectMcp,
@@ -186,8 +186,9 @@ function claudeSettingsTargets(ctx: AutoContext, locations: readonly string[]): 
 
 type CodexTarget = CodexHooksTarget & { refusal?: string };
 
-function codexPathKey(path: string, platform: NodeJS.Platform): string {
-  return platform === "win32" ? win32.normalize(path).toLowerCase() : posix.normalize(path);
+function codexHomeKey(home: string, d: DetectEnv): string {
+  const checked = inspectCodexHome(home, d);
+  return checked.ok ? `directory:${checked.identity}` : `path:${normalize(home)}`;
 }
 
 function codexHooksTargets(
@@ -197,7 +198,8 @@ function codexHooksTargets(
 ): CodexTarget[] {
   const targets = new Map<string, CodexTarget | undefined>();
   function add(target: CodexTarget, skip = false): void {
-    const key = codexPathKey(target.hooksPath, d.platform);
+    // The directory identifies its fixed hooks.json leaf even before that file exists.
+    const key = codexHomeKey(target.codexHome, d);
     if (!targets.has(key)) targets.set(key, skip ? undefined : target);
   }
 
@@ -241,7 +243,7 @@ function managedCodexHomes(expected: ExpectedRecord, d: DetectEnv): Map<string, 
     // Older installs only recorded their hook files in the drift check.
     ...expected.files.filter(isCodexDeskExpectation).map((file) => dirname(file.path)),
   ];
-  return new Map(homes.map((home) => [codexPathKey(home, d.platform), home]));
+  return new Map(homes.map((home) => [codexHomeKey(home, d), home]));
 }
 
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
@@ -405,7 +407,7 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
         const hookReports = await applyCodexHooks(target.hooksPath, target.configTomlPath, ctx.paths);
         reports.push(...hookReports);
         if (hookReports.some((report) => report.state === "ok" || report.state === "written")) {
-          const key = codexPathKey(target.codexHome, ctx.detect.platform);
+          const key = codexHomeKey(target.codexHome, ctx.detect);
           if (!managedHomes.has(key)) {
             managedHomes.set(key, target.codexHome);
             // Keep ownership even if a later target or the final verification fails.
@@ -524,7 +526,7 @@ async function removeCodexTargets(
   const reports: AutoTargetReport[] = [];
   const locations = [...locationsOf(record, "codex"), ...managedHomes.values()];
   for (const target of codexHooksTargets(ctx.detect, locations, { includeMissingDefault: true })) {
-    const key = codexPathKey(target.codexHome, ctx.detect.platform);
+    const key = codexHomeKey(target.codexHome, ctx.detect);
     const refusal = codexHooksRefusal(target, ctx.detect);
     if (refusal !== undefined) {
       // Validation also reports unreadable locations as missing. Only ENOENT
