@@ -1,5 +1,7 @@
 //! Pure navigation, reconnect refresh, and inbox routing helpers for change card views.
 
+use std::ops::Range;
+
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::translate::QuoteLang;
 
@@ -36,6 +38,7 @@ impl CardAction {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WorkspaceKeyAction {
     Card(CardAction),
+    FocusActivity(usize),
     CloseHarness,
     LeaveSearch,
     ToggleTheme,
@@ -49,6 +52,7 @@ pub(crate) struct WorkspaceKeyState<'a> {
     pub selected: Option<&'a ActivityId>,
     pub detail: Option<&'a DetailModel>,
     pub search_focused: bool,
+    pub enter_opens_diff: bool,
     pub harness_open: bool,
 }
 
@@ -58,7 +62,7 @@ pub(crate) fn map_workspace_key(
     held: bool,
     state: WorkspaceKeyState<'_>,
 ) -> Option<WorkspaceKeyAction> {
-    use WorkspaceKeyAction::{Card, CloseHarness, LeaveSearch, ToggleTheme};
+    use WorkspaceKeyAction::{Card, CloseHarness, FocusActivity, LeaveSearch, ToggleTheme};
 
     if modified {
         return None;
@@ -73,6 +77,7 @@ pub(crate) fn map_workspace_key(
         },
         _ if state.search_focused => return None,
         "t" if !held => ToggleTheme,
+        "enter" if !state.enter_opens_diff => return None,
         "enter" | "d" if state.view == View::CardDetail && !held => {
             let DetailState::Ready(detail) = state.detail?.state() else {
                 return None;
@@ -87,14 +92,29 @@ pub(crate) fn map_workspace_key(
                 .selected
                 .and_then(|id| rows.iter().position(|row| row == id));
             let next = match current {
-                None => rows.first(),
-                Some(i) if matches!(key, "j" | "down") => rows.get(i + 1),
-                Some(i) => rows.get(i.checked_sub(1)?),
-            }?;
-            Card(CardAction::open_activity(next))
+                None => 0,
+                Some(i) if matches!(key, "j" | "down") => i + 1,
+                Some(i) => i.checked_sub(1)?,
+            };
+            rows.get(next)?;
+            FocusActivity(next)
         }
         _ => return None,
     })
+}
+
+/// Reveal the row with the smallest scroll change, using its unscrolled bounds.
+pub(crate) fn reveal_row_offset(
+    row: Range<f32>,
+    viewport: Range<f32>,
+    offset: f32,
+    max_offset: f32,
+) -> f32 {
+    let align_top = viewport.start - row.start;
+    let align_bottom = viewport.end - row.end;
+    offset
+        .clamp(align_top.min(align_bottom), align_top.max(align_bottom))
+        .clamp(-max_offset, 0.0)
 }
 
 /// Pure result of handling one keydown on the card search box.

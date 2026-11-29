@@ -1,7 +1,16 @@
 //! Search and grouped Activity cards.
 
+use std::{cell::RefCell, rc::Rc};
+
+use gpui::prelude::*;
+use gpui::{
+    Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
+    SharedString, Stateful, Window, div, point, px, rgb,
+};
+
 use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
 pub use crate::cards_nav::CardAction;
+use crate::cards_nav::reveal_row_offset;
 use crate::clock::relative_time;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::GraceState;
@@ -14,11 +23,6 @@ use crate::ui::sidebar::{
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{mono_font, tooltip_view};
-use gpui::prelude::*;
-use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful, Window, div, px,
-    rgb,
-};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -37,14 +41,53 @@ pub(crate) struct Activity<'a> {
     pub now_ms: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct ActivityNavigation {
+    pub rows: Vec<ActivityId>,
+    focus: Vec<FocusHandle>,
+    bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+}
+
+impl ActivityNavigation {
+    pub(crate) fn selected_has_focus(&self, selected: &ActivityId, window: &Window) -> bool {
+        self.rows
+            .iter()
+            .zip(&self.focus)
+            .any(|(id, focus)| id == selected && focus.is_focused(window))
+    }
+
+    pub(crate) fn focus_and_reveal(
+        &self,
+        index: usize,
+        scroll: &ScrollHandle,
+        window: &mut Window,
+    ) {
+        self.focus[index].focus(window);
+        let bounds = self.bounds.borrow();
+        let Some(row) = &bounds[index] else {
+            return;
+        };
+        let viewport = scroll.bounds();
+        let offset = scroll.offset();
+        let y = reveal_row_offset(
+            f32::from(row.top())..f32::from(row.bottom()),
+            f32::from(viewport.top())..f32::from(viewport.bottom()),
+            f32::from(offset.y),
+            f32::from(scroll.max_offset().height),
+        );
+        scroll.set_offset(point(offset.x, px(y)));
+    }
+}
+
 pub(crate) fn cards_section<T: 'static>(
     theme: &'static ThemePalette,
     data: Activity<'_>,
+    window: &mut Window,
     cx: &mut Context<T>,
     on_card: OnCardAction<T>,
     on_search: OnSearchKey<T>,
     on_workspace: OnWorkspaceAction<T>,
-) -> Div {
+) -> (Div, ActivityNavigation) {
     let lang = data.lang;
     let mut section = div().flex().flex_col().gap(px(16.0)).child(
         div()
@@ -78,11 +121,25 @@ pub(crate) fn cards_section<T: 'static>(
             ))),
     );
 
-    let mut empty = true;
+    let mut navigation = ActivityNavigation::default();
     for (group, rows) in data.groups.visible(data.filter) {
-        empty = false;
         let color = group_color(theme, group);
+        let first_row = navigation.rows.len();
+        let row_bounds = Rc::clone(&navigation.bounds);
         let mut group_rows = div()
+            .on_children_prepainted(move |children, window, _| {
+                let offset = window.element_offset();
+                // The group heading is the first child. Store the card bounds before scrolling.
+                for (slot, mut bounds) in row_bounds
+                    .borrow_mut()
+                    .iter_mut()
+                    .skip(first_row)
+                    .zip(children.into_iter().skip(1))
+                {
+                    bounds.origin -= offset;
+                    *slot = Some(bounds);
+                }
+            })
             .id(SharedString::from(format!("activity-group:{group:?}")))
             .flex()
             .flex_col()
@@ -102,12 +159,24 @@ pub(crate) fn cards_section<T: 'static>(
                     .child(count_badge(theme, color, rows.len())),
             );
         for row in rows {
-            group_rows = group_rows.child(activity_card(theme, &data, row, cx, on_card));
+            let row_id = format!("{:?}", row.id);
+            let key = SharedString::from(format!("activity-focus:{row_id}"));
+            let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true));
+            let focus = focus.read(cx).clone();
+            group_rows = group_rows.child(activity_card(
+                theme, &data, row, &row_id, &focus, cx, on_card,
+            ));
+            navigation.rows.push(row.id.clone());
+            navigation.focus.push(focus);
         }
         section = section.child(group_rows);
     }
 
-    if empty {
+    navigation
+        .bounds
+        .borrow_mut()
+        .resize(navigation.rows.len(), None);
+    if navigation.rows.is_empty() {
         let copy = if !data.loading
             && (!data.search.text.is_empty() || data.filter != StatusFilter::All)
         {
@@ -148,7 +217,7 @@ pub(crate) fn cards_section<T: 'static>(
             cx.listener(move |this, _, window, cx| on_card(this, CardAction::LoadMore, window, cx)),
         )));
     }
-    section
+    (section, navigation)
 }
 
 fn search_box<T: 'static>(
@@ -235,17 +304,18 @@ fn activity_card<T: 'static>(
     theme: &'static ThemePalette,
     data: &Activity<'_>,
     row: &ActivityRow,
+    row_id: &str,
+    focus: &FocusHandle,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> Stateful<Div> {
-    let row_id = format!("{:?}", row.id);
     let selected = data.selected == Some(&row.id);
     let lang = data.lang;
     let summary = &row.summary;
     let action = CardAction::open_activity(&row.id);
     let mut card = div()
         .id(SharedString::from(format!("activity:{row_id}")))
-        .tab_index(0)
+        .track_focus(focus)
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -315,7 +385,7 @@ fn activity_card<T: 'static>(
             ),
     );
     for (i, chip) in row.files.iter().enumerate() {
-        tags = tags.child(file_chip(theme, &row_id, i, chip));
+        tags = tags.child(file_chip(theme, row_id, i, chip));
     }
     if row.files_more > 0 {
         tags = tags.child(

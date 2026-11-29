@@ -13,7 +13,7 @@ use crate::card_detail_model::DetailState;
 use crate::cards_model::{
     ActivityGroups, ActivityId, InspectorPlacement, harness_for, workspace_project,
 };
-use crate::cards_nav::{WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
+use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::{remember_flow_project, workspace_projects};
 use crate::i18n::{Msg, tr};
@@ -22,7 +22,7 @@ use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
-use crate::ui::cards_view::{Activity, cards_section};
+use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
 use crate::ui::consent::consent_screen;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{INSPECTOR_WIDTH, Selection, inspector, inspector_column, live_body};
@@ -59,7 +59,7 @@ impl Render for DeskView {
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let card_overlay = placement == InspectorPlacement::Overlay
             && matches!(view, View::CardDetail | View::BlockDiff);
-        let (body, activity_rows) = match view {
+        let (body, activity) = match view {
             View::Consent => (
                 consent_screen(
                     theme,
@@ -89,7 +89,7 @@ impl Render for DeskView {
                 .into_any_element(),
                 None,
             ),
-            _ => self.workspace(width, placement, now, cx),
+            _ => self.workspace(width, placement, now, window, cx),
         };
         let page = div()
             .id("desk-page")
@@ -115,7 +115,7 @@ impl Render for DeskView {
             .bg(rgb(theme.bg_canvas))
             .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                this.on_root_key(ev, activity_rows.as_deref(), window, cx);
+                this.on_root_key(ev, activity.as_ref(), window, cx);
             }))
             .child(title_bar(theme, !workspace, window))
             // A focusable ancestor would claim mouse-down from the Windows caption area.
@@ -134,7 +134,7 @@ impl DeskView {
     fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
-        activity_rows: Option<&[ActivityId]>,
+        activity: Option<&ActivityNavigation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -151,21 +151,35 @@ impl DeskView {
         }
 
         let slash = ev.keystroke.key_char.as_deref() == Some("/");
+        let selected = self.selected_activity();
         let action = map_workspace_key(
             if slash { "/" } else { key },
             m.control || m.alt || m.platform || m.function || (m.shift && !slash),
             ev.is_held,
             WorkspaceKeyState {
                 view: self.ctl.view,
-                activity_rows,
-                selected: self.selected_activity().as_ref(),
+                activity_rows: activity.map(|activity| activity.rows.as_slice()),
+                selected: selected.as_ref(),
                 detail: self.card_detail.as_ref(),
                 search_focused: self.search_focus.is_focused(window),
+                enter_opens_diff: key == "enter"
+                    && (self.root_focus.is_focused(window)
+                        || activity
+                            .zip(selected.as_ref())
+                            .is_some_and(|(activity, selected)| {
+                                activity.selected_has_focus(selected, window)
+                            })),
                 harness_open: self.harness_modal != HarnessModal::Closed,
             },
         );
         match action {
             Some(WorkspaceKeyAction::Card(action)) => self.on_card_action(action, window, cx),
+            Some(WorkspaceKeyAction::FocusActivity(row)) => {
+                if let Some(activity) = activity {
+                    activity.focus_and_reveal(row, &self.activity_scroll, window);
+                    self.on_card_action(CardAction::open_activity(&activity.rows[row]), window, cx);
+                }
+            }
             Some(WorkspaceKeyAction::CloseHarness) => {
                 self.show_harness_modal(HarnessModal::Closed, window, cx);
             }
@@ -191,8 +205,9 @@ impl DeskView {
         width: f32,
         placement: InspectorPlacement,
         now: u64,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, Option<Vec<ActivityId>>) {
+    ) -> (AnyElement, Option<ActivityNavigation>) {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
@@ -230,12 +245,6 @@ impl DeskView {
             &self.linger,
             now,
         ));
-        let activity_rows = (tab == Tab::Agents).then(|| {
-            groups
-                .visible(self.activity_filter)
-                .flat_map(|(_, rows)| rows.iter().map(|row| row.id.clone()))
-                .collect()
-        });
         let selected = self.selected_activity();
         let warnings = self.ctl.model.warnings(&clock::local_hhmm);
         let connections = setup_status_summary(
@@ -248,6 +257,7 @@ impl DeskView {
             warnings.len(),
         );
 
+        let mut activity = None;
         let mut page = div().flex().flex_col().gap_3().w_full();
         if let Some(banner) = self.banner(cx) {
             page = page.child(banner);
@@ -276,7 +286,7 @@ impl DeskView {
                     })
                     .filter(|title| !title.is_empty())
                     .unwrap_or_else(|| Tab::Agents.label(lang));
-                page.child(cards_section(
+                let (section, navigation) = cards_section(
                     theme,
                     Activity {
                         lang,
@@ -291,11 +301,14 @@ impl DeskView {
                         has_more: list.has_more(),
                         now_ms: now,
                     },
+                    window,
                     cx,
                     Self::on_card_action,
                     Self::on_search_key,
                     Self::on_workspace_action,
-                ))
+                );
+                activity = Some(navigation);
+                page.child(section)
             }
         };
         let mut center = div()
@@ -348,7 +361,7 @@ impl DeskView {
                 .then(|| self.selected_inspector(theme, &groups, selected.as_ref(), now, cx));
             shell = shell.child(inspector_column(theme, lang, body));
         }
-        (shell.into_any_element(), activity_rows)
+        (shell.into_any_element(), activity)
     }
 
     fn settings_content(

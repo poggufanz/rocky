@@ -2,15 +2,16 @@ use super::tests::sample_card;
 use super::*;
 
 #[test]
-fn workspace_keys_move_one_visible_row_in_display_order() {
-    let project = ProjectId("project".into());
-    let key = AgentKey {
-        session_id: "session".into(),
-        agent_id: String::new(),
-    };
+fn workspace_keys_focus_one_visible_row_in_display_order() {
     let rows = [
         ActivityId::Card("running".into()),
-        ActivityId::Live(project.clone(), key.clone()),
+        ActivityId::Live(
+            ProjectId("project".into()),
+            AgentKey {
+                session_id: "session".into(),
+                agent_id: String::new(),
+            },
+        ),
         ActivityId::Card("done".into()),
     ];
     let select = |key, selected| {
@@ -25,13 +26,9 @@ fn workspace_keys_move_one_visible_row_in_display_order() {
             },
         )
     };
-    let first = Some(WorkspaceKeyAction::Card(CardAction::OpenDetail(
-        "running".into(),
-    )));
-    let middle = Some(WorkspaceKeyAction::Card(CardAction::OpenLive(project, key)));
-    let last = Some(WorkspaceKeyAction::Card(CardAction::OpenDetail(
-        "done".into(),
-    )));
+    let first = Some(WorkspaceKeyAction::FocusActivity(0));
+    let middle = Some(WorkspaceKeyAction::FocusActivity(1));
+    let last = Some(WorkspaceKeyAction::FocusActivity(2));
     assert_eq!(select("j", None), first);
     assert_eq!(select("j", Some(&rows[0])), middle);
     assert_eq!(select("down", Some(&rows[1])), last);
@@ -58,6 +55,23 @@ fn workspace_keys_move_one_visible_row_in_display_order() {
 }
 
 #[test]
+fn workspace_selection_reveals_clipped_rows_with_minimal_scroll() {
+    for (row, offset, max_offset, expected) in [
+        (280.0..340.0, -100.0, 500.0, -100.0), // already visible
+        (270.0..330.0, 0.0, 500.0, -30.0),     // clipped below
+        (370.0..430.0, -30.0, 500.0, -130.0),  // next row is offscreen
+        (220.0..280.0, -150.0, 500.0, -120.0), // clipped above
+        (110.0..150.0, -200.0, 500.0, -10.0),  // offscreen above
+        (250.0..700.0, -200.0, 500.0, -200.0), // tall row fills the viewport
+        (250.0..700.0, -100.0, 500.0, -150.0), // reveal a tall row's leading edge
+        (270.0..330.0, 0.0, 20.0, -20.0),      // content limit
+    ] {
+        let actual = reveal_row_offset(row.clone(), 100.0..300.0, offset, max_offset);
+        assert_eq!(actual, expected, "row {row:?} at offset {offset}");
+    }
+}
+
+#[test]
 fn workspace_keys_open_the_first_available_block_diff() {
     fn action(key: &str, detail: Option<&DetailModel>) -> Option<WorkspaceKeyAction> {
         map_workspace_key(
@@ -67,6 +81,7 @@ fn workspace_keys_open_the_first_available_block_diff() {
             WorkspaceKeyState {
                 view: View::CardDetail,
                 detail,
+                enter_opens_diff: true,
                 ..Default::default()
             },
         )
@@ -88,6 +103,31 @@ fn workspace_keys_open_the_first_available_block_diff() {
             Some(WorkspaceKeyAction::Card(CardAction::OpenDiff(7)))
         );
     }
+}
+
+#[test]
+fn workspace_enter_yields_to_the_focused_second_file() {
+    let (mut detail, _) = DetailModel::open("card".into(), 1, None);
+    let mut card = sample_card("card");
+    let mut second = card.blocks[0].clone();
+    second.seq = 8;
+    second.path = "src/second.rs".into();
+    card.blocks.push(second);
+    detail.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), UiLang::En);
+
+    let focused_control = WorkspaceKeyState {
+        view: View::CardDetail,
+        detail: Some(&detail),
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("enter", false, false, focused_control),
+        None
+    );
+    assert_eq!(
+        map_workspace_key("d", false, false, focused_control),
+        Some(WorkspaceKeyAction::Card(CardAction::OpenDiff(7)))
+    );
 }
 
 #[test]
