@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -57,10 +58,46 @@ function collectAuthSecrets(value, out) {
 export function extractCodexAuthSecrets(authPath) {
   if (typeof authPath !== "string" || authPath.length === 0) return [];
   const raw = readFileSync(authPath, "utf8");
-  const parsed = JSON.parse(raw);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Codex credentials file contains invalid JSON");
+  }
   const secrets = new Set();
   collectAuthSecrets(parsed, secrets);
   return [...secrets];
+}
+
+function protectWindowsAuthDirectory(source, configDir, env) {
+  const systemRoot = env.SystemRoot ?? process.env.SystemRoot ?? process.env.windir;
+  const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  // Auth files written by a provider refresh must inherit the same restrictions as the copy.
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $sourceAcl = [System.IO.File]::GetAccessControl($env:EVAL_AUTH_SOURCE, 'Access')
+    $acl = [System.IO.Directory]::GetAccessControl($env:EVAL_AUTH_DIRECTORY, 'Access')
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+      $acl.RemoveAccessRuleSpecific($rule)
+    }
+    foreach ($rule in $sourceAcl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $rule.IdentityReference, $rule.FileSystemRights, 'ContainerInherit,ObjectInherit', 'None', $rule.AccessControlType))
+    }
+    [System.IO.Directory]::SetAccessControl($env:EVAL_AUTH_DIRECTORY, $acl)
+  `;
+  const result = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+    env: { ...env, EVAL_AUTH_SOURCE: source, EVAL_AUTH_DIRECTORY: configDir },
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 10_000,
+  });
+  if (result.status !== 0) {
+    const detail = result.error?.message ?? result.stderr.trim();
+    throw new Error(`Could not restrict the Windows Codex credentials directory: ${detail}`);
+  }
 }
 
 /** @type {import("./index.mjs").EvalDriver} */
@@ -96,6 +133,7 @@ export const codexDriver = Object.freeze({
       // Keep credentials out of the package install and MCP registration children.
       installRocky();
       const dest = join(configDir, "auth.json");
+      if (platform === "win32") protectWindowsAuthDirectory(auth.from, configDir, sandboxEnv);
       copyFileSync(auth.from, dest);
       if (platform !== "win32") chmodSync(dest, 0o600);
       return;

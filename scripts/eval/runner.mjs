@@ -64,7 +64,9 @@ export const VALID_INVALIDS = new Set([
 export const RETRYABLE_INVALIDS = new Set(["api_error", "harness_crash"]);
 export const MAX_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
 export const COPY_CREDENTIALS_DISABLED_MESSAGE =
-  "copy-credentials is disabled for batches: token auth was captured working (see README harness facts)";
+  "copy-credentials is disabled for Claude Code batches: token auth was captured working (see README harness facts)";
+const COPY_CREDENTIALS_CONCURRENCY_MESSAGE =
+  "Codex --auth copy-credentials requires --concurrency 1 to avoid concurrent OAuth token refresh";
 
 const ROCKY_HOME_ALLOWED_FILES = ["memory.jsonl", "advisories.jsonl"];
 const KILL_GRACE_MS = 3_000;
@@ -72,6 +74,7 @@ const KILL_GRACE_MS = 3_000;
 const USAGE = [
   "Usage: node scripts/eval/runner.mjs --set <v1|v2|v3> --out <dir> --before <sha> --after <sha>",
   "         --auth token [--arms <none,before,after>] [--concurrency <n>] [--root <dir>] [--cache <dir>]",
+  "         Codex also supports --auth copy-credentials --from <auth.json> --concurrency 1",
   "         [--k <n>] [--seed <n>] [--only <id1,id2,...>] [--retry-invalid]",
   "",
   "Options:",
@@ -684,6 +687,9 @@ export function diffBatchProvenance(existing, current) {
   const currentSet = current.set === undefined ? "v1" : current.set;
   if (existingSet !== currentSet) {
     diffs.push("set");
+  }
+  if ((saved.auth ?? "token") !== (requested.auth ?? "token")) {
+    diffs.push("auth");
   }
   const scalarFields = [
     "beforeSha",
@@ -1901,7 +1907,7 @@ async function runWithConcurrency(items, concurrency, worker, shouldStop = () =>
  *   cacheDir: string,
  *   beforeRef: string,
  *   afterRef: string,
- *   auth: { kind: "token" },
+ *   auth: { kind: "token" } | { kind: "copy-credentials", from: string },
  *   provider?: import("./drivers/index.mjs").EvalProvider,
  *   secrets?: readonly string[],
  *   concurrency?: number,
@@ -1986,13 +1992,20 @@ export async function runBatch(options, overrides = {}) {
     log: overrides.log ?? ((line) => process.stderr.write(`${line}\n`)),
   };
 
-  if (options.auth?.kind === "copy-credentials") {
-    const err = new Error(COPY_CREDENTIALS_DISABLED_MESSAGE);
-    err.exitCode = 2;
-    throw err;
+  const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
+  const copyCredentials = options.auth?.kind === "copy-credentials";
+  let authError;
+  if (copyCredentials) {
+    if (driver.id !== "codex") authError = COPY_CREDENTIALS_DISABLED_MESSAGE;
+    else if (concurrency !== 1) authError = COPY_CREDENTIALS_CONCURRENCY_MESSAGE;
+    else if (typeof options.auth.from !== "string" || !options.auth.from) {
+      authError = "copy-credentials auth requires a 'from' file path";
+    }
+  } else if (options.auth?.kind !== "token") {
+    authError = "--auth must be 'token'";
   }
-  if (options.auth?.kind !== "token") {
-    const err = new Error("--auth must be 'token'");
+  if (authError) {
+    const err = new Error(authError);
     err.exitCode = 2;
     throw err;
   }
@@ -2002,10 +2015,10 @@ export async function runBatch(options, overrides = {}) {
   const secrets = normalizeSecrets([
     ...(Array.isArray(options.secrets) ? options.secrets : []),
     getEvalToken(driver),
+    ...(copyCredentials ? driver.extractAuthSecrets(options.auth) : []),
   ]);
   const redact = (value) => redactText(value, secrets);
 
-  const concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
   const k = options.k ?? DEFAULT_K;
   if (!Number.isInteger(k) || k < 1 || k > MAX_K) {
     const err = new RangeError(
@@ -2042,6 +2055,7 @@ export async function runBatch(options, overrides = {}) {
 
   const currentProvenance = {
     provider: driver.id,
+    auth: options.auth.kind,
     lanes: [...driver.lanes],
     flags: [...driver.defaultFlags],
     instructionsSha256,
@@ -2196,7 +2210,6 @@ export async function runBatch(options, overrides = {}) {
       afterRef: options.afterRef,
       concurrency,
       scheduledRuns: planned.length,
-      auth: options.auth.kind,
       ownerBaseline: baseline,
     };
     const publishedTokenLeaks = findPublishedTokenLeakRuns(runsDir, planned, deps.lstatSync);
@@ -2983,7 +2996,7 @@ async function main() {
       usageError("--from <path-to-auth.json> is required with --provider codex --auth copy-credentials");
     }
     if (opts.concurrency !== 1) {
-      usageError("Codex --auth copy-credentials requires --concurrency 1 to avoid concurrent OAuth token refresh");
+      usageError(COPY_CREDENTIALS_CONCURRENCY_MESSAGE);
     }
   }
 

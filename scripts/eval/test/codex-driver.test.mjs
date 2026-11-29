@@ -340,7 +340,12 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
       assert.deepEqual(args.slice(0, 4), ["exec", "--json", "-C", process.cwd()]);
       assert.ok(fs.existsSync("AGENTS.md"));
       assert.equal(process.env.CODEX_HOME, path.join(process.env.HOME, ".codex"));
-      assert.ok(process.env.CODEX_API_KEY);
+      const authPath = path.join(process.env.CODEX_HOME, "auth.json");
+      const token = fs.existsSync(authPath)
+        ? JSON.parse(fs.readFileSync(authPath, "utf8")).tokens.access_token
+        : process.env.CODEX_API_KEY;
+      assert.equal(token, "offline-fixture-secret");
+      if (fs.existsSync(authPath)) assert.equal(process.env.CODEX_API_KEY, undefined);
       const arm = path.basename(path.dirname(process.env.ROCKY_HOME)).split("-")[1];
       const config = path.join(process.env.CODEX_HOME, "config.toml");
       if (arm === "none") {
@@ -356,7 +361,6 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
         process[process.env.EVAL_CAPTURE_LEAK].write(process.env.CODEX_API_KEY);
       }
       if (process.env.EVAL_LEAK === "1") {
-        const token = process.env.CODEX_API_KEY;
         process.stderr.write(token.slice(0, 8));
         setTimeout(() => process.stderr.write(token.slice(8) + "\\n"), 75);
       }
@@ -392,19 +396,27 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
     NPM_CONFIG_OFFLINE: "true",
   });
   const cache = cacheFixtureRocky(root, env);
-  for (const leak of [false, true]) {
-    const out = join(root, leak ? "leaky" : "clean");
-    const arms = leak ? ["none"] : ["none", "before", "after"];
+  const authPath = join(ownerConfig, "auth.json");
+  const authJson = JSON.stringify({ tokens: { access_token: token } });
+  writeFileSync(authPath, authJson);
+  for (const { name, leak, auth, arms } of [
+    { name: "clean", leak: false, auth: ["token"], arms: ["none", "before", "after"] },
+    { name: "leaky", leak: true, auth: ["token"], arms: ["none"] },
+    { name: "copy-clean", leak: false, auth: ["copy-credentials", "--from", authPath], arms: ["none"] },
+    { name: "copy-leaky", leak: true, auth: ["copy-credentials", "--from", authPath], arms: ["none"] },
+  ]) {
+    const out = join(root, name);
     const runnerArgs = [
       fileURLToPath(new URL("../runner.mjs", import.meta.url)),
       "--provider", "codex", "--set", "v1", "--only", "SMOKE", "--arms", arms.join(","),
       "--k", "1", "--concurrency", "1", "--out", out, "--root", join(root, "sbx"),
-      "--before", "HEAD", "--after", "HEAD", "--cache", cache, "--auth", "token",
+      "--before", "HEAD", "--after", "HEAD", "--cache", cache, "--auth", ...auth,
     ];
     const result = spawnSync(process.execPath, runnerArgs, {
       encoding: "utf8",
       env: {
         ...env,
+        ROCKY_EVAL_CODEX_API_KEY: auth[0] === "token" ? token : undefined,
         EVAL_LEAK: leak ? "1" : "0",
       },
     });
@@ -468,6 +480,7 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
     assert.equal(existsSync(leakOut), false);
   }
   assert.equal(readFileSync(codexOwnerFile, "utf8"), "# untouched owner fixture\n");
+  assert.equal(readFileSync(authPath, "utf8"), authJson);
 });
 
 test("standalone copy-credentials capture discards raw stdout and stderr containing fixture tokens", (t) => {
@@ -618,6 +631,10 @@ test("Codex sandbox uses only eval keys and materializes AGENTS.md from the shar
       JSON.stringify({ tokens: { access_token: "fixture-access-token-1234", refresh_token: "fixture-refresh-token-5678" } }),
       "utf8",
     );
+    if (process.platform === "win32") {
+      const deny = spawnSync("icacls.exe", [copiedAuthSrc, "/deny", "*S-1-5-7:(R)"], { encoding: "utf8" });
+      assert.equal(deny.status, 0, deny.stderr);
+    }
     const copiedSandbox = await createSandbox({
       ...options,
       runId: "copy",
@@ -628,9 +645,20 @@ test("Codex sandbox uses only eval keys and materializes AGENTS.md from the shar
       readFileSync(join(copiedSandbox.configDir, "auth.json"), "utf8"),
       readFileSync(copiedAuthSrc, "utf8"),
     );
+    if (process.platform === "win32") {
+      const permissions = spawnSync("icacls.exe", [join(copiedSandbox.configDir, "auth.json")], { encoding: "utf8" });
+      assert.equal(permissions.status, 0, permissions.stderr);
+      assert.match(permissions.stdout, /\(DENY\)/);
+    }
     assert.deepEqual(
       getEvalDriver("codex").extractAuthSecrets({ kind: "copy-credentials", from: copiedAuthSrc }).sort(),
       ["fixture-access-token-1234", "fixture-refresh-token-5678"],
+    );
+    const malformed = join(owner, "malformed-auth.json");
+    writeFileSync(malformed, "fixture-secret-fragment");
+    assert.throws(
+      () => getEvalDriver("codex").extractAuthSecrets({ kind: "copy-credentials", from: malformed }),
+      { message: "Codex credentials file contains invalid JSON" },
     );
     await assert.rejects(
       createSandbox({

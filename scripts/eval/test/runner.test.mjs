@@ -417,6 +417,8 @@ describe("task selection, provenance diff, and outcome classification", () => {
       taskIds: ["SMOKE"],
     };
     assert.deepEqual(diffBatchProvenance({ ...base, concurrency: 4 }, base), []);
+    assert.deepEqual(diffBatchProvenance({ ...base, auth: "token" }, base), []);
+    assert.deepEqual(diffBatchProvenance({ ...base, auth: "copy-credentials" }, base), ["auth"]);
     assert.deepEqual(
       diffBatchProvenance({ ...base, seed: 99, k: 3, taskIds: ["T01"] }, base),
       ["seed", "k", "taskIds"],
@@ -1136,7 +1138,7 @@ describe("runner CLI guards and resume provenance", () => {
     assert.match(res.stdout, /--before/);
     assert.match(res.stdout, /--after/);
     assert.match(res.stdout, /--auth token/);
-    assert.doesNotMatch(res.stdout, /--from/);
+    assert.match(res.stdout, /Codex also supports --auth copy-credentials --from <auth.json> --concurrency 1/);
     assert.match(res.stdout, /--root/);
     assert.match(res.stdout, /--cache/);
     assert.match(res.stdout, /--only/);
