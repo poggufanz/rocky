@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { PACKAGE_VERSION } from "../core/package-info.js";
 
@@ -123,10 +123,10 @@ function installStartupClosure(t: TestContext): string {
   return root;
 }
 
-function runInstalledEntry(root: string, args: readonly string[], input?: string): SpawnSyncReturns<string> {
+function runInstalledEntry(root: string, args: readonly string[], input?: string, env?: NodeJS.ProcessEnv): SpawnSyncReturns<string> {
   return spawnSync(process.execPath, [join(root, "index.js"), ...args], {
     cwd: root,
-    env: { ...process.env, ROCKY_HOME: join(root, "home") },
+    env: { ...process.env, ...env, ROCKY_HOME: join(root, "home") },
     input,
     encoding: "utf8",
   });
@@ -184,11 +184,53 @@ test("hook tool-result keeps memory out of its static import closure", () => {
 });
 
 test("CLI startup and the hook lanes load harness decoders lazily", () => {
-  for (const path of ["index.js", "commands/agent-hook.js", "commands/tool-result-hook.js", "listening/hook-ingress.js"]) {
+  for (const path of ["index.js", "commands/agent-hook.js", "commands/tool-result-hook.js",
+    "commands/listen-event-hook.js", "listening/hook-ingress.js"]) {
     const closure = staticClosure(join(compiledRoot, path));
     const decoders = [...closure.keys()].filter((file) => file.startsWith("harnesses/decoders/"));
     assert.deepEqual(decoders.map((file) => importChain(closure, file)), [], `${path} loads harness decoders eagerly`);
   }
+});
+
+test("standalone hook sends only decoded fields to Listening and requires consent for the requested host", (t) => {
+  const root = installStartupClosure(t);
+  for (const file of staticClosure(join(compiledRoot, "commands/listen-event-hook.js")).keys()) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    copyFileSync(join(compiledRoot, file), join(root, file));
+  }
+  const decoders = pathToFileURL(join(compiledRoot, "harnesses", "index.js")).href;
+  writeFileSync(join(root, "harnesses", "index.js"), `export { loadHarnessDecoder } from ${JSON.stringify(decoders)};\n`);
+  mkdirSync(join(root, "listening"));
+  writeFileSync(join(root, "listening", "hook-ingress.js"), `
+    import { writeFileSync } from "node:fs";
+    export function recordHookListeningEvent(harness, fields, surface, consent) {
+      writeFileSync("listening-arguments.json", JSON.stringify([harness, fields, surface, consent]));
+    }
+  `);
+
+  const payload = JSON.stringify({
+    hook_event_name: "preToolUse", conversation_id: "session", tool_name: "Shell",
+    prompt: "private prompt", args: ["private args"], response: "private response",
+    transcript: "private transcript", thinking: "private thinking",
+  });
+  const capture = join(root, "listening-arguments.json");
+  const invoke = (harness: string) => {
+    const result = runInstalledEntry(root, ["hook", "listen-event", harness, "--surface", "local"],
+      payload, { ROCKY_LISTEN_HOSTS: "cursor" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+  };
+  invoke("vscode");
+  assert.equal(existsSync(capture), false);
+  invoke("cursor");
+  assert.deepEqual(JSON.parse(readFileSync(capture, "utf8")), ["cursor", { sessionId: "session", toolName: "Shell" }, "local", true]);
+});
+
+test("installed Cursor preToolUse allows the action when the hook module cannot load", (t) => {
+  const root = installStartupClosure(t);
+  const result = runInstalledEntry(root, ["hook", "agent-event", "cursor", "preToolUse"], "{");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '{"continue":true}');
 });
 
 test("Antigravity keeps each stdout contract when the hook module cannot load", (t) => {

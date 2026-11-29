@@ -9,8 +9,7 @@ export const geminiHookAdapter = createJsonHookAdapter({
   label: "Gemini",
   settings: "Gemini settings",
   targets(ctx, locations) {
-    // Gemini's hook runner loads ~/.gemini/settings.json on Windows too.
-    return mcpTargets("gemini-cli", { ...ctx.detect, appData: undefined }, locations)
+    return mcpTargets("gemini-cli", ctx.detect, locations)
       .filter(({ source, path }) => source !== undefined || existsSync(dirname(path)));
   },
   cliCommand: geminiCliHookCommand,

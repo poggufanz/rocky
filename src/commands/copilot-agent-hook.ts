@@ -23,7 +23,8 @@ export async function copilotAgentHook(
       const cwd = personal ? textField(payload, 4096, "cwd") : undefined;
       const event = decoded.eventName;
       const matchedRepoHook = cwd !== undefined && event !== undefined
-        && (await import("../setup/copilot-hooks.js")).copilotRepoOwnsEvent(cwd, event);
+        && (await import("../setup/copilot-hooks.js")).copilotRepoOwnsEvent(cwd, event,
+          textField(payload, 256, "tool_name", "toolName", "tool"));
       if (!matchedRepoHook) {
         await recordListening?.(decoded.listening);
         if (!allow && (event === "PostToolUse" || event === "PostToolUseFailure")) {

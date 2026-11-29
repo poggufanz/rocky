@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,6 +11,8 @@ import { loadMemory } from "../../core/memory-read.js";
 import { resolveRockyPaths } from "../../core/state-paths.js";
 import { loadHarnessDecoder } from "../../harnesses/index.js";
 import { projectToToolResult, renderSyncResponse } from "../../harnesses/projections/to-tool-result.js";
+import { loadHostEvents } from "../../listening/event-log-read.js";
+import { hostEventsPath } from "../../listening/store-paths.js";
 import { geminiCliHookCommand, geminiHookEdits } from "../../setup/gemini-hooks.js";
 import { getHarnessDefinition } from "../../setup/harness-registry.js";
 import { editJsoncPathsAtomicSync } from "../../setup/json-config.js";
@@ -92,28 +94,28 @@ test("live Gemini CLI 0.49.0 events replay through the decoder and CLI hook", as
   assert.equal(renderSyncResponse(decoder, "a".repeat(2048)), "{}");
 });
 
-test("installed Gemini CLI lifecycle and completed file evidence survive an aged annotation sweep", (t) => {
+test("installed Gemini CLI hook keeps its stdout and records sanitized Listening with consent", (t) => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-gemini-edit-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const env = { ...process.env, ROCKY_HOME: home };
+  const env = { ...process.env, ROCKY_HOME: home, ROCKY_LISTEN_HOSTS: "" };
   const paths = resolveRockyPaths(env);
   const config = join(home, "settings.json");
   const command = geminiCliHookCommand(process.execPath, entry);
   assert.equal(editJsoncPathsAtomicSync(config, geminiHookEdits({}, command).edits).status, "written");
   const settings = JSON.parse(readFileSync(config, "utf8"));
   const sessionId = "gemini-edit-session";
-  function invoke(event: string, data = {}) {
+  function invoke(event: string, data = {}, listenHosts = "") {
     const cmd = settings.hooks[event][0].hooks[0].command as string;
     const [shell, ...args] = process.platform === "win32"
       ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd]
       : ["bash", "-c", cmd];
     const result = spawnSync(shell, args, {
       input: JSON.stringify({ hook_event_name: event, session_id: sessionId, cwd: home, ...data }),
-      env, encoding: "utf8", timeout: 30_000, windowsHide: true,
+      env: { ...env, ROCKY_LISTEN_HOSTS: listenHosts }, encoding: "utf8", timeout: 30_000, windowsHide: true,
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), "{}");
+    assert.equal(result.stdout, "{}");
   }
   const edit = {
     tool_name: "write_file", tool_input: { file_path: "sample.txt", content: "private-tool-args" },
@@ -121,7 +123,16 @@ test("installed Gemini CLI lifecycle and completed file evidence survive an aged
   };
   invoke("SessionStart");
   invoke("BeforeAgent", { prompt: "private-prompt" });
-  invoke("BeforeTool", { ...edit, targetPaths: ["sample.txt"] });
+  assert.equal(loadHostEvents("gemini-cli", home).events.length, 0);
+  invoke("BeforeTool", {
+    ...edit, targetPaths: ["sample.txt"], prompt: "private-prompt",
+    transcript: "private-transcript", thinking: "private-thinking",
+  }, "gemini-cli");
+  const listening = loadHostEvents("gemini-cli", home).events;
+  assert.equal(listening.length, 1);
+  assert.equal(listening[0].harnessId, "gemini-cli");
+  assert.deepEqual(listening[0].refs, { session: sessionId });
+  assert.doesNotMatch(readFileSync(hostEventsPath("gemini-cli", home), "utf8"), /private-|sample\.txt/u);
   invoke("AfterTool", { ...edit, tool_response: { error: { message: "write failed" } } });
   assert.ok(loadMemory(paths.memory).every((record) => record.kind === "lifecycle"));
 
@@ -160,7 +171,7 @@ test("installed Gemini CLI lifecycle and completed file evidence survive an aged
   assert.equal(record.agent, "gemini-cli");
   assert.deepEqual(record.mechanism.files.map(({ path, provenance }) => [path, provenance]), [["sample.txt", "tool-observed"]]);
   assert.doesNotMatch(readFileSync(paths.memory, "utf8"), /private-/u);
-  assert.ok(!readdirSync(home).includes("listening"));
+  assert.equal(loadHostEvents("gemini-cli", home).events.length, 1);
 });
 
 test("Gemini edit outcomes require tool completion and exclude failed writes", async () => {

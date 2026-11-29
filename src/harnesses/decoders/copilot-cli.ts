@@ -9,6 +9,7 @@ const EVENT_NAMES = {
   preToolUse: "PreToolUse",
   postToolUse: "PostToolUse",
   postToolUseFailure: "PostToolUseFailure",
+  agentStop: "Stop",
   sessionEnd: "SessionEnd",
 } as const;
 
@@ -28,16 +29,21 @@ export function createCopilotDecoder(id: "copilot-cli" | "vscode") {
       if (command === undefined) return undefined;
       const result = asFields(field(record, "toolResult") ?? field(record, "tool_result") ?? field(record, "tool_response"));
       const error = resultText(field(record, "error"));
-      const header = error === undefined ? undefined : parseExitCodeHeader(error.replace(/^Exit code: /u, "Exit code "));
+      const text = resultText(field(result, "textResultForLlm") ?? field(result, "text_result_for_llm"));
+      const successful = (field(result, "resultType") ?? field(result, "result_type")) === "success";
+      const exitHeader = (value: string | undefined) => value === undefined ? undefined
+        : parseExitCodeHeader(value.replace(/^[ \t]*Exit [Cc]ode: /u, "Exit code "));
+      // A successful result's display text can be arbitrary command output.
+      const header = exitHeader(successful ? undefined : text) ?? exitHeader(error);
       return withShellSkip(withExitEvidence({
         command,
         cwd: textField(record, 4096, "cwd"),
         toolUseId: textField(record, 256, "toolUseId", "tool_use_id"),
         exitCodeSource: "unknown",
-        output: error ?? resultText(field(result, "textResultForLlm") ?? field(result, "text_result_for_llm")),
+        output: error ?? text,
         isError: event === "PostToolUseFailure",
         edits: [],
-      }, exitCodeField(result) ?? exitCodeField(record), header));
+      }, exitCodeField(record) ?? exitCodeField(result), header));
     },
   });
 }

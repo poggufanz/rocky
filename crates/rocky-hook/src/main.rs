@@ -61,9 +61,10 @@ fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
         };
         let _ = std::io::stdout().write_all(response);
     }
-    let cursor_prompt = harness == "cursor" && event == Some("beforeSubmitPrompt");
-    if cursor_prompt {
-        allow_cursor_prompt();
+    let cursor_allow =
+        harness == "cursor" && matches!(event, Some("beforeSubmitPrompt" | "preToolUse"));
+    if cursor_allow {
+        allow_cursor_action();
     }
     let copilot_pre = personal && matches!(event, Some("preToolUse" | "PreToolUse"));
     if copilot_pre {
@@ -89,10 +90,10 @@ fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
         },
     };
     if harness == "cursor"
-        && !cursor_prompt
-        && matches!(&body, SpoolBody::Event { event } if event.hook_event_name == "UserPromptSubmit")
+        && !cursor_allow
+        && matches!(&body, SpoolBody::Event { event } if matches!(event.hook_event_name.as_str(), "UserPromptSubmit" | "PreToolUse"))
     {
-        allow_cursor_prompt();
+        allow_cursor_action();
     }
     if personal && let SpoolBody::Event { event } = &body {
         if !copilot_pre && event.hook_event_name == "PreToolUse" {
@@ -101,7 +102,7 @@ fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
         if event
             .cwd
             .as_deref()
-            .is_some_and(|cwd| copilot_repo::owns_event(cwd, &event.hook_event_name))
+            .is_some_and(|cwd| copilot_repo::owns_event(cwd, &event.hook_event_name, &data))
         {
             return;
         }
@@ -120,7 +121,7 @@ fn desk_hook(harness: String, event: Option<&str>, personal: bool) {
     let _ = write::write_record(&spool_dir(&home), &rec);
 }
 
-fn allow_cursor_prompt() {
+fn allow_cursor_action() {
     let _ = std::io::stdout().write_all(b"{\"continue\":true}\n");
 }
 

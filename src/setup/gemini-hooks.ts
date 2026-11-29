@@ -1,5 +1,5 @@
 import { isAbsolute, posix, win32 } from "node:path";
-import { parseQuotedCommandPath, quoteGeminiHookPath, validateHooks, type JsonObject } from "./agent-hooks.js";
+import { isRockyCliHookEntry, parseQuotedCommandPath, quoteGeminiHookPath, validateHooks, type JsonObject } from "./agent-hooks.js";
 import { deskHookCommandFor } from "./desk-hooks.js";
 import type { JsoncPathEdit } from "./json-config.js";
 
@@ -31,7 +31,9 @@ function ownsHook({ type, command }: JsonObject): boolean {
       first = parsed.value;
       if (argumentCount === 2) second = parseQuotedCommandPath(command, parsed.next + 1).value;
     }
-    if (argumentCount === 2) return second !== undefined && geminiCliHookCommand(first, second) === command;
+    if (argumentCount === 2) {
+      return second !== undefined && geminiCliHookCommand(first, second) === command && isRockyCliHookEntry(first, second);
+    }
     // A stale command may point to a binary that is gone.
     return isAbsolute(first) && deskHookCommandFor(first, "gemini-cli", () => true) === command;
   } catch {

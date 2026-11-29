@@ -126,9 +126,10 @@ export function copilotHookEdits(
       : undefined);
     const keep = desired === undefined && !migrateOnly ? -1 : ownership.findIndex((entry) =>
       preferred === undefined ? entry.active !== undefined : entry === preferred);
-    if (migrateOnly) {
-      const redundantKeys = ownership.map(({ active, managed }, index) => index !== keep && active !== undefined
-        ? effectiveKeys.filter((key) => managed.has(key)) : []);
+    const updating = migrateOnly || desired !== undefined;
+    const redundantKeys = ownership.map(({ active, managed }, index) =>
+      updating && index !== keep && active !== undefined ? effectiveKeys.filter((key) => managed.has(key)) : []);
+    if (updating) {
       // A mixed entry can take precedence over a broader owned entry on this platform.
       for (const keys of Object.values(PLATFORM_COMMAND_KEYS)) {
         const hasOwnedHook = (removeDuplicates: boolean) => entries.some((entry, index) => {
@@ -137,6 +138,8 @@ export function copilotHookEdits(
         });
         if (hasOwnedHook(false) && !hasOwnedHook(true)) throw new Error("Copilot hook migration would remove platform coverage");
       }
+    }
+    if (migrateOnly) {
       for (let index = entries.length - 1; index >= 0; index--) {
         const { managed, present } = ownership[index];
         const redundant = redundantKeys[index];
@@ -157,7 +160,6 @@ export function copilotHookEdits(
       }
       continue;
     }
-    let kept = keep !== -1;
     for (let index = entries.length - 1; index >= 0; index--) {
       const entry = entries[index];
       const { present, managed, active } = ownership[index];
@@ -166,21 +168,16 @@ export function copilotHookEdits(
       if (index === keep && active !== undefined) {
         // Update the effective field in place to preserve the other platform's command.
         if (entry[active] !== desired) edits.push({ path: [...path, index, active], value: desired });
-      } else if (managed.size !== present.length) {
-        if (desired === undefined) {
-          for (const key of managed.keys()) edits.push({ path: [...path, index, key], value: undefined });
-        }
-      } else if (desired === undefined || kept) {
-        edits.push({ path: [...path, index], value: undefined });
       } else {
-        kept = true;
-        for (const old of managed.keys()) {
-          if (old !== key) edits.push({ path: [...path, index, old], value: undefined });
+        const remove = desired === undefined ? [...managed.keys()] : redundantKeys[index];
+        if (remove.length === present.length) {
+          edits.push({ path: [...path, index], value: undefined });
+        } else {
+          for (const key of remove) edits.push({ path: [...path, index, key], value: undefined });
         }
-        if (entry[key] !== desired) edits.push({ path: [...path, index, key], value: desired });
       }
     }
-    if (desired !== undefined && !kept) {
+    if (desired !== undefined && keep === -1) {
       const hook = { type: "command", [key]: desired };
       edits.push(existing === undefined
         ? { path, value: [hook], insert: true }
@@ -233,22 +230,24 @@ function repoRockyExec({ exec, args }: JsonObject): boolean {
     && isRockyCliHookEntry(exec, script);
 }
 
-function hasRepoRockyHook(value: unknown, depth = 0): boolean {
+function hasRepoRockyHook(value: unknown, matches: (matcher: unknown) => boolean, depth = 0): boolean {
   if (depth === 16) return false;
-  if (Array.isArray(value)) return value.some((entry) => hasRepoRockyHook(entry, depth + 1));
+  if (Array.isArray(value)) return value.some((entry) => hasRepoRockyHook(entry, matches, depth + 1));
   if (value === null || typeof value !== "object") return false;
   const entry = value as JsonObject;
-  if (entry.type !== undefined && entry.type !== "command") return false;
+  if ((entry.type !== undefined && entry.type !== "command") || !matches(entry.matcher)) return false;
   const key = activeCommandKey(entry, commandKeys(process.platform === "win32" ? "powershell" : "bash"));
-  return (key === undefined ? repoRockyExec(entry) : repoRockyCommand(entry[key])) || hasRepoRockyHook(entry.hooks, depth + 1);
+  return (key === undefined ? repoRockyExec(entry) : repoRockyCommand(entry[key]))
+    || hasRepoRockyHook(entry.hooks, matches, depth + 1);
 }
 
 function eventKey(name: string): string {
   const key = name.toLowerCase();
+  if (key === "agentstop") return "stop";
   return key === "userpromptsubmitted" ? "userpromptsubmit" : key;
 }
 
-function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
+function copilotRepoHookFile(cwd: string, event?: string, toolName?: string): string | undefined {
   if (!isAbsolute(cwd) || /^[\\/]{2}/u.test(cwd) || /\p{Cc}/u.test(cwd) || cwd.split(/[\\/]/u).includes("..")) return undefined;
   let root = cwd;
   while (!lstatSync(join(root, ".git"), { throwIfNoEntry: false })) {
@@ -267,6 +266,9 @@ function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
   if (files.length > 128) throw new Error("Too many hook files");
   let unsafe = false;
   let conflict: string | undefined;
+  // Only deduplicate when the repository matcher proves coverage.
+  const matches = (matcher: unknown) => event === undefined || matcher === undefined || matcher === "*"
+    || (toolName !== undefined && typeof matcher === "string" && matcher.split("|").includes(toolName));
   for (const name of files) {
     const path = join(folder, name);
     const metadata = lstatSync(path, { throwIfNoEntry: false });
@@ -286,7 +288,7 @@ function copilotRepoHookFile(cwd: string, event?: string): string | undefined {
     const hooks = file.value.hooks;
     if (hooks === null || typeof hooks !== "object" || Array.isArray(hooks)) continue;
     if (Object.entries(hooks).some(([name, entries]) =>
-      (event === undefined || eventKey(name) === eventKey(event)) && hasRepoRockyHook(entries))) {
+      (event === undefined || eventKey(name) === eventKey(event)) && hasRepoRockyHook(entries, matches))) {
       if (event !== undefined) return path;
       conflict ??= path;
     }
@@ -307,9 +309,9 @@ export function copilotRepoHookConflict(cwd: string): { kind: "conflict" | "erro
   }
 }
 
-export function copilotRepoOwnsEvent(cwd: string, event: string): boolean {
+export function copilotRepoOwnsEvent(cwd: string, event: string, toolName?: string): boolean {
   try {
-    return copilotRepoHookFile(cwd, event) !== undefined;
+    return copilotRepoHookFile(cwd, event, toolName) !== undefined;
   } catch {
     return false;
   }

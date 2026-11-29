@@ -7,7 +7,7 @@ use serde_json::Value;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_HOOK_FILES: usize = 128;
 
-pub(super) fn owns_event(cwd: &str, event: &str) -> bool {
+pub(super) fn owns_event(cwd: &str, event: &str, data: &[u8]) -> bool {
     let Some(cwd) = local_path(cwd) else {
         return false;
     };
@@ -31,11 +31,19 @@ pub(super) fn owns_event(cwd: &str, event: &str) -> bool {
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .take(MAX_HOOK_FILES + 1)
         .collect::<Vec<_>>();
+    // The projected event aliases tool names for Desk. Match the vendor name.
+    let payload = serde_json::from_slice::<Value>(data).ok();
+    let tool_name = payload.as_ref().and_then(|payload| {
+        ["tool_name", "toolName", "tool"]
+            .into_iter()
+            .filter_map(|key| payload[key].as_str())
+            .find(|name| !name.trim().is_empty() && name.encode_utf16().take(257).count() <= 256)
+    });
     paths.len() <= MAX_HOOK_FILES
         && paths
             .iter()
             .filter_map(|path| read_json(path))
-            .any(|config| config_owns_event(&config, event))
+            .any(|config| config_owns_event(&config, event, tool_name))
 }
 
 fn local_path(value: &str) -> Option<&Path> {
@@ -71,7 +79,7 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn config_owns_event(config: &Value, event: &str) -> bool {
+fn config_owns_event(config: &Value, event: &str, tool_name: Option<&str>) -> bool {
     config["disableAllHooks"] != true
         && config
             .get("version")
@@ -80,17 +88,27 @@ fn config_owns_event(config: &Value, event: &str) -> bool {
             hooks.iter().any(|(name, entries)| {
                 let same_event = name.eq_ignore_ascii_case(event)
                     || (event == "UserPromptSubmit"
-                        && name.eq_ignore_ascii_case("userPromptSubmitted"));
-                same_event && is_rocky_hook(entries)
+                        && name.eq_ignore_ascii_case("userPromptSubmitted"))
+                    || (event == "Stop" && name.eq_ignore_ascii_case("agentStop"));
+                same_event && is_rocky_hook(entries, tool_name)
             })
         })
 }
 
-fn is_rocky_hook(value: &Value) -> bool {
+fn is_rocky_hook(value: &Value, tool_name: Option<&str>) -> bool {
     if let Some(entries) = value.as_array() {
-        return entries.iter().any(is_rocky_hook);
+        return entries.iter().any(|entry| is_rocky_hook(entry, tool_name));
     }
     if !value.is_object() || value.get("type").is_some_and(|kind| kind != "command") {
+        return false;
+    }
+    if let Some(matcher) = value.get("matcher")
+        && matcher != "*"
+        && !matcher
+            .as_str()
+            .zip(tool_name)
+            .is_some_and(|(matcher, tool)| matcher.split('|').any(|name| name == tool))
+    {
         return false;
     }
     let platform = if cfg!(windows) {
@@ -119,7 +137,7 @@ fn is_rocky_hook(value: &Value) -> bool {
                         .is_some_and(|args| rocky_exec(exe, &args))
             }),
     };
-    own_command || is_rocky_hook(&value["hooks"])
+    own_command || is_rocky_hook(&value["hooks"], tool_name)
 }
 
 #[derive(Clone, Copy, PartialEq)]

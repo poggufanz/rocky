@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleListenEvent, LISTEN_INGRESS_MAX_BYTES } from "../listening/hook-ingress.js";
+import { handleListenEvent } from "../commands/listen-event-hook.js";
+import { LISTEN_INGRESS_MAX_BYTES } from "../harnesses/shared/field-extract.js";
 
 function withHome(t: import("node:test").TestContext): string {
   const home = mkdtempSync(join(tmpdir(), "rocky-listen-hook-"));

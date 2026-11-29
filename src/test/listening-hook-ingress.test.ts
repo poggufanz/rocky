@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { handleListenEvent, LISTEN_INGRESS_MAX_BYTES } from "../listening/hook-ingress.js";
+import { handleListenEvent } from "../commands/listen-event-hook.js";
+import { LISTEN_INGRESS_MAX_BYTES } from "../harnesses/shared/field-extract.js";
 import { loadHostEvents } from "../listening/event-log-read.js";
 import { hostEventsPath } from "../listening/store-paths.js";
 

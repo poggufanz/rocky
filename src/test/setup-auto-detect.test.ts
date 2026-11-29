@@ -283,15 +283,11 @@ test("adapter resolvers keep today's path resolution", () => {
   );
 
   assert.equal(
-    resolveGeminiSettingsPath({ env: { GEMINI_SETTINGS: "/tmp/gemini.json" }, home: "/home/u", platform: "linux" }),
+    resolveGeminiSettingsPath({ env: { GEMINI_SETTINGS: "/tmp/gemini.json" }, home: "/home/u" }),
     "/tmp/gemini.json",
   );
   assert.equal(
-    resolveGeminiSettingsPath({ env: {}, home: "/home/u", platform: "win32", appData: "C:\\ad" }),
-    join("C:\\ad", "gemini", "settings.json"),
-  );
-  assert.equal(
-    resolveGeminiSettingsPath({ env: {}, home: "/home/u", platform: "linux" }),
+    resolveGeminiSettingsPath({ env: {}, home: "/home/u" }),
     join("/home/u", ".gemini", "settings.json"),
   );
 

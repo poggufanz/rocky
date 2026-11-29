@@ -496,14 +496,16 @@ guard messages.
 
 ```json
 {"v":1,"scope":1,"state":"approved","at":1794000000123,
- "harness_off":["opencode"],"shell_hook":true,
+ "harness_off":["opencode"],"harness_on":["cursor"],"shell_hook":true,
  "config_dirs":{"claude-code":[{"location":"/home/u/.claude","last_seen":1794000000123}]}}
 ```
 
 `v` is the file version and `scope` the version of what the answer covers;
 both must be 1. `state` is `approved`, `later`, or `removed`. `at` is epoch
-milliseconds. `harness_off` names the MCP harnesses the answer leaves out,
-and `shell_hook` says whether the shell hook is in scope.
+milliseconds. `harness_off` lists explicit opt-outs. `harness_on` lists
+explicit opt-ins and defaults to empty in older records. Desk auto-setup
+requires an opt-in for detected harnesses whose Rocky status is below
+`verified`. `shell_hook` says whether the shell hook is in scope.
 
 `config_dirs` holds the locations a harness was found at, each with the
 epoch-millisecond `last_seen` of the last sighting. An entry is a directory
@@ -518,9 +520,10 @@ is written there.
 ### Result fields
 
 Every `rocky setup --auto <action> --json` result carries `harness_off`
-(string array, the harness ids the consent record leaves out) and
-`shell_hook` (boolean, whether the shell hook is in scope). Without a valid
-consent record they are `[]` and `true`.
+(string array of explicit opt-outs) and `shell_hook` (boolean, whether the
+shell hook is in scope). Plans and status also list detected harnesses
+awaiting opt-in in `harness_off`. Without a valid consent record,
+`shell_hook` defaults to `true`.
 
 The actions beyond `plan`, `apply`, `remove`, `consent`, and `harness`:
 
@@ -1146,7 +1149,7 @@ Client `setup` is `{"v":3,"type":"setup","id":7,"action":{"name":"plan"}}`.
 `plan` is answered with `consent_plan`, `{id, consent, targets[], harness_off[],
 shell_hook}`: `consent` is a consent state, and each target is `{harness,
 kind, path, state, detail?}` with a `state` from the table above; `detail` is
-absent when Node gave none. `harness_off` and `shell_hook` mirror the consent
+absent when Node gave none. `harness_off` and `shell_hook` mirror the setup
 record; a frame without them decodes to `[]` and `true`. `repo_list` is
 answered with `repo_list`, `{id, repos[]}`, where each repo is `{key, main,
 name, decision, bytes, worktrees[]}` as in the setup result. Every other

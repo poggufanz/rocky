@@ -1087,6 +1087,64 @@ mod tests {
     }
 
     #[test]
+    fn installed_cursor_and_copilot_events_close_desk_turns_and_match_tool_completions() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for_with_event};
+        use serde_json::{Value, from_str, to_vec};
+
+        let fixture =
+            include_str!("../../../../src/test/fixtures/harnesses/desk-wave2-hook-events.json")
+                .replace("<WORKSPACE>", "/work/demo");
+        let replay: BTreeMap<String, Vec<(String, Value)>> = from_str(&fixture).unwrap();
+        assert_eq!(replay.len(), 2);
+        let capture = Capture {
+            tool_text: true,
+            prompt: true,
+        };
+        let repo = repo(Some("/work/demo"));
+        for (harness, session, stop, exit_code, error) in [
+            ("cursor", "cursor-session", "stop", 0, None),
+            (
+                "copilot-cli",
+                "copilot-session",
+                "agentStop",
+                7,
+                Some("error: test failed"),
+            ),
+        ] {
+            let agent = key(session, "");
+            let mut tracker = Tracker::new();
+            for (i, (installed_event, payload)) in replay[harness].iter().enumerate() {
+                let event = parse_hook_payload_for_with_event(
+                    harness,
+                    &to_vec(payload).unwrap(),
+                    capture,
+                    Some(installed_event),
+                )
+                .unwrap();
+                if installed_event == "postToolUse" {
+                    assert_eq!(event.exit_code, Some(exit_code));
+                }
+                let now = 1000 + i as u64;
+                let signals = tracker.on_event(&event, now, &repo);
+                if installed_event == stop {
+                    assert_eq!(signals, vec![TrackerSignal::TurnClosed(agent.clone())]);
+                    assert_eq!(tracker.closed_turn(&agent).unwrap().ended_ms, Some(now));
+                }
+            }
+            let turn = tracker.closed_turn(&agent).unwrap();
+            assert_eq!(turn.status, TurnEnd::Done);
+            let [window] = turn.windows.as_slice() else {
+                panic!("expected exactly one observed tool window")
+            };
+            assert_eq!(window.tool_use_id, "shell-1");
+            assert_eq!(window.command.as_deref(), Some("npm test"));
+            assert_eq!(window.ok, Some(exit_code == 0));
+            assert_eq!(window.exit_code, (exit_code != 0).then_some(exit_code));
+            assert_eq!(window.error_head.as_deref(), error);
+        }
+    }
+
+    #[test]
     fn vendor_aliases_are_classified_only_after_normalization() {
         use rocky_proto::hook::{Capture, parse_hook_payload_for};
 

@@ -306,16 +306,16 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
     });
     fs::write(&config_path, config.to_string()).unwrap();
     let personal = ["desk-hook", "copilot-cli", "preToolUse", "--personal"];
-    let payload = |cwd: &Path, session: &str| {
-        serde_json::to_vec(&serde_json::json!({"cwd": cwd, "sessionId":session, "toolName":"view"}))
+    let payload = |cwd: &Path, session: &str, tool: &str| {
+        serde_json::to_vec(&serde_json::json!({"cwd": cwd, "sessionId":session, "toolName":tool}))
             .unwrap()
     };
     let allowed = (0, b"{\"permissionDecision\":\"allow\"}\n".to_vec(), vec![]);
     assert_eq!(
-        run(&personal, &payload(&repo_a, "repo-a"), home.path()),
+        run(&personal, &payload(&repo_a, "repo-a", "view"), home.path()),
         allowed
     );
-    let input = payload(&nested, "repo-b");
+    let input = payload(&nested, "repo-b", "view");
     assert_eq!(run(&personal, &input, home.path()), allowed);
     assert_eq!(
         run(&["desk-hook", "vscode", "PreToolUse"], &input, home.path()),
@@ -345,7 +345,11 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
     });
     fs::write(&config_path, listener.to_string()).unwrap();
     assert_eq!(
-        run(&personal, &payload(&nested, "repo-b-listener"), home.path()),
+        run(
+            &personal,
+            &payload(&nested, "repo-b-listener", "view"),
+            home.path()
+        ),
         allowed
     );
     assert_eq!(sessions().len(), 2);
@@ -353,7 +357,7 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
     assert_eq!(
         run(
             &personal,
-            &payload(&nested, "repo-b-commented"),
+            &payload(&nested, "repo-b-commented", "view"),
             home.path()
         ),
         allowed
@@ -362,7 +366,11 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
     config["disableAllHooks"] = true.into();
     fs::write(&config_path, config.to_string()).unwrap();
     assert_eq!(
-        run(&personal, &payload(&nested, "repo-b-disabled"), home.path()),
+        run(
+            &personal,
+            &payload(&nested, "repo-b-disabled", "view"),
+            home.path()
+        ),
         allowed
     );
     assert_eq!(
@@ -374,6 +382,53 @@ fn personal_copilot_hook_yields_to_the_matching_repository_hook() {
             ("vscode".into(), "repo-b".into())
         ]
     );
+    config["disableAllHooks"] = false.into();
+    config["hooks"]["PreToolUse"]["matcher"] = "edit".into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    let before = sessions().len();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-edit", "edit"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), before);
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-bash", "bash"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), before + 1);
+    assert!(sessions().contains(&("copilot-cli".into(), "repo-b-bash".into())));
+    config["hooks"]["PreToolUse"]["matcher"] = "edit|bash".into();
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert_eq!(
+        run(
+            &personal,
+            &payload(&nested, "repo-b-covered", "bash"),
+            home.path()
+        ),
+        allowed
+    );
+    assert_eq!(sessions().len(), before + 1);
+
+    config["hooks"]["agentStop"] =
+        serde_json::json!([{ "command": "rocky-hook desk-hook vscode agentStop" }]);
+    fs::write(&config_path, config.to_string()).unwrap();
+    assert_eq!(
+        run(
+            &["desk-hook", "copilot-cli", "agentStop", "--personal"],
+            &payload(&nested, "repo-b-stop", "view"),
+            home.path()
+        ),
+        (0, vec![], vec![])
+    );
+    assert_eq!(sessions().len(), before + 1);
 }
 
 #[test]
@@ -632,7 +687,7 @@ fn shell_env_writes_one_record_with_only_allowlisted_names() {
 }
 
 #[test]
-fn cursor_prompt_continues_even_if_the_payload_is_invalid() {
+fn cursor_prompt_and_pre_tool_continue_even_if_the_payload_is_invalid() {
     for (args, payload) in [
         (
             &["desk-hook", "cursor"][..],
@@ -642,6 +697,7 @@ fn cursor_prompt_continues_even_if_the_payload_is_invalid() {
             &["desk-hook", "cursor", "beforeSubmitPrompt"][..],
             &b"invalid"[..],
         ),
+        (&["desk-hook", "cursor", "preToolUse"][..], &b"invalid"[..]),
     ] {
         let home = tempfile::tempdir().unwrap();
         let (code, out, err) =

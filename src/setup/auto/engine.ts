@@ -8,6 +8,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, un
 import { dirname, join } from "node:path";
 import type { McpRegistration } from "../clients.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
+import { getHarnessDefinition } from "../harness-registry.js";
 import { AUTO_MCP_HARNESSES, detectHarnesses, hasAntigravityProfile, type DetectEnv } from "./detect.js";
 import {
   AUTO_HOOK_ADAPTERS,
@@ -91,11 +92,13 @@ function readyMcpTargets(harness: McpHarnessId, d: DetectEnv, locations: readonl
   return targets.filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
 }
 
+export function harnessEnabled(harness: McpHarnessId, record: ConsentRecord | undefined): boolean {
+  return !record?.harness_off.includes(harness) && (getHarnessDefinition(harness).matrix.rockyStatus === "verified"
+    || record?.harness_on?.includes(harness) === true);
+}
+
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {
-  const off = record?.harness_off ?? [];
-  const harnesses = detectHarnesses(ctx.detect)
-    .map((harness) => harness.id)
-    .filter((harness) => !off.includes(harness));
+  const harnesses = detectHarnesses(ctx.detect).map(({ id }) => id).filter((id) => harnessEnabled(id, record));
   return {
     harnesses,
     hooks: AUTO_HOOK_ADAPTERS.map(({ harness, plan }) => ({

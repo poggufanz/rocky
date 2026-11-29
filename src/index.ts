@@ -25,6 +25,8 @@ import { fileURLToPath } from "node:url";
 import { CliUsageError, parseExactCommand, reportCliUsage } from "./commands/cli-args.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/package-info.js";
 import { ANTIGRAVITY_RESPONSES, isAntigravityHookEvent, type AntigravityHookEvent } from "./harnesses/antigravity-events.js";
+import type { ListeningHookFields } from "./harnesses/types.js";
+import type { HarnessId } from "./setup/harness-registry.js";
 import { detail, flushHookSpeech, say } from "./ui/rocky.js";
 
 /**
@@ -246,7 +248,7 @@ function printHelp(view: HelpView): number {
 
 type HookRequest =
   | { kind: "install" | "uninstall" | "status" }
-  | { kind: "cursor-agent-event"; promptHook: boolean }
+  | { kind: "cursor-agent-event"; allowHook: boolean }
   | { kind: "copilot-agent-event"; harness: "copilot-cli" | "vscode"; event?: string; personal: boolean }
   | { kind: "antigravity-agent-event"; event: AntigravityHookEvent }
   | {
@@ -347,8 +349,8 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   if (subcommand === "agent-event") {
     const [adapter, ...flagArgs] = rest;
     if (adapter === "cursor" && (flagArgs.length === 0
-      || (flagArgs.length === 1 && flagArgs[0] === "beforeSubmitPrompt"))) {
-      return { kind: "cursor-agent-event", promptHook: flagArgs.length === 1 };
+      || (flagArgs.length === 1 && (flagArgs[0] === "beforeSubmitPrompt" || flagArgs[0] === "preToolUse")))) {
+      return { kind: "cursor-agent-event", allowHook: flagArgs.length === 1 };
     }
     if ((adapter === "copilot-cli" || adapter === "vscode") && (flagArgs.length <= 1
       || (adapter === "copilot-cli" && flagArgs.length === 2 && flagArgs[1] === "--personal"))) {
@@ -475,28 +477,34 @@ async function readHookStdin(maxBytes: number): Promise<HookStdinResult> {
 }
 
 /** Host-consent probe for the listen lane: explicit opt-in only, never PATH/config guessing. */
-function listenHostConsent(harness?: string): boolean {
+function listenHostConsent(harness: string): boolean {
   const raw = process.env.ROCKY_LISTEN_HOSTS ?? "";
-  return raw.split(",").some((entry) => harness === undefined ? entry.trim().length > 0 : entry.trim() === harness);
+  return raw.split(",").some((entry) => entry.trim() === harness);
+}
+
+function listeningRecorder(harness: HarnessId, byteLength: number) {
+  if (!listenHostConsent(harness)) return undefined;
+  return async (fields: ListeningHookFields) => {
+    try {
+      const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
+      if (byteLength > LISTEN_INGRESS_MAX_BYTES) return;
+      const { recordHookListeningEvent } = await import("./listening/hook-ingress.js");
+      recordHookListeningEvent(harness, fields, "local", true);
+    } catch {
+      // Listening failures must not change the native hook's other work.
+    }
+  };
 }
 
 /** `rocky hook listen-event <harnessId> --surface <surface>`: static argv, stdin JSON, fail-open, empty stdout. */
 async function runListenEvent(harnessId: string, surface: string): Promise<number> {
-  let stdinRead: HookStdinResult;
+  const hostConsent = listenHostConsent(harnessId);
   try {
-    stdinRead = await readHookStdin(64 * 1024);
-  } catch {
-    return 0;
-  }
-  if (stdinRead.overflow) return 0;
-  try {
-    const ingress = await import("./listening/hook-ingress.js");
-    const result = await ingress.handleListenEvent(
-      ["listen-event", harnessId, "--surface", surface],
-      stdinRead.bytes,
-      { hostConsent: listenHostConsent() },
-    );
-    void result;
+    const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
+    const stdinRead = await readHookStdin(LISTEN_INGRESS_MAX_BYTES);
+    if (!hostConsent || stdinRead.overflow || stdinRead.readError) return 0;
+    const { handleListenEvent } = await import("./commands/listen-event-hook.js");
+    await handleListenEvent(["listen-event", harnessId, "--surface", surface], stdinRead.bytes, { hostConsent });
   } catch {
     // Fail open: host work never breaks on capture trouble. Stdout stays empty.
   }
@@ -594,7 +602,10 @@ function runGeminiAgentEvent(): Promise<number> {
   return runJsonStdinHook({
     load: async () => {
       const { GEMINI_AGENT_STDIN_CAP_BYTES, geminiAgentHook } = await import("./commands/gemini-agent-hook.js");
-      return { maxBytes: GEMINI_AGENT_STDIN_CAP_BYTES, handle: (bytes) => geminiAgentHook(bytes, startedAt) };
+      return {
+        maxBytes: GEMINI_AGENT_STDIN_CAP_BYTES,
+        handle: (bytes) => geminiAgentHook(bytes, startedAt, listeningRecorder("gemini-cli", bytes.byteLength)),
+      };
     },
     onReadError: "drop",
   });
@@ -605,32 +616,25 @@ function runAntigravityAgentEvent(event: AntigravityHookEvent): Promise<number> 
     fallback: ANTIGRAVITY_RESPONSES[event],
     load: async () => {
       const { antigravityAgentHook } = await import("./commands/antigravity-agent-hook.js");
-      const { LISTEN_INGRESS_MAX_BYTES, recordHookListeningEvent } = await import("./listening/hook-ingress.js");
+      const { LISTEN_INGRESS_MAX_BYTES } = await import("./harnesses/shared/field-extract.js");
       return {
         maxBytes: LISTEN_INGRESS_MAX_BYTES,
-        handle: (bytes) => antigravityAgentHook(bytes, event, listenHostConsent("antigravity")
-          ? (fields) => { recordHookListeningEvent("antigravity", fields, "local", true); }
-          : undefined),
+        handle: (bytes) => antigravityAgentHook(bytes, event, listeningRecorder("antigravity", bytes.byteLength)),
       };
     },
     onReadError: "drop",
   });
 }
 
-function runCursorAgentEvent(promptHook: boolean): Promise<number> {
+function runCursorAgentEvent(allowHook: boolean): Promise<number> {
   const started = performance.now();
   return runJsonStdinHook({
-    fallback: promptHook ? '{"continue":true}' : "{}",
+    fallback: allowHook ? '{"continue":true}' : "{}",
     load: async () => {
       const { TOOL_RESULT_STDIN_CAP_BYTES, cursorAgentHook } = await import("./commands/cursor-agent-hook.js");
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
-        handle: (bytes) => cursorAgentHook(bytes, promptHook, started, listenHostConsent("cursor")
-          ? async (fields) => {
-            const { LISTEN_INGRESS_MAX_BYTES, recordHookListeningEvent } = await import("./listening/hook-ingress.js");
-            if (bytes.byteLength <= LISTEN_INGRESS_MAX_BYTES) recordHookListeningEvent("cursor", fields, "local", true);
-          }
-          : undefined),
+        handle: (bytes) => cursorAgentHook(bytes, allowHook, started, listeningRecorder("cursor", bytes.byteLength)),
       };
     },
     onReadError: "drop",
@@ -647,12 +651,8 @@ function runCopilotAgentEvent(
       const { TOOL_RESULT_STDIN_CAP_BYTES, copilotAgentHook } = await import("./commands/copilot-agent-hook.js");
       return {
         maxBytes: TOOL_RESULT_STDIN_CAP_BYTES,
-        handle: (bytes) => copilotAgentHook(harness, bytes, event, started, listenHostConsent(harness)
-          ? async (fields) => {
-            const { LISTEN_INGRESS_MAX_BYTES, recordHookListeningEvent } = await import("./listening/hook-ingress.js");
-            if (bytes.byteLength <= LISTEN_INGRESS_MAX_BYTES) recordHookListeningEvent(harness, fields, "local", true);
-          }
-          : undefined, personal),
+        handle: (bytes) => copilotAgentHook(harness, bytes, event, started,
+          listeningRecorder(harness, bytes.byteLength), personal),
       };
     },
     onReadError: "drop",
@@ -779,7 +779,7 @@ async function main(): Promise<number> {
           case "status":
             return (await import("./commands/hook.js")).hookStatus();
           case "agent-event":
-            if (parsed.kind === "cursor-agent-event") return runCursorAgentEvent(parsed.promptHook);
+            if (parsed.kind === "cursor-agent-event") return runCursorAgentEvent(parsed.allowHook);
             if (parsed.kind === "copilot-agent-event") return runCopilotAgentEvent(parsed.harness, parsed.event, parsed.personal);
             if (parsed.kind === "antigravity-agent-event") return runAntigravityAgentEvent(parsed.event);
             if (parsed.kind === "agent-event") {

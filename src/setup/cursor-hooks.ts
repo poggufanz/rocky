@@ -6,10 +6,10 @@ import {
 import { deskHookCommandFor } from "./desk-hooks.js";
 import type { JsoncPathEdit } from "./json-config.js";
 
-const EVENTS = ["beforeSubmitPrompt", "afterShellExecution", "postToolUse", "postToolUseFailure", "stop"];
+const EVENTS = ["beforeSubmitPrompt", "preToolUse", "afterShellExecution", "postToolUse", "postToolUseFailure", "stop"];
 const CLI_MARKER = " hook agent-event cursor";
 const DESK_MARKER = " desk-hook cursor";
-const PROMPT_ARG = " beforeSubmitPrompt";
+const ALLOW_EVENT_ARG = / (?:beforeSubmitPrompt|preToolUse)$/u;
 
 export function cursorCliHookCommand(node: string, entry: string): string {
   const prefix = win32.isAbsolute(node) && !posix.isAbsolute(node) ? "& " : "";
@@ -19,7 +19,7 @@ export function cursorCliHookCommand(node: string, entry: string): string {
 
 function ownsHook({ command, type }: JsonObject): boolean {
   if ((type !== undefined && type !== "command") || typeof command !== "string") return false;
-  const base = command.endsWith(PROMPT_ARG) ? command.slice(0, -PROMPT_ARG.length) : command;
+  const base = command.replace(ALLOW_EVENT_ARG, "");
   const cli = base.endsWith(CLI_MARKER);
   if (!cli && !base.endsWith(DESK_MARKER)) return false;
   try {
@@ -54,7 +54,7 @@ export function cursorHookEdits(root: JsonObject, command?: string) {
     const existing = Object.getOwnPropertyDescriptor(hooks, event)?.value as JsonObject[] | undefined;
     const entries = existing ?? [];
     const desired = command === undefined || !EVENTS.includes(event) ? undefined
-      : event === "beforeSubmitPrompt" ? command + PROMPT_ARG : command;
+      : event === "beforeSubmitPrompt" || event === "preToolUse" ? `${command} ${event}` : command;
     const keep = desired === undefined ? -1 : entries.findIndex(ownsHook);
     for (let index = entries.length - 1; index >= 0; index--) {
       if (!ownsHook(entries[index])) continue;

@@ -23,7 +23,7 @@ import { hostEventsPath } from "../listening/store-paths.js";
 import { applyAll, inspectAll, removeAll, removeCardData, removeHarness, type AutoContext } from "../setup/auto/engine.js";
 import { deskHookCommandFor } from "../setup/desk-hooks.js";
 import { copilotCliHookCommand, copilotEventCommand, copilotHookEdits } from "../setup/copilot-hooks.js";
-import { cursorCliHookCommand } from "../setup/cursor-hooks.js";
+import { cursorCliHookCommand, cursorHookEdits } from "../setup/cursor-hooks.js";
 import { geminiCliHookCommand } from "../setup/gemini-hooks.js";
 import { antigravityCliHookCommand } from "../setup/antigravity-hooks.js";
 import { editJsoncPathAtomicSync, editJsoncPathsAtomicSync, readJsoncObject } from "../setup/json-config.js";
@@ -70,7 +70,7 @@ function fixture(t: test.TestContext, env: NodeJS.ProcessEnv = {}): Fixture {
     ctx: {
       rockyHome: rh,
       detect: { home, env, platform: process.platform, fileExists: existsSync, isFile },
-      paths: { nodePath: process.execPath, entryPath: join(root, "entry.js") },
+      paths: { nodePath: process.execPath, entryPath: fileURLToPath(new URL("../../dist/index.js", import.meta.url)) },
       registration: {
         name: "rocky",
         command: process.execPath,
@@ -309,22 +309,24 @@ test("a detected harness whose config folder does not exist yet gets no target",
   assert.equal((await removeAll(f.ctx, undefined)).some((report) => report.path === geminiPath), false);
 });
 
-for (const profile of ["antigravity-cli", "antigravity-ide"]) {
-  test(`auto setup reports the unresolved MCP path for a ${profile} profile`, async (t) => {
+for (const [profile, folder] of [["antigravity-cli", "config"], ["antigravity-ide", "antigravity"]]) {
+  test(`auto setup uses the correct MCP path for a ${profile} profile`, async (t) => {
     const { home, ctx } = fixture(t);
     mkdirSync(join(home, ".gemini", profile), { recursive: true });
-    const parent = join(home, ".gemini", "antigravity");
+    const parent = join(home, ".gemini", folder);
     const path = join(parent, "mcp_config.json");
     const record: ConsentRecord = {
-      v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+      v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["antigravity"], shell_hook: false, config_dirs: {},
     };
     const target = { harness: "antigravity", kind: "mcp", path };
     const mcpReport = (reports: ReturnType<typeof inspectAll>) => reports.find((report) => report.path === path);
     const unresolved = { ...target, state: "refused", detail: "parent directory is missing" };
     assert.deepEqual(mcpReport(inspectAll(ctx, record)), unresolved);
-    assert.deepEqual(mcpReport(await applyAll(ctx, record)), unresolved);
-    assert.equal(existsSync(parent), false);
-    mkdirSync(parent);
+    if (profile === "antigravity-ide") {
+      assert.deepEqual(mcpReport(await applyAll(ctx, record)), unresolved);
+      assert.equal(existsSync(parent), false);
+      mkdirSync(parent);
+    }
     assert.deepEqual(mcpReport(await applyAll(ctx, record)), { ...target, state: "written" });
   });
 }
@@ -349,7 +351,7 @@ test("Antigravity migrates hooks to Desk in place and leaves conflicting workspa
   mkdirSync(join(repo, ".agents"));
   const workspace = join(repo, ".agents", "hooks.json");
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["antigravity"], shell_hook: false, config_dirs: {},
   };
   const cli = antigravityCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
   const conflict = `{ "workspace": { /* keep workspace */ "Stop": [{ "command": ${JSON.stringify(`${cli} Stop`)} }] } }`;
@@ -420,6 +422,7 @@ test("Antigravity migrates hooks to Desk in place and leaves conflicting workspa
 
 test("the harness gets its target once its config folder appears", (t) => {
   const f = fixture(t);
+  f.ctx.detect.appData = join(f.home, "AppData");
   const geminiPath = geminiOnPath(f);
   mkdirSync(dirname(geminiPath), { recursive: true });
 
@@ -434,11 +437,13 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
   const { root, home, ctx } = fixture(t);
   const path = join(home, ".gemini", "settings.json");
   mkdirSync(dirname(path));
+  const foreignCommand = JSON.stringify(geminiCliHookCommand(ctx.paths.nodePath, join(root, "audit.js")));
   const original = '{\n'
     + '  "mcpServers": { /* keep server */ "user": { "command" : "local-server" } },\n'
     + '  "hooks": {\n'
     + '    "BeforeTool": [{ "matcher": "read_file", "hooks": [\n'
-    + `      { "type": "command", "command": ${JSON.stringify(geminiCliHookCommand(ctx.paths.nodePath, join(root, "older.js")))} },\n`
+    + `      /* keep matching foreign command */ { "type": "command", "command": ${foreignCommand} },\n`
+    + `      { "type": "command", "command": ${JSON.stringify(geminiCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath))} },\n`
     + '      /* keep foreign hook */ { "type" : "command", "command" : "user-hook" },\n'
     + '    ] }],\n'
     + '    "SessionEnd": [ /* keep event */ { "hooks": [{"command":"bye"}] } ],\n'
@@ -452,6 +457,7 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
   const preserved = [
     '/* keep server */ "user": { "command" : "local-server" }',
     '/* keep foreign hook */ { "type" : "command", "command" : "user-hook" }',
+    `/* keep matching foreign command */ { "type": "command", "command": ${foreignCommand} }`,
     '"SessionEnd": [ /* keep event */ { "hooks": [{"command":"bye"}] } ]',
     '"theme"  : "dark", // keep theme',
   ];
@@ -462,7 +468,8 @@ test("Gemini CLI, Desk and removal preserve user settings and comments inside mi
     assert.equal(parsed.status, "valid");
     const hooks = parsed.value.hooks as Record<string, { hooks: { command: string; timeout: number }[] }[]>;
     return Object.entries(hooks).flatMap(([event, groups]) => groups.flatMap(({ hooks }) =>
-      hooks.filter(({ command }) => command.endsWith(" gemini-cli")).map((hook) => ({ event, ...hook }))));
+      hooks.filter(({ command }) => command.endsWith(" gemini-cli") && JSON.stringify(command) !== foreignCommand)
+        .map((hook) => ({ event, ...hook }))));
   };
   const events = ["AfterAgent", "AfterTool", "BeforeAgent", "BeforeTool", "SessionStart"];
   const cli = geminiCliHookCommand(ctx.paths.nodePath, ctx.paths.entryPath);
@@ -524,7 +531,7 @@ test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreig
   const mcp = join(dir, "mcp.json");
   writeFileSync(mcp, '{ "mcpServers": { /* keep MCP */ "other": { "url": "https://example.invalid" } } }');
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["cursor"], shell_hook: false, config_dirs: {},
   };
   assert.deepEqual(inspectAll(ctx, record).map(({ harness, kind, state }) => [harness, kind, state]), [
     ["cursor", "agent-hooks", "stale"], ["cursor", "mcp", "missing"],
@@ -550,6 +557,7 @@ test("Cursor auto setup updates CLI hooks in place for Desk and preserves foreig
     stop: [foreign, { command: desk, timeout: 7 }],
     afterFileEdit: [{ command: "user-edit" }],
     beforeSubmitPrompt: [{ command: `${desk} beforeSubmitPrompt` }],
+    preToolUse: [{ command: `${desk} preToolUse` }],
     afterShellExecution: [{ command: desk }],
     postToolUse: [{ command: desk }],
     postToolUseFailure: [{ command: desk }],
@@ -582,9 +590,9 @@ test("Copilot auto setup creates a personal hook file, migrates Rocky to Desk an
   const path = join(dir, "rocky.json");
   const key = process.platform === "win32" ? "powershell" : "bash";
   const otherKey = key === "bash" ? "powershell" : "bash";
-  const events = ["sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "postToolUseFailure", "sessionEnd"];
+  const events = ["sessionStart", "userPromptSubmitted", "preToolUse", "postToolUse", "postToolUseFailure", "agentStop", "sessionEnd"];
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["copilot-cli"], shell_hook: false, config_dirs: {},
   };
   assert.ok(inspectAll(ctx, record).some((report) => report.path === path && report.state === "missing"));
   assert.equal(existsSync(dir), false);
@@ -657,7 +665,7 @@ test("Copilot auto setup refuses duplicate repository hooks without editing the 
   ] } });
   writeFileSync(path, foreign);
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["copilot-cli"], shell_hook: false, config_dirs: {},
   };
   const cwd = process.cwd();
   try {
@@ -705,7 +713,7 @@ test("Copilot setup leaves a disabled personal hook file untouched", async (t) =
   const bytes = '{ "disableAllHooks": true, "hooks": {} }\n';
   writeFileSync(path, bytes);
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["copilot-cli"], shell_hook: false, config_dirs: {},
   };
   for (const reports of [inspectAll(ctx, record), await applyAll(ctx, record)]) {
     const hook = reports.find((report) => report.path === path);
@@ -727,7 +735,7 @@ test("setup migrates and deduplicates legacy Copilot hooks from a conflicting re
   }
   ctx.paths.entryPath = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["copilot-cli"], shell_hook: false, config_dirs: {},
   };
   const cwd = process.cwd();
   try {
@@ -778,8 +786,8 @@ test("setup migrates and deduplicates legacy Copilot hooks from a conflicting re
   const [shell, ...shellArgs] = process.platform === "win32"
     ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", installed] : ["bash", "-c", installed];
   const env = { ...process.env, ROCKY_HOME: ctx.rockyHome, ROCKY_LISTEN_HOSTS: "copilot-cli,vscode" };
-  const runHook = (executable: string, args: string[], cwd: string, sessionId: string) => {
-    const input = JSON.stringify({ cwd, sessionId, toolName: "view" });
+  const runHook = (executable: string, args: string[], cwd: string, sessionId: string, toolName = "view") => {
+    const input = JSON.stringify({ cwd, sessionId, toolName });
     const result = spawnSync(executable, args, { cwd: repoA, input, env, encoding: "utf8", timeout: 30_000 });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
@@ -805,6 +813,54 @@ test("setup migrates and deduplicates legacy Copilot hooks from a conflicting re
   writeFileSync(repoFile, JSON.stringify({ ...repoConfig, disableAllHooks: true }));
   assert.equal(runHook(shell, shellArgs, nested, "repo-b-disabled"), allow);
   assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-commented", "repo-b-disabled"]);
+
+  writeFileSync(repoFile, JSON.stringify({ version: 1, hooks: { preToolUse: [
+    { matcher: "edit", hooks: [{ exec: process.execPath, args: repoArgs }] },
+  ] } }));
+  assert.equal(runHook(shell, shellArgs, nested, "repo-b-edit", "edit"), allow);
+  assert.equal(runHook(shell, shellArgs, nested, "repo-b-bash", "bash"), allow);
+  assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-commented", "repo-b-disabled", "repo-b-bash"]);
+  writeFileSync(repoFile, JSON.stringify({ version: 1, hooks: { agentStop: [{ exec: process.execPath, args: repoArgs }] } }));
+  const stopArgs = [ctx.paths.entryPath, "hook", "agent-event", "copilot-cli", "agentStop", "--personal"];
+  assert.equal(runHook(process.execPath, stopArgs, nested, "repo-b-stop"), "");
+  assert.deepEqual(sessions("copilot-cli"), ["repo-a", "repo-b-commented", "repo-b-disabled", "repo-b-bash"]);
+});
+
+test("ordinary Copilot apply preserves each platform's separate hook", (t) => {
+  const { root } = fixture(t);
+  const path = join(root, "rocky.json");
+  const windows = copilotCliHookCommand("C:\\node.exe", "C:\\node_modules\\@poggufanz\\rocky-cli\\dist\\index.js");
+  const posix = copilotCliHookCommand("/usr/bin/node", "/usr/local/node_modules/@poggufanz/rocky-cli/dist/index.js");
+  const event = "sessionStart";
+  const oldWindows = copilotEventCommand(windows, event, false);
+  const oldBash = copilotEventCommand(posix, event, false);
+  const apply = (config: Parameters<typeof copilotHookEdits>[0], command: string) => {
+    assert.equal(editJsoncPathsAtomicSync(path, copilotHookEdits(config, command, []).edits).status, "written");
+    return JSON.parse(readFileSync(path, "utf8"));
+  };
+  const config = { version: 1, hooks: { sessionStart: [{ powershell: oldWindows }, { bash: oldBash }] } };
+  writeFileSync(path, JSON.stringify(config));
+  const afterWindows = apply(config, windows);
+  assert.deepEqual(afterWindows.hooks.sessionStart, [{ powershell: copilotEventCommand(windows, event) }, { bash: oldBash }]);
+  const afterPosix = apply(afterWindows, posix);
+  assert.deepEqual(afterPosix.hooks.sessionStart, [
+    { powershell: copilotEventCommand(windows, event) }, { bash: copilotEventCommand(posix, event) },
+  ]);
+});
+
+test("Desk's replay fixtures contain exactly the installed Cursor and Copilot events", (t) => {
+  const { root } = fixture(t);
+  const bin = join(root, process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook");
+  const fixturePath = new URL("../../src/test/fixtures/harnesses/desk-wave2-hook-events.json", import.meta.url);
+  const replay = JSON.parse(readFileSync(fixturePath, "utf8")) as Record<"cursor" | "copilot-cli", [string, unknown][]>;
+  for (const harness of ["cursor", "copilot-cli"] as const) {
+    const command = deskHookCommandFor(bin, harness, () => true);
+    const edits = harness === "cursor" ? cursorHookEdits({}, command).edits : copilotHookEdits({}, command, [bin]).edits;
+    const file = join(root, `${harness}.json`);
+    assert.equal(editJsoncPathsAtomicSync(file, edits).status, "written");
+    const hooks = JSON.parse(readFileSync(file, "utf8")).hooks;
+    assert.deepEqual(Object.keys(hooks).sort(), replay[harness].map(([event]) => event).sort());
+  }
 });
 
 test("Linux Copilot conflict migration keeps Bash coverage for macOS", (t) => {
@@ -846,7 +902,7 @@ test("Copilot setup reports repository scan errors even when personal hooks are 
   const unreadable = join(hooks, "unreadable.json");
   writeFileSync(unreadable, "{}");
   const record: ConsentRecord = {
-    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], harness_on: ["copilot-cli"], shell_hook: false, config_dirs: {},
   };
   const cwd = process.cwd();
   const read = fs.readFileSync;

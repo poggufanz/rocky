@@ -81,6 +81,10 @@ That staged path does not activate in this release. Rocky ships no complete Clau
 
 Older releases could install a managed voice skill for Codex and Claude Code. That option is gone. `rocky setup --check` and `rocky setup --status` report a leftover copy, for example `legacy voice skill codex: installed; rocky setup --remove removes it.`, and `rocky setup --remove` moves a managed copy into that host's backup folder after the same consent as the rest of the removal. A copy whose files changed after install, or that carries no Rocky ownership marker, is reported and left in place for you to delete. These results never change the exit code; an unexpected failure to move a managed copy makes `--remove` exit 1. While desk consent is approved, `rocky setup --remove` refuses; use the desktop app's Settings or Remove Rocky instead.
 
+Gemini CLI's Rocky MCP registration uses `~/.gemini/settings.json` on Windows, macOS, and Linux. Antigravity uses `~/.gemini/config/mcp_config.json` when a CLI profile or shared config directory is present. An existing `~/.gemini/antigravity` directory takes precedence and uses its own `mcp_config.json`.
+
+Desk approval enables automatic setup for detected, verified harnesses. Use the individual harness control in Desk Settings to opt into a detected harness awaiting verification.
+
 ### Codex agent hooks
 
 ```bash

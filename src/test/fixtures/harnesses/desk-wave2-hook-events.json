@@ -1,0 +1,19 @@
+{
+  "cursor": [
+    ["beforeSubmitPrompt", {"hook_event_name":"beforeSubmitPrompt","conversation_id":"cursor-session","cwd":"<WORKSPACE>","prompt":"Run tests"}],
+    ["preToolUse", {"hook_event_name":"preToolUse","conversation_id":"cursor-session","tool_name":"Shell","tool_use_id":"shell-1","tool_input":{"command":"npm test"}}],
+    ["afterShellExecution", {"hook_event_name":"afterShellExecution","conversation_id":"cursor-session","command":"npm test","output":"example"}],
+    ["postToolUse", {"hook_event_name":"postToolUse","conversation_id":"cursor-session","tool_name":"Shell","tool_use_id":"shell-1","tool_output":"{\"exitCode\":0}"}],
+    ["postToolUseFailure", {"hook_event_name":"postToolUseFailure","conversation_id":"cursor-session","tool_name":"Shell","tool_use_id":"unobserved","error_message":"a separate tool failed"}],
+    ["stop", {"hook_event_name":"stop","conversation_id":"cursor-session","status":"completed"}]
+  ],
+  "copilot-cli": [
+    ["sessionStart", {"sessionId":"copilot-session","cwd":"<WORKSPACE>"}],
+    ["userPromptSubmitted", {"sessionId":"copilot-session","cwd":"<WORKSPACE>","prompt":"Run tests"}],
+    ["preToolUse", {"sessionId":"copilot-session","cwd":"<WORKSPACE>","toolName":"bash","toolUseId":"shell-1","toolArgs":{"command":"npm test"}}],
+    ["postToolUse", {"sessionId":"copilot-session","cwd":"<WORKSPACE>","toolName":"bash","toolUseId":"shell-1","toolArgs":{"command":"npm test"},"toolResult":{"textResultForLlm":"Exit code: 7\nerror: test failed"}}],
+    ["postToolUseFailure", {"sessionId":"copilot-session","toolName":"bash","toolUseId":"unobserved","error":"Exit code: 3\nerror: a separate tool failed"}],
+    ["agentStop", {"sessionId":"copilot-session","cwd":"<WORKSPACE>"}],
+    ["sessionEnd", {"sessionId":"copilot-session","cwd":"<WORKSPACE>"}]
+  ]
+}

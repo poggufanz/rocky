@@ -22,7 +22,7 @@ const allow = '{"permissionDecision":"allow"}';
 const events = [
   ["sessionStart", "SessionStart"], ["userPromptSubmitted", "UserPromptSubmit"],
   ["preToolUse", "PreToolUse"], ["postToolUse", "PostToolUse"],
-  ["postToolUseFailure", "PostToolUseFailure"], ["sessionEnd", "SessionEnd"],
+  ["postToolUseFailure", "PostToolUseFailure"], ["agentStop", "Stop"], ["sessionEnd", "SessionEnd"],
 ] as const;
 
 test("Copilot CLI and VS Code share event and outcome decoding with distinct harness IDs", async () => {
@@ -47,10 +47,27 @@ test("Copilot CLI and VS Code share event and outcome decoding with distinct har
     });
     assert.ok(passed);
     assert.equal(projectToToolResult(passed)?.kind, "pass");
-    const unknown = decoder.decodeHook({ ...tool, hookEventName: "postToolUse", toolResult: { resultType: "success" } });
+    const unknown = decoder.decodeHook({ ...tool, hookEventName: "postToolUse",
+      toolResult: { resultType: "success", textResultForLlm: "Exit code: 7\narbitrary shell output" } });
     assert.ok(unknown);
     assert.deepEqual(projectToToolResult(unknown), { kind: "skip", reason: "no-exit-header" });
   }
+});
+
+test("Copilot projects the same native shell failure that Desk replays", async () => {
+  const fixturePath = new URL("../../../src/test/fixtures/harnesses/desk-wave2-hook-events.json", import.meta.url);
+  const raw = readFileSync(fixturePath, "utf8").replaceAll("<WORKSPACE>", "/work/demo");
+  const fixture = JSON.parse(raw) as Record<"copilot-cli", [string, Record<string, unknown>][]>;
+  const row = fixture["copilot-cli"].find(([event]) => event === "postToolUse");
+  assert.ok(row);
+  const [configuredEvent, payload] = row;
+  const decoder = await loadHarnessDecoder("copilot-cli");
+  const decoded = decoder?.decodeHook({ ...payload, configuredEvent });
+  assert.ok(decoded);
+  assert.deepEqual(projectToToolResult(decoded), {
+    kind: "failure", cmd: "npm test", cwd: "/work/demo", exitCode: 7, body: "error: test failed",
+    agent: { vendor: "copilot-cli", session: "copilot-session", toolUseId: "shell-1" },
+  });
 });
 
 test("Copilot CLI hook keeps pre-tool permissions open and projects only safe metadata to Listening", async (t) => {

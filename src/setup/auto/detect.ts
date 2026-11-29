@@ -91,7 +91,7 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   "gemini-cli": {
     binaries: ["gemini"],
-    configPresent: (d) => d.fileExists(dirname(resolveGeminiSettingsPath(resolverInput(d))))
+    configPresent: (d) => d.fileExists(dirname(resolveGeminiSettingsPath(d)))
       || d.fileExists(join(d.home, ".gemini")),
   },
   "copilot-cli": {
@@ -106,7 +106,7 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   antigravity: {
     binaries: ["agy"],
-    configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home)))
+    configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home, d.fileExists)))
       || hasAntigravityProfile(d),
   },
 };

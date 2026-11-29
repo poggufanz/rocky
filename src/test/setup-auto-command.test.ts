@@ -51,6 +51,7 @@ interface AutoJson {
   consent?: string;
   targets?: TargetJson[];
   notes?: string[];
+  harness_off?: string[];
   repo?: { key: string; main: string; decision: string };
   error?: string;
 }
@@ -679,6 +680,42 @@ test("auto command: every result carries harness_off and shell_hook", async (t) 
   const set = await run(f, ["status", "--json"]) as RunResult & { json: AutoJson & { harness_off?: string[]; shell_hook?: boolean } };
   assert.deepEqual(set.json.harness_off, ["codex"]);
   assert.equal(set.json.shell_hook, false);
+});
+
+test("existing Desk approval requires an explicit opt-in for each unverified harness", async (t) => {
+  const f = fixture(t);
+  f.ctx.paths.entryPath = fileURLToPath(new URL("../../dist/index.js", import.meta.url));
+  f.ctx.paths.deskHookBin = hookBinPath(f.rh, process.platform);
+  mkdirSync(dirname(f.ctx.paths.deskHookBin), { recursive: true });
+  writeFileSync(f.ctx.paths.deskHookBin, "");
+  for (const dir of [".claude", ".codex", ".gemini/config", ".cursor", ".copilot", ".vscode", ".config/opencode"]) {
+    mkdirSync(join(f.home, dir), { recursive: true });
+  }
+  writeConsentRecord(f.rh, { v: 1, scope: 1, state: "approved", at: 1, harness_off: [], shell_hook: false, config_dirs: {} });
+  const verified = ["claude-code", "codex", "gemini-cli"];
+  const optIn = ["antigravity", "copilot-cli", "cursor", "opencode"];
+  const harnesses = (result: RunResult) => {
+    assert.equal(result.code, 0, JSON.stringify(result.json));
+    assert.ok(result.json.targets?.every(({ state }) => state === "written" || state === "ok"));
+    return [...new Set(result.json.targets?.map(({ harness }) => harness))].sort();
+  };
+  const upgrade = await run(f, ["apply", "--json"]);
+  assert.deepEqual(harnesses(upgrade), verified);
+  assert.deepEqual((await run(f, ["plan", "--json"])).json.harness_off?.sort(), optIn);
+  assert.equal(existsSync(join(f.home, ".cursor", "hooks.json")), false);
+  assert.equal(existsSync(join(f.home, ".copilot", "hooks", "rocky.json")), false);
+  assert.equal(existsSync(join(f.home, ".gemini", "config", "hooks.json")), false);
+  assert.equal(existsSync(join(f.home, ".vscode", "hooks.json")), false);
+
+  assert.deepEqual(harnesses(await run(f, ["harness", "cursor", "on", "--json"])), [...verified, "cursor"].sort());
+  const consent = readConsentRecord(f.rh);
+  assert.equal(consent.status, "valid");
+  assert.deepEqual(consent.record.harness_on, ["cursor"]);
+  assert.deepEqual(harnesses(await run(f, ["apply", "--json"])), [...verified, "cursor"].sort());
+  assert.equal(existsSync(join(f.home, ".cursor", "hooks.json")), true);
+  await run(f, ["harness", "cursor", "off", "--json"]);
+  assert.deepEqual(harnesses(await run(f, ["apply", "--json"])), verified);
+  assert.equal(existsSync(join(f.home, ".vscode", "hooks.json")), false);
 });
 
 test("auto command: shell off removes only the shell block in any consent state", async (t) => {

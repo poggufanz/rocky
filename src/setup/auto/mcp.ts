@@ -120,7 +120,7 @@ function defaultTargetPath(harness: McpHarnessId, d: DetectEnv): string {
     case "gemini-cli":
       return resolveGeminiSettingsPath(input);
     case "antigravity":
-      return resolveAntigravityMcpPath(d.home);
+      return resolveAntigravityMcpPath(d.home, d.fileExists);
     case "cursor":
       return resolveCursorMcpPath(d.home);
   }

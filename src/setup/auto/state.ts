@@ -18,6 +18,7 @@ export interface ConsentRecord {
   state: ConsentState;
   at: number;
   harness_off: McpHarnessId[];
+  harness_on?: McpHarnessId[];
   shell_hook: boolean;
   config_dirs: Partial<Record<McpHarnessId, ConfigLocation[]>>;
 }
@@ -90,6 +91,8 @@ function parseConsent(raw: string): ConsentRecord | undefined {
   if (parsed.state !== "approved" && parsed.state !== "later" && parsed.state !== "removed") return undefined;
   if (!isFiniteNumber(parsed.at) || typeof parsed.shell_hook !== "boolean") return undefined;
   if (!Array.isArray(parsed.harness_off) || !parsed.harness_off.every(isMcpHarnessId)) return undefined;
+  if (parsed.harness_on !== undefined
+    && (!Array.isArray(parsed.harness_on) || !parsed.harness_on.every(isMcpHarnessId))) return undefined;
   if (!isPlainObject(parsed.config_dirs)) return undefined;
   for (const [id, locations] of Object.entries(parsed.config_dirs)) {
     if (!isMcpHarnessId(id) || !Array.isArray(locations)) return undefined;

@@ -16,6 +16,7 @@ import { AUTO_MCP_HARNESSES, detectHarnesses, validateConfigLocation, type Detec
 import {
   applyAll,
   applyShellOnly,
+  harnessEnabled,
   inspectAll,
   refusalReports,
   removeAll,
@@ -91,7 +92,7 @@ function parseAutoArgs(argv: readonly string[]): Parsed | undefined {
   return undefined;
 }
 
-/** Every consent write keeps the three scope fields a valid record carried. */
+/** Every consent write keeps the scope fields a valid record carried. */
 function consentRecord(
   record: ConsentRecord | undefined,
   state: ConsentState,
@@ -103,6 +104,7 @@ function consentRecord(
     state,
     at,
     harness_off: record === undefined ? [] : [...record.harness_off],
+    ...(record?.harness_on === undefined ? {} : { harness_on: [...record.harness_on] }),
     shell_hook: record?.shell_hook ?? true,
     config_dirs: record === undefined ? {} : { ...record.config_dirs },
   };
@@ -176,8 +178,13 @@ export async function runAutoSetup(
 /** Report the scope fields as the record stands after the action ran. */
 function syncScopeFields(ctx: AutoContext, result: AutoResult): void {
   const read = readConsentRecord(ctx.rockyHome);
-  result.harness_off = read.status === "valid" ? [...read.record.harness_off] : [];
-  result.shell_hook = read.status === "valid" ? read.record.shell_hook : true;
+  const record = read.status === "valid" ? read.record : undefined;
+  result.harness_off = [...(record?.harness_off ?? [])];
+  if (result.action === "plan" || result.action === "status") {
+    const off = detectHarnesses(ctx.detect).map(({ id }) => id).filter((id) => !harnessEnabled(id, record));
+    result.harness_off = [...new Set([...result.harness_off, ...off])];
+  }
+  result.shell_hook = record?.shell_hook ?? true;
 }
 
 async function applyScope(ctx: AutoContext, result: AutoResult, record: ConsentRecord): Promise<void> {
@@ -242,13 +249,18 @@ async function executeAction(
         const next: ConsentRecord = {
           ...record,
           harness_off: record.harness_off.filter((harness) => harness !== parsed.harness),
+          harness_on: [...new Set([...(record.harness_on ?? []), parsed.harness])],
         };
         writeConsentRecord(ctx.rockyHome, next);
         await applyScope(ctx, result, next);
       } else {
-        const next: ConsentRecord = record.harness_off.includes(parsed.harness)
-          ? { ...record, harness_off: [...record.harness_off] }
-          : { ...record, harness_off: [...record.harness_off, parsed.harness] };
+        const next: ConsentRecord = {
+          ...record,
+          harness_off: [...new Set([...record.harness_off, parsed.harness])],
+          ...(record.harness_on === undefined ? {} : {
+            harness_on: record.harness_on.filter((harness) => harness !== parsed.harness),
+          }),
+        };
         writeConsentRecord(ctx.rockyHome, next);
         if (parsed.harness === "codex") result.notes.push(...legacyCodexMcpRemovalNotes(ctx, next));
         result.targets = await removeHarness(ctx, next, parsed.harness);

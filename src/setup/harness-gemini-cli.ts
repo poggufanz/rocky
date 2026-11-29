@@ -20,16 +20,8 @@ export function toGeminiEntry(registration: McpRegistration): Record<string, unk
   };
 }
 
-export function resolveGeminiSettingsPath(input: {
-  env: NodeJS.ProcessEnv;
-  home: string;
-  platform: NodeJS.Platform;
-  appData?: string;
-}): string {
+export function resolveGeminiSettingsPath(input: { env: NodeJS.ProcessEnv; home: string }): string {
   if (typeof input.env.GEMINI_SETTINGS === "string" && input.env.GEMINI_SETTINGS.length > 0) return input.env.GEMINI_SETTINGS;
-  if (input.platform === "win32" && typeof input.appData === "string") {
-    return join(input.appData, "gemini", "settings.json");
-  }
   return join(input.home, ".gemini", "settings.json");
 }
 
@@ -38,8 +30,6 @@ function settingsPathFor(deps: HarnessGeminiDeps): string {
   return resolveGeminiSettingsPath({
     env: deps.env ?? process.env,
     home: deps.home ?? deps.platform.home,
-    platform: deps.platform.platform,
-    appData: deps.platform.appData,
   });
 }
 

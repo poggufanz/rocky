@@ -5,6 +5,7 @@ import { isSafeSessionId } from "../core/agent-session.js";
 import { canonicalPath, isHookLifecyclePhase, pathIdentityHash, type GeminiLifecycleRecord, type TripleFile } from "../core/memory-read.js";
 import { redactSecretsAtBoundary } from "../core/redact.js";
 import { loadHarnessDecoder } from "../harnesses/index.js";
+import type { ListeningHookFields } from "../harnesses/types.js";
 import { handleToolResult, TOOL_RESULT_STDIN_CAP_BYTES } from "./tool-result-hook.js";
 
 const AGENT = "gemini-cli";
@@ -12,7 +13,11 @@ const EMPTY_RESPONSE = "{}";
 export { TOOL_RESULT_STDIN_CAP_BYTES as GEMINI_AGENT_STDIN_CAP_BYTES };
 
 /** Store native observations locally and share the shell advisory handler. */
-export async function geminiAgentHook(stdin: Uint8Array, started = performance.now()): Promise<string> {
+export async function geminiAgentHook(
+  stdin: Uint8Array,
+  started = performance.now(),
+  recordListening?: (fields: ListeningHookFields) => Promise<void>,
+): Promise<string> {
   try {
     if (stdin.byteLength > TOOL_RESULT_STDIN_CAP_BYTES) return EMPTY_RESPONSE;
     const payload: unknown = JSON.parse(Buffer.from(stdin).toString("utf8"));
@@ -20,6 +25,7 @@ export async function geminiAgentHook(stdin: Uint8Array, started = performance.n
     const decoded = decoder?.decodeHook(payload);
     if (!decoder || !decoded || !isSafeSessionId(decoded.sessionId)) return EMPTY_RESPONSE;
     const { eventName, sessionId } = decoded;
+    await recordListening?.(decoded.listening);
 
     if (isHookLifecyclePhase(eventName)) {
       const event: GeminiLifecycleRecord = {
