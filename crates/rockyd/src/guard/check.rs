@@ -92,10 +92,14 @@ fn all_codex_events_match(root: &Value, command: &str) -> bool {
     CODEX_DESK_EVENTS.iter().all(|event| {
         root["hooks"][*event].as_array().is_some_and(|groups| {
             groups.iter().any(|group| {
+                if group.get("matcher").is_some() {
+                    return false;
+                }
                 group["hooks"].as_array().is_some_and(|handlers| {
                     handlers.iter().any(|handler| {
                         handler["type"] == "command"
                             && handler["command"] == command
+                            && handler.get("async").is_none()
                             && handler.get("commandWindows").is_none()
                             && handler.get("command_windows").is_none()
                     })
@@ -200,13 +204,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn codex_hook_drift_requires_every_event_to_have_the_expected_command_without_overrides() {
+    fn codex_hook_fixture() -> (Expected, Value) {
         let path = PathBuf::from("profile/hooks.json");
         let command = "\"/opt/Rocky Desk/rocky-hook\" desk-hook codex";
         let expected = Expected {
             files: vec![ExpectedFile {
-                path: path.clone(),
+                path,
                 snippets: vec![serde_json::to_string(command).unwrap()],
             }],
         };
@@ -215,23 +218,51 @@ mod tests {
             .into_iter()
             .map(|event| (event.to_string(), group.clone()))
             .collect();
-        let complete = serde_json::json!({"hooks": hooks});
+        (expected, serde_json::json!({"hooks": hooks}))
+    }
+
+    #[test]
+    fn codex_hook_drift_requires_every_event_to_have_the_expected_command_without_overrides() {
+        let (expected, complete) = codex_hook_fixture();
+        let path = &expected.files[0].path;
         let mut partial = complete.clone();
-        partial["hooks"] = serde_json::json!({"Stop": group});
+        partial["hooks"] = serde_json::json!({"Stop": complete["hooks"]["Stop"]});
         assert!(missing_paths(&expected, &mut |_| serde_json::to_vec(&complete).ok()).is_empty());
         assert_eq!(
             missing_paths(&expected, &mut |_| serde_json::to_vec(&partial).ok()).as_slice(),
-            std::slice::from_ref(&path)
+            std::slice::from_ref(path)
         );
         for field in ["commandWindows", "command_windows"] {
             let mut overridden = complete.clone();
             overridden["hooks"]["PreToolUse"][0]["hooks"][0][field] = serde_json::json!("other");
             assert_eq!(
                 missing_paths(&expected, &mut |_| serde_json::to_vec(&overridden).ok()).as_slice(),
-                std::slice::from_ref(&path),
+                std::slice::from_ref(path),
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn codex_hook_drift_flags_a_legacy_wildcard_matcher() {
+        let (expected, mut hooks_file) = codex_hook_fixture();
+        hooks_file["hooks"]["PostToolUse"][0]["matcher"] = serde_json::json!("*");
+
+        assert_eq!(
+            missing_paths(&expected, &mut |_| serde_json::to_vec(&hooks_file).ok()).as_slice(),
+            std::slice::from_ref(&expected.files[0].path)
+        );
+    }
+
+    #[test]
+    fn codex_hook_drift_flags_an_asynchronous_stop_handler() {
+        let (expected, mut hooks_file) = codex_hook_fixture();
+        hooks_file["hooks"]["Stop"][0]["hooks"][0]["async"] = serde_json::json!(true);
+
+        assert_eq!(
+            missing_paths(&expected, &mut |_| serde_json::to_vec(&hooks_file).ok()).as_slice(),
+            std::slice::from_ref(&expected.files[0].path)
+        );
     }
 
     #[test]

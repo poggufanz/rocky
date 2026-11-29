@@ -268,6 +268,7 @@ export async function uninstallDeskHooks(
 }
 
 export const CODEX_DESK_MARKER = "desk-hook codex";
+const CODEX_DESK_WINDOWS_PREFIX = "& '";
 
 export const CODEX_DESK_EVENTS = [
   "SessionStart",
@@ -281,17 +282,8 @@ export const CODEX_DESK_EVENTS = [
   "Interrupt",
 ] as const;
 
-const CODEX_DESK_MATCHER_EVENTS = new Set<string>([
-  "SessionStart",
-  "PreToolUse",
-  "PermissionRequest",
-  "PostToolUse",
-  "SubagentStart",
-  "SubagentStop",
-]);
-
-export function codexDeskHookCommand(hookBin: string, fileExists: (path: string) => boolean = isRegularFile): string {
-  const bin = requireSafeAbsolutePath(hookBin, "Codex desk hook");
+function codexDeskHookPathStyle(bin: string): "windows" | "posix" {
+  requireSafeAbsolutePath(bin, "Codex desk hook");
   if (/["%!]/.test(bin)) throw new Error("Codex desk hook path is unsafe for command line");
   const windowsPath = win32.isAbsolute(bin) && !posix.isAbsolute(bin);
   if (windowsPath && win32.parse(bin).root === "\\") {
@@ -301,7 +293,17 @@ export function codexDeskHookCommand(hookBin: string, fileExists: (path: string)
   if (/[\\/]$/.test(bin) || (name !== "rocky-hook" && name !== "rocky-hook.exe")) {
     throw new Error("Codex desk hook path must be the rocky-hook binary");
   }
+  return windowsPath ? "windows" : "posix";
+}
+
+export function codexDeskHookCommand(bin: string, fileExists: (path: string) => boolean = isRegularFile): string {
+  const style = codexDeskHookPathStyle(bin);
   if (!fileExists(bin)) throw new Error("Codex desk hook path does not exist");
+  if (style === "windows") {
+    // PowerShell invokes a quoted path with &, and treats smart single quotes as delimiters too.
+    const literal = bin.replace(/['\u2018-\u201b]/g, "$&$&");
+    return CODEX_DESK_WINDOWS_PREFIX + literal + "' " + CODEX_DESK_MARKER;
+  }
   return quotePath(bin) + " " + CODEX_DESK_MARKER;
 }
 
@@ -309,8 +311,16 @@ export function isRockyCodexDeskHookCommand(command: string): boolean {
   const suffix = " " + CODEX_DESK_MARKER;
   if (typeof command !== "string" || !command.endsWith(suffix)) return false;
   try {
+    const windowsSuffix = "'" + suffix;
+    if (command.startsWith(CODEX_DESK_WINDOWS_PREFIX) && command.endsWith(windowsSuffix)) {
+      const bin = command.slice(CODEX_DESK_WINDOWS_PREFIX.length, -windowsSuffix.length)
+        .replace(/(['\u2018-\u201b])\1/g, "$1");
+      return codexDeskHookCommand(bin, () => true) === command;
+    }
     const parsed = parseQuotedCommandPath(command, 0);
-    return command.slice(parsed.next) === suffix && codexDeskHookCommand(parsed.value, () => true) === command;
+    if (command.slice(parsed.next) !== suffix) return false;
+    codexDeskHookPathStyle(parsed.value);
+    return quotePath(parsed.value) + suffix === command;
   } catch {
     return false;
   }
@@ -319,12 +329,10 @@ export function isRockyCodexDeskHookCommand(command: string): boolean {
 export function buildCodexDeskHookEntries(command: string): Record<string, unknown> {
   if (!isRockyCodexDeskHookCommand(command)) throw new Error("Codex desk hook command is invalid");
   const entries: Record<string, unknown> = {};
+  // Codex CLI 0.172.0 can exit before async PostToolUse and Stop hooks write their spool files.
   for (const event of CODEX_DESK_EVENTS) {
-    // Codex CLI 0.171.0 lists async command hooks and caps Interrupt at 3 seconds.
-    const hook = { type: "command", command, timeout: event === "Interrupt" ? 3 : 5, async: true };
-    entries[event] = CODEX_DESK_MATCHER_EVENTS.has(event)
-      ? [{ matcher: "*", hooks: [hook] }]
-      : [{ hooks: [hook] }];
+    const hook = { type: "command", command, timeout: event === "Interrupt" ? 3 : 5 };
+    entries[event] = [{ hooks: [hook] }];
   }
   return entries;
 }
