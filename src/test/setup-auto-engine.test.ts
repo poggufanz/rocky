@@ -309,6 +309,26 @@ test("a detected harness whose config folder does not exist yet gets no target",
   assert.equal((await removeAll(f.ctx, undefined)).some((report) => report.path === geminiPath), false);
 });
 
+for (const profile of ["antigravity-cli", "antigravity-ide"]) {
+  test(`auto setup reports the unresolved MCP path for a ${profile} profile`, async (t) => {
+    const { home, ctx } = fixture(t);
+    mkdirSync(join(home, ".gemini", profile), { recursive: true });
+    const parent = join(home, ".gemini", "antigravity");
+    const path = join(parent, "mcp_config.json");
+    const record: ConsentRecord = {
+      v: 1, scope: 1, state: "approved", at: ctx.now(), harness_off: [], shell_hook: false, config_dirs: {},
+    };
+    const target = { harness: "antigravity", kind: "mcp", path };
+    const mcpReport = (reports: ReturnType<typeof inspectAll>) => reports.find((report) => report.path === path);
+    const unresolved = { ...target, state: "refused", detail: "parent directory is missing" };
+    assert.deepEqual(mcpReport(inspectAll(ctx, record)), unresolved);
+    assert.deepEqual(mcpReport(await applyAll(ctx, record)), unresolved);
+    assert.equal(existsSync(parent), false);
+    mkdirSync(parent);
+    assert.deepEqual(mcpReport(await applyAll(ctx, record)), { ...target, state: "written" });
+  });
+}
+
 test("Antigravity migrates hooks to Desk in place and leaves conflicting workspace hooks read-only", async (t) => {
   const { root, home, ctx } = fixture(t);
   const configDir = join(home, ".gemini", "config");
@@ -355,6 +375,13 @@ test("Antigravity migrates hooks to Desk in place and leaves conflicting workspa
   const hookName = process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook";
   const foreignDeskPath = join(root, "foreign", hookName);
   const foreignDesk = `${deskHookCommandFor(foreignDeskPath, "antigravity", () => true)} Stop`;
+  const narrowPath = ["rocky", "PreToolUse", 0];
+  assert.equal(editJsoncPathsAtomicSync(path, [
+    { path: [...narrowPath, "matcher"], value: "run_command" },
+    { path: [...narrowPath, "hooks", 0], value: { command: "user-shell-audit" }, insert: true },
+    { path: ["rocky", "PostToolUse", 0, "matcher"], value: undefined },
+  ]).status, "written");
+  assert.equal(inspectAll(ctx, record).find((report) => report.path === path)?.state, "stale");
   const current = readFileSync(path, "utf8")
     .replace(JSON.stringify(`${cli} Stop`), `${JSON.stringify(`${cli} Stop`)} /* keep command */, "timeout": 11`)
     .replace(/"Stop":\s*\[/u, `"Stop": [ /* keep foreign */ { "command": ${JSON.stringify(foreign)} }, { "command": ${JSON.stringify(foreignDesk)} },`);
@@ -370,6 +397,14 @@ test("Antigravity migrates hooks to Desk in place and leaves conflicting workspa
     assert.ok(installed.includes(fragment), fragment);
   }
   for (const event of ["PreToolUse", "PostToolUse", "Stop"]) assert.ok(installed.includes(JSON.stringify(`${desk} ${event}`)));
+  const parsed = readJsoncObject(path);
+  assert.equal(parsed.status, "valid");
+  const hooks = JSON.parse(JSON.stringify(parsed.value.rocky));
+  assert.deepEqual(hooks.PreToolUse, [
+    { matcher: "run_command", hooks: [{ command: "user-shell-audit" }] },
+    { matcher: "*", hooks: [{ type: "command", command: `${desk} PreToolUse` }] },
+  ]);
+  assert.deepEqual(hooks.PostToolUse, [{ hooks: [{ type: "command", command: `${desk} PostToolUse` }] }]);
   assert.ok(readFileSync(mcp, "utf8").includes("/* keep MCP */"));
   assert.ok((await applyAll(ctx, record)).every(({ state }) => state === "ok"));
   assert.equal(readFileSync(path, "utf8"), installed);

@@ -556,13 +556,16 @@ impl Engine {
         let mut prompts: VecDeque<PromptIn> = out.prompts.iter().cloned().collect();
         let mut touched_turns: HashSet<TurnId> = HashSet::new();
 
-        for (ev, recv_ms) in &out.events {
+        for (index, (ev, recv_ms)) in out.events.iter().enumerate() {
             let repo = self.resolve_session_repo(ev, repo_of);
             let key = AgentKey {
                 session_id: ev.session_id.clone(),
                 agent_id: ev.agent_id.clone().unwrap_or_default(),
             };
 
+            if out.implicit_turn_starts.contains(&index) {
+                self.tracker.open_turn_at_first_tool(ev, *recv_ms, &repo);
+            }
             let signals = self.tracker.on_event(ev, *recv_ms, &repo);
             if ev.hook_event_name == "SubagentStart" {
                 self.record_parent_for_subagent(&key);
@@ -1521,6 +1524,120 @@ mod tests {
             prompt: None,
             truncated: false,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn antigravity_tool_hooks_build_separate_done_and_failed_cards_without_a_prompt() {
+        use crate::history::History;
+        use crate::spool::Ingestor;
+        use crate::state::StatusState;
+        use rocky_proto::cards::{BlockVia, CardStatus};
+        use rocky_proto::hook::{Capture, parse_hook_payload_for_with_event};
+        use rocky_proto::pipe::{Status, TimelineKind};
+        use rocky_proto::spool::{SPOOL_VERSION, SpoolBody, SpoolRecord};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().unwrap();
+        let spool = home.path().join("spool");
+        fs::create_dir(&spool).unwrap();
+        let root = "/work/demo";
+        let capture = Capture {
+            tool_text: false,
+            prompt: false,
+        };
+        let session = "antigravity-session";
+        for (start, path, reason) in [
+            (1_000, "first.ts", "model_stop"),
+            (1_300, "second.ts", "error"),
+        ] {
+            let tool = json!({
+                "conversationId": session, "workspacePaths": [root], "stepIdx": 1,
+                "toolCall": {"name": "write_to_file", "args": {"TargetFile": format!("{root}/{path}")}}
+            });
+            let stop = json!({"conversationId": session, "terminationReason": reason});
+            for (phase, recv_ms, payload) in [
+                ("PreToolUse", start, &tool),
+                ("PostToolUse", start + 100, &tool),
+                ("Stop", start + 200, &stop),
+            ] {
+                let event = parse_hook_payload_for_with_event(
+                    "antigravity",
+                    &serde_json::to_vec(payload).unwrap(),
+                    capture,
+                    Some(phase),
+                )
+                .unwrap();
+                let record = SpoolRecord {
+                    v: SPOOL_VERSION,
+                    harness: "antigravity".into(),
+                    recv_ms,
+                    config_dir: None,
+                    body: SpoolBody::Event { event },
+                };
+                fs::write(
+                    spool.join(format!("{recv_ms:013}-1.json")),
+                    serde_json::to_vec(&record).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let mut repo_of = |_: &str| RepoInfo {
+            root: Some(root.into()),
+            main_root: Some(root.into()),
+            name: "demo".into(),
+            branch: None,
+        };
+        let mut state = StatusState::new();
+        let mut history = History::open(&home.path().join("history"), 1024 * 1024, true);
+        let out =
+            Ingestor::new().ingest_once(&spool, &mut state, &mut repo_of, &mut history, 1_500);
+        assert!(out.prompts.is_empty());
+        assert_eq!(out.events.last().unwrap().0.hook_event_name, "StopFailure");
+        let key = AgentKey {
+            session_id: session.into(),
+            agent_id: String::new(),
+        };
+        assert_eq!(state.get(&key).unwrap().status, Status::Failed);
+        let timeline = state.timeline(&key);
+        assert_eq!(timeline.last().unwrap().kind, TimelineKind::TurnFailed);
+
+        let mut engine = Engine::new(home.path().to_path_buf(), 1).with_user_home(None);
+        let flushes = engine.on_ingest(&out, &mut repo_of, 1_500);
+        assert_eq!(
+            flushes
+                .iter()
+                .map(|flush| flush.post_ms)
+                .collect::<Vec<_>>(),
+            [1_100, 1_400]
+        );
+        let ctx = EngineCtx {
+            cards: true,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cards = Vec::new();
+        while cards.len() < 2 && Instant::now() < deadline {
+            cards.extend(engine.poll(1_500, &ctx));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cards.sort_by_key(|card| card.started_ms);
+        assert_eq!(cards.len(), 2);
+        for (card, (start, end, status, path)) in cards.iter().zip([
+            (1_000, 1_200, CardStatus::Done, "first.ts"),
+            (1_300, 1_500, CardStatus::Failed, "second.ts"),
+        ]) {
+            assert_eq!(
+                (card.started_ms, card.ended_ms, card.status),
+                (start, Some(end), status)
+            );
+            assert!(card.prompt.is_empty());
+            assert_eq!(card.blocks.len(), 1);
+            let block = &card.blocks[0];
+            assert_eq!(block.via, BlockVia::Edit);
+            assert_eq!(block.path, path);
+            assert_eq!(block.tool_use_ids, ["step-1"]);
         }
     }
 

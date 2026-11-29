@@ -71,6 +71,11 @@ function resolverInput(d: DetectEnv): {
   return { env: d.env, home: d.home, platform: d.platform, appData: d.appData };
 }
 
+export function hasAntigravityProfile(d: DetectEnv): boolean {
+  return d.fileExists(join(d.home, ".gemini", "antigravity-cli"))
+    || d.fileExists(join(d.home, ".gemini", "antigravity-ide"));
+}
+
 const PROBES: Record<McpHarnessId, HarnessProbe> = {
   "claude-code": {
     binaries: ["claude"],
@@ -102,8 +107,7 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   antigravity: {
     binaries: ["agy"],
     configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home)))
-      || d.fileExists(join(d.home, ".gemini", "antigravity-cli"))
-      || d.fileExists(join(d.home, ".gemini", "antigravity-ide")),
+      || hasAntigravityProfile(d),
   },
 };
 

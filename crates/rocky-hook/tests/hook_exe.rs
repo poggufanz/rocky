@@ -102,6 +102,15 @@ fn antigravity_responses_are_exact_and_desk_projects_native_hooks() {
             (0, response.to_vec(), vec![])
         );
     }
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(
+        run(
+            &["desk-hook", "antigravity", "Stop"],
+            br#"{"conversationId":"failed","terminationReason":"error"}"#,
+            home.path(),
+        ),
+        (0, br#"{"decision":""}"#.to_vec(), vec![]),
+    );
 }
 
 fn read_record(path: &Path) -> SpoolRecord {

@@ -107,6 +107,8 @@ pub struct IngestOutput {
     pub config_locations: Vec<(String, String)>,
     pub prompts: Vec<PromptIn>,
     pub events: Vec<(HookEvent, u64)>,
+    /// Indices in `events` where the spool harness starts a turn at its first tool.
+    pub implicit_turn_starts: HashSet<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -148,6 +150,7 @@ impl Ingestor {
         let mut config_locations = Vec::new();
         let mut prompts = Vec::new();
         let mut events = Vec::new();
+        let mut implicit_turn_starts = HashSet::new();
         for path in json_files(spool) {
             if self.applied.contains(&path) {
                 // Applied earlier, history line already written; only re-try
@@ -219,6 +222,9 @@ impl Ingestor {
                                 }
                             } else {
                                 self.health.late_events += 1;
+                            }
+                            if rec.harness == "antigravity" && ev.hook_event_name == "PreToolUse" {
+                                implicit_turn_starts.insert(events.len());
                             }
                             events.push((
                                 HookEvent {
@@ -304,6 +310,7 @@ impl Ingestor {
             config_locations,
             prompts,
             events,
+            implicit_turn_starts,
         }
     }
 

@@ -211,6 +211,7 @@ struct AntigravityFields {
     workspace_paths: Option<Vec<String>>,
     step_idx: Option<u64>,
     tool_call: Option<AntigravityToolCall>,
+    termination_reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -507,6 +508,11 @@ fn parse_vendor_family<'a>(
     .and_then(|tool| serde_json::from_str::<ClineToolCall<'_>>(tool.get()).ok())
     .unwrap_or_default();
     let normalized = match (harness, original_name, vendor.status.as_deref()) {
+        ("antigravity", "Stop", _)
+            if antigravity.termination_reason.as_deref() == Some("error") =>
+        {
+            "StopFailure"
+        }
         ("antigravity", "PostToolUse", _)
             if raw
                 .error

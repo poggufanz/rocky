@@ -55,13 +55,13 @@ export function antigravityHookEdits(root: JsonObject, command: string | undefin
       const entries: unknown = definition?.[event];
       if (!Array.isArray(entries)) continue;
       const path = [name, event];
-      const editHandlers = (hooks: unknown[], hookPath: (string | number)[]) => {
+      const editHandlers = (hooks: unknown[], hookPath: (string | number)[], coversAllTools: boolean) => {
         for (let i = hooks.length - 1; i >= 0; i--) {
           const hook = hooks[i];
           if (!ownsHook(hook, deskBins)) continue;
           owned = true;
           disabled ||= definition?.enabled === false;
-          if (desired !== undefined && !kept) {
+          if (desired !== undefined && !kept && coversAllTools) {
             kept = true;
             if (asFields(hook)?.command !== desired) edits.push({ path: [...hookPath, i, "command"], value: desired });
           } else {
@@ -73,11 +73,12 @@ export function antigravityHookEdits(root: JsonObject, command: string | undefin
         for (const [i, value] of entries.entries()) {
           const group = asFields(value);
           if (Array.isArray(group?.hooks)) {
-            editHandlers(group.hooks, [...path, i, "hooks"]);
+            editHandlers(group.hooks, [...path, i, "hooks"], group.matcher === undefined
+              || group.matcher === "*" || group.matcher === "");
           }
         }
       } else {
-        editHandlers(entries, path);
+        editHandlers(entries, path, true);
       }
     }
 

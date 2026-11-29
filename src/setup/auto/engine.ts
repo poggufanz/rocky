@@ -8,7 +8,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, un
 import { dirname, join } from "node:path";
 import type { McpRegistration } from "../clients.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
-import { AUTO_MCP_HARNESSES, detectHarnesses, type DetectEnv } from "./detect.js";
+import { AUTO_MCP_HARNESSES, detectHarnesses, hasAntigravityProfile, type DetectEnv } from "./detect.js";
 import {
   AUTO_HOOK_ADAPTERS,
   type AutoHookAdapter,
@@ -79,16 +79,16 @@ function locationsOf(record: ConsentRecord | undefined, harness: McpHarnessId): 
 }
 
 /**
- * A default MCP target whose config folder does not exist yet belongs to a
- * harness that was installed but never run. Rocky never creates that folder,
- * so the target is left out until the folder appears and the hourly detection
- * picks it up, instead of showing a refusal for something nothing went wrong in.
+ * Leave out default MCP targets for uninitialized installs until their folders
+ * appear. An initialized Antigravity CLI or IDE can use a separate profile
+ * folder, so keep its missing MCP target visible in setup reports.
  */
 function readyMcpTargets(harness: McpHarnessId, d: DetectEnv, locations: readonly string[]) {
   // Codex MCP registration edits config.toml, which Desk auto-setup keeps read-only.
   if (harness === "codex") return [];
-  return mcpTargets(harness, d, locations)
-    .filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
+  const targets = mcpTargets(harness, d, locations);
+  if (harness === "antigravity" && hasAntigravityProfile(d)) return targets;
+  return targets.filter((target) => target.source !== undefined || existsSync(dirname(target.path)));
 }
 
 function scopeOf(ctx: AutoContext, record: ConsentRecord | undefined): Scope {

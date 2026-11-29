@@ -263,6 +263,31 @@ impl Tracker {
         self.open_turn(main_key)
     }
 
+    /// Opens the main turn for a harness whose first observable event is a tool start.
+    pub(super) fn open_turn_at_first_tool(
+        &mut self,
+        ev: &HookEvent,
+        recv_ms: u64,
+        repo: &RepoInfo,
+    ) {
+        let key = agent_key(ev);
+        if !key.agent_id.is_empty()
+            || ev.tool_name.is_none()
+            || self.open_by_agent.contains_key(&key)
+        {
+            return;
+        }
+        // A delayed tool start before the previous Stop still belongs to that turn.
+        if self.closed_turn_for(&key, recv_ms).is_some_and(|id| {
+            self.turns[&id]
+                .ended_ms
+                .is_some_and(|ended| recv_ms <= ended)
+        }) {
+            return;
+        }
+        self.insert_primary_turn(key, recv_ms, ev, repo);
+    }
+
     /// Processes one hook event and returns signals for closed turns, late updates, and edits.
     pub fn on_event(
         &mut self,
@@ -279,21 +304,7 @@ impl Tracker {
                     return signals;
                 }
                 if self.close_open_if_not_newer(&key, recv_ms, &mut signals) {
-                    self.insert_open_turn(Turn {
-                        agent: key,
-                        turn_id: ev.turn_id.clone(),
-                        agent_type: ev.agent_type.clone().unwrap_or_default(),
-                        parent: None,
-                        cwd: ev.cwd.clone(),
-                        repo: repo.clone(),
-                        prompt: None,
-                        started_ms: recv_ms,
-                        ended_ms: None,
-                        status: TurnEnd::Open,
-                        transcript_path: ev.transcript_path.clone(),
-                        last_assistant_message: None,
-                        windows: Vec::new(),
-                    });
+                    self.insert_primary_turn(key, recv_ms, ev, repo);
                 }
             }
             "Stop" | "StopFailure" => {
@@ -630,6 +641,30 @@ impl Tracker {
             .or_default()
             .insert(key);
         turn_id
+    }
+
+    fn insert_primary_turn(
+        &mut self,
+        key: AgentKey,
+        recv_ms: u64,
+        ev: &HookEvent,
+        repo: &RepoInfo,
+    ) {
+        self.insert_open_turn(Turn {
+            agent: key,
+            turn_id: ev.turn_id.clone(),
+            agent_type: ev.agent_type.clone().unwrap_or_default(),
+            parent: None,
+            cwd: ev.cwd.clone(),
+            repo: repo.clone(),
+            prompt: None,
+            started_ms: recv_ms,
+            ended_ms: None,
+            status: TurnEnd::Open,
+            transcript_path: ev.transcript_path.clone(),
+            last_assistant_message: None,
+            windows: Vec::new(),
+        });
     }
 
     /// Closes an open turn as Unclosed if it started at or before `recv_ms`.
