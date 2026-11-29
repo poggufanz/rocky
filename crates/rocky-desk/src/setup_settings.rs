@@ -2,11 +2,11 @@
 //! decisions, history deletion and Remove Rocky. Rendering lives in
 //! `ui/setup_settings.rs`; nothing here touches the wire or the window.
 
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use rocky_proto::pipe::{
     CaptureHealth, CaptureState, ConsentState, PendingRepo, RepoDecisionState, RepoEntry,
-    ServerMsg, SetupHealth, SetupTarget, TargetState,
+    ServerMsg, SetupHealth, SetupTarget, TargetHealth, TargetState,
 };
 
 use crate::i18n::{Msg, SetupMsg};
@@ -299,6 +299,21 @@ fn rank(state: TargetState) -> u8 {
         TargetState::Missing | TargetState::Stale | TargetState::NotConsented => 2,
         TargetState::Ok | TargetState::Written => 1,
     }
+}
+
+/// Counts enabled agent tools whose worst reported target is healthy.
+pub(crate) fn connected_agent_count(targets: &[TargetHealth], harness_off: &[String]) -> usize {
+    let mut worst_by_harness = BTreeMap::<&str, u8>::new();
+    for target in targets.iter().filter(|t| {
+        !t.harness.is_empty() && t.harness != SHELL_HARNESS && !harness_off.contains(&t.harness)
+    }) {
+        let worst = worst_by_harness.entry(&target.harness).or_default();
+        *worst = (*worst).max(rank(target.state));
+    }
+    worst_by_harness
+        .values()
+        .filter(|&&worst| worst == rank(TargetState::Ok))
+        .count()
 }
 
 fn probe_view(probes: &[Probe], fmt_time: &dyn Fn(u64) -> String) -> ProbeView {

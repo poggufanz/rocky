@@ -40,10 +40,6 @@ pub enum SetupMsg {
         path: String,
         n: u32,
     },
-    /// Target lines cut from the strip.
-    More {
-        n: u64,
-    },
     /// `error` is data from the daemon and is shown as received. It may be empty.
     Failed {
         root: String,
@@ -234,8 +230,6 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
             path: "C:/Users/me/.claude/settings.json".into(),
             n: 6,
         },
-        SetupMsg::More { n: 3 },
-        SetupMsg::More { n: 1 },
         SetupMsg::Failed {
             root: "C:/work/app".into(),
             error: "Node could not start.".into(),
@@ -412,7 +406,6 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::Fighting { path, n } => {
             format!("{path} keeps losing Rocky entries ({n} times in 10 minutes).")
         }
-        SetupMsg::More { n } => format!("{n} more setup {}.", plural(*n, "problem", "problems")),
         SetupMsg::Failed { root, error } => {
             format!("Capture for {root} failed{}.", error_suffix(error))
         }
@@ -618,7 +611,6 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::Fighting { path, n } => {
             format!("{path} terus kehilangan entri Rocky ({n} kali dalam 10 menit).")
         }
-        SetupMsg::More { n } => format!("{n} masalah setup lain."),
         SetupMsg::Failed { root, error } => {
             format!("Capture untuk {root} gagal{}.", error_suffix(error))
         }

@@ -1,12 +1,10 @@
 //! Settings diagnostics for the setup guard: which problems with Rocky's config
 //! entries the desk reports, and in what order.
 
-use std::collections::BTreeSet;
-
 use rocky_proto::pipe::{ConsentState, FIGHT_LIMIT, SetupHealth, TargetHealth, TargetState};
 
 use crate::i18n::{Msg, SetupMsg, UiLang};
-use crate::setup_settings::SHELL_HARNESS;
+use crate::setup_settings::connected_agent_count;
 
 /// Summarizes current agent tool connections and the Settings notice list.
 pub(crate) fn setup_status_summary(
@@ -17,19 +15,7 @@ pub(crate) fn setup_status_summary(
 ) -> String {
     let agents = setup
         .filter(|s| s.consent_state == ConsentState::Approved && s.cli_found)
-        .map_or(0, |s| {
-            s.targets
-                .iter()
-                .filter(|t| {
-                    matches!(t.state, TargetState::Ok | TargetState::Written)
-                        && !t.harness.is_empty()
-                        && t.harness != SHELL_HARNESS
-                        && !harness_off.contains(&t.harness)
-                })
-                .map(|t| t.harness.as_str())
-                .collect::<BTreeSet<_>>()
-                .len()
-        });
+        .map_or(0, |s| connected_agent_count(&s.targets, harness_off));
     match lang {
         UiLang::En => {
             let agent = if agents == 1 { "agent" } else { "agents" };
@@ -39,9 +25,6 @@ pub(crate) fn setup_status_summary(
         UiLang::Id => format!("{agents} agen terhubung · {notices} catatan"),
     }
 }
-
-/// Target lines Settings shows before the "more" summary.
-pub const SETUP_LINES: usize = 5;
 
 /// Setup lines in display order. The new-version line shows whatever the consent
 /// state is. Everything else shows only after the owner approved setup, because
@@ -59,12 +42,7 @@ pub fn setup_lines(setup: &SetupHealth) -> Vec<Msg> {
             path: setup.cli_missing.clone(),
         }));
     }
-    let mut targets = setup.targets.iter().filter_map(target_line);
-    lines.extend(targets.by_ref().take(SETUP_LINES));
-    let cut = targets.count();
-    if cut > 0 {
-        lines.push(Msg::Setup(SetupMsg::More { n: cut as u64 }));
-    }
+    lines.extend(setup.targets.iter().filter_map(target_line));
     lines
 }
 
@@ -104,8 +82,9 @@ pub(crate) fn target_line(t: &TargetHealth) -> Option<Msg> {
 mod tests {
     use super::*;
     use crate::i18n::{en, id};
+    use crate::setup_settings::{Tone, harness_rows};
     use crate::view::{Conn, Model};
-    use rocky_proto::pipe::{Gap, GapReason, Health, ServerMsg};
+    use rocky_proto::pipe::{Gap, GapReason, Health, ServerMsg, SetupTarget};
 
     fn target(state: TargetState, harness: &str, path: &str) -> TargetHealth {
         TargetHealth {
@@ -143,6 +122,27 @@ mod tests {
         assert_eq!(
             setup_status_summary(UiLang::En, None, &[], 0),
             "0 agents connected · 0 notices"
+        );
+    }
+
+    #[test]
+    fn setup_chip_excludes_a_harness_that_settings_marks_failed() {
+        let mcp = target(TargetState::Ok, "codex", "/h/codex.toml");
+        let mut hook = target(TargetState::Error, "codex", "/h/hooks.json");
+        hook.kind = "hook".into();
+        let plan = [SetupTarget {
+            harness: mcp.harness.clone(),
+            kind: mcp.kind.clone(),
+            path: mcp.path.clone(),
+            state: mcp.state,
+            detail: None,
+        }];
+        let setup = approved(vec![mcp, hook]);
+        let rows = harness_rows(&plan, &[], &setup, &crate::clock::utc_hhmm);
+        assert!(matches!(rows[0].tone, Tone::Bad));
+        assert_eq!(
+            setup_status_summary(UiLang::En, Some(&setup), &[], 1),
+            "0 agents connected · 1 notice"
         );
     }
 
@@ -340,31 +340,40 @@ mod tests {
     }
 
     #[test]
-    fn setup_lines_are_bounded() {
-        let eight: Vec<_> = (0..8)
-            .map(|i| target(TargetState::Error, "codex", &format!("/h/{i}.json")))
-            .collect();
-        let lines = setup_lines(&approved(eight));
-        assert_eq!(lines.len(), SETUP_LINES + 1);
+    fn warnings_and_setup_chip_include_every_setup_target_error() {
+        let paths: Vec<_> = (0..8).map(|i| format!("/h/{i}.json")).collect();
+        let mut model = Model::new();
+        model.apply(ServerMsg::Health {
+            health: Health {
+                setup: approved(
+                    paths
+                        .iter()
+                        .map(|path| target(TargetState::Error, "codex", path))
+                        .collect(),
+                ),
+                ..Health::default()
+            },
+        });
+        model.set_conn(Conn::Connected);
+        let warnings = model.warnings(&crate::clock::utc_hhmm);
         assert_eq!(
-            lines[0],
-            Msg::Setup(SetupMsg::RepairFailed {
-                path: "/h/0.json".into(),
-                error: String::new()
-            })
+            setup_status_summary(UiLang::En, Some(&model.health().setup), &[], warnings.len()),
+            "0 agents connected · 8 notices"
         );
         assert_eq!(
-            lines[4],
-            Msg::Setup(SetupMsg::RepairFailed {
-                path: "/h/4.json".into(),
-                error: String::new()
-            })
+            warnings,
+            paths
+                .into_iter()
+                .map(|path| Msg::Setup(SetupMsg::RepairFailed {
+                    path,
+                    error: String::new(),
+                }))
+                .collect::<Vec<_>>()
         );
-        assert_eq!(lines[5], Msg::Setup(SetupMsg::More { n: 3 }));
     }
 
     #[test]
-    fn exactly_five_target_lines_have_no_summary_and_ok_rows_do_not_count() {
+    fn healthy_targets_do_not_add_diagnostics() {
         let mut targets: Vec<_> = (0..5)
             .map(|i| target(TargetState::Changed, "codex", &format!("/h/{i}.json")))
             .collect();
@@ -376,24 +385,6 @@ mod tests {
             lines
                 .iter()
                 .all(|m| matches!(m, Msg::Setup(SetupMsg::Changed { .. })))
-        );
-    }
-
-    #[test]
-    fn version_and_cli_lines_do_not_count_toward_the_bound() {
-        let mut setup = approved(
-            (0..5)
-                .map(|i| target(TargetState::Changed, "codex", &format!("/h/{i}.json")))
-                .collect(),
-        );
-        setup.version_mismatch = true;
-        setup.cli_found = false;
-        let lines = setup_lines(&setup);
-        assert_eq!(lines.len(), 7);
-        assert!(
-            !lines
-                .iter()
-                .any(|m| matches!(m, Msg::Setup(SetupMsg::More { .. })))
         );
     }
 
@@ -469,16 +460,6 @@ mod tests {
                 Msg::Setup(SetupMsg::Fighting { path: path(), n: 6 }),
                 "/h/c.json keeps losing Rocky entries (6 times in 10 minutes).",
                 "/h/c.json terus kehilangan entri Rocky (6 kali dalam 10 menit).",
-            ),
-            (
-                Msg::Setup(SetupMsg::More { n: 3 }),
-                "3 more setup problems.",
-                "3 masalah setup lain.",
-            ),
-            (
-                Msg::Setup(SetupMsg::More { n: 1 }),
-                "1 more setup problem.",
-                "1 masalah setup lain.",
             ),
         ];
         for (msg, want_en, want_id) in cases {

@@ -30,18 +30,24 @@ pub(crate) fn clean_display_title(text: &str, lang: UiLang) -> String {
         wrapped = true;
         body = rest.trim_start();
     }
-    let body = if wrapped {
-        body.split_once("\n<t3_code_instructions>")
-            .map_or(body, |(request, _)| request)
-    } else {
-        body.split(['\r', '\n']).next().unwrap_or_default()
-    };
-    let normalized = body
-        .split(|c: char| c.is_whitespace() || c.is_control())
+    let mut lines = body.split(['\r', '\n']);
+    let normalized = std::iter::once(lines.next().unwrap_or_default())
+        .chain(
+            lines.take_while(|line| wrapped && !line.trim_start().starts_with(INSTRUCTIONS_OPEN)),
+        )
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || c.is_control()))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
     let mut title = strip_block_markers(&normalized);
+    let after_number = title.trim_start_matches(|c: char| c.is_ascii_digit());
+    if wrapped
+        && after_number.len() < title.len()
+        && let Some(rest) = after_number.strip_prefix(['.', ')'])
+        && (rest.is_empty() || rest.starts_with(' '))
+    {
+        title = rest.trim_start();
+    }
     if title.is_empty() {
         return card_text(lang, &CardMsg::AgentSession);
     }
@@ -185,6 +191,24 @@ Fix the parser in src/cart.rs. Run the tests afterward."#;
         assert_eq!(
             clean_display_title(text, UiLang::En),
             "Fix the parser in src/cart.rs."
+        );
+    }
+
+    #[test]
+    fn forwarded_title_ignores_an_indented_instruction_block() {
+        let text = r#"[T3 Code: the agent in T3 thread "802a7903-f216-4b4b-92a6-6ca2b1c0cad5" sent this message, not the user.]
+Fix checkout
+  <t3_code_instructions>Internal note</t3_code_instructions>"#;
+        assert_eq!(clean_display_title(text, UiLang::En), "Fix checkout");
+    }
+
+    #[test]
+    fn forwarded_title_uses_the_text_of_the_first_numbered_item() {
+        let text = r#"[T3 Code: the agent in T3 thread "802a7903-f216-4b4b-92a6-6ca2b1c0cad5" sent this message, not the user.]
+1. Fix checkout totals. 2. Run tests."#;
+        assert_eq!(
+            clean_display_title(text, UiLang::En),
+            "Fix checkout totals."
         );
     }
 
