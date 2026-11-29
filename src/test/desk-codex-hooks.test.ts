@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { rockyHookCommand } from "../setup/agent-hooks.js";
 import { runAutoCommand } from "../setup/auto/command.js";
 import type { AutoContext, AutoResult } from "../setup/auto/engine.js";
-import { readExpected, writeConsentRecord } from "../setup/auto/state.js";
+import { readConsentRecord, readExpected, writeConsentRecord, writeExpected } from "../setup/auto/state.js";
 import { CODEX_HOOK_TRUST_NOTICE } from "../setup/codex-hooks.js";
 import {
   buildCodexDeskHookEntries,
@@ -17,6 +17,7 @@ import {
   mergeCodexDeskHooks,
   removeCodexDeskHooks,
 } from "../setup/desk-hooks.js";
+import { codexRockyBlock } from "../setup/harness-codex.js";
 
 const binDir = process.platform === "win32" ? "C:\\Program Files\\Rocky" : "/opt/Rocky Desk";
 const binName = process.platform === "win32" ? "rocky-hook.exe" : "rocky-hook";
@@ -304,6 +305,51 @@ test("auto setup waits for the Codex home and can install once the directory exi
   assert.equal(existsSync(tomlPath), false);
 });
 
+test("auto setup skips an absent default Codex home even when it was recorded", async (t) => {
+  const { ctx, codexHome, home, auto } = autoFixture(t);
+  mkdirSync(codexHome);
+  await auto("config-dir", "codex", codexHome);
+  renameSync(codexHome, join(home, "moved"));
+  const consent = readConsentRecord(ctx.rockyHome);
+  assert.equal(consent.status, "valid");
+  assert.equal(consent.record.config_dirs.codex?.[0]?.location, codexHome);
+
+  for (const action of ["plan", "apply", "remove"]) {
+    const result = await auto(action);
+    assert.deepEqual(result.targets.filter((target) => target.harness === "codex"), [], action);
+    assert.equal(existsSync(codexHome), false);
+  }
+});
+
+test("auto apply rejects a Codex hook set stripped after the write and repairs it on retry", async (t) => {
+  const { ctx, codexHome, auto, hooksPath } = autoFixture(t);
+  mkdirSync(codexHome);
+  const consent = readConsentRecord(ctx.rockyHome);
+  assert.equal(consent.status, "valid");
+  writeConsentRecord(ctx.rockyHome, { ...consent.record, shell_hook: true });
+
+  // Another in-scope setup step runs after the hook write and before the final verification.
+  ctx.shell.install = () => {
+    const { hooks } = JSON.parse(readFileSync(hooksPath, "utf8"));
+    assert.deepEqual(Object.keys(hooks), Object.keys(expectedEntries));
+    writeFileSync(hooksPath, JSON.stringify({ hooks: { Stop: hooks.Stop } }));
+    return 0;
+  };
+  const applied = await auto("apply");
+  const report = codexDeskReport(applied, hooksPath);
+  assert.equal(report?.state, "error");
+  assert.match(report.detail ?? "", /verify all Codex Desk hook events/);
+  assert.equal(applied.notes.includes(CODEX_HOOK_TRUST_NOTICE), false);
+  assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === hooksPath), false);
+  assert.equal(codexDeskReport(await auto("plan"), hooksPath)?.state, "stale");
+
+  ctx.shell.install = () => 0;
+  const retried = await auto("apply");
+  assert.equal(codexDeskReport(retried, hooksPath)?.state, "written");
+  assert.ok(retried.notes.includes(CODEX_HOOK_TRUST_NOTICE));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(hooksPath, "utf8")).hooks), Object.keys(expectedEntries));
+});
+
 test("auto removal clears Codex Desk hooks while preserving foreign hooks and config.toml", async (t) => {
   const { ctx, codexHome, auto, hooksPath, tomlPath } = autoFixture(t);
   mkdirSync(codexHome);
@@ -352,6 +398,32 @@ test("turning Codex off drops the hook expectation when the default home has dis
   assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === hooksPath), false);
   assert.equal(existsSync(codexHome), false);
 });
+
+for (const action of [["remove"], ["harness", "codex", "off"]]) {
+  test(`auto ${action.join(" ")} discloses a recorded Codex MCP registration and preserves config.toml`, async (t) => {
+    const { ctx, codexHome, home, auto, tomlPath } = autoFixture(t);
+    mkdirSync(codexHome);
+    const previousHome = join(home, "previous");
+    mkdirSync(previousHome);
+    const previousToml = join(previousHome, "config.toml");
+    const legacyBlock = codexRockyBlock(ctx.registration);
+    const toml = Buffer.from(["# user configuration", ...legacyBlock, ""].join("\r\n"));
+    writeFileSync(tomlPath, toml);
+    writeFileSync(previousToml, toml);
+    writeExpected(ctx.rockyHome, {
+      v: 1,
+      files: [{ path: tomlPath, snippets: [legacyBlock[1]] }],
+      history: { [previousToml]: [legacyBlock.join("\n")] },
+    });
+
+    const result = await auto(...action);
+    for (const path of [tomlPath, previousToml]) {
+      assert.ok(result.notes.some((note) => note.includes(path) && /MCP.*explicit.*removal/i.test(note)), path);
+      assert.deepEqual(readFileSync(path), toml);
+    }
+    assert.equal(readExpected(ctx.rockyHome).files.some((file) => file.path === tomlPath), false);
+  });
+}
 
 test("auto setup covers recorded Codex homes and revalidates a redirected location", async (t) => {
   const { ctx, home, codexHome, auto, hooksPath } = autoFixture(t);

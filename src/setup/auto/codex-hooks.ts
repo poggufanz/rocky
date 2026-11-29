@@ -6,7 +6,13 @@ import {
   matchesCodexHookCommand,
   validateCodexHooksRoot,
 } from "../codex-hooks.js";
-import { codexDeskHookCommand, isRockyCodexDeskHookCommand, mergeCodexDeskHooks, removeCodexDeskHooks } from "../desk-hooks.js";
+import {
+  CODEX_DESK_EVENTS,
+  codexDeskHookCommand,
+  isRockyCodexDeskHookCommand,
+  mergeCodexDeskHooks,
+  removeCodexDeskHooks,
+} from "../desk-hooks.js";
 import { atomicWriteJsonIfUnchanged, readJsonObject, recoverJsonTransaction } from "../json-config.js";
 import type { AutoState, AutoTargetReport, Paths } from "./types.js";
 
@@ -127,6 +133,22 @@ export async function removeCodexHooks(hooksPath: string, _paths: Paths): Promis
     return writeHooks(hooksPath, current, removed);
   } catch (error) {
     return refused(hooksPath, error);
+  }
+}
+
+/** Verify every event on the snapshot used to publish expectations. */
+export function readVerifiedCodexHookBytes(hooksPath: string, paths: Paths): string | undefined {
+  if (paths.deskHookBin === undefined) return undefined;
+  try {
+    const command = codexDeskHookCommand(paths.deskHookBin);
+    const { read } = prepareMutation(hooksPath);
+    if (read.status !== "valid") return undefined;
+    const hooks = validateCodexHooksRoot(read.value);
+    const complete = CODEX_DESK_EVENTS.every((event) => hooks?.[event]?.some((group) =>
+      group.hooks.some((handler) => matchesCodexHookCommand(handler, (candidate) => candidate === command))));
+    return complete ? read.bytes.toString("utf8") : undefined;
+  } catch {
+    return undefined;
   }
 }
 

@@ -7,12 +7,13 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalPath } from "../../core/memory-read.js";
-import { defaultAgentHooksTarget, hasOwnedGateGroup, prepareMutation } from "../agent-hooks.js";
+import { defaultAgentHooksTarget, hasOwnedGateGroup } from "../agent-hooks.js";
 import type { McpRegistration } from "../clients.js";
-import { defaultCodexHooksTarget, validateCodexHooksRoot, type CodexHooksTarget } from "../codex-hooks.js";
+import { defaultCodexHooksTarget, type CodexHooksTarget } from "../codex-hooks.js";
 import type { RepoListEntry } from "./repo-list.js";
 import { DESK_MARKER } from "../desk-hooks.js";
 import { pruneSupersededTransactions } from "../file-transaction.js";
+import { scanCodexRockyBlock } from "../harness-codex.js";
 import { readJsonObject } from "../json-config.js";
 import {
   applyClaudeSettings,
@@ -20,7 +21,13 @@ import {
   inspectClaudeSettings,
   removeClaudeSettings,
 } from "./claude-settings.js";
-import { applyCodexHooks, codexHooksSnippets, inspectCodexHooks, removeCodexHooks } from "./codex-hooks.js";
+import {
+  applyCodexHooks,
+  codexHooksSnippets,
+  inspectCodexHooks,
+  readVerifiedCodexHookBytes,
+  removeCodexHooks,
+} from "./codex-hooks.js";
 import { detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
   applyMcp,
@@ -183,15 +190,17 @@ function codexHooksTargets(
   locations: readonly string[],
   { includeMissingDefault = false }: { includeMissingDefault?: boolean } = {},
 ): CodexTarget[] {
-  const targets = new Map<string, CodexTarget>();
-  function add(target: CodexTarget): void {
+  const targets = new Map<string, CodexTarget | undefined>();
+  function add(target: CodexTarget, skip = false): void {
     const key = canonicalPath(target.hooksPath, { platform: d.platform });
-    if (!targets.has(key)) targets.set(key, target);
+    if (!targets.has(key)) targets.set(key, skip ? undefined : target);
   }
 
   const resolved = defaultCodexHooksTarget(d.home, d.env);
   if (resolved.status === "resolved") {
-    if (includeMissingDefault || safeLstat(resolved.target.codexHome).status !== "missing") add(resolved.target);
+    // Reserve an absent default so a retained consent entry cannot add it back.
+    const skip = !includeMissingDefault && safeLstat(resolved.target.codexHome).status === "missing";
+    add(resolved.target, skip);
   } else {
     const codexHome = d.env.CODEX_HOME || join(d.home, ".codex");
     add({ codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml"), refusal: resolved.reason });
@@ -199,7 +208,7 @@ function codexHooksTargets(
   for (const codexHome of locations) {
     add({ codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml") });
   }
-  return [...targets.values()];
+  return [...targets.values()].filter((target) => target !== undefined);
 }
 
 /** Recheck each location just before its operation, including between awaited writes. */
@@ -287,17 +296,6 @@ function readText(path: string): string | undefined {
 
 type ExpectedCandidate = ExpectedFile & { readVerifiedBytes?: () => string | undefined };
 
-function readCodexExpectedBytes(target: CodexTarget, d: DetectEnv): string | undefined {
-  if (codexHooksRefusal(target, d) !== undefined) return undefined;
-  try {
-    const { read } = prepareMutation(target.hooksPath);
-    validateCodexHooksRoot(read.value);
-    return read.status === "valid" ? read.bytes.toString("utf8") : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Keeps only snippets actually present in the file now, and turns a target
  * whose own bytes are incomplete into an error instead of a false success.
@@ -309,6 +307,7 @@ function expectedFilesAfterWrite(
   const merged = new Map<string, ExpectedCandidate>();
   for (const candidate of candidates) {
     const entry = merged.get(candidate.path) ?? { ...candidate, snippets: [] };
+    if (candidate.readVerifiedBytes !== undefined) entry.readVerifiedBytes = candidate.readVerifiedBytes;
     for (const snippet of candidate.snippets) {
       if (snippet.length > 0 && !entry.snippets.includes(snippet)) entry.snippets.push(snippet);
     }
@@ -322,11 +321,14 @@ function expectedFilesAfterWrite(
       : snippets.filter((snippet) => bytes.includes(snippet));
     const healthy = (report: AutoTargetReport): boolean =>
       report.path === path && (report.state === "ok" || report.state === "written");
-    if (present.length !== snippets.length && reports.some(healthy)) {
+    const verificationFailed = readVerifiedBytes !== undefined && (bytes === undefined || snippets.length === 0);
+    if ((verificationFailed || present.length !== snippets.length) && reports.some(healthy)) {
       for (const report of reports) {
         if (!healthy(report)) continue;
         report.state = "error";
-        report.detail = "expected bytes not found after write";
+        report.detail = verificationFailed
+          ? "unable to verify all Codex Desk hook events after apply"
+          : "expected bytes not found after write";
       }
     }
     if (present.length > 0) files.push({ path, snippets: present });
@@ -378,7 +380,9 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
           candidates.push({
             path: target.hooksPath,
             snippets,
-            readVerifiedBytes: () => readCodexExpectedBytes(target, ctx.detect),
+            readVerifiedBytes: () => codexHooksRefusal(target, ctx.detect) === undefined
+              ? readVerifiedCodexHookBytes(target.hooksPath, ctx.paths)
+              : undefined,
           });
         }
       }
@@ -406,6 +410,26 @@ export async function applyAll(ctx: AutoContext, record: ConsentRecord): Promise
     history: expected.history,
   });
   return reports;
+}
+
+/** Find prior Codex MCP targets from Rocky's records without opening their TOML files. */
+export function legacyCodexMcpRemovalNotes(ctx: AutoContext, record: ConsentRecord | undefined): string[] {
+  const expected = readExpected(ctx.rockyHome);
+  const keyOf = (path: string) => canonicalPath(path, { platform: ctx.detect.platform });
+  const scopedPaths = new Set(codexHooksTargets(ctx.detect, locationsOf(record, "codex"), { includeMissingDefault: true })
+    .map((target) => keyOf(target.configTomlPath)));
+  const paths = new Map<string, string>();
+  for (const { path, snippets } of expected.files) {
+    const key = keyOf(path);
+    if (scopedPaths.has(key) && snippets.length > 0) paths.set(key, path);
+  }
+  for (const [path, blocks] of Object.entries(expected.history)) {
+    const key = keyOf(path);
+    if (key.endsWith("/config.toml") && blocks.some((block) => scanCodexRockyBlock(block.split("\n")).start === 0)) {
+      paths.set(key, path);
+    }
+  }
+  return [...paths.values()].map((path) => `A Rocky MCP registration may still need explicit removal from Codex config at ${path}.`);
 }
 
 /**

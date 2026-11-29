@@ -17,6 +17,7 @@ import {
   applyShellOnly,
   AUTO_MCP_HARNESSES,
   inspectAll,
+  legacyCodexMcpRemovalNotes,
   refusalReports,
   removeAll,
   removeCardData,
@@ -209,6 +210,7 @@ async function executeAction(
       // itself is safe in any consent state.
       writeConsentRecord(ctx.rockyHome, consentRecord(record, "removed", ctx.now()));
       result.consent = "removed";
+      result.notes.push(...legacyCodexMcpRemovalNotes(ctx, record));
       result.targets = await removeAll(ctx, record);
       const cardData = removeCardData(ctx.rockyHome);
       if (cardData.errors > 0) {
@@ -248,6 +250,7 @@ async function executeAction(
           ? { ...record, harness_off: [...record.harness_off] }
           : { ...record, harness_off: [...record.harness_off, parsed.harness] };
         writeConsentRecord(ctx.rockyHome, next);
+        if (parsed.harness === "codex") result.notes.push(...legacyCodexMcpRemovalNotes(ctx, next));
         result.targets = await removeHarness(ctx, next, parsed.harness);
       }
       break;
