@@ -123,6 +123,37 @@ impl GraceEntry {
             && self.finished_ms == other.finished_ms
             && self.agent.last_event_ms == other.agent.last_event_ms
     }
+
+    fn timeline_at_finish(&self, entries: &[TimelineEntry]) -> Option<Vec<TimelineEntry>> {
+        let end = self.finished_ms.unwrap_or(self.agent.last_event_ms);
+        let mut timeline = Vec::new();
+        for entry in entries.iter().filter(|entry| entry.ms <= end) {
+            timeline.push(entry.clone());
+            // A later turn can start in the same millisecond as this finish.
+            if self.finished_ms == Some(entry.ms)
+                && matches!(
+                    entry.kind,
+                    TimelineKind::TurnDone
+                        | TimelineKind::TurnFailed
+                        | TimelineKind::SubagentStop
+                        | TimelineKind::SessionEnd
+                )
+            {
+                break;
+            }
+        }
+        (!timeline.is_empty() || entries.is_empty()).then_some(timeline)
+    }
+
+    fn scrub_tool_text(&mut self) {
+        self.tool_text_scrubbed = true;
+        if let Some(action) = &mut self.agent.action {
+            action.command = None;
+        }
+        if !self.agent.key.agent_id.is_empty() {
+            self.agent.description = None;
+        }
+    }
 }
 
 pub(crate) struct LiveSelection {
@@ -165,9 +196,10 @@ impl LiveSelection {
                 && let Some(ServerMsg::Timeline { key, entries, .. }) = msg
                 && *key == self.key
                 && model.accepts_timeline(key)
-                && (!entries.is_empty() || grace.timeline.as_ref().is_none_or(Vec::is_empty))
+                && let Some(timeline) = grace.entry.timeline_at_finish(entries)
+                && (!timeline.is_empty() || grace.timeline.as_ref().is_none_or(Vec::is_empty))
             {
-                grace.timeline = Some(entries.clone());
+                grace.timeline = Some(timeline);
             }
         } else if let Some(entry) = entry {
             let timeline = model
@@ -175,23 +207,34 @@ impl LiveSelection {
                 .get(&self.key)
                 .filter(|a| workspace_project(a) == self.project)
                 .and_then(|_| model.timeline(&self.key))
-                .map(<[_]>::to_vec);
+                .and_then(|timeline| entry.timeline_at_finish(timeline));
             self.grace = Some(SelectedGrace {
                 entry: entry.clone(),
                 timeline,
             });
         }
         if let Some(grace) = &mut self.grace {
-            grace.entry.tool_text_scrubbed |= !linger.capture_tool_text;
+            if !linger.capture_tool_text {
+                grace.entry.scrub_tool_text();
+            }
             if grace.entry.tool_text_scrubbed
                 && let Some(entries) = &mut grace.timeline
             {
-                // Cached timeline text has no provenance to distinguish commands from paths.
-                for entry in entries.iter_mut().filter(|entry| {
-                    matches!(
-                        entry.kind,
-                        TimelineKind::Tool | TimelineKind::NeedsYou | TimelineKind::SubagentStart
-                    )
+                // shortcut: preserve paths by built-in tool name, use provenance when the wire carries it.
+                for entry in entries.iter_mut().filter(|entry| match entry.kind {
+                    TimelineKind::Tool => !matches!(
+                        entry.tool_name.as_deref(),
+                        Some(
+                            "Read"
+                                | "Edit"
+                                | "Write"
+                                | "MultiEdit"
+                                | "NotebookEdit"
+                                | "apply_patch"
+                        )
+                    ),
+                    TimelineKind::NeedsYou | TimelineKind::SubagentStart => true,
+                    _ => false,
                 }) {
                     entry.text = None;
                 }
@@ -274,7 +317,9 @@ impl SessionLinger {
                     if !settings.cards {
                         entry.agent.prompt = None;
                     }
-                    entry.tool_text_scrubbed |= !settings.tool_text;
+                    if !settings.tool_text {
+                        entry.scrub_tool_text();
+                    }
                 }
             }
         }
@@ -354,16 +399,17 @@ impl SessionLinger {
         if !self.capture_prompts {
             agent.prompt = None;
         }
-        self.entries.insert(
-            agent.key.clone(),
-            GraceEntry {
-                agent,
-                state,
-                finished_ms,
-                until: now_ms.saturating_add(self.duration_ms),
-                tool_text_scrubbed: !self.capture_tool_text,
-            },
-        );
+        let mut entry = GraceEntry {
+            agent,
+            state,
+            finished_ms,
+            until: now_ms.saturating_add(self.duration_ms),
+            tool_text_scrubbed: false,
+        };
+        if !self.capture_tool_text {
+            entry.scrub_tool_text();
+        }
+        self.entries.insert(entry.agent.key.clone(), entry);
     }
 
     pub fn expire(&mut self, now_ms: u64) -> bool {

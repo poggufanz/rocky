@@ -1,4 +1,4 @@
-use rocky_proto::pipe::{Outcome, ServerMsg, Status, StatusOp, TimelineKind};
+use rocky_proto::pipe::{Action, Outcome, ServerMsg, Status, StatusOp, TimelineKind};
 
 use super::tests::{agent, key, snapshot, step_entry, timeline_msg};
 use super::*;
@@ -79,7 +79,14 @@ fn apply_selected(
 }
 
 fn child_grace(entries: Vec<TimelineEntry>) -> (Model, SessionLinger, LiveSelection, AgentStatus) {
-    let child = agent("session", "child", Status::Working, 1_000);
+    let mut child = agent("session", "child", Status::Working, 1_000);
+    child.action = Some(Action {
+        tool_name: "Bash".into(),
+        target_path: None,
+        tool_use_id: None,
+        command: Some(GRACE_COMMAND.into()),
+    });
+    child.description = Some("Inspect the project".into());
     let mut model = Model::new();
     model.apply(snapshot(vec![child.clone()]));
     model.set_inspected(Some(child.key.clone()));
@@ -153,6 +160,55 @@ fn residual_review_child_grace_displays_a_late_timeline_for_its_selected_turn() 
 }
 
 #[test]
+fn residual_review_grace_reply_stops_at_the_pinned_turn_finish() {
+    let (mut model, mut linger, mut selected, child) = child_grace(vec![]);
+    assert_eq!(selected.grace().unwrap().finished_ms, Some(1_100));
+    let finished_next = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: AgentStatus {
+            status: Status::Done,
+            last_event_ms: 1_350,
+            ..child.clone()
+        },
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, finished_next, 2_010);
+
+    let next_step = TimelineEntry {
+        ms: 1_300,
+        ..grace_command(Some("echo next turn"))
+    };
+    let reply = timeline_msg(
+        child.key.clone(),
+        vec![
+            grace_command(Some(GRACE_COMMAND)),
+            step_entry(1_100, TimelineKind::SubagentStop, None, None, None, None),
+            step_entry(1_100, TimelineKind::SubagentStart, None, None, None, None),
+            next_step.clone(),
+        ],
+    );
+    apply_selected(&mut model, &mut linger, &mut selected, reply, 2_020);
+    let expected = Some(vec![(1_050, GRACE_COMMAND.into())]);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_020).unwrap().steps,
+        expected
+    );
+
+    let mut reopened = LiveSelection::new(workspace_project(&child), child.key.clone());
+    reopened.track_grace(&linger, &model, 2_020, None);
+    assert_eq!(
+        reopened.detail(&model, UiLang::En, 2_020).unwrap().steps,
+        expected
+    );
+
+    let later_only = timeline_msg(child.key, vec![next_step]);
+    apply_selected(&mut model, &mut linger, &mut selected, later_only, 2_030);
+    assert_eq!(
+        selected.detail(&model, UiLang::En, 2_030).unwrap().steps,
+        expected
+    );
+}
+
+#[test]
 fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
     use rocky_proto::settings::Settings;
 
@@ -182,7 +238,7 @@ fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
         },
     };
     apply_selected(&mut model, &mut linger, &mut selected, settings, 2_010);
-    let expected = Some(vec![(1_050, "Bash".into()), (1_070, "Read".into())]);
+    let expected = Some(vec![(1_050, "Bash".into()), (1_070, "src/lib.rs".into())]);
     assert_eq!(
         selected.detail(&model, UiLang::Id, 2_010).unwrap().steps,
         expected
@@ -206,6 +262,29 @@ fn residual_review_disabling_tool_text_immediately_scrubs_the_grace_timeline() {
         reopened.detail(&model, UiLang::Id, 2_030).unwrap().steps,
         expected
     );
+}
+
+#[test]
+fn residual_review_disabling_tool_text_scrubs_cached_grace_status() {
+    use rocky_proto::settings::Settings;
+
+    let (mut model, mut linger, mut selected, child) = child_grace(vec![]);
+    let off = ServerMsg::Settings {
+        settings: Settings {
+            tool_text: false,
+            ..Settings::default()
+        },
+    };
+    apply_selected(&mut model, &mut linger, &mut selected, off, 2_010);
+
+    let listed = linger.get(&child.key, 2_010).unwrap().0;
+    let pinned = &selected.grace().unwrap().agent;
+    for cached in [listed, pinned] {
+        let action = cached.action.as_ref().unwrap();
+        assert_eq!(action.tool_name, "Bash");
+        assert_eq!(action.command, None);
+        assert_eq!(cached.description, None);
+    }
 }
 
 #[test]
