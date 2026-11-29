@@ -12,7 +12,7 @@ use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::{remember_flow_project, workspace_projects};
-use crate::i18n::{Msg, tr};
+use crate::i18n::{Msg, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
@@ -22,12 +22,14 @@ use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
 use crate::ui::consent::consent_screen;
 use crate::ui::harness_modal::HarnessModal;
-use crate::ui::inspector::{INSPECTOR_WIDTH, Selection, inspector, inspector_column, live_body};
+use crate::ui::inspector::{
+    INSPECTOR_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
+};
 use crate::ui::modal::card_modal;
 use crate::ui::notices::setup_diagnostics;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
-use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, sidebar};
+use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
 
@@ -50,11 +52,10 @@ impl Render for DeskView {
         let now = now_ms();
         let view = self.ctl.view;
         let width = f32::from(window.viewport_size().width);
-        let placement = InspectorPlacement::for_window(width, view == View::BlockDiff);
+        let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
-        let card_overlay = placement == InspectorPlacement::Overlay
-            && matches!(view, View::CardDetail | View::BlockDiff);
+        let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
         let (body, activity) = match view {
             View::Consent => (
                 consent_screen(
@@ -85,7 +86,13 @@ impl Render for DeskView {
                 .into_any_element(),
                 None,
             ),
-            _ => self.workspace(width, placement, now, window, cx),
+            _ => self.workspace(
+                width,
+                placement == Some(InspectorPlacement::Side),
+                now,
+                window,
+                cx,
+            ),
         };
         let page = div()
             .id("desk-page")
@@ -95,7 +102,7 @@ impl Render for DeskView {
             .flex_1()
             .min_h_0()
             .child(body);
-        if card_overlay || harness_open {
+        if inspector_overlay || harness_open {
             if !self.modal_focus.contains_focused(window, cx) {
                 self.modal_focus.focus(window);
             }
@@ -117,10 +124,10 @@ impl Render for DeskView {
             // A focusable ancestor would claim mouse-down from the Windows caption area.
             .child(page);
 
-        if card_overlay {
-            root = root.child(self.card_overlay(theme, now, cx));
-        } else if harness_open {
+        if harness_open {
             root = root.child(self.harness_dialog(cx));
+        } else if inspector_overlay {
+            root = root.child(self.card_overlay(theme, now, cx));
         }
         root
     }
@@ -167,6 +174,7 @@ impl DeskView {
                             })),
                 modal_panel_focused: self.modal_focus.is_focused(window),
                 harness_open: self.harness_modal != HarnessModal::Closed,
+                inspector_open: self.workspace_state.inspector_open,
             },
         );
         match action {
@@ -200,7 +208,7 @@ impl DeskView {
     fn workspace(
         &mut self,
         width: f32,
-        placement: InspectorPlacement,
+        side_inspector: bool,
         now: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -209,7 +217,6 @@ impl DeskView {
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
         let settings = tab == Tab::Settings;
-        let side_inspector = placement == InspectorPlacement::Side && !settings;
         let compact = width < COMPACT_BELOW;
         let content_width = workspace_content_width(width, compact, side_inspector);
         let projects = workspace_projects(
@@ -219,22 +226,31 @@ impl DeskView {
             now,
             lang,
         );
-        let scope = if tab == Tab::Flow {
-            if remember_flow_project(&mut self.flow_project, &projects) {
-                self.atlas.step = None;
-                self.atlas.turn = None;
-                self.earlier_open = false;
-                self.flow_hover = None;
-            }
-            self.flow_project.clone()
-        } else {
-            self.atlas.project.clone()
-        };
+        let scope = self.workspace_state.project.clone();
         let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
-        let session = self
-            .session_scope
-            .as_deref()
-            .filter(|_| scope == self.atlas.project);
+        let session = self.workspace_state.session.as_deref();
+        let title = if settings {
+            tab.label(lang)
+        } else if let Some(id) = &scope {
+            project
+                .and_then(|p| {
+                    p.sessions
+                        .iter()
+                        .find(|s| Some(s.id.as_str()) == session)
+                        .map(|s| s.title.clone())
+                        .or_else(|| p.name.clone())
+                })
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| {
+                    if id.0.is_empty() {
+                        tr(lang, &Msg::UnknownRepo)
+                    } else {
+                        crate::cards_model::last_path_segment(&id.0)
+                    }
+                })
+        } else {
+            workspace_text(lang, "All projects", "Semua proyek").into()
+        };
         let groups = ActivityGroups::new(self.cards.activity(
             lang,
             (scope.as_ref(), session),
@@ -265,29 +281,21 @@ impl DeskView {
             let (banners, _) = self.repo_banners(&[], cx);
             page = page.children(banners);
             if tab == Tab::Flow {
-                page.child(self.flow_content(project, content_width, now, cx))
+                let chart_project = if scope.is_some() {
+                    project
+                } else {
+                    remember_flow_project(&mut self.flow_project, &projects);
+                    projects
+                        .iter()
+                        .find(|p| Some(&p.id) == self.flow_project.as_ref())
+                };
+                page.child(self.flow_content(chart_project, content_width, now, cx))
             } else {
                 let list = self.cards.activity_list();
-                let title = project
-                    .and_then(|p| {
-                        p.sessions
-                            .iter()
-                            .find(|s| Some(s.id.as_str()) == self.session_scope.as_deref())
-                            .map(|s| s.title.clone())
-                            .or_else(|| p.name.clone())
-                    })
-                    .or_else(|| {
-                        scope
-                            .as_ref()
-                            .map(|id| crate::cards_model::last_path_segment(&id.0))
-                    })
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| Tab::Agents.label(lang));
                 let (section, navigation) = cards_section(
                     theme,
                     Activity {
                         lang,
-                        title,
                         groups: &groups,
                         selected: selected.as_ref(),
                         filter: self.activity_filter,
@@ -308,7 +316,8 @@ impl DeskView {
                 page.child(section)
             }
         };
-        let mut center = div()
+        let max_width = px(if settings { 880.0 } else { MAX_CENTER_WIDTH });
+        let mut scroller = div()
             .id(SharedString::from(format!("workspace:{tab:?}")))
             .flex_1()
             .min_w_0()
@@ -318,13 +327,28 @@ impl DeskView {
             .flex()
             .flex_col()
             .items_center()
-            .child(
-                page.flex_none()
-                    .max_w(px(if settings { 880.0 } else { MAX_CENTER_WIDTH })),
-            );
+            .child(page.flex_none().max_w(max_width));
         if tab == Tab::Agents {
-            center = center.track_scroll(&self.activity_scroll);
+            scroller = scroller.track_scroll(&self.activity_scroll);
         }
+        let center = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .items_center()
+                    .p(px(PAGE_PADDING))
+                    .border_b_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .child(self.workspace_header(title, tab, cx).max_w(max_width)),
+            )
+            .child(scroller);
         let side = sidebar(
             Sidebar {
                 mode: self.theme_mode,
@@ -334,14 +358,7 @@ impl DeskView {
                 groups: &groups,
                 projects: &projects,
                 project: scope.as_ref(),
-                session: if tab == Tab::Flow {
-                    self.atlas
-                        .session
-                        .as_ref()
-                        .map(|(_, session)| session.as_str())
-                } else {
-                    self.session_scope.as_deref()
-                },
+                session: self.workspace_state.session.as_deref(),
                 expanded: &self.expanded_projects,
                 compact,
                 show_projects: self.compact_projects_open,
@@ -359,9 +376,71 @@ impl DeskView {
         if side_inspector {
             let body = (self.ctl.view == View::CardDetail)
                 .then(|| self.selected_inspector(theme, &groups, selected.as_ref(), now, cx));
-            shell = shell.child(inspector_column(theme, lang, body));
+            shell = shell.child(inspector_column(
+                theme,
+                lang,
+                body,
+                cx,
+                Self::on_card_action,
+            ));
         }
         (shell.into_any_element(), activity)
+    }
+
+    fn workspace_header(&self, title: String, tab: Tab, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let mut actions = div().flex().flex_wrap().items_center().gap_2().max_w_full();
+        if tab != Tab::Settings {
+            let mut tabs = div()
+                .flex()
+                .flex_none()
+                .gap_1()
+                .p_1()
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_sidebar));
+            for page in [Tab::Agents, Tab::Flow] {
+                tabs = tabs.child(
+                    control(theme, format!("workspace-view:{page:?}"), tab == page)
+                        .child(page.label(lang))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.on_workspace_action(WorkspaceAction::Navigate(page), window, cx);
+                        })),
+                );
+            }
+            actions = actions.child(tabs);
+        }
+        let inspector_open = self.workspace_state.inspector_open;
+        actions = actions.child(
+            control(theme, "workspace-inspector", inspector_open)
+                .flex_none()
+                .child(if inspector_open {
+                    workspace_text(lang, "Hide inspector", "Tutup rincian")
+                } else {
+                    workspace_text(lang, "Show inspector", "Buka rincian")
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.on_workspace_action(WorkspaceAction::ToggleInspector, window, cx);
+                })),
+        );
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(21.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(actions)
     }
 
     fn settings_content(
@@ -378,12 +457,6 @@ impl DeskView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .text_size(px(21.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(Tab::Settings.label(lang)),
-            )
             .child(self.connections_panel(summary, cx));
         if !other_warnings.is_empty() {
             page = page.child(setup_diagnostics(
@@ -503,7 +576,7 @@ impl DeskView {
                 )
                 .child(live_body(theme, lang, &live))
                 .into_any_element()
-        } else {
+        } else if self.card_detail.is_some() {
             card_detail_view(
                 theme,
                 lang,
@@ -512,6 +585,8 @@ impl DeskView {
                 Self::on_card_action,
             )
             .into_any_element()
+        } else {
+            inspector_hint(theme, lang).into_any_element()
         };
         card_modal(
             theme,

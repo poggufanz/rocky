@@ -21,6 +21,7 @@ use rocky_proto::translate::QuoteLang;
 use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
 use crate::cards_model::{StatusFilter, WorkspaceCards};
+use crate::cards_nav;
 use crate::client::Outbox;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
@@ -44,6 +45,7 @@ use crate::ui::sidebar::WorkspaceAction;
 use crate::ui::theme::ThemeMode;
 use crate::ui::title_bar::Tab;
 use crate::view::{Conn, Model};
+use crate::workspace_model::WorkspaceState;
 
 mod atlas_wiring;
 mod autostart_wiring;
@@ -264,11 +266,9 @@ struct DeskView {
     /// start's minimize retries. Only that retry reads it.
     #[cfg(not(windows))]
     user_shown: bool,
-    /// Workspace page underneath the selected card or diff.
-    main_tab: Tab,
+    workspace_state: WorkspaceState,
     flow_project: Option<ProjectId>,
     activity_filter: StatusFilter,
-    session_scope: Option<String>,
     expanded_projects: BTreeSet<ProjectId>,
     compact_projects_open: bool,
     earlier_open: bool,
@@ -337,6 +337,7 @@ impl DeskView {
             View::Settings | View::Consent => View::Agents,
             View::Removed => View::Removed,
         };
+        self.workspace_state.set_inspector_open(false);
         self.harness_modal = HarnessModal::Closed;
         if self.ctl.view == View::Settings {
             self.read_autostart();
@@ -345,18 +346,17 @@ impl DeskView {
         cx.notify();
     }
 
-    /// The page the sidebar shows as current.
     fn active_tab(&self) -> Tab {
-        match self.ctl.view {
-            View::Settings => Tab::Settings,
-            _ => self.main_tab,
-        }
+        self.workspace_state.active_tab(self.ctl.view)
     }
 
     fn clear_detail(&mut self) {
-        self.card_detail = None;
         self.clear_live_detail();
-        self.block_diff = None;
+        cards_nav::back_from_detail(
+            &mut self.ctl.view,
+            &mut self.card_detail,
+            &mut self.block_diff,
+        );
     }
 
     fn clear_live_detail(&mut self) {
@@ -366,27 +366,15 @@ impl DeskView {
     }
 
     fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.ctl.view, View::Consent | View::Removed) {
-            return;
-        }
-        if self.active_tab() == tab {
+        if !self.workspace_state.select_tab(tab, &mut self.ctl.view) {
             return;
         }
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
         self.flow_hover = None;
-        match tab {
-            Tab::Agents | Tab::Flow => {
-                self.main_tab = tab;
-                self.ctl.view = View::Agents;
-            }
-            Tab::Settings => {
-                if self.ctl.view != View::Settings {
-                    self.ctl.view = View::Settings;
-                    self.read_autostart();
-                    self.refresh_setup();
-                }
-            }
+        if tab == Tab::Settings {
+            self.read_autostart();
+            self.refresh_setup();
         }
         self.root_focus.focus(window);
         cx.notify();
@@ -404,10 +392,10 @@ impl DeskView {
                 self.activity_filter = filter;
                 self.select_tab(Tab::Agents, window, cx);
             }
-            WorkspaceAction::Project(project) => self.select_scope(project, None, window, cx),
+            WorkspaceAction::Project(project) => self.select_scope(project, None, window),
             WorkspaceAction::Session(project, session) => {
                 self.expanded_projects.insert(project.clone());
-                self.select_scope(Some(project), Some(session), window, cx);
+                self.select_scope(Some(project), Some(session), window);
             }
             WorkspaceAction::ToggleProject(project) => {
                 if !self.expanded_projects.remove(&project) {
@@ -418,6 +406,7 @@ impl DeskView {
                 self.compact_projects_open = !self.compact_projects_open
             }
             WorkspaceAction::ToggleEarlier => self.earlier_open = !self.earlier_open,
+            WorkspaceAction::ToggleInspector => self.workspace_state.toggle_inspector(),
             WorkspaceAction::ToggleTheme => self.theme_mode = self.theme_mode.toggle(),
             WorkspaceAction::Connections => {
                 self.show_harness_modal(HarnessModal::Picker, window, cx)
@@ -431,29 +420,25 @@ impl DeskView {
         project: Option<ProjectId>,
         session: Option<String>,
         window: &mut Window,
-        cx: &mut Context<Self>,
     ) {
-        if self.ctl.view == View::Settings || project.is_none() {
-            self.select_tab(Tab::Agents, window, cx);
-        }
-        self.clear_detail();
-        self.ctl.view = View::Agents;
-        if self.atlas.project != project {
+        if self.workspace_state.project != project {
             self.earlier_open = false;
         }
         if project.is_some() {
             self.flow_project.clone_from(&project);
         }
-        self.atlas.project = project;
+        self.workspace_state
+            .select_scope(project, session, &mut self.ctl.view);
+        self.clear_detail();
+        self.harness_modal = HarnessModal::Closed;
+        self.atlas.session = None;
         self.atlas.step = None;
         self.atlas.turn = None;
-        self.session_scope = session;
         self.flow_hover = None;
         self.root_focus.focus(window);
     }
 
-    /// Escape, the backdrop, or Close: a diff steps back to its card, a card
-    /// closes to the page underneath.
+    /// The diff steps back to its card. Closing the inspector keeps selection.
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let action = if self.ctl.view == View::BlockDiff {
             CardAction::BackFromDiff
@@ -461,9 +446,6 @@ impl DeskView {
             CardAction::BackFromDetail
         };
         self.on_card_action(action, window, cx);
-        if self.ctl.view == View::Agents {
-            self.root_focus.focus(window);
-        }
     }
 
     fn on_flow_hover(&mut self, row: FlowHover, entered: bool, cx: &mut Context<Self>) {

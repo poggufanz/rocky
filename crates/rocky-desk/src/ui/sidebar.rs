@@ -7,7 +7,7 @@ use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, px, rg
 use rocky_proto::pipe::Status;
 
 use crate::atlas_model::ProjectId;
-use crate::cards_model::{ActivityGroups, StatusFilter};
+use crate::cards_model::{ActivityGroups, StatusFilter, TooltipLine};
 use crate::clock::relative_time;
 use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
@@ -16,6 +16,8 @@ use crate::ui::notices::setup_status_chip;
 use crate::ui::status::dot_el;
 use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::title_bar::{Tab, brand, theme_toggle};
+use crate::ui::tooltip::tooltip_view;
+use crate::workspace_model::project_harness_preview;
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
 
@@ -28,6 +30,7 @@ pub(crate) enum WorkspaceAction {
     ToggleProject(ProjectId),
     ToggleProjects,
     ToggleEarlier,
+    ToggleInspector,
     ToggleTheme,
     Connections,
 }
@@ -56,20 +59,11 @@ pub(crate) fn sidebar<T: 'static>(
     on: OnWorkspaceAction<T>,
 ) -> Div {
     let theme = data.mode.palette();
-    let mut nav = div().flex().gap_1();
-    if !data.compact {
-        nav = nav.flex_col();
-    }
-    for (tab, icon) in Tab::ALL.into_iter().zip(["≡", "⌁", "⚙"]) {
-        nav = nav.child(
-            control(theme, format!("workspace-nav:{tab:?}"), tab == data.active)
-                .child(div().w(px(16.0)).text_center().child(icon))
-                .child(tab.label(data.lang))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::Navigate(tab), window, cx);
-                })),
-        );
-    }
+    let settings = control(theme, "workspace-settings", data.active == Tab::Settings)
+        .child(Tab::Settings.label(data.lang))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(this, WorkspaceAction::Navigate(Tab::Settings), window, cx);
+        }));
 
     let projects_label = workspace_text(data.lang, "Projects", "Proyek");
     let mut projects = div().flex().flex_col().gap(px(6.0));
@@ -88,11 +82,15 @@ pub(crate) fn sidebar<T: 'static>(
     }
     if !data.compact || data.show_projects {
         projects = projects.child(
-            control(theme, "workspace-all-projects", data.project.is_none())
-                .child(workspace_text(data.lang, "All projects", "Semua proyek"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::Project(None), window, cx);
-                })),
+            control(
+                theme,
+                "workspace-all-projects",
+                data.active != Tab::Settings && data.project.is_none(),
+            )
+            .child(workspace_text(data.lang, "All projects", "Semua proyek"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::Project(None), window, cx);
+            })),
         );
         for project in data.projects {
             projects = projects.child(project_card(&data, project, cx, on));
@@ -121,13 +119,19 @@ pub(crate) fn sidebar<T: 'static>(
                 .px_3()
                 .py_2()
                 .child(brand(theme))
-                .child(theme_toggle(
-                    data.lang,
-                    data.mode,
-                    cx.listener(move |this, _, window, cx| {
-                        on(this, WorkspaceAction::ToggleTheme, window, cx);
-                    }),
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(settings)
+                        .child(theme_toggle(
+                            data.lang,
+                            data.mode,
+                            cx.listener(move |this, _, window, cx| {
+                                on(this, WorkspaceAction::ToggleTheme, window, cx);
+                            }),
+                        )),
+                ),
         )
         .child(
             div()
@@ -141,7 +145,6 @@ pub(crate) fn sidebar<T: 'static>(
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(nav)
                         .child(status_filters(
                             theme,
                             data.lang,
@@ -253,7 +256,7 @@ fn project_card<T: 'static>(
         .name
         .clone()
         .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
-    let is_project = data.project == Some(&project.id);
+    let is_project = data.active != Tab::Settings && data.project == Some(&project.id);
     let expanded = data.expanded.contains(&project.id);
     let initials: String = name
         .split(|c: char| !c.is_alphanumeric())
@@ -299,17 +302,6 @@ fn project_card<T: 'static>(
     .on_click(cx.listener(move |this, _, window, cx| {
         on(this, WorkspaceAction::Project(Some(id.clone())), window, cx);
     }));
-    let n = project.sessions.len();
-    let agents = workspace_text(data.lang, if n == 1 { "agent" } else { "agents" }, "agen");
-    let arrow = if expanded { "▾" } else { "▸" };
-    let id = project.id.clone();
-    let toggle = control(theme, format!("project-agents:{}", id.0), false)
-        .rounded_full()
-        .bg(rgb(theme.bg_surface_hover))
-        .child(format!("{n} {agents} {arrow}"))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, WorkspaceAction::ToggleProject(id.clone()), window, cx);
-        }));
     let mut card = div()
         .flex()
         .flex_col()
@@ -319,8 +311,48 @@ fn project_card<T: 'static>(
         .border_1()
         .border_color(rgb(theme.border_subtle))
         .bg(rgb(theme.bg_surface))
-        .child(header)
-        .child(div().flex().pl_2().child(toggle));
+        .child(header);
+    if !project.sessions.is_empty() {
+        let preview = project_harness_preview(&project.sessions);
+        let id = project.id.clone();
+        let label = if expanded {
+            workspace_text(data.lang, "Hide agents", "Sembunyikan agen")
+        } else {
+            workspace_text(data.lang, "Show agents", "Tampilkan agen")
+        };
+        let mut toggle = control(theme, format!("project-agents:{}", id.0), false)
+            .rounded_full()
+            .bg(rgb(theme.bg_surface_hover))
+            .children(
+                preview
+                    .visible_icons
+                    .iter()
+                    .map(|kind| harness_icon_with_theme(theme, kind, px(15.0))),
+            );
+        if preview.overflow_count > 0 {
+            toggle = toggle.child(
+                div()
+                    .px_1()
+                    .rounded_full()
+                    .bg(rgb(theme.bg_selected))
+                    .text_xs()
+                    .child(format!("+{}", preview.overflow_count)),
+            );
+        }
+        toggle = toggle
+            .child(
+                div()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .tooltip(move |window, cx| {
+                tooltip_view(theme, vec![TooltipLine::text(label)], window, cx)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleProject(id.clone()), window, cx);
+            }));
+        card = card.child(div().flex().pl_2().child(toggle));
+    }
     if expanded {
         let mut sessions = div()
             .flex()
@@ -346,7 +378,9 @@ fn agent_row<T: 'static>(
     on: OnWorkspaceAction<T>,
 ) -> Stateful<Div> {
     let theme = data.mode.palette();
-    let active = data.project == Some(&project.id) && data.session == Some(&session.id);
+    let active = data.active != Tab::Settings
+        && data.project == Some(&project.id)
+        && data.session == Some(&session.id);
     let icon = match session.status {
         Status::Working => "●",
         Status::NeedsYou => "!",

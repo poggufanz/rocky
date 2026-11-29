@@ -13,6 +13,7 @@ use crate::i18n::{Msg, UiLang, tr};
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::tooltip::tooltip_view;
+pub use crate::workspace_model::Tab;
 
 /// Bar height; also the caption button height, as in the system bar.
 pub const TITLE_BAR_H: f32 = 34.0;
@@ -21,18 +22,7 @@ const CAPTION_W: f32 = 46.0;
 /// Windows' own close-hover red; white glyph on it is 5.7:1.
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
 
-/// The pages the tabs switch between.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Tab {
-    #[default]
-    Agents,
-    Flow,
-    Settings,
-}
-
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Agents, Tab::Flow, Tab::Settings];
-
     pub(crate) fn label(self, lang: UiLang) -> String {
         match self {
             Tab::Agents => tr(lang, &Msg::ViewAgents),

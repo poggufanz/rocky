@@ -38,6 +38,7 @@ impl DeskView {
             } else if self.harness_modal == HarnessModal::Closed {
                 self.start_request(RequestKind::Plan);
             }
+            self.workspace_state.set_inspector_open(false);
             self.modal_focus.focus(window);
         }
         self.harness_modal = modal;

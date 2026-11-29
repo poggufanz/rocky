@@ -1,7 +1,7 @@
 //! Activity properties and recorded evidence in the right workspace column.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, px, rgb};
 
 use crate::card_detail_model::{DetailModel, DetailState};
 use crate::cards_model::{ActivitySummary, TooltipLine, last_path_segment};
@@ -26,7 +26,13 @@ pub(crate) struct Selection<'a> {
     pub grace: Option<GraceState>,
 }
 
-pub(crate) fn inspector_column(theme: &ThemePalette, lang: UiLang, body: Option<Div>) -> Div {
+pub(crate) fn inspector_column<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    body: Option<Div>,
+    cx: &mut Context<T>,
+    on: OnCardAction<T>,
+) -> Div {
     let column = div()
         .flex()
         .flex_col()
@@ -39,18 +45,58 @@ pub(crate) fn inspector_column(theme: &ThemePalette, lang: UiLang, body: Option<
         .border_color(rgb(theme.border_subtle));
     match body {
         Some(body) => column.child(body),
-        None => column.justify_center().items_center().p_4().child(
-            div()
-                .text_sm()
-                .text_center()
-                .text_color(rgb(theme.text_secondary))
-                .child(workspace_text(
-                    lang,
-                    "Select an activity to inspect details and diffs",
-                    "Pilih aktivitas untuk melihat rincian dan perubahan",
-                )),
-        ),
+        None => column
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .p_3()
+                    .child(close_button(theme, lang, cx, on)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(inspector_hint(theme, lang)),
+            ),
     }
+}
+
+pub(crate) fn inspector_hint(theme: &ThemePalette, lang: UiLang) -> Div {
+    div()
+        .text_sm()
+        .text_center()
+        .text_color(rgb(theme.text_secondary))
+        .child(workspace_text(
+            lang,
+            "Select an activity to inspect details and diffs",
+            "Pilih aktivitas untuk melihat rincian dan perubahan",
+        ))
+}
+
+fn close_button<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    cx: &mut Context<T>,
+    on: OnCardAction<T>,
+) -> Stateful<Div> {
+    control(theme, "inspector-close", false)
+        .flex_none()
+        .child("×")
+        .tooltip(move |window, cx| {
+            tooltip_view(
+                theme,
+                vec![TooltipLine::text(card_text(lang, &CardMsg::CloseCard))],
+                window,
+                cx,
+            )
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(this, CardAction::BackFromDetail, window, cx);
+        }))
 }
 
 pub(crate) fn inspector<T: 'static>(
@@ -96,22 +142,7 @@ pub(crate) fn inspector<T: 'static>(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title),
                 )
-                .child(
-                    control(theme, "inspector-close", false)
-                        .flex_none()
-                        .child("×")
-                        .tooltip(move |window, cx| {
-                            tooltip_view(
-                                theme,
-                                vec![TooltipLine::text(card_text(lang, &CardMsg::CloseCard))],
-                                window,
-                                cx,
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on(this, CardAction::BackFromDetail, window, cx)
-                        })),
-                ),
+                .child(close_button(theme, lang, cx, on)),
         )
         .child(
             div().flex().child(

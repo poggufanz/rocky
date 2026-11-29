@@ -54,8 +54,10 @@ impl DeskView {
         match action {
             CardAction::FocusSearch => {
                 let width = f32::from(window.viewport_size().width);
-                if self.ctl.view == View::CardDetail
-                    && InspectorPlacement::for_window(width, false) == InspectorPlacement::Overlay
+                if self
+                    .workspace_state
+                    .inspector_placement(width, self.ctl.view)
+                    == Some(InspectorPlacement::Overlay)
                 {
                     self.close_modal(window, cx);
                 }
@@ -77,8 +79,9 @@ impl DeskView {
                 );
                 if let Some(msg) = msg {
                     self.send_card_msg(msg);
-                    self.focus_card(window);
                 }
+                self.workspace_state.set_inspector_open(true);
+                self.focus_card(window);
                 cx.notify();
             }
             CardAction::OpenLive(project, key) => {
@@ -90,23 +93,19 @@ impl DeskView {
                 self.block_diff = None;
                 self.live_detail = Some(live);
                 self.ctl.view = View::CardDetail;
+                self.workspace_state.set_inspector_open(true);
                 self.focus_card(window);
                 cx.notify();
             }
             CardAction::LoadMore => {
                 let id = self.next_id();
-                if let Some(msg) = self.cards.request_more(self.main_tab == Tab::Flow, id) {
+                if let Some(msg) = self.cards.request_more(self.active_tab() == Tab::Flow, id) {
                     self.send_card_msg(msg);
                     cx.notify();
                 }
             }
             CardAction::BackFromDetail => {
-                self.clear_live_detail();
-                cards_nav::back_from_detail(
-                    &mut self.ctl.view,
-                    &mut self.card_detail,
-                    &mut self.block_diff,
-                );
+                self.workspace_state.set_inspector_open(false);
                 self.root_focus.focus(window);
                 cx.notify();
             }

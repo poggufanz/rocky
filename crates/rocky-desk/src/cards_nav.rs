@@ -55,6 +55,7 @@ pub(crate) struct WorkspaceKeyState<'a> {
     pub page_or_row_focused: bool,
     pub modal_panel_focused: bool,
     pub harness_open: bool,
+    pub inspector_open: bool,
 }
 
 pub(crate) fn map_workspace_key(
@@ -73,13 +74,13 @@ pub(crate) fn map_workspace_key(
             View::Settings if state.harness_open => CloseHarness,
             View::BlockDiff => Card(CardAction::BackFromDiff),
             _ if state.search_focused => LeaveSearch,
-            View::CardDetail => Card(CardAction::BackFromDetail),
+            _ if state.inspector_open => Card(CardAction::BackFromDetail),
             _ => return None,
         },
         _ if state.search_focused => return None,
         "t" if !held => ToggleTheme,
         "enter" if !state.page_or_row_focused && !state.modal_panel_focused => return None,
-        "enter" | "d" if state.view == View::CardDetail && !held => {
+        "enter" | "d" if state.view == View::CardDetail && state.inspector_open && !held => {
             let model = state.detail.filter(|detail| !detail.revision_is_stale())?;
             let DetailState::Ready(detail) = model.state() else {
                 return None;
@@ -283,7 +284,7 @@ pub fn route_card_msg(
             {
                 d.on_ack(*id, *ok);
                 if d.reopened_not_found() {
-                    close_to_list(view, detail, diff);
+                    back_from_detail(view, detail, diff);
                 }
                 return true;
             }
@@ -292,21 +293,13 @@ pub fn route_card_msg(
             {
                 df.on_ack(*id, *ok);
                 if df.reopened_not_found() {
-                    close_to_list(view, detail, diff);
+                    back_from_detail(view, detail, diff);
                 }
                 return true;
             }
             false
         }
         _ => false,
-    }
-}
-
-fn close_to_list(view: &mut View, detail: &mut Option<DetailModel>, diff: &mut Option<DiffModel>) {
-    *diff = None;
-    *detail = None;
-    if matches!(*view, View::CardDetail | View::BlockDiff) {
-        *view = View::Agents;
     }
 }
 
@@ -363,7 +356,9 @@ pub fn back_from_detail(
 ) {
     *diff = None;
     *detail = None;
-    *view = View::Agents;
+    if matches!(*view, View::CardDetail | View::BlockDiff) {
+        *view = View::Agents;
+    }
 }
 
 /// Keeps the match even if a later message starts another turn on the same agent.

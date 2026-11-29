@@ -81,6 +81,7 @@ fn workspace_keys_open_the_first_available_block_diff() {
             WorkspaceKeyState {
                 view: View::CardDetail,
                 detail,
+                inspector_open: true,
                 page_or_row_focused: true,
                 ..Default::default()
             },
@@ -118,6 +119,7 @@ fn workspace_enter_yields_to_the_focused_second_file() {
     let focused_control = WorkspaceKeyState {
         view: View::CardDetail,
         detail: Some(&detail),
+        inspector_open: true,
         ..Default::default()
     };
     assert_eq!(
@@ -145,6 +147,7 @@ fn workspace_enter_opens_diff_when_the_compact_inspector_panel_has_focus() {
     let panel = WorkspaceKeyState {
         view: View::CardDetail,
         detail: Some(&detail),
+        inspector_open: true,
         modal_panel_focused: true,
         ..Default::default()
     };
@@ -167,7 +170,7 @@ fn workspace_enter_opens_diff_when_the_compact_inspector_panel_has_focus() {
 
 #[test]
 fn workspace_escape_closes_one_layer_per_press() {
-    let escape = |view, harness_open| {
+    let escape = |view, harness_open, inspector_open| {
         map_workspace_key(
             "escape",
             false,
@@ -175,24 +178,34 @@ fn workspace_escape_closes_one_layer_per_press() {
             WorkspaceKeyState {
                 view,
                 harness_open,
+                inspector_open,
                 ..Default::default()
             },
         )
     };
     assert_eq!(
-        escape(View::BlockDiff, false),
+        escape(View::BlockDiff, false, true),
         Some(WorkspaceKeyAction::Card(CardAction::BackFromDiff))
     );
     assert_eq!(
-        escape(View::CardDetail, false),
+        escape(View::CardDetail, false, true),
         Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
     );
-    assert_eq!(escape(View::Agents, false), None);
+    assert_eq!(escape(View::CardDetail, false, false), None);
     assert_eq!(
-        escape(View::Settings, true),
+        escape(View::Agents, false, true),
+        Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
+    );
+    assert_eq!(escape(View::Agents, false, false), None);
+    assert_eq!(
+        escape(View::Settings, true, true),
         Some(WorkspaceKeyAction::CloseHarness)
     );
-    assert_eq!(escape(View::Settings, false), None);
+    assert_eq!(
+        escape(View::Settings, false, true),
+        Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
+    );
+    assert_eq!(escape(View::Settings, false, false), None);
     assert_eq!(
         map_workspace_key(
             "escape",
@@ -204,6 +217,42 @@ fn workspace_escape_closes_one_layer_per_press() {
             }
         ),
         None
+    );
+}
+
+#[test]
+fn collapsed_inspector_keeps_row_navigation_without_diff_shortcuts() {
+    let (mut detail, _) = DetailModel::open("card".into(), 1, None);
+    detail.on_detail(
+        1,
+        sample_card("card"),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        UiLang::En,
+    );
+    let rows = [
+        ActivityId::Card("card".into()),
+        ActivityId::Card("next".into()),
+    ];
+    let state = WorkspaceKeyState {
+        view: View::CardDetail,
+        activity_rows: Some(&rows),
+        selected: Some(&rows[0]),
+        detail: Some(&detail),
+        page_or_row_focused: true,
+        ..Default::default()
+    };
+    for key in ["enter", "d"] {
+        assert_eq!(map_workspace_key(key, false, false, state), None, "{key}");
+    }
+    assert_eq!(
+        map_workspace_key("j", false, false, state),
+        Some(WorkspaceKeyAction::FocusActivity(1))
+    );
+    assert_eq!(
+        map_workspace_key("/", false, false, state),
+        Some(WorkspaceKeyAction::Card(CardAction::FocusSearch))
     );
 }
 

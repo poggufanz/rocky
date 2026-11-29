@@ -1,7 +1,7 @@
 //! Star atlas state, actions, keys, and page composition on `DeskView`.
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Div, FontWeight, KeyDownEvent, SharedString, Window, div, px};
+use gpui::{ClipboardItem, Context, Div, KeyDownEvent, SharedString, Window, div};
 use rocky_proto::pipe::Status;
 
 use super::{Controller, DeskView};
@@ -213,7 +213,7 @@ impl DeskView {
         {
             return false;
         }
-        if self.main_tab != Tab::Flow || self.atlas.session.is_none() {
+        if self.active_tab() != Tab::Flow || self.atlas.session.is_none() {
             return false;
         }
         let action = match ev.keystroke.key.as_str() {
@@ -333,17 +333,21 @@ impl DeskView {
     ) -> Div {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
-        let mut page = div().flex().flex_col().gap_3().child(
-            div()
-                .text_size(px(21.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(workspace_text(lang, "Timeline", "Linimasa")),
-        );
+        let mut page = div().flex().flex_col().gap_3();
+        let chart_project = project.map(|p| p.id.clone());
+        if self.atlas.project != chart_project {
+            self.atlas.project = chart_project;
+            self.atlas.step = None;
+            self.atlas.turn = None;
+            self.earlier_open = false;
+            self.flow_hover = None;
+        }
         if let Some(project) = project {
             let session = self
-                .session_scope
+                .workspace_state
+                .session
                 .as_deref()
-                .filter(|_| self.atlas.project.as_ref() == Some(&project.id));
+                .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
             self.ctl
                 .sync_atlas_timelines(&project.id, Some(SkyWindow::Min10), now, session);
             let tabs = flow_model::session_tabs(&project.sessions, session, now);
@@ -354,23 +358,24 @@ impl DeskView {
                 self.atlas.turn = None;
                 self.flow_hover = None;
             }
-            page = page
-                .child(kit::note_line(
+            if self.workspace_state.project.is_none() {
+                page = page.child(kit::note_line(
                     theme,
                     project
                         .name
                         .clone()
                         .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
-                ))
-                .child(timeline_tabs(
-                    theme,
-                    lang,
-                    &project.id,
-                    &tabs,
-                    self.earlier_open,
-                    cx,
-                    Self::on_workspace_action,
                 ));
+            }
+            page = page.child(timeline_tabs(
+                theme,
+                lang,
+                &project.id,
+                &tabs,
+                self.earlier_open,
+                cx,
+                Self::on_workspace_action,
+            ));
             if let Some(session) = tabs.selected {
                 let earlier = tabs.earlier.contains(&session);
                 let chart =
@@ -430,7 +435,10 @@ impl DeskView {
                 theme,
                 card_text(
                     lang,
-                    &self.cards.history.empty_msg_for(self.flow_project.as_ref()),
+                    &self
+                        .cards
+                        .history
+                        .empty_msg_for(self.workspace_state.project.as_ref()),
                 ),
             ));
         }

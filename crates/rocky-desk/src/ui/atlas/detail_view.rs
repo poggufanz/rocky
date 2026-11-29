@@ -121,7 +121,10 @@ fn step_column<T: 'static>(
     };
     let controls = div()
         .flex()
+        .flex_wrap()
         .items_center()
+        .min_w_0()
+        .max_w_full()
         .gap(px(6.0))
         .child(button(
             "atlas-step-prev",
@@ -145,16 +148,16 @@ fn step_column<T: 'static>(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .flex_1()
-        .min_w(px(0.0))
+        .min_w_0()
+        .overflow_hidden()
         .child(field_label(
             theme,
             atlas_text(lang, &AtlasMsg::SelectedStep { n: d.n, of: d.of }),
         ))
         .child(
             div()
+                .min_w_0()
                 .truncate()
-                .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
@@ -164,6 +167,7 @@ fn step_column<T: 'static>(
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(outcome_chip(theme, lang, &d.outcome, now_ms))
@@ -181,20 +185,21 @@ fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
         .flex()
         .items_center()
         .gap(px(6.0))
-        .min_w(px(0.0))
+        .min_w_0()
+        .overflow_hidden()
         .child(harness_icon_with_theme(theme, &kind, px(HARNESS_ICON)))
         .child(
             div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
         .child(
             div()
+                .min_w_0()
                 .truncate()
-                .whitespace_nowrap()
                 .font_family(mono_font())
                 .text_size(px(11.5))
                 .text_color(rgb(theme.text_secondary))
@@ -204,7 +209,7 @@ fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
 
 fn mono_value(theme: &ThemePalette, text: String) -> Div {
     div()
-        .whitespace_nowrap()
+        .truncate()
         .font_family(mono_font())
         .text_size(px(12.5))
         .text_color(rgb(theme.text_primary))
@@ -216,8 +221,8 @@ fn when_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail) -> Div {
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .flex_1()
-        .min_w(px(0.0))
+        .min_w_0()
+        .overflow_hidden()
         .child(field_label(theme, atlas_text(lang, &AtlasMsg::RanAt)))
         .child(mono_value(theme, local_hhmmss(d.step.ms)))
         .child(field_label(theme, atlas_text(lang, &AtlasMsg::Session)))
@@ -227,6 +232,7 @@ fn when_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail) -> Div {
 fn turn_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail, now_ms: u64) -> Div {
     let mut row = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.0))
         .child(mono_value(theme, local_hhmm(d.turn_start_ms)))
@@ -246,8 +252,8 @@ fn turn_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail, now_ms: u64) 
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .flex_1()
-        .min_w(px(0.0))
+        .min_w_0()
+        .overflow_hidden()
         .child(field_label(theme, atlas_text(lang, &AtlasMsg::Turn)))
         .child(row)
 }
@@ -271,17 +277,23 @@ pub fn detail_card<T: 'static>(
                 .child(atlas_text(lang, &AtlasMsg::ClickStar)),
         );
     };
-    let mut columns = div().flex().gap(px(16.0));
+    let mut columns = div().flex().w_full().min_w_0().gap(px(16.0));
     columns = if narrow {
         columns.flex_col()
     } else {
         columns.items_start()
     };
+    let fields = [
+        step_column(theme, lang, d, now_ms, cx, on),
+        when_column(theme, lang, d),
+        turn_column(theme, lang, d, now_ms),
+    ];
     card_shell(theme).child(
-        columns
-            .child(step_column(theme, lang, d, now_ms, cx, on))
-            .child(when_column(theme, lang, d))
-            .child(turn_column(theme, lang, d, now_ms)),
+        columns.children(
+            fields
+                .into_iter()
+                .map(|field| field.when(!narrow, |field| field.flex_1())),
+        ),
     )
 }
 

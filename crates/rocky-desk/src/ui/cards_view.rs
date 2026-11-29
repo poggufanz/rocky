@@ -29,7 +29,6 @@ pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
 
 pub(crate) struct Activity<'a> {
     pub lang: UiLang,
-    pub title: String,
     pub groups: &'a ActivityGroups,
     pub selected: Option<&'a ActivityId>,
     pub filter: StatusFilter,
@@ -92,24 +91,10 @@ pub(crate) fn cards_section<T: 'static>(
     let mut section = div().flex().flex_col().gap(px(16.0)).child(
         div()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
             .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(21.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .min_w_0()
-                            .child(data.title.clone()),
-                    )
-                    .child(search_box(theme, &data, cx, on_card, on_search)),
-            )
             .child(div().id("activity-filters").child(status_filters(
                 theme,
                 lang,
@@ -118,7 +103,8 @@ pub(crate) fn cards_section<T: 'static>(
                 false,
                 cx,
                 on_workspace,
-            ))),
+            )))
+            .child(search_box(theme, &data, cx, on_card, on_search)),
     );
 
     let mut navigation = ActivityNavigation::default();
