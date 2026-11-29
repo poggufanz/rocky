@@ -25,5 +25,5 @@ test("every harness declares 3-dimension capability metadata with verified facts
   assert.equal(codex.rockyStatus, "verified");
   assert.equal(codex.verifiedVersion, "0.171.0");
   assert.equal(codex.syncResponse, "supported");
-  assert.equal(getHarnessDefinition("opencode").matrix.rockyStatus, "unverified");
+  assert.equal(getHarnessDefinition("opencode").matrix.rockyStatus, "documented");
 });

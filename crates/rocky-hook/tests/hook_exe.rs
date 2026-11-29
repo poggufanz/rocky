@@ -665,6 +665,9 @@ fn shell_env_writes_one_record_with_only_allowlisted_names() {
             ("CLAUDE_CONFIG_DIR", "/a"),
             ("CODEX_HOME", "/b"),
             ("CURSOR_HOME", "/cursor"),
+            ("OPENCODE_CONFIG", "/open/config.json"),
+            ("PI_AGENT_DIR", "/pi"),
+            ("OMP_HOME", "/omp"),
             ("PATH", "/usr/bin"),
             ("SECRET_TOKEN", "x"),
         ],
@@ -682,6 +685,9 @@ fn shell_env_writes_one_record_with_only_allowlisted_names() {
             ("CLAUDE_CONFIG_DIR".to_owned(), "/a".to_owned()),
             ("CODEX_HOME".to_owned(), "/b".to_owned()),
             ("CURSOR_HOME".to_owned(), "/cursor".to_owned()),
+            ("OPENCODE_CONFIG".to_owned(), "/open/config.json".to_owned()),
+            ("PI_AGENT_DIR".to_owned(), "/pi".to_owned()),
+            ("OMP_HOME".to_owned(), "/omp".to_owned()),
         ])
     );
 }

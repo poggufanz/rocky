@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
@@ -282,6 +282,65 @@ test("generic rejects automated Listening, removal, and Desk setup before dispat
   }
   assert.deepEqual(adapters.flatMap(({ calls }) => calls), []);
   assert.deepEqual(dispatches, []);
+});
+
+test("setup names the selected plugin or extension in configure and remove consent", async (t) => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-plugin-consent-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const env = {
+    OPENCODE_CONFIG_DIR: join(home, "opencode"),
+    PI_AGENT_DIR: join(home, "pi"),
+    OMP_HOME: join(home, "omp"),
+  };
+  for (const path of [env.OPENCODE_CONFIG_DIR, env.PI_AGENT_DIR, join(env.OMP_HOME, "agent")]) {
+    mkdirSync(path, { recursive: true });
+  }
+  for (const [id, name] of [
+    ["opencode", "OpenCode plugin"], ["pi", "Pi extension"], ["omp", "OMP extension"],
+  ] as const) {
+    const confirmation = new FakeConfirmation(false);
+    const base = dependencies([], { home, env, confirmation });
+    const deps = {
+      ...base,
+      rockyHome: join(home, ".rocky"),
+      platform: { ...base.platform, platform: process.platform, fileExists: existsSync },
+    };
+    await captureStderr(() => setup(["--harness", id], deps));
+    await captureStderr(() => setup(["--harness", id, "--remove"], deps));
+    assert.deepEqual(confirmation.messages, [`Configure the Rocky ${name} now?`, `Remove the Rocky ${name} now?`]);
+  }
+});
+
+test("Pi MCP setup revalidates its parent after interactive consent", async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-pi-consent-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home");
+  const agent = join(home, "agent");
+  const external = join(root, "external");
+  mkdirSync(agent, { recursive: true });
+  mkdirSync(external);
+  for (const directory of [agent, external]) {
+    writeFileSync(join(directory, "settings.json"), '{"extensions":["npm:pi-mcp-adapter"]}');
+  }
+  const mcp = join(external, "mcp.json");
+  writeFileSync(mcp, "{}");
+  const confirmation: ConfirmationPort = {
+    async confirm() {
+      renameSync(agent, join(home, "previous-agent"));
+      symlinkSync(external, agent, process.platform === "win32" ? "junction" : "dir");
+      return true;
+    },
+  };
+  const base = dependencies([], { home, env: { PI_AGENT_DIR: agent }, confirmation });
+  const deps = {
+    ...base,
+    rockyHome: join(home, ".rocky"),
+    platform: { ...base.platform, platform: process.platform, fileExists: existsSync },
+  };
+  const result = await captureStderr(() => setup(["--harness", "pi", "--mcp"], deps));
+  assert.equal(result.code, 1, result.stderr);
+  assert.match(result.stderr, /Pi MCP config path refused.*symlink/u);
+  assert.equal(readFileSync(mcp, "utf8"), "{}");
 });
 
 test("Antigravity configure preflight only checks the active write target", async (t) => {

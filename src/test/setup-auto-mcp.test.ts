@@ -282,6 +282,27 @@ test("auto mcp: opencode entries are owned only by the shared rule or history", 
   assert.deepEqual(readJson(opencode.path), { mcp: {} });
 });
 
+test("auto mcp: Pi preserves host settings when checking and updating its registration", (t) => {
+  const f = fixture(t);
+  const agent = join(f.home, ".pi", "agent");
+  writeJson(join(agent, "settings.json"), { packages: ["npm:pi-mcp-adapter"] });
+  const pi = targetOf(f, "pi");
+  const host = { enabled: false, toolExposure: "direct", extra: { timeout: 30 } };
+  const entry = {
+    ...toGeminiEntry(f.reg), ...host, env: { ...f.reg.env, CUSTOM_ENV: "kept" },
+  };
+  writeJson(pi.path, { mcpServers: { rocky: entry } });
+  const original = readFileSync(pi.path, "utf8");
+  assert.equal(inspectMcp(pi, f.reg, []).state, "ok");
+  assert.equal(applyMcp(pi, f.reg, []).report.state, "ok");
+  assert.equal(readFileSync(pi.path, "utf8"), original);
+
+  const updated = { ...f.reg, args: [join(f.root, "updated.js"), "mcp"] };
+  assert.equal(applyMcp(pi, updated, [registrationKey(f.reg)]).report.state, "written");
+  assert.deepEqual(container(readJson(pi.path), "mcpServers").rocky, { ...entry, args: updated.args });
+  assert.equal(inspectMcp(pi, updated, []).state, "ok");
+});
+
 test("auto mcp: claude-code targets deduplicate a location equal to CLAUDE_CONFIG_DIR", (t) => {
   const f = fixture(t);
   const profile = join(f.home, "profile");

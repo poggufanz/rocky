@@ -13,8 +13,8 @@ use rocky_proto::pipe::{
 use super::node::{AutoResult, RepoVerdict, RunError};
 use super::{Effect, Guard, Job};
 
-/// Harness ids the `setup` and discovery paths accept. Matches the Node MCP harness list.
-const HARNESS_IDS: [&str; 7] = [
+/// Harness ids accepted by the Node automatic setup and discovery paths.
+const HARNESS_IDS: [&str; 9] = [
     "claude-code",
     "codex",
     "opencode",
@@ -22,6 +22,8 @@ const HARNESS_IDS: [&str; 7] = [
     "copilot-cli",
     "cursor",
     "antigravity",
+    "pi",
+    "omp",
 ];
 
 /// Whether `harness` is one of the ids Node's `setup --auto` accepts.
@@ -158,7 +160,24 @@ impl Guard {
                 setup_ack(id, Ok(()), 0, result.notes)
             }
             SetupAction::HarnessOff { harness } => {
-                let outcome = removal_outcome(&result.targets);
+                let outcome = removal_outcome(&result.targets).map_err(|summary| {
+                    let plugin_paths = result
+                        .targets
+                        .iter()
+                        .filter(|target| {
+                            target.harness == *harness
+                                && matches!(harness.as_str(), "opencode" | "pi" | "omp")
+                                && matches!(target.kind.as_str(), "agent-hooks" | "desk-hooks")
+                                && incomplete_removal(target)
+                        })
+                        .map(|target| target.path.as_str())
+                        .collect::<Vec<_>>();
+                    if plugin_paths.is_empty() {
+                        summary
+                    } else {
+                        format!("{summary} Review {}.", plugin_paths.join(", "))
+                    }
+                });
                 self.targets.retain(|t| t.harness != *harness);
                 self.targets
                     .extend(result.targets.into_iter().filter(incomplete_removal));

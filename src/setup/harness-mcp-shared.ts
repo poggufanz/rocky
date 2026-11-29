@@ -112,6 +112,8 @@ interface JsonMcpAdapterConfig {
   id: HarnessId;
   label: string;
   executableNames: readonly string[];
+  available?(mode: "configure" | "check" | "remove"): boolean;
+  missingDetail?: string;
   acceptExecutablePath?: (name: string, realPath: string) => boolean;
   target: string | { inspectDetail: string; mutationDetail: string };
   alternateTargets?: readonly string[];
@@ -119,7 +121,7 @@ interface JsonMcpAdapterConfig {
   containerKey: string;
   containerLabel?: string;
   throwOnMalformedContainerRemoval?: boolean;
-  toEntry(registration: McpRegistration): Record<string, unknown>;
+  toEntry(registration: McpRegistration, existing?: unknown): Record<string, unknown>;
   fromEntry?(entry: unknown): McpRegistration | undefined;
   listArgs?: readonly string[];
 }
@@ -128,12 +130,13 @@ export function createJsonMcpAdapter(
   deps: { runner: ProcessRunner; platform: PlatformServices },
   config: JsonMcpAdapterConfig,
 ): SetupClientAdapter {
-  const { id: client, label, target, containerKey, fromEntry } = config;
+  const { id: client, label, containerKey, fromEntry } = config;
   const ownership = { mode: "exact" } as const;
-  const missing = `${label} CLI is not installed`;
+  const missing = config.missingDetail ?? `${label} CLI is not installed`;
   const conflict = `${label} already has a different rocky registration`;
 
-  async function executablePath(): Promise<string | undefined> {
+  async function findHost(mode: "configure" | "check" | "remove"): Promise<string | boolean> {
+    if (config.available !== undefined) return config.available(mode);
     const { executable } = await resolveCanonicalExecutable({
       runner: deps.runner,
       platform: deps.platform,
@@ -142,7 +145,7 @@ export function createJsonMcpAdapter(
       versionArgs: ["--version"],
       timeoutMs: 5_000,
     });
-    return executable?.path;
+    return executable?.path ?? false;
   }
 
   function storedEntry(entry: unknown, allowLegacyEnvArray: boolean): McpRegistration | undefined {
@@ -196,14 +199,16 @@ export function createJsonMcpAdapter(
   return {
     id: client,
     async inspect(registration, mode) {
-      if (await executablePath() === undefined) return { state: "blocked", detail: missing };
+      if (!await findHost(mode ?? "check")) return { state: "blocked", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { state: "unreadable", detail: target.inspectDetail };
       return mode === "configure" ? inspectConfig(target, readJsoncObject(target), registration)
         : inspectTargets(target, registration);
     },
     async configure(registration, replace) {
-      const exe = await executablePath();
-      if (exe === undefined) return { client, status: "skipped", detail: missing };
+      const exe = await findHost("configure");
+      if (!exe) return { client, status: "skipped", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
       const prior = readJsoncObject(target);
       const inspection = inspectConfig(target, prior, registration);
@@ -211,21 +216,22 @@ export function createJsonMcpAdapter(
         return { client, status: "failed", detail: inspection.detail };
       }
       if (inspection.state === "identical") return { client, status: "already-configured" };
+      const existing = prior.status === "valid" ? (prior.value[containerKey] as Record<string, unknown> | undefined)?.rocky : undefined;
       if (inspection.state === "conflict") {
         if (!replace) return { client, status: "requires-confirmation", detail: conflict, manualRegistration: registration };
-        const stored = storedEntry((prior.value[containerKey] as Record<string, unknown>).rocky, true);
+        const stored = storedEntry(existing, true);
         if (stored === undefined || !isOwnedRockyRegistration(stored, registration, ownership)) {
           return { client, status: "failed", detail: "refusing to replace a rocky entry not owned by Rocky; resolve manually" };
         }
       }
-      const written = writeRockyMcpEntry(target, containerKey, config.toEntry(registration), prior, true);
+      const written = writeRockyMcpEntry(target, containerKey, config.toEntry(registration, existing), prior, true);
       if (written.status !== "written") {
         return { client, status: "failed", detail: `${label} write stopped before mutation (${written.status}); target unchanged` };
       }
       const verified = await verifyMcpAfterWrite({
         runner: deps.runner,
         registration,
-        listCommand: config.listArgs === undefined ? undefined : { command: exe, args: config.listArgs, timeoutMs: 10_000 },
+        listCommand: config.listArgs === undefined || typeof exe !== "string" ? undefined : { command: exe, args: config.listArgs, timeoutMs: 10_000 },
         mustContain: "rocky",
       });
       return verified.verified
@@ -233,14 +239,16 @@ export function createJsonMcpAdapter(
         : { client, status: "failed", detail: `configured; MCP unverified: ${verified.detail}` };
     },
     async remove(registration) {
-      if (await executablePath() === undefined) return { client, status: "skipped", detail: missing };
+      if (!await findHost("remove")) return { client, status: "skipped", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { client, status: "failed", detail: target.mutationDetail };
       const results = [target, ...(config.alternateTargets ?? [])].map((path) => removeAt(path, registration));
       return results.find(({ status }) => status === "failed") ?? results.find(({ status }) => status === "removed")
         ?? { client, status: "not-configured" };
     },
     async check(registration) {
-      if (await executablePath() === undefined) return { client, status: "skipped", detail: missing };
+      if (!await findHost("check")) return { client, status: "skipped", detail: missing };
+      const { target } = config;
       if (typeof target !== "string") return { client, status: "failed", detail: target.inspectDetail };
       const inspection = inspectTargets(target, registration);
       if (inspection.state === "identical") return { client, status: "healthy", healthRegistration: registration };

@@ -7,7 +7,9 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
-import { removeManagedPluginFile, writeManagedPluginFile } from "../../harnesses/shared/plugin-file-store.js";
+import {
+  inspectManagedPluginFile, removeManagedPluginFile, writeManagedPluginFile,
+} from "../../harnesses/shared/plugin-file-store.js";
 import { codexNotifySnippet, detectCodexInlineHooksConflict } from "../../harnesses/shared/toml-snippet.js";
 
 test("a Rocky header does not authorize removal or overwrite after content changes", (t) => {
@@ -18,8 +20,12 @@ test("a Rocky header does not authorize removal or overwrite after content chang
   const installed = writeManagedPluginFile(path, original);
   assert.equal(installed.status, "written");
   assert.equal(installed.digest, createHash("sha256").update(original).digest("hex"));
+  assert.deepEqual(inspectManagedPluginFile(path), { status: "present", digest: installed.digest });
   const modified = "// rocky-managed\nexport default 2;\n";
   writeFileSync(path, modified);
+  assert.deepEqual(inspectManagedPluginFile(path), {
+    status: "present", digest: createHash("sha256").update(modified).digest("hex"),
+  });
   assert.equal(removeManagedPluginFile(path, installed.digest).status, "changed");
   assert.equal(writeManagedPluginFile(path, original, installed.digest).status, "changed");
   assert.equal(writeManagedPluginFile(path, modified).status, "changed");
@@ -27,6 +33,21 @@ test("a Rocky header does not authorize removal or overwrite after content chang
   writeFileSync(path, original);
   assert.equal(removeManagedPluginFile(path, installed.digest).status, "removed");
   assert.equal(removeManagedPluginFile(path, installed.digest).status, "missing");
+  assert.deepEqual(inspectManagedPluginFile(path), { status: "missing" });
+});
+
+test("a failed ownership write rolls back a plugin install or update", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-plugin-ownership-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "rocky.js");
+  const fail = () => { throw new Error("ownership write failed"); };
+  assert.throws(() => writeManagedPluginFile(path, "original", undefined, fail), /ownership write failed/);
+  assert.equal(inspectManagedPluginFile(path).status, "missing");
+  const installed = writeManagedPluginFile(path, "original");
+  assert.equal(installed.status, "written");
+  assert.throws(() => writeManagedPluginFile(path, "update", installed.digest, fail), /ownership write failed/);
+  assert.equal(readFileSync(path, "utf8"), "original");
+  assert.equal(removeManagedPluginFile(path, installed.digest).status, "removed");
 });
 
 test("a plugin installed through a linked parent can be removed through the same path", (t) => {

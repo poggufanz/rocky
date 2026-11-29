@@ -1,8 +1,10 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHarnessOpencodeAdapter, toOpencodeEntry } from "../setup/harness-opencode.js";
 import type { McpRegistration } from "../setup/clients.js";
 import type { PlatformServices } from "../setup/platform.js";
@@ -196,4 +198,54 @@ test("malformed config is unreadable and blocks mutation", async (t) => {
   });
   assert.equal((await adapter.inspect(REGISTRATION)).state, "unreadable");
   assert.equal((await adapter.configure(REGISTRATION, false)).status, "failed");
+});
+
+test("explicit setup installs, checks and removes the plugin beside an existing disabled MCP entry", (t) => {
+  const home = realpathSync.native(tempDir(t));
+  const rockyHome = join(home, "rocky-home");
+  const configDir = join(home, ".config", "opencode");
+  const configPath = join(configDir, "opencode.json");
+  const plugin = join(configDir, "plugins", "rocky-opencode.js");
+  const entry = fileURLToPath(new URL("../index.js", import.meta.url));
+  mkdirSync(configDir, { recursive: true });
+  const mcp = toOpencodeEntry({
+    name: "rocky", command: process.execPath, args: [entry, "mcp"],
+    env: { ROCKY_HOME: rockyHome, ROCKY_MCP_EXPOSURE: "sanitized" },
+  }, { enabled: false });
+  writeFileSync(configPath, JSON.stringify({ mcp: { rocky: mcp } }));
+  if (process.platform === "win32") copyFileSync(process.execPath, join(home, "opencode.exe"));
+  else writeFileSync(join(home, "opencode"), "#!/bin/sh\necho 'opencode v2.3.2'\n", { mode: 0o700 });
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const run = (...args: string[]) => spawnSync(process.execPath, [entry, "setup", "--harness", "opencode", ...args], {
+    cwd: home, encoding: "utf8", timeout: 20_000,
+    env: {
+      ...process.env, HOME: home, USERPROFILE: home, ROCKY_HOME: rockyHome, [pathKey]: home,
+      OPENCODE_CONFIG: configPath, OPENCODE_CONFIG_DIR: configDir,
+    },
+  });
+  const mcpOnly = run("--mcp", "--yes");
+  assert.equal(mcpOnly.status, 0, mcpOnly.stderr);
+  assert.equal(existsSync(plugin), false);
+  const installed = run("--yes");
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.match(readFileSync(plugin, "utf8"), /Managed by Rocky setup/u);
+  assert.equal(JSON.parse(readFileSync(configPath, "utf8")).mcp.rocky.enabled, false);
+  assert.match(run("--check").stderr, /OpenCode plugin ok at/u);
+  const removed = run("--remove", "--yes");
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(existsSync(plugin), false);
+});
+
+test("replacing owned OpenCode MCP settings preserves enabled false", async (t) => {
+  const dir = tempDir(t);
+  const configPath = join(dir, "opencode.json");
+  const bin = fakeOpencodeBin(dir);
+  const ownedDisabled = toOpencodeEntry({
+    ...REGISTRATION, env: { ...REGISTRATION.env, ROCKY_MCP_EXPOSURE: "raw" },
+  }, { enabled: false });
+  writeFileSync(configPath, JSON.stringify({ mcp: { rocky: ownedDisabled } }));
+  const adapter = createHarnessOpencodeAdapter({ runner: fakeRunner({}), platform: fakePlatform(dir, { opencode: bin }), configPath });
+  const result = await adapter.configure(REGISTRATION, true);
+  assert.match(result.detail ?? "", /configured; MCP unverified/);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")).mcp.rocky, toOpencodeEntry(REGISTRATION, { enabled: false }));
 });

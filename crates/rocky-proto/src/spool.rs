@@ -9,10 +9,12 @@ use crate::hook::{DropReason, HookEvent};
 pub const SPOOL_VERSION: u32 = 1;
 
 /// Environment variables a shell record carries, each with the harness it points at.
-pub const SHELL_ENV_VARS: [(&str, &str); 6] = [
+pub const SHELL_ENV_VARS: [(&str, &str); 8] = [
     ("CLAUDE_CONFIG_DIR", "claude-code"),
     ("CODEX_HOME", "codex"),
     ("OPENCODE_CONFIG", "opencode"),
+    ("PI_AGENT_DIR", "pi"),
+    ("OMP_HOME", "omp"),
     ("GEMINI_SETTINGS", "gemini-cli"),
     ("COPILOT_HOME", "copilot-cli"),
     ("CURSOR_HOME", "cursor"),

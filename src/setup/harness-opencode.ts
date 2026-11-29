@@ -53,6 +53,11 @@ export function resolveOpencodeConfigPath(input: {
   return join(input.home, ".config", "opencode", "opencode.json");
 }
 
+export function opencodePluginPath(input: { env: NodeJS.ProcessEnv; home: string }): string {
+  const globalConfig = join(input.env.XDG_CONFIG_HOME || join(input.home, ".config"), "opencode");
+  return join(input.env.OPENCODE_CONFIG_DIR || globalConfig, "plugins", "rocky-opencode.js");
+}
+
 function configPathFor(deps: HarnessOpencodeDeps): string {
   if (deps.configPath !== undefined) return deps.configPath;
   return resolveOpencodeConfigPath({

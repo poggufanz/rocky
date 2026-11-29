@@ -1,3 +1,4 @@
+import { isPluginHarness } from "../harnesses/plugin-harness.js";
 import { loadHarnessDecoder } from "../harnesses/index.js";
 import { asFields, LISTEN_INGRESS_MAX_BYTES, readListeningFields } from "../harnesses/shared/field-extract.js";
 import type { IngressResult } from "../listening/hook-ingress.js";
@@ -16,6 +17,7 @@ export async function handleListenEvent(
     if (argv.length !== 4 || action !== "listen-event" || flag !== "--surface") return skipped("bad-argv");
     if (!isHarnessId(harness)) return skipped("bad-harness-id");
     if (surface !== "cli" && surface !== "ide" && surface !== "local" && surface !== "profile") return skipped("bad-surface");
+    if (isPluginHarness(harness) && surface !== "cli" && !(harness === "omp" && surface === "profile")) return skipped("bad-surface");
     if (ctx.hostConsent !== true) return skipped("host-consent-required");
     if (stdinBytes.byteLength > LISTEN_INGRESS_MAX_BYTES) return skipped("stdin-oversized");
     let payload: unknown;
@@ -25,7 +27,9 @@ export async function handleListenEvent(
       return skipped("stdin-malformed");
     }
     const decoder = await loadHarnessDecoder(harness);
-    const listening = decoder?.decodeHook(payload)?.listening ?? readListeningFields(asFields(payload));
+    const decoded = decoder?.decodeHook(payload);
+    if (isPluginHarness(harness) && decoded === undefined) return skipped("invalid-plugin-event");
+    const listening = decoded?.listening ?? readListeningFields(asFields(payload));
     const { recordHookListeningEvent } = await import("../listening/hook-ingress.js");
     return recordHookListeningEvent(harness, listening, surface, ctx.hostConsent, home);
   } catch {

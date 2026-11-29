@@ -1,0 +1,8 @@
+{
+  "harness": "opencode",
+  "version": "2.3.2",
+  "platform": "win32",
+  "commands": ["opencode --version", "opencode --help", "opencode plugin --help"],
+  "observations": ["version output: opencode v2.3.2", "plugin management subcommand is available"],
+  "liveHookPayloadCaptured": false
+}

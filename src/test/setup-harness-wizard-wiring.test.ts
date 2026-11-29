@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import { SetupUsageError, parseSetupArgs } from "../setup/parser.js";
 import { runHarnessWizard, selectionsToSetupOptions } from "../setup/harness-wizard.js";
 import { MCP_HARNESS_IDS } from "../setup/harness-mcp-dispatch.js";
+import { HARNESS_IDS } from "../setup/harness-registry.js";
 import { createPlatformServices } from "../setup/platform.js";
 import type { ProcessRunner } from "../setup/process.js";
 import type { PromptPort } from "../setup/prompt.js";
@@ -137,8 +138,8 @@ test("menu redraws in place on a TTY output instead of stacking copies", async (
   await pending;
   const titleCount = text.split("Select your Harness").length - 1;
   assert.equal(titleCount, 2, "one initial draw plus one redraw");
-  // title + 12 harness rows + hint line
-  assert.ok(text.includes("\u001b[14A\u001b[J"), "redraw must rewind the whole menu");
+  // Title, harness rows, and hint line.
+  assert.ok(text.includes(`\u001b[${HARNESS_IDS.length + 2}A\u001b[J`), "redraw must rewind the whole menu");
 });
 
 test("picker lists only given ids and every pick is MCP with no feature phase", async () => {
@@ -162,7 +163,7 @@ test("picker lists only given ids and every pick is MCP with no feature phase", 
 });
 
 test("MCP picker ids are exactly the hosts with MCP adapters", () => {
-  assert.deepEqual([...MCP_HARNESS_IDS], ["claude-code", "codex", "opencode", "gemini-cli", "copilot-cli", "cursor", "antigravity"]);
+  assert.deepEqual([...MCP_HARNESS_IDS], ["claude-code", "codex", "opencode", "gemini-cli", "copilot-cli", "cursor", "antigravity", "pi"]);
 });
 
 test("menu keeps plain append output when the stream is not a TTY", async () => {

@@ -28,12 +28,14 @@ function isSameFile(before: BigIntStats, after: BigIntStats): boolean {
     && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
-function snapshot(path: string): Snapshot {
+function snapshot(path: string, maxBytes?: bigint): Snapshot {
   let descriptor: number | undefined;
   try {
     const before = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!before) return { status: "missing" };
-    if (!before.isFile() || before.nlink !== 1n) return { status: "changed" };
+    if (!before.isFile() || before.nlink !== 1n || (maxBytes !== undefined && before.size > maxBytes)) {
+      return { status: "changed" };
+    }
     descriptor = openSync(path, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
     if (!isSameFile(before, fstatSync(descriptor, { bigint: true }))) return { status: "changed" };
     const bytes = readFileSync(descriptor);
@@ -53,6 +55,7 @@ function snapshot(path: string): Snapshot {
 /** The caller persists the digest returned by a successful write as ownership evidence. */
 export function writeManagedPluginFile(
   path: string, content: string | Buffer, managedDigest?: string,
+  persistDigest?: (digest: string) => void,
 ): ManagedPluginWriteResult {
   if (/[\\/]$/u.test(path)) return { status: "changed" };
   const suppliedParent = dirname(path);
@@ -78,18 +81,51 @@ export function writeManagedPluginFile(
   const prior = snapshot(target);
   const bytes = Buffer.from(content);
   const digest = digestOf(bytes);
+  const finish = (result: ConditionalBytesWriteResult): ManagedPluginWriteResult => {
+    if (result.status !== "written") return result;
+    try {
+      persistDigest?.(digest);
+    } catch (error) {
+      if (guard.unchanged()) {
+        if (prior.status === "missing") removeManagedPluginFile(target, digest);
+        if (prior.status === "valid") {
+          const current = snapshot(target);
+          if (current.status === "valid" && digestOf(current.bytes) === digest) {
+            writeManagedPluginFile(target, prior.bytes, digest);
+          }
+        }
+      }
+      throw error;
+    }
+    return { ...result, digest };
+  };
   if (prior.status === "missing") {
-    const result = atomicWriteBytesIfUnchanged(target, bytes, { status: "missing" }, guard);
-    return result.status === "written" ? { ...result, digest } : result;
+    return finish(atomicWriteBytesIfUnchanged(target, bytes, { status: "missing" }, guard));
   }
   if (prior.status !== "valid" || digestOf(prior.bytes) !== managedDigest) return { status: "changed" };
   if (prior.bytes.equals(bytes)) return guard.unchanged() ? { status: "written", digest } : { status: "changed" };
   const { dev, ino, mode } = prior.metadata;
-  const result = atomicWriteBytesIfUnchanged(target, bytes, {
+  return finish(atomicWriteBytesIfUnchanged(target, bytes, {
     status: "valid", bytes: prior.bytes, mode: Number(mode & 0o777n),
     identity: { dev: Number(dev), ino: Number(ino) },
-  }, guard);
-  return result.status === "written" ? { ...result, digest } : result;
+  }, guard));
+}
+
+export function readPluginReceipt(path: string):
+  | { status: "present"; bytes: Buffer; digest: string } | { status: "missing" | "changed" } {
+  const current = snapshot(path, 16_384n);
+  return current.status === "valid"
+    ? { status: "present", bytes: current.bytes, digest: digestOf(current.bytes) }
+    : current;
+}
+
+export function inspectManagedPluginFile(path: string):
+  | { status: "present"; digest: string } | { status: "missing" | "changed" } {
+  if (/[\\/]$/u.test(path)) return { status: "changed" };
+  const current = snapshot(path);
+  return current.status === "valid"
+    ? { status: "present", digest: digestOf(current.bytes) }
+    : current;
 }
 
 function sameDirectory(path: string, expected: BigIntStats): boolean {

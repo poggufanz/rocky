@@ -4,8 +4,10 @@ import { geminiHookAdapter } from "./gemini-hooks.js";
 import { cursorHookAdapter } from "./cursor-hooks.js";
 import { copilotHookAdapter } from "./copilot-hooks.js";
 import { antigravityHookAdapter } from "./antigravity-hooks.js";
+import { piHookAdapters } from "./pi-hooks.js";
+import { opencodeHookAdapter } from "./opencode-hooks.js";
 import type { DetectEnv } from "./detect.js";
-import type { ExpectedFile, ExpectedRecord, McpHarnessId } from "./state.js";
+import type { ExpectedFile, ExpectedRecord, AutoHarnessId } from "./state.js";
 import type { AutoTargetReport, Paths } from "./types.js";
 
 export interface AutoHookContext {
@@ -39,7 +41,7 @@ interface AutoHookPlan {
 }
 
 export interface AutoHookAdapter {
-  harness: McpHarnessId;
+  harness: AutoHarnessId;
   /** Undefined locations mean the harness is out of scope, but its prior ownership may still be tracked. */
   plan(ctx: AutoHookContext, locations: readonly string[] | undefined): AutoHookPlan;
   prepareRemoval(
@@ -53,4 +55,5 @@ export interface AutoHookAdapter {
 /** Hook removal follows registration order, including for undetected or disabled harnesses. */
 export const AUTO_HOOK_ADAPTERS: readonly AutoHookAdapter[] = [
   claudeHookAdapter, codexHookAdapter, geminiHookAdapter, cursorHookAdapter, copilotHookAdapter, antigravityHookAdapter,
+  opencodeHookAdapter, ...piHookAdapters,
 ];

@@ -91,7 +91,7 @@ pub enum DropReason {
     Parse,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Raw<'a> {
     hook_event_name: Option<String>,
     #[serde(skip)]
@@ -316,6 +316,7 @@ enum HarnessWireFamily {
     ClaudeJson,
     GeminiJson,
     FlatJson,
+    PluginNormalized,
     Generic,
 }
 
@@ -328,6 +329,7 @@ impl HarnessWireFamily {
             "gemini-cli" | "antigravity" | "qwen-code" => Self::GeminiJson,
             "cursor" | "devin" | "vscode" | "copilot-cli" | "cline" | "kilocode" | "kiro"
             | "rovo-dev" => Self::FlatJson,
+            "opencode" | "pi" | "omp" => Self::PluginNormalized,
             _ => Self::Generic,
         }
     }
@@ -338,6 +340,7 @@ enum Dialect {
     Claude,
     Codex,
     Vendor,
+    Plugin,
 }
 
 pub fn parse_hook_payload_for(
@@ -358,13 +361,18 @@ pub fn parse_hook_payload_for_with_event(
     if bytes.len() > STDIN_CAP {
         return Err(DropReason::Oversize);
     }
+    let family = HarnessWireFamily::for_harness(harness);
+    if matches!(family, HarnessWireFamily::PluginNormalized) {
+        return parse_plugin_normalized(bytes, capture);
+    }
     let mut raw: Raw<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
     raw.configured_event = configured_event.filter(|event| !event.is_empty());
-    match HarnessWireFamily::for_harness(harness) {
+    match family {
         HarnessWireFamily::ClaudeJson => parse_claude_family(harness, raw, capture),
         HarnessWireFamily::GeminiJson => parse_gemini_family(harness, raw, bytes, capture),
         HarnessWireFamily::FlatJson => parse_flat_family(harness, raw, bytes, capture),
         HarnessWireFamily::Generic => parse_generic_family(raw, capture),
+        HarnessWireFamily::PluginNormalized => unreachable!(),
     }
 }
 
@@ -431,6 +439,80 @@ fn parse_flat_family(
         "sessionEnd" | "session_shutdown" => "SessionEnd",
         _ => name,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginFields<'a> {
+    event_name: Option<String>,
+    session_id: Option<String>,
+    #[serde(rename = "hook_event_name")]
+    legacy_event_name: Option<String>,
+    #[serde(rename = "session_id")]
+    legacy_session_id: Option<String>,
+    turn_id: Option<String>,
+    cwd: Option<String>,
+    tool_name: Option<String>,
+    tool_use_id: Option<String>,
+    command: Option<String>,
+    file_path: Option<String>,
+    #[serde(borrow)]
+    exit_code: Option<&'a RawValue>,
+    error_head: Option<String>,
+}
+
+fn parse_plugin_normalized(bytes: &[u8], capture: Capture) -> Result<HookEvent, DropReason> {
+    let plugin: PluginFields<'_> = serde_json::from_slice(bytes).map_err(|_| DropReason::Parse)?;
+    let name = plugin
+        .event_name
+        .or(plugin.legacy_event_name)
+        .ok_or(DropReason::Parse)?;
+    if !matches!(
+        name.as_str(),
+        "PreToolUse"
+            | "PostToolUse"
+            | "PostToolUseFailure"
+            | "UserPromptSubmit"
+            | "Stop"
+            | "StopFailure"
+            | "SessionStart"
+            | "SessionEnd"
+    ) {
+        return Err(DropReason::Parse);
+    }
+    let tool = plugin.tool_name.map(|tool| match tool.as_str() {
+        "edit" => "Edit".to_owned(),
+        "write" => "Write".to_owned(),
+        "multiedit" => "MultiEdit".to_owned(),
+        _ => tool,
+    });
+    let result = matches!(name.as_str(), "PostToolUse" | "PostToolUseFailure");
+    let edit =
+        name == "PostToolUse" && matches!(tool.as_deref(), Some("Edit" | "Write" | "MultiEdit"));
+    let shell = result
+        && tool.as_deref().is_some_and(|tool| {
+            is_command_tool(tool) || matches!(tool, "bash" | "powershell" | "shell")
+        });
+    let input = RawToolInput {
+        file_path: plugin.file_path.filter(|_| edit),
+        command: plugin.command.filter(|_| shell).map(Value::String),
+        ..RawToolInput::default()
+    };
+    let raw = Raw {
+        hook_event_name: Some(name),
+        session_id: plugin
+            .session_id
+            .or(plugin.legacy_session_id)
+            .filter(|id| !id.is_empty()),
+        turn_id: plugin.turn_id,
+        cwd: plugin.cwd,
+        tool_name: tool,
+        tool_use_id: plugin.tool_use_id,
+        exit_code: plugin.exit_code.filter(|_| shell),
+        error: plugin.error_head.filter(|_| shell).map(Value::String),
+        ..Raw::default()
+    };
+    project_hook(raw, input, capture, Dialect::Plugin)
 }
 
 fn parse_generic_family(raw: Raw<'_>, capture: Capture) -> Result<HookEvent, DropReason> {
@@ -627,7 +709,8 @@ fn project_hook(
         .ok_or(DropReason::Parse)?;
     let session_id = raw.session_id.ok_or(DropReason::Parse)?;
     let codex = dialect == Dialect::Codex;
-    let vendor = dialect == Dialect::Vendor;
+    let plugin = dialect == Dialect::Plugin;
+    let vendor = dialect == Dialect::Vendor || plugin;
     if vendor && let Some(tool) = &mut raw.tool_name {
         let canonical = match tool.as_str() {
             "write_file" => Some("Write"),
@@ -749,7 +832,7 @@ fn project_hook(
         hook_event_name: cut(name, ID_CAP, &mut truncated),
         session_id: cut(session_id, ID_CAP, &mut truncated),
         turn_id: cut_opt(
-            raw.turn_id.filter(|id| codex && !id.is_empty()),
+            raw.turn_id.filter(|id| (codex || plugin) && !id.is_empty()),
             ID_CAP,
             &mut truncated,
         ),
@@ -786,6 +869,23 @@ mod tests {
 
     fn parse(harness: &str, json: Value, capture: Capture) -> super::HookEvent {
         parse_hook_payload_for(harness, &serde_json::to_vec(&json).unwrap(), capture).unwrap()
+    }
+
+    #[test]
+    fn plugin_harnesses_accept_wrap_and_plugin_lifecycle_payloads() {
+        for harness in ["opencode", "pi", "omp"] {
+            for name in ["SessionStart", "Stop"] {
+                for payload in [
+                    json!({"hook_event_name": name, "session_id": "wrap_session"}),
+                    json!({"eventName": name, "sessionId": "wrap_session"}),
+                    json!({"eventName": name, "sessionId": "wrap_session", "hook_event_name": name, "session_id": "wrap_session"}),
+                ] {
+                    let event = parse(harness, payload, ALL_CAPTURE);
+                    assert_eq!(event.hook_event_name, name);
+                    assert_eq!(event.session_id, "wrap_session");
+                }
+            }
+        }
     }
 
     #[test]

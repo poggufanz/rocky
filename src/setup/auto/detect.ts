@@ -1,17 +1,17 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, posix, win32 } from "node:path";
 import * as hostPath from "node:path";
-import { canonicalPath } from "../../core/memory-read.js";
 import { isCanonicalAbsoluteDirectory, isCanonicalAbsoluteFile } from "../claude-code.js";
+import { isStrictlyUnder, realpath, type LocationRefusal } from "../config-path.js";
 import { resolveAntigravityMcpPath } from "../harness-antigravity.js";
 import { resolveCodexHome } from "../harness-codex.js";
 import { COPILOT_MCP_CONFIG, resolveCopilotConfigPath } from "../harness-copilot-cli.js";
 import { CURSOR_EXECUTABLES, isCursorInstallPath, resolveCursorMcpPath } from "../harness-cursor.js";
 import { resolveGeminiSettingsPath } from "../harness-gemini-cli.js";
 import { MCP_HARNESS_IDS } from "../harness-mcp-dispatch.js";
-import { resolveOpencodeConfigPath } from "../harness-opencode.js";
-import type { HarnessId } from "../harness-registry.js";
-import type { McpHarnessId } from "./state.js";
+import { opencodePluginPath, resolveOpencodeConfigPath } from "../harness-opencode.js";
+import { piAgentDir } from "../harness-pi.js";
+import type { AutoHarnessId } from "./state.js";
 
 export interface DetectEnv {
   home: string;
@@ -27,11 +27,9 @@ export interface DetectEnv {
 }
 
 export interface DetectedHarness {
-  id: McpHarnessId;
+  id: AutoHarnessId;
   via: "binary" | "config-only";
 }
-
-export type LocationRefusal = "not-canonical" | "outside-home" | "symlink" | "missing" | "no-harness-file";
 
 const WINDOWS_SUFFIXES = [".exe", ".com", ".cmd"] as const;
 
@@ -76,7 +74,7 @@ export function hasAntigravityProfile(d: DetectEnv): boolean {
     || d.fileExists(join(d.home, ".gemini", "antigravity-ide"));
 }
 
-const PROBES: Record<McpHarnessId, HarnessProbe> = {
+const PROBES: Record<AutoHarnessId, HarnessProbe> = {
   "claude-code": {
     binaries: ["claude"],
     configPresent: (d) => d.fileExists(join(d.home, ".claude")) || d.fileExists(join(d.home, ".claude.json")),
@@ -87,7 +85,8 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   opencode: {
     binaries: ["opencode"],
-    configPresent: (d) => d.fileExists(dirname(resolveOpencodeConfigPath(resolverInput(d)))),
+    configPresent: (d) => d.fileExists(dirname(resolveOpencodeConfigPath(resolverInput(d))))
+      || d.fileExists(dirname(dirname(opencodePluginPath(d)))),
   },
   "gemini-cli": {
     binaries: ["gemini"],
@@ -104,6 +103,14 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
     configPresent: (d) => d.fileExists(dirname(resolveCursorMcpPath(d.home)))
       || (typeof d.env.CURSOR_HOME === "string" && validateConfigLocation("cursor", d.env.CURSOR_HOME, d).ok),
   },
+  pi: {
+    binaries: ["pi"],
+    configPresent: (d) => d.fileExists(piAgentDir("pi", d)),
+  },
+  omp: {
+    binaries: ["omp"],
+    configPresent: (d) => d.fileExists(piAgentDir("omp", d)),
+  },
   antigravity: {
     binaries: ["agy"],
     configPresent: (d) => d.fileExists(dirname(resolveAntigravityMcpPath(d.home, d.fileExists)))
@@ -111,16 +118,14 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
 };
 
-function hasAutoProbe(id: HarnessId): id is McpHarnessId {
-  return Object.hasOwn(PROBES, id);
-}
-
-/** Hosts supported by automatic setup, in MCP adapter registration order. */
-export const AUTO_MCP_HARNESSES: readonly McpHarnessId[] = MCP_HARNESS_IDS.filter(hasAutoProbe);
+/** Keep the MCP registration order, then include hook-only hosts. */
+export const AUTO_HARNESSES: readonly AutoHarnessId[] = [
+  ...MCP_HARNESS_IDS.filter((id): id is AutoHarnessId => Object.hasOwn(PROBES, id)), "omp",
+];
 
 export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
   const found: DetectedHarness[] = [];
-  for (const harness of AUTO_MCP_HARNESSES) {
+  for (const harness of AUTO_HARNESSES) {
     const probe = PROBES[harness];
     if (probe.binaries.some((binary) => {
       const path = findOnPath(binary, d);
@@ -136,7 +141,7 @@ export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
 
 const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
 
-const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
+const DIRECTORY_MARKERS: Partial<Record<AutoHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
   "copilot-cli": [COPILOT_MCP_CONFIG, "config.json"],
   cursor: ["mcp.json", "hooks.json"],
@@ -248,45 +253,12 @@ export function validateCodexConfigLocation(
   return valid ? { ...checked, requireMarker } : { ok: false, reason: "no-harness-file" };
 }
 
-function realpath(value: string, resolve: (path: string) => string = realpathSync): string | undefined {
-  try {
-    return resolve(value);
-  } catch {
-    return undefined;
-  }
-}
-
-function isStrictlyUnder(child: string, parent: string, platform: NodeJS.Platform): boolean {
-  const api = platform === "win32" ? win32 : posix;
-  const relative = api.relative(parent, child);
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${api.sep}`) && !api.isAbsolute(relative);
-}
-
-/**
- * A default (non-env) target is created under a directory Rocky derives itself.
- * That parent must be a canonical absolute path, its own real path, and inside
- * the user's home; a missing parent stays for the caller's existence check.
- */
-export function validateDefaultParent(parent: string, d: DetectEnv): LocationRefusal | undefined {
-  const api = d.platform === "win32" ? win32 : posix;
-  if (!isCanonicalAbsoluteDirectory(parent, api)) return "not-canonical";
-  const real = realpath(parent);
-  if (real === undefined) return undefined;
-  if (canonicalPath(real, { platform: d.platform }) !== canonicalPath(parent, { platform: d.platform })) {
-    return "symlink";
-  }
-  const homeReal = realpath(d.home);
-  if (homeReal === undefined) return "outside-home";
-  const atHome = canonicalPath(real, { platform: d.platform }) === canonicalPath(homeReal, { platform: d.platform });
-  return atHome || isStrictlyUnder(real, homeReal, d.platform) ? undefined : "outside-home";
-}
-
 /**
  * Config locations are written by the engine later, so they must be canonical,
  * non-symlinked, and confined to the user's home before anything mutates them.
  */
 export function validateConfigLocation(
-  harness: McpHarnessId,
+  harness: AutoHarnessId,
   value: string,
   d: DetectEnv,
 ): { ok: true; location: string } | { ok: false; reason: LocationRefusal } {
@@ -296,8 +268,9 @@ export function validateConfigLocation(
   }
 
   const api = d.platform === "win32" ? win32 : posix;
+  const piExtension = harness === "pi" || harness === "omp";
   const markers = DIRECTORY_MARKERS[harness];
-  const canonical = markers === undefined
+  const canonical = markers === undefined && !piExtension
     ? isCanonicalAbsoluteFile(value, api)
     : isCanonicalAbsoluteDirectory(value, api);
   if (!canonical) return { ok: false, reason: "not-canonical" };
@@ -311,6 +284,12 @@ export function validateConfigLocation(
     return { ok: false, reason: "outside-home" };
   }
 
+  if (piExtension) {
+    const agent = piAgentDir(harness, d, value);
+    if (!["settings.json", "extensions"].some((name) => d.fileExists(api.join(agent, name)))) {
+      return { ok: false, reason: "no-harness-file" };
+    }
+  }
   if (markers !== undefined && !markers.some((marker) => d.fileExists(api.join(value, marker)))) {
     return { ok: false, reason: "no-harness-file" };
   }

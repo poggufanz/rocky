@@ -27,7 +27,8 @@ import { mcpTargets } from "../setup/auto/mcp.js";
 import type { ShellHookPort } from "../setup/auto/shell.js";
 import { consentFile, hookBinPath, readConsentRecord, readExpected, writeConsentRecord, writeExpected } from "../setup/auto/state.js";
 import { claudeCodeMcpConfigPath } from "../setup/harness-claude-code.js";
-import { toOpencodeEntry } from "../setup/harness-opencode.js";
+import { opencodePluginPath, toOpencodeEntry } from "../setup/harness-opencode.js";
+import { piPluginPath } from "../setup/pi-plugin.js";
 import { isRepoCaptureAllowed, normalizeRepoRoot, readRepoDecision } from "../listening/repo-consent-read.js";
 import { consentsPath } from "../listening/store-paths.js";
 
@@ -194,6 +195,79 @@ test("auto command: apply without consent writes nothing", async (t) => {
   assert.deepEqual(snapshotTree(f.home), beforeHome);
   assert.deepEqual(snapshotTree(f.rh), beforeRocky);
   assert.equal(existsSync(consentFile(f.rh)), false);
+});
+
+test("OpenCode plugin auto setup requires opt-in and respects recorded digests on update and removal", async (t) => {
+  const f = fixture(t);
+  const configDir = join(f.home, ".config", "opencode");
+  mkdirSync(configDir, { recursive: true });
+  const env = { OPENCODE_CONFIG: join(configDir, "opencode.json") };
+  f.ctx.detect.env = env;
+  writeFileSync(env.OPENCODE_CONFIG, JSON.stringify({
+    mcp: { rocky: { ...toOpencodeEntry(f.ctx.registration), enabled: false } },
+  }));
+  const path = opencodePluginPath(f.ctx.detect);
+  await run(f, ["consent", "approve", "--json"]);
+  assert.equal(existsSync(path), false);
+  const installed = await run(f, ["harness", "opencode", "on", "--json"]);
+  const stateAt = (result: Awaited<ReturnType<typeof run>>) =>
+    result.json.targets?.find((target) => target.path === path)?.state;
+  assert.equal(stateAt(installed), "written");
+  const original = readFileSync(path, "utf8");
+  assert.match(original, /^\/\/ Managed by Rocky setup\./u);
+  const pluginExpectation = { path, snippets: ["// Managed by Rocky setup."] };
+  assert.deepEqual(readExpected(f.rh).files.find((file) => file.path === path), pluginExpectation);
+  assert.equal(stateAt(await run(f, ["status", "--json"])), "ok");
+  assert.equal(JSON.parse(readFileSync(env.OPENCODE_CONFIG, "utf8")).mcp.rocky.enabled, false);
+
+  f.ctx.paths.entryPath = join(f.root, "updated-entry.js");
+  assert.equal(stateAt(await run(f, ["plan", "--json"])), "stale");
+  assert.equal(stateAt(await run(f, ["apply", "--json"])), "written");
+  const updated = readFileSync(path, "utf8");
+  assert.notEqual(updated, original);
+  const tampered = `${updated}\n// local edit\n`;
+  writeFileSync(path, tampered);
+  assert.equal(stateAt(await run(f, ["apply", "--json"])), "foreign");
+  const failedRemoval = await run(f, ["harness", "opencode", "off", "--json"]);
+  assert.equal(stateAt(failedRemoval), "error");
+  assert.match(failedRemoval.json.targets?.find((target) => target.path === path)?.detail ?? "", /manual removal/u);
+  assert.equal(readFileSync(path, "utf8"), tampered);
+
+  writeFileSync(path, updated);
+  f.ctx.detect.env = { ...env, OPENCODE_CONFIG_DIR: join(f.home, "another-config") };
+  assert.equal(stateAt(await run(f, ["remove", "--json"])), "written");
+  assert.equal(existsSync(path), false);
+  assert.ok(!readExpected(f.rh).files.some((file) => file.path === path));
+});
+
+test("Desk setup tracks, repairs, and clears plugin file expectations for each harness", async (t) => {
+  const f = fixture(t);
+  f.ctx.paths.deskHookBin = join(f.rh, "rocky-hook");
+  for (const dir of [join(f.home, ".config", "opencode"), join(f.home, ".pi", "agent"), join(f.home, ".omp", "agent")]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  await run(f, ["consent", "approve", "--json"]);
+  for (const id of ["opencode", "pi", "omp"] as const) {
+    const path = id === "opencode" ? opencodePluginPath(f.ctx.detect) : piPluginPath(id, f.ctx.detect);
+    const target = (result: RunResult) => result.json.targets?.find((entry) => entry.path === path);
+    const expected = () => readExpected(f.rh).files.find((file) => file.path === path);
+    const marker = { path, snippets: ["// Managed by Rocky setup."] };
+    assert.equal(target(await run(f, ["harness", id, "on", "--json"]))?.state, "written", id);
+    assert.deepEqual(expected(), marker);
+    assert.equal(target(await run(f, ["apply", "--json"]))?.state, "ok");
+    assert.deepEqual(expected(), marker);
+    const installed = readFileSync(path, "utf8");
+    rmSync(path);
+    assert.deepEqual(expected(), marker);
+    assert.equal(target(await run(f, ["status", "--json"]))?.state, "missing");
+    assert.equal(target(await run(f, ["apply", "--json"]))?.state, "written");
+    assert.equal(readFileSync(path, "utf8"), installed);
+    assert.equal(target(await run(f, ["harness", id, "off", "--json"]))?.state, "written");
+    assert.equal(expected(), undefined);
+    writeFileSync(path, "// unrelated file");
+    assert.equal(target(await run(f, ["harness", id, "off", "--json"]))?.state, "foreign");
+    assert.equal(readFileSync(path, "utf8"), "// unrelated file");
+  }
 });
 
 test("auto command: corrupt consent record blocks apply and is left untouched", async (t) => {

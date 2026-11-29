@@ -12,7 +12,7 @@ import { defaultAgentHooksEntryPath } from "../agent-hooks.js";
 import { CODEX_HOOK_TRUST_NOTICE } from "../codex-hooks.js";
 import { resolveMcpRegistration } from "../registration.js";
 import { legacyCodexMcpRemovalNotes } from "./codex-hooks.js";
-import { AUTO_MCP_HARNESSES, detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
+import { AUTO_HARNESSES, detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
   applyAll,
   applyShellOnly,
@@ -34,7 +34,7 @@ import {
   writeConsentRecord,
   type ConsentRecord,
   type ConsentState,
-  type McpHarnessId,
+  type AutoHarnessId,
 } from "./state.js";
 
 const JSON_FLAG = "--json";
@@ -44,14 +44,14 @@ type RepoAction = "status" | "allow" | "decline" | "revoke" | "purge";
 type Parsed =
   | { kind: "plan" | "status" | "apply" | "remove"; label: string }
   | { kind: "consent"; decision: "approve" | "later"; label: string }
-  | { kind: "harness"; harness: McpHarnessId; enabled: boolean; label: string }
+  | { kind: "harness"; harness: AutoHarnessId; enabled: boolean; label: string }
   | { kind: "shell"; enabled: boolean; label: string }
   | { kind: "repo-list"; label: string }
-  | { kind: "config-dir"; harness: McpHarnessId; location: string; label: string }
+  | { kind: "config-dir"; harness: AutoHarnessId; location: string; label: string }
   | { kind: "repo"; action: RepoAction; root: string; label: string };
 
-function isHarnessId(value: string): value is McpHarnessId {
-  return (AUTO_MCP_HARNESSES as readonly string[]).includes(value);
+function isHarnessId(value: string): value is AutoHarnessId {
+  return (AUTO_HARNESSES as readonly string[]).includes(value);
 }
 
 function isRepoAction(value: string): value is RepoAction {

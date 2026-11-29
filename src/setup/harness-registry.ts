@@ -5,7 +5,7 @@
 
 export type HarnessId =
   | "claude-code" | "codex" | "opencode" | "antigravity" | "cursor"
-  | "devin" | "omp" | "dsh" | "vscode" | "copilot-cli" | "gemini-cli" | "generic";
+  | "devin" | "omp" | "pi" | "dsh" | "vscode" | "copilot-cli" | "gemini-cli" | "generic";
 
 export type HarnessFamily =
   | "claude-json" | "gemini-json" | "flat-json" | "js-plugin"
@@ -111,8 +111,8 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
     label: "OpenCode",
     family: "js-plugin",
     surfaces: ["cli"],
-    deskSupported: false,
-    envVars: ["OPENCODE_CONFIG"],
+    deskSupported: true,
+    envVars: ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"],
     mcpConfigPathHints: ["~/.config/opencode/opencode.json", "~/.config/opencode/opencode.jsonc", "%APPDATA%\\opencode\\opencode.json"],
     evidenceHints: ["opencode executable"],
     capabilityLabels: ["mcp", "listening"],
@@ -122,7 +122,7 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
       vendorDocumented: "Plugin auto-discovery .js/.ts (NOT .mjs): V1 tool.execute.before/after, V2 ctx.tool.hook(\"execute.before\"/\"execute.after\", ...)",
       versionSurface: "CLI (V1 / V2)",
       syncResponse: "probe-required",
-      rockyStatus: "unverified",
+      rockyStatus: "documented",
     },
   },
   {
@@ -187,7 +187,7 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
     label: "OMP",
     family: "js-plugin",
     surfaces: ["cli", "profile"],
-    deskSupported: false,
+    deskSupported: true,
     envVars: ["OMP_HOME", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR"],
     mcpConfigPathHints: ["~/.omp/agent/mcp.json", ".omp/mcp.json"],
     evidenceHints: ["omp command", "active profile"],
@@ -198,7 +198,26 @@ export const HARNESS_REGISTRY: readonly HarnessDefinition[] = [
       vendorDocumented: "Extensions in ~/.omp/agent/extensions (ExtensionAPI tool_call/tool_result)",
       versionSurface: "CLI / Profile",
       syncResponse: "probe-required",
-      rockyStatus: "unverified",
+      rockyStatus: "documented",
+    },
+  },
+  {
+    id: "pi",
+    label: "Pi",
+    family: "js-plugin",
+    surfaces: ["cli"],
+    deskSupported: true,
+    envVars: ["PI_AGENT_DIR", "PI_CODING_AGENT_DIR"],
+    mcpConfigPathHints: ["~/.pi/agent/mcp.json"],
+    evidenceHints: ["pi CLI", "~/.pi/agent/"],
+    capabilityLabels: ["mcp (with pi-mcp-adapter)", "listening"],
+    markerNames: { mcp: "mcp-config", listening: "hook-event" },
+    matrix: {
+      configFormat: "plugin",
+      vendorDocumented: "Extensions in ~/.pi/agent/extensions (ExtensionAPI tool_call/tool_result)",
+      versionSurface: "CLI",
+      syncResponse: "probe-required",
+      rockyStatus: "documented",
     },
   },
   {

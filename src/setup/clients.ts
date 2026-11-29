@@ -74,6 +74,7 @@ export interface InspectionResult {
 
 export interface SetupClientAdapter {
   readonly id: SetupClientId;
+  readonly kind?: "agent-hooks";
   inspect(registration: McpRegistration, mode?: Exclude<SetupMode, "check">): Promise<InspectionResult>;
   configure(registration: McpRegistration, replace: boolean): Promise<SetupResult>;
   remove(registration: McpRegistration): Promise<SetupResult>;

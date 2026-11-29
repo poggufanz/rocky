@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { basename, join, posix, resolve, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { configuredRockyHome, resolveRockyPaths } from "../core/state-paths.js";
 import type {
   InspectionResult,
@@ -30,8 +30,13 @@ import {
   PROPOSAL_MAX_OBJECT_STORE_BYTES_PER_REPO,
 } from "../listening/types.js";
 import { SetupUsageError, parseSetupArgs } from "../setup/parser.js";
-import { defaultAutoContext, runAutoSetup } from "../setup/auto/command.js";
+import { defaultAutoContext, deskHookBinFor, runAutoSetup } from "../setup/auto/command.js";
 import { consentApproved } from "../setup/auto/state.js";
+import { opencodePluginPath } from "../setup/harness-opencode.js";
+import { isPluginHarness } from "../harnesses/plugin-harness.js";
+import { getHarnessDefinition } from "../setup/harness-registry.js";
+import { piPluginPath, piPlugins } from "../setup/pi-plugin.js";
+import { createOpencodePluginAdapter } from "../setup/opencode-plugin.js";
 import { createPlatformServices, type PlatformServices } from "../setup/platform.js";
 import { processRunner, type ProcessRunner } from "../setup/process.js";
 import { createPromptPort, type PromptInput } from "../setup/prompt.js";
@@ -325,7 +330,16 @@ function consentQuestion(
   mode: Exclude<SetupMode, "check">,
   mcpWork: boolean,
   legacyHosts: readonly LegacyVoiceSkillTarget["host"][],
+  pluginLabels: readonly string[],
 ): string {
+  if (pluginLabels.length > 0) {
+    const targets = [
+      ...(mcpWork ? ["Rocky MCP registrations"] : []),
+      ...pluginLabels,
+      ...(legacyHosts.length > 0 ? [`the legacy voice skill (${legacyHosts.join(", ")})`] : []),
+    ];
+    return `${mode === "configure" ? "Configure" : "Remove"} ${targets.join(" and ")} now?`;
+  }
   if (mode === "configure") return "Configure MCP hosts now?";
   const legacy = `the legacy voice skill (${legacyHosts.join(", ")})`;
   if (!mcpWork) return `Remove ${legacy} now?`;
@@ -363,12 +377,17 @@ async function consentResults(
   // backup is real pending work exactly like a non-blocked MCP adapter, so it
   // forces a prompt too. Otherwise a machine with every MCP adapter blocked
   // would lose the skill without a prompt ever being shown.
-  const mcpWork = [...inspections.values()].some((inspection) => inspection.state !== "blocked"
-    && inspection.state !== "unreadable");
-  if (!mcpWork && legacyHosts.length === 0) {
+  const available = [...inspections].filter(([, inspection]) =>
+    inspection.state !== "blocked" && inspection.state !== "unreadable");
+  const mcpWork = available.some(([adapter]) => adapter.kind !== "agent-hooks");
+  const pluginLabels = available.flatMap(([adapter]) =>
+    adapter.kind === "agent-hooks" && isPluginHarness(adapter.id)
+      ? [`the Rocky ${getHarnessDefinition(adapter.id).label} ${adapter.id === "opencode" ? "plugin" : "extension"}`]
+      : []);
+  if (!mcpWork && pluginLabels.length === 0 && legacyHosts.length === 0) {
     return { results: orderedResults(), inspectionFailures, declined: false };
   }
-  const allowed = await confirmation.confirm(consentQuestion(mode, mcpWork, legacyHosts));
+  const allowed = await confirmation.confirm(consentQuestion(mode, mcpWork, legacyHosts, pluginLabels));
   if (allowed) return { inspectionFailures, declined: false };
   const instruction = mode === "configure" ? "rocky setup --yes" : "rocky setup --remove --yes";
   const results = orderedResults();
@@ -405,7 +424,7 @@ async function invokeAdapters(
         continue;
       }
       const inspected = await adapter.check(registration);
-      if (inspected.status !== "healthy") {
+      if (inspected.status !== "healthy" || adapter.kind === "agent-hooks") {
         results.push(inspected);
         continue;
       }
@@ -934,6 +953,7 @@ export async function setup(
 
   const manualMcp = options.mode === "configure" && options.mcp && options.harnesses.includes("generic");
   const manualOnly = manualMcp && options.harnesses.length === 1;
+  const pluginHosts = argv.includes("--mcp") ? [] : options.harnesses.filter(isPluginHarness);
   if (!manualOnly) await recordLocation?.();
 
   if (options.agentHooksAction !== undefined) {
@@ -1064,7 +1084,7 @@ export async function setup(
       home: dependencies.platform.home,
     })
     : undefined;
-  const adapters = harnessAdapters
+  const adapters = [...(harnessAdapters
     ?? (deps === undefined
       ? await createProductionAdapters(
         dependencies.platform,
@@ -1072,7 +1092,23 @@ export async function setup(
         registration,
         dependencies.env ?? process.env,
       )
-      : dependencies.adapters);
+      : dependencies.adapters))];
+  if (pluginHosts.length > 0) {
+    const { platform, home, appData, fileExists } = dependencies.platform;
+    const detect = {
+      platform, home, appData, fileExists, env: dependencies.env ?? process.env,
+      isFile: (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true,
+    };
+    const deskHookBin = deskHookBinFor(rockyHome, platform);
+    const paths = { nodePath: registration.command, entryPath: registration.args[0], deskHookBin };
+    for (const id of pluginHosts) {
+      const pluginPath = id === "opencode" ? opencodePluginPath(detect) : piPluginPath(id, detect);
+      const detected = dependencies.platform.resolveExecutable(id) !== undefined
+        || fileExists(dirname(dirname(pluginPath)));
+      const createAdapter = id === "opencode" ? createOpencodePluginAdapter : piPlugins[id].createAdapter;
+      adapters.push(createAdapter({ rockyHome, detect, paths }, detected));
+    }
+  }
   let results: SetupResult[] | undefined;
   let inspectionFailures: ReadonlyMap<SetupClientAdapter, SetupResult> = new Map();
   let declined = false;
