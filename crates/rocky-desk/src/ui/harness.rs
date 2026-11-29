@@ -80,25 +80,25 @@ pub fn harness_icon_with_theme(
             .path("icons/gemini.svg")
             .size(size)
             .flex_shrink_0()
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
             .into_any_element(),
         HarnessKind::Antigravity => svg()
             .path("icons/antigravity.svg")
             .size(size)
             .flex_shrink_0()
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
             .into_any_element(),
         HarnessKind::Cursor => svg()
             .path("icons/cursor.svg")
             .size(size)
             .flex_shrink_0()
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
             .into_any_element(),
         HarnessKind::CopilotCli | HarnessKind::VsCode => svg()
             .path("icons/copilot.svg")
             .size(size)
             .flex_shrink_0()
-            .text_color(rgb(TEXT_DARK))
+            .text_color(rgb(theme.text_primary))
             .into_any_element(),
         HarnessKind::Other(id) => {
             let letter = id
