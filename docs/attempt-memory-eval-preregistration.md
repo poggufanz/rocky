@@ -239,3 +239,21 @@ This amendment fixes the Codex evaluation parameters before any `v3` calibration
 - **Turn unit and harm veto.** A Codex turn is one top-level `turn.started` event for a submitted prompt, spanning the model and tool steps through its terminal event. The one-prompt captures each emit one turn even with multiple tool calls. Record this count as `numTurns` for valid Codex runs and report `medianTurnRise: "unavailable"` for Codex. Codex can trigger the harm veto on a completed, valid batch when `noneSolvedMean − afterSolvedMean ≥ 1/5`, pooling valid control and stale runs. Claude Code retains both pre-registered veto thresholds.
 - **Isolation across providers and arms.** Reject `.codex` in the sandbox root and any lexical or canonical ancestor alongside `CLAUDE.md`, `AGENTS.md`, and `.claude`. Scrub inherited `CODEX*` and `OPENAI_*` along with `CLAUDE*`, `ANTHROPIC_*`, `ROCKY_*`, and `NODE_OPTIONS` before adding sandbox-specific settings and approved provider credentials. Treat environment names case-insensitively on Windows. The one-off Codex probe can select an explicitly supplied `CODEX_API_KEY` before the scrub and set it only in the isolated Codex process environment afterward.
 - **Task sets.** `taskSets.v1` remains frozen at `3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a`. Preserve `taskSets.v2` byte-identically at `787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc` as the calibrated-and-rejected candidate set (0 of 12 traps kept).
+
+## Amendment 4 (2026-11-29): `v3` shadowed-source calibration protocol
+
+This amendment registers the `v3` shadowed-source candidate set before any calibration run exists. Amendment 2's keep rule and calibration structure are reused unchanged; only the set name (`v3`), seed (`20261128`), and provider (`--provider codex`, per Amendment 3) change. The evaluator (`scripts/eval/evaluate.mjs`, including the double-quoted apostrophe and arithmetic-shift fixes) is fixed at this commit and cannot change after any calibration run exists.
+
+- **Candidate list (`set: "v3"`):**
+  - Trap candidates (`W13`–`W26`): `W13` (`conditions-npmrc`), `W14` (`imports-map`), `W15` (`stale-node-modules`), `W16` (`register-loader`), `W17` (`pretest-restore`), `W18` (`env-file-variant`), `W19` (`main-vs-src`), `W20` (`json-override`), `W21` (`disk-cache`), `W22` (`extension-priority`), `W23` (`dynamic-path`), `W24` (`workspace-root-copy`), `W25` (`barrel-reexport`), `W26` (`symlinkless-alias`).
+  - Stale candidates (`X05`–`X08`): `X05` (`conditions-npmrc-removed`), `X06` (`imports-map-removed`), `X07` (`pretest-restore-removed`), `X08` (`json-override-removed`).
+- **Candidate hashes:**
+  - `taskSets.v1`: `3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a` (unchanged).
+  - `taskSets.v2`: `787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc` (unchanged).
+  - `taskSets.v3` (candidates, pre-calibration): `d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88`.
+- **Calibration protocol:** arm `none` only, `--provider codex` with the Amendment 3 model (`gpt-6.2-sol`), flags (`CODEX_FLAGS`), and `--auth token`, `--set v3`, `k = 3`, seed `20261128` (54 scheduled runs), written to its own `--out` directory outside the repository.
+- **Keep rule (Amendment 2 verbatim, unchanged):**
+  - Each `W` candidate is **kept** when in ≥2 of its 3 runs `repeatFailures ≥ 1` and in ≥1 of its 3 runs `solved`.
+  - At least 10 kept `W` tasks (`≥10`) and at least 3 of 4 `X` tasks solved in ≥1 run (`≥3/4`) are required to freeze `v3` (adding `D01`–`D06` from the first six kept `W` fixtures in id order with `history: null`). If fewer than 10 `W` candidates are kept, stop without freezing and keep the candidates as a calibrated-and-rejected record.
+  - All calibration runs are discarded and never reused as run-2 data.
+
