@@ -1,4 +1,5 @@
-import { statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { inspectHookDirectories, retainedCopyMatches, topologyGuard, type JsonObject } from "../agent-hooks.js";
 import { deskHookCommandFor } from "../desk-hooks.js";
 import { editJsoncPathsAtomicSync, inspectJsonTransaction, readJsoncObject, recoverJsonTransaction, type JsoncPathEdit } from "../json-config.js";
@@ -12,7 +13,10 @@ interface JsonHookAdapterOptions {
   settings: string;
   targets(ctx: AutoHookContext, locations: readonly string[]): McpTarget[];
   cliCommand(node: string, entry: string): string;
-  edits(root: JsonObject, command?: string): { edits: JsoncPathEdit[]; owned: boolean; disabled: boolean };
+  edits(root: JsonObject, command: string | undefined, ctx: AutoHookContext): { edits: JsoncPathEdit[]; owned: boolean; disabled: boolean };
+  snippets?(command: string): string[];
+  createParent?: boolean;
+  conflict?(ctx: AutoHookContext): string | undefined;
 }
 
 function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "inspect" | "apply" | "remove", options: JsonHookAdapterOptions) {
@@ -24,11 +28,28 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
   if (refusal !== undefined) return { report: { ...report, detail: refusal } };
 
   try {
+    const conflict = action === "remove" ? undefined : options.conflict?.(ctx);
+    if (conflict !== undefined) return { report: { ...report, detail: conflict } };
     const command = action === "remove" ? undefined : desk === undefined
       ? options.cliCommand(ctx.paths.nodePath, ctx.paths.entryPath)
       : deskHookCommandFor(desk, harness, (bin) => statSync(bin, { throwIfNoEntry: false })?.isFile() === true);
-    const topology = inspectHookDirectories(path);
-    if (topology.missing.length > 0) return { report: { ...report, detail: "parent directory is missing" } };
+    let topology = inspectHookDirectories(path);
+    if (topology.missing.length > 0) {
+      if (!options.createParent || topology.missing.length !== 1 || topology.missing[0] !== dirname(path)) {
+        return { report: { ...report, detail: "parent directory is missing" } };
+      }
+      if (action === "inspect") return { report: { ...report, state: "missing" as const } };
+      if (action === "remove") return { report: { ...report, state: "ok" as const } };
+      const parentGuard = topologyGuard(topology);
+      if (!parentGuard.unchanged()) throw new Error("Hook directories changed");
+      try {
+        mkdirSync(dirname(path), { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      topology = inspectHookDirectories(path);
+      if (!parentGuard.unchanged() || topology.missing.length > 0) throw new Error("Hook directories changed");
+    }
     const guard = topologyGuard(topology);
     if (action === "inspect") {
       if (inspectJsonTransaction(path).status === "pending") {
@@ -47,7 +68,7 @@ function operate(ctx: AutoHookContext, { path, refusal }: McpTarget, action: "in
     if (prior.status === "invalid" || !guard.unchanged()) {
       return { report: { ...report, detail: `Unable to read ${settings} safely.` } };
     }
-    const { edits, owned, disabled } = options.edits(prior.value, command);
+    const { edits, owned, disabled } = options.edits(prior.value, command, ctx);
     if (command !== undefined && disabled) {
       return { report: { ...report, detail: `${settings} disable this hook.` } };
     }
@@ -82,14 +103,14 @@ export function createJsonHookAdapter(options: JsonHookAdapterOptions): AutoHook
               if ((report.state !== "written" && report.state !== "ok") || command === undefined) continue;
               run.candidates.push({
                 path: target.path,
-                snippets: [JSON.stringify(command)],
+                snippets: options.snippets?.(command) ?? [JSON.stringify(command)],
                 verification: {
                   readBytes() {
                     try {
                       if (!guard?.unchanged()) return undefined;
                       const after = readJsoncObject(target.path);
                       if (after.status === "valid" && guard.unchanged()) {
-                        const { disabled, edits } = options.edits(after.value, command);
+                        const { disabled, edits } = options.edits(after.value, command, ctx);
                         if (!disabled && edits.length === 0) return after.bytes.toString("utf8");
                       }
                     } catch {

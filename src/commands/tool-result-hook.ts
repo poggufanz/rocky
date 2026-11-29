@@ -54,7 +54,7 @@ function appendSkipRow(
 }
 
 /**
- * Private Claude Code and Gemini CLI tool completion hook handler.
+ * Private tool completion hook handler.
  * Records unwrapped shell failures as agent-origin failures, links
  * fixes on pass when a pending marker exists, and returns a prior-attempts
  * additionalContext payload when eligible and delivered. Fail-open and never throws.
@@ -89,7 +89,7 @@ export async function handleToolResult(decoder: HarnessDecoder, decoded: Decoded
     }
 
     if (event.kind === "skip") {
-      if (process.env.ROCKY_ATTEMPT_ADVISORY === "off") return EMPTY_RESPONSE;
+      if (decoder.renderSyncResponse === undefined || process.env.ROCKY_ATTEMPT_ADVISORY === "off") return EMPTY_RESPONSE;
       if (decoded.eventName !== "PostToolUseFailure") return EMPTY_RESPONSE;
       const cwd = decoded.outcome?.cwd;
       if (cwd === undefined) return EMPTY_RESPONSE;
@@ -108,7 +108,7 @@ export async function handleToolResult(decoder: HarnessDecoder, decoded: Decoded
 
     const home = resolveRockyPaths().home;
     const now = Date.now();
-    const advisoryAllowed = process.env.ROCKY_ATTEMPT_ADVISORY !== "off";
+    const advisoryAllowed = decoder.renderSyncResponse !== undefined && process.env.ROCKY_ATTEMPT_ADVISORY !== "off";
     const { recordAgentFailure } = await import("../core/memory.js");
     let stateMod: AttemptNoteStateModule | undefined;
     if (advisoryAllowed) {

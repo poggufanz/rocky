@@ -86,9 +86,9 @@ export function deskHookCommandFor(
     const prefix = win32.isAbsolute(bin) && !posix.isAbsolute(bin) ? "& " : "";
     return `${prefix}${quoteGeminiHookPath(bin)} desk-hook gemini-cli`;
   }
-  if (harness === "cursor") {
+  if (harness === "cursor" || harness === "copilot-cli") {
     const prefix = win32.isAbsolute(bin) && !posix.isAbsolute(bin) ? "& " : "";
-    return `${prefix}${quotePowerShellOrPosixPath(bin)} desk-hook cursor`;
+    return `${prefix}${quotePowerShellOrPosixPath(bin)} desk-hook ${harness}`;
   }
   return `${quotePath(bin)} desk-hook ${harness}`;
 }

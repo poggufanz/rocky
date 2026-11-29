@@ -209,6 +209,29 @@ fn copilot_spools_unnamed_lifecycle_events() {
 }
 
 #[test]
+fn copilot_pre_tool_hook_records_config_dir_and_exits_zero_on_bad_input() {
+    let home = tempfile::tempdir().unwrap();
+    let args = ["desk-hook", "copilot-cli", "preToolUse"];
+    let payload =
+        br#"{"sessionId":"s","toolName":"edit","toolArgs":{"path":"src/a.ts"},"cwd":"/repo"}"#;
+    assert_eq!(
+        run_with_env(&args, payload, &[("COPILOT_HOME", "/copilot")], home.path()),
+        (0, vec![], vec![])
+    );
+    let records = spool_files(home.path());
+    let record = read_record(&records[0]);
+    assert_eq!(record.config_dir.as_deref(), Some("/copilot"));
+    let hook = event(record);
+    assert_eq!(hook.hook_event_name, "PreToolUse");
+    assert_eq!(hook.session_id, "s");
+    assert_eq!(hook.target_path.as_deref(), Some("src/a.ts"));
+    assert_eq!(
+        run(&args, b"invalid JSON", home.path()),
+        (0, vec![], vec![])
+    );
+}
+
+#[test]
 fn configured_event_fills_missing_identity_without_overriding_stdin() {
     for (raw, configured, name) in [
         (

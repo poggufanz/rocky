@@ -17,6 +17,8 @@ pub enum HarnessKind {
     Codex,
     GeminiCli,
     Cursor,
+    CopilotCli,
+    VsCode,
     Other(String),
 }
 
@@ -27,6 +29,8 @@ impl HarnessKind {
             Some("codex") => HarnessKind::Codex,
             Some("gemini-cli") => HarnessKind::GeminiCli,
             Some("cursor") => HarnessKind::Cursor,
+            Some("copilot-cli") => HarnessKind::CopilotCli,
+            Some("vscode") => HarnessKind::VsCode,
             other => HarnessKind::Other(other.unwrap_or_default().to_string()),
         }
     }
@@ -37,6 +41,8 @@ impl HarnessKind {
             HarnessKind::Codex => "Codex".to_string(),
             HarnessKind::GeminiCli => "Gemini CLI".to_string(),
             HarnessKind::Cursor => "Cursor".to_string(),
+            HarnessKind::CopilotCli => "Copilot CLI".to_string(),
+            HarnessKind::VsCode => "VS Code Local".to_string(),
             HarnessKind::Other(id) if id == "generic" => "Generic CLI".to_string(),
             HarnessKind::Other(id) if id.is_empty() => "Agent".to_string(),
             HarnessKind::Other(id) => id.clone(),
@@ -67,6 +73,12 @@ pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
             .into_any_element(),
         HarnessKind::Cursor => svg()
             .path("icons/cursor.svg")
+            .size(size)
+            .flex_shrink_0()
+            .text_color(rgb(TEXT_DARK))
+            .into_any_element(),
+        HarnessKind::CopilotCli | HarnessKind::VsCode => svg()
+            .path("icons/copilot.svg")
             .size(size)
             .flex_shrink_0()
             .text_color(rgb(TEXT_DARK))
@@ -134,6 +146,14 @@ mod tests {
         assert_eq!(HarnessKind::Codex.display_name(), "Codex");
         assert_eq!(HarnessKind::from_id(Some("cursor")), HarnessKind::Cursor);
         assert_eq!(HarnessKind::Cursor.display_name(), "Cursor");
+        assert_eq!(
+            HarnessKind::from_id(Some("copilot-cli")).display_name(),
+            "Copilot CLI"
+        );
+        assert_eq!(
+            HarnessKind::from_id(Some("vscode")).display_name(),
+            "VS Code Local"
+        );
         assert_eq!(
             HarnessKind::from_id(Some("gemini-cli")).display_name(),
             "Gemini CLI"

@@ -8,6 +8,8 @@ export async function loadHarnessDecoder(id: HarnessId): Promise<HarnessDecoder 
     case "dsh": return (await import("./decoders/dsh.js")).dshDecoder;
     case "gemini-cli": return (await import("./decoders/gemini-cli.js")).geminiCliDecoder;
     case "cursor": return (await import("./decoders/cursor.js")).cursorDecoder;
+    case "copilot-cli":
+    case "vscode": return (await import("./decoders/copilot-cli.js")).createCopilotDecoder(id);
     default: return undefined;
   }
 }

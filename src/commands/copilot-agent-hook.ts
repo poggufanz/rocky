@@ -1,0 +1,31 @@
+import { loadHarnessDecoder } from "../harnesses/index.js";
+import { asFields } from "../harnesses/shared/field-extract.js";
+import type { ListeningHookFields } from "../harnesses/types.js";
+import { handleToolResult, TOOL_RESULT_STDIN_CAP_BYTES } from "./tool-result-hook.js";
+
+export { TOOL_RESULT_STDIN_CAP_BYTES };
+
+export async function copilotAgentHook(
+  harness: "copilot-cli" | "vscode",
+  stdin: Uint8Array,
+  configuredEvent: string | undefined,
+  started: number,
+  recordListening?: (fields: ListeningHookFields) => void | Promise<void>,
+): Promise<string> {
+  let allow = configuredEvent === "preToolUse" || configuredEvent === "PreToolUse";
+  try {
+    const payload = asFields(JSON.parse(Buffer.from(stdin).toString("utf8")));
+    const decoder = await loadHarnessDecoder(harness);
+    const decoded = payload === undefined ? undefined : decoder?.decodeHook({ ...payload, configuredEvent });
+    if (decoded !== undefined && decoder !== undefined) {
+      allow ||= decoded.eventName === "PreToolUse";
+      await recordListening?.(decoded.listening);
+      if (!allow && (decoded.eventName === "PostToolUse" || decoded.eventName === "PostToolUseFailure")) {
+        await handleToolResult(decoder, decoded, started);
+      }
+    }
+  } catch {
+    // Capture errors must leave Copilot free to continue.
+  }
+  return allow ? '{"permissionDecision":"allow"}' : "";
+}
