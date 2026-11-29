@@ -28,7 +28,7 @@ import {
   readVerifiedCodexHookBytes,
   removeCodexHooks,
 } from "./codex-hooks.js";
-import { detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
+import { detectHarnesses, knownCodexRuntimeHomes, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
   applyMcp,
   inspectMcp,
@@ -206,7 +206,7 @@ function codexHooksTargets(
     const codexHome = d.env.CODEX_HOME || join(d.home, ".codex");
     add({ codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml"), refusal: resolved.reason });
   }
-  for (const codexHome of locations) {
+  for (const codexHome of [...locations, ...knownCodexRuntimeHomes(d)]) {
     add({ codexHome, hooksPath: join(codexHome, "hooks.json"), configTomlPath: join(codexHome, "config.toml") });
   }
   return [...targets.values()].filter((target) => target !== undefined);

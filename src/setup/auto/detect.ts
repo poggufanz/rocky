@@ -69,7 +69,7 @@ const PROBES: Record<McpHarnessId, HarnessProbe> = {
   },
   codex: {
     binary: "codex",
-    configPresent: (d) => d.fileExists(resolveCodexHome(resolverInput(d))),
+    configPresent: (d) => d.fileExists(resolveCodexHome(resolverInput(d))) || knownCodexRuntimeHomes(d).length > 0,
   },
   opencode: {
     binary: "opencode",
@@ -100,11 +100,23 @@ export function detectHarnesses(d: DetectEnv): DetectedHarness[] {
   return found;
 }
 
+const CODEX_DIRECTORY_MARKERS = ["config.toml", "hooks.json"] as const;
+
 const DIRECTORY_MARKERS: Partial<Record<McpHarnessId, readonly string[]>> = {
   "claude-code": [".claude.json", "settings.json"],
-  codex: ["config.toml", "hooks.json"],
+  codex: CODEX_DIRECTORY_MARKERS,
   "copilot-cli": ["config.json"],
 };
+
+export function knownCodexRuntimeHomes(d: DetectEnv): string[] {
+  const base = d.platform === "win32" ? d.appData ?? join(d.home, "AppData", "Roaming")
+    : d.platform === "darwin" ? join(d.home, "Library", "Application Support")
+    : d.env.XDG_CONFIG_HOME || join(d.home, ".config");
+  const candidate = join(base, "orca", "codex-runtime-home", "home");
+  if (!d.fileExists(candidate) || !validateConfigLocation("codex", candidate, d).ok) return [];
+  // Discovery requires a real marker file even when the candidate is also CODEX_HOME.
+  return CODEX_DIRECTORY_MARKERS.some((marker) => d.isFile(join(candidate, marker))) ? [candidate] : [];
+}
 
 function realpath(value: string): string | undefined {
   try {
@@ -115,10 +127,9 @@ function realpath(value: string): string | undefined {
 }
 
 function isStrictlyUnder(child: string, parent: string, platform: NodeJS.Platform): boolean {
-  const childKey = canonicalPath(child, { platform });
-  const parentKey = canonicalPath(parent, { platform });
-  if (childKey.length === 0 || parentKey.length === 0 || childKey === parentKey) return false;
-  return parentKey === "/" || childKey.startsWith(`${parentKey}/`);
+  const api = platform === "win32" ? win32 : posix;
+  const relative = api.relative(parent, child);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${api.sep}`) && !api.isAbsolute(relative);
 }
 
 /**
@@ -158,9 +169,7 @@ export function validateConfigLocation(
 
   const real = realpath(value);
   if (real === undefined) return { ok: false, reason: "missing" };
-  if (canonicalPath(real, { platform: d.platform }) !== canonicalPath(value, { platform: d.platform })) {
-    return { ok: false, reason: "symlink" };
-  }
+  if (api.relative(value, real) !== "") return { ok: false, reason: "symlink" };
 
   const homeReal = realpath(d.home);
   if (homeReal === undefined || !isStrictlyUnder(real, homeReal, d.platform)) {

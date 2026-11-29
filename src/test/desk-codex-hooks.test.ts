@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { rockyHookCommand } from "../setup/agent-hooks.js";
 import { runAutoCommand } from "../setup/auto/command.js";
+import { validateConfigLocation } from "../setup/auto/detect.js";
 import type { AutoContext, AutoResult } from "../setup/auto/engine.js";
 import { readConsentRecord, readExpected, writeConsentRecord, writeExpected } from "../setup/auto/state.js";
 import { CODEX_HOOK_TRUST_NOTICE } from "../setup/codex-hooks.js";
@@ -260,6 +261,150 @@ function autoFixture(t: TestContext) {
 function codexDeskReport(result: AutoResult, path: string) {
   return result.targets.find((target) => target.harness === "codex" && target.kind === "desk-hooks" && target.path === path);
 }
+
+function orcaRuntimeHome(ctx: AutoContext, base = join(ctx.detect.home, "runtime config")) {
+  const { detect } = ctx;
+  if (detect.platform === "win32") detect.appData = base;
+  else if (detect.platform === "darwin") base = join(detect.home, "Library", "Application Support");
+  else detect.env.XDG_CONFIG_HOME = base;
+  return join(base, "orca", "codex-runtime-home", "home");
+}
+
+const orcaHooks = { description, hooks: { Stop: [{ hooks: [commandHandler("codex-hook.cmd")] }] } };
+
+test("auto setup plans and installs Desk hooks in both default and Orca Codex homes", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  delete ctx.detect.env.CODEX_HOME;
+  const defaultHome = join(home, ".codex");
+  const orcaHome = orcaRuntimeHome(ctx);
+  const defaultHooksPath = join(defaultHome, "hooks.json");
+  const orcaHooksPath = join(orcaHome, "hooks.json");
+  mkdirSync(defaultHome);
+  mkdirSync(orcaHome, { recursive: true });
+  const tomlPath = join(defaultHome, "config.toml");
+  const toml = '# user config\r\nmodel = "gpt-5"\r\n';
+  writeFileSync(tomlPath, toml);
+  const original = JSON.stringify(orcaHooks);
+  writeFileSync(orcaHooksPath, original);
+
+  const plan = await auto("plan");
+  assert.equal(codexDeskReport(plan, defaultHooksPath)?.state, "missing");
+  assert.equal(codexDeskReport(plan, orcaHooksPath)?.state, "missing");
+  assert.equal(existsSync(defaultHooksPath), false);
+  assert.equal(readFileSync(orcaHooksPath, "utf8"), original);
+
+  const applied = await auto("apply");
+  assert.ok(ctx.paths.deskHookBin);
+  const command = codexDeskHookCommand(ctx.paths.deskHookBin);
+  const entries = buildCodexDeskHookEntries(command);
+  assert.ok(Array.isArray(entries.Stop));
+  for (const path of [defaultHooksPath, orcaHooksPath]) {
+    assert.equal(codexDeskReport(applied, path)?.state, "written");
+  }
+  assert.deepEqual(JSON.parse(readFileSync(defaultHooksPath, "utf8")), { hooks: entries });
+  assert.deepEqual(JSON.parse(readFileSync(orcaHooksPath, "utf8")), {
+    ...orcaHooks,
+    hooks: { ...entries, Stop: [...orcaHooks.hooks.Stop, ...entries.Stop] },
+  });
+  assert.equal(readFileSync(tomlPath, "utf8"), toml);
+  assert.equal(existsSync(join(orcaHome, "config.toml")), false);
+  const expected = readExpected(ctx.rockyHome).files;
+  assert.deepEqual(expected.map(({ path }) => path), [defaultHooksPath, orcaHooksPath]);
+  assert.ok(expected.every(({ snippets }) => snippets.includes(JSON.stringify(command))));
+
+  const recorded = await auto("config-dir", "codex", orcaHome);
+  assert.equal(recorded.targets.filter(({ path }) => path === orcaHooksPath).length, 1);
+});
+
+test("auto setup finds an Orca-only Codex profile with a config.toml marker", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  ctx.detect.env = {};
+  const base = process.platform === "win32" ? join(home, "AppData", "Roaming")
+    : process.platform === "darwin" ? join(home, "Library", "Application Support") : join(home, ".config");
+  const orcaHome = join(base, "orca", "codex-runtime-home", "home");
+  const tomlPath = join(orcaHome, "config.toml");
+  const toml = '# Orca config\r\nmodel = "gpt-5"\r\n';
+  mkdirSync(orcaHome, { recursive: true });
+  writeFileSync(tomlPath, toml);
+
+  const applied = await auto("apply");
+  assert.equal(codexDeskReport(applied, join(orcaHome, "hooks.json"))?.state, "written");
+  assert.equal(readFileSync(tomlPath, "utf8"), toml);
+  assert.equal(existsSync(join(home, ".codex")), false);
+});
+
+test("auto setup silently skips absent and unmarked Orca Codex homes", async (t) => {
+  const { ctx, auto } = autoFixture(t);
+  const orcaHome = orcaRuntimeHome(ctx);
+  const codexReports = (result: AutoResult) => result.targets.filter(({ harness }) => harness === "codex");
+  assert.deepEqual(codexReports(await auto("apply")), []);
+  assert.equal(existsSync(dirname(orcaHome)), false);
+
+  mkdirSync(orcaHome, { recursive: true });
+  assert.deepEqual(codexReports(await auto("apply")), []);
+  assert.equal(existsSync(join(orcaHome, "hooks.json")), false);
+
+  mkdirSync(join(orcaHome, "config.toml"));
+  mkdirSync(join(orcaHome, "hooks.json"));
+  assert.deepEqual(codexReports(await auto("apply")), []);
+  assert.deepEqual(readExpected(ctx.rockyHome).files, []);
+});
+
+test("auto setup ignores a symlinked Orca Codex home", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  const orcaHome = orcaRuntimeHome(ctx);
+  const target = join(home, "actual runtime home");
+  const hooksPath = join(target, "hooks.json");
+  const original = JSON.stringify(orcaHooks);
+  mkdirSync(target);
+  writeFileSync(hooksPath, original);
+  mkdirSync(dirname(orcaHome), { recursive: true });
+  symlinkSync(target, orcaHome, process.platform === "win32" ? "junction" : "dir");
+
+  assert.deepEqual(validateConfigLocation("codex", orcaHome, ctx.detect), { ok: false, reason: "symlink" });
+  assert.equal(codexDeskReport(await auto("apply"), join(orcaHome, "hooks.json")), undefined);
+  assert.equal(readFileSync(hooksPath, "utf8"), original);
+});
+
+test("auto setup ignores an Orca Codex home outside the user's home", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  // XDG_CONFIG_HOME is the configurable POSIX base for this case.
+  if (ctx.detect.platform !== "win32") ctx.detect.platform = "linux";
+  const orcaHome = orcaRuntimeHome(ctx, `${home}\u200b`);
+  const hooksPath = join(orcaHome, "hooks.json");
+  const original = JSON.stringify(orcaHooks);
+  mkdirSync(orcaHome, { recursive: true });
+  writeFileSync(hooksPath, original);
+
+  assert.deepEqual(validateConfigLocation("codex", orcaHome, ctx.detect), { ok: false, reason: "outside-home" });
+  assert.equal(codexDeskReport(await auto("apply"), hooksPath), undefined);
+  assert.equal(readFileSync(hooksPath, "utf8"), original);
+});
+
+test("auto removal finds both Codex homes without recorded expectations", async (t) => {
+  const { ctx, home, auto } = autoFixture(t);
+  delete ctx.detect.env.CODEX_HOME;
+  const defaultHome = join(home, ".codex");
+  const orcaHome = orcaRuntimeHome(ctx);
+  const defaultHooksPath = join(defaultHome, "hooks.json");
+  const orcaHooksPath = join(orcaHome, "hooks.json");
+  mkdirSync(defaultHome);
+  mkdirSync(orcaHome, { recursive: true });
+  assert.ok(ctx.paths.deskHookBin);
+  const entries = buildCodexDeskHookEntries(codexDeskHookCommand(ctx.paths.deskHookBin));
+  assert.ok(Array.isArray(entries.Stop));
+  writeFileSync(defaultHooksPath, JSON.stringify({ hooks: entries }));
+  writeFileSync(orcaHooksPath, JSON.stringify({
+    ...orcaHooks,
+    hooks: { ...entries, Stop: [...orcaHooks.hooks.Stop, ...entries.Stop] },
+  }));
+
+  const removed = await auto("remove");
+  assert.equal(codexDeskReport(removed, defaultHooksPath)?.state, "written");
+  assert.equal(codexDeskReport(removed, orcaHooksPath)?.state, "written");
+  assert.deepEqual(JSON.parse(readFileSync(defaultHooksPath, "utf8")), {});
+  assert.deepEqual(JSON.parse(readFileSync(orcaHooksPath, "utf8")), orcaHooks);
+});
 
 test("auto setup plans and installs Codex Desk hooks, retiring CLI capture and recording the trust notice", async (t) => {
   const { ctx, codexHome, auto, hooksPath, tomlPath } = autoFixture(t);
