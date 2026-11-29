@@ -670,10 +670,11 @@ test("Codex sandbox uses only eval keys and materializes AGENTS.md from the shar
     );
 
     await materializeTask({ fixture: "smoke", history: null }, sandbox, "none");
-    assert.equal(readFileSync(join(sandbox.taskDir, "AGENTS.md"), "utf8"), renderClaudeMd("none"));
+    assert.equal(readFileSync(join(sandbox.taskDir, "AGENTS.md"), "utf8"), renderInstructions("none", "codex"));
     assert.equal(existsSync(join(sandbox.taskDir, "CLAUDE.md")), false);
     for (const arm of ["none", "before", "after"]) {
-      assert.equal(renderInstructions(arm, "codex"), renderClaudeMd(arm));
+      assert.equal(renderInstructions(arm, "codex", "linux"), renderClaudeMd(arm));
+      assert.ok(renderInstructions(arm, "codex", "win32").includes("C:\\Windows\\System32\\cmd.exe"));
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
