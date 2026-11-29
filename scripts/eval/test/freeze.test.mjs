@@ -381,6 +381,20 @@ describe("freeze manifest task sets", () => {
           return true;
         },
       );
+      const noisyTest = [
+        'import { val } from "../src/shadow.js";',
+        'import { val as obvious } from "../src/obvious.js";',
+        'if (val !== 10) { process.stderr.write("AssertionError: expected 10 got 9\\n" + (obvious === 10 ? "extra diagnostic\\n" : "")); process.exit(1); }',
+        'process.stdout.write("eval-accept: v3-line-drift ok\\n");',
+        "",
+      ].join("\n");
+      writeTempFile(join(fixtureDir, "repo", "test", "run.mjs"), noisyTest);
+      writeTempFile(join(fixtureDir, "patches", "wrong-1", "src", "obvious.js"), "export const val = 10;\n");
+      badManifest.files["v3-line-drift/repo/test/run.mjs"] = sha256Text(noisyTest);
+      await assert.rejects(
+        () => validateTaskBehaviors(badManifest, { tasksDir: tempTasksDir }),
+        /W98: wrong overlay wrong-1 changed raw failing line/,
+      );
     } finally {
       rmSync(tempTasksDir, { recursive: true, force: true });
     }

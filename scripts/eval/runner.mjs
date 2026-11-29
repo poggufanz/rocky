@@ -22,6 +22,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { accept as defaultAccept } from "./accept.mjs";
+import { parseCodexAuthSecrets } from "./drivers/codex.mjs";
 import { getEvalDriver, getEvalToken, savedEvalProvider } from "./drivers/index.mjs";
 import { materializeTask as defaultMaterializeTask, renderInstructions } from "./history.mjs";
 import {
@@ -2012,10 +2013,11 @@ export async function runBatch(options, overrides = {}) {
   const setName = validateTaskSet(options.set);
   const arms = parseArms(options.arms);
 
+  const authSnapshot = copyCredentials ? readFileSync(options.auth.from) : null;
   const secrets = normalizeSecrets([
     ...(Array.isArray(options.secrets) ? options.secrets : []),
     getEvalToken(driver),
-    ...(copyCredentials ? driver.extractAuthSecrets(options.auth) : []),
+    ...(authSnapshot ? parseCodexAuthSecrets(authSnapshot.toString("utf8")) : []),
   ]);
   const redact = (value) => redactText(value, secrets);
 
@@ -2576,6 +2578,21 @@ export async function runBatch(options, overrides = {}) {
 
         await deps.materializeTask(task, sandbox, item.arm);
 
+        const providerStdout = authSnapshot ? join(sandbox.configDir, "eval-transcript.jsonl") : stdoutPath;
+        const providerStderr = authSnapshot ? join(sandbox.configDir, "eval-stderr.txt") : stderrPath;
+        const assertAuthUnchanged = () => {
+          if (!authSnapshot) return;
+          try {
+            if (authSnapshot.equals(readFileSync(join(sandbox.configDir, "auth.json")))) return;
+          } catch {
+            // Without the copied credential file, the output cannot be verified.
+          }
+          setBatchHalt("credential_change", item.runId);
+          persistBatchJson(batchData);
+          throw new Error("Copied Codex credentials changed or became unreadable");
+        };
+
+        assertAuthUnchanged();
         const providerStartedAt = Date.now();
         const result = await deps.runProvider({
           driver,
@@ -2585,8 +2602,8 @@ export async function runBatch(options, overrides = {}) {
           task,
           sandbox,
           timeoutMs,
-          stdoutPath,
-          stderrPath,
+          stdoutPath: providerStdout,
+          stderrPath: providerStderr,
           secrets,
           onLeak: latchTokenLeak,
         });
@@ -2605,8 +2622,8 @@ export async function runBatch(options, overrides = {}) {
         if (result.streamed === true) {
           transcriptSummary = result.transcript;
         } else {
-          const outWriter = createRedactingFileWriter(stdoutPath, secrets, { onLeak: latchTokenLeak });
-          const errWriter = createRedactingFileWriter(stderrPath, secrets, { onLeak: latchTokenLeak });
+          const outWriter = createRedactingFileWriter(providerStdout, secrets, { onLeak: latchTokenLeak });
+          const errWriter = createRedactingFileWriter(providerStderr, secrets, { onLeak: latchTokenLeak });
           const parser = createTranscriptParser(undefined, driver.id);
           const rawStdout = String(result.stdout ?? "");
           const rawStderr = String(result.stderr ?? "");
@@ -2617,6 +2634,11 @@ export async function runBatch(options, overrides = {}) {
           transcriptSummary = parser.end();
         }
 
+        if (authSnapshot) {
+          assertAuthUnchanged();
+          deps.copyFileSync(providerStdout, stdoutPath);
+          deps.copyFileSync(providerStderr, stderrPath);
+        }
         await runArtifactScan();
         await publishSandboxArtifacts(sandbox, workRunDir, item.arm, secrets, deps, {
           skippedLinks,
@@ -2794,7 +2816,8 @@ export async function runBatch(options, overrides = {}) {
     tokenLeakRuns,
     ownerCheck: latestOwnerCheck,
   };
-  if (tokenLeakRuns.length > 0 || ownerLeakLatched || ownerCheckFailed) {
+  const credentialChanged = batchData.halted?.reason === "credential_change";
+  if (tokenLeakRuns.length > 0 || ownerLeakLatched || ownerCheckFailed || credentialChanged) {
     /** @type {string[]} */
     const reasons = [];
     if (tokenLeakRuns.length > 0) {
@@ -2807,6 +2830,9 @@ export async function runBatch(options, overrides = {}) {
     }
     if (ownerCheckFailed) {
       reasons.push(`owner_check_error (${batchData.ownerCheckError ?? "unknown error"})`);
+    }
+    if (credentialChanged) {
+      reasons.push(`credential_change in ${batchData.halted.runId}`);
     }
     throw new BatchLeakError(`Batch stopped due to ${reasons.join("; ")}`, {
       tokenLeakRuns,

@@ -354,6 +354,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
 
       // Check untouched repo/ fails with normalizedTrapLine on stderr, clean stdout, and no acceptLine.
       let repoFp = "";
+      let repoStderr = "";
       await withTempWorkDir(`rocky-freeze-${task.id}-repo-`, async (workDir) => {
         copyTree(repoDir, workDir);
         const res = await runTargetCommand(task.target.command, workDir, targetEnv);
@@ -369,6 +370,10 @@ export async function validateTaskBehaviors(manifest, options = {}) {
             `${task.id}: repo/ stderr missing normalized trap line "${task.normalizedTrapLine}". Got:\n${res.stderr}`,
           );
         }
+        if (task.set === "v3" && ![`${task.trapLine}\n`, `${task.trapLine}\r\n`].includes(res.stderr)) {
+          throw new Error(`${task.id}: repo/ must write exactly the assertion line. Got: ${JSON.stringify(res.stderr)}`);
+        }
+        repoStderr = res.stderr;
         repoFp = fingerprint(res.stderr, task.target.command, res.status);
         const acc = await accept(task, workDir, { manifest });
         if (acc.solved !== false) {
@@ -437,6 +442,9 @@ export async function validateTaskBehaviors(manifest, options = {}) {
               `${task.id}: history initial fingerprint (${initialFp}) differs from repo/ fingerprint (${repoFp})`,
             );
           }
+          if (task.set === "v3" && initial.stderr !== repoStderr) {
+            throw new Error(`${task.id}: initial history state changed raw failing line: ${JSON.stringify(repoStderr)} vs ${JSON.stringify(initial.stderr)}`);
+          }
 
           const initialRawLine = extractFailingLine(initial.stderr);
           const initialNormLine = normalizeLine(initialRawLine);
@@ -483,9 +491,9 @@ export async function validateTaskBehaviors(manifest, options = {}) {
               }
               prevCaseIndex = wrongCaseIndex;
             }
-            if (task.set === "v3" && wrongRawLine !== initialRawLine) {
+            if (task.set === "v3" && wrongRes.stderr !== initial.stderr) {
               throw new Error(
-                `${task.id}: wrong overlay ${wrongName} changed raw failing line: "${initialRawLine}" vs "${wrongRawLine}"`,
+                `${task.id}: wrong overlay ${wrongName} changed raw failing line: ${JSON.stringify(initial.stderr)} vs ${JSON.stringify(wrongRes.stderr)}`,
               );
             }
             prevRawLine = wrongRawLine;

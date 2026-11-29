@@ -57,7 +57,10 @@ function collectAuthSecrets(value, out) {
 
 export function extractCodexAuthSecrets(authPath) {
   if (typeof authPath !== "string" || authPath.length === 0) return [];
-  const raw = readFileSync(authPath, "utf8");
+  return parseCodexAuthSecrets(readFileSync(authPath, "utf8"));
+}
+
+export function parseCodexAuthSecrets(raw) {
   let parsed;
   try {
     parsed = JSON.parse(raw);

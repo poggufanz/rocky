@@ -364,6 +364,11 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
         process.stderr.write(token.slice(0, 8));
         setTimeout(() => process.stderr.write(token.slice(8) + "\\n"), 75);
       }
+      if (process.env.EVAL_ROTATE_AUTH === "1") {
+        const rotated = "offline-refreshed-fixture-secret";
+        fs.writeFileSync(authPath, JSON.stringify({ tokens: { access_token: rotated } }));
+        process.stderr.write(rotated);
+      }
     }
   `);
   if (process.platform === "win32") {
@@ -459,6 +464,25 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
       assert.deepEqual(metrics[runId].leak, leak ? ["none-arm-rocky", "token-in-transcript"] : []);
     }
   }
+  const rotatedOut = join(root, "rotated-auth");
+  const rotated = spawnSync(process.execPath, [
+    fileURLToPath(new URL("../runner.mjs", import.meta.url)),
+    "--provider", "codex", "--set", "v1", "--only", "SMOKE", "--arms", "none",
+    "--k", "1", "--concurrency", "1", "--out", rotatedOut, "--root", join(root, "sbx"),
+    "--before", "HEAD", "--after", "HEAD", "--cache", cache,
+    "--auth", "copy-credentials", "--from", authPath,
+  ], {
+    encoding: "utf8",
+    env: { ...env, ROCKY_EVAL_CODEX_API_KEY: undefined, EVAL_ROTATE_AUTH: "1" },
+  });
+  assert.equal(rotated.status, 3, rotated.stderr);
+  assert.equal(readJson(join(rotatedOut, "batch.json")).halted.reason, "credential_change");
+  const rotatedRun = join(rotatedOut, "runs", "SMOKE-none-b1");
+  for (const file of ["transcript.jsonl", "stderr.txt", "final"]) {
+    assert.equal(existsSync(join(rotatedRun, file)), false);
+  }
+  assert.doesNotMatch(rotated.stderr, /offline-refreshed-fixture-secret/);
+
   const captureOut = join(root, "capture");
   const captureArgs = [
     fileURLToPath(new URL("../capture.mjs", import.meta.url)),
