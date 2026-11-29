@@ -1,0 +1,27 @@
+{
+  "binary": "agy.exe",
+  "platform": "win32",
+  "version": "1.5.17",
+  "captureStatus": "blocked-auth",
+  "probes": [
+    {
+      "args": [
+        "--version"
+      ],
+      "exitCode": 0,
+      "stream": "stdout"
+    },
+    {
+      "args": [
+        "--help"
+      ],
+      "exitCode": 0,
+      "stream": "stderr"
+    }
+  ],
+  "fixtures": [],
+  "notes": [
+    "Top-level help lists --print and no hooks subcommand.",
+    "Session startup can use Windows Credential Manager or open sign-in. The isolated probe stopped after version and help."
+  ]
+}
