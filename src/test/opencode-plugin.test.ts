@@ -275,6 +275,43 @@ test("OpenCode rejects unknown events and strips extra fields and file claims be
   assert.doesNotMatch(JSON.stringify(listening), /private|direct|wrote_version/);
 });
 
+test("a short-lived OpenCode host drains both tool events within a bounded exit window", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "rocky-opencode-exit-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "package.json"), '{"type":"module"}');
+  const entry = join(directory, "capture.mjs");
+  const output = join(directory, "events.txt");
+  writeFileSync(entry, `
+import { appendFileSync, readFileSync } from "node:fs";
+const { eventName } = JSON.parse(readFileSync(0, "utf8"));
+appendFileSync(${JSON.stringify(output)}, eventName + "\\n");
+if (eventName === "PreToolUse") setTimeout(() => {}, Number(process.env.ROCKY_TEST_DELIVERY_DELAY));
+`);
+  writeFileSync(join(directory, "rocky-opencode.js"), renderOpencodePlugin({
+    rockyHome: directory, paths: { nodePath: process.execPath, entryPath: entry },
+  }));
+  const host = join(directory, "host.mjs");
+  writeFileSync(host, `
+import initialize from "./rocky-opencode.js";
+const hooks = await initialize({ directory: process.cwd() });
+const tool = { sessionID: "ses_exit", tool: "edit", callID: "call_exit" };
+await hooks["tool.execute.before"](tool);
+await hooks["tool.execute.after"](tool, {});
+`);
+  const run = (preDelay: string) => {
+    const result = spawnSync(process.execPath, [host], {
+      cwd: directory, encoding: "utf8", timeout: 5_000,
+      env: { ...process.env, ROCKY_TEST_DELIVERY_DELAY: preDelay },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(output, "utf8").trim().split("\n");
+  };
+  assert.deepEqual(run("150"), ["PreToolUse", "PostToolUse"]);
+  rmSync(output);
+  assert.deepEqual(run("10000"), ["PreToolUse"]);
+});
+
 test("the OpenCode CLI lane records only witnessed shell outcomes under the OpenCode agent stamp", (t) => {
   const home = mkdtempSync(join(tmpdir(), "rocky-opencode-agent-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));

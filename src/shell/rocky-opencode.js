@@ -10,15 +10,24 @@ const shellTools = new Set(["bash", "powershell", "shell"]);
 const deskEdits = new Map([["edit", "Edit"], ["write", "Write"], ["multiedit", "MultiEdit"]]);
 const queues = new Map();
 let pending = 0;
+let drain = new AbortController();
+let drainTimer;
+
+function drainBeforeExit() {
+  // One referenced timer keeps the whole queue alive when the host would otherwise exit.
+  drainTimer = setTimeout(() => drain.abort(), 2_000);
+}
 
 function text(value, max) {
   return typeof value === "string" && value.length > 0 && value.length <= max ? value : undefined;
 }
 
 function launch(command, args, data) {
+  if (drain.signal.aborted) return Promise.resolve(false);
   return new Promise((done) => {
     const child = spawn(command, args, {
       detached: true, windowsHide: true, stdio: ["pipe", "ignore", "ignore"],
+      signal: drain.signal, killSignal: "SIGKILL",
       env: { ...process.env, ROCKY_HOME: rocky.home },
     });
     const timer = setTimeout(() => child.kill("SIGKILL"), 4_000);
@@ -42,7 +51,7 @@ function emit(eventName, session, directory, tool) {
   if (!rocky || !sessionId || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/u.test(sessionId) || pending >= 64) return;
   const cwd = text(directory, 4096);
   const data = { eventName, sessionId, cwd, ts: Date.now(), ...tool };
-  pending++;
+  if (pending++ === 0) process.once("beforeExit", drainBeforeExit);
   // Wait for each delivery before spawning the next child for this session.
   const tail = (queues.get(sessionId) ?? nextTurn()).then(async () => {
     const cli = (action, args = [], payload = data) =>
@@ -59,8 +68,12 @@ function emit(eventName, session, directory, tool) {
       await cli("listen-event", ["--surface", "cli"], { eventName, sessionId, toolName, nativeId: data.nativeId, ts: data.ts });
     }
   }).catch(() => {}).finally(() => {
-    pending--;
     if (queues.get(sessionId) === tail) queues.delete(sessionId);
+    if (--pending === 0) {
+      clearTimeout(drainTimer);
+      process.removeListener("beforeExit", drainBeforeExit);
+      if (drain.signal.aborted) drain = new AbortController();
+    }
   });
   queues.set(sessionId, tail);
 }
