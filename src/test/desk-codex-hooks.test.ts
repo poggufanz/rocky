@@ -31,23 +31,22 @@ function commandHandler(command: string) {
   return { type: "command", command };
 }
 
-function deskGroup(matcher?: string, timeout = 5) {
+function deskGroup(timeout = 5) {
   return {
-    ...(matcher === undefined ? {} : { matcher }),
-    hooks: [{ ...commandHandler(deskCommand), timeout, async: true }],
+    hooks: [{ ...commandHandler(deskCommand), timeout }],
   };
 }
 
 const expectedEntries = {
-  SessionStart: [deskGroup("*")],
+  SessionStart: [deskGroup()],
   UserPromptSubmit: [deskGroup()],
-  PreToolUse: [deskGroup("*")],
-  PermissionRequest: [deskGroup("*")],
-  PostToolUse: [deskGroup("*")],
-  SubagentStart: [deskGroup("*")],
-  SubagentStop: [deskGroup("*")],
+  PreToolUse: [deskGroup()],
+  PermissionRequest: [deskGroup()],
+  PostToolUse: [deskGroup()],
+  SubagentStart: [deskGroup()],
+  SubagentStop: [deskGroup()],
   Stop: [deskGroup()],
-  Interrupt: [deskGroup(undefined, 3)],
+  Interrupt: [deskGroup(3)],
 };
 
 test("Codex Desk builds and recognizes the canonical quoted rocky-hook command", () => {
@@ -86,7 +85,7 @@ test("Codex Desk requires a Windows drive or UNC share for a backslash-rooted pa
   }
 });
 
-test("Codex Desk builds all nine hooks with the matchers accepted by Codex 0.171.0", () => {
+test("Codex Desk builds all nine synchronous hooks without a matcher", () => {
   assert.equal(CODEX_DESK_MARKER, "desk-hook codex");
   assert.deepEqual(CODEX_DESK_EVENTS, Object.keys(expectedEntries));
   assert.deepEqual(buildCodexDeskHookEntries(deskCommand), expectedEntries);
@@ -111,7 +110,7 @@ test("Codex Desk merge replaces owned hooks and preserves foreign groups and the
   const existing = {
     description,
     hooks: {
-      PostToolUse: [mixed, { hooks: [previousDesk] }, later],
+      PostToolUse: [mixed, { matcher: "*", hooks: [previousDesk] }, later],
       Stop: [{ hooks: [npmCli] }],
       SessionEnd: [{ hooks: [previousDesk] }, { hooks: [foreign] }],
     },
@@ -123,7 +122,7 @@ test("Codex Desk merge replaces owned hooks and preserves foreign groups and the
     description,
     hooks: {
       ...expectedEntries,
-      PostToolUse: [{ ...mixed, hooks: [foreign, foreignCli, override, foreignNode, foreignPackage] }, deskGroup("*"), later],
+      PostToolUse: [{ ...mixed, hooks: [foreign, foreignCli, override, foreignNode, foreignPackage] }, deskGroup(), later],
       SessionEnd: [{ hooks: [foreign] }],
     },
   });
@@ -165,7 +164,7 @@ test("Codex Desk removal leaves CLI hooks, Windows overrides, and foreign hooks 
   const existing = {
     description,
     hooks: {
-      PreToolUse: [deskGroup("*")],
+      PreToolUse: [{ matcher: "*", ...deskGroup() }],
       Stop: [{ hooks: [foreign, commandHandler(deskCommand), cli, override] }],
     },
   };

@@ -281,15 +281,6 @@ export const CODEX_DESK_EVENTS = [
   "Interrupt",
 ] as const;
 
-const CODEX_DESK_MATCHER_EVENTS = new Set<string>([
-  "SessionStart",
-  "PreToolUse",
-  "PermissionRequest",
-  "PostToolUse",
-  "SubagentStart",
-  "SubagentStop",
-]);
-
 export function codexDeskHookCommand(hookBin: string, fileExists: (path: string) => boolean = isRegularFile): string {
   const bin = requireSafeAbsolutePath(hookBin, "Codex desk hook");
   if (/["%!]/.test(bin)) throw new Error("Codex desk hook path is unsafe for command line");
@@ -319,12 +310,10 @@ export function isRockyCodexDeskHookCommand(command: string): boolean {
 export function buildCodexDeskHookEntries(command: string): Record<string, unknown> {
   if (!isRockyCodexDeskHookCommand(command)) throw new Error("Codex desk hook command is invalid");
   const entries: Record<string, unknown> = {};
+  // Codex CLI 0.172.0 can exit before async PostToolUse and Stop hooks write their spool files.
   for (const event of CODEX_DESK_EVENTS) {
-    // Codex CLI 0.171.0 lists async command hooks and caps Interrupt at 3 seconds.
-    const hook = { type: "command", command, timeout: event === "Interrupt" ? 3 : 5, async: true };
-    entries[event] = CODEX_DESK_MATCHER_EVENTS.has(event)
-      ? [{ matcher: "*", hooks: [hook] }]
-      : [{ hooks: [hook] }];
+    const hook = { type: "command", command, timeout: event === "Interrupt" ? 3 : 5 };
+    entries[event] = [{ hooks: [hook] }];
   }
   return entries;
 }
