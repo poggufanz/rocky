@@ -13,6 +13,7 @@ use crate::capture::CaptureResult;
 #[cfg(test)]
 thread_local! {
     pub(super) static WINDOW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RANGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ pub(super) struct WindowEvidence {
     explicit_absolute_edit: bool,
     command_bounds: Option<RangeInclusive<u64>>,
     missing_pre_floor: Option<u64>,
+    keyed: bool,
 }
 
 impl WindowEvidence {
@@ -115,6 +117,7 @@ impl WindowEvidence {
                 explicit_absolute_edit: win.target_was_absolute,
                 command_bounds: None,
                 missing_pre_floor: None,
+                keyed: false,
             }),
             ToolKind::Bash => {
                 let command_bounds = if win.pre_observed {
@@ -127,7 +130,7 @@ impl WindowEvidence {
                     win.post_ms
                         .map(|post| post..=post.saturating_add(WINDOW_CAP_MS))
                 };
-                let missing_pre_floor = (!win.pre_observed && !win.tool_use_id.is_empty())
+                let missing_pre_floor = (!win.pre_observed)
                     .then_some(win.post_ms)
                     .flatten()
                     .map(|post| turn.started_ms.max(post.saturating_sub(MAX_BASH_ATTR_MS)));
@@ -143,6 +146,7 @@ impl WindowEvidence {
                     explicit_absolute_edit: false,
                     command_bounds,
                     missing_pre_floor,
+                    keyed: !win.tool_use_id.is_empty(),
                 })
             }
             ToolKind::Other => None,
@@ -189,15 +193,30 @@ impl BashScope {
         }
     }
 
-    pub fn new(evidence: &TurnEvidence, results: Option<&[CaptureResult]>) -> Option<Self> {
+    pub fn new(evidence: &TurnEvidence, results: &[CaptureResult]) -> Option<Self> {
+        Self::from_windows(evidence, Some(results), None)
+    }
+
+    pub fn for_retention(evidence: &TurnEvidence, cursor_window: Option<usize>) -> Option<Self> {
+        Self::from_windows(evidence, None, cursor_window)
+    }
+
+    fn from_windows(
+        evidence: &TurnEvidence,
+        results: Option<&[CaptureResult]>,
+        cursor_window: Option<usize>,
+    ) -> Option<Self> {
         let root = evidence.root.as_ref()?;
-        let windows: Vec<_> = evidence
-            .command_windows()
-            .filter_map(|win| {
+        let mut windows: Vec<_> = evidence
+            .windows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, win)| {
+                let win = win.as_ref()?;
                 let possible = win.command_bounds.as_ref()?;
                 let end = results.map_or(*possible.end(), |results| win.end(root, results));
-                // Retention admits a future keyed pre. Attribution still uses the observed window.
-                let start = if results.is_none() {
+                // Cursor can supply the key after a unique native completion.
+                let start = if results.is_none() && (win.keyed || cursor_window == Some(idx)) {
                     win.missing_pre_floor.unwrap_or(*possible.start())
                 } else {
                     *possible.start()
@@ -206,6 +225,15 @@ impl BashScope {
                 (!range.is_empty()).then_some(range)
             })
             .collect();
+        windows.sort_unstable_by_key(|range| *range.start());
+        windows.dedup_by(|next, previous| {
+            if *next.start() <= previous.end().saturating_add(1) {
+                *previous = *previous.start()..=(*previous.end()).max(*next.end());
+                true
+            } else {
+                false
+            }
+        });
         (!windows.is_empty()).then(|| Self {
             root: root.clone(),
             windows,
@@ -218,7 +246,18 @@ impl BashScope {
         results: &[CaptureResult],
         owned: &BTreeSet<String>,
     ) -> Option<Overlap> {
-        if !win.applies_to_root(root, &self.root, owned)
+        if !win.applies_to_root(root, &self.root, owned) {
+            return None;
+        }
+        self.project_potential((root, win), results)
+    }
+
+    pub fn project_potential(
+        &self,
+        (root, win): EvidenceRef<'_>,
+        results: &[CaptureResult],
+    ) -> Option<Overlap> {
+        if (root.is_some_and(|root| root != self.root) && !win.explicit_absolute_edit)
             || self.intersection(win.start..=win.max_end()).is_none()
         {
             return None;
@@ -236,18 +275,31 @@ impl BashScope {
     }
 
     pub fn intersection(&self, range: RangeInclusive<u64>) -> Option<RangeInclusive<u64>> {
-        let mut start = u64::MAX;
-        let mut end = 0;
-        for win in &self.windows {
-            let lo = (*win.start()).max(*range.start());
-            let hi = (*win.end()).min(*range.end());
-            if lo <= hi {
-                start = start.min(lo);
-                end = end.max(hi);
-            }
+        if range.is_empty()
+            || precedes(self.windows.last()?, &range)
+            || precedes(&range, self.windows.first()?)
+        {
+            return None;
         }
-        (start <= end).then_some(start..=end)
+        let first = self
+            .windows
+            .partition_point(|window| precedes(window, &range));
+        let after_last = self.windows.partition_point(|window| {
+            #[cfg(test)]
+            RANGE_VISITS.with(|count| count.set(count.get() + 1));
+            window.start() <= range.end()
+        });
+        (first < after_last).then(|| {
+            (*self.windows[first].start()).max(*range.start())
+                ..=(*self.windows[after_last - 1].end()).min(*range.end())
+        })
     }
+}
+
+fn precedes(left: &RangeInclusive<u64>, right: &RangeInclusive<u64>) -> bool {
+    #[cfg(test)]
+    RANGE_VISITS.with(|count| count.set(count.get() + 1));
+    left.end() < right.start()
 }
 
 #[derive(PartialEq, Eq)]
@@ -255,4 +307,43 @@ pub(super) struct Overlap {
     pub range: RangeInclusive<u64>,
     pub path: Option<String>,
     pub sibling_root: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_scope_keeps_gaps_and_inclusive_endpoints() {
+        let windows = [7..=10, 40..=45, u64::MAX..=u64::MAX];
+        let evidence = TurnEvidence {
+            root: Some("repo".into()),
+            windows: windows
+                .into_iter()
+                .rev()
+                .map(|range| {
+                    Some(WindowEvidence {
+                        start: *range.start(),
+                        anchor: None,
+                        expects_capture: false,
+                        edit_path: None,
+                        explicit_absolute_edit: false,
+                        command_bounds: Some(range),
+                        missing_pre_floor: None,
+                        keyed: true,
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let scope = BashScope::new(&evidence, &[]).unwrap();
+        assert_eq!(scope.intersection(11..=39), None);
+        assert_eq!(scope.intersection(10..=12), Some(10..=10));
+        assert_eq!(scope.intersection(40..=42), Some(40..=42));
+        assert_eq!(scope.intersection(9..=42), Some(9..=42));
+        assert_eq!(
+            scope.intersection(u64::MAX - 1..=u64::MAX),
+            Some(u64::MAX..=u64::MAX)
+        );
+    }
 }

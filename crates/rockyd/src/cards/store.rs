@@ -170,37 +170,25 @@ impl StoreReader {
     /// reports whether the reader restarted from a shrunk or replaced log.
     pub fn versions_since_with_restart(&mut self, from_ms: u64) -> io::Result<StoreBatch> {
         let events_path = self.store_dir.join(EVENTS_FILE);
-        let meta = match fs::symlink_metadata(&events_path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let had_state = self.offset > 0 || self.head.is_some() || self.file_id.is_some();
-                self.reset_state();
-                return Ok(StoreBatch {
-                    versions: Vec::new(),
-                    tail_cut: false,
-                    restarted: had_state,
-                });
+        let opened = fs::symlink_metadata(&events_path).and_then(|meta| {
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "events.jsonl must be a regular file",
+                ));
             }
-            Err(e) => return Err(e),
-        };
-        if !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "events.jsonl must be a regular file",
-            ));
-        }
-
-        let mut file = match open_nofollow_readonly(&events_path) {
+            open_nofollow_readonly(&events_path)
+        });
+        let mut file = match opened {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let had_state = self.offset > 0 || self.head.is_some() || self.file_id.is_some();
-                self.reset_state();
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.offset == 0 => {
                 return Ok(StoreBatch {
                     versions: Vec::new(),
                     tail_cut: false,
-                    restarted: had_state,
+                    restarted: false,
                 });
             }
+            // A log with a read cursor may reappear after rotation. Keep the cursor on failure.
             Err(e) => return Err(e),
         };
 
@@ -219,8 +207,7 @@ impl StoreReader {
             && prev_head.len > 0
         {
             let head_matches = len >= prev_head.len as u64
-                && read_head_hash(&mut file, prev_head.len)
-                    .is_ok_and(|hash| hash == prev_head.hash);
+                && read_head_hash(&mut file, prev_head.len)? == prev_head.hash;
             if !head_matches {
                 restarted = true;
             }
@@ -266,7 +253,7 @@ impl StoreReader {
         let mut buf = Vec::with_capacity(to_read as usize);
         file.by_ref().take(to_read).read_to_end(&mut buf)?;
         if buf.is_empty() {
-            let keep_base = file.metadata().ok().is_some_and(|m| m.len() >= base);
+            let keep_base = file.metadata()?.len() >= base;
             if keep_base && base > 0 {
                 self.offset = base;
                 self.refresh_identity(&mut file, opened_id, restarted);

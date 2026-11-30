@@ -89,6 +89,8 @@ pub enum TurnEnd {
 /// One main-agent or subagent turn with its prompt, metadata, and tool windows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
+    pub(super) tracking_id: TurnId,
+    pub(super) card_id: String,
     pub agent: AgentKey,
     pub turn_id: Option<String>,
     pub agent_type: String,
@@ -126,6 +128,9 @@ pub enum TrackerSignal {
         started_ms: u64,
     },
 }
+
+pub(super) type TurnId = u64;
+type TrackedSignal = (TurnId, TrackerSignal);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowRef {
@@ -269,9 +274,20 @@ impl Tracker {
         self.turns.values()
     }
 
-    pub(super) fn take_tool_update(&mut self) -> Option<(&Turn, Option<usize>)> {
-        let (id, idx) = self.tool_update.take()?;
-        Some((self.turns.get(&id)?, idx))
+    pub(super) fn take_tool_update(&mut self) -> Option<(TurnId, Option<usize>)> {
+        self.tool_update.take()
+    }
+
+    pub(super) fn turn_by_id(&self, id: TurnId) -> Option<&Turn> {
+        self.turns.get(&id)
+    }
+
+    pub(super) fn reconcilable_cursor_window(&self, id: TurnId) -> Option<usize> {
+        let turn = self.turn_by_id(id)?;
+        let completion = self.cursor_shell_completions.get(&turn.agent)?;
+        (completion.turn_id == id)
+            .then_some(completion.window_idx)
+            .flatten()
     }
 
     /// Returns the main turn active at `sub_started_ms` for parent card linking.
@@ -301,7 +317,7 @@ impl Tracker {
         ev: &HookEvent,
         recv_ms: u64,
         repo: &RepoInfo,
-    ) -> Vec<TrackerSignal> {
+    ) -> Vec<TrackedSignal> {
         match ev.hook_event_name.as_str() {
             "PreToolUse" => self.open_turn_at_first_tool(ev, recv_ms, repo),
             "Stop" | "StopFailure" => {
@@ -315,7 +331,7 @@ impl Tracker {
             }
             _ => {}
         }
-        self.on_event(ev, recv_ms, repo)
+        self.track_event(ev, recv_ms, repo)
     }
 
     fn open_turn_at_first_tool(&mut self, ev: &HookEvent, recv_ms: u64, repo: &RepoInfo) {
@@ -344,6 +360,18 @@ impl Tracker {
         recv_ms: u64,
         repo: &RepoInfo,
     ) -> Vec<TrackerSignal> {
+        self.track_event(ev, recv_ms, repo)
+            .into_iter()
+            .map(|(_, signal)| signal)
+            .collect()
+    }
+
+    pub(super) fn track_event(
+        &mut self,
+        ev: &HookEvent,
+        recv_ms: u64,
+        repo: &RepoInfo,
+    ) -> Vec<TrackedSignal> {
         self.tool_update = None;
         let mut signals = Vec::new();
         let key = agent_key(ev);
@@ -395,7 +423,7 @@ impl Tracker {
                     );
                 } else if let Some(turn_id) = self.open_turn_for(&key, recv_ms) {
                     self.move_open_to_closed(&key, turn_id, recv_ms, TurnEnd::Failed);
-                    signals.push(TrackerSignal::TurnClosed(key));
+                    signals.push((turn_id, TrackerSignal::TurnClosed(key)));
                 }
             }
             "SubagentStart" => {
@@ -408,6 +436,8 @@ impl Tracker {
                         agent_id: String::new(),
                     };
                     self.insert_open_turn(Turn {
+                        tracking_id: 0,
+                        card_id: String::new(),
                         agent: key,
                         turn_id: ev.turn_id.clone(),
                         agent_type: ev.agent_type.clone().unwrap_or_default(),
@@ -465,7 +495,7 @@ impl Tracker {
                         }
                         fill_metadata(turn, ev, repo);
                     }
-                    signals.push(TrackerSignal::TurnClosed(k));
+                    signals.push((turn_id, TrackerSignal::TurnClosed(k)));
                 }
                 if !kept.is_empty() {
                     self.open_by_session.insert(ev.session_id.clone(), kept);
@@ -494,12 +524,15 @@ impl Tracker {
                             );
                             self.tool_update = Some((turn_id, Some(window_idx)));
                             if turn.status != TurnEnd::Open {
-                                signals.push(TrackerSignal::Late {
-                                    agent: key,
-                                    started_ms: turn.started_ms,
-                                });
+                                signals.push((
+                                    turn_id,
+                                    TrackerSignal::Late {
+                                        agent: key,
+                                        started_ms: turn.started_ms,
+                                    },
+                                ));
                             }
-                            signals.extend(edit_signal);
+                            signals.extend(edit_signal.map(|signal| (turn_id, signal)));
                         }
                         return signals;
                     }
@@ -532,10 +565,13 @@ impl Tracker {
                             fill_metadata(turn, ev, repo);
                             self.tool_update = Some((turn_id, Some(idx)));
                             if is_late {
-                                signals.push(TrackerSignal::Late {
-                                    agent: key,
-                                    started_ms: turn.started_ms,
-                                });
+                                signals.push((
+                                    turn_id,
+                                    TrackerSignal::Late {
+                                        agent: key,
+                                        started_ms: turn.started_ms,
+                                    },
+                                ));
                             }
                         }
                         return signals;
@@ -567,10 +603,13 @@ impl Tracker {
                     turn.windows.push(window);
                     self.tool_update = Some((turn_id, Some(window_idx)));
                     if is_late {
-                        signals.push(TrackerSignal::Late {
-                            agent: key,
-                            started_ms: turn.started_ms,
-                        });
+                        signals.push((
+                            turn_id,
+                            TrackerSignal::Late {
+                                agent: key,
+                                started_ms: turn.started_ms,
+                            },
+                        ));
                     }
                 }
             }
@@ -681,7 +720,10 @@ impl Tracker {
                                     if fill_metadata(turn, ev, repo) {
                                         self.tool_update = Some((turn_id, None));
                                     }
-                                    signals.extend(command_done_signal(turn, recv_ms));
+                                    signals.extend(
+                                        command_done_signal(turn, recv_ms)
+                                            .map(|signal| (turn_id, signal)),
+                                    );
                                     return signals;
                                 }
                                 pending.next().and_then(|(idx, w)| {
@@ -749,13 +791,16 @@ impl Tracker {
                     );
                 }
                 if is_late {
-                    signals.push(TrackerSignal::Late {
-                        agent: key,
-                        started_ms,
-                    });
+                    signals.push((
+                        wref.turn_id,
+                        TrackerSignal::Late {
+                            agent: key,
+                            started_ms,
+                        },
+                    ));
                 }
                 if let Some(sig) = flush {
-                    signals.push(sig);
+                    signals.push((wref.turn_id, sig));
                 }
             }
             _ => {}
@@ -831,10 +876,23 @@ impl Tracker {
         expired
     }
 
-    fn insert_open_turn(&mut self, turn: Turn) -> u64 {
+    fn insert_open_turn(&mut self, mut turn: Turn) -> TurnId {
         let turn_id = self.next_turn_id;
         self.next_turn_id += 1;
         let key = turn.agent.clone();
+        turn.tracking_id = turn_id;
+        let collision = self.closed_turn_at(&key, turn.started_ms).map(|prior| {
+            (
+                prior.card_id.as_str(),
+                turn.turn_id.as_deref().unwrap_or_default(),
+            )
+        });
+        turn.card_id = super::card_id_with_collision(
+            &key.session_id,
+            &key.agent_id,
+            turn.started_ms,
+            collision,
+        );
         self.turns.insert(turn_id, turn);
         self.open_by_agent.insert(key.clone(), turn_id);
         self.open_by_session
@@ -852,6 +910,8 @@ impl Tracker {
         repo: &RepoInfo,
     ) {
         self.insert_open_turn(Turn {
+            tracking_id: 0,
+            card_id: String::new(),
             agent: key,
             turn_id: ev.turn_id.clone(),
             agent_type: ev.agent_type.clone().unwrap_or_default(),
@@ -874,7 +934,7 @@ impl Tracker {
         &mut self,
         key: &AgentKey,
         recv_ms: u64,
-        signals: &mut Vec<TrackerSignal>,
+        signals: &mut Vec<TrackedSignal>,
     ) -> bool {
         if let Some(&prev_id) = self.open_by_agent.get(key) {
             if self
@@ -885,7 +945,7 @@ impl Tracker {
                 return false;
             }
             self.move_open_to_closed(key, prev_id, recv_ms, TurnEnd::Unclosed);
-            signals.push(TrackerSignal::TurnClosed(key.clone()));
+            signals.push((prev_id, TrackerSignal::TurnClosed(key.clone())));
         }
         true
     }
@@ -980,7 +1040,7 @@ impl Tracker {
         transcript_path: Option<&String>,
         ev: &HookEvent,
         repo: &RepoInfo,
-        signals: &mut Vec<TrackerSignal>,
+        signals: &mut Vec<TrackedSignal>,
     ) {
         let Some((turn_id, is_late)) = self.turn_for_event(&key, recv_ms, ev, false) else {
             return;
@@ -1013,7 +1073,7 @@ impl Tracker {
             }
             fill_metadata(turn, ev, repo);
         }
-        signals.push(signal);
+        signals.push((turn_id, signal));
     }
 }
 
@@ -1064,6 +1124,23 @@ fn resolve_patch_target(window: &mut ToolWindow, cwd: Option<&str>, turn_cwd: Op
     }
 }
 
+fn confirm_absolute_patch_target(window: &mut ToolWindow, observed: Option<&str>) {
+    if window.tool == "apply_patch"
+        && !window.target_was_absolute
+        && let Some(target) = observed
+        && is_absolute_edit_target(target)
+        && let Some(absolute) = normalize_absolute_lexical(target)
+        && window
+            .target_path
+            .as_deref()
+            .and_then(normalize_absolute_lexical)
+            .as_ref()
+            == Some(&absolute)
+    {
+        window.target_was_absolute = true;
+    }
+}
+
 fn reconcile_patch_pre(
     turn: &mut Turn,
     window_idx: usize,
@@ -1093,6 +1170,7 @@ fn reconcile_patch_pre(
         window.target_path =
             target.map(|path| resolve_edit_target(path, [pre_cwd, post_cwd, turn.cwd.as_deref()]));
     }
+    confirm_absolute_patch_target(window, ev.target_path.as_deref());
     if ev.cwd.is_some() {
         window.cwd = ev.cwd.clone();
     }
@@ -1131,6 +1209,7 @@ fn close_window_at(
             .is_some_and(is_absolute_edit_target);
     }
     resolve_patch_target(window, ev.cwd.as_deref(), turn.cwd.as_deref());
+    confirm_absolute_patch_target(window, ev.target_path.as_deref());
     if window.command.is_none() && ev.command.is_some() {
         window.command = ev.command.clone();
     }

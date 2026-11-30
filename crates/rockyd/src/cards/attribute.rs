@@ -1437,6 +1437,8 @@ mod tests {
 
     fn base_turn(windows: Vec<ToolWindow>) -> Turn {
         Turn {
+            tracking_id: 0,
+            card_id: String::new(),
             agent: main_agent("sess-1"),
             turn_id: None,
             agent_type: String::new(),

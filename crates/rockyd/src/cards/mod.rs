@@ -34,7 +34,9 @@ use crate::cards::attribute::{
 use crate::cards::evidence::{BashScope, Overlap, OwnedEvidence, TurnEvidence, WindowChange};
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
-use crate::cards::windows::{PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn};
+use crate::cards::windows::{
+    PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn, TurnId,
+};
 use crate::spool::IngestOutput;
 
 const CAPTURE_WAIT_MS: u64 = 4_000;
@@ -63,7 +65,6 @@ pub struct EngineCtx {
     pub config_dirs: Vec<PathBuf>,
 }
 
-type TurnId = (AgentKey, u64);
 type BuildHook = Arc<dyn Fn(&BuildInput) + Send + Sync>;
 /// Test hook run inside the publish gate, after the prompt is taken and before the send.
 type PublishHook = Arc<dyn Fn() + Send + Sync>;
@@ -75,9 +76,7 @@ fn lock_slot(slot: &PromptSlot) -> std::sync::MutexGuard<'_, Option<PromptIn>> {
 }
 
 struct PendingBuild {
-    turn: Turn,
     deadline_ms: u64,
-    awaited_roots: HashMap<String, u64>,
 }
 
 struct EvidenceChange {
@@ -90,15 +89,15 @@ struct TurnBuildState {
     published: Option<Card>,
     in_flight: bool,
     dirty: bool,
-    latest_turn: Turn,
+    ended_ms: Option<u64>,
+    capture_root: Option<String>,
     bash_scope: Option<BashScope>,
     store_retry_at_ms: Option<u64>,
 }
 
 impl TurnBuildState {
     fn can_revise(&self, now_ms: u64) -> bool {
-        self.latest_turn
-            .ended_ms
+        self.ended_ms
             .is_some_and(|ended| now_ms < ended.saturating_add(REVISION_WINDOW_MS))
     }
 
@@ -438,6 +437,8 @@ pub struct Engine {
     awaited_roots: HashMap<TurnId, HashMap<String, u64>>,
     pending_builds: HashMap<TurnId, PendingBuild>,
     turn_states: HashMap<TurnId, TurnBuildState>,
+    expired_turns: HashMap<TurnId, Turn>,
+    owned_roots: BTreeSet<String>,
     captures_by_root: HashMap<String, Vec<CaptureResult>>,
     received_captures: Vec<CaptureResult>,
     latest_valid_capture: HashMap<String, u64>,
@@ -495,6 +496,8 @@ impl Engine {
             awaited_roots: HashMap::new(),
             pending_builds: HashMap::new(),
             turn_states: HashMap::new(),
+            expired_turns: HashMap::new(),
+            owned_roots: BTreeSet::new(),
             captures_by_root: HashMap::new(),
             received_captures: Vec::new(),
             latest_valid_capture: HashMap::new(),
@@ -528,14 +531,10 @@ impl Engine {
     #[doc(hidden)]
     pub fn held_prompt_count(&self) -> usize {
         let tracked = self
-            .turn_states
-            .values()
-            .filter(|s| s.latest_turn.prompt.is_some())
-            .count();
-        let pending = self
-            .pending_builds
-            .values()
-            .filter(|p| p.turn.prompt.is_some())
+            .tracker
+            .retained_turns()
+            .chain(self.expired_turns.values())
+            .filter(|turn| turn.prompt.is_some())
             .count();
         let slots = self
             .prompt_slots
@@ -544,7 +543,7 @@ impl Engine {
             .filter(|slot| lock_slot(slot).is_some())
             .count();
         let queued = self.pool.queued_prompts.load(Ordering::Acquire);
-        tracked + pending + slots + queued
+        tracked + slots + queued
     }
 
     /// Counts builds submitted whose result has not been collected (test seam).
@@ -599,19 +598,9 @@ impl Engine {
             let signals = if out.tool_started_turn_events.contains(&index) {
                 self.tracker.on_tool_started_turn_event(ev, *recv_ms, &repo)
             } else {
-                self.tracker.on_event(ev, *recv_ms, &repo)
+                self.tracker.track_event(ev, *recv_ms, &repo)
             };
-            if let Some((turn, idx)) = self.tracker.take_tool_update() {
-                let tid = (turn.agent.clone(), turn.started_ms);
-                // A native completion can supply missing metadata without closing a keyed window.
-                if idx.is_none() {
-                    if let Some(pending) = self.pending_builds.get_mut(&tid) {
-                        pending.turn.clone_from(turn);
-                    }
-                    if let Some(state) = self.turn_states.get_mut(&tid) {
-                        state.latest_turn.clone_from(turn);
-                    }
-                }
+            if let Some((tid, idx)) = self.tracker.take_tool_update() {
                 touched_turns.entry(tid).or_default().extend(idx);
             }
             if ev.hook_event_name == "SubagentStart" {
@@ -630,42 +619,29 @@ impl Engine {
             let mut closed_turns: Vec<TurnId> = Vec::new();
             let mut late_turns: Vec<TurnId> = Vec::new();
 
-            for sig in signals {
+            for (tid, sig) in signals {
                 match sig {
-                    TrackerSignal::EditDone {
-                        agent,
-                        started_ms,
-                        root,
-                        post_ms,
-                    }
-                    | TrackerSignal::CommandDone {
-                        agent,
-                        started_ms,
-                        root,
-                        post_ms,
-                    } => {
+                    TrackerSignal::EditDone { root, post_ms, .. }
+                    | TrackerSignal::CommandDone { root, post_ms, .. } => {
                         flushes.push(FlushRequest {
                             root: root.clone(),
                             post_ms,
                         });
-                        let tid = (agent, started_ms);
                         self.record_awaited_root(&tid, &root, post_ms);
-                        awaited_turns.insert(tid.clone());
+                        awaited_turns.insert(tid);
                     }
-                    TrackerSignal::TurnClosed(closed_key) => {
-                        if let Some(turn) = self.tracker.closed_turn(&closed_key) {
-                            let tid = (closed_key, turn.started_ms);
+                    TrackerSignal::TurnClosed(_) => {
+                        if let Some(turn) = self.tracker.turn_by_id(tid) {
                             if let Some(req) = self.uncovered_command_flush(&tid, turn) {
                                 self.record_awaited_root(&tid, &req.root, req.post_ms);
                                 flushes.push(req);
                             }
-                            closed_turns.push(tid.clone());
+                            closed_turns.push(tid);
                             touched_turns.entry(tid).or_default();
                         }
                     }
-                    TrackerSignal::Late { agent, started_ms } => {
-                        let tid = (agent, started_ms);
-                        late_turns.push(tid.clone());
+                    TrackerSignal::Late { .. } => {
+                        late_turns.push(tid);
                         touched_turns.entry(tid).or_default();
                     }
                 }
@@ -685,10 +661,10 @@ impl Engine {
         }
 
         for (tid, windows) in touched_turns {
-            if let Some(turn) = self.tracker.turn(&tid.0, tid.1) {
+            if let Some(turn) = self.tracker.turn_by_id(tid) {
                 let changes = self
                     .evidence_by_turn
-                    .entry(tid.clone())
+                    .entry(tid)
                     .or_default()
                     .update(turn, &windows);
                 if !changes.is_empty() && !self.turn_states.is_empty() {
@@ -781,6 +757,7 @@ impl Engine {
             .iter()
             .map(|r| canonical_path(r, cfg!(windows)))
             .collect();
+        self.revise_ownership(&owned, now_ms);
         // Ownership may have changed since the hooks were ingested.
         let changes = std::mem::take(&mut self.evidence_changes);
         self.revise_overlaps(&changes, &owned);
@@ -794,7 +771,13 @@ impl Engine {
             }
             if let Some(state) = self.turn_states.get_mut(&done.turn_id) {
                 state.in_flight = false;
-                if done.retry_store && state.can_revise(now_ms) {
+                if done.retry_store
+                    && state.can_revise(now_ms)
+                    && state
+                        .capture_root
+                        .as_ref()
+                        .is_some_and(|root| owned.contains(root))
+                {
                     state.dirty = true;
                     state.store_retry_at_ms = Some(now_ms.saturating_add(STORE_RETRY_DELAY_MS));
                 }
@@ -815,7 +798,7 @@ impl Engine {
                     }
                 }
             }
-            if self.tracker.turn(&done.turn_id.0, done.turn_id.1).is_none() {
+            if self.tracker.turn_by_id(done.turn_id).is_none() {
                 self.drop_idle_turn(&done.turn_id);
             }
         }
@@ -841,8 +824,8 @@ impl Engine {
                 {
                     return None;
                 }
-                if self.is_pending_ready(pending, &owned, now_ms) {
-                    Some(tid.clone())
+                if self.is_pending_ready(tid, pending, &owned, now_ms) {
+                    Some(*tid)
                 } else {
                     None
                 }
@@ -852,8 +835,9 @@ impl Engine {
         let min_retained_started = self.min_active_started_ms();
 
         for tid in ready_ids {
-            if let Some(pending) = self.pending_builds.remove(&tid) {
-                self.dispatch_turn(&tid, pending.turn, ctx, &owned, min_retained_started);
+            self.pending_builds.remove(&tid);
+            if let Some(turn) = self.turn(tid).cloned() {
+                self.dispatch_turn(&tid, turn, ctx, &owned, min_retained_started);
             }
         }
 
@@ -863,16 +847,16 @@ impl Engine {
             .filter(|&(tid, state)| {
                 state.dirty && state.can_dispatch(now_ms) && !self.pending_builds.contains_key(tid)
             })
-            .map(|(tid, _)| tid.clone())
+            .map(|(&tid, _)| tid)
             .collect();
 
         for tid in dirty_ids {
-            if let Some(turn) = self.turn_states.get(&tid).map(|s| s.latest_turn.clone()) {
+            if let Some(turn) = self.turn(tid).cloned() {
                 self.dispatch_turn(&tid, turn, ctx, &owned, min_retained_started);
             }
         }
 
-        self.expire_old_state(&owned, now_ms);
+        self.expire_old_state(now_ms);
         ready_cards
     }
 
@@ -890,6 +874,8 @@ impl Engine {
         self.retired_overlaps.clear();
         self.awaited_roots.clear();
         self.pending_builds.clear();
+        self.expired_turns.clear();
+        self.owned_roots.clear();
         // Invalidate queued and running builds: their results are discarded and
         // no turn (and so no prompt) stays tracked across an off switch.
         self.pool.generation.fetch_add(1, Ordering::AcqRel);
@@ -945,7 +931,7 @@ impl Engine {
             return;
         }
         let canon = canonical_path(trimmed, cfg!(windows));
-        let entry = self.awaited_roots.entry(tid.clone()).or_default();
+        let entry = self.awaited_roots.entry(*tid).or_default();
         entry
             .entry(canon)
             .and_modify(|prev| *prev = (*prev).max(post_ms))
@@ -986,7 +972,7 @@ impl Engine {
         let Some(sub_turn) = self.tracker.open_turn(sub_key) else {
             return;
         };
-        let tid = (sub_key.clone(), sub_turn.started_ms);
+        let tid = sub_turn.tracking_id;
         if self.parent_card_ids.contains_key(&tid) {
             return;
         }
@@ -995,54 +981,38 @@ impl Engine {
             agent_id: String::new(),
         };
         if let Some(main_turn) = self.tracker.parent_turn_for(&main_key, sub_turn.started_ms) {
-            let parent_cid = card_id(&sub_key.session_id, "", main_turn.started_ms);
-            self.parent_card_ids.insert(tid, parent_cid);
+            self.parent_card_ids.insert(tid, main_turn.card_id.clone());
         }
     }
 
     fn enqueue_closed_turn(&mut self, tid: &TurnId, now_ms: u64) {
-        let Some(turn) = self.tracker.closed_turn_at(&tid.0, tid.1).cloned() else {
+        let Some(turn) = self.tracker.turn_by_id(*tid) else {
             return;
         };
-        let awaited = self.awaited_roots.get(tid).cloned().unwrap_or_default();
         let deadline_ms = turn
             .ended_ms
             .unwrap_or(now_ms)
             .saturating_add(CAPTURE_WAIT_MS);
-        self.pending_builds.insert(
-            tid.clone(),
-            PendingBuild {
-                turn,
-                deadline_ms,
-                awaited_roots: awaited,
-            },
-        );
+        self.pending_builds
+            .insert(*tid, PendingBuild { deadline_ms });
     }
 
     fn enqueue_late_turn(&mut self, tid: &TurnId, now_ms: u64, awaited_this_event: bool) {
-        let Some(turn) = self.tracker.closed_turn_at(&tid.0, tid.1).cloned() else {
+        let Some(turn) = self.tracker.turn_by_id(*tid) else {
             return;
         };
-        let awaited = self.awaited_roots.get(tid).cloned().unwrap_or_default();
-        if let Some(pending) = self.pending_builds.get_mut(tid) {
-            pending.turn = turn;
-            pending.awaited_roots = awaited;
+        let mut state = self.turn_states.get_mut(tid);
+        if let Some(state) = state.as_deref_mut() {
+            state.ended_ms = turn.ended_ms;
+        }
+        if self.pending_builds.contains_key(tid) {
             return;
         }
-        if let Some(state) = self.turn_states.get_mut(tid) {
-            state.latest_turn = turn.clone();
-            if state.in_flight {
-                state.dirty = true;
-                if awaited_this_event {
-                    self.pending_builds.insert(
-                        tid.clone(),
-                        PendingBuild {
-                            turn,
-                            deadline_ms: now_ms.saturating_add(CAPTURE_WAIT_MS),
-                            awaited_roots: awaited,
-                        },
-                    );
-                }
+        if let Some(state) = state
+            && state.in_flight
+        {
+            state.dirty = true;
+            if !awaited_this_event {
                 return;
             }
         }
@@ -1051,18 +1021,13 @@ impl Engine {
         } else {
             now_ms
         };
-        self.pending_builds.insert(
-            tid.clone(),
-            PendingBuild {
-                turn,
-                deadline_ms,
-                awaited_roots: awaited,
-            },
-        );
+        self.pending_builds
+            .insert(*tid, PendingBuild { deadline_ms });
     }
 
     fn is_pending_ready(
         &self,
+        tid: &TurnId,
         pending: &PendingBuild,
         owned_canon: &BTreeSet<String>,
         now_ms: u64,
@@ -1070,7 +1035,7 @@ impl Engine {
         if now_ms >= pending.deadline_ms {
             return true;
         }
-        for (canon_root, &post_ms) in &pending.awaited_roots {
+        for (canon_root, &post_ms) in self.awaited_roots.get(tid).into_iter().flatten() {
             if !owned_canon.contains(canon_root) {
                 continue;
             }
@@ -1087,22 +1052,22 @@ impl Engine {
 
     fn min_active_started_ms(&self) -> u64 {
         let tracker_min = self.tracker.min_retained_started_ms();
-        let pending_min = self
-            .pending_builds
+        let expired_min = self
+            .expired_turns
             .values()
-            .map(|p| p.turn.started_ms)
+            .map(|turn| turn.started_ms)
             .min();
-        let state_min = self
-            .turn_states
-            .values()
-            .filter(|s| s.in_flight || s.dirty)
-            .map(|s| s.latest_turn.started_ms)
-            .min();
-        [tracker_min, pending_min, state_min]
+        [tracker_min, expired_min]
             .into_iter()
             .flatten()
             .min()
             .unwrap_or(0)
+    }
+
+    fn turn(&self, id: TurnId) -> Option<&Turn> {
+        self.tracker
+            .turn_by_id(id)
+            .or_else(|| self.expired_turns.get(&id))
     }
 
     fn dispatch_turn(
@@ -1155,7 +1120,7 @@ impl Engine {
                         &fallback
                     }
                 };
-                BashScope::new(evidence, Some(&results))
+                BashScope::new(evidence, &results)
             })
             .flatten();
         let mut other_bash = Vec::new();
@@ -1219,16 +1184,18 @@ impl Engine {
         }
         let state = self
             .turn_states
-            .entry(tid.clone())
+            .entry(*tid)
             .or_insert_with(|| TurnBuildState {
                 published: None,
                 in_flight: false,
                 dirty: false,
-                latest_turn: turn.clone(),
+                ended_ms: turn.ended_ms,
+                capture_root: None,
                 bash_scope: None,
                 store_retry_at_ms: None,
             });
-        state.latest_turn = turn.clone();
+        state.ended_ms = turn.ended_ms;
+        state.capture_root = root_canon;
         state.bash_scope = bash_scope;
         state.in_flight = true;
         state.dirty = false;
@@ -1242,11 +1209,7 @@ impl Engine {
         } else {
             self.parent_card_ids.get(tid).cloned()
         };
-        let cid = card_id(
-            &turn.agent.session_id,
-            &turn.agent.agent_id,
-            turn.started_ms,
-        );
+        let cid = turn.card_id.clone();
         let gaps: Vec<(u64, u64)> = ctx.gaps.iter().map(|g| (g.from_ms, g.to_ms)).collect();
 
         let mut turn = turn;
@@ -1259,7 +1222,7 @@ impl Engine {
             generation: self.pool.generation.load(Ordering::Acquire),
             prompt,
             had_prompt,
-            turn_id: tid.clone(),
+            turn_id: *tid,
             turn,
             card_id: cid,
             rev: next_rev,
@@ -1306,50 +1269,85 @@ impl Engine {
         }
     }
 
-    fn expire_old_state(&mut self, owned: &BTreeSet<String>, now_ms: u64) {
+    fn revise_ownership(&mut self, owned: &BTreeSet<String>, now_ms: u64) {
+        if &self.owned_roots == owned {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.owned_roots, owned.clone());
+        let changed = |root: &str| previous.contains(root) != owned.contains(root);
+        for (&tid, state) in &mut self.turn_states {
+            if state.capture_root.as_deref().is_some_and(changed)
+                && (state.in_flight || state.can_revise(now_ms))
+            {
+                // A completed worker may still carry results from before revocation.
+                state.dirty = true;
+                state.store_retry_at_ms = None;
+                continue;
+            }
+            if state.dirty || !state.can_revise(now_ms) {
+                continue;
+            }
+            let Some(scope) = &state.bash_scope else {
+                continue;
+            };
+            let results = self
+                .captures_by_root
+                .get(&scope.root)
+                .map_or(&[][..], Vec::as_slice);
+            state.dirty = self.evidence_by_turn.iter().any(|(&source, evidence)| {
+                source != tid
+                    && evidence
+                        .root
+                        .as_deref()
+                        .is_some_and(|root| root != scope.root && changed(root))
+                    && evidence.edit_windows().any(|window| {
+                        scope
+                            .project_potential((evidence.root.as_deref(), window), results)
+                            .is_some()
+                    })
+            }) || self
+                .retired_overlaps
+                .get(&tid)
+                .is_some_and(|(root, overlaps)| {
+                    root == &scope.root
+                        && overlaps.iter().any(|overlap| {
+                            overlap.sibling_root.as_deref().is_some_and(changed)
+                                && scope.intersection(overlap.range.clone()).is_some()
+                        })
+                });
+        }
+    }
+
+    fn expire_old_state(&mut self, now_ms: u64) {
         let expired = self.tracker.expire(now_ms);
         if expired.is_empty() {
             return;
+        }
+        for turn in &expired {
+            if let Some(state) = self.turn_states.get_mut(&turn.tracking_id)
+                && state.store_retry_at_ms.take().is_some()
+            {
+                state.dirty = false;
+            }
         }
         // A source can expire before a longer overlapping turn reaches its first build.
         let mut targets: HashMap<_, _> = self
             .evidence_by_turn
             .iter()
-            .filter_map(|(tid, evidence)| {
-                let needed = self.tracker.turn(&tid.0, tid.1).is_some()
-                    || self.pending_builds.contains_key(tid)
-                    || self
-                        .turn_states
-                        .get(tid)
-                        .is_some_and(|state| state.in_flight || state.dirty);
+            .filter_map(|(&tid, evidence)| {
+                let needed = self.tracker.turn_by_id(tid).is_some() || self.needs_turn(&tid);
                 needed.then_some(())?;
-                Some((tid.clone(), BashScope::new(evidence, None)?))
+                let cursor = self.tracker.reconcilable_cursor_window(tid);
+                Some((tid, BashScope::for_retention(evidence, cursor)?))
             })
             .collect();
-        for (tid, turn) in self
-            .pending_builds
-            .iter()
-            .map(|(tid, pending)| (tid, &pending.turn))
-            .chain(
-                self.turn_states
-                    .iter()
-                    .filter(|(_, state)| state.dirty || state.in_flight)
-                    .map(|(tid, state)| (tid, &state.latest_turn)),
-            )
-        {
-            if !targets.contains_key(tid)
-                && let Some(scope) = BashScope::new(&TurnEvidence::from_turn(turn), None)
-            {
-                targets.insert(tid.clone(), scope);
+        for (&tid, turn) in &self.expired_turns {
+            if let Some(scope) = BashScope::for_retention(&TurnEvidence::from_turn(turn), None) {
+                targets.insert(tid, scope);
             }
         }
         for turn in expired {
-            let tid = (turn.agent, turn.started_ms);
-            if let Some(state) = self.turn_states.get_mut(&tid)
-                && state.store_retry_at_ms.take().is_some()
-            {
-                state.dirty = false;
-            }
+            let tid = turn.tracking_id;
             if let Some(source) = self.evidence_by_turn.remove(&tid) {
                 for (target, scope) in &targets {
                     if *target == tid {
@@ -1362,13 +1360,13 @@ impl Engine {
                     let overlaps: Vec<_> = source
                         .windows()
                         .filter_map(|win| {
-                            scope.project((source.root.as_deref(), win), results, owned)
+                            scope.project_potential((source.root.as_deref(), win), results)
                         })
                         .collect();
                     if !overlaps.is_empty() {
                         let (root, existing) = self
                             .retired_overlaps
-                            .entry(target.clone())
+                            .entry(*target)
                             .or_insert_with(|| (scope.root.clone(), Vec::new()));
                         if *root == scope.root {
                             existing.extend(overlaps);
@@ -1376,21 +1374,28 @@ impl Engine {
                     }
                 }
             }
+            if self.needs_turn(&tid) {
+                self.expired_turns.insert(tid, turn);
+            }
             self.drop_idle_turn(&tid);
         }
     }
 
-    fn drop_idle_turn(&mut self, tid: &TurnId) {
-        if !self.pending_builds.contains_key(tid)
-            && self
+    fn needs_turn(&self, tid: &TurnId) -> bool {
+        self.pending_builds.contains_key(tid)
+            || self
                 .turn_states
                 .get(tid)
-                .is_none_or(|s| !s.in_flight && !s.dirty)
-        {
+                .is_some_and(|state| state.in_flight || state.dirty)
+    }
+
+    fn drop_idle_turn(&mut self, tid: &TurnId) {
+        if !self.needs_turn(tid) {
             self.parent_card_ids.remove(tid);
             self.awaited_roots.remove(tid);
             self.retired_overlaps.remove(tid);
             self.turn_states.remove(tid);
+            self.expired_turns.remove(tid);
         }
     }
 }
@@ -1461,7 +1466,7 @@ fn worker_loop(
         let Ok(job) = job else {
             break;
         };
-        let tid = job.turn_id.clone();
+        let tid = job.turn_id;
         let job_generation = job.generation;
         if job_generation != publisher.generation.load(Ordering::Acquire) {
             publisher.send_unprompted(job_generation, tid, false);
@@ -1655,12 +1660,27 @@ fn empty_repo_info() -> RepoInfo {
 
 /// Computes the deterministic 32-hex-character identifier for a turn card.
 pub fn card_id(session_id: &str, agent_id: &str, started_ms: u64) -> String {
+    card_id_with_collision(session_id, agent_id, started_ms, None)
+}
+
+fn card_id_with_collision(
+    session_id: &str,
+    agent_id: &str,
+    started_ms: u64,
+    collision: Option<(&str, &str)>,
+) -> String {
     let mut buf = Vec::with_capacity(session_id.len() + agent_id.len() + 24);
     buf.extend_from_slice(session_id.as_bytes());
     buf.push(0);
     buf.extend_from_slice(agent_id.as_bytes());
     buf.push(0);
     buf.extend_from_slice(started_ms.to_string().as_bytes());
+    if let Some((previous_id, harness_turn_id)) = collision {
+        buf.push(0);
+        buf.extend_from_slice(previous_id.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(harness_turn_id.as_bytes());
+    }
     let digest = Sha256::digest(&buf);
     let mut hex = String::with_capacity(32);
     for byte in &digest[..16] {
@@ -1763,6 +1783,80 @@ mod tests {
     }
 
     #[test]
+    fn round1_disjoint_commands_have_bounded_poll_range_work() {
+        let mut visits = Vec::new();
+        for count in [1, 1_000, 5_000] {
+            let home = tempfile::tempdir().unwrap();
+            let cwd = home.path().to_str().unwrap();
+            let mut repo = empty_repo_info();
+            repo.root = Some(cwd.into());
+            let mut engine = Engine::new(home.path().into(), 1);
+            let ctx = EngineCtx {
+                cards: true,
+                owned_roots: BTreeSet::from([cwd.into()]),
+                ..Default::default()
+            };
+            let event = |sid, name| test_hook_event(name, sid, Some(cwd));
+            let command = |sid, id: String, at| {
+                let mut pre = event(sid, "PreToolUse");
+                pre.tool_name = Some("Bash".into());
+                pre.tool_use_id = Some(id);
+                let mut post = pre.clone();
+                post.hook_event_name = "PostToolUse".into();
+                [(pre, at), (post, at + 1)]
+            };
+            let mut events = vec![(event("a", "UserPromptSubmit"), 1_000)];
+            for i in 0..count {
+                events.extend(command("a", format!("history-{i}"), 1_010 + i * 2));
+            }
+            events.push((event("a", "Stop"), 100_000));
+            engine.on_ingest(
+                &IngestOutput {
+                    events,
+                    ..Default::default()
+                },
+                &mut |_| repo.clone(),
+                100_000,
+            );
+            assert!(engine.poll(104_001, &ctx).is_empty());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while engine.outstanding_builds() > 0 {
+                assert!(engine.poll(104_001, &ctx).is_empty());
+                assert!(Instant::now() < deadline, "first build should finish");
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(engine.turn_states.values().any(|s| s.bash_scope.is_some()));
+            engine.on_ingest(
+                &IngestOutput {
+                    events: vec![(event("b", "UserPromptSubmit"), 104_002)],
+                    ..Default::default()
+                },
+                &mut |_| repo.clone(),
+                104_002,
+            );
+            evidence::RANGE_VISITS.with(|count| count.set(0));
+            for i in 0..400 {
+                let at = 104_010 + i * 2;
+                engine.on_ingest(
+                    &IngestOutput {
+                        events: command("b", format!("disjoint-{i}"), at).into(),
+                        ..Default::default()
+                    },
+                    &mut |_| repo.clone(),
+                    at + 1,
+                );
+                assert!(engine.poll(at + 1, &ctx).is_empty());
+                assert_eq!(engine.outstanding_builds(), 0);
+            }
+            visits.push(evidence::RANGE_VISITS.with(std::cell::Cell::get));
+        }
+        eprintln!(
+            "range comparisons for 400 disjoint polls after 1, 1,000, and 5,000 commands: {visits:?}"
+        );
+        assert!(visits.iter().all(|&visits| (400..=800).contains(&visits)));
+    }
+
+    #[test]
     fn followup_late_native_completion_updates_pending_turn_metadata() {
         use rocky_proto::hook::CursorShellEvent;
 
@@ -1790,10 +1884,11 @@ mod tests {
             engine.on_ingest(&out, &mut |_| repo.clone(), 1_250).len(),
             1
         );
-        let pending = engine.pending_builds.values().next().unwrap();
-        assert_eq!(pending.turn.repo.root.as_deref(), Some(cwd));
-        assert_eq!(pending.turn.cwd.as_deref(), Some(cwd));
-        assert_eq!(pending.turn.windows[0].post_ms, None);
+        let id = *engine.pending_builds.keys().next().unwrap();
+        let turn = engine.turn(id).unwrap();
+        assert_eq!(turn.repo.root.as_deref(), Some(cwd));
+        assert_eq!(turn.cwd.as_deref(), Some(cwd));
+        assert_eq!(turn.windows[0].post_ms, None);
     }
 
     #[test]
@@ -2147,7 +2242,7 @@ mod tests {
             generation: 0,
             prompt: Arc::new(Mutex::new(None)),
             had_prompt: false,
-            turn_id: (agent, turn.started_ms),
+            turn_id: turn.tracking_id,
             turn,
             card_id: "codex-card".into(),
             rev: 1,
@@ -2314,8 +2409,10 @@ mod tests {
             generation: 0,
             prompt: Arc::new(Mutex::new(None)),
             had_prompt: false,
-            turn_id: (agent.clone(), 1_000),
+            turn_id: 0,
             turn: Turn {
+                tracking_id: 0,
+                card_id: String::new(),
                 agent,
                 turn_id: None,
                 agent_type: "claude".to_string(),
