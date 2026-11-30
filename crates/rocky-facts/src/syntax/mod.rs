@@ -1,5 +1,5 @@
 mod ecma;
-mod rust;
+pub(super) mod rust;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -419,7 +419,7 @@ pub(crate) fn parse_count() -> usize {
     PARSE_COUNT.with(|count| count.get())
 }
 
-fn parse_tree(lang: Lang, src: &str) -> Option<tree_sitter::Tree> {
+pub(super) fn parse_tree(lang: Lang, src: &str) -> Option<tree_sitter::Tree> {
     let ts_lang = language_for(lang)?;
     let mut parser = Parser::new();
     parser.set_language(&ts_lang).ok()?;
