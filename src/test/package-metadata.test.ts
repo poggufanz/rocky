@@ -581,30 +581,25 @@ test("canonical release truth rejects drift in every release marker", async () =
     [],
     "README release markers and headings inside HTML comments must not satisfy truth",
   );
-  const changelogHeadingRemoved = snapshot.changelog.replace(/^## 2\.0\.0[^\r\n]*\r?\n/im, "");
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({
-      ...snapshot,
-      changelog: `${changelogHeadingRemoved}\n\`\`\`markdown\n## ${PACKAGE_VERSION} — fake\nFenced fake section.\n\`\`\`\n`,
-    }),
-    [],
-    "a fenced fake CHANGELOG release heading must not satisfy release truth",
-  );
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({
-      ...snapshot,
-      changelog: `${changelogHeadingRemoved}\n    ## ${PACKAGE_VERSION} — fake\n    Indented fake section.\n`,
-    }),
-    [],
-    "an indented fake CHANGELOG release heading must not satisfy release truth",
-  );
-  const htmlFakeChangelog = `${changelogHeadingRemoved}\n<pre>\n## ${PACKAGE_VERSION} — fake\nFake release section.\n</pre>\n`;
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({ ...snapshot, changelog: htmlFakeChangelog }),
-    [],
-    "CHANGELOG release headings inside raw HTML preformatted content must not satisfy truth",
-  );
-  const htmlCommentFakeChangelog = `${changelogHeadingRemoved}\n<!-- ## ${PACKAGE_VERSION} — fake\nFake release section. -->\n`;
+  const currentHeading = `## ${PACKAGE_VERSION}`;
+  const releaseHeading = snapshot.changelog.split(/\r?\n/).find((line) => line.startsWith(`${currentHeading} `));
+  assert.ok(releaseHeading, "the fixture must contain the current release heading");
+  const candidate = `${currentHeading} — test release`;
+  const validateHeading = (heading: string) => releaseCheck.validateReleaseTruth({
+    ...snapshot,
+    changelog: snapshot.changelog.replace(releaseHeading, heading),
+  });
+  assert.deepEqual(validateHeading(candidate), [], "a visible heading in the current release position must pass");
+  for (const [label, hiddenHeading] of [
+    ["fenced code", `\`\`\`markdown\n${candidate}\n\`\`\``],
+    ["indented code", `    ${candidate}`],
+    ["preformatted HTML", `<pre>\n${candidate}\n</pre>`],
+    ["multiline HTML tag", `<pre\n>\n${candidate}\n</pre>`],
+    ["HTML comment", `<!--\n${candidate}\n-->`],
+    ["unclosed HTML comment", `<!--\n${candidate}`],
+  ]) {
+    assert.deepEqual(validateHeading(hiddenHeading), ["CHANGELOG release status is stale"], label);
+  }
   for (const [tag, closing] of [
     ["details hidden", "details"],
     ["div hidden", "div"],
@@ -720,25 +715,6 @@ test("canonical release truth rejects drift in every release marker", async () =
     "raw HTML inside indented Markdown must remain ignored",
   );
   assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({ ...snapshot, changelog: htmlCommentFakeChangelog }),
-    [],
-    "CHANGELOG release headings inside HTML comments must not satisfy truth",
-  );
-  const multilineHtmlFakeChangelog = `${changelogHeadingRemoved}\n<pre\n>\n## 0.6.0 — fake\nFake release section.\n</pre>\n`;
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({ ...snapshot, changelog: multilineHtmlFakeChangelog }),
-    [],
-    "CHANGELOG release headings inside a multiline raw HTML pre block must not satisfy truth",
-  );
-  assert.notDeepEqual(
-    releaseCheck.validateReleaseTruth({
-      ...snapshot,
-      changelog: `${changelogHeadingRemoved}\n<!--\n## 0.6.0 — fake\nFake release section.\n`,
-    }),
-    [],
-    "an open-ended CHANGELOG comment must fail closed",
-  );
-  assert.notDeepEqual(
     releaseCheck.validateReleaseTruth({ ...snapshot, readme: `${snapshot.readme}\n\u0000\n` }),
     [],
     "a source sentinel collision must fail closed",
@@ -764,13 +740,13 @@ test("canonical release truth rejects drift in every release marker", async () =
     assert.notDeepEqual(releaseCheck.validateReleaseTruth(mutated), [], `${label} drift must fail`);
   }
   const changedRealVersion = snapshot.packageInfoSource.replace(
-    'export const PACKAGE_VERSION = "2.0.0";',
+    `export const PACKAGE_VERSION = "${PACKAGE_VERSION}";`,
     'export const PACKAGE_VERSION = "9.9.9";',
   );
   assert.notDeepEqual(
     releaseCheck.validateReleaseTruth({
       ...snapshot,
-      packageInfoSource: `// export const PACKAGE_VERSION = "2.0.0";\n${changedRealVersion}`,
+      packageInfoSource: `// export const PACKAGE_VERSION = "${PACKAGE_VERSION}";\n${changedRealVersion}`,
     }),
     [],
     "commented PACKAGE_VERSION exports must not spoof executable package-info assignments",
@@ -778,7 +754,7 @@ test("canonical release truth rejects drift in every release marker", async () =
   assert.notDeepEqual(
     releaseCheck.validateReleaseTruth({
       ...snapshot,
-      packageInfoSource: `${snapshot.packageInfoSource}\nexport const PACKAGE_VERSION = "2.0.0";\n`,
+      packageInfoSource: `${snapshot.packageInfoSource}\nexport const PACKAGE_VERSION = "${PACKAGE_VERSION}";\n`,
     }),
     [],
     "duplicate PACKAGE_VERSION exports must fail closed",
@@ -808,14 +784,14 @@ test("canonical release truth rejects drift in every release marker", async () =
     [],
     "historical unreleased wording outside current section must remain allowed",
   );
-  const currentSectionStart = snapshot.changelog.indexOf("## 2.0.0");
-  const nextSectionStart = snapshot.changelog.indexOf("\n## 1.1.0", currentSectionStart);
+  const currentSectionStart = snapshot.changelog.indexOf(currentHeading);
+  const nextSectionStart = snapshot.changelog.indexOf("\n## ", currentSectionStart);
   assert.ok(currentSectionStart >= 0 && nextSectionStart > currentSectionStart, "canonical changelog sections must exist");
   const currentSection = snapshot.changelog.slice(currentSectionStart, nextSectionStart);
   const mid = Math.floor(currentSection.length / 2);
   const lateUnreleasedStatus = snapshot.changelog.replace(
     currentSection,
-    `${currentSection.slice(0, mid)}\nThis v2.0.0 release is unreleased.\n${currentSection.slice(mid)}`,
+    `${currentSection.slice(0, mid)}\nThis v${PACKAGE_VERSION} release is unreleased.\n${currentSection.slice(mid)}`,
   );
   assert.notDeepEqual(
     releaseCheck.validateReleaseTruth({ ...snapshot, changelog: lateUnreleasedStatus }),
@@ -872,11 +848,11 @@ test("canonical release truth rejects drift in every release marker", async () =
     ["lock runtime transitive dependencies", { ...snapshot, lock: { ...snapshot.lock, packages: { ...lock, "node_modules/jsonc-parser": { version: "3.3.1", dependencies: { extra: "1.0.0" } } } } }],
     ["lock nested runtime package", { ...snapshot, lock: { ...snapshot.lock, packages: { ...lock, "node_modules/runtime": { version: "1.0.0", dev: false } } } }],
     ["lock nested malformed package", { ...snapshot, lock: { ...snapshot.lock, packages: { ...lock, "node_modules/runtime": null } } }],
-    ["package-info", { ...snapshot, packageInfoSource: snapshot.packageInfoSource.replace('PACKAGE_VERSION = "2.0.0"', 'PACKAGE_VERSION = "9.9.9"') }],
-    ["README", { ...snapshot, readme: snapshot.readme.replace("@poggufanz/rocky-cli@2.0.0", "@poggufanz/rocky-cli@9.9.9") }],
+    ["package-info", { ...snapshot, packageInfoSource: changedRealVersion }],
+    ["README", { ...snapshot, readme: snapshot.readme.replace(`${PACKAGE_NAME}@${PACKAGE_VERSION}`, `${PACKAGE_NAME}@9.9.9`) }],
     ["README appended wrong current marker", { ...snapshot, readme: `${snapshot.readme}\nCurrent release: \`@wrong/rocky@9.9.9\`.\n` }],
     ["README duplicate current marker", { ...snapshot, readme: `${snapshot.readme}\n${canonicalCurrentMarker}. Duplicate marker.\n` }],
-    ["CHANGELOG", { ...snapshot, changelog: snapshot.changelog.replace("## 2.0.0", "## 9.9.9") }],
+    ["CHANGELOG", { ...snapshot, changelog: snapshot.changelog.replace(currentHeading, "## 9.9.9") }],
     ["CHANGELOG duplicate expected section", { ...snapshot, changelog: duplicateChangelogHeading }],
     ["README publication claim", { ...snapshot, readme: `${snapshot.readme}\nThe npm package was published to npm.\n` }],
     ["README bare publication claim", { ...snapshot, readme: `${snapshot.readme}\nThe package published to npm.\n` }],
@@ -887,10 +863,10 @@ test("canonical release truth rejects drift in every release marker", async () =
     ["README npm publish succeeded claim", { ...snapshot, readme: `${snapshot.readme}\nnpm publish succeeded.\n` }],
     ["README package available on npm claim", { ...snapshot, readme: `${snapshot.readme}\nThe package is available on npm.\n` }],
     ["CHANGELOG publication claim", { ...snapshot, changelog: `${snapshot.changelog}\nThe v0.5.1 package was published to npm.\n` }],
-    ["help", { ...snapshot, helpStdout: snapshot.helpStdout.replace("@poggufanz/rocky-cli@2.0.0", "@poggufanz/rocky-cli@9.9.9") }],
+    ["help", { ...snapshot, helpStdout: snapshot.helpStdout.replace(`${PACKAGE_NAME}@${PACKAGE_VERSION}`, `${PACKAGE_NAME}@9.9.9`) }],
     ["help wrong stream", { ...snapshot, helpStdout: "", helpStderr: snapshot.helpStdout }],
     ["help conflicting version", { ...snapshot, helpStdout: `${snapshot.helpStdout}\nversion: @poggufanz/rocky-cli@9.9.9\n` }],
-    ["help conflicting package", { ...snapshot, helpStdout: snapshot.helpStdout.replace("version: @poggufanz/rocky-cli@2.0.0", "version: @wrong/rocky@2.0.0") }],
+    ["help conflicting package", { ...snapshot, helpStdout: snapshot.helpStdout.replace(`version: ${PACKAGE_NAME}@${PACKAGE_VERSION}`, `version: @wrong/rocky@${PACKAGE_VERSION}`) }],
     ["version output", { ...snapshot, versionStdout: "9.9.9\n", versionOutput: "9.9.9\n" }],
     ["version wrong stream", { ...snapshot, versionStdout: "", versionStderr: snapshot.versionStdout }],
     ["version extra output", { ...snapshot, versionStdout: `${snapshot.versionStdout}0.6.0\n`, versionOutput: `${snapshot.versionStdout}0.6.0\n` }],

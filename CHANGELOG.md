@@ -4,6 +4,10 @@ Notable changes per release. Dates are the release date.
 
 ## Unreleased
 
+- `rocky wrap [--harness <name>] -- <cmd> [args...]` launches any CLI agent with its terminal streams and exit status preserved. It gives the child a Rocky session ID for `rocky run` attribution and sends best-effort session start and stop events when the Desk hook binary is available. Tool activity and rationale require a supported capture integration or explicit reporting.
+- Managed JSON hooks broaden Desk capture to Gemini CLI, Cursor, Copilot CLI, and Antigravity. Copilot CLI and VS Code Local share repository-hook handling. Gemini CLI 0.49.0 has a live hook fixture captured with offline model replay. The other new JSON hook adapters rely on fixture-based tests and available read-only probes.
+- Managed OpenCode plugins support both loader APIs, and Pi and oh-my-pi use managed extensions. The integrations have automated coverage. Live host capture remains unverified. Pi MCP registration requires `pi-mcp-adapter`. New Desk setup targets that await verification require explicit enablement in Desk Settings.
+
 - Rocky Desk captures Codex activity through managed `hooks.json` hooks. After setup, open `/hooks` in Codex to review and trust them.
 
 Desk change card detail adds an **Earlier attempts** section: after the card opens, the daemon runs `rocky attempts --card <id> --json` in the background (2 s limit) and shows up to five rows with date, outcome, and observed files, ending with `Rocky records order, not cause.` The detail never waits for it; a slow or failed lookup leaves the section hidden. Results are cached per card revision. The new message bumps the desk pipe protocol to 6 (older desks see a version mismatch, so the desk and daemon must be updated together).
@@ -114,7 +118,7 @@ The experimental desk shows subagents under their main agent and opens a timelin
 
 The experimental desk and its daemon run on Linux: a per-user Unix socket with lock files beside it, autostart at login through an XDG autostart file, and desktop notifications on the session bus. CI builds and tests the Rust workspace on Linux. The desk's Settings view has a Quit row, so the desk can be closed on a desktop that shows no tray icon.
 
-- `rocky setup --auto <action> --json`: a prompt-free setup path for the desktop app. It writes only under a recorded consent, never runs a harness executable, never creates a config directory, and removes everything it wrote with `remove`.
+- The desktop app runs `rocky setup --auto <action> --json` without prompts. With recorded consent, setup can create Copilot's `hooks/` directory or Antigravity's `~/.gemini/config/`. Installing a managed plugin or extension can create missing profile directories, including Pi's full `~/.pi/agent/extensions/` tree. The `remove` action cleans up Rocky-owned entries.
 - Claude Code MCP registration under `CLAUDE_CONFIG_DIR` now writes `.claude.json`, the file Claude Code reads there.
 - An empty `ROCKY_HOME` is treated as unset.
 - Repo capture consent can record a decline, and a Git worktree follows its main repository's decision.
