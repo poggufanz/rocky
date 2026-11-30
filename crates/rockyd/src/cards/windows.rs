@@ -678,8 +678,9 @@ impl Tracker {
                                     && pending.clone().any(|(_, w)| !w.tool_use_id.is_empty())
                                 {
                                     // Leave keyed windows for Cursor's keyed completion to close.
-                                    fill_metadata(turn, ev, repo);
-                                    self.tool_update = Some((turn_id, None));
+                                    if fill_metadata(turn, ev, repo) {
+                                        self.tool_update = Some((turn_id, None));
+                                    }
                                     signals.extend(command_done_signal(turn, recv_ms));
                                     return signals;
                                 }
@@ -1036,16 +1037,20 @@ fn within_revision_window(turn: &Turn, recv_ms: u64) -> bool {
         .is_some_and(|ended| recv_ms.saturating_sub(ended) < REVISION_WINDOW_MS)
 }
 
-fn fill_metadata(turn: &mut Turn, ev: &HookEvent, repo: &RepoInfo) {
-    if turn.turn_id.is_none() {
+fn fill_metadata(turn: &mut Turn, ev: &HookEvent, repo: &RepoInfo) -> bool {
+    let bind_turn = turn.turn_id.is_none() && ev.turn_id.is_some();
+    let bind_cwd = turn.cwd.is_none() && ev.cwd.is_some();
+    let bind_repo = turn.repo.root.is_none() && repo.root.is_some();
+    if bind_turn {
         turn.turn_id = ev.turn_id.clone();
     }
-    if turn.cwd.is_none() && ev.cwd.is_some() {
+    if bind_cwd {
         turn.cwd = ev.cwd.clone();
     }
-    if turn.repo.root.is_none() && repo.root.is_some() {
+    if bind_repo {
         turn.repo = repo.clone();
     }
+    bind_turn || bind_cwd || bind_repo
 }
 
 fn resolve_patch_target(window: &mut ToolWindow, cwd: Option<&str>, turn_cwd: Option<&str>) {

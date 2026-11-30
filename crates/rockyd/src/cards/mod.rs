@@ -602,10 +602,17 @@ impl Engine {
                 self.tracker.on_event(ev, *recv_ms, &repo)
             };
             if let Some((turn, idx)) = self.tracker.take_tool_update() {
-                touched_turns
-                    .entry((turn.agent.clone(), turn.started_ms))
-                    .or_default()
-                    .extend(idx);
+                let tid = (turn.agent.clone(), turn.started_ms);
+                // A native completion can supply missing metadata without closing a keyed window.
+                if idx.is_none() {
+                    if let Some(pending) = self.pending_builds.get_mut(&tid) {
+                        pending.turn.clone_from(turn);
+                    }
+                    if let Some(state) = self.turn_states.get_mut(&tid) {
+                        state.latest_turn.clone_from(turn);
+                    }
+                }
+                touched_turns.entry(tid).or_default().extend(idx);
             }
             if ev.hook_event_name == "SubagentStart" {
                 self.record_parent_for_subagent(&key);
@@ -1753,6 +1760,40 @@ mod tests {
         }
         eprintln!("Evidence window visits for 0, 1,000, and 5,000 completed edits: {visits:?}");
         assert_eq!(visits, [2, 2, 2]);
+    }
+
+    #[test]
+    fn followup_late_native_completion_updates_pending_turn_metadata() {
+        use rocky_proto::hook::CursorShellEvent;
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_str().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut pre = test_hook_event("PreToolUse", "s", None);
+        pre.tool_name = Some("Bash".into());
+        pre.tool_use_id = Some("keyed".into());
+        let mut native = test_hook_event("PostToolUse", "s", Some(cwd));
+        native.tool_name = pre.tool_name.clone();
+        native.cursor_shell_event = Some(CursorShellEvent::AfterShellExecution);
+        let out = IngestOutput {
+            events: vec![
+                (test_hook_event("UserPromptSubmit", "s", None), 1_000),
+                (pre, 1_100),
+                (test_hook_event("Stop", "s", None), 1_200),
+                (native, 1_250),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.on_ingest(&out, &mut |_| repo.clone(), 1_250).len(),
+            1
+        );
+        let pending = engine.pending_builds.values().next().unwrap();
+        assert_eq!(pending.turn.repo.root.as_deref(), Some(cwd));
+        assert_eq!(pending.turn.cwd.as_deref(), Some(cwd));
+        assert_eq!(pending.turn.windows[0].post_ms, None);
     }
 
     #[test]

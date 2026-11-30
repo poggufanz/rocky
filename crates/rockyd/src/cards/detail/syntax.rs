@@ -100,7 +100,6 @@ pub(super) fn annotated_rows(
                         let mut note = notes.next().unwrap();
                         if start + note.token_span.0 >= range.start
                             && start + note.token_span.1 <= range.end
-                            && !seen.contains(&note.concept)
                         {
                             note.token_span = (
                                 start + note.token_span.0 - range.start,
@@ -114,9 +113,13 @@ pub(super) fn annotated_rows(
                     }
                 }
             }
-            for (row, notes) in notes_by_row {
+            for (row, mut notes) in notes_by_row {
                 if seen.len() == NOTES_PER_HUNK {
                     break;
+                }
+                notes.retain(|note| !seen.contains(&note.concept));
+                if notes.is_empty() {
+                    continue;
                 }
                 let text = display_text(diff.new_slice(row).unwrap_or_default());
                 let mut chunks = Vec::new();
@@ -127,9 +130,7 @@ pub(super) fn annotated_rows(
                     MAX_SINGLE_LINE_BYTES - WIRE_HEADROOM,
                 );
                 attach_notes(&mut chunks, text, notes, &mut seen);
-                if chunks.iter().any(|chunk| !chunk.syntax_notes.is_empty()) {
-                    annotated.insert(row, chunks);
-                }
+                annotated.insert(row, chunks);
             }
         }
     }
