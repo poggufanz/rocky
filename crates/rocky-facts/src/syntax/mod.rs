@@ -217,6 +217,17 @@ fn mix_token(text: &str, seed: u64) -> u64 {
     (h ^ (h >> 31)) | 1
 }
 
+#[cfg(test)]
+thread_local! {
+    // Index builds, indexed token bytes, and indexed range queries.
+    static TOKEN_INDEX_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_token_index_work() -> [usize; 3] {
+    TOKEN_INDEX_WORK.with(|work| work.replace([0; 3]))
+}
+
 /// Single-pass token index enabling bounded text and exact slice hashes without re-walking subtrees.
 pub(crate) struct TokenIndex<'a> {
     starts: Vec<usize>,
@@ -252,6 +263,15 @@ impl<'a> TokenIndex<'a> {
                 prefix_h1.push(prev1.wrapping_mul(HASH_BASE_1).wrapping_add(t1));
                 prefix_h2.push(prev2.wrapping_mul(HASH_BASE_2).wrapping_add(t2));
             }
+        });
+        #[cfg(test)]
+        TOKEN_INDEX_WORK.with(|work| {
+            let [builds, bytes, queries] = work.get();
+            work.set([
+                builds + 1,
+                bytes + texts.iter().map(|text| text.len()).sum::<usize>(),
+                queries,
+            ]);
         });
         Self {
             starts,
@@ -310,6 +330,11 @@ impl<'a> TokenIndex<'a> {
     }
 
     pub(crate) fn node_hash(&self, node: Node<'_>) -> u128 {
+        #[cfg(test)]
+        TOKEN_INDEX_WORK.with(|work| {
+            let [builds, bytes, queries] = work.get();
+            work.set([builds, bytes, queries + 1]);
+        });
         let (lo, hi) = self.token_range(node);
         self.slice_hash(lo, hi)
     }

@@ -1022,6 +1022,163 @@ mod tests {
     }
 
     #[test]
+    fn syntax_review_round3_shared_suffix_reserves_the_retained_expression() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        let before = "const value = getValue()?.bar;\n";
+        for (after, new_chain) in [
+            (
+                "const value = cond ? getValue()?.bar : other()?.bar;",
+                "other()?.bar",
+            ),
+            (
+                "const value = cond ? other()?.bar : getValue()?.bar;",
+                "other()?.bar",
+            ),
+            (
+                "const value = cond ? getValue()?.bar : getValue()?.bar;",
+                "getValue()?.bar",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, &format!("{after}\n"));
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(after, OptionalChaining, "?.")]
+            );
+            let row = rows
+                .iter()
+                .find(|row| !row.syntax_notes.is_empty())
+                .unwrap();
+            let expected = after.find(new_chain).unwrap() + new_chain.find("?.").unwrap();
+            assert_eq!(
+                row.syntax_notes[0].span,
+                [expected as u32, expected as u32 + 2],
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_round3_optional_callee_pairs_across_layouts() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        for (before, after, changed) in [
+            (
+                "api.emit(value)\n",
+                "api?.emit(\n  value\n)\n",
+                "api?.emit(",
+            ),
+            (
+                "api.emit(\n  value\n)\n",
+                "api?.emit(value)\n",
+                "api?.emit(value)",
+            ),
+            (
+                "api.nested.emit(value)\n",
+                "api?.nested.emit(\n  value\n)\n",
+                "api?.nested.emit(",
+            ),
+            (
+                "api['emit'](value)\n",
+                "api?.['emit'](\n  value\n)\n",
+                "api?.['emit'](",
+            ),
+            (
+                "api.getEmitter().emit(value)\n",
+                "api?.getEmitter().emit(\n  value\n)\n",
+                "api?.getEmitter().emit(",
+            ),
+            (
+                "api.emit(value?.leaf)\n",
+                "api?.emit(\n  value?.leaf\n)\n",
+                "api?.emit(",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(changed, OptionalChaining, "?.")]
+            );
+            let row = rows
+                .iter()
+                .find(|row| !row.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, [3, 5]);
+        }
+
+        for (before, after) in [
+            ("api?.emit(\n  value\n)\n", "api.emit(value)\n"),
+            ("api.emit(value)\n", "other?.emit(\n  value\n)\n"),
+            ("api['emit'](value)\n", "api?.emit(\n  value\n)\n"),
+            (
+                "api.emit(first);\napi.emit(second);\n",
+                "api?.emit(\n  first\n);\napi?.emit(\n  second\n);\n",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert!(
+                syntax_review_notes(&rows).is_empty(),
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_round3_computed_key_layout_preserves_its_owner() {
+        use rocky_facts::SyntaxConceptId::{OptionalChaining, OptionalProperty};
+        let before = "const v = { [key]: a?.b };\n";
+        for after in [
+            "const v = { [ key ]: a?.b };\n",
+            "const v = { [ /* layout */ key ]: a?.b };\n",
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert!(syntax_review_notes(&rows).is_empty(), "{after}");
+        }
+        for (before, after) in [
+            (before, "const v = { [other]: a?.b };"),
+            (before, "const v = { \"[key]\": a?.b };"),
+            (
+                "const v = { ['a b']: a?.b };\n",
+                "const v = { ['ab']: a?.b };",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, &format!("{after}\n"));
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(after, OptionalChaining, "?.")]
+            );
+            let row = rows
+                .iter()
+                .find(|row| !row.syntax_notes.is_empty())
+                .unwrap();
+            let pos = after.find("?.").unwrap() as u32;
+            assert_eq!(row.syntax_notes[0].span, [pos, pos + 2]);
+        }
+
+        let rows = syntax_review_lines(
+            "class C { [key]: string; }\n",
+            "class C { [ key ]?: string; }\n",
+        );
+        assert_eq!(
+            syntax_review_notes(&rows),
+            [("class C { [ key ]?: string; }", OptionalProperty, "?")]
+        );
+        let row = rows
+            .iter()
+            .find(|row| !row.syntax_notes.is_empty())
+            .unwrap();
+        let [start, end] = row.syntax_notes[0].symbol.unwrap();
+        assert_eq!(&row.text[start as usize..end as usize], "[ key ]");
+
+        let rows = syntax_review_lines(
+            "class C { [key]?: string; }\n",
+            "class C { #key?: string; }\n",
+        );
+        assert_eq!(
+            syntax_review_notes(&rows),
+            [("class C { #key?: string; }", OptionalProperty, "?")]
+        );
+    }
+
+    #[test]
     fn syntax_review_round2_call_split_and_join_keep_existing_tokens_quiet() {
         let single = "emit(value?.bar)\n";
         let split = "emit(\n    value?.bar\n)\n";

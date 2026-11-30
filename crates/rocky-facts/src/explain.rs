@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -24,13 +25,20 @@ pub struct SyntaxNote {
     pub best_practice: &'static str,
 }
 
+/// A diff occurrence whose optional symbol borrows the snapshot.
+pub struct SyntaxOccurrence<'a> {
+    pub concept: SyntaxConceptId,
+    pub token_span: (usize, usize),
+    pub symbol: Option<&'a str>,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SyntaxIdentity {
     Text(Rc<str>),
-    ComputedKey(Rc<str>),
+    ComputedKey(u128),
     PrivateKey(Rc<str>),
     ObjectProperty(u64),
-    TokenHash(u128),
+    CallTarget(u64),
 }
 
 #[derive(Clone)]
@@ -146,7 +154,10 @@ impl<'a> DiffSyntax<'a> {
                 return None;
             }
             if let Some(name) = member_name(node) {
-                let key = member_identity(self.lang, name.kind(), node_text(name, self.source));
+                let key =
+                    member_identity(self.lang, name, self.source.get(name.byte_range())?, || {
+                        self.tokens.node_hash(name)
+                    });
                 let kind = if node.kind() == "pair" {
                     "property"
                 } else {
@@ -159,7 +170,7 @@ impl<'a> DiffSyntax<'a> {
                     node.parent().filter(|p| p.kind() == "expression_statement")
                 && let Some(callee) = node.child_by_field_name("function")
             {
-                let key = SyntaxIdentity::TokenHash(self.tokens.node_hash(callee));
+                let key = call_target_identity(callee, &self.tokens);
                 return Some((DiffAnchorKey("call", key), statement.end_byte()));
             }
             let binding = match node.kind() {
@@ -208,7 +219,7 @@ impl<'a> DiffSyntax<'a> {
         &self,
         after: Range<usize>,
         before: Option<(&Self, Range<usize>)>,
-    ) -> Vec<SyntaxNote> {
+    ) -> Vec<SyntaxOccurrence<'a>> {
         let Some(new_text) = self.source.get(after.clone()) else {
             return Vec::new();
         };
@@ -219,7 +230,14 @@ impl<'a> DiffSyntax<'a> {
             };
             remove_unchanged(old_text, new_text, old.region_candidates(range), &mut added);
         }
-        added.into_iter().map(Candidate::note).collect()
+        added
+            .into_iter()
+            .map(|candidate| SyntaxOccurrence {
+                concept: candidate.concept,
+                token_span: candidate.span,
+                symbol: candidate.symbol,
+            })
+            .collect()
     }
 
     fn region_candidates(&self, range: Range<usize>) -> Vec<Candidate<'a>> {
@@ -254,31 +272,37 @@ fn remove_unchanged<'a>(
         .zip(new.as_bytes()[prefix..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
-    // Match unchanged edges first so a duplicate in inserted text gets the note.
     let mut previous: HashMap<_, _> = before.iter().map(|c| ((c.span, c.key()), c)).collect();
-    after.retain(|c| {
-        let (start, end) = c.span;
-        let span = if end <= prefix {
-            (start, end)
-        } else if start >= new.len() - suffix {
-            (
-                old.len() - (new.len() - start),
-                old.len() - (new.len() - end),
-            )
-        } else {
-            return true;
-        };
-        let key = (span, c.key());
-        if previous
-            .get(&key)
-            .is_some_and(|candidate| candidate.owner == c.owner)
-        {
-            previous.remove(&key);
-            false
-        } else {
-            true
-        }
-    });
+    let match_edges = |after: &mut Vec<Candidate<'a>>,
+                       previous: &mut HashMap<_, &Candidate<'a>>,
+                       require_same_expression: bool| {
+        after.retain(|c| {
+            let (start, end) = c.span;
+            let span = if end <= prefix {
+                (start, end)
+            } else if start >= new.len() - suffix {
+                (
+                    old.len() - (new.len() - start),
+                    old.len() - (new.len() - end),
+                )
+            } else {
+                return true;
+            };
+            let key = (span, c.key());
+            if previous.get(&key).is_some_and(|candidate| {
+                candidate.owner == c.owner
+                    && (!require_same_expression || candidate.expression == c.expression)
+            }) {
+                previous.remove(&key);
+                false
+            } else {
+                true
+            }
+        });
+    };
+
+    // Byte edges disambiguate repeated identical expressions. Conflicting expressions must wait.
+    match_edges(after, &mut previous, true);
 
     // Keep intact expressions that moved away from the shared byte edges.
     let reflow = old.contains('\n') || new.contains('\n');
@@ -309,6 +333,8 @@ fn remove_unchanged<'a>(
             false
         });
     }
+
+    match_edges(after, &mut previous, false);
 
     // Keep the existing type-member fallback while confining object values to their own keys.
     let mut by_owner = HashMap::new();
@@ -389,12 +415,45 @@ fn member_name(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-fn member_identity(lang: Lang, kind: &str, source: &str) -> SyntaxIdentity {
+fn member_identity(
+    lang: Lang,
+    name: Node<'_>,
+    source: &str,
+    computed_hash: impl FnOnce() -> u128,
+) -> SyntaxIdentity {
     if lang == Lang::Rust {
         SyntaxIdentity::Text(Rc::from(source))
+    } else if name.kind() == "computed_property_name" {
+        SyntaxIdentity::ComputedKey(computed_hash())
     } else {
-        ecma_property_identity(kind, source)
+        ecma_property_identity(name.kind(), source)
     }
+}
+
+fn call_target_identity(mut callee: Node<'_>, tokens: &TokenIndex<'_>) -> SyntaxIdentity {
+    let mut hash = DefaultHasher::new();
+    // Optional access uses the same receiver and selector as the corresponding ordinary access.
+    loop {
+        let (receiver_field, selector_field) = match callee.kind() {
+            "member_expression" => ("object", "property"),
+            "subscript_expression" => ("object", "index"),
+            "call_expression" => ("function", "arguments"),
+            _ => break,
+        };
+        let (Some(receiver), Some(selector)) = (
+            callee.child_by_field_name(receiver_field),
+            callee.child_by_field_name(selector_field),
+        ) else {
+            break;
+        };
+        let type_arguments = callee
+            .child_by_field_name("type_arguments")
+            .map(|arguments| tokens.node_hash(arguments));
+        (callee.kind(), tokens.node_hash(selector), type_arguments).hash(&mut hash);
+        callee = receiver;
+    }
+    tokens.node_hash(callee).hash(&mut hash);
+    SyntaxIdentity::CallTarget(hash.finish())
 }
 
 fn object_property_owner(parent: Option<&SyntaxIdentity>, key: &SyntaxIdentity) -> SyntaxIdentity {
@@ -406,7 +465,6 @@ fn object_property_owner(parent: Option<&SyntaxIdentity>, key: &SyntaxIdentity) 
 
 fn ecma_property_identity(kind: &str, source: &str) -> SyntaxIdentity {
     match kind {
-        "computed_property_name" => SyntaxIdentity::ComputedKey(Rc::from(source)),
         "private_property_identifier" => SyntaxIdentity::PrivateKey(Rc::from(source)),
         _ => SyntaxIdentity::Text(Rc::from(ecma_property_name(kind, source).as_ref())),
     }
@@ -516,10 +574,11 @@ fn classify_ecma(
                     .parent()
                     .is_some_and(|body| body.kind() == "class_body")
                 && method.child_by_field_name("name").is_some_and(|name| {
-                    matches!(
-                        ecma_property_identity(name.kind(), node_text(name, src)),
-                        SyntaxIdentity::Text(name) if name.as_ref() == "constructor"
-                    )
+                    name.kind() != "computed_property_name"
+                        && matches!(
+                            ecma_property_identity(name.kind(), node_text(name, src)),
+                            SyntaxIdentity::Text(name) if name.as_ref() == "constructor"
+                        )
                 })
                 && token(method, "static").is_none()
             {
@@ -853,6 +912,7 @@ fn collect_nodes<'a>(
     let mut last_end = 0;
     let mut unterminated = None;
     let recovering = root.has_error() && prefix == 0;
+    let computed_tokens = OnceCell::new();
     while let Some((node, owner)) = stack.pop() {
         if node.is_missing() {
             continue;
@@ -890,7 +950,12 @@ fn collect_nodes<'a>(
             let owner = member_name(node)
                 .and_then(|name| {
                     let text = original_text(name.byte_range())?;
-                    let key = member_identity(lang, name.kind(), text);
+                    let key = member_identity(lang, name, text, || {
+                        let index = tokens.unwrap_or_else(|| {
+                            computed_tokens.get_or_init(|| TokenIndex::new(root, src))
+                        });
+                        index.node_hash(name)
+                    });
                     Some(if node.kind() == "pair" {
                         object_property_owner(owner.as_ref(), &key)
                     } else {
@@ -1110,6 +1175,44 @@ mod tests {
             })
             .collect();
         assert_eq!(observed, expected, "{lang:?}: {old:?} -> {new}");
+    }
+
+    #[test]
+    fn round3_nested_computed_keys_use_bounded_token_index_work() {
+        use crate::syntax::take_token_index_work;
+
+        const DEPTH: usize = 96;
+        const KEY_BYTES: usize = 4096;
+        let key = "x".repeat(KEY_BYTES);
+        let before = format!(
+            "const data = {{ {}[{key}]: leaf?.value, {} }};",
+            "[{ ".repeat(DEPTH),
+            "}]: leaf?.value, ".repeat(DEPTH),
+        );
+        let after = format!(
+            "const data = {{ {}[ /* deepest */ {key} ]: leaf?.value, {} }};",
+            "[ /* layout */ { ".repeat(DEPTH),
+            "} ]: leaf?.value, ".repeat(DEPTH),
+        );
+
+        take_token_index_work();
+        let old = DiffSyntax::new(Typescript, &before).unwrap();
+        let new = DiffSyntax::new(Typescript, &after).unwrap();
+        assert_eq!(old.candidates.len(), DEPTH + 1);
+        assert_eq!(new.candidates.len(), DEPTH + 1);
+        assert!(
+            new.explain_region(0..after.len(), Some((&old, 0..before.len())))
+                .is_empty()
+        );
+
+        let [builds, indexed_bytes, queries] = take_token_index_work();
+        assert_eq!(builds, 2);
+        assert!(indexed_bytes <= before.len() + after.len());
+        assert!(queries <= 6 * (DEPTH + 1));
+        assert!(2 * (DEPTH + 1) * KEY_BYTES > 30 * indexed_bytes);
+        eprintln!(
+            "nested computed key work: {builds} indexes, {indexed_bytes} token bytes, {queries} range queries"
+        );
     }
 
     #[test]

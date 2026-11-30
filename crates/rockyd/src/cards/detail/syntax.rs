@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use rocky_facts::{DiffAnchorKey, DiffSyntax, SyntaxConceptId, SyntaxNote, lang_for_path};
+use rocky_facts::{DiffAnchorKey, DiffSyntax, SyntaxConceptId, SyntaxOccurrence, lang_for_path};
 use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 use similar::{DiffTag, TextDiff};
 
@@ -215,7 +215,7 @@ fn text_anchor(line: &str) -> Option<&str> {
 fn attach_notes(
     chunks: &mut [DiffLine],
     text: &str,
-    notes: Vec<SyntaxNote>,
+    notes: Vec<SyntaxOccurrence<'_>>,
     seen: &mut HashSet<SyntaxConceptId>,
 ) {
     let mut notes = notes.into_iter().peekable();
@@ -236,7 +236,7 @@ fn attach_notes(
             if let Some(span) = project(start, stop)
                 && seen.insert(note.concept)
             {
-                let symbol = note.symbol.as_deref().and_then(|symbol| {
+                let symbol = note.symbol.and_then(|symbol| {
                     let prefix = text[..start].trim_end();
                     let preceding = prefix.strip_suffix(symbol)?;
                     project(preceding.len(), prefix.len())
