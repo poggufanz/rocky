@@ -2967,6 +2967,177 @@ fn command_capture(engine: &mut Engine, fx: &Fixture, started_ms: u64, at_ms: u6
     }]);
 }
 
+fn publish_edit_turn(
+    engine: &mut Engine,
+    fx: &Fixture,
+    turn: Option<&str>,
+    name: &str,
+    start: u64,
+    now: u64,
+    identify_at_open: bool,
+) -> Card {
+    let rel = format!("src/{name}.ts");
+    let path = fx.file_abs(&rel);
+    let mut prompt = command_turn_event(fx, "s", "UserPromptSubmit");
+    let mut stop = command_turn_event(fx, "s", "Stop");
+    let mut pre = edit_pre_event("s", &fx.repo_canon, &fx.transcript_path, name, &path);
+    let mut post = edit_post_event("s", &fx.repo_canon, &fx.transcript_path, name, &path);
+    if identify_at_open {
+        prompt.turn_id = turn.map(str::to_owned);
+    }
+    for ev in [&mut pre, &mut post, &mut stop] {
+        ev.turn_id = turn.map(str::to_owned);
+    }
+    let sha = fx.put_object(1, &format!("export const {name} = true;\n"));
+    fx.append_version(&rel, start + 420, &sha, None, true);
+    ingest_command_events(
+        engine,
+        fx,
+        vec![
+            (prompt, start),
+            (pre, start + 100),
+            (post, start + 400),
+            (stop, start + 460),
+        ],
+        now,
+    );
+    command_capture(engine, fx, start + 410, start + 450);
+    let card = poll_until_cards(engine, now, &fx.ctx(true), 1).remove(0);
+    assert_eq!(card.blocks.len(), 1);
+    assert_eq!(card.blocks[0].path, rel);
+    assert!(card.blocks[0].recorded);
+    assert_eq!(card.flow[0].seqs, [1]);
+    card
+}
+
+#[test]
+fn round2_equal_start_turns_remain_distinct_after_expiry_and_restart() {
+    use rockyd::cards::storage::CardStore;
+
+    let mut retained_ids = None;
+    for mode in ["retained", "expired", "restart"] {
+        let fx = Fixture::new("s");
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let mut store = CardStore::new(fx.home.clone());
+        let first = publish_edit_turn(
+            &mut engine,
+            &fx,
+            Some("turn-first"),
+            "first",
+            1_000,
+            1_500,
+            true,
+        );
+        store.append(&first).unwrap();
+        let now = match mode {
+            "expired" => {
+                assert!(engine.poll(61_460, &fx.ctx(true)).is_empty());
+                62_000
+            }
+            "restart" => {
+                engine = Engine::new(fx.home.clone(), 1);
+                1_501
+            }
+            _ => 1_501,
+        };
+        let second = publish_edit_turn(
+            &mut engine,
+            &fx,
+            Some("turn-second"),
+            "second",
+            1_000,
+            now,
+            true,
+        );
+        store.append(&second).unwrap();
+        let mut reopened = CardStore::new(fx.home.clone());
+        let looked_up_first = reopened.get(&first.card_id).unwrap();
+        let looked_up_second = reopened.get(&second.card_id).unwrap();
+        eprintln!(
+            "{mode}: {} -> {}, {} -> {}",
+            first.card_id,
+            looked_up_first.blocks[0].path,
+            second.card_id,
+            looked_up_second.blocks[0].path,
+        );
+        assert_eq!(looked_up_first, first, "{mode}: first card must survive");
+        assert_eq!(looked_up_second, second, "{mode}: second card must survive");
+        assert_ne!(first.card_id, second.card_id, "{mode}");
+        let ids = [first.card_id, second.card_id];
+        if let Some(retained) = &retained_ids {
+            assert_eq!(
+                &ids, retained,
+                "{mode}: identity must be independent of retention"
+            );
+        } else {
+            retained_ids = Some(ids);
+        }
+    }
+}
+
+#[test]
+fn round2_keyed_replay_keeps_its_id_and_leaves_legacy_card_addressable() {
+    use rockyd::cards::storage::CardStore;
+
+    let fx = Fixture::new("s");
+    let mut store = CardStore::new(fx.home.clone());
+    let legacy = publish_edit_turn(
+        &mut Engine::new(fx.home.clone(), 1),
+        &fx,
+        None,
+        "legacy",
+        1_000,
+        1_500,
+        false,
+    );
+    assert_eq!(legacy.card_id, card_id("s", "", 1_000));
+    store.append(&legacy).unwrap();
+    let mut engine = Engine::new(fx.home.clone(), 1);
+    let keyed = publish_edit_turn(
+        &mut engine,
+        &fx,
+        Some("stable-turn"),
+        "keyed",
+        1_000,
+        1_500,
+        true,
+    );
+    store.append(&keyed).unwrap();
+    let mut read = command_turn_event(&fx, "s", "PreToolUse");
+    read.tool_name = Some("Read".into());
+    read.tool_use_id = Some("late-read".into());
+    read.target_path = Some(fx.file_abs("src/history.ts"));
+    read.turn_id = Some("stable-turn".into());
+    ingest_command_events(&mut engine, &fx, vec![(read, 1_450)], 1_510);
+    let revised = poll_until_cards(&mut engine, 1_510, &fx.ctx(true), 1).remove(0);
+    assert_eq!(revised.card_id, keyed.card_id);
+    assert_eq!(revised.rev, 2);
+    assert_eq!(revised.reads, ["src/history.ts"]);
+    store.append(&revised).unwrap();
+
+    // A reconnect can start observing at a different time and first learn the ID from a tool.
+    let replay = publish_edit_turn(
+        &mut Engine::new(fx.home.clone(), 1),
+        &fx,
+        Some("stable-turn"),
+        "keyed",
+        5_000,
+        5_500,
+        false,
+    );
+    eprintln!(
+        "legacy={} keyed={} replay={}",
+        legacy.card_id, keyed.card_id, replay.card_id
+    );
+    assert_eq!(replay.card_id, keyed.card_id);
+    assert_ne!(keyed.card_id, legacy.card_id);
+    store.append(&replay).unwrap();
+    let mut reopened = CardStore::new(fx.home.clone());
+    assert_eq!(reopened.get(&legacy.card_id).unwrap(), legacy);
+    assert_eq!(reopened.get(&keyed.card_id).unwrap(), revised);
+    assert_eq!(reopened.page(None, None, 20).0.len(), 2);
+}
+
 #[test]
 fn round1_late_read_of_pending_turn_has_bounded_ingest_allocations() {
     let mut allocations = Vec::new();
@@ -3027,6 +3198,7 @@ fn round1_same_millisecond_turns_keep_distinct_attribution_and_revisions() {
         &mut engine,
         &fx,
         vec![
+            (event("first", "UserPromptSubmit"), 1_000),
             (read("first", "read-v"), 1_000),
             (event("second", "UserPromptSubmit"), 1_000),
         ],
@@ -3066,7 +3238,7 @@ fn round1_same_millisecond_turns_keep_distinct_attribution_and_revisions() {
         assert!(card.flow.iter().any(|step| step.seqs == [1]));
         store.append(card).unwrap();
     }
-    assert_eq!(cards[0].card_id, card_id("s", "", 1_000));
+    assert_ne!(cards[0].card_id, card_id("s", "", 1_000));
     assert_ne!(cards[0].card_id, cards[1].card_id);
     assert_eq!(cards[0].reads, ["src/read-u.ts", "src/read-v.ts"]);
     assert_eq!(cards[1].reads, ["src/read-w.ts"]);
@@ -3560,6 +3732,97 @@ fn round1_missing_store_preserves_revision_and_recovers_without_a_receipt() {
             move || fs::rename(saved, path).unwrap()
         });
     }
+}
+
+#[test]
+fn round2_missing_log_after_truncation_recovers_on_poll() {
+    use rockyd::cards::storage::CardStore;
+
+    let fx = Fixture::new("a");
+    let ctx = fx.ctx(true);
+    let mut engine = Engine::new(fx.home.clone(), 1);
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![
+            (command_turn_event(&fx, "a", "UserPromptSubmit"), 1_000),
+            (
+                bash_pre_event(
+                    "a",
+                    &fx.repo_canon,
+                    &fx.transcript_path,
+                    "cmd",
+                    "git status",
+                ),
+                1_100,
+            ),
+            (
+                bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "cmd"),
+                1_400,
+            ),
+            (command_turn_event(&fx, "a", "Stop"), 1_450),
+        ],
+        1_450,
+    );
+    record_command_version(&fx, 1_500);
+    command_capture(&mut engine, &fx, 1_490, 1_650);
+    let first = poll_until_cards(&mut engine, 1_700, &ctx, 1).remove(0);
+    assert_eq!(first.rev, 1);
+    assert_eq!(first.flow[0].seqs, [1]);
+    let mut store = CardStore::new(fx.home.clone());
+    store.append(&first).unwrap();
+
+    let log = fx.store_dir.join("events.jsonl");
+    fs::write(&log, "").unwrap();
+    command_capture(&mut engine, &fx, 1_480, 1_640);
+    let retracted = poll_until_cards(&mut engine, 1_800, &ctx, 1).remove(0);
+    assert_eq!(retracted.rev, 2);
+    assert!(retracted.blocks.is_empty());
+    assert!(retracted.flow[0].seqs.is_empty());
+    store.append(&retracted).unwrap();
+
+    record_command_version(&fx, 1_510);
+    let absent = log.with_extension("held");
+    fs::rename(&log, &absent).unwrap();
+    command_capture(&mut engine, &fx, 1_470, 1_630);
+    for now in [1_900, 2_900] {
+        assert!(engine.poll(now, &ctx).is_empty());
+        assert_eq!(store.get(&first.card_id).unwrap(), retracted);
+        eprintln!(
+            "published revision {} -> retracted revision {}; missing log at {now}: {} jobs",
+            first.rev,
+            retracted.rev,
+            engine.outstanding_builds()
+        );
+        assert_eq!(
+            engine.outstanding_builds(),
+            1,
+            "missing observed log must retry"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.outstanding_builds() > 0 {
+            assert!(engine.poll(now, &ctx).is_empty());
+            assert!(Instant::now() < deadline, "failed worker should return");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.poll(now + 999, &ctx).is_empty());
+        assert_eq!(engine.outstanding_builds(), 0);
+    }
+    fs::rename(absent, log).unwrap();
+    let recovered = poll_until_cards(&mut engine, 3_900, &ctx, 1).remove(0);
+    assert_eq!(recovered.card_id, first.card_id);
+    assert_eq!(recovered.rev, 3);
+    assert_eq!(recovered.blocks, first.blocks);
+    assert_eq!(recovered.flow[0].seqs, [1]);
+    store.append(&recovered).unwrap();
+    assert_eq!(
+        CardStore::new(fx.home.clone()).get(&first.card_id).unwrap(),
+        recovered
+    );
+    eprintln!(
+        "restored same log, polling recovered revision {} {:?}",
+        recovered.rev, recovered.flow[0].seqs
+    );
 }
 
 fn assert_store_read_recovery<F: FnOnce()>(expires: bool, hold_log: impl FnOnce(&Path) -> F) {

@@ -751,7 +751,7 @@ One JSON object per line:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `v` | integer | Schema version (`1`). |
-| `card_id` | string | First 32 lowercase hex chars of `SHA-256(session_id \|\| \0 \|\| agent_id \|\| \0 \|\| started_ms)`. |
+| `card_id` | string | Opaque identifier assigned to the turn. See card identity below. |
 | `rev` | integer | Revision counter within `card_id`. |
 | `repo_id` | string | Repository id, or `"_none"` outside Git. |
 | `root` | string | Workspace or worktree root path (`""` outside Git). |
@@ -774,6 +774,29 @@ One JSON object per line:
 | `outside_count` | integer | Observed repo edits during the turn not attributed to agent tools. |
 | `coverage` | `Coverage` | Capture and attribution completeness summary. |
 | `sequence` | `Sequence` \| omitted | Optional matched pattern summary detected from `flow` (`#[serde(default, skip_serializing_if = "Option::is_none")]`). |
+
+#### Card identity
+
+New card IDs use the first 32 lowercase hex characters of SHA-256. The daemon
+assigns the ID when it first reserves the card for a build or a subagent’s
+parent link. Revisions keep that ID.
+
+- If a nonempty harness turn ID is known at assignment, the preimage is
+  `frame(session_id) || frame(agent_id) || frame(turn_id) || "\0rocky-card-harness-turn"`.
+  Each `frame` is an unsigned 64-bit big-endian UTF-8 byte length followed by the
+  UTF-8 bytes. The suffix is one NUL byte followed by the ASCII text. The clock
+  and tracker state do not enter this formula, so a replay with the same keys
+  can start at a different timestamp and still use the same ID.
+- Otherwise the timestamp-based preimage remains
+  `UTF8(session_id) || "\0" || UTF8(agent_id) || "\0" || decimal(started_ms)`,
+  with the timestamp encoded as ASCII decimal. A harness ID learned after
+  assignment does not change an existing ID. Timestamp-based identities
+  require distinct start timestamps to distinguish turns within a session and agent.
+
+Readers use the stored IDs verbatim, including IDs written by older daemons.
+Clients use the ID supplied by the daemon for lookup and parent links. Older
+rows have no harness turn ID field, so replay with an available harness key can
+create a keyed card alongside its historical row without changing that row’s ID.
 
 #### `Block`
 

@@ -611,6 +611,11 @@ impl Engine {
                     .iter()
                     .position(|p| p.session_id == ev.session_id && p.recv_ms == *recv_ms)
                 && let Some(prompt) = prompts.remove(pos)
+                && ev.turn_id.as_ref().is_none_or(|id| {
+                    self.tracker
+                        .open_turn(&key)
+                        .is_some_and(|turn| turn.turn_id.as_ref() == Some(id))
+                })
             {
                 self.tracker.on_prompt(prompt);
             }
@@ -836,7 +841,7 @@ impl Engine {
 
         for tid in ready_ids {
             self.pending_builds.remove(&tid);
-            if let Some(turn) = self.turn(tid).cloned() {
+            if let Some(turn) = self.snapshot_turn(tid) {
                 self.dispatch_turn(&tid, turn, ctx, &owned, min_retained_started);
             }
         }
@@ -851,7 +856,7 @@ impl Engine {
             .collect();
 
         for tid in dirty_ids {
-            if let Some(turn) = self.turn(tid).cloned() {
+            if let Some(turn) = self.snapshot_turn(tid) {
                 self.dispatch_turn(&tid, turn, ctx, &owned, min_retained_started);
             }
         }
@@ -980,8 +985,12 @@ impl Engine {
             session_id: sub_key.session_id.clone(),
             agent_id: String::new(),
         };
-        if let Some(main_turn) = self.tracker.parent_turn_for(&main_key, sub_turn.started_ms) {
-            self.parent_card_ids.insert(tid, main_turn.card_id.clone());
+        if let Some(parent) = self.tracker.parent_turn_for(&main_key, sub_turn.started_ms) {
+            let parent_id = parent.tracking_id;
+            if let Some(parent) = self.tracker.turn_by_id_mut(parent_id) {
+                self.parent_card_ids
+                    .insert(tid, parent.assign_card_id().to_owned());
+            }
         }
     }
 
@@ -1064,16 +1073,19 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    fn turn(&self, id: TurnId) -> Option<&Turn> {
-        self.tracker
-            .turn_by_id(id)
-            .or_else(|| self.expired_turns.get(&id))
+    fn snapshot_turn(&mut self, id: TurnId) -> Option<Turn> {
+        let turn = self
+            .tracker
+            .turn_by_id_mut(id)
+            .or_else(|| self.expired_turns.get_mut(&id))?;
+        turn.assign_card_id();
+        Some(turn.clone())
     }
 
     fn dispatch_turn(
         &mut self,
         tid: &TurnId,
-        turn: Turn,
+        mut turn: Turn,
         ctx: &EngineCtx,
         owned: &BTreeSet<String>,
         retain_versions_from_ms: u64,
@@ -1209,10 +1221,9 @@ impl Engine {
         } else {
             self.parent_card_ids.get(tid).cloned()
         };
-        let cid = turn.card_id.clone();
+        let cid = turn.assign_card_id().to_owned();
         let gaps: Vec<(u64, u64)> = ctx.gaps.iter().map(|g| (g.from_ms, g.to_ms)).collect();
 
-        let mut turn = turn;
         let had_prompt = turn.prompt.is_some();
         let prompt: PromptSlot = Arc::new(Mutex::new(turn.prompt.take()));
         self.prompt_slots.retain(|w| w.strong_count() > 0);
@@ -1658,30 +1669,30 @@ fn empty_repo_info() -> RepoInfo {
     }
 }
 
-/// Computes the deterministic 32-hex-character identifier for a turn card.
+/// Computes the timestamp-based identifier for a turn without a harness ID.
 pub fn card_id(session_id: &str, agent_id: &str, started_ms: u64) -> String {
-    card_id_with_collision(session_id, agent_id, started_ms, None)
+    let mut hash = Sha256::new();
+    hash.update(session_id);
+    hash.update([0]);
+    hash.update(agent_id);
+    hash.update([0]);
+    hash.update(started_ms.to_string());
+    render_card_id(hash)
 }
 
-fn card_id_with_collision(
-    session_id: &str,
-    agent_id: &str,
-    started_ms: u64,
-    collision: Option<(&str, &str)>,
-) -> String {
-    let mut buf = Vec::with_capacity(session_id.len() + agent_id.len() + 24);
-    buf.extend_from_slice(session_id.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(agent_id.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(started_ms.to_string().as_bytes());
-    if let Some((previous_id, harness_turn_id)) = collision {
-        buf.push(0);
-        buf.extend_from_slice(previous_id.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(harness_turn_id.as_bytes());
+fn harness_card_id(session_id: &str, agent_id: &str, turn_id: &str) -> String {
+    let mut hash = Sha256::new();
+    for field in [session_id, agent_id, turn_id] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
     }
-    let digest = Sha256::digest(&buf);
+    // Timestamp-based preimages end in an ASCII digit.
+    hash.update(b"\0rocky-card-harness-turn");
+    render_card_id(hash)
+}
+
+fn render_card_id(hash: Sha256) -> String {
+    let digest = hash.finalize();
     let mut hex = String::with_capacity(32);
     for byte in &digest[..16] {
         use std::fmt::Write;
@@ -1707,6 +1718,22 @@ mod tests {
         assert_eq!(card_id("s", "a", 123), "085fd43e5e4c84caf8d98e99af9d6ff2");
         assert_eq!(card_id("sa", "", 123), "a4a2a32beaaf4d9e15c7f0c649393eb4");
         assert_eq!(card_id("s", "a1", 23), "bcb390a344d2e7e6b1f5bf2650a1dd60");
+    }
+
+    #[test]
+    fn round2_harness_card_id_matches_framed_utf8_vectors() {
+        assert_eq!(
+            harness_card_id("s", "", "stable-turn"),
+            "572174df28a94749f9bfcc13b320550a"
+        );
+        assert_eq!(
+            harness_card_id("s", "sub", "turn-λ"),
+            "a1a43714557305bf20faf5ffb57efb7d"
+        );
+        assert_ne!(
+            harness_card_id("s\0a", "b", "t"),
+            harness_card_id("s", "a\0b", "t")
+        );
     }
 
     fn test_hook_event(name: &str, session_id: &str, cwd: Option<&str>) -> HookEvent {
@@ -1885,7 +1912,7 @@ mod tests {
             1
         );
         let id = *engine.pending_builds.keys().next().unwrap();
-        let turn = engine.turn(id).unwrap();
+        let turn = engine.tracker.turn_by_id(id).unwrap();
         assert_eq!(turn.repo.root.as_deref(), Some(cwd));
         assert_eq!(turn.cwd.as_deref(), Some(cwd));
         assert_eq!(turn.windows[0].post_ms, None);
@@ -2412,7 +2439,7 @@ mod tests {
             turn_id: 0,
             turn: Turn {
                 tracking_id: 0,
-                card_id: String::new(),
+                card_id: None,
                 agent,
                 turn_id: None,
                 agent_type: "claude".to_string(),

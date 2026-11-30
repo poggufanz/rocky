@@ -90,7 +90,7 @@ pub enum TurnEnd {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Turn {
     pub(super) tracking_id: TurnId,
-    pub(super) card_id: String,
+    pub(super) card_id: Option<String>,
     pub agent: AgentKey,
     pub turn_id: Option<String>,
     pub agent_type: String,
@@ -105,6 +105,20 @@ pub struct Turn {
     /// Redacted Stop text available for a shared card quote.
     pub last_assistant_message: Option<String>,
     pub windows: Vec<ToolWindow>,
+}
+
+impl Turn {
+    pub(super) fn assign_card_id(&mut self) -> &str {
+        self.card_id.get_or_insert_with(|| {
+            let session = &self.agent.session_id;
+            let agent = &self.agent.agent_id;
+            if let Some(turn) = self.turn_id.as_deref().filter(|id| !id.is_empty()) {
+                super::harness_card_id(session, agent, turn)
+            } else {
+                super::card_id(session, agent, self.started_ms)
+            }
+        })
+    }
 }
 
 /// Signals emitted by [`Tracker::on_event`] for capture flushing and card builds.
@@ -282,6 +296,10 @@ impl Tracker {
         self.turns.get(&id)
     }
 
+    pub(super) fn turn_by_id_mut(&mut self, id: TurnId) -> Option<&mut Turn> {
+        self.turns.get_mut(&id)
+    }
+
     pub(super) fn reconcilable_cursor_window(&self, id: TurnId) -> Option<usize> {
         let turn = self.turn_by_id(id)?;
         let completion = self.cursor_shell_completions.get(&turn.agent)?;
@@ -342,12 +360,17 @@ impl Tracker {
         {
             return;
         }
-        // A delayed tool start before the previous Stop still belongs to that turn.
-        if self.closed_turn_for(&key, recv_ms).is_some_and(|id| {
-            self.turns[&id]
-                .ended_ms
-                .is_some_and(|ended| recv_ms <= ended)
-        }) {
+        let delayed = if ev.turn_id.is_some() {
+            self.turn_for_event(&key, recv_ms, ev, false).is_some()
+        } else {
+            // A delayed unkeyed start before the previous Stop belongs to that turn.
+            self.closed_turn_for(&key, recv_ms).is_some_and(|id| {
+                self.turns[&id]
+                    .ended_ms
+                    .is_some_and(|ended| recv_ms <= ended)
+            })
+        };
+        if delayed {
             return;
         }
         self.insert_primary_turn(key, recv_ms, ev, repo);
@@ -384,7 +407,10 @@ impl Tracker {
 
         match ev.hook_event_name.as_str() {
             "UserPromptSubmit" => {
-                if !key.agent_id.is_empty() {
+                if !key.agent_id.is_empty()
+                    || (ev.turn_id.is_some()
+                        && self.turn_for_event(&key, recv_ms, ev, false).is_some())
+                {
                     return signals;
                 }
                 if self.close_open_if_not_newer(&key, recv_ms, &mut signals) {
@@ -427,7 +453,10 @@ impl Tracker {
                 }
             }
             "SubagentStart" => {
-                if key.agent_id.is_empty() {
+                if key.agent_id.is_empty()
+                    || (ev.turn_id.is_some()
+                        && self.turn_for_event(&key, recv_ms, ev, false).is_some())
+                {
                     return signals;
                 }
                 if self.close_open_if_not_newer(&key, recv_ms, &mut signals) {
@@ -437,7 +466,7 @@ impl Tracker {
                     };
                     self.insert_open_turn(Turn {
                         tracking_id: 0,
-                        card_id: String::new(),
+                        card_id: None,
                         agent: key,
                         turn_id: ev.turn_id.clone(),
                         agent_type: ev.agent_type.clone().unwrap_or_default(),
@@ -881,18 +910,6 @@ impl Tracker {
         self.next_turn_id += 1;
         let key = turn.agent.clone();
         turn.tracking_id = turn_id;
-        let collision = self.closed_turn_at(&key, turn.started_ms).map(|prior| {
-            (
-                prior.card_id.as_str(),
-                turn.turn_id.as_deref().unwrap_or_default(),
-            )
-        });
-        turn.card_id = super::card_id_with_collision(
-            &key.session_id,
-            &key.agent_id,
-            turn.started_ms,
-            collision,
-        );
         self.turns.insert(turn_id, turn);
         self.open_by_agent.insert(key.clone(), turn_id);
         self.open_by_session
@@ -911,7 +928,7 @@ impl Tracker {
     ) {
         self.insert_open_turn(Turn {
             tracking_id: 0,
-            card_id: String::new(),
+            card_id: None,
             agent: key,
             turn_id: ev.turn_id.clone(),
             agent_type: ev.agent_type.clone().unwrap_or_default(),
