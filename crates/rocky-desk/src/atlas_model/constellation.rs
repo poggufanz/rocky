@@ -4,7 +4,7 @@ use super::sky::{
     LIVE_RADIUS, RowKind, StarKind, band_agents, is_live_status, magnitude, row_of, spawn_ms,
     split_turns, turn_kinds, turn_title,
 };
-use super::{ProjectId, StepRef, project_id};
+use super::{ProjectId, StepRef, command_edit_counts, project_id};
 use crate::cards_model::CardsModel;
 use crate::i18n::UiLang;
 use crate::now_model::short_path;
@@ -22,6 +22,7 @@ pub struct CStar {
     pub row: RowKind,
     pub radius: f32,
     pub kind: StarKind,
+    pub edited_files: usize,
     pub label: String,
     /// Odd steps put their label above the line, even steps below.
     pub above: bool,
@@ -112,6 +113,7 @@ fn build_star(
     kind: StarKind,
     row: RowKind,
     labels: (Option<&str>, Option<&str>),
+    edited_files: usize,
 ) -> CStar {
     let live = matches!(kind, StarKind::Running | StarKind::Waiting);
     CStar {
@@ -127,6 +129,7 @@ fn build_star(
             magnitude(entry.dur_ms)
         },
         kind,
+        edited_files,
         label: step_label(entry, labels.0, labels.1),
         above: n % 2 == 1,
     }
@@ -142,6 +145,7 @@ fn in_turn(ms: u64, start: u64, end: Option<u64>) -> bool {
 
 fn sub_lanes(
     model: &Model,
+    cards: &CardsModel,
     parent: &AgentStatus,
     turn: (u64, Option<u64>),
     parent_steps: &[&TimelineEntry],
@@ -172,6 +176,7 @@ fn sub_lanes(
         let reaches_latest = end.is_none_or(|e| !entries.iter().any(|x| is_step(x) && x.ms >= e));
         let live = is_live_status(child.status) && reaches_latest;
         let kinds = turn_kinds(&steps, live.then_some(child.status));
+        let edits = command_edit_counts(child, cards, entries);
         let row = RowKind::Sub(lanes.len());
         lanes.push(CSub {
             key: child.key.clone(),
@@ -184,7 +189,17 @@ fn sub_lanes(
                 .iter()
                 .zip(&kinds)
                 .enumerate()
-                .map(|(j, (e, k))| build_star(j + 1, e, &child.key, *k, row, (root, home)))
+                .map(|(j, (e, k))| {
+                    build_star(
+                        j + 1,
+                        e,
+                        &child.key,
+                        *k,
+                        row,
+                        (root, home),
+                        edits.get(&e.ms).copied().unwrap_or(0),
+                    )
+                })
                 .collect(),
         });
     }
@@ -217,13 +232,15 @@ pub(crate) fn constellation_for_turn(
     lang: UiLang,
 ) -> Option<ConstellationView> {
     let agent = model.agents().get(&target.0)?;
-    let slices = split_turns(model.timeline(&agent.key)?);
+    let entries = model.timeline(&agent.key)?;
+    let slices = split_turns(entries);
     let idx = slices.iter().position(|s| s.start_ms == target.1)?;
     let slice = &slices[idx];
     let next_start = slices.get(idx + 1).map(|s| s.start_ms);
     let is_live = is_live_status(agent.status) && idx + 1 == slices.len();
     let kinds = turn_kinds(&slice.steps, is_live.then_some(agent.status));
     let root = agent.repo.root.as_deref();
+    let edits = command_edit_counts(agent, cards, entries);
     let stars: Vec<CStar> = slice
         .steps
         .iter()
@@ -237,6 +254,7 @@ pub(crate) fn constellation_for_turn(
                 *k,
                 row_of(e.tool_name.as_deref()),
                 (root, home),
+                edits.get(&e.ms).copied().unwrap_or(0),
             )
         })
         .collect();
@@ -253,6 +271,7 @@ pub(crate) fn constellation_for_turn(
         subs: if agent.key.agent_id.is_empty() {
             sub_lanes(
                 model,
+                cards,
                 agent,
                 (slice.start_ms, next_start),
                 &slice.steps,

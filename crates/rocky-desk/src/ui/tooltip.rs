@@ -77,6 +77,18 @@ pub fn tooltip_view(
     cx.new(|_| CardTooltip { theme, lines }).into()
 }
 
+pub(crate) fn command_edit_tooltip(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    n: usize,
+    target: Stateful<Div>,
+) -> Stateful<Div> {
+    target.when(n > 0, |target| {
+        let text = TooltipLine::text(card_text(lang, &CardMsg::CommandEditedFiles { n }));
+        target.tooltip(move |window, cx| tooltip_view(theme, vec![text.clone()], window, cx))
+    })
+}
+
 pub(crate) fn back_button<T: 'static>(
     theme: &ThemePalette,
     id: &'static str,

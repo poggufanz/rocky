@@ -7,14 +7,13 @@ use crate::card_detail_model::{
     BlockView, CodeLine, DetailModel, DetailState, DetailView, QuoteDisplay, QuoteGroup,
     RelatedRow, Step,
 };
-use crate::cards_model::TooltipLine;
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{
-    DiffLineTone, card_container, card_header, chip_badge, code_block_container, diff_code_line,
-    mono_font, path_symbol_text, seq_badge, tooltip_view, via_cmd_badge,
+    DiffLineTone, card_container, card_header, chip_badge, code_block_container,
+    command_edit_tooltip, diff_code_line, mono_font, path_symbol_text, seq_badge, via_cmd_badge,
 };
 
 /// Renders the full detail screen for an opened change card.
@@ -563,21 +562,13 @@ fn timeline_step_row(
         .font_family(mono_font())
         .whitespace_nowrap();
     if step.edited_files > 0 {
-        let text = TooltipLine::text(card_text(
-            lang,
-            &CardMsg::CommandEditedFiles {
-                n: step.edited_files,
-            },
-        ));
-        meta = meta.child(
-            chip_badge(theme, "cmd".into(), false)
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(theme.accent))
-                .py_0()
-                .id(SharedString::from(format!("timeline-cmd:{card_id}:{idx}")))
-                .tooltip(move |window, cx| tooltip_view(theme, vec![text.clone()], window, cx)),
-        );
+        let badge = chip_badge(theme, "cmd".into(), false)
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(theme.accent))
+            .py_0()
+            .id(SharedString::from(format!("timeline-cmd:{card_id}:{idx}")));
+        meta = meta.child(command_edit_tooltip(theme, lang, step.edited_files, badge));
     }
     if let Some(exit) = &step.exit {
         meta = meta.child(div().text_color(rgb(theme.diff_del_fg)).child(exit.clone()));

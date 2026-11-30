@@ -20,7 +20,7 @@ use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
 use crate::ui::harness::{HarnessKind, session_badge_with_theme};
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::mono_font;
+use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 
 pub const BAND_LABEL_W: f32 = 64.0;
 /// Floor for very narrow windows; the plot otherwise fills the card.
@@ -48,7 +48,7 @@ const WINDOWS: [(SkyWindow, &str); 3] = [
 /// The Sky chart card for `chart`; `avail_w` is the card's inner width. `repo` names the project in the subtitle.
 #[allow(clippy::too_many_arguments)]
 pub fn sky_card<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     chart: &SkyChart,
     repo: &str,
@@ -184,7 +184,7 @@ fn plot_surface(height: f32) -> Div {
 }
 
 fn plot_row<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     chart: &SkyChart,
     selected: Option<&StepRef>,
@@ -341,7 +341,7 @@ fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> D
 }
 
 fn plot_body<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     chart: &SkyChart,
     selected: Option<&StepRef>,
@@ -370,7 +370,15 @@ fn plot_body<T: 'static>(
         for (i, star) in band.stars.iter().enumerate() {
             let at = (axis.x(star), row_y(top, star.row));
             let on_it = selected == Some(&star.step);
-            layer = layer.child(star_button(theme, (band_idx, i), star, at, on_it, cx, on));
+            layer = layer.child(star_button(
+                (theme, lang),
+                (band_idx, i),
+                star,
+                at,
+                on_it,
+                cx,
+                on,
+            ));
         }
     }
     plot_surface(height).child(layer)
@@ -530,14 +538,20 @@ fn band_captions(
 /// The clickable box of a star, centered on the star's position `(x, y)`.
 fn star_hit_box(theme: &ThemePalette, star: &Star, (x, y): (f32, f32), selected: bool) -> Div {
     let side = hit_side(star.radius);
-    hit_box(theme, star.kind, star.radius, selected)
-        .absolute()
-        .left(px(x - side / 2.0))
-        .top(px(y - side / 2.0))
+    hit_box(
+        theme,
+        star.kind,
+        star.radius,
+        selected,
+        star.edited_files > 0,
+    )
+    .absolute()
+    .left(px(x - side / 2.0))
+    .top(px(y - side / 2.0))
 }
 
 fn star_button<T: 'static>(
-    theme: &ThemePalette,
+    (theme, lang): (&'static ThemePalette, UiLang),
     (band_idx, star_idx): (usize, usize),
     star: &Star,
     at: (f32, f32),
@@ -546,7 +560,7 @@ fn star_button<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Stateful<Div> {
     let step = star.step.clone();
-    star_hit_box(theme, star, at, selected)
+    let button = star_hit_box(theme, star, at, selected)
         .id(SharedString::from(format!(
             "atlas-star-{band_idx}-{star_idx}"
         )))
@@ -554,7 +568,8 @@ fn star_button<T: 'static>(
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectStep(step.clone()), window, cx);
-        }))
+        }));
+    command_edit_tooltip(theme, lang, star.edited_files, button)
 }
 
 fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
@@ -631,6 +646,7 @@ mod tests {
             row: RowKind::Edit,
             radius,
             kind: StarKind::Plain,
+            edited_files: 0,
             label: None,
         }
     }

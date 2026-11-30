@@ -18,6 +18,7 @@ use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::{failures_chip, status_pill};
 use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::command_edit_tooltip;
 use crate::view::{age_secs, short8};
 
 /// Narrowest the constellation plot gets, so a short turn still has room.
@@ -226,7 +227,7 @@ fn empty_line(theme: &ThemePalette, lang: UiLang) -> Div {
 /// The Constellation card for `view`, or a one-line empty card when no agent
 /// has been recorded.
 pub fn constellation_card<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     view: Option<&ConstellationView>,
     selected: Option<&StepRef>,
@@ -411,7 +412,7 @@ fn plot_scroller() -> Stateful<Div> {
 }
 
 fn plot_column<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     view: &ConstellationView,
     selected: Option<&StepRef>,
@@ -475,7 +476,7 @@ fn row_names(theme: &ThemePalette, lang: UiLang, view: &ConstellationView) -> Ve
 }
 
 fn plot_body<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     view: &ConstellationView,
     selected: Option<&StepRef>,
@@ -502,12 +503,20 @@ fn plot_body<T: 'static>(
         .children(row_names(theme, lang, view));
     for star in &view.stars {
         let id = SharedString::from(format!("atlas-cstar-{}", star.n));
-        plot = add_star(theme, plot, (id, main_point(star)), star, selected, cx, on);
+        plot = add_star(
+            (theme, lang),
+            plot,
+            (id, main_point(star)),
+            star,
+            selected,
+            cx,
+            on,
+        );
     }
     for (i, sub) in view.subs.iter().enumerate() {
         for (j, (star, at)) in sub.stars.iter().zip(sub_points(sub, i)).enumerate() {
             let id = SharedString::from(format!("atlas-csub-{i}-{j}"));
-            plot = add_star(theme, plot, (id, at), star, selected, cx, on);
+            plot = add_star((theme, lang), plot, (id, at), star, selected, cx, on);
         }
     }
     plot
@@ -515,7 +524,7 @@ fn plot_body<T: 'static>(
 
 /// Adds one star's label and clickable mark to the plot.
 fn add_star<T: 'static>(
-    theme: &ThemePalette,
+    (theme, lang): (&'static ThemePalette, UiLang),
     plot: Div,
     (id, at): (SharedString, (f32, f32)),
     star: &CStar,
@@ -524,8 +533,15 @@ fn add_star<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     let on_it = selected == Some(&star.step);
-    plot.child(star_label(theme, star, at))
-        .child(star_button(theme, id, star, at, on_it, cx, on))
+    plot.child(star_label(theme, star, at)).child(star_button(
+        (theme, lang),
+        id,
+        star,
+        at,
+        on_it,
+        cx,
+        on,
+    ))
 }
 
 /// Number beside the star, target beyond it; one line, truncated.
@@ -558,7 +574,7 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
 }
 
 fn star_button<T: 'static>(
-    theme: &ThemePalette,
+    (theme, lang): (&'static ThemePalette, UiLang),
     id: SharedString,
     star: &CStar,
     (x, y): (f32, f32),
@@ -568,16 +584,23 @@ fn star_button<T: 'static>(
 ) -> Stateful<Div> {
     let step = star.step.clone();
     let side = hit_side(star.radius);
-    hit_box(theme, star.kind, star.radius, selected)
-        .absolute()
-        .left(px(x - side / 2.0))
-        .top(px(y - side / 2.0))
-        .id(id)
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, AtlasAction::SelectStep(step.clone()), window, cx);
-        }))
+    let button = hit_box(
+        theme,
+        star.kind,
+        star.radius,
+        selected,
+        star.edited_files > 0,
+    )
+    .absolute()
+    .left(px(x - side / 2.0))
+    .top(px(y - side / 2.0))
+    .id(id)
+    .cursor_pointer()
+    .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+    .on_click(cx.listener(move |this, _, window, cx| {
+        on(this, AtlasAction::SelectStep(step.clone()), window, cx);
+    }));
+    command_edit_tooltip(theme, lang, star.edited_files, button)
 }
 
 fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
@@ -631,6 +654,7 @@ mod tests {
             row: RowKind::Edit,
             radius: 3.7,
             kind,
+            edited_files: 0,
             label: format!("f{n}"),
             above: n % 2 == 1,
         }

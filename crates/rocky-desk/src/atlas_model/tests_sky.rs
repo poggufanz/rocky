@@ -1,9 +1,13 @@
+use super::constellation::constellation_for_turn;
 use super::sky::*;
 use super::test_support::model_with;
 use super::{ProjectId, SkyWindow};
 use crate::cards_model::CardsModel;
 use crate::i18n::UiLang;
-use rocky_proto::cards::{CARD_VERSION, Card, CardStatus, Coverage, CoverageState, Importance};
+use rocky_proto::cards::{
+    Block, BlockVia, CARD_VERSION, Card, CardStatus, Coverage, CoverageState, FlowKind, FlowStep,
+    Importance,
+};
 use rocky_proto::pipe::{
     AgentKey, AgentStatus, Outcome, PromptText, RepoInfo, Status, TimelineEntry, TimelineKind,
 };
@@ -327,6 +331,109 @@ fn card(id: &str, session: &str, started_ms: u64, prompt: &str) -> Card {
             reasons: Vec::new(),
         },
     }
+}
+
+#[test]
+fn timeline_charts_mark_only_the_command_with_recorded_edits() {
+    let start = NOW - 4_000;
+    let first = NOW - 3_000;
+    let second = NOW - 2_000;
+    let k = key("s1", "");
+    let title = "same command text";
+    let dot = |ms| TimelineEntry {
+        text: Some(title.into()),
+        dur_ms: Some(50),
+        ..tool(ms, "Bash", Outcome::Ok)
+    };
+    let step = |ms, seqs| FlowStep {
+        kind: FlowKind::Cmd,
+        text: title.into(),
+        ok: true,
+        dur_ms: 50,
+        seqs,
+        exit_code: None,
+        error: None,
+        start_ms: Some(ms),
+        end_ms: Some(ms + 50),
+        cwd: None,
+        tool_use_id: None,
+        desc: None,
+    };
+    let mut recorded = card("turn1", "s1", start, "");
+    recorded.ended_ms = Some(NOW - 1_000);
+    recorded.blocks = vec![Block {
+        seq: 1,
+        path: "src/a.rs".into(),
+        symbol: None,
+        labels: Vec::new(),
+        importance: Importance::None,
+        via: BlockVia::Bash,
+        tool_use_ids: Vec::new(),
+        bash: None,
+        before: None,
+        after: None,
+        recorded: true,
+        line: None,
+        added: None,
+        removed: None,
+        quote: None,
+    }];
+    recorded.flow = vec![step(first, vec![1]), step(second, vec![])];
+
+    let assert_charts = |entries, card, expected: &[usize]| {
+        let model = model_with(
+            vec![agent("s1", "", Status::Done, NOW - 1_000)],
+            vec![(k.clone(), entries)],
+            false,
+        );
+        let mut cards = CardsModel::new();
+        cards.on_push(card);
+        let sky = sky_chart_from(
+            &model,
+            &cards,
+            model.agents().get(&k),
+            SkyWindow::Min10,
+            NOW,
+            UiLang::En,
+        );
+        let constellation =
+            constellation_for_turn(&model, &cards, &(k.clone(), start), None, UiLang::En).unwrap();
+        assert_eq!(
+            sky.bands[0]
+                .stars
+                .iter()
+                .map(|s| s.edited_files)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            constellation
+                .stars
+                .iter()
+                .map(|s| s.edited_files)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    let entries = vec![turn_start(start), dot(first), dot(second)];
+    assert_charts(entries.clone(), recorded.clone(), &[1, 0]);
+
+    let mut ambiguous = entries.clone();
+    ambiguous.insert(2, dot(first));
+    assert_charts(ambiguous, recorded.clone(), &[0, 0, 0]);
+
+    let mut ambiguous_card = recorded.clone();
+    ambiguous_card.flow.insert(1, step(first, vec![]));
+    assert_charts(entries.clone(), ambiguous_card, &[0, 0]);
+
+    let mut old_card = recorded.clone();
+    old_card.flow[0].start_ms = None;
+    assert_charts(entries.clone(), old_card, &[0, 0]);
+
+    let mut pending = entries;
+    pending[1].outcome = Some(Outcome::Pending);
+    pending[1].dur_ms = None;
+    assert_charts(pending, recorded, &[0, 0]);
 }
 
 #[test]
