@@ -2807,6 +2807,108 @@ fn review_r2_expired_competitor_remains_evidence_for_the_revised_card() {
     assert!(revised.flow[0].seqs.is_empty(), "{:?}", revised.flow[0]);
 }
 
+#[test]
+fn review_r3_pending_revision_keeps_a_competitor_that_expires_before_capture() {
+    use rockyd::cards::windows::REVISION_WINDOW_MS;
+    use std::sync::mpsc;
+
+    let fx = Fixture::new("a");
+    let ctx = fx.ctx(true);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let mut engine = Engine::new_with_build_hook(
+        fx.home.clone(),
+        1,
+        Arc::new(move |input| {
+            if input.turn.agent.session_id == "b" && !input.turn.windows.is_empty() {
+                entered_tx.send(()).unwrap();
+            }
+        }),
+    );
+    let turn_event = |sid, name| command_turn_event(&fx, sid, name);
+    let pre = |sid, id, cmd| bash_pre_event(sid, &fx.repo_canon, &fx.transcript_path, id, cmd);
+    let late_path = fx.file_abs("src/late.ts");
+    let b_closed = 1_600;
+    let b_expires = b_closed + REVISION_WINDOW_MS;
+    let late_post = b_expires - 100;
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![
+            (turn_event("b", "UserPromptSubmit"), 1_000),
+            (turn_event("a", "UserPromptSubmit"), 1_200),
+            (pre("a", "cmd-a", "git apply edit.patch"), 1_300),
+            (
+                bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "cmd-a"),
+                1_450,
+            ),
+            (turn_event("b", "Stop"), b_closed),
+            (
+                edit_pre_event(
+                    "a",
+                    &fx.repo_canon,
+                    &fx.transcript_path,
+                    "edit-a",
+                    &late_path,
+                ),
+                1_800,
+            ),
+            (turn_event("a", "Stop"), 3_000),
+        ],
+        3_000,
+    );
+    record_command_version(&fx, 1_500);
+    command_capture(&mut engine, &fx, 1_475, 1_550);
+    command_capture(&mut engine, &fx, 1_650, 1_700);
+    let first = poll_until_cards(&mut engine, 3_100, &ctx, 1).remove(0);
+    assert_eq!(first.session_id, "a");
+    assert_eq!(first.blocks[0].path, "src/command.ts");
+    assert_eq!(first.blocks[0].bash.as_ref().unwrap().candidates, 1);
+    assert_eq!(first.flow[0].seqs, [first.blocks[0].seq]);
+
+    let flushes = ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![(
+            edit_post_event(
+                "a",
+                &fx.repo_canon,
+                &fx.transcript_path,
+                "edit-a",
+                &late_path,
+            ),
+            late_post,
+        )],
+        late_post,
+    );
+    assert_eq!(flushes.len(), 1);
+    assert_eq!(flushes[0].post_ms, late_post);
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![(pre("b", "cmd-b", "node edit.js"), 1_400)],
+        b_expires - 1,
+    );
+
+    // B dispatches and expires, while A still needs a capture after its late edit.
+    assert!(engine.poll(b_expires, &ctx).is_empty());
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("B entered its revision build");
+    assert_no_cards_for(&mut engine, b_expires, &ctx, Duration::from_millis(60));
+
+    let after = fx.put_object(3, "export const late = true;\n");
+    fx.append_version("src/late.ts", b_expires + 50, &after, None, true);
+    command_capture(&mut engine, &fx, b_expires + 25, b_expires + 75);
+    let revised = poll_until_cards(&mut engine, b_expires + 100, &ctx, 1).remove(0);
+    assert_eq!(revised.card_id, first.card_id);
+    assert_eq!(revised.rev, first.rev + 1);
+    assert_eq!(revised.blocks[0].path, "src/command.ts");
+    assert_eq!(revised.blocks[0].bash.as_ref().unwrap().candidates, 2);
+    assert!(revised.flow[0].seqs.is_empty());
+    assert_eq!(revised.blocks[1].path, "src/late.ts");
+    assert_eq!(revised.blocks[1].after.as_deref(), Some(after.as_str()));
+}
+
 fn command_turn_event(fx: &Fixture, sid: &str, name: &str) -> HookEvent {
     base_event(name, sid, &fx.repo_canon, Some(&fx.transcript_path))
 }

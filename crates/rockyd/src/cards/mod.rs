@@ -89,8 +89,36 @@ struct TurnBuildState {
 struct BashScope {
     root: String,
     windows: Vec<RangeInclusive<u64>>,
+    version_horizon: RangeInclusive<u64>,
     // Preserve observed ambiguity for this card after the source turn expires.
     competitors: HashMap<TurnId, Vec<RangeInclusive<u64>>>,
+}
+
+impl BashScope {
+    fn record_competitor(
+        &mut self,
+        source: &TurnId,
+        bash: Option<&BashTurn>,
+        results: &[CaptureResult],
+    ) {
+        let ranges: Vec<_> = bash
+            .into_iter()
+            .flat_map(|bash| bash.ranges(&self.root, results))
+            .filter(|range| {
+                windows_overlap(range, &self.version_horizon)
+                    && self.windows.iter().any(|own| windows_overlap(range, own))
+            })
+            .map(|range| {
+                (*range.start()).max(*self.version_horizon.start())
+                    ..=(*range.end()).min(*self.version_horizon.end())
+            })
+            .collect();
+        if ranges.is_empty() {
+            self.competitors.remove(source);
+        } else {
+            self.competitors.insert(source.clone(), ranges);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1124,16 +1152,12 @@ impl Engine {
             let mut scope = BashScope {
                 root: root.clone(),
                 windows: bash.ranges(root, &results).collect(),
+                version_horizon: turn.started_ms..=versions_through_ms,
                 competitors: previous_scope
                     .filter(|previous| previous.root == *root)
                     .map_or_else(HashMap::new, |previous| previous.competitors),
             };
-            self.refresh_competing_bash(
-                tid,
-                &results,
-                turn.started_ms..=versions_through_ms,
-                &mut scope,
-            );
+            self.refresh_competing_bash(tid, &results, &mut scope);
             Some(scope)
         } else {
             None
@@ -1213,28 +1237,14 @@ impl Engine {
         &self,
         tid: &TurnId,
         results: &[CaptureResult],
-        horizon: RangeInclusive<u64>,
         scope: &mut BashScope,
     ) {
         scope
             .competitors
             .retain(|other, _| !self.bash_by_turn.contains_key(other));
         for (other, bash) in &self.bash_by_turn {
-            if other == tid {
-                continue;
-            }
-            let ranges: Vec<_> = bash
-                .ranges(&scope.root, results)
-                .filter(|range| {
-                    windows_overlap(range, &horizon)
-                        && scope.windows.iter().any(|own| windows_overlap(range, own))
-                })
-                .map(|range| {
-                    (*range.start()).max(*horizon.start())..=(*range.end()).min(*horizon.end())
-                })
-                .collect();
-            if !ranges.is_empty() {
-                scope.competitors.insert(other.clone(), ranges);
+            if other != tid {
+                scope.record_competitor(other, Some(bash), results);
             }
         }
     }
@@ -1255,7 +1265,7 @@ impl Engine {
         if by_source_root.is_empty() {
             return;
         }
-        let mut ranges_by_target_root = HashMap::<&str, Vec<_>>::new();
+        let mut ranges_by_target_root = HashMap::<String, Vec<_>>::new();
         for (other, state) in &mut self.turn_states {
             if !(state.in_flight || state.emitted_rev > 0)
                 || state
@@ -1265,32 +1275,41 @@ impl Engine {
             {
                 continue;
             }
-            let Some(scope) = &state.bash_scope else {
+            let Some(scope) = &mut state.bash_scope else {
                 continue;
             };
             let root = scope.root.as_str();
-            let ranges = ranges_by_target_root.entry(root).or_insert_with(|| {
-                let results = self
-                    .captures_by_root
-                    .get(root)
-                    .map_or(&[][..], Vec::as_slice);
-                by_source_root
-                    .get(&Some(root))
-                    .into_iter()
-                    .chain(by_source_root.get(&None))
-                    .flatten()
-                    .flat_map(|(tid, changed)| {
-                        changed.ranges(root, results).map(|range| (*tid, range))
-                    })
-                    .collect()
-            });
-            if ranges.iter().any(|(tid, changed)| {
-                *tid != other
-                    && scope
-                        .windows
-                        .iter()
-                        .any(|seen| windows_overlap(changed, seen))
-            }) {
+            let results = self
+                .captures_by_root
+                .get(root)
+                .map_or(&[][..], Vec::as_slice);
+            let ranges = ranges_by_target_root
+                .entry(scope.root.clone())
+                .or_insert_with(|| {
+                    by_source_root
+                        .get(&Some(root))
+                        .into_iter()
+                        .chain(by_source_root.get(&None))
+                        .flatten()
+                        .flat_map(|(tid, changed)| {
+                            changed.ranges(root, results).map(|range| (*tid, range))
+                        })
+                        .collect()
+                });
+            let affected: HashSet<_> = ranges
+                .iter()
+                .filter_map(|(tid, changed)| {
+                    (*tid != other
+                        && scope
+                            .windows
+                            .iter()
+                            .any(|seen| windows_overlap(changed, seen)))
+                    .then_some(*tid)
+                })
+                .collect();
+            for source in affected {
+                // The source can expire while the revision waits for capture.
+                scope.record_competitor(source, self.bash_by_turn.get(source), results);
                 state.dirty = true;
             }
         }
