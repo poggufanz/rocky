@@ -556,6 +556,10 @@ pub(super) fn resolve_edit_target(path: &str, cwds: [Option<&str>; 3]) -> String
         .map_or_else(|| path.to_owned(), |resolved| resolved.format_slash())
 }
 
+pub(super) fn is_absolute_edit_target(path: &str) -> bool {
+    AbsPath::parse_abs(path.trim()).is_some()
+}
+
 pub(super) fn edit_path_key(path: &str, root: &str) -> Option<String> {
     let root = AbsPath::parse_abs(root)?;
     let (_, rel, _) = classify_target_path(Some(path), "", Some(&root), None, None);
@@ -1472,6 +1476,7 @@ mod tests {
             agent: main_agent(session_id),
             kind: ToolKind::Edit,
             tool: "Edit".to_string(),
+            target_was_absolute: is_absolute_edit_target(&target_path),
             target_path: Some(target_path),
             command: None,
             cwd: None,
@@ -1499,6 +1504,7 @@ mod tests {
             kind: ToolKind::Bash,
             tool: "Bash".to_string(),
             target_path: None,
+            target_was_absolute: false,
             command: Some(cmd.to_string()),
             cwd: None,
             description: None,
@@ -2237,6 +2243,7 @@ mod tests {
             kind: ToolKind::Other,
             tool: "Read".to_string(),
             target_path: Some(path),
+            target_was_absolute: false,
             command: None,
             cwd: None,
             description: None,
@@ -2295,6 +2302,7 @@ mod tests {
             kind: ToolKind::Other,
             tool: "Read".to_string(),
             target_path: Some(repo_join("src/cart.ts")),
+            target_was_absolute: false,
             command: None,
             cwd: None,
             description: None,

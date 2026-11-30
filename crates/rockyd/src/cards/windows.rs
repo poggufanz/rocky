@@ -7,7 +7,7 @@ use rocky_proto::hook::{CursorShellEvent, HookEvent};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, RepoInfo};
 
-use super::attribute::resolve_edit_target;
+use super::attribute::{is_absolute_edit_target, resolve_edit_target};
 
 /// How long after a turn closes late events still update that turn.
 pub const REVISION_WINDOW_MS: u64 = 60_000;
@@ -40,6 +40,7 @@ pub struct ToolWindow {
     pub kind: ToolKind,
     pub tool: String,
     pub target_path: Option<String>,
+    pub target_was_absolute: bool,
     pub command: Option<String>,
     pub cwd: Option<String>,
     pub description: Option<String>,
@@ -59,6 +60,10 @@ impl ToolWindow {
             kind: classify_tool(&tool),
             tool,
             target_path: ev.target_path.clone(),
+            target_was_absolute: ev
+                .target_path
+                .as_deref()
+                .is_some_and(is_absolute_edit_target),
             command: ev.command.clone(),
             cwd: ev.cwd.clone(),
             description: ev.description.clone(),
@@ -187,6 +192,12 @@ pub struct Tracker {
     expire_index: BTreeSet<(u64, u64)>,
     /// Outstanding (unclosed) tool windows indexed by `(AgentKey, tool_use_id)`.
     open_windows: HashMap<(AgentKey, String), Vec<WindowRef>>,
+    /// First occurrence of each keyed tool window in a turn, including completed windows.
+    keyed_windows: HashMap<u64, HashMap<String, usize>>,
+    /// Commands eligible for an ID-less completion.
+    pending_commands: HashMap<u64, BTreeSet<usize>>,
+    /// The window or metadata changed by the most recent tool event.
+    tool_update: Option<(u64, Option<usize>)>,
     /// ID-less Cursor completions that the next tool event can identify.
     cursor_shell_completions: HashMap<AgentKey, CursorShellCompletion>,
     /// Completed `apply_patch` IDs across open and retained closed turns.
@@ -256,6 +267,11 @@ impl Tracker {
     /// Iterates over all currently open and retained closed turns.
     pub fn retained_turns(&self) -> impl Iterator<Item = &Turn> {
         self.turns.values()
+    }
+
+    pub(super) fn take_tool_update(&mut self) -> Option<(&Turn, Option<usize>)> {
+        let (id, idx) = self.tool_update.take()?;
+        Some((self.turns.get(&id)?, idx))
     }
 
     /// Returns the main turn active at `sub_started_ms` for parent card linking.
@@ -328,6 +344,7 @@ impl Tracker {
         recv_ms: u64,
         repo: &RepoInfo,
     ) -> Vec<TrackerSignal> {
+        self.tool_update = None;
         let mut signals = Vec::new();
         let key = agent_key(ev);
         let cursor_shell = matches!(
@@ -475,6 +492,7 @@ impl Tracker {
                             let edit_signal = reconcile_patch_pre(
                                 turn, window_idx, ev, recv_ms, repo, standalone,
                             );
+                            self.tool_update = Some((turn_id, Some(window_idx)));
                             if turn.status != TurnEnd::Open {
                                 signals.push(TrackerSignal::Late {
                                     agent: key,
@@ -497,11 +515,12 @@ impl Tracker {
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
                     if is_command_tool(&tool)
                         && let Some(id) = ev.tool_use_id.as_deref().filter(|id| !id.is_empty())
-                        && let Some(window) = turn.windows.iter_mut().find(|window| {
-                            window.kind == ToolKind::Bash
-                                && !window.pre_observed
-                                && window.tool_use_id == id
-                        })
+                        && let Some(&idx) =
+                            self.keyed_windows.get(&turn_id).and_then(|map| map.get(id))
+                        && let Some(window) = turn
+                            .windows
+                            .get_mut(idx)
+                            .filter(|win| win.kind == ToolKind::Bash && !win.pre_observed)
                     {
                         if window.post_ms.is_some_and(|post| recv_ms <= post) {
                             window.pre_ms = recv_ms;
@@ -511,6 +530,7 @@ impl Tracker {
                             window.description =
                                 ev.description.clone().or(window.description.take());
                             fill_metadata(turn, ev, repo);
+                            self.tool_update = Some((turn_id, Some(idx)));
                             if is_late {
                                 signals.push(TrackerSignal::Late {
                                     agent: key,
@@ -525,6 +545,11 @@ impl Tracker {
                     fill_metadata(turn, ev, repo);
                     let window_idx = turn.windows.len();
                     if !window.tool_use_id.is_empty() {
+                        self.keyed_windows
+                            .entry(turn_id)
+                            .or_default()
+                            .entry(window.tool_use_id.clone())
+                            .or_insert(window_idx);
                         self.open_windows
                             .entry((key.clone(), window.tool_use_id.clone()))
                             .or_default()
@@ -533,7 +558,14 @@ impl Tracker {
                                 window_idx,
                             });
                     }
+                    if window.kind == ToolKind::Bash {
+                        self.pending_commands
+                            .entry(turn_id)
+                            .or_default()
+                            .insert(window_idx);
+                    }
                     turn.windows.push(window);
+                    self.tool_update = Some((turn_id, Some(window_idx)));
                     if is_late {
                         signals.push(TrackerSignal::Late {
                             agent: key,
@@ -598,7 +630,10 @@ impl Tracker {
                             return signals;
                         };
                         if let Some((_, id)) = &lookup_key
-                            && turn.windows.iter().any(|w| w.tool_use_id == *id)
+                            && self
+                                .keyed_windows
+                                .get(&turn_id)
+                                .is_some_and(|map| map.contains_key(id))
                         {
                             return signals;
                         }
@@ -629,10 +664,14 @@ impl Tracker {
                                 }
                             }
                             None => {
-                                let mut pending =
-                                    turn.windows.iter().enumerate().filter(|(_, w)| {
-                                        w.post_ms.is_none()
-                                            && w.pre_ms <= recv_ms
+                                let mut pending = self
+                                    .pending_commands
+                                    .get(&turn_id)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|&idx| (idx, &turn.windows[idx]))
+                                    .filter(|(_, w)| {
+                                        w.pre_ms <= recv_ms
                                             && command_observations_agree(w, ev, tool)
                                     });
                                 if cursor_native
@@ -640,6 +679,7 @@ impl Tracker {
                                 {
                                     // Leave keyed windows for Cursor's keyed completion to close.
                                     fill_metadata(turn, ev, repo);
+                                    self.tool_update = Some((turn_id, None));
                                     signals.extend(command_done_signal(turn, recv_ms));
                                     return signals;
                                 }
@@ -672,6 +712,17 @@ impl Tracker {
                 let is_late = turn.status != TurnEnd::Open;
                 let started_ms = turn.started_ms;
                 let flush = close_window_at(turn, wref.window_idx, completion_ms, ok, ev, repo);
+                self.tool_update = Some((wref.turn_id, Some(wref.window_idx)));
+                if let Some(commands) = self.pending_commands.get_mut(&wref.turn_id) {
+                    commands.remove(&wref.window_idx);
+                }
+                if let Some((_, id)) = &lookup_key {
+                    self.keyed_windows
+                        .entry(wref.turn_id)
+                        .or_default()
+                        .entry(id.clone())
+                        .or_insert(wref.window_idx);
+                }
                 if cursor_native {
                     let unique = cursor_shell.is_none_or(|w| w.turn_id != wref.turn_id);
                     self.cursor_shell_completions.insert(
@@ -739,6 +790,8 @@ impl Tracker {
             let Some(turn) = self.turns.remove(&turn_id) else {
                 continue;
             };
+            self.keyed_windows.remove(&turn_id);
+            self.pending_commands.remove(&turn_id);
             if self
                 .cursor_shell_completions
                 .get(&turn.agent)
@@ -1030,9 +1083,10 @@ fn reconcile_patch_pre(
                 || normalize_absolute_lexical(target).is_some()
                 || pre_cwd.and_then(normalize_absolute_lexical).is_some()
         });
-        window.target_path = pre_target
-            .or(post_target)
-            .map(|path| resolve_edit_target(path, [pre_cwd, post_cwd, turn.cwd.as_deref()]));
+        let target = pre_target.or(post_target);
+        window.target_was_absolute = target.is_some_and(is_absolute_edit_target);
+        window.target_path =
+            target.map(|path| resolve_edit_target(path, [pre_cwd, post_cwd, turn.cwd.as_deref()]));
     }
     if ev.cwd.is_some() {
         window.cwd = ev.cwd.clone();
@@ -1066,6 +1120,10 @@ fn close_window_at(
     window.ok = Some(ok);
     if window.target_path.is_none() && ev.target_path.is_some() {
         window.target_path = ev.target_path.clone();
+        window.target_was_absolute = ev
+            .target_path
+            .as_deref()
+            .is_some_and(is_absolute_edit_target);
     }
     resolve_patch_target(window, ev.cwd.as_deref(), turn.cwd.as_deref());
     if window.command.is_none() && ev.command.is_some() {

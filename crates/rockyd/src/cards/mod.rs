@@ -31,13 +31,14 @@ use crate::capture::CaptureResult;
 use crate::cards::attribute::{
     BuildInput, QUOTE_MAX_CHARS, build_card, compute_window_end, matching_capture, select_prompt,
 };
-use crate::cards::evidence::{BashScope, Overlap, TurnEvidence, changed_windows};
+use crate::cards::evidence::{BashScope, Overlap, OwnedEvidence, TurnEvidence, WindowChange};
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
 use crate::cards::windows::{PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn};
 use crate::spool::IngestOutput;
 
 const CAPTURE_WAIT_MS: u64 = 4_000;
+const STORE_RETRY_DELAY_MS: u64 = 1_000;
 const WINDOW_CAP_MS: u64 = 30_000;
 const MAX_CACHED_VERSIONS: usize = 20_000;
 const MAX_CACHED_RESULTS_PER_ROOT: usize = 256;
@@ -79,12 +80,19 @@ struct PendingBuild {
     awaited_roots: HashMap<String, u64>,
 }
 
+struct EvidenceChange {
+    ingest_ms: u64,
+    source: TurnId,
+    windows: Vec<WindowChange>,
+}
+
 struct TurnBuildState {
     published: Option<Card>,
     in_flight: bool,
     dirty: bool,
     latest_turn: Turn,
     bash_scope: Option<BashScope>,
+    store_retry_at_ms: Option<u64>,
 }
 
 impl TurnBuildState {
@@ -92,6 +100,13 @@ impl TurnBuildState {
         self.latest_turn
             .ended_ms
             .is_some_and(|ended| now_ms < ended.saturating_add(REVISION_WINDOW_MS))
+    }
+
+    fn can_dispatch(&self, now_ms: u64) -> bool {
+        !self.in_flight
+            && self
+                .store_retry_at_ms
+                .is_none_or(|at| at <= now_ms && self.can_revise(now_ms))
     }
 }
 
@@ -220,7 +235,7 @@ struct BuildDone {
     generation: u64,
     turn_id: TurnId,
     card: Option<Card>,
-    panicked: bool,
+    retry_store: bool,
 }
 
 pub(crate) const WORKER_DROP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -418,6 +433,7 @@ pub struct Engine {
     repo_cache: HashMap<String, RepoInfo>,
     parent_card_ids: HashMap<TurnId, String>,
     evidence_by_turn: HashMap<TurnId, TurnEvidence>,
+    evidence_changes: Vec<EvidenceChange>,
     retired_overlaps: HashMap<TurnId, (String, Vec<Overlap>)>,
     awaited_roots: HashMap<TurnId, HashMap<String, u64>>,
     pending_builds: HashMap<TurnId, PendingBuild>,
@@ -474,6 +490,7 @@ impl Engine {
             repo_cache: HashMap::new(),
             parent_card_ids: HashMap::new(),
             evidence_by_turn: HashMap::new(),
+            evidence_changes: Vec::new(),
             retired_overlaps: HashMap::new(),
             awaited_roots: HashMap::new(),
             pending_builds: HashMap::new(),
@@ -570,7 +587,7 @@ impl Engine {
 
         let mut flushes = Vec::new();
         let mut prompts: VecDeque<PromptIn> = out.prompts.iter().cloned().collect();
-        let mut touched_turns: HashSet<TurnId> = HashSet::new();
+        let mut touched_turns: HashMap<TurnId, HashSet<usize>> = HashMap::new();
 
         for (index, (ev, recv_ms)) in out.events.iter().enumerate() {
             let repo = self.resolve_session_repo(ev, repo_of);
@@ -584,6 +601,12 @@ impl Engine {
             } else {
                 self.tracker.on_event(ev, *recv_ms, &repo)
             };
+            if let Some((turn, idx)) = self.tracker.take_tool_update() {
+                touched_turns
+                    .entry((turn.agent.clone(), turn.started_ms))
+                    .or_default()
+                    .extend(idx);
+            }
             if ev.hook_event_name == "SubagentStart" {
                 self.record_parent_for_subagent(&key);
             }
@@ -621,29 +644,24 @@ impl Engine {
                         let tid = (agent, started_ms);
                         self.record_awaited_root(&tid, &root, post_ms);
                         awaited_turns.insert(tid.clone());
-                        touched_turns.insert(tid);
                     }
                     TrackerSignal::TurnClosed(closed_key) => {
-                        if let Some(turn) = self.tracker.closed_turn(&closed_key).cloned() {
+                        if let Some(turn) = self.tracker.closed_turn(&closed_key) {
                             let tid = (closed_key, turn.started_ms);
-                            if let Some(req) = self.uncovered_command_flush(&tid, &turn) {
+                            if let Some(req) = self.uncovered_command_flush(&tid, turn) {
                                 self.record_awaited_root(&tid, &req.root, req.post_ms);
                                 flushes.push(req);
                             }
                             closed_turns.push(tid.clone());
-                            touched_turns.insert(tid);
+                            touched_turns.entry(tid).or_default();
                         }
                     }
                     TrackerSignal::Late { agent, started_ms } => {
                         let tid = (agent, started_ms);
                         late_turns.push(tid.clone());
-                        touched_turns.insert(tid);
+                        touched_turns.entry(tid).or_default();
                     }
                 }
-            }
-
-            if let Some(open_turn) = self.tracker.open_turn(&key) {
-                touched_turns.insert((key, open_turn.started_ms));
             }
 
             for tid in closed_turns {
@@ -656,36 +674,25 @@ impl Engine {
         }
 
         for prompt in prompts {
-            let key = AgentKey {
-                session_id: prompt.session_id.clone(),
-                agent_id: String::new(),
-            };
             self.tracker.on_prompt(prompt);
-            if let Some(turn) = self.tracker.open_turn(&key) {
-                touched_turns.insert((key, turn.started_ms));
-            }
         }
 
-        let mut changed_evidence = Vec::new();
-        for tid in touched_turns {
-            if let Some(turn) = self.tracker.turn(&tid.0, tid.1).cloned() {
-                let evidence = TurnEvidence::from_turn(&turn);
-                if self.evidence_by_turn.get(&tid) != evidence.as_ref() {
-                    let previous = match evidence {
-                        Some(evidence) => self.evidence_by_turn.insert(tid.clone(), evidence),
-                        None => self.evidence_by_turn.remove(&tid),
-                    };
-                    changed_evidence.push((tid.clone(), previous));
-                }
-                if let Some(pending) = self.pending_builds.get_mut(&tid) {
-                    pending.turn = turn.clone();
-                }
-                if let Some(state) = self.turn_states.get_mut(&tid) {
-                    state.latest_turn = turn;
+        for (tid, windows) in touched_turns {
+            if let Some(turn) = self.tracker.turn(&tid.0, tid.1) {
+                let changes = self
+                    .evidence_by_turn
+                    .entry(tid.clone())
+                    .or_default()
+                    .update(turn, &windows);
+                if !changes.is_empty() && !self.turn_states.is_empty() {
+                    self.evidence_changes.push(EvidenceChange {
+                        ingest_ms: now_ms,
+                        source: tid,
+                        windows: changes,
+                    });
                 }
             }
         }
-        self.revise_overlaps(&changed_evidence, now_ms);
 
         flushes
     }
@@ -697,7 +704,12 @@ impl Engine {
         }
     }
 
-    fn record_capture(&mut self, mut receipt: CaptureResult, now_ms: u64) {
+    fn record_capture(
+        &mut self,
+        mut receipt: CaptureResult,
+        owned: &BTreeSet<String>,
+        now_ms: u64,
+    ) {
         if receipt.started_ms == 0 || receipt.at_ms < receipt.started_ms {
             return;
         }
@@ -710,15 +722,13 @@ impl Engine {
         let mut wins = HashMap::new();
         let mut changes = Vec::new();
         for (tid, evidence) in &self.evidence_by_turn {
-            if evidence.root.as_ref().is_some_and(|known| known != root) {
-                continue;
-            }
-            for window in &evidence.windows {
+            for window in evidence.windows() {
                 let Some(anchor) = window.anchor else {
                     continue;
                 };
                 if !(anchor..=anchor.saturating_add(WINDOW_CAP_MS)).contains(&receipt.started_ms)
                     || receipt.at_ms > anchor.saturating_add(WINDOW_CAP_MS)
+                    || !window.applies_to_root(evidence.root.as_deref(), root, owned)
                 {
                     continue;
                 }
@@ -742,8 +752,8 @@ impl Engine {
                 }
                 state.bash_scope.as_ref().is_some_and(|scope| {
                     scope.root == *root
-                        && scope.project(*window, prior)
-                            != scope.project(*window, std::slice::from_ref(&receipt))
+                        && scope.project(*window, prior, owned)
+                            != scope.project(*window, std::slice::from_ref(&receipt), owned)
                 })
             });
         }
@@ -759,8 +769,16 @@ impl Engine {
 
     /// Collects completed cards, dispatches ready builds to workers, and expires old turns.
     pub fn poll(&mut self, now_ms: u64, ctx: &EngineCtx) -> Vec<Card> {
+        let owned = ctx
+            .owned_roots
+            .iter()
+            .map(|r| canonical_path(r, cfg!(windows)))
+            .collect();
+        // Ownership may have changed since the hooks were ingested.
+        let changes = std::mem::take(&mut self.evidence_changes);
+        self.revise_overlaps(&changes, &owned);
         for receipt in std::mem::take(&mut self.received_captures) {
-            self.record_capture(receipt, now_ms);
+            self.record_capture(receipt, &owned, now_ms);
         }
         let mut ready_cards = Vec::new();
         while let Some(done) = self.pool.try_recv() {
@@ -769,9 +787,12 @@ impl Engine {
             }
             if let Some(state) = self.turn_states.get_mut(&done.turn_id) {
                 state.in_flight = false;
+                if done.retry_store && state.can_revise(now_ms) {
+                    state.dirty = true;
+                    state.store_retry_at_ms = Some(now_ms.saturating_add(STORE_RETRY_DELAY_MS));
+                }
                 if !self.removed
                     && ctx.cards
-                    && !done.panicked
                     && !state.dirty
                     && let Some(mut card) = done.card
                 {
@@ -802,21 +823,18 @@ impl Engine {
         }
         self.enabled = true;
 
-        let owned_canon: BTreeSet<String> = ctx
-            .owned_roots
-            .iter()
-            .map(|r| canonical_path(r, cfg!(windows)))
-            .collect();
-
         let ready_ids: Vec<TurnId> = self
             .pending_builds
             .iter()
             .filter_map(|(tid, pending)| {
-                let is_in_flight = self.turn_states.get(tid).is_some_and(|s| s.in_flight);
-                if is_in_flight {
+                if self
+                    .turn_states
+                    .get(tid)
+                    .is_some_and(|s| !s.can_dispatch(now_ms))
+                {
                     return None;
                 }
-                if self.is_pending_ready(pending, &owned_canon, now_ms) {
+                if self.is_pending_ready(pending, &owned, now_ms) {
                     Some(tid.clone())
                 } else {
                     None
@@ -828,7 +846,7 @@ impl Engine {
 
         for tid in ready_ids {
             if let Some(pending) = self.pending_builds.remove(&tid) {
-                self.dispatch_turn(&tid, pending.turn, ctx, &owned_canon, min_retained_started);
+                self.dispatch_turn(&tid, pending.turn, ctx, &owned, min_retained_started);
             }
         }
 
@@ -836,18 +854,18 @@ impl Engine {
             .turn_states
             .iter()
             .filter(|&(tid, state)| {
-                !state.in_flight && state.dirty && !self.pending_builds.contains_key(tid)
+                state.dirty && state.can_dispatch(now_ms) && !self.pending_builds.contains_key(tid)
             })
             .map(|(tid, _)| tid.clone())
             .collect();
 
         for tid in dirty_ids {
             if let Some(turn) = self.turn_states.get(&tid).map(|s| s.latest_turn.clone()) {
-                self.dispatch_turn(&tid, turn, ctx, &owned_canon, min_retained_started);
+                self.dispatch_turn(&tid, turn, ctx, &owned, min_retained_started);
             }
         }
 
-        self.expire_old_state(now_ms);
+        self.expire_old_state(&owned, now_ms);
         ready_cards
     }
 
@@ -861,6 +879,7 @@ impl Engine {
         self.repo_cache.clear();
         self.parent_card_ids.clear();
         self.evidence_by_turn.clear();
+        self.evidence_changes.clear();
         self.retired_overlaps.clear();
         self.awaited_roots.clear();
         self.pending_builds.clear();
@@ -1084,7 +1103,7 @@ impl Engine {
         tid: &TurnId,
         turn: Turn,
         ctx: &EngineCtx,
-        owned_canon: &BTreeSet<String>,
+        owned: &BTreeSet<String>,
         retain_versions_from_ms: u64,
     ) {
         let session_root = turn
@@ -1097,9 +1116,7 @@ impl Engine {
         let root_canon = session_root
             .as_deref()
             .map(|r| canonical_path(r, cfg!(windows)));
-        let recorded = root_canon
-            .as_deref()
-            .is_some_and(|r| owned_canon.contains(r));
+        let recorded = root_canon.as_deref().is_some_and(|r| owned.contains(r));
         let store_dir = if recorded {
             root_canon.as_deref().map(|canon| {
                 let rid = repo_id(canon, cfg!(windows));
@@ -1128,7 +1145,7 @@ impl Engine {
                     Some(evidence) => evidence,
                     None => {
                         fallback = TurnEvidence::from_turn(&turn);
-                        fallback.as_ref()?
+                        &fallback
                     }
                 };
                 BashScope::new(evidence, Some(&results))
@@ -1143,7 +1160,7 @@ impl Engine {
                 .filter(|(other, _)| *other != tid)
                 .flat_map(|(_, evidence)| {
                     evidence.command_windows().filter_map(|window| {
-                        scope.project((evidence.root.as_deref(), window), &results)
+                        scope.project((evidence.root.as_deref(), window), &results, owned)
                     })
                 });
             let retired = self
@@ -1153,9 +1170,17 @@ impl Engine {
                 .into_iter()
                 .flat_map(|(_, overlaps)| overlaps)
                 .filter_map(|item| {
+                    if item
+                        .sibling_root
+                        .as_ref()
+                        .is_some_and(|root| !owned.contains(root))
+                    {
+                        return None;
+                    }
                     Some(Overlap {
                         range: scope.intersection(item.range.clone())?,
                         path: item.path.clone(),
+                        sibling_root: None,
                     })
                 });
             for overlap in active.chain(retired) {
@@ -1177,7 +1202,8 @@ impl Engine {
                     if let Some(Overlap {
                         range,
                         path: Some(path),
-                    }) = scope.project((evidence.root.as_deref(), window), &results)
+                        ..
+                    }) = scope.project((evidence.root.as_deref(), window), &results, owned)
                     {
                         other_edits.push((path, *range.start(), *range.end()));
                     }
@@ -1193,11 +1219,13 @@ impl Engine {
                 dirty: false,
                 latest_turn: turn.clone(),
                 bash_scope: None,
+                store_retry_at_ms: None,
             });
         state.latest_turn = turn.clone();
         state.bash_scope = bash_scope;
         state.in_flight = true;
         state.dirty = false;
+        state.store_retry_at_ms = None;
         let next_rev = state
             .published
             .as_ref()
@@ -1244,19 +1272,12 @@ impl Engine {
         });
     }
 
-    fn revise_overlaps(&mut self, changes: &[(TurnId, Option<TurnEvidence>)], now_ms: u64) {
-        let changes: Vec<_> = changes
-            .iter()
-            .flat_map(|(tid, prior)| {
-                changed_windows(prior.as_ref(), self.evidence_by_turn.get(tid))
-                    .map(move |(before, after)| (tid, before, after))
-            })
-            .collect();
+    fn revise_overlaps(&mut self, changes: &[EvidenceChange], owned: &BTreeSet<String>) {
         if changes.is_empty() {
             return;
         }
         for (tid, state) in &mut self.turn_states {
-            if state.dirty || !state.can_revise(now_ms) {
+            if state.dirty {
                 continue;
             }
             if let Some(scope) = &state.bash_scope {
@@ -1264,16 +1285,21 @@ impl Engine {
                     .captures_by_root
                     .get(&scope.root)
                     .map_or(&[][..], Vec::as_slice);
-                state.dirty = changes.iter().any(|(source, before, after)| {
-                    *source != tid
-                        && before.and_then(|win| scope.project(win, results))
-                            != after.and_then(|win| scope.project(win, results))
+                let project = |(root, win): &OwnedEvidence| {
+                    scope.project((root.as_deref(), win), results, owned)
+                };
+                state.dirty = changes.iter().any(|change| {
+                    &change.source != tid
+                        && state.can_revise(change.ingest_ms)
+                        && change.windows.iter().any(|(before, after)| {
+                            before.as_ref().and_then(project) != after.as_ref().and_then(project)
+                        })
                 });
             }
         }
     }
 
-    fn expire_old_state(&mut self, now_ms: u64) {
+    fn expire_old_state(&mut self, owned: &BTreeSet<String>, now_ms: u64) {
         let expired = self.tracker.expire(now_ms);
         if expired.is_empty() {
             return;
@@ -1305,14 +1331,18 @@ impl Engine {
             )
         {
             if !targets.contains_key(tid)
-                && let Some(scope) = TurnEvidence::from_turn(turn)
-                    .and_then(|evidence| BashScope::new(&evidence, None))
+                && let Some(scope) = BashScope::new(&TurnEvidence::from_turn(turn), None)
             {
                 targets.insert(tid.clone(), scope);
             }
         }
         for turn in expired {
             let tid = (turn.agent, turn.started_ms);
+            if let Some(state) = self.turn_states.get_mut(&tid)
+                && state.store_retry_at_ms.take().is_some()
+            {
+                state.dirty = false;
+            }
             if let Some(source) = self.evidence_by_turn.remove(&tid) {
                 for (target, scope) in &targets {
                     if *target == tid {
@@ -1323,9 +1353,10 @@ impl Engine {
                         .get(&scope.root)
                         .map_or(&[][..], Vec::as_slice);
                     let overlaps: Vec<_> = source
-                        .windows
-                        .iter()
-                        .filter_map(|win| scope.project((source.root.as_deref(), win), results))
+                        .windows()
+                        .filter_map(|win| {
+                            scope.project((source.root.as_deref(), win), results, owned)
+                        })
                         .collect();
                     if !overlaps.is_empty() {
                         let (root, existing) = self
@@ -1367,12 +1398,12 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn send_unprompted(&self, generation: u64, turn_id: TurnId, panicked: bool) {
+    fn send_unprompted(&self, generation: u64, turn_id: TurnId, retry_store: bool) {
         let _ = self.tx.send(BuildDone {
             generation,
             turn_id,
             card: None,
-            panicked,
+            retry_store,
         });
     }
 
@@ -1400,7 +1431,7 @@ impl Publisher {
             generation: job_generation,
             turn_id,
             card,
-            panicked: false,
+            retry_store: false,
         });
         if sent.is_err() && holds_prompt {
             self.queued_prompts.fetch_sub(1, Ordering::AcqRel);
@@ -1432,10 +1463,11 @@ fn worker_loop(
         let outcome =
             panic::catch_unwind(AssertUnwindSafe(|| run_job(job, &stores, hook.as_deref())));
         match outcome {
-            Ok(built) => publisher.publish(job_generation, tid, built),
+            Ok(Ok(built)) => publisher.publish(job_generation, tid, built),
+            Ok(Err(())) => publisher.send_unprompted(job_generation, tid, true),
             Err(_) => {
                 panics.fetch_add(1, Ordering::Relaxed);
-                publisher.send_unprompted(job_generation, tid, true);
+                publisher.send_unprompted(job_generation, tid, false);
             }
         }
     }
@@ -1472,7 +1504,7 @@ fn run_job(
     job: BuildJob,
     stores: &Mutex<HashMap<PathBuf, Arc<Mutex<CachedStore>>>>,
     hook: Option<&(dyn Fn(&BuildInput) + Send + Sync)>,
-) -> Option<Built> {
+) -> Result<Option<Built>, ()> {
     let version_read = if job.recorded
         && let Some(store_dir) = &job.store_dir
     {
@@ -1492,6 +1524,10 @@ fn run_job(
     } else {
         VersionsRead::default()
     };
+    // A failed read cannot supersede a published card. Retry within its revision window.
+    if version_read.store_error && job.rev > 1 {
+        return Err(());
+    }
 
     let quotes = read_turn_quotes(&job.turn, &job.config_dirs);
 
@@ -1535,7 +1571,7 @@ fn run_job(
     }
 
     // The prompt stays in its clearable slot; `Publisher::publish` takes it inside the gate.
-    if card.blocks.is_empty() && job.rev == 1 {
+    Ok(if card.blocks.is_empty() && job.rev == 1 {
         None
     } else {
         Some(Built {
@@ -1544,7 +1580,7 @@ fn run_job(
             prompt: job.prompt,
             had_prompt: job.had_prompt,
         })
-    }
+    })
 }
 
 fn read_turn_quotes(turn: &Turn, config_dirs: &[PathBuf]) -> TranscriptRead {
@@ -1665,6 +1701,58 @@ mod tests {
             truncated: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn followup_unrelated_hook_projects_constant_evidence_as_edit_history_grows() {
+        let mut visits = Vec::new();
+        for n in [0, 1_000, 5_000] {
+            let home = tempfile::tempdir().unwrap();
+            let mut engine = Engine::new(home.path().to_owned(), 1);
+            let cwd = home.path().to_str().unwrap();
+            let mut repo = empty_repo_info();
+            repo.root = Some(cwd.to_owned());
+            let mut repo_of = |_: &str| repo.clone();
+            let mut events = vec![(test_hook_event("UserPromptSubmit", "s", Some(cwd)), 1_000)];
+            for i in 0..n {
+                let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+                pre.tool_name = Some("Edit".into());
+                pre.tool_use_id = Some(format!("edit-{i}"));
+                pre.target_path = Some(format!("{cwd}/edit-{i}.ts"));
+                let mut post = pre.clone();
+                post.hook_event_name = "PostToolUse".into();
+                events.extend([(pre, 1_050 + 2 * i), (post, 1_051 + 2 * i)]);
+            }
+            engine.on_ingest(
+                &IngestOutput {
+                    events,
+                    ..Default::default()
+                },
+                &mut repo_of,
+                12_000,
+            );
+            let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+            pre.tool_name = Some("Bash".into());
+            pre.tool_use_id = Some("unrelated".into());
+            let mut post = pre.clone();
+            post.hook_event_name = "PostToolUse".into();
+            let mut read = test_hook_event("PreToolUse", "s", Some(cwd));
+            read.tool_name = Some("Read".into());
+            read.tool_use_id = Some("read".into());
+            evidence::WINDOW_VISITS.with(|count| count.set(0));
+            engine.on_ingest(
+                &IngestOutput {
+                    events: vec![(pre, 12_050), (post, 12_100), (read, 12_150)],
+                    ..Default::default()
+                },
+                &mut repo_of,
+                12_150,
+            );
+            visits.push(evidence::WINDOW_VISITS.with(std::cell::Cell::get));
+            assert_eq!(engine.outstanding_builds(), 0);
+        }
+        eprintln!("Evidence window visits for 0, 1,000, and 5,000 completed edits: {visits:?}");
+        assert_eq!(visits, [2, 2, 2]);
     }
 
     #[test]
@@ -2036,7 +2124,9 @@ mod tests {
             versions_through_ms: 1_300,
             retain_versions_from_ms: 0,
         };
-        let built = run_job(job, &Mutex::new(HashMap::new()), None).expect("card build");
+        let built = run_job(job, &Mutex::new(HashMap::new()), None)
+            .expect("store read")
+            .expect("card build");
         assert_eq!(built.card.blocks.len(), 1);
         let block = &built.card.blocks[0];
         assert_eq!(block.via, BlockVia::Edit);

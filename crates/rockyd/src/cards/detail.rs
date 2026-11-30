@@ -1021,6 +1021,85 @@ mod tests {
             .collect()
     }
 
+    fn stored_syntax_rows(before: &str, after: &str) -> Vec<DiffLine> {
+        let home = tempfile::tempdir().unwrap();
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let card = test_card(
+            "syntax-review",
+            vec![test_block(1, "case.ts", None, Some(&old), Some(&new), true)],
+        );
+        let objects = card_store_dir(&card, home.path()).unwrap().join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join(old), before).unwrap();
+        std::fs::write(objects.join(new), after).unwrap();
+        let page = build_block_diff(1, &card, 1, 0, home.path(), true);
+        let ServerMsg::BlockDiff {
+            lines,
+            missing: false,
+            pages: 1,
+            ..
+        } = rocky_proto::pipe::decode(&encode(&page)).unwrap()
+        else {
+            panic!("expected the stored diff");
+        };
+        lines
+    }
+
+    #[test]
+    fn syntax_followup_unterminated_move_leaves_the_note_on_the_introduction() {
+        let middle = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+        let before = format!("{middle}const x = inp?.foo;");
+        let after = format!("const x = inp?.foo;\nconst ý = other?.foo;\n{middle}");
+        assert_optional_chain(
+            &stored_syntax_rows(&before, &after),
+            "const ý = other?.foo;",
+            [16, 18],
+        );
+        let before = format!("const x = inp?.foo;\n{middle}");
+        let after = format!("{middle}const ý = other?.foo;\nconst x = inp?.foo;");
+        assert_optional_chain(
+            &stored_syntax_rows(&before, &after),
+            "const ý = other?.foo;",
+            [16, 18],
+        );
+    }
+
+    #[test]
+    fn syntax_followup_moves_compare_parsed_comment_and_literal_context() {
+        use rocky_facts::SyntaxConceptId::{NullishCoalescing, OptionalChaining};
+        let row = "const x = inp?.foo;";
+        let moved = "const moved = old?.foo;";
+        let middle = "const a = 1;\nconst kept = same?.value;\nconst c = 3;\n";
+        for (open, close) in [("/*", "*/"), ("const message = `", "`;")] {
+            let before = format!("{open}\n{row}\n{close}\n{moved}\n{middle}");
+            let after = format!(
+                "{open}\nplaceholder\n{close}\n{middle}{moved}\n{row}\nconst z = val ?? fallback;\n"
+            );
+            let diff = stored_syntax_rows(&before, &after);
+            assert_eq!(
+                syntax_review_notes(&diff),
+                [
+                    (row, OptionalChaining, "?."),
+                    ("const z = val ?? fallback;", NullishCoalescing, "??")
+                ]
+            );
+            let x = diff
+                .iter()
+                .find(|line| line.text == row && line.kind == DiffLineKind::Added)
+                .unwrap();
+            assert_eq!(x.syntax_notes[0].span, [13, 15]);
+
+            let before = format!("{row}\n{middle}{open}\nplaceholder\n{close}\n");
+            let after = format!("const y = other?.foo;\n{middle}{open}\n{row}\n{close}\n");
+            assert_optional_chain(
+                &stored_syntax_rows(&before, &after),
+                "const y = other?.foo;",
+                [15, 17],
+            );
+        }
+    }
+
     #[test]
     fn syntax_final_review_moved_row_does_not_spend_the_hunk_budget() {
         let before = "const x = input?.value;\nconst a = 1;\nconst b = 2;\nconst c = 3;\n";

@@ -3037,6 +3037,303 @@ fn final_review_open_turn_keeps_expired_overlaps() {
 }
 
 #[test]
+fn followup_expired_command_still_competes_after_a_keyed_late_pre() {
+    assert_expired_sources(&[
+        ("command", Some(2)),
+        ("disjoint", Some(1)),
+        ("starts-after-version", Some(1)),
+    ]);
+}
+
+#[test]
+fn followup_expired_edit_still_protects_its_target_after_a_keyed_late_pre() {
+    assert_expired_sources(&[("direct", None), ("different-path", Some(1))]);
+}
+
+fn assert_expired_sources(cases: &[(&str, Option<u32>)]) {
+    for &(kind, candidates) in cases {
+        let fx = Fixture::new("a");
+        let ctx = fx.ctx(true);
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let event = |sid, name| command_turn_event(&fx, sid, name);
+        let pre =
+            |sid, id| bash_pre_event(sid, &fx.repo_canon, &fx.transcript_path, id, "git status");
+        let post = |sid, id| bash_post_event(sid, &fx.repo_canon, &fx.transcript_path, id);
+        let source_path = fx.file_abs(if kind == "different-path" {
+            "src/other.ts"
+        } else {
+            "src/command.ts"
+        });
+        let disjoint = kind == "disjoint";
+        let source_start = if disjoint { 1_720 } else { 1_100 };
+        let source_is_edit = matches!(kind, "direct" | "different-path");
+        let (source_pre, source_post) = if source_is_edit {
+            (
+                edit_pre_event("b", &fx.repo_canon, &fx.transcript_path, "b", &source_path),
+                edit_post_event("b", &fx.repo_canon, &fx.transcript_path, "b", &source_path),
+            )
+        } else {
+            (pre("b", "b"), post("b", "b"))
+        };
+        ingest_command_events(
+            &mut engine,
+            &fx,
+            vec![
+                (event("a", "UserPromptSubmit"), 1_000),
+                (event("b", "UserPromptSubmit"), 1_010),
+                (source_pre, source_start),
+                (source_post, source_start + 80),
+                (post("a", "a"), 1_600),
+                (event("b", "Stop"), 1_850),
+            ],
+            1_850,
+        );
+        record_command_version(&fx, 1_500);
+        command_capture(&mut engine, &fx, 1_475, 1_550);
+        command_capture(&mut engine, &fx, 1_630, 1_690);
+        command_capture(&mut engine, &fx, 1_820, 1_830);
+        if !disjoint {
+            let source = poll_until_cards(&mut engine, 1_900, &ctx, 1).remove(0);
+            assert_eq!(source.session_id, "b");
+            if kind == "direct" {
+                assert_eq!(source.blocks[0].via, BlockVia::Edit);
+                assert_eq!(source.flow[0].seqs, [1]);
+            }
+            if kind == "command" {
+                assert_eq!(source.blocks[0].bash.as_ref().unwrap().candidates, 2);
+            }
+        }
+        assert_no_cards_for(&mut engine, 61_850, &ctx, Duration::from_millis(30));
+        let pre_ms = if kind == "starts-after-version" {
+            1_550
+        } else {
+            1_050
+        };
+        if kind == "starts-after-version" {
+            // A second version is within the true window but beyond the source's captured end.
+            record_command_version(&fx, 1_650);
+        }
+        ingest_command_events(
+            &mut engine,
+            &fx,
+            vec![(pre("a", "a"), pre_ms), (event("a", "Stop"), 62_000)],
+            62_000,
+        );
+        if let Some(candidates) = candidates {
+            let card = poll_until_cards(&mut engine, 62_000, &ctx, 1).remove(0);
+            assert_eq!(card.session_id, "a");
+            assert_eq!(card.blocks.len(), 1, "{kind}");
+            assert_eq!(
+                card.blocks[0].bash.as_ref().unwrap().candidates,
+                candidates,
+                "{kind}"
+            );
+            assert_eq!(card.flow[0].seqs.is_empty(), candidates > 1, "{kind}");
+        } else {
+            assert_no_cards_for(&mut engine, 62_000, &ctx, Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn followup_sibling_edit_protects_only_an_authorized_absolute_target() {
+    for kind in [
+        "absolute",
+        "relative",
+        "unowned",
+        "outside",
+        "expired",
+        "newly-owned",
+        "revoked",
+    ] {
+        let fx = Fixture::new("a");
+        let sibling = fx.repo_root.with_file_name("sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let sibling_root = canonical_path(&sibling.to_string_lossy(), cfg!(windows));
+        let mut sibling_repo = fx.repo_info();
+        sibling_repo.root = Some(sibling_root.clone());
+        let mut ctx = fx.ctx(true);
+        if !matches!(kind, "unowned" | "newly-owned") {
+            ctx.owned_roots.insert(sibling_root.clone());
+        }
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let event = |name| command_turn_event(&fx, "a", name);
+        let sibling_event = |name| base_event(name, "b", &sibling_root, None);
+        let path = match kind {
+            "relative" => "../repo/src/command.ts".into(),
+            "outside" => sibling
+                .with_file_name("outside")
+                .join("src/command.ts")
+                .display()
+                .to_string(),
+            _ => fx.file_abs("src/command.ts"),
+        };
+        let mut repo_of = |cwd: &str| {
+            if cwd == sibling_root {
+                sibling_repo.clone()
+            } else {
+                fx.repo_info()
+            }
+        };
+        let pre = bash_pre_event("a", &fx.repo_canon, &fx.transcript_path, "a", "git status");
+        let post = bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a");
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![
+                    (event("UserPromptSubmit"), 1_000),
+                    (pre, 1_050),
+                    (post, 1_400),
+                ],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_400,
+        );
+        record_command_version(&fx, 1_500);
+        command_capture(&mut engine, &fx, 1_470, 1_550);
+        let mut store = rockyd::cards::storage::CardStore::new(fx.home.clone());
+        if kind != "expired" {
+            ingest_command_events(&mut engine, &fx, vec![(event("Stop"), 1_600)], 1_600);
+            let first = poll_until_cards(&mut engine, 1_600, &ctx, 1).remove(0);
+            assert_eq!(first.flow[0].seqs, [1]);
+            store.append(&first).unwrap();
+        }
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![
+                    (sibling_event("UserPromptSubmit"), 1_060),
+                    (
+                        edit_pre_event("b", &sibling_root, &fx.transcript_path, "b", &path),
+                        1_100,
+                    ),
+                    (
+                        edit_post_event("b", &sibling_root, &fx.transcript_path, "b", &path),
+                        1_350,
+                    ),
+                    (sibling_event("Stop"), 1_600),
+                ],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_700,
+        );
+        if kind == "newly-owned" {
+            ctx.owned_roots.insert(sibling_root.clone());
+        }
+        if kind == "revoked" {
+            ctx.owned_roots.remove(&sibling_root);
+        }
+        let protects = matches!(kind, "absolute" | "newly-owned");
+        let cards = poll_until_cards(&mut engine, 1_700, &ctx, if protects { 2 } else { 1 });
+        assert!(cards.iter().any(|card| card.session_id == "b"
+            && card.blocks[0].via == BlockVia::Edit
+            && !card.blocks[0].recorded));
+        for card in cards {
+            store.append(&card).unwrap();
+        }
+        if kind == "expired" {
+            engine.poll(61_600, &ctx);
+            ingest_command_events(&mut engine, &fx, vec![(event("Stop"), 62_000)], 62_000);
+            assert_no_cards_for(&mut engine, 62_000, &ctx, Duration::from_millis(100));
+        } else {
+            let card = store.get(&card_id("a", "", 1_000)).unwrap();
+            assert_eq!(card.blocks.is_empty(), protects, "{kind}");
+            assert_eq!(card.flow[0].seqs.is_empty(), protects, "{kind}");
+            assert_eq!(card.rev, if protects { 2 } else { 1 }, "{kind}");
+            assert_no_cards_for(&mut engine, 1_700, &ctx, Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn followup_failed_revision_read_preserves_the_card_and_retries_after_unlock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fx = Fixture::new("a");
+    let ctx = fx.ctx(true);
+    let mut engine = Engine::new(fx.home.clone(), 1);
+    let event = |name| command_turn_event(&fx, "a", name);
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![
+            (event("UserPromptSubmit"), 1_000),
+            (
+                bash_pre_event("a", &fx.repo_canon, &fx.transcript_path, "a", "git status"),
+                1_100,
+            ),
+            (
+                bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                1_400,
+            ),
+            (event("Stop"), 1_450),
+        ],
+        1_450,
+    );
+    record_command_version(&fx, 1_500);
+    command_capture(&mut engine, &fx, 1_490, 1_650);
+    let first = poll_until_cards(&mut engine, 1_700, &ctx, 1).remove(0);
+    assert_eq!(first.flow[0].seqs, [1]);
+    let mut store = rockyd::cards::storage::CardStore::new(fx.home.clone());
+    store.append(&first).unwrap();
+
+    let after = fx.put_object(3, "export const added = true;\n");
+    fx.append_version("src/added.ts", 1_530, &after, None, true);
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fx.store_dir.join("events.jsonl"))
+        .unwrap();
+    command_capture(&mut engine, &fx, 1_470, 1_600);
+    for at in [1_800, 2_800] {
+        assert!(engine.poll(at, &ctx).is_empty());
+        assert_eq!(engine.outstanding_builds(), 1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while engine.outstanding_builds() > 0 {
+            assert!(
+                engine.poll(at, &ctx).is_empty(),
+                "failed read must not publish"
+            );
+            assert!(Instant::now() < deadline, "failed worker should return");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.poll(at + 999, &ctx).is_empty());
+        assert_eq!(
+            engine.outstanding_builds(),
+            0,
+            "retry waits for its deadline"
+        );
+    }
+    let preserved = store.get(&first.card_id).unwrap();
+    assert_eq!(preserved.rev, first.rev);
+    assert_eq!(preserved.flow[0].seqs, [1]);
+    assert!(matches!(
+        build_block_diff(1, &preserved, 1, 0, &fx.home, true),
+        ServerMsg::BlockDiff { missing: false, .. }
+    ));
+    drop(handle);
+
+    let recovered = poll_until_cards(&mut engine, 3_800, &ctx, 1).remove(0);
+    assert_eq!(recovered.rev, first.rev + 1);
+    assert_eq!(recovered.flow[0].seqs, [1, 2]);
+    assert!(
+        recovered
+            .blocks
+            .iter()
+            .any(|b| b.after.as_deref() == Some(&after))
+    );
+    assert!(
+        !recovered
+            .coverage
+            .reasons
+            .contains(&CoverageReason::CaptureOff)
+    );
+    store.append(&recovered).unwrap();
+    assert_eq!(store.get(&first.card_id).unwrap().rev, recovered.rev);
+}
+
+#[test]
 fn final_review_successive_turns_prefer_direct_edit_at_the_same_path() {
     let fx = Fixture::new("a");
     let mut engine = Engine::new(fx.home.clone(), 1);
@@ -3735,16 +4032,6 @@ fn store_error_after_cache_prime_suppresses_code_and_marks_capture_off() {
                     1_500,
                 ),
                 (
-                    edit_pre_event(
-                        "sess-store-err",
-                        &fx.repo_canon,
-                        &fx.transcript_path,
-                        "tu-2",
-                        &b_abs,
-                    ),
-                    1_800,
-                ),
-                (
                     base_event(
                         "Stop",
                         "sess-store-err",
@@ -3779,21 +4066,31 @@ fn store_error_after_cache_prime_suppresses_code_and_marks_capture_off() {
     fs::remove_file(&events_path).expect("remove events.jsonl");
     fs::create_dir(&events_path).expect("create dir at events.jsonl");
 
-    let _ = engine.on_ingest(
-        &IngestOutput {
-            events: vec![(
-                edit_post_event(
-                    "sess-store-err",
-                    &fx.repo_canon,
-                    &fx.transcript_path,
-                    "tu-2",
-                    &b_abs,
-                ),
-                5_000,
-            )],
-            ..IngestOutput::default()
-        },
-        &mut repo_of,
+    // A fresh card must not get code from the primed cache when the store can't be read.
+    let sid = "sess-store-err-next";
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![
+            (command_turn_event(&fx, sid, "UserPromptSubmit"), 1_050),
+            (
+                edit_pre_event(sid, &fx.repo_canon, &fx.transcript_path, "tu-1", &a_abs),
+                1_100,
+            ),
+            (
+                edit_post_event(sid, &fx.repo_canon, &fx.transcript_path, "tu-1", &a_abs),
+                1_500,
+            ),
+            (
+                edit_pre_event(sid, &fx.repo_canon, &fx.transcript_path, "tu-2", &b_abs),
+                1_800,
+            ),
+            (
+                edit_post_event(sid, &fx.repo_canon, &fx.transcript_path, "tu-2", &b_abs),
+                4_900,
+            ),
+            (command_turn_event(&fx, sid, "Stop"), 5_000),
+        ],
         5_000,
     );
     engine.on_capture(&[CaptureResult {
@@ -3803,10 +4100,11 @@ fn store_error_after_cache_prime_suppresses_code_and_marks_capture_off() {
         coverage: "complete".to_string(),
     }]);
 
-    let rev2 = poll_until_cards(&mut engine, 5_300, &ctx, 1);
-    assert_eq!(rev2[0].rev, 2);
-    assert_eq!(rev2[0].blocks.len(), 2);
-    for blk in &rev2[0].blocks {
+    let fallback = poll_until_cards(&mut engine, 5_300, &ctx, 1).remove(0);
+    assert_eq!(fallback.session_id, sid);
+    assert_eq!(fallback.rev, 1);
+    assert_eq!(fallback.blocks.len(), 2);
+    for blk in &fallback.blocks {
         assert!(
             blk.before.is_none(),
             "expected no before sha on store error"
@@ -3818,18 +4116,18 @@ fn store_error_after_cache_prime_suppresses_code_and_marks_capture_off() {
         assert_eq!(blk.labels, vec![Label::NotCaptured {}]);
     }
     assert_eq!(
-        rev2[0].coverage.state,
+        fallback.coverage.state,
         CoverageState::Partial,
         "coverage reasons: {:?}",
-        rev2[0].coverage.reasons
+        fallback.coverage.reasons
     );
     assert!(
-        rev2[0]
+        fallback
             .coverage
             .reasons
             .contains(&CoverageReason::CaptureOff),
         "expected capture_off, got {:?}",
-        rev2[0].coverage.reasons
+        fallback.coverage.reasons
     );
 }
 
