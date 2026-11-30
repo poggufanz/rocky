@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use tree_sitter::{Node, Tree};
 
@@ -21,17 +23,17 @@ pub struct SyntaxNote {
     pub best_practice: &'static str,
 }
 
-#[derive(Clone, Copy)]
 struct Candidate<'a> {
     concept: SyntaxConceptId,
     span: (usize, usize),
-    detail: &'a str,
-    owner: Option<&'a str>,
+    identity: Option<Rc<str>>,
+    owner: Option<Rc<str>>,
+    symbol: Option<&'a str>,
 }
 
 impl<'a> Candidate<'a> {
-    fn key(self) -> (SyntaxConceptId, &'a str) {
-        (self.concept, self.detail)
+    fn key(&self) -> (SyntaxConceptId, Option<Rc<str>>) {
+        (self.concept, self.identity.clone())
     }
 
     fn note(self) -> SyntaxNote {
@@ -39,7 +41,7 @@ impl<'a> Candidate<'a> {
         SyntaxNote {
             concept: self.concept,
             token_span: self.span,
-            symbol: (self.concept == SyntaxConceptId::OptionalProperty).then(|| self.detail.into()),
+            symbol: self.symbol.map(String::from),
             title: entry.title,
             summary: entry.summary,
             best_practice: entry.best_practice,
@@ -98,7 +100,7 @@ fn remove_unchanged<'a>(
     // Match unchanged edges first so a duplicate in inserted text gets the note.
     let mut previous: HashMap<_, _> = before
         .iter()
-        .map(|c| ((c.span, c.key()), c.owner))
+        .map(|c| ((c.span, c.key()), c.owner.clone()))
         .collect();
     after.retain(|c| {
         let (start, end) = c.span;
@@ -113,7 +115,7 @@ fn remove_unchanged<'a>(
             return true;
         };
         let key = (span, c.key());
-        if previous.get(&key).is_some_and(|&owner| owner == c.owner) {
+        if previous.get(&key).is_some_and(|owner| *owner == c.owner) {
             previous.remove(&key);
             false
         } else {
@@ -126,13 +128,13 @@ fn remove_unchanged<'a>(
     let mut counts = HashMap::new();
     for ((_, key), owner) in previous {
         if let Some(owner) = owner {
-            *by_owner.entry((key, owner)).or_insert(0) += 1;
+            *by_owner.entry((key.clone(), owner)).or_insert(0) += 1;
         }
         *counts.entry(key).or_insert(0) += 1;
     }
     after.retain(|c| {
-        if let Some(owner) = c.owner
-            && consume(&mut by_owner, (c.key(), owner))
+        if let Some(owner) = &c.owner
+            && consume(&mut by_owner, (c.key(), owner.clone()))
         {
             consume(&mut counts, c.key());
             false
@@ -157,6 +159,76 @@ fn token<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .find(|child| child.kind() == kind && !child.is_missing())
+}
+
+fn ecma_property_name<'a>(kind: &str, source: &'a str) -> Cow<'a, str> {
+    let body = match kind {
+        "string" => source
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| source.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))),
+        "property_identifier" => Some(source),
+        _ => None,
+    };
+    let Some(body) = body else {
+        return Cow::Borrowed(source);
+    };
+    if !body.contains('\\') {
+        return Cow::Borrowed(body);
+    }
+
+    // Escaped JavaScript names represent UTF-16 code units, including surrogate pairs.
+    decode_property_escapes(body).map_or(Cow::Borrowed(source), Cow::Owned)
+}
+
+fn decode_property_escapes(mut body: &str) -> Option<String> {
+    let mut units = Vec::new();
+    while let Some((plain, escaped)) = body.split_once('\\') {
+        units.extend(plain.encode_utf16());
+        let mut chars = escaped.chars();
+        let escape = chars.next()?;
+        body = chars.as_str();
+        let value = match escape {
+            'u' | 'x' => {
+                let hex = if escape == 'u'
+                    && let Some(braced) = body.strip_prefix('{')
+                {
+                    let (hex, rest) = braced.split_once('}')?;
+                    body = rest;
+                    hex
+                } else {
+                    let (hex, rest) = body.split_at_checked(if escape == 'u' { 4 } else { 2 })?;
+                    body = rest;
+                    hex
+                };
+                if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            }
+            'b' => 8,
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'v' => 11,
+            '0' if !body.as_bytes().first().is_some_and(u8::is_ascii_digit) => 0,
+            '0'..='9' => return None,
+            '\r' => {
+                body = body.strip_prefix('\n').unwrap_or(body);
+                continue;
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => continue,
+            c => c as u32,
+        };
+        if let Ok(unit) = u16::try_from(value) {
+            units.push(unit);
+        } else {
+            units.extend_from_slice(char::from_u32(value)?.encode_utf16(&mut [0; 2]));
+        }
+    }
+    units.extend(body.encode_utf16());
+    String::from_utf16(&units).ok()
 }
 
 fn classify_ecma(
@@ -186,17 +258,18 @@ fn classify_ecma(
             }
         }
         "required_parameter" | "optional_parameter" => {
-            if let Some(method) = node.parent().and_then(|params| params.parent())
+            if let Some(readonly) = token(node, "readonly")
+                && let Some(method) = node.parent().and_then(|params| params.parent())
                 && method.kind() == "method_definition"
                 && method
                     .parent()
                     .is_some_and(|body| body.kind() == "class_body")
-                && method
-                    .child_by_field_name("name")
-                    .is_some_and(|name| node_text(name, src) == "constructor")
+                && method.child_by_field_name("name").is_some_and(|name| {
+                    ecma_property_name(name.kind(), node_text(name, src)) == "constructor"
+                })
                 && token(method, "static").is_none()
             {
-                keyword(Readonly, "readonly");
+                mark(Readonly, readonly);
             }
         }
         "readonly_type" | "index_signature" => keyword(Readonly, "readonly"),
@@ -482,16 +555,40 @@ fn unterminated_start(lang: Lang, node: Node<'_>, src: &str, last_end: usize) ->
     }
 }
 
+enum Unterminated {
+    Opaque,
+    Template { start: usize, end: usize },
+}
+
+fn template_prefix_end(opener: Node<'_>, line_end: usize) -> usize {
+    if let Some(parent) = opener.parent() {
+        let mut cursor = parent.walk();
+        for sibling in parent
+            .children(&mut cursor)
+            .skip_while(|node| *node != opener)
+            .skip(1)
+        {
+            match sibling.kind() {
+                "string_fragment" | "escape_sequence" | "template_substitution" => {}
+                // An unmatched opener is a sibling of the complete substitution nodes.
+                "${" if !sibling.is_missing() => return sibling.start_byte(),
+                _ => break,
+            }
+        }
+    }
+    line_end
+}
+
 fn collect_nodes<'a>(
     lang: Lang,
     tree: &Tree,
     src: &str,
     line: &'a str,
     prefix: usize,
-) -> (Vec<Candidate<'a>>, Option<usize>) {
+) -> (Vec<Candidate<'a>>, Option<Unterminated>) {
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let mut stack = vec![(root, None)];
+    let mut stack: Vec<(_, Option<Rc<str>>)> = vec![(root, None)];
     let mut found = Vec::new();
     let mut last_end = 0;
     let mut unterminated = None;
@@ -511,7 +608,16 @@ fn collect_nodes<'a>(
         };
         if let Some(start) = cutoff {
             found.retain(|c: &Candidate<'_>| c.span.1 + prefix <= start);
-            unterminated = Some(start);
+            unterminated = Some(
+                if lang != Lang::Rust && node.kind() == "`" && start == node.start_byte() {
+                    Unterminated::Template {
+                        start,
+                        end: template_prefix_end(node, line.len()),
+                    }
+                } else {
+                    Unterminated::Opaque
+                },
+            );
             break;
         }
         if !opaque {
@@ -526,7 +632,14 @@ fn collect_nodes<'a>(
                 "property_signature" | "public_field_definition" | "field_declaration"
             ) {
                 node.child_by_field_name("name")
-                    .and_then(|name| original_text(name.byte_range()))
+                    .and_then(|name| {
+                        let text = original_text(name.byte_range())?;
+                        Some(if lang == Lang::Rust {
+                            Rc::from(text)
+                        } else {
+                            Rc::from(ecma_property_name(name.kind(), text).as_ref())
+                        })
+                    })
                     .or(owner)
             } else {
                 owner
@@ -537,12 +650,18 @@ fn collect_nodes<'a>(
                 }
                 let span = (span.start - prefix, span.end - prefix);
                 if line.get(span.0..span.1).is_some() {
-                    let detail = detail.and_then(original_text).unwrap_or("");
+                    let detail = detail.and_then(original_text);
+                    let symbol = detail.filter(|_| concept == SyntaxConceptId::OptionalProperty);
                     found.push(Candidate {
                         concept,
                         span,
-                        detail,
-                        owner,
+                        identity: if symbol.is_some() {
+                            owner.clone()
+                        } else {
+                            detail.map(Rc::from)
+                        },
+                        owner: owner.clone(),
+                        symbol,
                     });
                 }
             };
@@ -554,7 +673,10 @@ fn collect_nodes<'a>(
             if node.child_count() > 0 {
                 let start = stack.len();
                 cursor.reset(node);
-                stack.extend(node.children(&mut cursor).map(|child| (child, owner)));
+                stack.extend(
+                    node.children(&mut cursor)
+                        .map(|child| (child, owner.clone())),
+                );
                 stack[start..].reverse();
                 continue;
             }
@@ -585,11 +707,14 @@ fn collect_fragment<'a>(
         .then(|| collect_nodes(lang, &tree, &source, line, prefix.len()).0)
 }
 
-fn collect_open_template(lang: Lang, line: &str, start: usize) -> Option<Vec<Candidate<'_>>> {
-    if lang == Lang::Rust || line.as_bytes().get(start) != Some(&b'`') {
-        return None;
-    }
-    let source = format!("{line}\n`");
+fn collect_open_template(
+    lang: Lang,
+    line: &str,
+    start: usize,
+    end: usize,
+) -> Option<Vec<Candidate<'_>>> {
+    let visible = line.get(..end)?;
+    let source = format!("{visible}\n`");
     let tree = parse_tree(lang, &source)?;
     let template = tree
         .root_node()
@@ -598,7 +723,7 @@ fn collect_open_template(lang: Lang, line: &str, start: usize) -> Option<Vec<Can
     (template.kind() == "template_string"
         && !template.has_error()
         && template.byte_range() == (start..source.len()))
-        .then(|| collect_nodes(lang, &tree, &source, line, 0).0)
+        .then(|| collect_nodes(lang, &tree, &source, visible, 0).0)
 }
 
 fn collect(lang: Lang, line: &str, prefer_member: bool) -> (Vec<Candidate<'_>>, LineContext) {
@@ -608,11 +733,14 @@ fn collect(lang: Lang, line: &str, prefer_member: bool) -> (Vec<Candidate<'_>>, 
         return (Vec::new(), AsWritten);
     };
     let (direct, unterminated) = collect_nodes(lang, &tree, line, line, 0);
-    if let Some(start) = unterminated {
-        return (
-            collect_open_template(lang, line, start).unwrap_or(direct),
-            AsWritten,
-        );
+    if let Some(tail) = unterminated {
+        let notes = match tail {
+            Unterminated::Opaque => direct,
+            Unterminated::Template { start, end } => {
+                collect_open_template(lang, line, start, end).unwrap_or(direct)
+            }
+        };
+        return (notes, AsWritten);
     }
 
     let ts = matches!(lang, Lang::Typescript | Lang::Tsx);
@@ -1083,6 +1211,126 @@ mod tests {
             assert_notes(lang, None, "const s = `literal ${obj?.x", &[]);
             assert_notes(lang, None, "// const s = `literal ${obj?.x}", &[]);
             assert_notes(lang, Some("const s = `old ${obj?.x}"), new, &[]);
+        }
+    }
+
+    #[test]
+    fn readonly_parameter_properties_accept_quoted_constructor_names() {
+        for new in [
+            r#"class X { "constructor"(readonly count: number) {} }"#,
+            "class X { 'constructor'(readonly café: number) {} }",
+            r#"class X { "\x63onstructor"(readonly count: number) {} }"#,
+        ] {
+            assert_notes(Typescript, None, new, &[(Readonly, "readonly")]);
+            let start = new.find("readonly").unwrap();
+            assert_eq!(
+                explain_diff_change(Typescript, None, new)[0].token_span,
+                (start, start + 8)
+            );
+        }
+        assert_notes(
+            Typescript,
+            None,
+            r#"class X { "not constructor"(readonly count: number) {} }"#,
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            None,
+            r#"const x = { "constructor"(readonly count: number) {} };"#,
+            &[],
+        );
+    }
+
+    #[test]
+    fn equivalent_property_spellings_keep_the_existing_occurrence() {
+        let old = "type T = { a: unknown };";
+        for new in [
+            r#"type T = { b: unknown; "a": unknown };"#,
+            "type T = { b: unknown; 'a': unknown };",
+            r#"type T = { b: unknown; "\u0061": unknown };"#,
+        ] {
+            assert_notes(Typescript, Some(old), new, &[(UnknownType, "unknown")]);
+            assert_eq!(
+                explain_diff_change(Typescript, Some(old), new)[0].token_span,
+                (14, 21)
+            );
+        }
+        assert_notes(
+            Typescript,
+            Some("type T = { café?: unknown };"),
+            r#"type T = { 'caf\u00E9'?: unknown };"#,
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            Some("type T = { a?: unknown };"),
+            r#"type T = { "\u{61}"?: unknown };"#,
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            Some(r#"type T = { "a"?: unknown };"#),
+            r#"type T = { \u0061?: unknown };"#,
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            Some(r#"type T = { "😀"?: unknown };"#),
+            r#"type T = { "\uD83D\uDE00"?: unknown };"#,
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            Some("type T = { a?: unknown };"),
+            r#"type T = { " a"?: unknown };"#,
+            &[(OptionalProperty, "?")],
+        );
+        let new = r#"type T = { "café"?: string };"#;
+        let result = explain_diff_change(Typescript, None, new);
+        assert_eq!(result[0].symbol.as_deref(), Some(r#""café""#));
+        assert_eq!(&new[result[0].token_span.0..result[0].token_span.1], "?");
+        assert_notes(
+            Typescript,
+            Some(old),
+            r#"type T = { "b": unknown; " a": unknown };"#,
+            &[(UnknownType, "unknown")],
+        );
+    }
+
+    #[test]
+    fn a_later_unfinished_substitution_keeps_earlier_complete_code() {
+        for lang in [Javascript, Typescript, Tsx] {
+            let repro = "const s = `literal ${obj?.x} xx ${";
+            assert_notes(lang, None, repro, &[(OptionalChaining, "?.")]);
+            let start = repro.find("?.").unwrap();
+            assert_eq!(
+                explain_diff_change(lang, None, repro)[0].token_span,
+                (start, start + 2)
+            );
+
+            let new = "const s = `é fake?.y \\${fake?.z} ${obj?.x} xx ${unused ?? obj?.later";
+            assert_notes(lang, None, new, &[(OptionalChaining, "?.")]);
+            let start = new.find("?.x").unwrap();
+            assert_eq!(
+                explain_diff_change(lang, None, new)[0].token_span,
+                (start, start + 2)
+            );
+            assert_notes(lang, Some("const s = `${obj?.x}"), new, &[]);
+            assert_notes(
+                lang,
+                None,
+                "const s = `${obj?.x} unfinished ${call(\"${ fake?.y",
+                &[(OptionalChaining, "?.")],
+            );
+            assert_notes(
+                lang,
+                None,
+                "const s = `${`nested ${obj?.x}`} ${a ?? b} incomplete ${`raw ${should?.ignore}",
+                &[(OptionalChaining, "?."), (NullishCoalescing, "??")],
+            );
+            assert_notes(lang, None, "// `${obj?.x} xx ${", &[]);
+            assert_notes(lang, None, "const s = `some text ${obj?.x", &[]);
         }
     }
 
