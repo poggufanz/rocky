@@ -182,8 +182,8 @@ pub fn syntax_glossary(concept: SyntaxConceptId) -> SyntaxGlossaryEntry {
         ),
         Async => (
             "Async function",
-            "An async function returns a promise and can suspend at await expressions.",
-            "Handle rejection where the caller can recover or add useful context.",
+            "Calling an ordinary async function returns a promise, and calling an async generator function returns an async generator object.",
+            "Handle rejections when awaiting the promise or iterating over the generator.",
         ),
         Await => (
             "Await expression",

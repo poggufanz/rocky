@@ -5,7 +5,8 @@ use tree_sitter::{Node, Tree};
 
 use crate::model::MAX_BYTES;
 use crate::syntax::{
-    first_non_comment_named_child, is_comment_kind, node_text, parse_tree, walk_leaves,
+    first_non_comment_named_child, is_comment_kind, node_text, parse_tree,
+    single_non_comment_named_child, walk_leaves,
 };
 use crate::{Lang, SyntaxConceptId, syntax_glossary};
 
@@ -25,6 +26,7 @@ struct Candidate<'a> {
     concept: SyntaxConceptId,
     span: (usize, usize),
     detail: &'a str,
+    owner: Option<&'a str>,
 }
 
 impl<'a> Candidate<'a> {
@@ -57,9 +59,15 @@ pub fn explain_diff_change(lang: Lang, old_line: Option<&str>, new_line: &str) -
         return Vec::new();
     }
 
-    let mut added = collect(lang, new_line);
-    if let Some(old_line) = old_line.filter(|_| !added.is_empty()) {
-        remove_unchanged(old_line, new_line, collect(lang, old_line), &mut added);
+    let (mut added, new_context) = collect(lang, new_line, false);
+    if let Some(old_line) =
+        old_line.filter(|_| !added.is_empty() || new_context == LineContext::PossibleMember)
+    {
+        let (before, old_context) = collect(lang, old_line, new_context == LineContext::Member);
+        if new_context == LineContext::PossibleMember && old_context == LineContext::Member {
+            added = collect(lang, new_line, true).0;
+        }
+        remove_unchanged(old_line, new_line, before, &mut added);
     }
     let mut seen = HashSet::new();
     added
@@ -88,7 +96,10 @@ fn remove_unchanged<'a>(
         .take_while(|(a, b)| a == b)
         .count();
     // Match unchanged edges first so a duplicate in inserted text gets the note.
-    let mut previous: HashSet<_> = before.iter().map(|c| (c.span, c.key())).collect();
+    let mut previous: HashMap<_, _> = before
+        .iter()
+        .map(|c| ((c.span, c.key()), c.owner))
+        .collect();
     after.retain(|c| {
         let (start, end) = c.span;
         let span = if end <= prefix {
@@ -101,20 +112,45 @@ fn remove_unchanged<'a>(
         } else {
             return true;
         };
-        !previous.remove(&(span, c.key()))
+        let key = (span, c.key());
+        if previous.get(&key).is_some_and(|&owner| owner == c.owner) {
+            previous.remove(&key);
+            false
+        } else {
+            true
+        }
     });
 
+    // Reserve repeated occurrences in the same property before matching by count.
+    let mut by_owner = HashMap::new();
     let mut counts = HashMap::new();
-    for (_, key) in previous {
+    for ((_, key), owner) in previous {
+        if let Some(owner) = owner {
+            *by_owner.entry((key, owner)).or_insert(0) += 1;
+        }
         *counts.entry(key).or_insert(0) += 1;
     }
-    after.retain(|c| match counts.get_mut(&c.key()) {
+    after.retain(|c| {
+        if let Some(owner) = c.owner
+            && consume(&mut by_owner, (c.key(), owner))
+        {
+            consume(&mut counts, c.key());
+            false
+        } else {
+            true
+        }
+    });
+    after.retain(|c| !consume(&mut counts, c.key()));
+}
+
+fn consume<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: K) -> bool {
+    match counts.get_mut(&key) {
         Some(count) if *count > 0 => {
             *count -= 1;
-            false
+            true
         }
-        _ => true,
-    });
+        _ => false,
+    }
 }
 
 fn token<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
@@ -147,6 +183,20 @@ fn classify_ecma(
                     question.byte_range(),
                     Some(name.byte_range()),
                 );
+            }
+        }
+        "required_parameter" | "optional_parameter" => {
+            if let Some(method) = node.parent().and_then(|params| params.parent())
+                && method.kind() == "method_definition"
+                && method
+                    .parent()
+                    .is_some_and(|body| body.kind() == "class_body")
+                && method
+                    .child_by_field_name("name")
+                    .is_some_and(|name| node_text(name, src) == "constructor")
+                && token(method, "static").is_none()
+            {
+                keyword(Readonly, "readonly");
             }
         }
         "readonly_type" | "index_signature" => keyword(Readonly, "readonly"),
@@ -438,15 +488,15 @@ fn collect_nodes<'a>(
     src: &str,
     line: &'a str,
     prefix: usize,
-) -> (Vec<Candidate<'a>>, bool) {
+) -> (Vec<Candidate<'a>>, Option<usize>) {
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let mut stack = vec![root];
+    let mut stack = vec![(root, None)];
     let mut found = Vec::new();
     let mut last_end = 0;
-    let mut unterminated = false;
+    let mut unterminated = None;
     let recovering = root.has_error() && prefix == 0;
-    while let Some(node) = stack.pop() {
+    while let Some((node, owner)) = stack.pop() {
         if node.is_missing() {
             continue;
         }
@@ -461,24 +511,38 @@ fn collect_nodes<'a>(
         };
         if let Some(start) = cutoff {
             found.retain(|c: &Candidate<'_>| c.span.1 + prefix <= start);
-            unterminated = true;
+            unterminated = Some(start);
             break;
         }
         if !opaque {
+            let original_text = |range: Range<usize>| {
+                if range.start < prefix {
+                    return None;
+                }
+                line.get(range.start - prefix..range.end - prefix)
+            };
+            let owner = if matches!(
+                node.kind(),
+                "property_signature" | "public_field_definition" | "field_declaration"
+            ) {
+                node.child_by_field_name("name")
+                    .and_then(|name| original_text(name.byte_range()))
+                    .or(owner)
+            } else {
+                owner
+            };
             let emit = |concept, span: Range<usize>, detail: Option<Range<usize>>| {
                 if span.start < prefix || span.is_empty() {
                     return;
                 }
                 let span = (span.start - prefix, span.end - prefix);
                 if line.get(span.0..span.1).is_some() {
-                    let detail = detail
-                        .filter(|range| range.start >= prefix)
-                        .and_then(|range| line.get(range.start - prefix..range.end - prefix))
-                        .unwrap_or("");
+                    let detail = detail.and_then(original_text).unwrap_or("");
                     found.push(Candidate {
                         concept,
                         span,
                         detail,
+                        owner,
                     });
                 }
             };
@@ -490,7 +554,7 @@ fn collect_nodes<'a>(
             if node.child_count() > 0 {
                 let start = stack.len();
                 cursor.reset(node);
-                stack.extend(node.children(&mut cursor));
+                stack.extend(node.children(&mut cursor).map(|child| (child, owner)));
                 stack[start..].reverse();
                 continue;
             }
@@ -502,20 +566,88 @@ fn collect_nodes<'a>(
     (found, unterminated)
 }
 
-fn collect(lang: Lang, line: &str) -> Vec<Candidate<'_>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineContext {
+    AsWritten,
+    PossibleMember,
+    Member,
+}
+
+fn collect_fragment<'a>(
+    lang: Lang,
+    line: &'a str,
+    prefix: &str,
+    suffix: &str,
+) -> Option<Vec<Candidate<'a>>> {
+    let source = format!("{prefix}{line}{suffix}");
+    let tree = parse_tree(lang, &source)?;
+    (!tree.root_node().has_error())
+        .then(|| collect_nodes(lang, &tree, &source, line, prefix.len()).0)
+}
+
+fn collect_open_template(lang: Lang, line: &str, start: usize) -> Option<Vec<Candidate<'_>>> {
+    if lang == Lang::Rust || line.as_bytes().get(start) != Some(&b'`') {
+        return None;
+    }
+    let source = format!("{line}\n`");
+    let tree = parse_tree(lang, &source)?;
+    let template = tree
+        .root_node()
+        .descendant_for_byte_range(start, source.len())?;
+    // Require the synthetic delimiter to close this opener, including all its substitutions.
+    (template.kind() == "template_string"
+        && !template.has_error()
+        && template.byte_range() == (start..source.len()))
+        .then(|| collect_nodes(lang, &tree, &source, line, 0).0)
+}
+
+fn collect(lang: Lang, line: &str, prefer_member: bool) -> (Vec<Candidate<'_>>, LineContext) {
+    use LineContext::*;
+
     let Some(tree) = parse_tree(lang, line) else {
-        return Vec::new();
+        return (Vec::new(), AsWritten);
     };
     let (direct, unterminated) = collect_nodes(lang, &tree, line, line, 0);
-    if unterminated || !tree.root_node().has_error() {
-        return direct;
+    if let Some(start) = unterminated {
+        return (
+            collect_open_template(lang, line, start).unwrap_or(direct),
+            AsWritten,
+        );
     }
 
-    let trimmed = line.trim();
     let ts = matches!(lang, Lang::Typescript | Lang::Tsx);
-    let rust = lang == Lang::Rust;
+    let root = tree.root_node();
+    if !root.has_error() {
+        if ts
+            && single_non_comment_named_child(root).is_some_and(|n| n.kind() == "labeled_statement")
+        {
+            // Well-known utility types can indicate an indented member even on an added row.
+            // A paired member can disambiguate other labels, including `field: unknown`.
+            if (prefer_member || line.starts_with(char::is_whitespace))
+                && let Some(member) = collect_type_member(lang, line)
+                && (prefer_member
+                    || member.iter().any(|c| {
+                        matches!(
+                            c.concept,
+                            SyntaxConceptId::PickType
+                                | SyntaxConceptId::OmitType
+                                | SyntaxConceptId::RecordType
+                                | SyntaxConceptId::PartialType
+                                | SyntaxConceptId::RequiredType
+                        )
+                    }))
+            {
+                return (member, Member);
+            }
+            return (direct, PossibleMember);
+        }
+        return (direct, AsWritten);
+    }
+
     // Prefer the original parse. Try narrow fragment contexts only after a syntax error,
     // and only accept a context that parses cleanly with its synthetic scaffolding.
+    let trimmed = line.trim();
+    let rust = lang == Lang::Rust;
     let has_brace = trimmed.contains('{');
     let fragments = [
         (has_brace, "", "\n}"),
@@ -531,14 +663,17 @@ fn collect(lang: Lang, line: &str) -> Vec<Candidate<'_>> {
             "\n} from '';",
         ),
         (rust && trimmed.starts_with('.'), "__rocky_value", "\n;"),
-        (!rust && trimmed.starts_with("?."), "__rocky_value", "\n;"),
+        (
+            !rust && (trimmed.starts_with("?.") || trimmed.starts_with("??")),
+            "__rocky_value",
+            "\n;",
+        ),
         (ts && trimmed.starts_with("as "), "__rocky_value ", "\n;"),
         (
             ts && trimmed.starts_with(['|', '&']),
             "type __Rocky = ",
             "\n;",
         ),
-        (ts, "type __Rocky = {\n", "\n};"),
         (
             !rust && has_brace && trimmed.starts_with("async "),
             "class __Rocky {\n",
@@ -547,16 +682,18 @@ fn collect(lang: Lang, line: &str) -> Vec<Candidate<'_>> {
         (rust, "struct __Rocky {\n", "\n}"),
     ];
     for (enabled, prefix, suffix) in fragments {
-        if enabled {
-            let source = format!("{prefix}{line}{suffix}");
-            if let Some(tree) = parse_tree(lang, &source)
-                && !tree.root_node().has_error()
-            {
-                return collect_nodes(lang, &tree, &source, line, prefix.len()).0;
-            }
+        if enabled && let Some(notes) = collect_fragment(lang, line, prefix, suffix) {
+            return (notes, AsWritten);
         }
     }
-    direct
+    if ts && let Some(notes) = collect_type_member(lang, line) {
+        return (notes, Member);
+    }
+    (direct, AsWritten)
+}
+
+fn collect_type_member(lang: Lang, line: &str) -> Option<Vec<Candidate<'_>>> {
+    collect_fragment(lang, line, "type __Rocky = {\n", "\n};")
 }
 
 #[cfg(test)]
@@ -812,6 +949,157 @@ mod tests {
             None,
             "const x = `literal ${obj?.foo}`;",
             &[(OptionalChaining, "?.")],
+        );
+    }
+
+    #[test]
+    fn delta_preserves_the_span_of_the_new_repeated_concept() {
+        let old = "type Old = { a: string; b: unknown; };";
+        let new = "type New = { a: unknown; b: unknown; c: string; };";
+        assert_notes(Typescript, Some(old), new, &[(UnknownType, "unknown")]);
+        assert_eq!(
+            explain_diff_change(Typescript, Some(old), new)[0].token_span,
+            (16, 23)
+        );
+
+        let old = "type Old = { a: string; b: unknown };";
+        let new = "type New = { a: unknown; b: unknown; c: unknown };";
+        assert_eq!(
+            explain_diff_change(Typescript, Some(old), new)[0].token_span,
+            (16, 23)
+        );
+    }
+
+    #[test]
+    fn type_members_use_a_shared_context_on_both_sides() {
+        assert_notes(
+            Typescript,
+            Some("  field: unknown;"),
+            "  field?: unknown;",
+            &[(OptionalProperty, "?")],
+        );
+        assert_notes(
+            Typescript,
+            Some("  field?: string;"),
+            "  field: unknown;",
+            &[(UnknownType, "unknown")],
+        );
+        assert_notes(
+            Typescript,
+            Some("  field?: unknown;"),
+            "  field: unknown;",
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            None,
+            "  value: Record<string, string>;",
+            &[(RecordType, "Record")],
+        );
+        assert_notes(
+            Typescript,
+            Some("  value: Record<string, string>;"),
+            "  value?: Record<string, string>;",
+            &[(OptionalProperty, "?")],
+        );
+        assert_notes(Typescript, None, "  label: unknown;", &[]);
+        assert_notes(
+            Typescript,
+            None,
+            "  label: run<Record<string, string>>();",
+            &[(RecordType, "Record")],
+        );
+        assert_notes(Javascript, None, "  label: unknown;", &[]);
+    }
+
+    #[test]
+    fn readonly_constructor_parameter_property_has_a_note() {
+        assert_notes(
+            Typescript,
+            None,
+            "class X { constructor(readonly count: number) {} }",
+            &[(Readonly, "readonly")],
+        );
+        assert_notes(
+            Typescript,
+            None,
+            "class X { constructor(public readonly café: number) {} }",
+            &[(Readonly, "readonly")],
+        );
+        assert_notes(
+            Typescript,
+            None,
+            "class X { constructor(readonly: number) {} }",
+            &[],
+        );
+        assert_notes(
+            Typescript,
+            None,
+            "const x = { constructor(readonly value: number) {} };",
+            &[],
+        );
+    }
+
+    #[test]
+    fn leading_nullish_coalescing_keeps_its_original_span() {
+        let new = "    ?? defaultValue;";
+        assert_notes(Javascript, None, new, &[(NullishCoalescing, "??")]);
+        assert_eq!(
+            explain_diff_change(Javascript, None, new)[0].token_span,
+            (4, 6)
+        );
+        assert_notes(
+            Typescript,
+            None,
+            "  ?? obj?.fallback",
+            &[(NullishCoalescing, "??"), (OptionalChaining, "?.")],
+        );
+        assert_notes(Javascript, None, "  ??= defaultValue;", &[]);
+    }
+
+    #[test]
+    fn an_open_template_keeps_complete_substitutions() {
+        let new = "const s = `é raw?.text ${obj?.x}";
+        for lang in [Javascript, Typescript, Tsx] {
+            assert_notes(
+                lang,
+                None,
+                "const s = `literal ${obj?.x}",
+                &[(OptionalChaining, "?.")],
+            );
+            assert_notes(lang, None, new, &[(OptionalChaining, "?.")]);
+            let start = new.rfind("?.").unwrap();
+            assert_eq!(
+                explain_diff_change(lang, None, new)[0].token_span,
+                (start, start + 2)
+            );
+            assert_notes(
+                lang,
+                None,
+                "const s = `literal ${obj?.x}tail\\",
+                &[(OptionalChaining, "?.")],
+            );
+            assert_notes(lang, None, "const s = `literal \\${obj?.x}", &[]);
+            assert_notes(lang, None, "const s = `literal ${obj?.x", &[]);
+            assert_notes(lang, None, "// const s = `literal ${obj?.x}", &[]);
+            assert_notes(lang, Some("const s = `old ${obj?.x}"), new, &[]);
+        }
+    }
+
+    #[test]
+    fn async_generator_note_describes_the_return_value() {
+        let source = "async function* values() { yield 1; }";
+        assert_notes(Javascript, None, source, &[(Async, "async")]);
+        let note = &explain_diff_change(Javascript, None, source)[0];
+        assert!(
+            note.summary.contains("async generator object"),
+            "{}",
+            note.summary
+        );
+        assert!(
+            note.summary.contains("returns a promise"),
+            "{}",
+            note.summary
         );
     }
 
