@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use rocky_facts::{DiffAnchorKey, DiffSyntax, SyntaxConceptId, SyntaxOccurrence, lang_for_path};
 use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
-use similar::{DiffTag, TextDiff};
+use similar::{DiffOp, DiffTag, TextDiff};
 
 use super::{MAX_SINGLE_LINE_BYTES, push_chunked_diff_lines_with_limit};
 
@@ -41,6 +41,7 @@ pub(super) fn annotated_rows(
     let mut annotated = HashMap::new();
 
     for hunk in diff.grouped_ops(HUNK_CONTEXT) {
+        let (moved_old, moved_new) = moved_rows(diff, &hunk);
         let mut seen = HashSet::new();
         'ops: for op in hunk {
             if seen.len() == NOTES_PER_HUNK {
@@ -49,6 +50,9 @@ pub(super) fn annotated_rows(
             let (tag, old, new) = op.as_tag_tuple();
             let groups = match tag {
                 DiffTag::Insert => vec![(new, None)],
+                DiffTag::Replace if old.clone().all(|row| moved_old.contains(&row)) => {
+                    vec![(new, None)]
+                }
                 DiffTag::Replace => replacement_rows(
                     diff,
                     (&before, &old_ranges, old),
@@ -60,7 +64,15 @@ pub(super) fn annotated_rows(
                 let old = old.map(|rows| (&before, region(&old_ranges, rows)));
                 let bytes = region(&new_ranges, new.clone());
                 let start = bytes.start;
-                let mut notes = after.explain_region(bytes, old).into_iter().peekable();
+                let mut notes = after
+                    .explain_region_filtered(
+                        bytes,
+                        old,
+                        |offset| !has_moved(&moved_new, &new_ranges, offset),
+                        |offset| !has_moved(&moved_old, &old_ranges, offset),
+                    )
+                    .into_iter()
+                    .peekable();
                 for row in new {
                     if seen.len() == NOTES_PER_HUNK {
                         break 'ops;
@@ -102,6 +114,43 @@ pub(super) fn annotated_rows(
         }
     }
     annotated
+}
+
+fn has_moved(rows: &HashSet<usize>, ranges: &[Range<usize>], offset: usize) -> bool {
+    !rows.is_empty() && rows.contains(&ranges.partition_point(|range| range.end <= offset))
+}
+
+fn moved_rows(diff: &TextDiff<'_, '_, str>, hunk: &[DiffOp]) -> (HashSet<usize>, HashSet<usize>) {
+    let mut deleted = HashMap::new();
+    let mut added = HashMap::new();
+    for (index, op) in hunk.iter().enumerate() {
+        let (tag, old, new) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            continue;
+        }
+        for row in old {
+            let text = diff.old_slice(row).unwrap_or_default();
+            deleted
+                .entry(text)
+                .and_modify(|row| *row = None)
+                .or_insert(Some((row, index)));
+        }
+        for row in new {
+            let text = diff.new_slice(row).unwrap_or_default();
+            added
+                .entry(text)
+                .and_modify(|row| *row = None)
+                .or_insert(Some((row, index)));
+        }
+    }
+    added
+        .into_iter()
+        .filter_map(|(text, row)| {
+            let (new, new_op) = row?;
+            let (old, old_op) = deleted.remove(text)??;
+            (old_op != new_op).then_some((old, new))
+        })
+        .unzip()
 }
 
 fn line_ranges<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Range<usize>> {

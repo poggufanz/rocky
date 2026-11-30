@@ -921,7 +921,7 @@ fn coverage_and_outside_lines() {
     };
     assert_eq!(
         partial_id.coverage,
-        "Sebagian \u{00b7} daemon sempat mati, rekaman terlambat"
+        "Sebagian \u{00b7} daemon sempat mati, rekaman tidak lengkap"
     );
     assert_eq!(
         partial_id.outside.as_deref(),
@@ -935,7 +935,7 @@ fn coverage_and_outside_lines() {
     };
     assert_eq!(
         partial_en.coverage,
-        "Partial \u{00b7} daemon was down, capture late"
+        "Partial \u{00b7} daemon was down, capture incomplete"
     );
     assert_eq!(
         partial_en.outside.as_deref(),

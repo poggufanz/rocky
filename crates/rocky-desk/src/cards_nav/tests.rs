@@ -136,17 +136,22 @@ fn assert_selected_turn_handoff(saved_first: bool) {
 
 #[test]
 fn final_review_card_push_closes_a_diff_when_its_sequence_changes_path() {
-    assert_new_revision_closes_diff(RevisionSource::Push);
+    assert_new_revision_closes_diff(RevisionSource::Push, false);
+}
+
+#[test]
+fn final_review_card_push_closes_a_diff_when_the_last_block_is_retracted() {
+    assert_new_revision_closes_diff(RevisionSource::Push, true);
 }
 
 #[test]
 fn final_review_detail_reply_closes_a_diff_when_its_sequence_changes_path() {
-    assert_new_revision_closes_diff(RevisionSource::Detail);
+    assert_new_revision_closes_diff(RevisionSource::Detail, false);
 }
 
 #[test]
 fn residual_review_card_list_reply_closes_a_diff_and_refreshes_the_selected_card() {
-    assert_new_revision_closes_diff(RevisionSource::List);
+    assert_new_revision_closes_diff(RevisionSource::List, false);
 }
 
 enum RevisionSource {
@@ -155,7 +160,7 @@ enum RevisionSource {
     List,
 }
 
-fn assert_new_revision_closes_diff(source: RevisionSource) {
+fn assert_new_revision_closes_diff(source: RevisionSource, retract: bool) {
     let mut view = View::CardDetail;
     let mut cards = CardsModel::new();
     let original = sample_card("changed");
@@ -197,7 +202,11 @@ fn assert_new_revision_closes_diff(source: RevisionSource) {
 
     let mut revised = original;
     revised.rev += 1;
-    revised.blocks[0].path = "src/late.rs".into();
+    if retract {
+        revised.blocks.clear();
+    } else {
+        revised.blocks[0].path = "src/late.rs".into();
+    }
     let announcement = match source {
         RevisionSource::Push => Some(ServerMsg::Card {
             item: revised.clone(),
@@ -284,8 +293,27 @@ fn assert_new_revision_closes_diff(source: RevisionSource) {
     let DetailState::Ready(ready) = detail.as_ref().unwrap().state() else {
         panic!("expected refreshed card");
     };
-    assert_eq!(ready.blocks().next().unwrap().path, "src/late.rs");
-    assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 5).is_some());
+    assert_eq!(
+        ready.blocks().next().map(|block| block.path.as_str()),
+        (!retract).then_some("src/late.rs")
+    );
+    if retract {
+        assert_eq!(
+            map_workspace_key(
+                "d",
+                false,
+                false,
+                WorkspaceKeyState {
+                    view,
+                    detail: detail.as_ref(),
+                    ..WorkspaceKeyState::default()
+                },
+            ),
+            None
+        );
+    } else {
+        assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 5).is_some());
+    }
 }
 
 #[test]

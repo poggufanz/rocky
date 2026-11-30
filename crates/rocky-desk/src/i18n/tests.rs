@@ -762,8 +762,8 @@ fn card_samples_covers_every_variant_and_label_full_details() {
         ),
         (
             CoverageReason::CaptureLate,
-            "rekaman terlambat",
-            "capture late",
+            "rekaman tidak lengkap",
+            "capture incomplete",
         ),
         (CoverageReason::CaptureOff, "rekaman mati", "capture off"),
         (

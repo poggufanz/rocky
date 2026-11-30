@@ -2864,6 +2864,7 @@ fn review_r3_pending_revision_keeps_a_competitor_that_expires_before_capture() {
     assert_eq!(first.blocks[0].path, "src/command.ts");
     assert_eq!(first.blocks[0].bash.as_ref().unwrap().candidates, 1);
     assert_eq!(first.flow[0].seqs, [first.blocks[0].seq]);
+    wait_for_card_builds(&mut engine, &ctx, 3_100);
 
     let flushes = ingest_command_events(
         &mut engine,
@@ -2942,6 +2943,483 @@ fn command_capture(engine: &mut Engine, fx: &Fixture, started_ms: u64, at_ms: u6
         at_ms,
         coverage: "complete".into(),
     }]);
+}
+
+#[test]
+fn final_review_open_turn_keeps_expired_overlaps() {
+    for (kind, expected) in [
+        ("command", Some(2)),
+        ("edit", None),
+        ("other-path", Some(1)),
+        ("later", Some(1)),
+        ("other-root", Some(1)),
+    ] {
+        let fx = Fixture::new("a");
+        let other = Fixture::new("b");
+        let b = if kind == "other-root" { &other } else { &fx };
+        let ctx = fx.ctx(true);
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let t = |s, n| command_turn_event(&fx, s, n);
+        let path = b.file_abs(if kind == "other-path" {
+            "src/other.ts"
+        } else {
+            "src/command.ts"
+        });
+        let (pre, post) = if matches!(kind, "command" | "other-root") {
+            (
+                bash_pre_event("b", &b.repo_canon, &b.transcript_path, "b", "node write.js"),
+                bash_post_event("b", &b.repo_canon, &b.transcript_path, "b"),
+            )
+        } else {
+            (
+                edit_pre_event("b", &b.repo_canon, &b.transcript_path, "b", &path),
+                edit_post_event("b", &b.repo_canon, &b.transcript_path, "b", &path),
+            )
+        };
+        let b_start = if kind == "later" { 1_560 } else { 1_100 };
+        let events = vec![
+            (t("a", "UserPromptSubmit"), 1_000),
+            (command_turn_event(b, "b", "UserPromptSubmit"), 1_010),
+            (
+                bash_pre_event("a", &fx.repo_canon, &fx.transcript_path, "a", "git status"),
+                1_050,
+            ),
+            (pre, b_start),
+            (post, b_start + 40),
+            (
+                bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                1_450,
+            ),
+            (command_turn_event(b, "b", "Stop"), 1_650),
+        ];
+        engine.on_ingest(
+            &IngestOutput {
+                events,
+                ..Default::default()
+            },
+            &mut |cwd| {
+                if cwd == b.repo_canon {
+                    b.repo_info()
+                } else {
+                    fx.repo_info()
+                }
+            },
+            1_650,
+        );
+        record_command_version(&fx, 1_500);
+        command_capture(&mut engine, &fx, 1_475, 1_550);
+        command_capture(&mut engine, &fx, 1_660, 1_680);
+        if matches!(kind, "command" | "edit") {
+            let short = poll_until_cards(&mut engine, 1_700, &ctx, 1).remove(0);
+            assert_eq!(short.session_id, "b");
+            if kind == "command" {
+                assert_eq!(short.blocks[0].bash.as_ref().unwrap().candidates, 2);
+            }
+        }
+        engine.poll(62_000, &ctx);
+        ingest_command_events(&mut engine, &fx, vec![(t("a", "Stop"), 65_000)], 65_000);
+        if let Some(candidates) = expected {
+            let long = poll_until_cards(&mut engine, 65_000, &ctx, 1)
+                .into_iter()
+                .find(|card| card.session_id == "a")
+                .unwrap_or_else(|| poll_until_cards(&mut engine, 65_000, &ctx, 1).remove(0));
+            assert_eq!(long.session_id, "a");
+            assert_eq!(
+                long.blocks[0].bash.as_ref().unwrap().candidates,
+                candidates,
+                "{kind}"
+            );
+            assert_eq!(long.flow[0].seqs.is_empty(), candidates != 1, "{kind}");
+        } else {
+            assert_no_cards_for(&mut engine, 65_000, &ctx, Duration::from_millis(150));
+        }
+    }
+}
+
+#[test]
+fn final_review_successive_turns_prefer_direct_edit_at_the_same_path() {
+    let fx = Fixture::new("a");
+    let mut engine = Engine::new(fx.home.clone(), 1);
+    let ctx = fx.ctx(true);
+    let t = |n| command_turn_event(&fx, "a", n);
+    let path = fx.file_abs("src/command.ts");
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![
+            (t("UserPromptSubmit"), 1_000),
+            (
+                bash_pre_event("a", &fx.repo_canon, &fx.transcript_path, "a", "git status"),
+                1_100,
+            ),
+            (
+                bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                1_200,
+            ),
+            (t("Stop"), 1_210),
+            (t("UserPromptSubmit"), 1_250),
+            (
+                edit_pre_event("a", &fx.repo_canon, &fx.transcript_path, "b", &path),
+                1_300,
+            ),
+            (
+                edit_post_event("a", &fx.repo_canon, &fx.transcript_path, "b", &path),
+                1_350,
+            ),
+            (t("Stop"), 1_450),
+        ],
+        1_450,
+    );
+    record_command_version(&fx, 1_510);
+    command_capture(&mut engine, &fx, 1_490, 1_550);
+    let cards = poll_until_cards(&mut engine, 1_600, &ctx, 1);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].started_ms, 1_250);
+    assert_eq!(cards[0].blocks[0].via, BlockVia::Edit);
+    assert_eq!(cards[0].flow[0].seqs, [1]);
+    assert_no_cards_for(&mut engine, 1_600, &ctx, Duration::from_millis(100));
+}
+
+#[test]
+fn final_review_retracts_last_persisted_block_and_flow_links() {
+    use rockyd::cards::storage::CardStore;
+    for kind in ["same-turn-command", "other-turn-edit"] {
+        let fx = Fixture::new("a");
+        let ctx = fx.ctx(true);
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let t = |s, n| command_turn_event(&fx, s, n);
+        let pre = |id| {
+            bash_pre_event(
+                "a",
+                &fx.repo_canon,
+                &fx.transcript_path,
+                id,
+                "node write.js",
+            )
+        };
+        let post = |id| bash_post_event("a", &fx.repo_canon, &fx.transcript_path, id);
+        ingest_command_events(
+            &mut engine,
+            &fx,
+            vec![
+                (t("a", "UserPromptSubmit"), 1_000),
+                (t("b", "UserPromptSubmit"), 1_001),
+                (pre("1"), 1_100),
+                (post("1"), 1_450),
+                (t("a", "Stop"), 1_650),
+            ],
+            1_650,
+        );
+        record_command_version(&fx, 1_500);
+        command_capture(&mut engine, &fx, 1_475, 1_550);
+        let first = poll_until_cards(&mut engine, 1_700, &ctx, 1).remove(0);
+        let mut store = CardStore::new(fx.home.clone());
+        store.append(&first).unwrap();
+        assert_eq!(first.flow[0].seqs, [1]);
+        let original = store.get(&first.card_id).unwrap();
+        assert!(matches!(
+            build_block_diff(1, &original, 1, 0, &fx.home, true),
+            ServerMsg::BlockDiff { missing: false, .. }
+        ));
+        let events = if kind == "same-turn-command" {
+            vec![(pre("2"), 1_120), (post("2"), 1_460)]
+        } else {
+            let path = fx.file_abs("src/command.ts");
+            vec![
+                (
+                    edit_pre_event("b", &fx.repo_canon, &fx.transcript_path, "b", &path),
+                    1_120,
+                ),
+                (
+                    edit_post_event("b", &fx.repo_canon, &fx.transcript_path, "b", &path),
+                    1_460,
+                ),
+                (t("b", "Stop"), 1_800),
+            ]
+        };
+        ingest_command_events(&mut engine, &fx, events, 1_900);
+        let count = if kind == "same-turn-command" { 1 } else { 2 };
+        for card in poll_until_cards(&mut engine, 2_000, &ctx, count) {
+            store.append(&card).unwrap();
+            if card.session_id == "b" {
+                assert_eq!(card.blocks[0].via, BlockVia::Edit);
+                assert_eq!(card.flow[0].seqs, [1]);
+            }
+        }
+        let corrected = CardStore::new(fx.home.clone()).get(&first.card_id).unwrap();
+        assert_eq!(corrected.rev, first.rev + 1);
+        assert!(corrected.blocks.is_empty());
+        assert!(corrected.flow.iter().all(|step| step.seqs.is_empty()));
+        assert!(matches!(
+            build_block_diff(1, &corrected, 1, 0, &fx.home, true),
+            ServerMsg::BlockDiff { missing: true, .. }
+        ));
+        assert!(matches!(
+            rockyd::cards::detail::build_card_broadcast(corrected),
+            Some(ServerMsg::Card { item }) if item.blocks.is_empty()
+                && item.flow.iter().all(|step| step.seqs.is_empty())
+        ));
+    }
+}
+
+#[test]
+fn final_review_capture_after_close_deadline_rebuilds_once() {
+    for late_post in [false, true] {
+        for in_flight in [false, true] {
+            let fx = Fixture::new("a");
+            let ctx = fx.ctx(true);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let resume_rx = std::sync::Mutex::new(resume_rx);
+            let mut engine = Engine::new_with_build_hook(
+                fx.home.clone(),
+                1,
+                Arc::new(move |input| {
+                    started_tx.send(input.versions.len()).unwrap();
+                    if input.versions.is_empty() && in_flight {
+                        resume_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(3))
+                            .unwrap();
+                    }
+                }),
+            );
+            let t = |n| command_turn_event(&fx, "a", n);
+            let mut events = vec![
+                (t("UserPromptSubmit"), 1_000),
+                (
+                    bash_pre_event(
+                        "a",
+                        &fx.repo_canon,
+                        &fx.transcript_path,
+                        "a",
+                        "node write.js",
+                    ),
+                    1_200,
+                ),
+            ];
+            if !late_post {
+                events.push((
+                    bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                    1_500,
+                ));
+            }
+            events.push((t("Stop"), 2_000));
+            ingest_command_events(&mut engine, &fx, events, 2_000);
+            if late_post {
+                ingest_command_events(
+                    &mut engine,
+                    &fx,
+                    vec![(
+                        bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                        5_800,
+                    )],
+                    5_800,
+                );
+            }
+            assert!(engine.poll(5_999, &ctx).is_empty());
+            assert_eq!(engine.outstanding_builds(), 0);
+            assert!(engine.poll(6_000, &ctx).is_empty());
+            assert_eq!(engine.outstanding_builds(), 1, "late_post={late_post}");
+            assert_eq!(started_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+            if !in_flight {
+                wait_for_card_builds(&mut engine, &ctx, 6_000);
+            }
+            record_command_version(&fx, 6_100);
+            command_capture(&mut engine, &fx, 300, 6_200); // Too early to match.
+            if !in_flight {
+                assert!(engine.poll(6_201, &ctx).is_empty());
+                assert_eq!(engine.outstanding_builds(), 0);
+            }
+            command_capture(&mut engine, &fx, 5_900, 6_200);
+            command_capture(&mut engine, &fx, 5_900, 6_200); // Replayed receipt.
+            if in_flight {
+                assert!(engine.poll(6_201, &ctx).is_empty());
+                assert_eq!(engine.outstanding_builds(), 1);
+                resume_tx.send(()).unwrap();
+            }
+            let card = poll_until_cards(&mut engine, 6_201, &ctx, 1).remove(0);
+            assert_eq!(card.rev, 1);
+            assert_eq!(card.flow[0].seqs, [1]);
+            assert_eq!(started_rx.try_iter().collect::<Vec<_>>(), [1]);
+            assert!(engine.poll(6_202, &ctx).is_empty());
+            assert_eq!(engine.outstanding_builds(), 0);
+        }
+    }
+}
+
+fn wait_for_card_builds(engine: &mut Engine, ctx: &EngineCtx, now_ms: u64) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while engine.outstanding_builds() != 0 {
+        assert!(engine.poll(now_ms, ctx).is_empty());
+        assert!(Instant::now() < deadline, "card worker did not finish");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn final_review_capture_supersedes_a_publishable_in_flight_build() {
+    let fx = Fixture::new("a");
+    fx.write_transcript("1970-01-01T00:00:01.000Z", "Test", &[]);
+    let ctx = fx.ctx(true);
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let resume_rx = std::sync::Mutex::new(resume_rx);
+    let mut engine = Engine::new_with_build_hook(
+        fx.home.clone(),
+        1,
+        Arc::new(move |input| {
+            if input.results.is_empty() {
+                assert_eq!(input.versions.len(), 1);
+                waiting_tx.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+        }),
+    );
+    let t = |n| command_turn_event(&fx, "a", n);
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![
+            (t("UserPromptSubmit"), 1_000),
+            (
+                bash_pre_event(
+                    "a",
+                    &fx.repo_canon,
+                    &fx.transcript_path,
+                    "a",
+                    "node write.js",
+                ),
+                1_200,
+            ),
+            (
+                bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                1_500,
+            ),
+            (t("Stop"), 2_000),
+        ],
+        2_000,
+    );
+    record_command_version(&fx, 5_950);
+    assert!(engine.poll(6_000, &ctx).is_empty());
+    waiting_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    command_capture(&mut engine, &fx, 5_900, 6_200);
+    resume_tx.send(()).unwrap();
+    let card = poll_until_cards(&mut engine, 6_201, &ctx, 1).remove(0);
+    assert_eq!(card.rev, 1);
+    assert_eq!(card.flow[0].seqs, [1]);
+    assert_eq!(card.coverage.state, CoverageState::Full);
+    assert_no_cards_for(&mut engine, 6_202, &ctx, Duration::from_millis(50));
+    assert_eq!(engine.outstanding_builds(), 0);
+}
+
+#[test]
+fn final_review_coverage_uses_the_matched_capture() {
+    for coverage in ["complete", "partial"] {
+        let fx = Fixture::new("a");
+        fx.write_transcript("1970-01-01T00:00:01.000Z", "Test", &[]);
+        let ctx = fx.ctx(true);
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let t = |n| command_turn_event(&fx, "a", n);
+        ingest_command_events(
+            &mut engine,
+            &fx,
+            vec![
+                (t("UserPromptSubmit"), 1_000),
+                (
+                    bash_pre_event(
+                        "a",
+                        &fx.repo_canon,
+                        &fx.transcript_path,
+                        "a",
+                        "node write.js",
+                    ),
+                    1_100,
+                ),
+                (
+                    bash_post_event("a", &fx.repo_canon, &fx.transcript_path, "a"),
+                    1_200,
+                ),
+                (t("Stop"), 1_500),
+            ],
+            1_500,
+        );
+        record_command_version(&fx, 1_450);
+        engine.on_capture(&[CaptureResult {
+            root: fx.repo_canon.clone(),
+            started_ms: 1_400,
+            at_ms: 1_480,
+            coverage: coverage.into(),
+        }]);
+        let card = poll_until_cards(&mut engine, 1_600, &ctx, 1).remove(0);
+        assert_eq!(card.flow[0].seqs, [1]);
+        if coverage == "complete" {
+            assert_eq!(card.coverage.state, CoverageState::Full);
+            assert!(card.coverage.reasons.is_empty());
+        } else {
+            assert_eq!(card.coverage.state, CoverageState::Partial);
+            assert!(!card.coverage.reasons.is_empty());
+        }
+    }
+}
+
+#[test]
+fn final_review_unrelated_hooks_do_not_rebuild_unchanged_overlap() {
+    let fx = Fixture::new("a");
+    let ctx = fx.ctx(true);
+    let mut engine = Engine::new(fx.home.clone(), 1);
+    let t = |s, n| command_turn_event(&fx, s, n);
+    let pre =
+        |s, id: &str| bash_pre_event(s, &fx.repo_canon, &fx.transcript_path, id, "node write.js");
+    let post = |s, id: &str| bash_post_event(s, &fx.repo_canon, &fx.transcript_path, id);
+    let mut events = vec![(t("b", "UserPromptSubmit"), 1_000)];
+    for i in 0..100 {
+        let id = format!("b{i}");
+        let at = 2_000 + 3_000 * i;
+        events.extend([(pre("b", &id), at), (post("b", &id), at + 50)]);
+        command_capture(&mut engine, &fx, at + 100, at + 180);
+    }
+    events.extend([
+        (t("a", "UserPromptSubmit"), 307_000),
+        (pre("a", "a"), 307_050),
+        (pre("b", "overlap"), 307_070),
+        (post("a", "a"), 307_100),
+        (post("b", "overlap"), 307_120),
+        (t("a", "Stop"), 307_500),
+    ]);
+    ingest_command_events(&mut engine, &fx, events, 307_500);
+    record_command_version(&fx, 307_300);
+    command_capture(&mut engine, &fx, 307_200, 307_400);
+    let first = poll_until_cards(&mut engine, 307_500, &ctx, 1).remove(0);
+    assert_eq!(first.blocks[0].bash.as_ref().unwrap().candidates, 2);
+    let started = Instant::now();
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![(pre("b", "unrelated"), 309_000)],
+        309_000,
+    );
+    eprintln!(
+        "unrelated pre-hook with 101 prior windows and 101 receipts: {:?}",
+        started.elapsed()
+    );
+    assert!(engine.poll(309_000, &ctx).is_empty());
+    assert_eq!(engine.outstanding_builds(), 0);
+    ingest_command_events(
+        &mut engine,
+        &fx,
+        vec![(pre("b", "new-overlap"), 307_080)],
+        309_100,
+    );
+    let revised = poll_until_cards(&mut engine, 309_100, &ctx, 1).remove(0);
+    assert_eq!(revised.rev, first.rev + 1);
+    assert_eq!(revised.blocks[0].bash.as_ref().unwrap().candidates, 3);
+    assert!(revised.flow[0].seqs.is_empty());
 }
 
 #[test]

@@ -380,7 +380,16 @@ fn timeline_charts_mark_only_the_command_with_recorded_edits() {
     }];
     recorded.flow = vec![step(first, vec![1]), step(second, vec![])];
 
-    let assert_charts = |entries, card, expected: &[usize]| {
+    let assert_charts = |entries: Vec<TimelineEntry>, card, expected: &[usize]| {
+        let expected_rows: Vec<_> = entries
+            .iter()
+            .filter(|e| e.kind == TimelineKind::Tool)
+            .map(|e| match e.tool_name.as_deref() {
+                Some("Read") => RowKind::Read,
+                Some("Edit") => RowKind::Edit,
+                _ => RowKind::Cmd,
+            })
+            .collect();
         let model = model_with(
             vec![agent("s1", "", Status::Done, NOW - 1_000)],
             vec![(k.clone(), entries)],
@@ -398,6 +407,18 @@ fn timeline_charts_mark_only_the_command_with_recorded_edits() {
         );
         let constellation =
             constellation_for_turn(&model, &cards, &(k.clone(), start), None, UiLang::En).unwrap();
+        assert_eq!(
+            sky.bands[0].stars.iter().map(|s| s.row).collect::<Vec<_>>(),
+            expected_rows
+        );
+        assert_eq!(
+            constellation
+                .stars
+                .iter()
+                .map(|s| s.row)
+                .collect::<Vec<_>>(),
+            expected_rows
+        );
         assert_eq!(
             sky.bands[0]
                 .stars
@@ -417,6 +438,20 @@ fn timeline_charts_mark_only_the_command_with_recorded_edits() {
     };
     let entries = vec![turn_start(start), dot(first), dot(second)];
     assert_charts(entries.clone(), recorded.clone(), &[1, 0]);
+    for alias in ["exec_command", "functions.exec_command"] {
+        let mut cmd = dot(first);
+        cmd.tool_name = Some(alias.into());
+        assert_charts(
+            vec![
+                turn_start(start),
+                cmd,
+                tool(second, "Read", Outcome::Ok),
+                tool(second + 10, "Edit", Outcome::Ok),
+            ],
+            recorded.clone(),
+            &[1, 0, 0],
+        );
+    }
 
     let mut ambiguous = entries.clone();
     ambiguous.insert(2, dot(first));

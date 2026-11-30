@@ -7,6 +7,7 @@ use crate::cards_model::{CardsModel, prompt_title};
 use crate::i18n::UiLang;
 use crate::now_model::{session_title, tool_label};
 use crate::view::{Model, action_target, short8};
+use rocky_proto::failure::is_command_tool;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Outcome, Status, TimelineEntry, TimelineKind};
 use std::collections::HashMap;
 
@@ -26,6 +27,9 @@ pub enum RowKind {
 }
 
 pub fn row_of(tool_name: Option<&str>) -> RowKind {
+    if tool_name.is_some_and(is_command_tool) {
+        return RowKind::Cmd;
+    }
     match tool_name.map(tool_label).as_deref() {
         Some("edit") => RowKind::Edit,
         Some("cmd") => RowKind::Cmd,

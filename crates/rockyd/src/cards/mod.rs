@@ -3,6 +3,7 @@
 pub mod attempts;
 pub mod attribute;
 pub mod detail;
+mod evidence;
 pub mod query;
 pub mod sequence;
 pub mod storage;
@@ -28,9 +29,9 @@ use sha2::{Digest, Sha256};
 
 use crate::capture::CaptureResult;
 use crate::cards::attribute::{
-    BuildInput, QUOTE_MAX_CHARS, build_card, capture_window_end, collect_edit_windows_for_turn,
-    compute_window_end, select_prompt,
+    BuildInput, QUOTE_MAX_CHARS, build_card, compute_window_end, matching_capture, select_prompt,
 };
+use crate::cards::evidence::{BashScope, Overlap, TurnEvidence, changed_windows};
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
 use crate::cards::windows::{PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn};
@@ -79,101 +80,18 @@ struct PendingBuild {
 }
 
 struct TurnBuildState {
-    emitted_rev: u32,
+    published: Option<Card>,
     in_flight: bool,
     dirty: bool,
     latest_turn: Turn,
     bash_scope: Option<BashScope>,
 }
 
-struct BashScope {
-    root: String,
-    windows: Vec<RangeInclusive<u64>>,
-    version_horizon: RangeInclusive<u64>,
-    // Preserve observed ambiguity for this card after the source turn expires.
-    competitors: HashMap<TurnId, Vec<RangeInclusive<u64>>>,
-}
-
-impl BashScope {
-    fn record_competitor(
-        &mut self,
-        source: &TurnId,
-        bash: Option<&BashTurn>,
-        results: &[CaptureResult],
-    ) {
-        let ranges: Vec<_> = bash
-            .into_iter()
-            .flat_map(|bash| bash.ranges(&self.root, results))
-            .filter(|range| {
-                windows_overlap(range, &self.version_horizon)
-                    && self.windows.iter().any(|own| windows_overlap(range, own))
-            })
-            .map(|range| {
-                (*range.start()).max(*self.version_horizon.start())
-                    ..=(*range.end()).min(*self.version_horizon.end())
-            })
-            .collect();
-        if ranges.is_empty() {
-            self.competitors.remove(source);
-        } else {
-            self.competitors.insert(source.clone(), ranges);
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct BashTurn {
-    root: Option<String>,
-    /// Earliest possible start and the capture anchor, if the command or turn closed.
-    windows: Vec<(u64, Option<u64>)>,
-}
-
-impl BashTurn {
-    fn from_turn(turn: &Turn) -> Option<Self> {
-        let windows: Vec<_> = turn
-            .windows
-            .iter()
-            .filter(|win| win.kind == ToolKind::Bash)
-            .map(|win| {
-                let start = if win.pre_observed {
-                    win.pre_ms
-                } else {
-                    turn.started_ms
-                };
-                (start, win.post_ms.or(turn.ended_ms))
-            })
-            .collect();
-        if windows.is_empty() {
-            return None;
-        }
-        let root = turn
-            .repo
-            .root
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(|r| canonical_path(r, cfg!(windows)));
-        Some(Self { root, windows })
-    }
-
-    fn ranges<'a>(
-        &'a self,
-        root: &'a str,
-        results: &'a [CaptureResult],
-    ) -> impl Iterator<Item = RangeInclusive<u64>> + 'a {
-        let windows: &[_] = if self.root.as_deref().is_none_or(|known| known == root) {
-            &self.windows
-        } else {
-            &[]
-        };
-        windows
-            .iter()
-            .map(move |&(start, anchor)| {
-                let end =
-                    anchor.map_or(u64::MAX, |ms| capture_window_end(ms, Some(root), results).0);
-                start..=end
-            })
-            .filter(|range| !range.is_empty())
+impl TurnBuildState {
+    fn can_revise(&self, now_ms: u64) -> bool {
+        self.latest_turn
+            .ended_ms
+            .is_some_and(|ended| now_ms < ended.saturating_add(REVISION_WINDOW_MS))
     }
 }
 
@@ -499,11 +417,13 @@ pub struct Engine {
     tracker: Tracker,
     repo_cache: HashMap<String, RepoInfo>,
     parent_card_ids: HashMap<TurnId, String>,
-    bash_by_turn: HashMap<TurnId, BashTurn>,
+    evidence_by_turn: HashMap<TurnId, TurnEvidence>,
+    retired_overlaps: HashMap<TurnId, (String, Vec<Overlap>)>,
     awaited_roots: HashMap<TurnId, HashMap<String, u64>>,
     pending_builds: HashMap<TurnId, PendingBuild>,
     turn_states: HashMap<TurnId, TurnBuildState>,
     captures_by_root: HashMap<String, Vec<CaptureResult>>,
+    received_captures: Vec<CaptureResult>,
     latest_valid_capture: HashMap<String, u64>,
     prompt_slots: Vec<std::sync::Weak<Mutex<Option<PromptIn>>>>,
     pool: WorkerPool,
@@ -553,11 +473,13 @@ impl Engine {
             tracker: Tracker::new(),
             repo_cache: HashMap::new(),
             parent_card_ids: HashMap::new(),
-            bash_by_turn: HashMap::new(),
+            evidence_by_turn: HashMap::new(),
+            retired_overlaps: HashMap::new(),
             awaited_roots: HashMap::new(),
             pending_builds: HashMap::new(),
             turn_states: HashMap::new(),
             captures_by_root: HashMap::new(),
+            received_captures: Vec::new(),
             latest_valid_capture: HashMap::new(),
             prompt_slots: Vec::new(),
             pool: WorkerPool::new(workers, hook, publish_hook),
@@ -744,16 +666,16 @@ impl Engine {
             }
         }
 
-        let mut changed_bashes = Vec::new();
+        let mut changed_evidence = Vec::new();
         for tid in touched_turns {
             if let Some(turn) = self.tracker.turn(&tid.0, tid.1).cloned() {
-                let bashes = BashTurn::from_turn(&turn);
-                if self.bash_by_turn.get(&tid) != bashes.as_ref() {
-                    let previous = match bashes {
-                        Some(bashes) => self.bash_by_turn.insert(tid.clone(), bashes),
-                        None => self.bash_by_turn.remove(&tid),
+                let evidence = TurnEvidence::from_turn(&turn);
+                if self.evidence_by_turn.get(&tid) != evidence.as_ref() {
+                    let previous = match evidence {
+                        Some(evidence) => self.evidence_by_turn.insert(tid.clone(), evidence),
+                        None => self.evidence_by_turn.remove(&tid),
                     };
-                    changed_bashes.push((tid.clone(), previous));
+                    changed_evidence.push((tid.clone(), previous));
                 }
                 if let Some(pending) = self.pending_builds.get_mut(&tid) {
                     pending.turn = turn.clone();
@@ -763,35 +685,83 @@ impl Engine {
                 }
             }
         }
-        self.revise_competing_cards(&changed_bashes, now_ms);
+        self.revise_overlaps(&changed_evidence, now_ms);
 
         flushes
     }
 
     /// Records new reconcile results produced by the capture child.
     pub fn on_capture(&mut self, results: &[CaptureResult]) {
-        if self.removed {
+        if !self.removed {
+            self.received_captures.extend_from_slice(results);
+        }
+    }
+
+    fn record_capture(&mut self, mut receipt: CaptureResult, now_ms: u64) {
+        if receipt.started_ms == 0 || receipt.at_ms < receipt.started_ms {
             return;
         }
-        for res in results {
-            let canon = canonical_path(&res.root, cfg!(windows));
-            if res.started_ms > 0 && res.at_ms >= res.started_ms {
-                self.latest_valid_capture
-                    .entry(canon.clone())
-                    .and_modify(|prev| *prev = (*prev).max(res.started_ms))
-                    .or_insert(res.started_ms);
+        receipt.root = canonical_path(&receipt.root, cfg!(windows));
+        let root = &receipt.root;
+        let prior = self.captures_by_root.entry(root.clone()).or_default();
+        if prior.contains(&receipt) {
+            return;
+        }
+        let mut wins = HashMap::new();
+        let mut changes = Vec::new();
+        for (tid, evidence) in &self.evidence_by_turn {
+            if evidence.root.as_ref().is_some_and(|known| known != root) {
+                continue;
             }
-            let list = self.captures_by_root.entry(canon).or_default();
-            list.push(res.clone());
-            if list.len() > MAX_CACHED_RESULTS_PER_ROOT {
-                let drop_count = list.len() - MAX_CACHED_RESULTS_PER_ROOT;
-                list.drain(..drop_count);
+            for window in &evidence.windows {
+                let Some(anchor) = window.anchor else {
+                    continue;
+                };
+                if !(anchor..=anchor.saturating_add(WINDOW_CAP_MS)).contains(&receipt.started_ms)
+                    || receipt.at_ms > anchor.saturating_add(WINDOW_CAP_MS)
+                {
+                    continue;
+                }
+                let selected = wins.entry(anchor).or_insert_with(|| {
+                    matching_capture(anchor, root, prior).is_none_or(|old| {
+                        (receipt.started_ms, receipt.at_ms) < (old.started_ms, old.at_ms)
+                    })
+                });
+                if *selected {
+                    changes.push((tid, (evidence.root.as_deref(), window)));
+                }
             }
         }
+        for (tid, state) in &mut self.turn_states {
+            if state.dirty || !state.can_revise(now_ms) {
+                continue;
+            }
+            state.dirty = changes.iter().any(|(source, window)| {
+                if *source == tid {
+                    return window.0 == Some(root.as_str()) && window.1.expects_capture;
+                }
+                state.bash_scope.as_ref().is_some_and(|scope| {
+                    scope.root == *root
+                        && scope.project(*window, prior)
+                            != scope.project(*window, std::slice::from_ref(&receipt))
+                })
+            });
+        }
+        self.latest_valid_capture
+            .entry(root.clone())
+            .and_modify(|prev| *prev = (*prev).max(receipt.started_ms))
+            .or_insert(receipt.started_ms);
+        if prior.len() == MAX_CACHED_RESULTS_PER_ROOT {
+            prior.remove(0);
+        }
+        prior.push(receipt);
     }
 
     /// Collects completed cards, dispatches ready builds to workers, and expires old turns.
     pub fn poll(&mut self, now_ms: u64, ctx: &EngineCtx) -> Vec<Card> {
+        for receipt in std::mem::take(&mut self.received_captures) {
+            self.record_capture(receipt, now_ms);
+        }
         let mut ready_cards = Vec::new();
         while let Some(done) = self.pool.try_recv() {
             if done.generation != self.pool.generation.load(Ordering::Acquire) {
@@ -802,10 +772,19 @@ impl Engine {
                 if !self.removed
                     && ctx.cards
                     && !done.panicked
-                    && let Some(card) = done.card
+                    && !state.dirty
+                    && let Some(mut card) = done.card
                 {
-                    state.emitted_rev = card.rev;
-                    ready_cards.push(card);
+                    let next_rev = card.rev;
+                    let unchanged = state.published.as_ref().is_some_and(|prior| {
+                        card.rev = prior.rev;
+                        &card == prior
+                    });
+                    if !unchanged {
+                        card.rev = next_rev;
+                        state.published = Some(card.clone());
+                        ready_cards.push(card);
+                    }
                 }
             }
             if self.tracker.turn(&done.turn_id.0, done.turn_id.1).is_none() {
@@ -881,7 +860,8 @@ impl Engine {
         self.tracker = Tracker::new();
         self.repo_cache.clear();
         self.parent_card_ids.clear();
-        self.bash_by_turn.clear();
+        self.evidence_by_turn.clear();
+        self.retired_overlaps.clear();
         self.awaited_roots.clear();
         self.pending_builds.clear();
         // Invalidate queued and running builds: their results are discarded and
@@ -999,11 +979,15 @@ impl Engine {
             return;
         };
         let awaited = self.awaited_roots.get(tid).cloned().unwrap_or_default();
+        let deadline_ms = turn
+            .ended_ms
+            .unwrap_or(now_ms)
+            .saturating_add(CAPTURE_WAIT_MS);
         self.pending_builds.insert(
             tid.clone(),
             PendingBuild {
                 turn,
-                deadline_ms: now_ms.saturating_add(CAPTURE_WAIT_MS),
+                deadline_ms,
                 awaited_roots: awaited,
             },
         );
@@ -1017,11 +1001,6 @@ impl Engine {
         if let Some(pending) = self.pending_builds.get_mut(tid) {
             pending.turn = turn;
             pending.awaited_roots = awaited;
-            if awaited_this_event {
-                pending.deadline_ms = pending
-                    .deadline_ms
-                    .max(now_ms.saturating_add(CAPTURE_WAIT_MS));
-            }
             return;
         }
         if let Some(state) = self.turn_states.get_mut(tid) {
@@ -1142,35 +1121,74 @@ impl Engine {
         });
         let versions_through_ms =
             compute_versions_through_ms(&turn, &results, root_canon.as_deref());
-        let previous_scope = self
-            .turn_states
-            .get_mut(tid)
-            .and_then(|state| state.bash_scope.take());
-        let bash_scope = if let Some(root) = root_canon.as_ref().filter(|_| recorded)
-            && let Some(bash) = BashTurn::from_turn(&turn)
-        {
-            let mut scope = BashScope {
-                root: root.clone(),
-                windows: bash.ranges(root, &results).collect(),
-                version_horizon: turn.started_ms..=versions_through_ms,
-                competitors: previous_scope
-                    .filter(|previous| previous.root == *root)
-                    .map_or_else(HashMap::new, |previous| previous.competitors),
-            };
-            self.refresh_competing_bash(tid, &results, &mut scope);
-            Some(scope)
-        } else {
-            None
-        };
-        let other_bash = bash_scope
-            .iter()
-            .flat_map(|scope| scope.competitors.values().flatten().cloned())
-            .collect();
+        let bash_scope = recorded
+            .then(|| {
+                let fallback;
+                let evidence = match self.evidence_by_turn.get(tid) {
+                    Some(evidence) => evidence,
+                    None => {
+                        fallback = TurnEvidence::from_turn(&turn);
+                        fallback.as_ref()?
+                    }
+                };
+                BashScope::new(evidence, Some(&results))
+            })
+            .flatten();
+        let mut other_bash = Vec::new();
+        let mut other_edits = Vec::new();
+        if let Some(scope) = &bash_scope {
+            let active = self
+                .evidence_by_turn
+                .iter()
+                .filter(|(other, _)| *other != tid)
+                .flat_map(|(_, evidence)| {
+                    evidence.command_windows().filter_map(|window| {
+                        scope.project((evidence.root.as_deref(), window), &results)
+                    })
+                });
+            let retired = self
+                .retired_overlaps
+                .get(tid)
+                .filter(|(root, _)| root == &scope.root)
+                .into_iter()
+                .flat_map(|(_, overlaps)| overlaps)
+                .filter_map(|item| {
+                    Some(Overlap {
+                        range: scope.intersection(item.range.clone())?,
+                        path: item.path.clone(),
+                    })
+                });
+            for overlap in active.chain(retired) {
+                if let Some(path) = overlap.path {
+                    other_edits.push((path, *overlap.range.start(), *overlap.range.end()));
+                } else {
+                    other_bash.push(overlap.range);
+                }
+            }
+        }
+        // Direct edits also hide their versions from the outside count.
+        if recorded && let Some(root) = root_canon.as_deref() {
+            let scope = BashScope::version_range(root, turn.started_ms..=versions_through_ms);
+            for (other, evidence) in &self.evidence_by_turn {
+                if other == tid {
+                    continue;
+                }
+                for window in evidence.edit_windows() {
+                    if let Some(Overlap {
+                        range,
+                        path: Some(path),
+                    }) = scope.project((evidence.root.as_deref(), window), &results)
+                    {
+                        other_edits.push((path, *range.start(), *range.end()));
+                    }
+                }
+            }
+        }
         let state = self
             .turn_states
             .entry(tid.clone())
             .or_insert_with(|| TurnBuildState {
-                emitted_rev: 0,
+                published: None,
                 in_flight: false,
                 dirty: false,
                 latest_turn: turn.clone(),
@@ -1180,17 +1198,10 @@ impl Engine {
         state.bash_scope = bash_scope;
         state.in_flight = true;
         state.dirty = false;
-        let next_rev = state.emitted_rev.saturating_add(1);
-        let other_edits = if recorded {
-            self.collect_other_edits(
-                &turn,
-                session_root.as_deref(),
-                &results,
-                versions_through_ms,
-            )
-        } else {
-            Vec::new()
-        };
+        let next_rev = state
+            .published
+            .as_ref()
+            .map_or(1, |card| card.rev.saturating_add(1));
         let parent_card_id = if turn.agent.agent_id.is_empty() {
             None
         } else {
@@ -1233,122 +1244,100 @@ impl Engine {
         });
     }
 
-    fn refresh_competing_bash(
-        &self,
-        tid: &TurnId,
-        results: &[CaptureResult],
-        scope: &mut BashScope,
-    ) {
-        scope
-            .competitors
-            .retain(|other, _| !self.bash_by_turn.contains_key(other));
-        for (other, bash) in &self.bash_by_turn {
-            if other != tid {
-                scope.record_competitor(other, Some(bash), results);
-            }
-        }
-    }
-
-    fn revise_competing_cards(&mut self, changes: &[(TurnId, Option<BashTurn>)], now_ms: u64) {
-        let mut by_source_root: HashMap<Option<&str>, Vec<_>> = HashMap::new();
-        for (tid, previous) in changes {
-            for changed in [previous.as_ref(), self.bash_by_turn.get(tid)]
-                .into_iter()
-                .flatten()
-            {
-                by_source_root
-                    .entry(changed.root.as_deref())
-                    .or_default()
-                    .push((tid, changed));
-            }
-        }
-        if by_source_root.is_empty() {
+    fn revise_overlaps(&mut self, changes: &[(TurnId, Option<TurnEvidence>)], now_ms: u64) {
+        let changes: Vec<_> = changes
+            .iter()
+            .flat_map(|(tid, prior)| {
+                changed_windows(prior.as_ref(), self.evidence_by_turn.get(tid))
+                    .map(move |(before, after)| (tid, before, after))
+            })
+            .collect();
+        if changes.is_empty() {
             return;
         }
-        let mut ranges_by_target_root = HashMap::<String, Vec<_>>::new();
-        for (other, state) in &mut self.turn_states {
-            if !(state.in_flight || state.emitted_rev > 0)
-                || state
-                    .latest_turn
-                    .ended_ms
-                    .is_none_or(|ended| now_ms >= ended.saturating_add(REVISION_WINDOW_MS))
-            {
+        for (tid, state) in &mut self.turn_states {
+            if state.dirty || !state.can_revise(now_ms) {
                 continue;
             }
-            let Some(scope) = &mut state.bash_scope else {
-                continue;
-            };
-            let root = scope.root.as_str();
-            let results = self
-                .captures_by_root
-                .get(root)
-                .map_or(&[][..], Vec::as_slice);
-            let ranges = ranges_by_target_root
-                .entry(scope.root.clone())
-                .or_insert_with(|| {
-                    by_source_root
-                        .get(&Some(root))
-                        .into_iter()
-                        .chain(by_source_root.get(&None))
-                        .flatten()
-                        .flat_map(|(tid, changed)| {
-                            changed.ranges(root, results).map(|range| (*tid, range))
-                        })
-                        .collect()
+            if let Some(scope) = &state.bash_scope {
+                let results = self
+                    .captures_by_root
+                    .get(&scope.root)
+                    .map_or(&[][..], Vec::as_slice);
+                state.dirty = changes.iter().any(|(source, before, after)| {
+                    *source != tid
+                        && before.and_then(|win| scope.project(win, results))
+                            != after.and_then(|win| scope.project(win, results))
                 });
-            let affected: HashSet<_> = ranges
-                .iter()
-                .filter_map(|(tid, changed)| {
-                    (*tid != other
-                        && scope
-                            .windows
-                            .iter()
-                            .any(|seen| windows_overlap(changed, seen)))
-                    .then_some(*tid)
-                })
-                .collect();
-            for source in affected {
-                // The source can expire while the revision waits for capture.
-                scope.record_competitor(source, self.bash_by_turn.get(source), results);
-                state.dirty = true;
             }
         }
-    }
-
-    fn collect_other_edits(
-        &self,
-        turn: &Turn,
-        session_root: Option<&str>,
-        results: &[CaptureResult],
-        through_ms: u64,
-    ) -> Vec<(String, u64, u64)> {
-        if session_root.is_none() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for other in self.tracker.retained_turns() {
-            if other.agent == turn.agent {
-                continue;
-            }
-            for item in collect_edit_windows_for_turn(
-                other,
-                session_root,
-                self.user_home.as_deref(),
-                results,
-            ) {
-                if item.1 <= through_ms && item.2 >= turn.started_ms {
-                    out.push(item);
-                }
-            }
-        }
-        out
     }
 
     fn expire_old_state(&mut self, now_ms: u64) {
         let expired = self.tracker.expire(now_ms);
+        if expired.is_empty() {
+            return;
+        }
+        // A source can expire before a longer overlapping turn reaches its first build.
+        let mut targets: HashMap<_, _> = self
+            .evidence_by_turn
+            .iter()
+            .filter_map(|(tid, evidence)| {
+                let needed = self.tracker.turn(&tid.0, tid.1).is_some()
+                    || self.pending_builds.contains_key(tid)
+                    || self
+                        .turn_states
+                        .get(tid)
+                        .is_some_and(|state| state.in_flight || state.dirty);
+                needed.then_some(())?;
+                Some((tid.clone(), BashScope::new(evidence, None)?))
+            })
+            .collect();
+        for (tid, turn) in self
+            .pending_builds
+            .iter()
+            .map(|(tid, pending)| (tid, &pending.turn))
+            .chain(
+                self.turn_states
+                    .iter()
+                    .filter(|(_, state)| state.dirty || state.in_flight)
+                    .map(|(tid, state)| (tid, &state.latest_turn)),
+            )
+        {
+            if !targets.contains_key(tid)
+                && let Some(scope) = TurnEvidence::from_turn(turn)
+                    .and_then(|evidence| BashScope::new(&evidence, None))
+            {
+                targets.insert(tid.clone(), scope);
+            }
+        }
         for turn in expired {
             let tid = (turn.agent, turn.started_ms);
-            self.bash_by_turn.remove(&tid);
+            if let Some(source) = self.evidence_by_turn.remove(&tid) {
+                for (target, scope) in &targets {
+                    if *target == tid {
+                        continue;
+                    }
+                    let results = self
+                        .captures_by_root
+                        .get(&scope.root)
+                        .map_or(&[][..], Vec::as_slice);
+                    let overlaps: Vec<_> = source
+                        .windows
+                        .iter()
+                        .filter_map(|win| scope.project((source.root.as_deref(), win), results))
+                        .collect();
+                    if !overlaps.is_empty() {
+                        let (root, existing) = self
+                            .retired_overlaps
+                            .entry(target.clone())
+                            .or_insert_with(|| (scope.root.clone(), Vec::new()));
+                        if *root == scope.root {
+                            existing.extend(overlaps);
+                        }
+                    }
+                }
+            }
             self.drop_idle_turn(&tid);
         }
     }
@@ -1362,6 +1351,7 @@ impl Engine {
         {
             self.parent_card_ids.remove(tid);
             self.awaited_roots.remove(tid);
+            self.retired_overlaps.remove(tid);
             self.turn_states.remove(tid);
         }
     }
@@ -1545,7 +1535,7 @@ fn run_job(
     }
 
     // The prompt stays in its clearable slot; `Publisher::publish` takes it inside the gate.
-    if card.blocks.is_empty() {
+    if card.blocks.is_empty() && job.rev == 1 {
         None
     } else {
         Some(Built {
@@ -1596,10 +1586,6 @@ fn safe_stat_file(path: &str) -> Option<u64> {
     } else {
         None
     }
-}
-
-fn windows_overlap(a: &RangeInclusive<u64>, b: &RangeInclusive<u64>) -> bool {
-    a.start() <= b.end() && b.start() <= a.end()
 }
 
 fn compute_versions_through_ms(

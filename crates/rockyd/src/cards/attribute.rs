@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rocky_facts::{
     Change as FactChange, ChangeSpan, FileInput, Label as FactLabel, MAX_BYTES,
@@ -24,7 +24,7 @@ use crate::cards::transcript::TranscriptRead;
 use crate::cards::windows::{ToolKind, ToolWindow, Turn, TurnEnd};
 
 use super::WINDOW_CAP_MS;
-const MAX_BASH_ATTR_MS: u64 = 120_000;
+pub(super) const MAX_BASH_ATTR_MS: u64 = 120_000;
 pub(super) const QUOTE_MAX_CHARS: usize = 500;
 const PROMPT_MAX_CHARS: usize = 1_000;
 
@@ -330,7 +330,7 @@ pub fn build_card(
         .and_then(|h| AbsPath::parse_abs(h.to_string_lossy().as_ref()));
     let cwd = input.turn.cwd.as_deref();
 
-    let (edits, bashes) = collect_windows(
+    let (edits, bashes, partial_capture) = collect_windows(
         &input.turn,
         session_root_raw,
         session_root_abs.as_ref(),
@@ -359,7 +359,11 @@ pub fn build_card(
         .map(|b| b.importance)
         .max()
         .unwrap_or(Importance::None);
-    let coverage = build_coverage(input, &blocks, saw_capture_late);
+    let coverage = build_coverage(
+        input,
+        &blocks,
+        saw_capture_late || (input.recorded && partial_capture),
+    );
 
     let mut card_blocks = blocks;
     let more_count =
@@ -475,18 +479,20 @@ fn collect_windows(
     session_root_abs: Option<&AbsPath>,
     user_home_abs: Option<&AbsPath>,
     results: &[CaptureResult],
-) -> (Vec<EditInfo>, Vec<BashInfoWin>) {
+) -> (Vec<EditInfo>, Vec<BashInfoWin>, bool) {
     let mut indexed: Vec<(usize, &ToolWindow)> = turn.windows.iter().enumerate().collect();
     indexed.sort_by_key(|(idx, w)| (w.pre_ms, *idx));
 
     let mut edits = Vec::new();
     let mut bashes = Vec::new();
+    let mut partial_capture = false;
     let root_cmp = session_root_raw.map(|r| canonical_path(r, cfg!(windows)));
 
     for (orig_idx, win) in indexed {
-        let (end_ms, capture_started_ms) =
+        let (end_ms, capture) =
             compute_window_end(win, turn.ended_ms, root_cmp.as_deref(), results);
-        let ended_by_cap = capture_started_ms.is_none();
+        let ended_by_cap = capture.is_none();
+        let partial = capture.is_some_and(|res| res.coverage == "partial");
         match win.kind {
             ToolKind::Edit => {
                 let (resolved_abs, repo_rel, display_path) = classify_target_path(
@@ -496,6 +502,7 @@ fn collect_windows(
                     user_home_abs,
                     turn.cwd.as_deref(),
                 );
+                partial_capture |= repo_rel.is_some() && partial;
                 let repo_rel_key = repo_rel.as_deref().map(normalize_rel_key);
                 edits.push(EditInfo {
                     orig_idx,
@@ -511,12 +518,13 @@ fn collect_windows(
                 });
             }
             ToolKind::Bash => {
+                partial_capture |= partial;
                 let attribution_start_ms = win.post_ms.and_then(|post| {
                     if win.pre_observed {
                         (post >= win.pre_ms && post - win.pre_ms <= MAX_BASH_ATTR_MS)
                             .then_some(win.pre_ms)
                     } else {
-                        capture_started_ms
+                        capture.map(|res| res.started_ms)
                     }
                 });
                 bashes.push(BashInfoWin {
@@ -538,7 +546,7 @@ fn collect_windows(
         }
     }
 
-    (edits, bashes)
+    (edits, bashes, partial_capture)
 }
 
 /// Resolves a hook's relative edit path with the same path rules as card attribution.
@@ -548,49 +556,18 @@ pub(super) fn resolve_edit_target(path: &str, cwds: [Option<&str>; 3]) -> String
         .map_or_else(|| path.to_owned(), |resolved| resolved.format_slash())
 }
 
-/// Extracts normalized `(repo_rel_key, pre_ms, end_ms)` edit windows from `turn` within `session_root_raw`.
-pub(crate) fn collect_edit_windows_for_turn(
-    turn: &Turn,
-    session_root_raw: Option<&str>,
-    user_home: Option<&Path>,
-    results: &[CaptureResult],
-) -> Vec<(String, u64, u64)> {
-    let Some(root_raw) = session_root_raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let Some(session_root_abs) = AbsPath::parse_abs(root_raw) else {
-        return Vec::new();
-    };
-    let user_home_abs = user_home.and_then(|h| AbsPath::parse_abs(h.to_string_lossy().as_ref()));
-    let root_cmp = canonical_path(root_raw, cfg!(windows));
-    let cwd = turn.cwd.as_deref();
-    let mut out = Vec::new();
-    for win in &turn.windows {
-        if win.kind != ToolKind::Edit {
-            continue;
-        }
-        let (_, repo_rel, _) = classify_target_path(
-            win.target_path.as_deref(),
-            &win.tool,
-            Some(&session_root_abs),
-            user_home_abs.as_ref(),
-            cwd,
-        );
-        if let Some(rel) = repo_rel {
-            let (end_ms, _) =
-                compute_window_end(win, turn.ended_ms, Some(root_cmp.as_str()), results);
-            out.push((normalize_rel_key(&rel), win.pre_ms, end_ms));
-        }
-    }
-    out
+pub(super) fn edit_path_key(path: &str, root: &str) -> Option<String> {
+    let root = AbsPath::parse_abs(root)?;
+    let (_, rel, _) = classify_target_path(Some(path), "", Some(&root), None, None);
+    rel.map(|rel| normalize_rel_key(&rel))
 }
 
-pub(super) fn compute_window_end(
+pub(super) fn compute_window_end<'a>(
     win: &ToolWindow,
     turn_ended_ms: Option<u64>,
     root_cmp: Option<&str>,
-    results: &[CaptureResult],
-) -> (u64, Option<u64>) {
+    results: &'a [CaptureResult],
+) -> (u64, Option<&'a CaptureResult>) {
     let anchor = win.post_ms.or(turn_ended_ms).unwrap_or(win.pre_ms);
     let (end, captured) = capture_window_end(anchor, root_cmp, results);
     (
@@ -603,30 +580,37 @@ pub(super) fn compute_window_end(
     )
 }
 
-pub(super) fn capture_window_end(
+pub(super) fn capture_window_end<'a>(
     anchor: u64,
     root_cmp: Option<&str>,
-    results: &[CaptureResult],
-) -> (u64, Option<u64>) {
+    results: &'a [CaptureResult],
+) -> (u64, Option<&'a CaptureResult>) {
     let cap = anchor.saturating_add(WINDOW_CAP_MS);
     let Some(expected_root) = root_cmp else {
         return (cap, None);
     };
 
-    let matching = results
+    let matching = matching_capture(anchor, expected_root, results);
+    (matching.map_or(cap, |res| res.at_ms), matching)
+}
+
+pub(super) fn matching_capture<'a>(
+    anchor: u64,
+    expected_root: &str,
+    results: &'a [CaptureResult],
+) -> Option<&'a CaptureResult> {
+    let cap = anchor.saturating_add(WINDOW_CAP_MS);
+    results
         .iter()
         .filter(|r| {
             r.started_ms != 0
                 && r.started_ms >= anchor
                 && r.at_ms >= r.started_ms
-                && canonical_path(&r.root, cfg!(windows)) == expected_root
+                && r.at_ms <= cap
+                && (r.root == expected_root
+                    || canonical_path(&r.root, cfg!(windows)) == expected_root)
         })
-        .min_by_key(|r| (r.started_ms, r.at_ms));
-
-    match matching {
-        Some(res) if res.at_ms <= cap => (res.at_ms, Some(res.started_ms)),
-        _ => (cap, None),
-    }
+        .min_by_key(|r| (r.started_ms, r.at_ms))
 }
 
 fn classify_target_path(
@@ -2619,7 +2603,7 @@ mod tests {
         let root_cmp = canonical_path(test_root(), cfg!(windows));
         assert_eq!(
             compute_window_end(&win, Some(20_000), Some(&root_cmp), &results),
-            (32_500, Some(2_500))
+            (32_500, Some(&results[0]))
         );
         let mut cap_input = base_input(base_turn(vec![win]));
         cap_input.results = results;

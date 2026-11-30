@@ -244,15 +244,31 @@ impl<'a> DiffSyntax<'a> {
         after: Range<usize>,
         before: Option<(&Self, Range<usize>)>,
     ) -> Vec<SyntaxOccurrence<'a>> {
+        self.explain_region_filtered(after, before, |_| true, |_| true)
+    }
+
+    /// Compare corresponding ranges with candidate positions filtered by absolute token offsets.
+    pub fn explain_region_filtered(
+        &self,
+        after: Range<usize>,
+        before: Option<(&Self, Range<usize>)>,
+        keep_new: impl Fn(usize) -> bool,
+        keep_old: impl Fn(usize) -> bool,
+    ) -> Vec<SyntaxOccurrence<'a>> {
         let Some(new_text) = self.source.get(after.clone()) else {
             return Vec::new();
         };
+        let new_start = after.start;
         let mut added = self.region_candidates(after);
+        added.retain(|candidate| keep_new(new_start + candidate.span.0));
         if let Some((old, range)) = before {
             let Some(old_text) = old.source.get(range.clone()) else {
                 return Vec::new();
             };
-            remove_unchanged(old_text, new_text, old.region_candidates(range), &mut added);
+            let old_start = range.start;
+            let mut removed = old.region_candidates(range);
+            removed.retain(|candidate| keep_old(old_start + candidate.span.0));
+            remove_unchanged(old_text, new_text, removed, &mut added);
         }
         added
             .into_iter()

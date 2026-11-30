@@ -1022,6 +1022,34 @@ mod tests {
     }
 
     #[test]
+    fn syntax_final_review_moved_row_does_not_spend_the_hunk_budget() {
+        let before = "const x = input?.value;\nconst a = 1;\nconst b = 2;\nconst c = 3;\n";
+        let moved = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst x = input?.value;\n";
+        assert!(syntax_review_notes(&syntax_review_lines(before, moved)).is_empty());
+        let after = format!("{moved}const y = other?.value;\n");
+        assert_optional_chain(
+            &syntax_review_lines(before, &after),
+            "const y = other?.value;",
+            [15, 17],
+        );
+        let replacement = format!("const z = added?.value;\n{moved}");
+        assert_optional_chain(
+            &syntax_review_lines(before, &replacement),
+            "const z = added?.value;",
+            [15, 17],
+        );
+        let middle: String = (0..12).map(|i| format!("const a{i} = {i};\n")).collect();
+        assert_optional_chain(
+            &syntax_review_lines(
+                &format!("const x = input?.value;\n{middle}"),
+                &format!("{middle}const x = input?.value;\n"),
+            ),
+            "const x = input?.value;",
+            [15, 17],
+        );
+    }
+
+    #[test]
     fn syntax_review_round5_reordered_calls_keep_the_third_callee_edit() {
         let before = "first(a);\nsecond(b);\napi.emit(c);\n";
         let after = "second(\n  b\n);\nfirst(\n  a\n);\napi?.emit(\n  c\n);\n";

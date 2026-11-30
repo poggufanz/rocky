@@ -767,7 +767,7 @@ One JSON object per line:
 | `prompt` | string | Main agent prompt from `UserPromptSubmit`, or subagent's first user message (≤1,000 chars); stored raw. |
 | `prompt_truncated` | boolean | `true` if `prompt` was cut at scan or character bounds. |
 | `importance` | string | Maximum block importance across all attributed blocks for the turn (computed before the `30`-block truncation, so omitted overflow blocks count): `"none"`, `"low"`, `"medium"`, or `"high"`. |
-| `blocks` | `Block[]` | Attributed file/symbol changes, capped at `30` entries per card. |
+| `blocks` | `Block[]` | Attributed file/symbol changes, capped at `30` entries per card. A higher revision can carry an empty list when it withdraws all earlier attribution. |
 | `more_count` | integer | Number of overflow blocks omitted beyond `30` (`#[serde(default)]`). |
 | `flow` | `FlowStep[]` | Chronological command (`Bash`/`PowerShell`) and edit steps, capped at `100` entries per card. |
 | `flow_more` | integer | Number of overflow steps omitted beyond `100` (`#[serde(default)]`). |
@@ -856,6 +856,8 @@ card line it cannot parse.
 `{ "state": "full" \| "partial", "reasons": CoverageReason[] }` where each
 reason is one of `"daemon_gap"`, `"capture_late"`, `"capture_off"`,
 `"too_large"`, `"transcript_unreadable"`, or `"turn_unclosed"`.
+The existing `"capture_late"` reason also covers a reconcile that reports
+partial coverage.
 
 ### Prompt kinds
 
@@ -1212,7 +1214,16 @@ Daemon → Client:
 - `cards`: `{"v":4,"type":"cards","id":u64,"items":Card[],"next":string?}` — page of list cards (block `quote.text` capped to `200` Unicode scalar chars; no code snippets). When more cards may follow, `next` holds `"<key_ms>:<card_id>"` where `key_ms` is `ended_ms ?? started_ms`.
 - `card`: `{"v":4,"type":"card","item":Card}` — live broadcast when a card is created or revised (uses the same `200`-char quote cap; dropped rather than overflowing `64 KiB` if shrinking cannot fit it).
 - `card_detail`: `{"v":4,"type":"card_detail","id":u64,"card":Card,"snippets":BlockSnippet[]}` — `BlockSnippet` is `{"seq":u32,"lines":SnippetLine[]}` with `"t"`-tagged lines: `"context"|"added"|"removed"` (`{"t":..., "text":string}`) and `"fold"|"more"` (`{"t":..., "lines":u32}`). Code snippets are assembled only for recorded blocks in capture-consented repos (`card.root` in owned roots), capped at `20` codable blocks; unowned repos or missing/oversized objects omit snippets and add `capture_off` / `too_large` coverage reasons.
-- `block_diff`: `{"v":4,"type":"block_diff","id":u64,"lines":DiffLine[],"page":u32,"pages":u32,"missing":bool}` — `DiffLine` is `{"kind":"context"|"added"|"removed","text":string}`, paginated to at most `48 KiB` of serialized lines per page. Missing/evicted Listening objects, unrecorded blocks, or unowned repo cards return `missing: true` with `lines: []`, `pages: 0`.
+- `block_diff`: `{"v":4,"type":"block_diff","id":u64,"lines":DiffLine[],"page":u32,"pages":u32,"missing":bool}` — `DiffLine` is `{"kind":"context"|"added"|"removed","text":string,"syntax_notes":DiffSyntaxNote[]?}`, paginated to at most `48 KiB` of serialized lines per page. Missing/evicted Listening objects, unrecorded blocks, or unowned repo cards return `missing: true` with `lines: []`, `pages: 0`.
+
+`DiffSyntaxNote` is `{"concept":u8,"span":[u32,u32],"symbol":[u32,u32]?}`.
+`concept` identifies the offline glossary entry. `span` locates the syntax
+token and the optional `symbol` locates its associated name. Both are half-open
+UTF-8 byte ranges in the displayed row's `text`, including after line wrapping.
+An empty `syntax_notes` list is omitted. Older peers can ignore the field, and
+new peers read older rows without it as having no notes. The boolean
+`syntax_notes_in_diff` setting defaults to `true` when absent from saved
+settings or a peer's settings payload. Setting it to `false` omits notes.
 
 ### Frame shrinking and card query errors
 

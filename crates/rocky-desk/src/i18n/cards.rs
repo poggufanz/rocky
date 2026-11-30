@@ -556,7 +556,7 @@ pub fn reason_text(lang: UiLang, r: CoverageReason) -> String {
 fn reason_en(r: CoverageReason) -> &'static str {
     match r {
         CoverageReason::DaemonGap => "daemon was down",
-        CoverageReason::CaptureLate => "capture late",
+        CoverageReason::CaptureLate => "capture incomplete",
         CoverageReason::CaptureOff => "capture off",
         CoverageReason::TooLarge => "file too large",
         CoverageReason::TranscriptUnreadable => "transcript unreadable",
@@ -567,7 +567,7 @@ fn reason_en(r: CoverageReason) -> &'static str {
 fn reason_id(r: CoverageReason) -> &'static str {
     match r {
         CoverageReason::DaemonGap => "daemon sempat mati",
-        CoverageReason::CaptureLate => "rekaman terlambat",
+        CoverageReason::CaptureLate => "rekaman tidak lengkap",
         CoverageReason::CaptureOff => "rekaman mati",
         CoverageReason::TooLarge => "file terlalu besar",
         CoverageReason::TranscriptUnreadable => "transcript tak terbaca",
