@@ -14,7 +14,7 @@ use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::tooltip_view;
+use crate::ui::tooltip::{tooltip_view, via_cmd_badge};
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 380.0;
 
@@ -217,7 +217,13 @@ pub(crate) fn inspector<T: 'static>(
                 Some(symbol) => format!("{name} · {symbol}"),
                 None => name,
             };
-            let chip = div().max_w_full().min_w_0().truncate().child(label);
+            let chip = div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.0))
+                .child(div().min_w_0().truncate().child(label))
+                .when(block.via_cmd, |chip| chip.child(via_cmd_badge(theme, lang)));
             let file = if block.diffable && !model.revision_is_stale() {
                 let path = TooltipLine::text(&block.path);
                 control(theme, format!("inspector-file:{seq}"), false)

@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use crate::cards_model::TooltipLine;
-
+use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::theme::ThemePalette;
 
 /// Monospace family name for diffs, code snippets, symbols, and timeline numbers.
@@ -122,6 +122,15 @@ pub(crate) fn chip_badge(theme: &ThemePalette, text: String, high: bool) -> Div 
         badge = badge.child(div().text_size(px(8.0)).child("\u{25b2}"));
     }
     badge.child(text)
+}
+
+pub(crate) fn via_cmd_badge(theme: &ThemePalette, lang: UiLang) -> Div {
+    chip_badge(theme, card_text(lang, &CardMsg::ViaCmd), false)
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(theme.border_strong))
+        .px(px(4.0))
+        .py_0()
 }
 
 /// Dim monospace sequence column shown at the start of edit rows and detail blocks.

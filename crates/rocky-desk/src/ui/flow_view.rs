@@ -127,7 +127,7 @@ fn session_tab<T: 'static>(
 }
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     turns: &[RecordedTurn],
     cx: &mut Context<T>,

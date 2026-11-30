@@ -539,7 +539,12 @@ impl DeskView {
         )
     }
 
-    fn card_overlay(&self, theme: &ThemePalette, now: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn card_overlay(
+        &self,
+        theme: &'static ThemePalette,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let lang = self.ctl.ui_lang;
         let live = self.current_live_detail(now);
         let key = self

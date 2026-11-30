@@ -416,6 +416,7 @@ pub struct BlockView {
     pub symbol: Option<String>,
     pub head: String,
     pub chips: Vec<(String, bool)>,
+    pub via_cmd: bool,
     pub code: Vec<CodeLine>,
     pub diffable: bool,
 }
@@ -434,7 +435,8 @@ pub enum CodeLine {
 pub struct Step {
     pub ok: bool,
     pub kind: FlowKind,
-    pub command_edit: bool,
+    /// Distinct recorded paths attributed to this command.
+    pub edited_files: usize,
     pub title: String,
     pub dur: String,
     pub exit: Option<String>,
@@ -679,6 +681,7 @@ fn build_block_view(
         symbol,
         head,
         chips: build_block_chips(block, card_root, lang),
+        via_cmd: block.recorded && block.via == BlockVia::Bash,
         code,
         diffable: block.recorded && (block.before.is_some() || block.after.is_some()),
     }
@@ -741,20 +744,31 @@ fn build_step(
         .flatten()
         .map(|s| sanitize_single_line(s).trim().to_string())
         .filter(|s| !s.is_empty());
-    Step {
-        ok: step.ok,
-        kind: step.kind,
-        command_edit: step.kind == FlowKind::Cmd
-            && block_by_seq.values().any(|block| {
+    let edited_files = if step.kind == FlowKind::Cmd {
+        // Older cards stored the exact command tool ID without block sequences.
+        let legacy_tool_id = step
+            .tool_use_id
+            .as_ref()
+            .filter(|id| step.seqs.is_empty() && !id.is_empty());
+        block_by_seq
+            .values()
+            .filter(|block| {
                 block.recorded
                     && block.via == BlockVia::Bash
                     && block.bash.as_ref().is_none_or(|bash| bash.candidates <= 1)
                     && (step.seqs.contains(&block.seq)
-                        || step
-                            .tool_use_id
-                            .as_ref()
-                            .is_some_and(|id| !id.is_empty() && block.tool_use_ids.contains(id)))
-            }),
+                        || legacy_tool_id.is_some_and(|id| block.tool_use_ids.contains(id)))
+            })
+            .map(|block| block.path.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    } else {
+        0
+    };
+    Step {
+        ok: step.ok,
+        kind: step.kind,
+        edited_files,
         title: build_step_title(step, block_by_seq),
         dur: format_step_dur(step.dur_ms),
         exit,

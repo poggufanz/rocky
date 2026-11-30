@@ -659,7 +659,7 @@ fn timeline_steps_with_subs_and_facts() {
         Step {
             ok: true,
             kind: FlowKind::Cmd,
-            command_edit: false,
+            edited_files: 0,
             title: "cargo test -p rocky-desk".to_string(),
             dur: "8s".to_string(),
             exit: None,
@@ -672,7 +672,7 @@ fn timeline_steps_with_subs_and_facts() {
         Step {
             ok: false,
             kind: FlowKind::Edit,
-            command_edit: false,
+            edited_files: 0,
             title: "src/auth.rs \u{203a} login".to_string(),
             dur: "1m 5s".to_string(),
             exit: None,

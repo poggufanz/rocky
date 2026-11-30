@@ -37,6 +37,21 @@ fn final_review_all_trimmed_blocks_disclose_the_omitted_edits() {
 }
 
 #[test]
+fn command_edit_only_detail_has_a_file_chip() {
+    let mut card = sample_card("command-only", 1_000, Some(2_000));
+    card.blocks = vec![Block {
+        via: rocky_proto::cards::BlockVia::Bash,
+        ..sample_block(1, "src/a.rs", vec![])
+    }];
+    let view = build_detail_view(&card, &[], UiLang::En);
+    assert_eq!(view.file_empty_text(UiLang::En), None);
+    assert_eq!(view.file_count_text(UiLang::En), "1 file edited");
+    let block = view.blocks().next().unwrap();
+    assert!(block.via_cmd);
+    assert!(block.diffable);
+}
+
+#[test]
 fn final_review_only_evidence_linked_command_steps_carry_the_marker() {
     use rocky_proto::cards::{BashInfo, BlockVia};
     let mut card = sample_card("commands", 1_000, Some(2_000));
@@ -81,9 +96,9 @@ fn final_review_only_evidence_linked_command_steps_carry_the_marker() {
     assert_eq!(
         timeline
             .iter()
-            .map(|step| step.command_edit)
+            .map(|step| step.edited_files)
             .collect::<Vec<_>>(),
-        [true, false, false, true, false, false]
+        [1, 0, 0, 1, 0, 0]
     );
     assert_eq!(timeline[0].exit.as_deref(), Some("exit 2"));
     assert!(!timeline[0].ok);
