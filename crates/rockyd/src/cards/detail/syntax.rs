@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use rocky_facts::{DiffSyntax, SyntaxNote, lang_for_path};
-use rocky_proto::pipe::{DiffLine, DiffSyntaxNote};
+use rocky_facts::{DiffAnchorKey, DiffSyntax, SyntaxConceptId, SyntaxNote, lang_for_path};
+use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 use similar::{DiffTag, TextDiff};
+
+use super::{MAX_SINGLE_LINE_BYTES, push_chunked_diff_lines_with_limit};
 
 const HUNK_CONTEXT: usize = 3;
 const NOTES_PER_HUNK: usize = 6;
@@ -14,12 +16,12 @@ const NOTES_PER_LINE: usize = 3;
 // Three numeric notes, including their field name and optional symbol ranges.
 pub(super) const WIRE_HEADROOM: usize = 288;
 
-pub(super) fn notes_by_row(
+pub(super) fn annotated_rows(
     path: &str,
     before: &str,
     after: &str,
     diff: &TextDiff<'_, '_, str>,
-) -> HashMap<usize, Vec<SyntaxNote>> {
+) -> HashMap<usize, Vec<DiffLine>> {
     if !diff
         .ops()
         .iter()
@@ -36,39 +38,70 @@ pub(super) fn notes_by_row(
     };
     let old_ranges = line_ranges(diff.iter_old_slices());
     let new_ranges = line_ranges(diff.iter_new_slices());
-    let mut notes = HashMap::new();
+    let mut annotated = HashMap::new();
 
     for hunk in diff.grouped_ops(HUNK_CONTEXT) {
         let mut seen = HashSet::new();
-        for op in hunk {
+        'ops: for op in hunk {
             if seen.len() == NOTES_PER_HUNK {
                 break;
             }
             let (tag, old, new) = op.as_tag_tuple();
-            let rows = match tag {
-                DiffTag::Insert => new.map(|index| (index, None)).collect(),
-                DiffTag::Replace => replacement_rows(diff, old, new),
+            let groups = match tag {
+                DiffTag::Insert => vec![(new, None)],
+                DiffTag::Replace => replacement_rows(
+                    diff,
+                    (&before, &old_ranges, old),
+                    (&after, &new_ranges, new),
+                ),
                 DiffTag::Equal | DiffTag::Delete => continue,
             };
-            for (index, old_index) in rows {
-                if seen.len() == NOTES_PER_HUNK {
-                    break;
-                }
-                let old = old_index.map(|i| (&before, old_ranges[i].clone()));
-                let selected: Vec<_> = after
-                    .explain_line(new_ranges[index].clone(), old)
-                    .into_iter()
-                    .filter(|note| !seen.contains(&note.concept))
-                    .take(NOTES_PER_LINE.min(NOTES_PER_HUNK - seen.len()))
-                    .collect();
-                if !selected.is_empty() {
-                    seen.extend(selected.iter().map(|note| note.concept));
-                    notes.insert(index, selected);
+            for (new, old) in groups {
+                let old = old.map(|rows| (&before, region(&old_ranges, rows)));
+                let bytes = region(&new_ranges, new.clone());
+                let start = bytes.start;
+                let mut notes = after.explain_region(bytes, old).into_iter().peekable();
+                for row in new {
+                    if seen.len() == NOTES_PER_HUNK {
+                        break 'ops;
+                    }
+                    let range = &new_ranges[row];
+                    let mut row_notes = Vec::new();
+                    while notes
+                        .peek()
+                        .is_some_and(|note| start + note.token_span.0 < range.end)
+                    {
+                        let mut note = notes.next().unwrap();
+                        if start + note.token_span.0 >= range.start
+                            && start + note.token_span.1 <= range.end
+                            && !seen.contains(&note.concept)
+                        {
+                            note.token_span = (
+                                start + note.token_span.0 - range.start,
+                                start + note.token_span.1 - range.start,
+                            );
+                            row_notes.push(note);
+                        }
+                    }
+                    if row_notes.is_empty() {
+                        continue;
+                    }
+                    let raw = diff.new_slice(row).unwrap_or_default();
+                    let text = raw.strip_suffix('\n').unwrap_or(raw);
+                    let mut chunks = Vec::new();
+                    push_chunked_diff_lines_with_limit(
+                        &mut chunks,
+                        DiffLineKind::Added,
+                        text,
+                        MAX_SINGLE_LINE_BYTES - WIRE_HEADROOM,
+                    );
+                    attach_notes(&mut chunks, text, row_notes, &mut seen);
+                    annotated.insert(row, chunks);
                 }
             }
         }
     }
-    notes
+    annotated
 }
 
 fn line_ranges<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Range<usize>> {
@@ -82,82 +115,127 @@ fn line_ranges<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Range<usize>> {
         .collect()
 }
 
+fn region(ranges: &[Range<usize>], rows: Range<usize>) -> Range<usize> {
+    ranges[rows.start].start..ranges[rows.end - 1].end
+}
+
+type RowGroup = (Range<usize>, Option<Range<usize>>);
+
 fn replacement_rows(
     diff: &TextDiff<'_, '_, str>,
-    old: Range<usize>,
-    new: Range<usize>,
-) -> Vec<(usize, Option<usize>)> {
+    (before, old_ranges, old): (&DiffSyntax<'_>, &[Range<usize>], Range<usize>),
+    (after, new_ranges, new): (&DiffSyntax<'_>, &[Range<usize>], Range<usize>),
+) -> Vec<RowGroup> {
     if old.len() == 1 && new.len() == 1 {
-        return vec![(new.start, Some(old.start))];
+        return vec![(new, Some(old))];
     }
 
-    // Pair unique leading names before using gap sizes, so an insertion cannot shift a replacement.
-    let old_keys = unique_anchors(old.clone(), |i| diff.old_slice(i));
-    let new_keys = unique_anchors(new.clone(), |i| diff.new_slice(i));
+    // Named declarations can occupy several rows after a split or join.
+    let mut old_keys = unique_anchors(before, old_ranges, old.clone(), |i| diff.old_slice(i));
+    let new_keys = unique_anchors(after, new_ranges, new.clone(), |i| diff.new_slice(i));
     let mut pairs: Vec<_> = new_keys
         .into_iter()
-        .filter_map(|(key, index)| Some((index?, (*old_keys.get(key)?)?)))
+        .filter_map(|(key, rows)| Some((rows?, old_keys.remove(&key)??)))
         .collect();
-    pairs.sort_unstable();
-    if !pairs.windows(2).all(|p| p[0].1 < p[1].1) {
+    pairs.sort_unstable_by_key(|(new, _)| new.start);
+    if !pairs.windows(2).all(|p| p[0].1.end <= p[1].1.start) {
         return pairs
             .into_iter()
             .map(|(new, old)| (new, Some(old)))
             .collect();
     }
 
-    let mut rows = Vec::new();
+    let mut groups = Vec::new();
     let (mut next_old, mut next_new) = (old.start, new.start);
-    for (new_index, old_index) in pairs.into_iter().chain([(new.end, old.end)]) {
-        match (old_index - next_old, new_index - next_new) {
-            (0, _) => rows.extend((next_new..new_index).map(|index| (index, None))),
-            (1, 1) => rows.push((next_new, Some(next_old))),
-            _ => {} // The source row is ambiguous in this replacement.
+    for (new_rows, old_rows) in pairs
+        .into_iter()
+        .chain([(new.end..new.end, old.end..old.end)])
+    {
+        let old_gap = next_old..old_rows.start;
+        let new_gap = next_new..new_rows.start;
+        match (old_gap.len(), new_gap.len()) {
+            (0, 1..) => groups.push((new_gap, None)),
+            (1, 1) => groups.push((new_gap, Some(old_gap))),
+            _ => {} // No reliable counterpart in this part of the replacement.
         }
-        if new_index < new.end {
-            rows.push((new_index, Some(old_index)));
-            next_new = new_index + 1;
-            next_old = old_index + 1;
+        if !new_rows.is_empty() {
+            next_new = new_rows.end;
+            next_old = old_rows.end;
+            groups.push((new_rows, Some(old_rows)));
         }
     }
-    rows
+    groups
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum Anchor<'a> {
+    Parsed(DiffAnchorKey),
+    Text(&'a str),
 }
 
 fn unique_anchors<'a>(
-    range: Range<usize>,
+    syntax: &DiffSyntax<'_>,
+    ranges: &[Range<usize>],
+    rows: Range<usize>,
     line: impl Fn(usize) -> Option<&'a str>,
-) -> HashMap<&'a str, Option<usize>> {
+) -> HashMap<Anchor<'a>, Option<Range<usize>>> {
     let mut anchors = HashMap::new();
-    for index in range {
-        let Some(text) = line(index) else { continue };
-        let text = text.trim_start();
-        let end = text
-            .find(|ch: char| {
-                !(ch.is_alphanumeric() || matches!(ch, ' ' | '\t' | '_' | '$' | '#' | '|' | '&'))
-            })
-            .unwrap_or(text.len());
-        let key = text[..end].trim_end();
-        if key.chars().any(char::is_alphanumeric) {
-            anchors
-                .entry(key)
-                .and_modify(|old| *old = None)
-                .or_insert(Some(index));
-        }
+    let mut next = rows.start;
+    while next < rows.end {
+        let start = next;
+        next += 1;
+        let key = if let Some((key, end)) = syntax.row_anchor(ranges[start].clone()) {
+            next = next.max(ranges.partition_point(|row| row.start < end).min(rows.end));
+            Anchor::Parsed(key)
+        } else {
+            let Some(key) = line(start).and_then(text_anchor) else {
+                continue;
+            };
+            Anchor::Text(key)
+        };
+        anchors
+            .entry(key)
+            .and_modify(|old| *old = None)
+            .or_insert(Some(start..next));
     }
     anchors
 }
 
-pub(super) fn attach_notes(chunks: &mut [DiffLine], text: &str, notes: Vec<SyntaxNote>) {
+fn text_anchor(line: &str) -> Option<&str> {
+    let text = line.trim_start();
+    let end = text
+        .find(|ch: char| {
+            !(ch.is_alphanumeric() || matches!(ch, ' ' | '\t' | '_' | '$' | '#' | '|' | '&'))
+        })
+        .unwrap_or(text.len());
+    let key = text[..end].trim_end();
+    key.chars().any(char::is_alphanumeric).then_some(key)
+}
+
+fn attach_notes(
+    chunks: &mut [DiffLine],
+    text: &str,
+    notes: Vec<SyntaxNote>,
+    seen: &mut HashSet<SyntaxConceptId>,
+) {
+    let mut notes = notes.into_iter().peekable();
     let mut offset = 0;
+    let mut attached = 0;
     for chunk in chunks {
         let end = offset + chunk.text.len();
         let project = |start: usize, stop: usize| {
             (start >= offset && stop <= end)
                 .then(|| [(start - offset) as u32, (stop - offset) as u32])
         };
-        for note in &notes {
+        while notes.peek().is_some_and(|note| note.token_span.0 < end) {
+            if attached == NOTES_PER_LINE || seen.len() == NOTES_PER_HUNK {
+                return;
+            }
+            let note = notes.next().unwrap();
             let (start, stop) = note.token_span;
-            if let Some(span) = project(start, stop) {
+            if let Some(span) = project(start, stop)
+                && seen.insert(note.concept)
+            {
                 let symbol = note.symbol.as_deref().and_then(|symbol| {
                     let prefix = text[..start].trim_end();
                     let preceding = prefix.strip_suffix(symbol)?;
@@ -168,6 +246,7 @@ pub(super) fn attach_notes(chunks: &mut [DiffLine], text: &str, notes: Vec<Synta
                     span,
                     symbol,
                 });
+                attached += 1;
             }
         }
         offset = end;

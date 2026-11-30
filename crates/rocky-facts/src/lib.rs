@@ -10,7 +10,7 @@ mod syntax;
 mod text;
 
 pub use analyze::analyze;
-pub use explain::{DiffSyntax, SyntaxNote, explain_diff_change};
+pub use explain::{DiffAnchorKey, DiffSyntax, SyntaxNote, explain_diff_change};
 pub use glossary::{SyntaxConceptId, SyntaxGlossaryEntry, syntax_glossary};
 pub use lang::lang_for_path;
 pub use model::*;

@@ -1163,3 +1163,76 @@ fn route_card_msg_handles_failed_cards_ack_first() {
         })
     );
 }
+
+#[test]
+fn syntax_review_reconnect_snapshot_requests_current_page_only_for_same_preference() {
+    use rocky_proto::pipe::{Health, Status};
+    use rocky_proto::settings::Settings;
+
+    for (previous, current, expected_page) in [
+        (true, false, 0),
+        (false, true, 0),
+        (true, true, 1),
+        (false, false, 1),
+    ] {
+        let mut view = View::BlockDiff;
+        let mut cards = CardsModel::new();
+        let mut detail = None;
+        let (mut open, _) = DiffModel::open("card".into(), 7, 1);
+        open.set_syntax_notes_enabled(previous);
+        open.on_diff(1, Vec::new(), 0, 2, false);
+        let _ = open.go(1, 2).unwrap();
+        open.on_diff(2, Vec::new(), 1, 2, false);
+        // A pending reply for the old layout can already be queued behind the snapshot.
+        let _ = open.go(1, 3).unwrap();
+        let mut diff = Some(open);
+        let snapshot = ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Health::default(),
+            settings: Settings {
+                syntax_notes_in_diff: current,
+                ..Default::default()
+            },
+            repo_pending: Vec::new(),
+            translate: Default::default(),
+        };
+        route_card_msg(
+            &snapshot,
+            &mut view,
+            &mut cards,
+            &mut detail,
+            &mut diff,
+            UiLang::En,
+        );
+        route_card_msg(
+            &ServerMsg::BlockDiff {
+                id: 3,
+                lines: Vec::new(),
+                page: 1,
+                pages: 2,
+                missing: false,
+            },
+            &mut view,
+            &mut cards,
+            &mut detail,
+            &mut diff,
+            UiLang::En,
+        );
+        let mut ids = 10..;
+        let sent = on_reconnect(&mut cards, None, diff.as_mut(), None, || {
+            ids.next().unwrap()
+        });
+        assert_eq!(
+            sent.last(),
+            Some(&ClientMsg::BlockDiff {
+                id: 11,
+                card_id: "card".into(),
+                seq: 7,
+                page: expected_page,
+            }),
+            "{previous} -> {current}"
+        );
+        assert_eq!(diff.as_ref().unwrap().page(), expected_page);
+    }
+}

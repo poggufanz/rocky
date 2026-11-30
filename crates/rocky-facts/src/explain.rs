@@ -90,9 +90,15 @@ fn distinct_notes(added: Vec<Candidate<'_>>) -> impl Iterator<Item = SyntaxNote>
         .map(Candidate::note)
 }
 
+/// Stable identity of a parsed declaration within a replacement run.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct DiffAnchorKey(&'static str, SyntaxIdentity);
+
 /// Syntax candidates from one bounded file snapshot, indexed by their source byte offsets.
 pub struct DiffSyntax<'a> {
+    lang: Lang,
     source: &'a str,
+    tree: Tree,
     candidates: Vec<Candidate<'a>>,
 }
 
@@ -104,30 +110,92 @@ impl<'a> DiffSyntax<'a> {
         }
         let tree = parse_tree(lang, source)?;
         let (candidates, _) = collect_nodes(lang, &tree, source, source, 0);
-        Some(Self { source, candidates })
+        Some(Self {
+            lang,
+            source,
+            tree,
+            candidates,
+        })
     }
 
-    /// Finds distinct changed concepts for one line. The caller applies display and hunk caps.
-    /// Use `None` for a known insertion and pass half-open UTF-8 byte ranges into the snapshots.
-    pub fn explain_line(
+    /// Finds a declaration or statement covering the start of this row and its byte end.
+    pub fn row_anchor(&self, row: Range<usize>) -> Option<(DiffAnchorKey, usize)> {
+        let text = self.source.get(row.clone())?.trim_start();
+        let start = row.end - text.len();
+        let end = start + text.chars().next()?.len_utf8();
+        let mut node = self
+            .tree
+            .root_node()
+            .named_descendant_for_byte_range(start, end)?;
+        loop {
+            if opaque(node.kind()) && node.parent().and_then(member_name) != Some(node) {
+                return None;
+            }
+            if let Some(name) = member_name(node) {
+                let key = member_identity(self.lang, name.kind(), node_text(name, self.source));
+                return Some((DiffAnchorKey("member", key), node.end_byte()));
+            }
+            let binding = match node.kind() {
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut cursor = node.walk();
+                    let mut declarators = node
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() == "variable_declarator");
+                    let declaration = declarators.next();
+                    declaration
+                        .filter(|_| declarators.next().is_none())
+                        .and_then(|declaration| declaration.child_by_field_name("name"))
+                }
+                "variable_declarator" => node.child_by_field_name("name"),
+                "let_declaration" => node.child_by_field_name("pattern"),
+                _ => None,
+            };
+            if let Some(name) = binding.filter(|name| name.kind() == "identifier") {
+                let key = SyntaxIdentity::Text(Rc::from(node_text(name, self.source)));
+                return Some((DiffAnchorKey("binding", key), node.end_byte()));
+            }
+            if matches!(node.kind(), "import_statement" | "export_statement")
+                && let Some(module) = node.child_by_field_name("source")
+            {
+                let key = ecma_property_identity(module.kind(), node_text(module, self.source));
+                let kind = if node.kind() == "import_statement" {
+                    "import"
+                } else {
+                    "export"
+                };
+                return Some((DiffAnchorKey(kind, key), node.end_byte()));
+            }
+            if matches!(node.kind(), "return_statement" | "return_expression") {
+                return Some((
+                    DiffAnchorKey("return", SyntaxIdentity::Text(Rc::from("return"))),
+                    node.end_byte(),
+                ));
+            }
+            node = node.parent()?;
+        }
+    }
+
+    /// Finds changed occurrences, in source order, within corresponding snapshot ranges.
+    /// Use `None` for a known insertion. The caller projects occurrences into display rows.
+    pub fn explain_region(
         &self,
         after: Range<usize>,
         before: Option<(&Self, Range<usize>)>,
     ) -> Vec<SyntaxNote> {
-        let Some(new_line) = self.source.get(after.clone()) else {
+        let Some(new_text) = self.source.get(after.clone()) else {
             return Vec::new();
         };
-        let mut added = self.line_candidates(after);
+        let mut added = self.region_candidates(after);
         if let Some((old, range)) = before {
-            let Some(old_line) = old.source.get(range.clone()) else {
+            let Some(old_text) = old.source.get(range.clone()) else {
                 return Vec::new();
             };
-            remove_unchanged(old_line, new_line, old.line_candidates(range), &mut added);
+            remove_unchanged(old_text, new_text, old.region_candidates(range), &mut added);
         }
-        distinct_notes(added).collect()
+        added.into_iter().map(Candidate::note).collect()
     }
 
-    fn line_candidates(&self, range: Range<usize>) -> Vec<Candidate<'a>> {
+    fn region_candidates(&self, range: Range<usize>) -> Vec<Candidate<'a>> {
         let start = self.candidates.partition_point(|c| c.span.0 < range.start);
         self.candidates[start..]
             .iter()
@@ -185,6 +253,31 @@ fn remove_unchanged<'a>(
         }
     });
 
+    // Reflow can move unchanged occurrences away from the shared byte edges.
+    if old.contains('\n') || new.contains('\n') {
+        let mut by_context: HashMap<_, Vec<_>> = HashMap::new();
+        for ((span, key), owner) in &previous {
+            if let Some(context) = adjacent_words(old, *span) {
+                by_context
+                    .entry((key.clone(), owner.clone(), context))
+                    .or_default()
+                    .push(*span);
+            }
+        }
+        after.retain(|candidate| {
+            let key = candidate.key();
+            let Some(span) = adjacent_words(new, candidate.span).and_then(|context| {
+                by_context
+                    .get_mut(&(key.clone(), candidate.owner.clone(), context))
+                    .and_then(Vec::pop)
+            }) else {
+                return true;
+            };
+            previous.remove(&(span, key));
+            false
+        });
+    }
+
     // Reserve repeated occurrences in the same property before matching by count.
     let mut by_owner = HashMap::new();
     let mut counts = HashMap::new();
@@ -207,6 +300,13 @@ fn remove_unchanged<'a>(
     after.retain(|c| !consume(&mut counts, c.key()));
 }
 
+fn adjacent_words(text: &str, (start, end): (usize, usize)) -> Option<(&str, &str)> {
+    let delimiter = |c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#'));
+    let left = text.get(..start)?.trim_end().rsplit(delimiter).next()?;
+    let right = text.get(end..)?.trim_start().split(delimiter).next()?;
+    (!left.is_empty() && !right.is_empty()).then_some((left, right))
+}
+
 fn consume<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: K) -> bool {
     match counts.get_mut(&key) {
         Some(count) if *count > 0 => {
@@ -221,6 +321,23 @@ fn token<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
         .find(|child| child.kind() == kind && !child.is_missing())
+}
+
+fn member_name(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "property_signature" | "public_field_definition" | "field_declaration" => {
+            node.child_by_field_name("name")
+        }
+        _ => None,
+    }
+}
+
+fn member_identity(lang: Lang, kind: &str, source: &str) -> SyntaxIdentity {
+    if lang == Lang::Rust {
+        SyntaxIdentity::Text(Rc::from(source))
+    } else {
+        ecma_property_identity(kind, source)
+    }
 }
 
 fn ecma_property_identity(kind: &str, source: &str) -> SyntaxIdentity {
@@ -390,6 +507,11 @@ fn classify_ecma(
                     .flatten()
             });
             if let (Some(start), Some(end)) = (token(node, first), type_token) {
+                let start = if start.start_position().row == end.start_position().row {
+                    start
+                } else {
+                    end
+                };
                 emit(concept, start.start_byte()..end.end_byte(), None);
             }
         }
@@ -700,23 +822,12 @@ fn collect_nodes<'a>(
                 }
                 line.get(range.start - prefix..range.end - prefix)
             };
-            let owner = if matches!(
-                node.kind(),
-                "property_signature" | "public_field_definition" | "field_declaration"
-            ) {
-                node.child_by_field_name("name")
-                    .and_then(|name| {
-                        let text = original_text(name.byte_range())?;
-                        Some(if lang == Lang::Rust {
-                            SyntaxIdentity::Text(Rc::from(text))
-                        } else {
-                            ecma_property_identity(name.kind(), text)
-                        })
-                    })
-                    .or(owner)
-            } else {
-                owner
-            };
+            let owner = member_name(node)
+                .and_then(|name| {
+                    let text = original_text(name.byte_range())?;
+                    Some(member_identity(lang, name.kind(), text))
+                })
+                .or(owner);
             let emit = |concept, span: Range<usize>, detail: Option<Range<usize>>| {
                 if span.start < prefix || span.is_empty() {
                     return;

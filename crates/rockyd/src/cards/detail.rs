@@ -583,8 +583,8 @@ where
     let after_norm = after_text.replace("\r\n", "\n");
     let diff = TextDiff::from_lines(&before_norm, &after_norm);
 
-    let mut notes = if syntax_notes {
-        syntax::notes_by_row(&block.path, &before_norm, &after_norm, &diff)
+    let mut annotated = if syntax_notes {
+        syntax::annotated_rows(&block.path, &before_norm, &after_norm, &diff)
     } else {
         HashMap::new()
     };
@@ -597,17 +597,12 @@ where
         };
         let raw = change.as_str().unwrap_or_default();
         let line_text = raw.strip_suffix('\n').unwrap_or(raw);
-        if let Some(notes) = change.new_index().and_then(|index| notes.remove(&index))
-            && kind == DiffLineKind::Added
+        if kind == DiffLineKind::Added
+            && let Some(chunks) = change
+                .new_index()
+                .and_then(|index| annotated.remove(&index))
         {
-            let first = all_lines.len();
-            push_chunked_diff_lines_with_limit(
-                &mut all_lines,
-                kind,
-                line_text,
-                MAX_SINGLE_LINE_BYTES - syntax::WIRE_HEADROOM,
-            );
-            syntax::attach_notes(&mut all_lines[first..], line_text, notes);
+            all_lines.extend(chunks);
         } else {
             push_chunked_diff_lines(&mut all_lines, kind, line_text);
         }
@@ -970,6 +965,185 @@ mod tests {
     use rocky_proto::pipe::{LINE_CAP, ServerMsg, encode};
 
     use super::*;
+
+    fn syntax_review_lines(before: &str, after: &str) -> Vec<DiffLine> {
+        let card = test_card(
+            "syntax-review",
+            vec![test_block(
+                1,
+                "case.ts",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let page = |index| {
+            build_block_diff_with(1, &card, 1, index, true, |sha| {
+                ObjectRead::Text(if sha == "old" { before } else { after }.into())
+            })
+        };
+        let ServerMsg::BlockDiff { pages, .. } = page(0) else {
+            panic!("expected diff")
+        };
+        (0..pages)
+            .flat_map(|index| {
+                let wire = encode(&page(index));
+                let ServerMsg::BlockDiff { lines, .. } = rocky_proto::pipe::decode(&wire).unwrap()
+                else {
+                    panic!("expected diff")
+                };
+                assert!(serde_json::to_vec(&lines).unwrap().len() <= DIFF_PAGE_BYTES);
+                assert!(
+                    lines.iter().all(
+                        |line| serde_json::to_vec(line).unwrap().len() <= MAX_SINGLE_LINE_BYTES
+                    )
+                );
+                lines
+            })
+            .collect()
+    }
+
+    fn syntax_review_notes(lines: &[DiffLine]) -> Vec<(&str, rocky_facts::SyntaxConceptId, &str)> {
+        lines
+            .iter()
+            .flat_map(|row| {
+                row.syntax_notes.iter().map(|note| {
+                    let [start, end] = note.span;
+                    assert_eq!(row.kind, DiffLineKind::Added);
+                    (
+                        row.text.as_str(),
+                        rocky_facts::SyntaxConceptId::from_wire_id(note.concept).unwrap(),
+                        &row.text[start as usize..end as usize],
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn syntax_review_split_and_join_do_not_reannounce_retained_tokens() {
+        let joined = "const foo = value?.bar;\n";
+        let split = "const foo =\n    value?.bar;\n";
+        let continuation = "const foo =\n    value?.bar ?? fallback;\n";
+        let split_continuation = "const foo =\n    value?.bar\n    ?? fallback;\n";
+        for (old, new) in [
+            (joined, split),
+            (split, joined),
+            (continuation, split_continuation),
+            (split_continuation, continuation),
+            (
+                "function get() {\n    return value?.bar;\n}\n",
+                "function get() {\n    return (\n        value?.bar\n    );\n}\n",
+            ),
+        ] {
+            let lines = syntax_review_lines(old, new);
+            assert_eq!(syntax_review_notes(&lines), []);
+        }
+    }
+
+    #[test]
+    fn syntax_review_split_and_join_preserve_genuinely_new_occurrences() {
+        use rocky_facts::SyntaxConceptId::*;
+        let joined = "const foo = value?.bar;\n";
+        let split = "const foo =\n    value?.bar;\n";
+        let after_split = "const foo =\n    value?.bar ?? fallback;\nconst added = other?.field;\n";
+        let after_join = "const foo = value?.bar ?? fallback;\nconst added = other?.field;\n";
+        for (old, new, modified) in [
+            (joined, after_split, "    value?.bar ?? fallback;"),
+            (split, after_join, "const foo = value?.bar ?? fallback;"),
+        ] {
+            let lines = syntax_review_lines(old, new);
+            assert_eq!(
+                syntax_review_notes(&lines),
+                [
+                    (modified, NullishCoalescing, "??"),
+                    ("const added = other?.field;", OptionalChaining, "?."),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_reflow_preserves_a_new_occurrence_of_the_same_concept() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        let before = "const foo = value?.bar;\n";
+        let after = "const foo = combine(\n    other?.field,\n    value?.bar,\n    fallback,\n);\n";
+        let lines = syntax_review_lines(before, after);
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [("    other?.field,", OptionalChaining, "?.")]
+        );
+    }
+
+    #[test]
+    fn syntax_review_pairs_named_members_across_modifiers_and_quoted_keys() {
+        use rocky_facts::SyntaxConceptId::*;
+        let before = "type Config = {\n    a: string;\n    b: number;\n};\n";
+        for (a, b) in [("a", "b"), ("\"a\"", "'b'")] {
+            let after = format!(
+                "type Config = {{\n    readonly {a}?: unknown;\n    readonly {b}?: any;\n}};\n"
+            );
+            let lines = syntax_review_lines(before, &after);
+            let first = format!("    readonly {a}?: unknown;");
+            let second = format!("    readonly {b}?: any;");
+            assert_eq!(
+                syntax_review_notes(&lines),
+                [
+                    (first.as_str(), Readonly, "readonly"),
+                    (first.as_str(), OptionalProperty, "?"),
+                    (first.as_str(), UnknownType, "unknown"),
+                    (second.as_str(), AnyType, "any"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_projects_multiline_import_to_the_type_keyword() {
+        use rocky_facts::SyntaxConceptId::ImportType;
+        let before = "import\n  { Widget } from './widget';\n";
+        let after = "import\n  type { Widget } from './widget';\n";
+        let lines = syntax_review_lines(before, after);
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [("  type { Widget } from './widget';", ImportType, "type")]
+        );
+
+        let lines = syntax_review_lines(before, "import type { Widget } from './widget';\n");
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [(
+                "import type { Widget } from './widget';",
+                ImportType,
+                "import type"
+            )]
+        );
+
+        let lines = syntax_review_lines("import type { Widget } from './widget';\n", after);
+        assert!(syntax_review_notes(&lines).is_empty());
+
+        let before = "const text = `import\n  { Widget } from './widget';`;\n";
+        let after = "const text = `import\n  type { Widget } from './widget';`;\n";
+        let lines = syntax_review_lines(before, after);
+        assert!(syntax_review_notes(&lines).is_empty());
+    }
+
+    #[test]
+    fn syntax_review_wrapped_out_note_does_not_spend_the_hunk_budget() {
+        use rocky_facts::SyntaxConceptId::AsConst;
+        let limit = MAX_SINGLE_LINE_BYTES
+            - syntax::WIRE_HEADROOM
+            - diff_line_wrapper_bytes(DiffLineKind::Added);
+        let padding = "x".repeat(limit - r#"const x = "" as"#.len() - 2);
+        let after = format!("const x = \"{padding}\" as const;\nconst y = 1 as const;\n");
+        let lines = syntax_review_lines("", &after);
+        assert!(lines[0].text.ends_with(" as"));
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [("const y = 1 as const;", AsConst, "as const")]
+        );
+    }
 
     #[test]
     fn diff_syntax_pairs_replacements_and_uses_snapshot_context_for_both_origins() {

@@ -43,9 +43,9 @@ impl DeskView {
                         | ServerMsg::Settings { settings } = &msg
                         {
                             pending_lang = Some(settings.lang);
-                            if let Some(diff) = self.block_diff.as_mut()
+                            if matches!(msg, ServerMsg::Settings { .. })
+                                && let Some(diff) = self.block_diff.as_mut()
                                 && diff.set_syntax_notes_enabled(settings.syntax_notes_in_diff)
-                                && !matches!(msg, ServerMsg::Snapshot { .. })
                                 && matches!(
                                     diff.state(),
                                     DiffState::Loading | DiffState::Page { .. }
