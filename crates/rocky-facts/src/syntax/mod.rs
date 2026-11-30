@@ -3,6 +3,7 @@ pub(super) mod rust;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use tree_sitter::{Node, Parser};
 
@@ -281,9 +282,9 @@ impl<'a> TokenIndex<'a> {
         }
     }
 
-    fn token_range(&self, node: Node<'_>) -> (usize, usize) {
-        let lo = self.starts.partition_point(|&s| s < node.start_byte());
-        let hi = self.starts.partition_point(|&s| s < node.end_byte());
+    fn token_range(&self, bytes: Range<usize>) -> (usize, usize) {
+        let lo = self.starts.partition_point(|&s| s < bytes.start);
+        let hi = self.starts.partition_point(|&s| s < bytes.end);
         (lo, hi)
     }
 
@@ -325,22 +326,26 @@ impl<'a> TokenIndex<'a> {
     }
 
     pub(crate) fn bounded_text(&self, node: Node<'_>, max_chars: usize) -> String {
-        let (lo, hi) = self.token_range(node);
+        let (lo, hi) = self.token_range(node.byte_range());
         self.bounded_text_range(lo, hi, max_chars)
     }
 
     pub(crate) fn node_hash(&self, node: Node<'_>) -> u128 {
+        self.range_hash(node.byte_range())
+    }
+
+    pub(crate) fn range_hash(&self, bytes: Range<usize>) -> u128 {
         #[cfg(test)]
         TOKEN_INDEX_WORK.with(|work| {
             let [builds, bytes, queries] = work.get();
             work.set([builds, bytes, queries + 1]);
         });
-        let (lo, hi) = self.token_range(node);
+        let (lo, hi) = self.token_range(bytes);
         self.slice_hash(lo, hi)
     }
 
     pub(crate) fn skel_text_and_hash(&self, node: Node<'_>) -> (String, u128) {
-        let (lo, hi) = self.token_range(node);
+        let (lo, hi) = self.token_range(node.byte_range());
         let text = self.bounded_text_range(lo, hi, MAX_SKEL_TEXT_CHARS);
         let hash = self.slice_hash(lo, hi);
         (text, hash)

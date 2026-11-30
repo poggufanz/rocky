@@ -130,14 +130,29 @@ fn replacement_rows(
         return vec![(new, Some(old))];
     }
 
-    // Named declarations can occupy several rows after a split or join.
-    let mut old_keys = unique_anchors(before, old_ranges, old.clone(), |i| diff.old_slice(i));
-    let new_keys = unique_anchors(after, new_ranges, new.clone(), |i| diff.new_slice(i));
-    let mut pairs: Vec<_> = new_keys
-        .into_iter()
-        .filter_map(|(key, rows)| Some((rows?, old_keys.remove(&key)??)))
-        .collect();
-    pairs.sort_unstable_by_key(|(new, _)| new.start);
+    // Parsed statements can occupy several rows after a split or join.
+    let old_anchors = row_anchors(before, old_ranges, old.clone(), |i| diff.old_slice(i));
+    let new_anchors = row_anchors(after, new_ranges, new.clone(), |i| diff.new_slice(i));
+    let mut pairs = anchor_pairs(&old_anchors, &new_anchors, |anchor| Some(&anchor.key));
+    if pairs.windows(2).all(|p| p[0].1.end <= p[1].1.start) {
+        // A normalized call target only competes within the gaps left by exact pairs.
+        let mut fallback = Vec::new();
+        let (mut next_old, mut next_new) = (old.start, new.start);
+        for (new_rows, old_rows) in pairs
+            .iter()
+            .chain(std::iter::once(&(new.end..new.end, old.end..old.end)))
+        {
+            fallback.extend(anchor_pairs(
+                anchors_in(&old_anchors, next_old..old_rows.start),
+                anchors_in(&new_anchors, next_new..new_rows.start),
+                |anchor| anchor.fallback.as_ref(),
+            ));
+            next_old = old_rows.end;
+            next_new = new_rows.end;
+        }
+        pairs.extend(fallback);
+        pairs.sort_unstable_by_key(|(new, _)| new.start);
+    }
     if !pairs.windows(2).all(|p| p[0].1.end <= p[1].1.start) {
         return pairs
             .into_iter()
@@ -173,32 +188,74 @@ enum Anchor<'a> {
     Text(&'a str),
 }
 
-fn unique_anchors<'a>(
+struct RowAnchor<'a> {
+    rows: Range<usize>,
+    key: Anchor<'a>,
+    fallback: Option<Anchor<'a>>,
+}
+
+fn row_anchors<'a>(
     syntax: &DiffSyntax<'_>,
     ranges: &[Range<usize>],
     rows: Range<usize>,
     line: impl Fn(usize) -> Option<&'a str>,
-) -> HashMap<Anchor<'a>, Option<Range<usize>>> {
-    let mut anchors = HashMap::new();
+) -> Vec<RowAnchor<'a>> {
+    let mut anchors = Vec::new();
     let mut next = rows.start;
     while next < rows.end {
         let start = next;
         next += 1;
-        let key = if let Some((key, end)) = syntax.row_anchor(ranges[start].clone()) {
-            next = next.max(ranges.partition_point(|row| row.start < end).min(rows.end));
-            Anchor::Parsed(key)
-        } else {
-            let Some(key) = line(start).and_then(text_anchor) else {
-                continue;
+        let (key, fallback) =
+            if let Some((key, end, fallback)) = syntax.row_anchor(ranges[start].clone()) {
+                next = next.max(ranges.partition_point(|row| row.start < end).min(rows.end));
+                (Anchor::Parsed(key), fallback.map(Anchor::Parsed))
+            } else {
+                let Some(key) = line(start).and_then(text_anchor) else {
+                    continue;
+                };
+                (Anchor::Text(key), None)
             };
-            Anchor::Text(key)
-        };
-        anchors
-            .entry(key)
-            .and_modify(|old| *old = None)
-            .or_insert(Some(start..next));
+        anchors.push(RowAnchor {
+            rows: start..next,
+            key,
+            fallback,
+        });
     }
     anchors
+}
+
+fn anchors_in<'a, 'text>(
+    anchors: &'a [RowAnchor<'text>],
+    rows: Range<usize>,
+) -> &'a [RowAnchor<'text>] {
+    let start = anchors.partition_point(|anchor| anchor.rows.start < rows.start);
+    let end = anchors.partition_point(|anchor| anchor.rows.start < rows.end);
+    &anchors[start..end]
+}
+
+fn anchor_pairs<'a>(
+    old: &'a [RowAnchor<'a>],
+    new: &'a [RowAnchor<'a>],
+    key: impl Fn(&'a RowAnchor<'a>) -> Option<&'a Anchor<'a>>,
+) -> Vec<(Range<usize>, Range<usize>)> {
+    let unique = |anchors: &'a [RowAnchor<'a>]| {
+        let mut keys = HashMap::new();
+        for anchor in anchors {
+            if let Some(key) = key(anchor) {
+                keys.entry(key)
+                    .and_modify(|rows| *rows = None)
+                    .or_insert(Some(&anchor.rows));
+            }
+        }
+        keys
+    };
+    let mut old_keys = unique(old);
+    let mut pairs: Vec<_> = unique(new)
+        .into_iter()
+        .filter_map(|(key, rows)| Some((rows?.clone(), old_keys.remove(key)??.clone())))
+        .collect();
+    pairs.sort_unstable_by_key(|(new, _)| new.start);
+    pairs
 }
 
 fn text_anchor(line: &str) -> Option<&str> {

@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
@@ -35,10 +34,17 @@ pub struct SyntaxOccurrence<'a> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SyntaxIdentity {
     Text(Rc<str>),
-    ComputedKey(u128),
+    ComputedKey(u64),
     PrivateKey(Rc<str>),
     ObjectProperty(u64),
+    Callee(u128),
     CallTarget(u64),
+}
+
+#[derive(Clone, Copy)]
+struct ChainIdentity {
+    exact: u128,
+    target: u64,
 }
 
 #[derive(Clone)]
@@ -47,7 +53,7 @@ struct Candidate<'a> {
     span: (usize, usize),
     identity: Option<SyntaxIdentity>,
     owner: Option<SyntaxIdentity>,
-    expression: Option<u128>,
+    chain: Option<ChainIdentity>,
     symbol: Option<&'a str>,
 }
 
@@ -119,6 +125,7 @@ pub struct DiffSyntax<'a> {
     source: &'a str,
     tree: Tree,
     tokens: TokenIndex<'a>,
+    computed_keys: ComputedKeys,
     candidates: Vec<Candidate<'a>>,
 }
 
@@ -130,18 +137,24 @@ impl<'a> DiffSyntax<'a> {
         }
         let tree = parse_tree(lang, source)?;
         let tokens = TokenIndex::new(tree.root_node(), source);
-        let (candidates, _) = collect_nodes(lang, &tree, source, source, 0, Some(&tokens));
+        let (candidates, _, computed_keys) =
+            collect_nodes(lang, &tree, source, source, 0, Some(&tokens));
         Some(Self {
             lang,
             source,
             tree,
             tokens,
+            computed_keys,
             candidates,
         })
     }
 
     /// Finds a declaration or statement covering the start of this row and its byte end.
-    pub fn row_anchor(&self, row: Range<usize>) -> Option<(DiffAnchorKey, usize)> {
+    /// Calls also supply a fallback that tolerates edits to optional operators.
+    pub fn row_anchor(
+        &self,
+        row: Range<usize>,
+    ) -> Option<(DiffAnchorKey, usize, Option<DiffAnchorKey>)> {
         let text = self.source.get(row.clone())?.trim_start();
         let start = row.end - text.len();
         let end = start + text.chars().next()?.len_utf8();
@@ -156,22 +169,32 @@ impl<'a> DiffSyntax<'a> {
             if let Some(name) = member_name(node) {
                 let key =
                     member_identity(self.lang, name, self.source.get(name.byte_range())?, || {
-                        self.tokens.node_hash(name)
-                    });
+                        self.computed_keys.hashes.get(&name.start_byte()).copied()
+                    })?;
                 let kind = if node.kind() == "pair" {
                     "property"
                 } else {
                     "member"
                 };
-                return Some((DiffAnchorKey(kind, key), node.end_byte()));
+                return Some((DiffAnchorKey(kind, key), node.end_byte(), None));
             }
             if node.kind() == "call_expression"
                 && let Some(statement) =
                     node.parent().filter(|p| p.kind() == "expression_statement")
                 && let Some(callee) = node.child_by_field_name("function")
             {
-                let key = call_target_identity(callee, &self.tokens);
-                return Some((DiffAnchorKey("call", key), statement.end_byte()));
+                // Include optional invocation and type arguments before the argument list.
+                let header_end = node
+                    .child_by_field_name("arguments")
+                    .map_or(callee.end_byte(), |args| args.start_byte());
+                let key =
+                    SyntaxIdentity::Callee(self.tokens.range_hash(callee.start_byte()..header_end));
+                let target = call_target_hash(callee, &self.tokens, &mut HashMap::new());
+                return Some((
+                    DiffAnchorKey("call", key),
+                    statement.end_byte(),
+                    Some(DiffAnchorKey("call", SyntaxIdentity::CallTarget(target))),
+                ));
             }
             let binding = match node.kind() {
                 "lexical_declaration" | "variable_declaration" => {
@@ -190,7 +213,7 @@ impl<'a> DiffSyntax<'a> {
             };
             if let Some(name) = binding.filter(|name| name.kind() == "identifier") {
                 let key = SyntaxIdentity::Text(Rc::from(node_text(name, self.source)));
-                return Some((DiffAnchorKey("binding", key), node.end_byte()));
+                return Some((DiffAnchorKey("binding", key), node.end_byte(), None));
             }
             if matches!(node.kind(), "import_statement" | "export_statement")
                 && let Some(module) = node.child_by_field_name("source")
@@ -201,12 +224,13 @@ impl<'a> DiffSyntax<'a> {
                 } else {
                     "export"
                 };
-                return Some((DiffAnchorKey(kind, key), node.end_byte()));
+                return Some((DiffAnchorKey(kind, key), node.end_byte(), None));
             }
             if matches!(node.kind(), "return_statement" | "return_expression") {
                 return Some((
                     DiffAnchorKey("return", SyntaxIdentity::Text(Rc::from("return"))),
                     node.end_byte(),
+                    None,
                 ));
             }
             node = node.parent()?;
@@ -291,7 +315,9 @@ fn remove_unchanged<'a>(
             let key = (span, c.key());
             if previous.get(&key).is_some_and(|candidate| {
                 candidate.owner == c.owner
-                    && (!require_same_expression || candidate.expression == c.expression)
+                    && (!require_same_expression
+                        || candidate.chain.map(|chain| chain.exact)
+                            == c.chain.map(|chain| chain.exact))
             }) {
                 previous.remove(&key);
                 false
@@ -306,32 +332,33 @@ fn remove_unchanged<'a>(
 
     // Keep intact expressions that moved away from the shared byte edges.
     let reflow = old.contains('\n') || new.contains('\n');
-    if reflow
-        || previous
-            .values()
-            .any(|candidate| candidate.expression.is_some())
-    {
-        let mut by_context: HashMap<_, Vec<_>> = HashMap::new();
-        for ((span, key), candidate) in &previous {
-            if let Some(context) = occurrence_context(old, candidate, reflow) {
-                by_context
-                    .entry((key.clone(), candidate.owner.clone(), context))
-                    .or_default()
-                    .push(*span);
+    if reflow || previous.values().any(|candidate| candidate.chain.is_some()) {
+        // Normalize upstream optional operators only after preserving exact expression matches.
+        for relaxed in [false, true] {
+            let mut by_context: HashMap<_, Vec<_>> = HashMap::new();
+            for ((span, key), candidate) in &previous {
+                if let Some(context) = occurrence_context(old, candidate, reflow, relaxed) {
+                    by_context
+                        .entry((key.clone(), candidate.owner.clone(), context))
+                        .or_default()
+                        .push(*span);
+                }
             }
+            after.retain(|candidate| {
+                let key = candidate.key();
+                let Some(span) =
+                    occurrence_context(new, candidate, reflow, relaxed).and_then(|context| {
+                        by_context
+                            .get_mut(&(key.clone(), candidate.owner.clone(), context))
+                            .and_then(Vec::pop)
+                    })
+                else {
+                    return true;
+                };
+                previous.remove(&(span, key));
+                false
+            });
         }
-        after.retain(|candidate| {
-            let key = candidate.key();
-            let Some(span) = occurrence_context(new, candidate, reflow).and_then(|context| {
-                by_context
-                    .get_mut(&(key.clone(), candidate.owner.clone(), context))
-                    .and_then(Vec::pop)
-            }) else {
-                return true;
-            };
-            previous.remove(&(span, key));
-            false
-        });
     }
 
     match_edges(after, &mut previous, false);
@@ -362,6 +389,7 @@ fn remove_unchanged<'a>(
 #[derive(PartialEq, Eq, Hash)]
 enum OccurrenceContext<'a> {
     Expression(u128),
+    ChainTarget(u64),
     Words(&'a str, &'a str),
 }
 
@@ -369,10 +397,16 @@ fn occurrence_context<'a>(
     text: &'a str,
     candidate: &Candidate<'_>,
     reflow: bool,
+    relaxed: bool,
 ) -> Option<OccurrenceContext<'a>> {
+    if relaxed {
+        return candidate
+            .chain
+            .map(|chain| OccurrenceContext::ChainTarget(chain.target));
+    }
     candidate
-        .expression
-        .map(OccurrenceContext::Expression)
+        .chain
+        .map(|chain| OccurrenceContext::Expression(chain.exact))
         .or_else(|| {
             if !reflow {
                 return None;
@@ -419,41 +453,122 @@ fn member_identity(
     lang: Lang,
     name: Node<'_>,
     source: &str,
-    computed_hash: impl FnOnce() -> u128,
-) -> SyntaxIdentity {
-    if lang == Lang::Rust {
+    computed_hash: impl FnOnce() -> Option<u64>,
+) -> Option<SyntaxIdentity> {
+    Some(if lang == Lang::Rust {
         SyntaxIdentity::Text(Rc::from(source))
     } else if name.kind() == "computed_property_name" {
-        SyntaxIdentity::ComputedKey(computed_hash())
+        SyntaxIdentity::ComputedKey(computed_hash()?)
     } else {
         ecma_property_identity(name.kind(), source)
+    })
+}
+
+#[derive(Default)]
+struct ComputedKeys {
+    hashes: HashMap<usize, u64>,
+    #[cfg(test)]
+    visited: usize,
+}
+
+impl ComputedKeys {
+    fn hash(&mut self, key: Node<'_>, source: &str) -> Option<u64> {
+        let start = key.start_byte();
+        if !self.hashes.contains_key(&start) {
+            self.index(key, source);
+        }
+        self.hashes.get(&start).copied()
+    }
+
+    fn index(&mut self, key: Node<'_>, source: &str) {
+        // Hash the parsed shape and leaf text once, including all nested computed keys.
+        let mut finish = |node: Node<'_>, hash: DefaultHasher, parents: &mut [DefaultHasher]| {
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
+            let hash = hash.finish();
+            if node.kind() == "computed_property_name" {
+                self.hashes.insert(node.start_byte(), hash);
+            }
+            if let Some(parent) = parents.last_mut() {
+                hash.hash(parent);
+            }
+        };
+        let mut cursor = key.walk();
+        let mut parents = Vec::new();
+        loop {
+            let node = cursor.node();
+            if !is_comment_kind(node.kind()) {
+                let mut hash = DefaultHasher::new();
+                node.kind_id().hash(&mut hash);
+                if cursor.goto_first_child() {
+                    parents.push(hash);
+                    continue;
+                }
+                node_text(node, source).hash(&mut hash);
+                finish(node, hash, &mut parents);
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return;
+                }
+                let hash = parents.pop().unwrap();
+                finish(cursor.node(), hash, &mut parents);
+            }
+        }
     }
 }
 
-fn call_target_identity(mut callee: Node<'_>, tokens: &TokenIndex<'_>) -> SyntaxIdentity {
-    let mut hash = DefaultHasher::new();
-    // Optional access uses the same receiver and selector as the corresponding ordinary access.
-    loop {
-        let (receiver_field, selector_field) = match callee.kind() {
+fn type_arguments_hash(node: Node<'_>, tokens: &TokenIndex<'_>) -> Option<u128> {
+    node.child_by_field_name("type_arguments")
+        .map(|arguments| tokens.node_hash(arguments))
+}
+
+fn call_target_hash<'tree>(
+    mut node: Node<'tree>,
+    tokens: &TokenIndex<'_>,
+    cache: &mut HashMap<Node<'tree>, u64>,
+) -> u64 {
+    // Fold the receiver spine once, treating ordinary and optional operations alike.
+    let mut spine = Vec::new();
+    let cached = loop {
+        if let Some(&hash) = cache.get(&node) {
+            break Some(hash);
+        }
+        let (receiver_field, selector_field) = match node.kind() {
             "member_expression" => ("object", "property"),
             "subscript_expression" => ("object", "index"),
             "call_expression" => ("function", "arguments"),
-            _ => break,
+            _ => break None,
         };
         let (Some(receiver), Some(selector)) = (
-            callee.child_by_field_name(receiver_field),
-            callee.child_by_field_name(selector_field),
+            node.child_by_field_name(receiver_field),
+            node.child_by_field_name(selector_field),
         ) else {
-            break;
+            break None;
         };
-        let type_arguments = callee
-            .child_by_field_name("type_arguments")
-            .map(|arguments| tokens.node_hash(arguments));
-        (callee.kind(), tokens.node_hash(selector), type_arguments).hash(&mut hash);
-        callee = receiver;
+        spine.push((node, selector));
+        node = receiver;
+    };
+    let mut hash = cached.unwrap_or_else(|| {
+        let mut base = DefaultHasher::new();
+        tokens.node_hash(node).hash(&mut base);
+        base.finish()
+    });
+    for (node, selector) in spine.into_iter().rev() {
+        let mut step = DefaultHasher::new();
+        (
+            hash,
+            node.kind_id(),
+            tokens.node_hash(selector),
+            type_arguments_hash(node, tokens),
+        )
+            .hash(&mut step);
+        hash = step.finish();
+        cache.insert(node, hash);
     }
-    tokens.node_hash(callee).hash(&mut hash);
-    SyntaxIdentity::CallTarget(hash.finish())
+    hash
 }
 
 fn object_property_owner(parent: Option<&SyntaxIdentity>, key: &SyntaxIdentity) -> SyntaxIdentity {
@@ -904,7 +1019,7 @@ fn collect_nodes<'a>(
     line: &'a str,
     prefix: usize,
     tokens: Option<&TokenIndex<'_>>,
-) -> (Vec<Candidate<'a>>, Option<Unterminated>) {
+) -> (Vec<Candidate<'a>>, Option<Unterminated>, ComputedKeys) {
     let root = tree.root_node();
     let mut cursor = root.walk();
     let mut stack: Vec<(_, Option<SyntaxIdentity>)> = vec![(root, None)];
@@ -912,7 +1027,8 @@ fn collect_nodes<'a>(
     let mut last_end = 0;
     let mut unterminated = None;
     let recovering = root.has_error() && prefix == 0;
-    let computed_tokens = OnceCell::new();
+    let mut computed_keys = ComputedKeys::default();
+    let mut targets = HashMap::new();
     while let Some((node, owner)) = stack.pop() {
         if node.is_missing() {
             continue;
@@ -950,12 +1066,7 @@ fn collect_nodes<'a>(
             let owner = member_name(node)
                 .and_then(|name| {
                     let text = original_text(name.byte_range())?;
-                    let key = member_identity(lang, name, text, || {
-                        let index = tokens.unwrap_or_else(|| {
-                            computed_tokens.get_or_init(|| TokenIndex::new(root, src))
-                        });
-                        index.node_hash(name)
-                    });
+                    let key = member_identity(lang, name, text, || computed_keys.hash(name, src))?;
                     Some(if node.kind() == "pair" {
                         object_property_owner(owner.as_ref(), &key)
                     } else {
@@ -980,14 +1091,17 @@ fn collect_nodes<'a>(
                             detail.map(|text| SyntaxIdentity::Text(Rc::from(text)))
                         },
                         owner: owner.clone(),
-                        expression: match concept {
+                        chain: match concept {
                             SyntaxConceptId::OptionalChaining => tokens.and_then(|tokens| {
                                 let expr = if node.kind() == "optional_chain" {
                                     node.parent()?
                                 } else {
                                     node
                                 };
-                                Some(tokens.node_hash(expr))
+                                Some(ChainIdentity {
+                                    exact: tokens.node_hash(expr),
+                                    target: call_target_hash(expr, tokens, &mut targets),
+                                })
                             }),
                             _ => None,
                         },
@@ -1015,7 +1129,7 @@ fn collect_nodes<'a>(
     }
     found.sort_by_key(|c| c.span);
     found.dedup_by(|a, b| a.span == b.span && a.key() == b.key());
-    (found, unterminated)
+    (found, unterminated, computed_keys)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1062,7 +1176,7 @@ fn collect(lang: Lang, line: &str, prefer_member: bool) -> (Vec<Candidate<'_>>, 
     let Some(tree) = parse_tree(lang, line) else {
         return (Vec::new(), AsWritten);
     };
-    let (direct, unterminated) = collect_nodes(lang, &tree, line, line, 0, None);
+    let (direct, unterminated, _) = collect_nodes(lang, &tree, line, line, 0, None);
     if let Some(tail) = unterminated {
         let notes = match tail {
             Unterminated::Opaque => direct,
@@ -1210,9 +1324,31 @@ mod tests {
         assert!(indexed_bytes <= before.len() + after.len());
         assert!(queries <= 6 * (DEPTH + 1));
         assert!(2 * (DEPTH + 1) * KEY_BYTES > 30 * indexed_bytes);
-        eprintln!(
-            "nested computed key work: {builds} indexes, {indexed_bytes} token bytes, {queries} range queries"
+        assert_eq!(old.computed_keys.hashes.len(), DEPTH + 1);
+        assert_eq!(new.computed_keys.hashes.len(), DEPTH + 1);
+        let key_visits = old.computed_keys.visited + new.computed_keys.visited;
+        assert!(
+            key_visits
+                <= old.tree.root_node().descendant_count()
+                    + new.tree.root_node().descendant_count()
         );
+        eprintln!(
+            "nested computed key work: {builds} indexes, {indexed_bytes} token bytes, {queries} range queries, {key_visits} key node visits"
+        );
+    }
+
+    #[test]
+    fn round4_optional_receiver_spine_reuses_normalized_prefixes() {
+        use crate::syntax::take_token_index_work;
+
+        const SELECTORS: usize = 128;
+        let source = format!("api{};", "?.selector".repeat(SELECTORS));
+        take_token_index_work();
+        let index = DiffSyntax::new(Typescript, &source).unwrap();
+        assert_eq!(index.candidates.len(), SELECTORS);
+        let [builds, _, queries] = take_token_index_work();
+        assert_eq!(builds, 1);
+        assert!(queries <= 2 * SELECTORS + 1);
     }
 
     #[test]
