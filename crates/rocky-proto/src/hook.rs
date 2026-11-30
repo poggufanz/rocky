@@ -33,6 +33,14 @@ pub const STDIN_CAP: usize = 8 * 1024 * 1024;
 pub const ID_CAP: usize = 256;
 pub const PATH_CAP: usize = 4096;
 
+/// Cursor reports a shell completion on both its native and keyed tool hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShellEvent {
+    AfterShellExecution,
+    ToolCompletion,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HookEvent {
     pub hook_event_name: String,
@@ -49,6 +57,8 @@ pub struct HookEvent {
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_shell_event: Option<CursorShellEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -613,6 +623,13 @@ fn parse_vendor_family<'a>(
         && raw.is_interrupt != Some(true)
         && harness == "cursor"
         && normalized == "PostToolUseFailure";
+    let cursor_shell_event = match (harness, original_name) {
+        ("cursor", "afterShellExecution") => Some(CursorShellEvent::AfterShellExecution),
+        ("cursor", "postToolUse" | "postToolUseFailure" | "PostToolUse" | "PostToolUseFailure") => {
+            Some(CursorShellEvent::ToolCompletion)
+        }
+        _ => None,
+    };
     raw.agent_id = raw.agent_id.or(vendor.agent_id);
     raw.agent_type = raw.agent_type.or(vendor.agent_type);
     raw.transcript_path = raw.transcript_path.or(vendor.transcript_path);
@@ -687,6 +704,9 @@ fn parse_vendor_family<'a>(
     }
     raw.hook_event_name = Some(normalized.to_owned());
     let mut event = project_hook(raw, input, capture, Dialect::Vendor)?;
+    if event.tool_name.as_deref().is_some_and(is_command_tool) {
+        event.cursor_shell_event = cursor_shell_event;
+    }
     if cursor_diagnostic && event.error_head.is_none() {
         let line = vendor
             .error_message
@@ -841,6 +861,7 @@ fn project_hook(
         agent_type: cut_opt(raw.agent_type, ID_CAP, &mut truncated),
         tool_name: cut_opt(raw.tool_name, ID_CAP, &mut truncated),
         tool_use_id: cut_opt(raw.tool_use_id, ID_CAP, &mut truncated),
+        cursor_shell_event: None,
         transcript_path: cut_opt(raw.transcript_path, PATH_CAP, &mut truncated),
         agent_transcript_path: cut_opt(raw.agent_transcript_path, PATH_CAP, &mut truncated),
         notification_type: cut_opt(raw.notification_type, ID_CAP, &mut truncated),
@@ -1122,6 +1143,34 @@ mod tests {
         let native = json!({"hook_event_name":"afterShellExecution", "conversation_id":"s", "command":"echo hi", "duration":12, "sandbox":false, "output":"{\"exitCode\":7,\"stderr\":\"error: example\"}"});
         let event = parse("cursor", native, ALL_CAPTURE);
         assert_eq!((event.exit_code, event.error_head), (None, None));
+    }
+
+    #[test]
+    fn cursor_shell_completion_identity_survives_spool_serialization() {
+        use super::{CursorShellEvent, HookEvent};
+
+        for (name, expected) in [
+            ("afterShellExecution", CursorShellEvent::AfterShellExecution),
+            ("postToolUse", CursorShellEvent::ToolCompletion),
+            ("postToolUseFailure", CursorShellEvent::ToolCompletion),
+        ] {
+            let raw = json!({"hook_event_name":name,"conversation_id":"s","tool_name":"Shell"});
+            let event = parse("cursor", raw, ALL_CAPTURE);
+            assert_eq!(event.cursor_shell_event, Some(expected));
+            let wire = serde_json::to_vec(&event).unwrap();
+            assert_eq!(serde_json::from_slice::<HookEvent>(&wire).unwrap(), event);
+        }
+        let old = serde_json::from_value::<HookEvent>(
+            json!({"hook_event_name":"PostToolUse","session_id":"s","tool_name":"Bash"}),
+        )
+        .unwrap();
+        assert_eq!(old.cursor_shell_event, None);
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("cursor_shell_event")
+                .is_none()
+        );
     }
 
     #[test]

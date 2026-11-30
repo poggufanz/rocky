@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use rocky_facts::{
@@ -37,9 +38,8 @@ pub struct BuildInput {
     pub recorded: bool,
     pub versions: Vec<Version>,
     pub results: Vec<CaptureResult>,
-    pub other_bash: Vec<ToolWindow>,
+    pub other_bash: Vec<RangeInclusive<u64>>,
     pub other_edits: Vec<(String, u64, u64)>,
-    pub versions_through_ms: u64,
     pub quotes: TranscriptRead,
     pub gaps: Vec<(u64, u64)>,
     pub capture_state: Option<CaptureState>,
@@ -592,6 +592,22 @@ pub(super) fn compute_window_end(
     results: &[CaptureResult],
 ) -> (u64, Option<u64>) {
     let anchor = win.post_ms.or(turn_ended_ms).unwrap_or(win.pre_ms);
+    let (end, captured) = capture_window_end(anchor, root_cmp, results);
+    (
+        if captured.is_some() {
+            end.max(win.pre_ms)
+        } else {
+            end
+        },
+        captured,
+    )
+}
+
+pub(super) fn capture_window_end(
+    anchor: u64,
+    root_cmp: Option<&str>,
+    results: &[CaptureResult],
+) -> (u64, Option<u64>) {
     let cap = anchor.saturating_add(WINDOW_CAP_MS);
     let Some(expected_root) = root_cmp else {
         return (cap, None);
@@ -608,7 +624,7 @@ pub(super) fn compute_window_end(
         .min_by_key(|r| (r.started_ms, r.at_ms));
 
     match matching {
-        Some(res) if res.at_ms <= cap => (res.at_ms.max(win.pre_ms), Some(res.started_ms)),
+        Some(res) if res.at_ms <= cap => (res.at_ms, Some(res.started_ms)),
         _ => (cap, None),
     }
 }
@@ -651,7 +667,6 @@ fn build_recorded_blocks(
 ) -> (Vec<Block>, u64, bool) {
     let mut candidates: Vec<CandidateBlock> = Vec::new();
     let mut outside_count = 0u64;
-    let root_cmp = session_root_raw.map(|r| canonical_path(r, cfg!(windows)));
 
     if session_root_raw.is_some() && !input.store_error {
         let mut version_order: Vec<usize> = (0..input.versions.len()).collect();
@@ -736,14 +751,7 @@ fn build_recorded_blocks(
                 let other_overlap = input
                     .other_bash
                     .iter()
-                    .filter(|ow| {
-                        let ow_end = if ow.post_ms.is_none() {
-                            input.versions_through_ms
-                        } else {
-                            compute_window_end(ow, None, root_cmp.as_deref(), &input.results).0
-                        };
-                        ow.kind == ToolKind::Bash && ver.ts >= ow.pre_ms && ver.ts <= ow_end
-                    })
+                    .filter(|range| range.contains(&ver.ts))
                     .count() as u32;
                 let total_candidates = 1u32.saturating_add(other_overlap);
                 if let Some(block) = build_bash_block(input, bw, ver, total_candidates, read) {
@@ -1530,7 +1538,6 @@ mod tests {
             results: Vec::new(),
             other_bash: Vec::new(),
             other_edits: Vec::new(),
-            versions_through_ms: u64::MAX,
             quotes: TranscriptRead {
                 quotes: BTreeMap::new(),
                 first_user_text: None,
@@ -1755,14 +1762,7 @@ mod tests {
             Some(6_000),
             Some(true),
         )]));
-        input.other_bash = vec![bash_win(
-            "bash-other",
-            sub_agent("sess-2", "worker-1"),
-            "sed -i s/x/y/ src/a.ts",
-            3_000,
-            Some(8_000),
-            Some(true),
-        )];
+        input.other_bash = vec![3_000..=38_000];
         input.results = vec![CaptureResult {
             root: test_root().to_string(),
             started_ms: 6_100,
@@ -2226,14 +2226,7 @@ mod tests {
             at_ms: 2_500,
             coverage: "ok".to_string(),
         }];
-        input.other_bash = vec![bash_win(
-            "b-other",
-            main_agent("sess-B"),
-            "node gen.js",
-            3_000,
-            Some(5_000),
-            Some(true),
-        )];
+        input.other_bash = vec![3_000..=35_000];
         input.versions = vec![
             ver("src/shared.ts", 2_400, Some("sha-1"), Some("sha-2")),
             ver("src/shared.ts", 4_000, Some("sha-2"), Some("sha-3")),
@@ -2660,7 +2653,7 @@ mod tests {
             Some(vec!["src".to_string(), "a.ts".to_string()])
         );
 
-        // 4. Overlapping bash windows from other agents are counted even on id collision.
+        // 4. Overlapping bash windows from another turn count as competing evidence.
         let bw = bash_win(
             "bash-1",
             main_agent("sess-1"),
@@ -2670,14 +2663,7 @@ mod tests {
             Some(true),
         );
         let mut bash_input = base_input(base_turn(vec![bw]));
-        bash_input.other_bash = vec![bash_win(
-            "bash-1",
-            sub_agent("sess-1", "sub-9"),
-            "echo other",
-            3_000,
-            Some(6_000),
-            Some(true),
-        )];
+        bash_input.other_bash = vec![3_000..=6_100];
         bash_input.versions = vec![ver("src/shared.ts", 4_000, Some("prev"), Some("after"))];
         bash_input.results = vec![
             CaptureResult {
@@ -2972,15 +2958,7 @@ mod tests {
             Some(true),
         )]));
         input.turn.ended_ms = Some(43_000);
-        input.versions_through_ms = 50_000;
-        input.other_bash = vec![bash_win(
-            "b-other-open",
-            sub_agent("sess-1", "sub-1"),
-            "sleep 60",
-            1_000,
-            None,
-            None,
-        )];
+        input.other_bash = vec![1_000..=u64::MAX];
         input.versions = vec![ver("src/gen.ts", 41_000, Some("b1"), Some("a1"))];
         input.results = vec![CaptureResult {
             root: test_root().to_string(),

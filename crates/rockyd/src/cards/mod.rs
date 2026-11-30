@@ -12,6 +12,7 @@ pub mod windows;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -27,12 +28,12 @@ use sha2::{Digest, Sha256};
 
 use crate::capture::CaptureResult;
 use crate::cards::attribute::{
-    BuildInput, QUOTE_MAX_CHARS, build_card, collect_edit_windows_for_turn, compute_window_end,
-    select_prompt,
+    BuildInput, QUOTE_MAX_CHARS, build_card, capture_window_end, collect_edit_windows_for_turn,
+    compute_window_end, select_prompt,
 };
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
-use crate::cards::windows::{PromptIn, ToolKind, ToolWindow, Tracker, TrackerSignal, Turn};
+use crate::cards::windows::{PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn};
 use crate::spool::IngestOutput;
 
 const CAPTURE_WAIT_MS: u64 = 4_000;
@@ -82,6 +83,58 @@ struct TurnBuildState {
     in_flight: bool,
     dirty: bool,
     latest_turn: Turn,
+    bash_scope: Option<(String, Vec<RangeInclusive<u64>>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BashTurn {
+    root: Option<String>,
+    /// Earliest possible start and the capture anchor, if the command or turn closed.
+    windows: Vec<(u64, Option<u64>)>,
+}
+
+impl BashTurn {
+    fn from_turn(turn: &Turn) -> Option<Self> {
+        let windows: Vec<_> = turn
+            .windows
+            .iter()
+            .filter(|win| win.kind == ToolKind::Bash)
+            .map(|win| {
+                let start = if win.pre_observed {
+                    win.pre_ms
+                } else {
+                    turn.started_ms
+                };
+                (start, win.post_ms.or(turn.ended_ms))
+            })
+            .collect();
+        if windows.is_empty() {
+            return None;
+        }
+        let root = turn
+            .repo
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(|r| canonical_path(r, cfg!(windows)));
+        Some(Self { root, windows })
+    }
+
+    fn ranges<'a>(
+        &'a self,
+        root: &'a str,
+        results: &'a [CaptureResult],
+    ) -> impl Iterator<Item = RangeInclusive<u64>> + 'a {
+        self.windows
+            .iter()
+            .map(move |&(start, anchor)| {
+                let end =
+                    anchor.map_or(u64::MAX, |ms| capture_window_end(ms, Some(root), results).0);
+                start..=end
+            })
+            .filter(|range| !range.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -194,7 +247,7 @@ struct BuildJob {
     recorded: bool,
     store_dir: Option<PathBuf>,
     results: Vec<CaptureResult>,
-    other_bash: Vec<ToolWindow>,
+    other_bash: Vec<RangeInclusive<u64>>,
     other_edits: Vec<(String, u64, u64)>,
     gaps: Vec<(u64, u64)>,
     capture_state: Option<CaptureState>,
@@ -406,7 +459,7 @@ pub struct Engine {
     tracker: Tracker,
     repo_cache: HashMap<String, RepoInfo>,
     parent_card_ids: HashMap<TurnId, String>,
-    bash_by_turn: HashMap<TurnId, Vec<ToolWindow>>,
+    bash_by_turn: HashMap<TurnId, BashTurn>,
     awaited_roots: HashMap<TurnId, HashMap<String, u64>>,
     pending_builds: HashMap<TurnId, PendingBuild>,
     turn_states: HashMap<TurnId, TurnBuildState>,
@@ -651,18 +704,16 @@ impl Engine {
             }
         }
 
+        let mut changed_bashes = Vec::new();
         for tid in touched_turns {
             if let Some(turn) = self.tracker.turn(&tid.0, tid.1).cloned() {
-                let bashes: Vec<ToolWindow> = turn
-                    .windows
-                    .iter()
-                    .filter(|w| w.kind == ToolKind::Bash)
-                    .cloned()
-                    .collect();
-                if bashes.is_empty() {
-                    self.bash_by_turn.remove(&tid);
-                } else {
-                    self.bash_by_turn.insert(tid.clone(), bashes);
+                let bashes = BashTurn::from_turn(&turn);
+                if self.bash_by_turn.get(&tid) != bashes.as_ref() {
+                    let previous = match bashes {
+                        Some(bashes) => self.bash_by_turn.insert(tid.clone(), bashes),
+                        None => self.bash_by_turn.remove(&tid),
+                    };
+                    changed_bashes.push((tid.clone(), previous));
                 }
                 if let Some(pending) = self.pending_builds.get_mut(&tid) {
                     pending.turn = turn.clone();
@@ -672,6 +723,7 @@ impl Engine {
                 }
             }
         }
+        self.revise_competing_cards(&changed_bashes, now_ms);
 
         flushes
     }
@@ -1013,20 +1065,6 @@ impl Engine {
         owned_canon: &BTreeSet<String>,
         retain_versions_from_ms: u64,
     ) {
-        let state = self
-            .turn_states
-            .entry(tid.clone())
-            .or_insert_with(|| TurnBuildState {
-                emitted_rev: 0,
-                in_flight: false,
-                dirty: false,
-                latest_turn: turn.clone(),
-            });
-        state.latest_turn = turn.clone();
-        state.in_flight = true;
-        state.dirty = false;
-        let next_rev = state.emitted_rev.saturating_add(1);
-
         let session_root = turn
             .repo
             .root
@@ -1061,7 +1099,31 @@ impl Engine {
         });
         let versions_through_ms =
             compute_versions_through_ms(&turn, &results, root_canon.as_deref());
-        let other_bash = self.collect_other_bash(&turn, versions_through_ms);
+        let other_bash = if let Some(root) = root_canon.as_deref().filter(|_| recorded) {
+            self.collect_other_bash(tid, root, &results, turn.started_ms..=versions_through_ms)
+        } else {
+            Vec::new()
+        };
+        let bash_scope = root_canon.as_ref().filter(|_| recorded).and_then(|root| {
+            self.bash_by_turn
+                .get(tid)
+                .map(|bash| (root.clone(), bash.ranges(root, &results).collect()))
+        });
+        let state = self
+            .turn_states
+            .entry(tid.clone())
+            .or_insert_with(|| TurnBuildState {
+                emitted_rev: 0,
+                in_flight: false,
+                dirty: false,
+                latest_turn: turn.clone(),
+                bash_scope: None,
+            });
+        state.latest_turn = turn.clone();
+        state.bash_scope = bash_scope;
+        state.in_flight = true;
+        state.dirty = false;
+        let next_rev = state.emitted_rev.saturating_add(1);
         let other_edits = if recorded {
             self.collect_other_edits(
                 &turn,
@@ -1114,44 +1176,59 @@ impl Engine {
         });
     }
 
-    fn collect_other_bash(&self, turn: &Turn, through_ms: u64) -> Vec<ToolWindow> {
-        let mut out = Vec::new();
-        let Some(root) = turn
-            .repo
-            .root
-            .as_ref()
-            .map(|r| canonical_path(r, cfg!(windows)))
-        else {
-            return out;
-        };
-        for ((agent, started_ms), windows) in &self.bash_by_turn {
-            if (*agent == turn.agent && *started_ms == turn.started_ms)
-                || self
-                    .tracker
-                    .turn(agent, *started_ms)
-                    .and_then(|other| other.repo.root.as_ref())
-                    .is_some_and(|other_root| canonical_path(other_root, cfg!(windows)) != root)
+    fn collect_other_bash(
+        &self,
+        tid: &TurnId,
+        root: &str,
+        results: &[CaptureResult],
+        horizon: RangeInclusive<u64>,
+    ) -> Vec<RangeInclusive<u64>> {
+        self.bash_by_turn
+            .iter()
+            .filter(|(other, bash)| *other != tid && bash.root.as_deref().is_none_or(|r| r == root))
+            .flat_map(|(_, bash)| bash.ranges(root, results))
+            .filter(|range| windows_overlap(range, &horizon))
+            .collect()
+    }
+
+    fn revise_competing_cards(&mut self, changes: &[(TurnId, Option<BashTurn>)], now_ms: u64) {
+        let mut by_root: HashMap<&str, Vec<_>> = HashMap::new();
+        for (tid, previous) in changes {
+            for changed in [previous.as_ref(), self.bash_by_turn.get(tid)]
+                .into_iter()
+                .flatten()
             {
-                continue;
-            }
-            for win in windows {
-                let lower = if win.pre_observed {
-                    win.pre_ms
-                } else {
-                    *started_ms
+                let Some(root) = changed.root.as_deref() else {
+                    continue;
                 };
-                let win_end_upper = match win.post_ms {
-                    Some(post) => post.saturating_add(WINDOW_CAP_MS),
-                    None => through_ms,
-                };
-                if lower <= through_ms && win_end_upper >= turn.started_ms {
-                    let mut window = win.clone();
-                    window.pre_ms = lower;
-                    out.push(window);
-                }
+                let results = self
+                    .captures_by_root
+                    .get(root)
+                    .map_or(&[][..], Vec::as_slice);
+                by_root
+                    .entry(root)
+                    .or_default()
+                    .extend(changed.ranges(root, results).map(|range| (tid, range)));
             }
         }
-        out
+        if by_root.is_empty() {
+            return;
+        }
+        for (other, state) in &mut self.turn_states {
+            if (state.in_flight || state.emitted_rev > 0)
+                && state
+                    .latest_turn
+                    .ended_ms
+                    .is_some_and(|ended| now_ms < ended.saturating_add(REVISION_WINDOW_MS))
+                && let Some((root, ranges)) = &state.bash_scope
+                && let Some(changed) = by_root.get(root.as_str())
+                && changed.iter().any(|(tid, changed)| {
+                    *tid != other && ranges.iter().any(|seen| windows_overlap(changed, seen))
+                })
+            {
+                state.dirty = true;
+            }
+        }
     }
 
     fn collect_other_edits(
@@ -1350,7 +1427,6 @@ fn run_job(
         results: job.results,
         other_bash: job.other_bash,
         other_edits: job.other_edits,
-        versions_through_ms: job.versions_through_ms,
         quotes,
         gaps: job.gaps,
         capture_state: job.capture_state,
@@ -1432,6 +1508,10 @@ fn safe_stat_file(path: &str) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn windows_overlap(a: &RangeInclusive<u64>, b: &RangeInclusive<u64>) -> bool {
+    a.start() <= b.end() && b.start() <= a.end()
 }
 
 fn compute_versions_through_ms(

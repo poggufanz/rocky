@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rocky_proto::failure::is_command_tool;
-use rocky_proto::hook::HookEvent;
+use rocky_proto::hook::{CursorShellEvent, HookEvent};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, RepoInfo};
 
@@ -129,6 +129,13 @@ struct WindowRef {
 }
 
 #[derive(Debug)]
+struct CursorShellCompletion {
+    turn_id: u64,
+    /// Multiple consecutive native completions cannot identify a keyed result.
+    window_idx: Option<usize>,
+}
+
+#[derive(Debug)]
 struct CompletedPatch {
     window: WindowRef,
     standalone: Option<StandalonePatch>,
@@ -180,6 +187,8 @@ pub struct Tracker {
     expire_index: BTreeSet<(u64, u64)>,
     /// Outstanding (unclosed) tool windows indexed by `(AgentKey, tool_use_id)`.
     open_windows: HashMap<(AgentKey, String), Vec<WindowRef>>,
+    /// ID-less Cursor completions that the next tool event can identify.
+    cursor_shell_completions: HashMap<AgentKey, CursorShellCompletion>,
     /// Completed `apply_patch` IDs across open and retained closed turns.
     completed_patches: HashMap<(AgentKey, String), CompletedPatch>,
     /// Recent completed IDs whose turns can no longer be revised.
@@ -321,6 +330,12 @@ impl Tracker {
     ) -> Vec<TrackerSignal> {
         let mut signals = Vec::new();
         let key = agent_key(ev);
+        let cursor_shell = matches!(
+            ev.hook_event_name.as_str(),
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+        )
+        .then(|| self.cursor_shell_completions.remove(&key))
+        .flatten();
 
         match ev.hook_event_name.as_str() {
             "UserPromptSubmit" => {
@@ -535,6 +550,9 @@ impl Tracker {
                     .as_ref()
                     .filter(|id| !id.is_empty())
                     .map(|id| (key.clone(), id.clone()));
+                let cursor_native = lookup_key.is_none()
+                    && ev.cursor_shell_event == Some(CursorShellEvent::AfterShellExecution);
+                let mut completion_ms = recv_ms;
                 if lookup_key.as_ref().is_some_and(|lookup| {
                     self.completed_patches.contains_key(lookup)
                         || self.expired_patches.contains(lookup)
@@ -565,9 +583,10 @@ impl Tracker {
                     }
                     None => {
                         let Some(tool) = ev.tool_name.as_deref().filter(|tool| {
-                            ev.hook_event_name == "PostToolUse"
-                                && (is_command_tool(tool)
-                                    || (*tool == "apply_patch" && lookup_key.is_some()))
+                            is_command_tool(tool)
+                                || (*tool == "apply_patch"
+                                    && ev.hook_event_name == "PostToolUse"
+                                    && lookup_key.is_some())
                         }) else {
                             return signals;
                         };
@@ -583,26 +602,53 @@ impl Tracker {
                         {
                             return signals;
                         }
-                        let matched = if lookup_key.is_none() {
-                            let mut pending = turn.windows.iter().enumerate().filter(|(_, w)| {
-                                w.tool == tool && w.post_ms.is_none() && w.pre_ms <= recv_ms
-                            });
-                            match pending.next() {
-                                Some((idx, w))
-                                    if w.tool_use_id.is_empty() && pending.next().is_none() =>
+                        let matched = match lookup_key.as_ref() {
+                            Some((_, id)) => {
+                                if ev.cursor_shell_event == Some(CursorShellEvent::ToolCompletion)
+                                    && let Some(idx) = cursor_shell
+                                        .as_ref()
+                                        .filter(|w| w.turn_id == turn_id)
+                                        .and_then(|w| w.window_idx)
+                                    && let Some(window) = turn.windows.get_mut(idx)
+                                    && let Some(post_ms) =
+                                        window.post_ms.filter(|post| *post <= recv_ms)
+                                    && command_observations_agree(window, ev, tool)
                                 {
+                                    // The native hook already observed completion and requested capture.
+                                    completion_ms = post_ms;
+                                    window.tool_use_id.clone_from(id);
+                                    window.exit_code = ev.exit_code.or(window.exit_code);
+                                    if ev.error_head.is_some() {
+                                        window.error_head.clone_from(&ev.error_head);
+                                    }
                                     Some(idx)
+                                } else {
+                                    None
                                 }
-                                Some(_) => {
-                                    // Native shell notifications can precede an ID-bearing completion.
+                            }
+                            None => {
+                                let mut pending =
+                                    turn.windows.iter().enumerate().filter(|(_, w)| {
+                                        w.post_ms.is_none()
+                                            && w.pre_ms <= recv_ms
+                                            && command_observations_agree(w, ev, tool)
+                                    });
+                                if cursor_native
+                                    && pending.clone().any(|(_, w)| !w.tool_use_id.is_empty())
+                                {
+                                    // Leave keyed windows for Cursor's keyed completion to close.
                                     fill_metadata(turn, ev, repo);
                                     signals.extend(command_done_signal(turn, recv_ms));
                                     return signals;
                                 }
-                                None => None,
+                                pending.next().and_then(|(idx, w)| {
+                                    (w.tool_use_id.is_empty()
+                                        && ev.command.as_deref().is_some_and(|cmd| !cmd.is_empty())
+                                        && w.command == ev.command
+                                        && pending.next().is_none())
+                                    .then_some(idx)
+                                })
                             }
-                        } else {
-                            None
                         };
                         let window_idx = matched.unwrap_or_else(|| {
                             let idx = turn.windows.len();
@@ -624,7 +670,17 @@ impl Tracker {
                 };
                 let is_late = turn.status != TurnEnd::Open;
                 let started_ms = turn.started_ms;
-                let flush = close_window_at(turn, wref.window_idx, recv_ms, ok, ev, repo);
+                let flush = close_window_at(turn, wref.window_idx, completion_ms, ok, ev, repo);
+                if cursor_native {
+                    let unique = cursor_shell.is_none_or(|w| w.turn_id != wref.turn_id);
+                    self.cursor_shell_completions.insert(
+                        key.clone(),
+                        CursorShellCompletion {
+                            turn_id: wref.turn_id,
+                            window_idx: unique.then_some(wref.window_idx),
+                        },
+                    );
+                }
                 if turn.windows[wref.window_idx].tool == "apply_patch"
                     && let Some(lookup_key) = lookup_key
                 {
@@ -682,6 +738,13 @@ impl Tracker {
             let Some(turn) = self.turns.remove(&turn_id) else {
                 continue;
             };
+            if self
+                .cursor_shell_completions
+                .get(&turn.agent)
+                .is_some_and(|w| w.turn_id == turn_id)
+            {
+                self.cursor_shell_completions.remove(&turn.agent);
+            }
             if let Some(by_start) = self.closed_by_agent.get_mut(&turn.agent) {
                 by_start.remove(&(turn.started_ms, turn_id));
                 if by_start.is_empty() {
@@ -1026,6 +1089,13 @@ fn close_window_at(
     edit_done_signal(turn, window)
 }
 
+fn command_observations_agree(window: &ToolWindow, ev: &HookEvent, tool: &str) -> bool {
+    window.tool == tool
+        && !matches!((&window.command, &ev.command), (Some(pre), Some(post)) if pre != post)
+        && !matches!((&window.cwd, &ev.cwd), (Some(pre), Some(post))
+            if canonical_path(pre, cfg!(windows)) != canonical_path(post, cfg!(windows)))
+}
+
 fn command_done_signal(turn: &Turn, post_ms: u64) -> Option<TrackerSignal> {
     let root = turn
         .repo
@@ -1226,6 +1296,28 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_cursor_native_completions_cannot_identify_a_keyed_result() {
+        use rocky_proto::hook::CursorShellEvent;
+
+        let mut tracker = Tracker::new();
+        let repo = repo(Some("C:/repo"));
+        tracker.on_event(&ev("UserPromptSubmit", "s", None), 100, &repo);
+        for (ts, cmd) in [(200, "echo first"), (300, "echo second")] {
+            let mut native = tool_ev("PostToolUse", "s", None, "Bash", "", None, Some(cmd));
+            native.tool_use_id = None;
+            native.cursor_shell_event = Some(CursorShellEvent::AfterShellExecution);
+            tracker.on_event(&native, ts, &repo);
+        }
+        let mut keyed = tool_ev("PostToolUse", "s", None, "Bash", "cmd", None, None);
+        keyed.cursor_shell_event = Some(CursorShellEvent::ToolCompletion);
+        tracker.on_event(&keyed, 400, &repo);
+        let windows = &tracker.open_turn(&key("s", "")).unwrap().windows;
+        assert_eq!(windows.len(), 3);
+        assert!(windows[..2].iter().all(|w| w.tool_use_id.is_empty()));
+        assert_eq!(windows[2].tool_use_id, "cmd");
+    }
+
+    #[test]
     fn installed_cursor_and_copilot_events_close_desk_turns_and_match_tool_completions() {
         use rocky_proto::hook::{Capture, parse_hook_payload_for_with_event};
         use serde_json::{Value, from_str, to_vec};
@@ -1272,14 +1364,20 @@ mod tests {
             }
             let turn = tracker.closed_turn(&agent).unwrap();
             assert_eq!(turn.status, TurnEnd::Done);
-            let [window] = turn.windows.as_slice() else {
-                panic!("expected exactly one observed tool window")
+            let [window, independent_failure] = turn.windows.as_slice() else {
+                panic!(
+                    "expected paired shell hooks and a separate failed command: {:?}",
+                    turn.windows
+                )
             };
             assert_eq!(window.tool_use_id, "shell-1");
             assert_eq!(window.command.as_deref(), Some("npm test"));
             assert_eq!(window.ok, Some(exit_code == 0));
             assert_eq!(window.exit_code, (exit_code != 0).then_some(exit_code));
             assert_eq!(window.error_head.as_deref(), error);
+            assert_eq!(independent_failure.tool_use_id, "unobserved");
+            assert_eq!(independent_failure.ok, Some(false));
+            assert!(!independent_failure.pre_observed);
         }
     }
 
@@ -2812,7 +2910,6 @@ mod tests {
                 results: Vec::new(),
                 other_bash: Vec::new(),
                 other_edits: Vec::new(),
-                versions_through_ms: u64::MAX,
                 quotes: crate::cards::transcript::TranscriptRead {
                     quotes: BTreeMap::new(),
                     first_user_text: None,
