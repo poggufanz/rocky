@@ -1022,6 +1022,55 @@ mod tests {
     }
 
     #[test]
+    fn syntax_review_round5_reordered_calls_keep_the_third_callee_edit() {
+        let before = "first(a);\nsecond(b);\napi.emit(c);\n";
+        let after = "second(\n  b\n);\nfirst(\n  a\n);\napi?.emit(\n  c\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "api?.emit(", [3, 5]);
+    }
+
+    #[test]
+    fn syntax_review_round5_reordered_exact_pairs_stay_reserved() {
+        use rocky_facts::SyntaxConceptId::{NullishCoalescing, OptionalChaining};
+        let before = "api?.emit(a);\nsecond(b?.leaf);\napi.emit(c);\n";
+        let layout = "second(\n  b?.leaf\n);\napi?.emit(\n  a\n);\napi.emit(\n  c\n);\n";
+        assert!(syntax_review_notes(&syntax_review_lines(before, layout)).is_empty());
+
+        let after =
+            "second(\n  b?.leaf ?? fallback\n);\napi?.emit(\n  a\n);\napi.emit?.(\n  c\n);\n";
+        let rows = syntax_review_lines(before, after);
+        assert_eq!(
+            syntax_review_notes(&rows),
+            [
+                ("  b?.leaf ?? fallback", NullishCoalescing, "??"),
+                ("api.emit?.(", OptionalChaining, "?."),
+            ]
+        );
+        let callee = rows.iter().find(|row| row.text == "api.emit?.(").unwrap();
+        assert_eq!(callee.syntax_notes[0].span, [8, 10]);
+    }
+
+    #[test]
+    fn syntax_review_round5_reordered_calls_leave_duplicate_targets_unpaired() {
+        let before = "first(a);\nsecond(b);\napi.emit(c);\n";
+        let after = "second(\n  b\n);\nfirst(\n  a\n);\napi?.emit(\n  c\n);\n";
+        let duplicate_before = format!("{before}api.emit(d);\n");
+        let duplicate_after = format!("{after}api.emit?.(\n  d\n);\n");
+        for (before, after) in [
+            (duplicate_before.as_str(), after),
+            (before, duplicate_after.as_str()),
+        ] {
+            assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
+        }
+    }
+
+    #[test]
+    fn syntax_review_round5_ordered_gaps_match_targets_independently() {
+        let before = "api.emit(a?.x);\nmiddle(m);\napi.emit(b);\n";
+        let after = "api?.emit(\n  a?.x\n);\nmiddle(\n  m\n);\napi.emit?.(\n  b\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "api?.emit(", [3, 5]);
+    }
+
+    #[test]
     fn syntax_review_round4_retained_selector_does_not_take_the_note() {
         let single = "api.channel?.emit(value)\n";
         let split = "api.channel?.emit(\n  value\n)\n";
@@ -1038,7 +1087,7 @@ mod tests {
             ),
         ] {
             let rows = syntax_review_lines(before, after);
-            assert_round4_optional_chain(&rows, row, [3, 5]);
+            assert_optional_chain(&rows, row, [3, 5]);
         }
         for (before, after) in [(single, split), (split, single)] {
             assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
@@ -1053,22 +1102,22 @@ mod tests {
             assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
         }
         let after = "api.emit(\n  a?.x\n);\napi?.emit(\n  b\n);\n";
-        assert_round4_optional_chain(&syntax_review_lines(before, after), "  a?.x", [3, 5]);
+        assert_optional_chain(&syntax_review_lines(before, after), "  a?.x", [3, 5]);
 
         let before = "api.emit?.(a);\napi.emit(b);\n";
         let after = "api.emit?.(\n  a\n);\napi.emit(\n  b?.x\n);\n";
-        assert_round4_optional_chain(&syntax_review_lines(before, after), "  b?.x", [3, 5]);
+        assert_optional_chain(&syntax_review_lines(before, after), "  b?.x", [3, 5]);
 
         let before = "api.emit(a);\napi?.emit(b);\n";
         let after = "api.emit?.(\n  a\n);\napi?.emit(\n  b\n);\n";
-        assert_round4_optional_chain(&syntax_review_lines(before, after), "api.emit?.(", [8, 10]);
+        assert_optional_chain(&syntax_review_lines(before, after), "api.emit?.(", [8, 10]);
     }
 
     #[test]
     fn syntax_review_round4_computed_key_uses_parsed_statement_boundaries() {
         let before = "const v = { [(() => { return 'key' })()]: a?.b };\n";
         let after = "const v = { [(() => { return\n'key' })()]: a?.b };\n";
-        assert_round4_optional_chain(
+        assert_optional_chain(
             &syntax_review_lines(before, after),
             "'key' })()]: a?.b };",
             [14, 16],
@@ -1081,7 +1130,7 @@ mod tests {
         }
     }
 
-    fn assert_round4_optional_chain(rows: &[DiffLine], text: &str, span: [u32; 2]) {
+    fn assert_optional_chain(rows: &[DiffLine], text: &str, span: [u32; 2]) {
         use rocky_facts::SyntaxConceptId::OptionalChaining;
         assert_eq!(syntax_review_notes(rows), [(text, OptionalChaining, "?.")]);
         let row = rows

@@ -131,8 +131,8 @@ fn replacement_rows(
     }
 
     // Parsed statements can occupy several rows after a split or join.
-    let old_anchors = row_anchors(before, old_ranges, old.clone(), |i| diff.old_slice(i));
-    let new_anchors = row_anchors(after, new_ranges, new.clone(), |i| diff.new_slice(i));
+    let mut old_anchors = row_anchors(before, old_ranges, old.clone(), |i| diff.old_slice(i));
+    let mut new_anchors = row_anchors(after, new_ranges, new.clone(), |i| diff.new_slice(i));
     let mut pairs = anchor_pairs(&old_anchors, &new_anchors, |anchor| Some(&anchor.key));
     if pairs.windows(2).all(|p| p[0].1.end <= p[1].1.start) {
         // A normalized call target only competes within the gaps left by exact pairs.
@@ -151,8 +151,17 @@ fn replacement_rows(
             next_new = new_rows.end;
         }
         pairs.extend(fallback);
-        pairs.sort_unstable_by_key(|(new, _)| new.start);
+    } else {
+        // Reordered exact pairs leave no ordered gaps. Use unique unmatched call targets.
+        let used_old: HashSet<_> = pairs.iter().map(|(_, old)| old.start).collect();
+        let used_new: HashSet<_> = pairs.iter().map(|(new, _)| new.start).collect();
+        old_anchors.retain(|anchor| !used_old.contains(&anchor.rows.start));
+        new_anchors.retain(|anchor| !used_new.contains(&anchor.rows.start));
+        pairs.extend(anchor_pairs(&old_anchors, &new_anchors, |anchor| {
+            anchor.fallback.as_ref()
+        }));
     }
+    pairs.sort_unstable_by_key(|(new, _)| new.start);
     if !pairs.windows(2).all(|p| p[0].1.end <= p[1].1.start) {
         return pairs
             .into_iter()
