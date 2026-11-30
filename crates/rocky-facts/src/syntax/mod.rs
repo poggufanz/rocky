@@ -309,6 +309,11 @@ impl<'a> TokenIndex<'a> {
         self.bounded_text_range(lo, hi, max_chars)
     }
 
+    pub(crate) fn node_hash(&self, node: Node<'_>) -> u128 {
+        let (lo, hi) = self.token_range(node);
+        self.slice_hash(lo, hi)
+    }
+
     pub(crate) fn skel_text_and_hash(&self, node: Node<'_>) -> (String, u128) {
         let (lo, hi) = self.token_range(node);
         let text = self.bounded_text_range(lo, hi, MAX_SKEL_TEXT_CHARS);

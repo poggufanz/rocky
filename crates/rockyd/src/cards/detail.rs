@@ -1022,6 +1022,114 @@ mod tests {
     }
 
     #[test]
+    fn syntax_review_round2_call_split_and_join_keep_existing_tokens_quiet() {
+        let single = "emit(value?.bar)\n";
+        let split = "emit(\n    value?.bar\n)\n";
+        let split_rows = syntax_review_lines(single, split);
+        let joined_rows = syntax_review_lines(split, single);
+        assert_eq!(
+            [
+                syntax_review_notes(&split_rows),
+                syntax_review_notes(&joined_rows)
+            ],
+            [vec![], vec![]]
+        );
+    }
+
+    #[test]
+    fn syntax_review_round2_mixed_call_reflow_shows_only_the_new_operator() {
+        use rocky_facts::SyntaxConceptId::NullishCoalescing;
+        let single = "emit(value?.bar)\n";
+        let split_added = "emit(\n    value?.bar ?? fallback\n)\n";
+        let split = "emit(\n    value?.bar\n)\n";
+        let single_added = "emit(value?.bar ?? fallback)\n";
+        for (before, after, text, span) in [
+            (single, split_added, "    value?.bar ?? fallback", [15, 17]),
+            (
+                split,
+                single_added,
+                "emit(value?.bar ?? fallback)",
+                [16, 18],
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(text, NullishCoalescing, "??")]
+            );
+            let row = rows
+                .iter()
+                .find(|line| !line.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, span);
+        }
+    }
+
+    #[test]
+    fn syntax_review_round2_retains_the_chain_on_a_call_result() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        let before = "const value = getValue()?.bar;\n";
+        for (after, text, span) in [
+            (
+                "const value = combine(\n    other?.field,\n    getValue()?.bar,\n    fallback,\n);\n",
+                "    other?.field,",
+                [9, 11],
+            ),
+            (
+                "const value = combine(\n    other?.field, getValue( )?.bar,\n    fallback,\n);\n",
+                "    other?.field, getValue( )?.bar,",
+                [9, 11],
+            ),
+            (
+                "const value = combine(other?.field, getValue()?.bar, fallback);\n",
+                "const value = combine(other?.field, getValue()?.bar, fallback);",
+                [27, 29],
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(syntax_review_notes(&rows), [(text, OptionalChaining, "?.")]);
+            let row = rows
+                .iter()
+                .find(|line| !line.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, span);
+        }
+    }
+
+    #[test]
+    fn syntax_review_round2_distinct_object_properties_cannot_cancel_notes() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        for (before, after, text, span) in [
+            (
+                "const value = {\n    first: a?.b,\n    second: c.d,\n};\n",
+                "const value = {\n    first: a.b,\n    second: c?.d,\n};\n",
+                "    second: c?.d,",
+                [13, 15],
+            ),
+            (
+                "const value = {\n    second: c.d,\n    first: a?.b,\n};\n",
+                "const value = {\n    second: c?.d,\n    first: a.b,\n};\n",
+                "    second: c?.d,",
+                [13, 15],
+            ),
+            (
+                "const value = { first: { prop: a?.b }, second: { prop: a.b } };\n",
+                "const value = { first: { prop: a.b }, second: { prop: a?.b } };\n",
+                "const value = { first: { prop: a.b }, second: { prop: a?.b } };",
+                [55, 57],
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(syntax_review_notes(&rows), [(text, OptionalChaining, "?.")]);
+            let row = rows
+                .iter()
+                .find(|line| !line.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, span);
+        }
+    }
+
+    #[test]
     fn syntax_review_split_and_join_do_not_reannounce_retained_tokens() {
         let joined = "const foo = value?.bar;\n";
         let split = "const foo =\n    value?.bar;\n";

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -7,7 +8,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::model::MAX_BYTES;
 use crate::syntax::{
-    first_non_comment_named_child, is_comment_kind, node_text, parse_tree,
+    TokenIndex, first_non_comment_named_child, is_comment_kind, node_text, parse_tree,
     single_non_comment_named_child, walk_leaves,
 };
 use crate::{Lang, SyntaxConceptId, syntax_glossary};
@@ -28,6 +29,8 @@ enum SyntaxIdentity {
     Text(Rc<str>),
     ComputedKey(Rc<str>),
     PrivateKey(Rc<str>),
+    ObjectProperty(u64),
+    TokenHash(u128),
 }
 
 #[derive(Clone)]
@@ -36,12 +39,20 @@ struct Candidate<'a> {
     span: (usize, usize),
     identity: Option<SyntaxIdentity>,
     owner: Option<SyntaxIdentity>,
+    expression: Option<u128>,
     symbol: Option<&'a str>,
 }
 
 impl<'a> Candidate<'a> {
     fn key(&self) -> (SyntaxConceptId, Option<SyntaxIdentity>) {
         (self.concept, self.identity.clone())
+    }
+
+    fn object_owner(&self) -> Option<u64> {
+        match &self.owner {
+            Some(SyntaxIdentity::ObjectProperty(key)) => Some(*key),
+            _ => None,
+        }
     }
 
     fn note(self) -> SyntaxNote {
@@ -99,6 +110,7 @@ pub struct DiffSyntax<'a> {
     lang: Lang,
     source: &'a str,
     tree: Tree,
+    tokens: TokenIndex<'a>,
     candidates: Vec<Candidate<'a>>,
 }
 
@@ -109,11 +121,13 @@ impl<'a> DiffSyntax<'a> {
             return None;
         }
         let tree = parse_tree(lang, source)?;
-        let (candidates, _) = collect_nodes(lang, &tree, source, source, 0);
+        let tokens = TokenIndex::new(tree.root_node(), source);
+        let (candidates, _) = collect_nodes(lang, &tree, source, source, 0, Some(&tokens));
         Some(Self {
             lang,
             source,
             tree,
+            tokens,
             candidates,
         })
     }
@@ -133,7 +147,20 @@ impl<'a> DiffSyntax<'a> {
             }
             if let Some(name) = member_name(node) {
                 let key = member_identity(self.lang, name.kind(), node_text(name, self.source));
-                return Some((DiffAnchorKey("member", key), node.end_byte()));
+                let kind = if node.kind() == "pair" {
+                    "property"
+                } else {
+                    "member"
+                };
+                return Some((DiffAnchorKey(kind, key), node.end_byte()));
+            }
+            if node.kind() == "call_expression"
+                && let Some(statement) =
+                    node.parent().filter(|p| p.kind() == "expression_statement")
+                && let Some(callee) = node.child_by_field_name("function")
+            {
+                let key = SyntaxIdentity::TokenHash(self.tokens.node_hash(callee));
+                return Some((DiffAnchorKey("call", key), statement.end_byte()));
             }
             let binding = match node.kind() {
                 "lexical_declaration" | "variable_declaration" => {
@@ -228,10 +255,7 @@ fn remove_unchanged<'a>(
         .take_while(|(a, b)| a == b)
         .count();
     // Match unchanged edges first so a duplicate in inserted text gets the note.
-    let mut previous: HashMap<_, _> = before
-        .iter()
-        .map(|c| ((c.span, c.key()), c.owner.clone()))
-        .collect();
+    let mut previous: HashMap<_, _> = before.iter().map(|c| ((c.span, c.key()), c)).collect();
     after.retain(|c| {
         let (start, end) = c.span;
         let span = if end <= prefix {
@@ -245,7 +269,10 @@ fn remove_unchanged<'a>(
             return true;
         };
         let key = (span, c.key());
-        if previous.get(&key).is_some_and(|owner| *owner == c.owner) {
+        if previous
+            .get(&key)
+            .is_some_and(|candidate| candidate.owner == c.owner)
+        {
             previous.remove(&key);
             false
         } else {
@@ -253,20 +280,25 @@ fn remove_unchanged<'a>(
         }
     });
 
-    // Reflow can move unchanged occurrences away from the shared byte edges.
-    if old.contains('\n') || new.contains('\n') {
+    // Keep intact expressions that moved away from the shared byte edges.
+    let reflow = old.contains('\n') || new.contains('\n');
+    if reflow
+        || previous
+            .values()
+            .any(|candidate| candidate.expression.is_some())
+    {
         let mut by_context: HashMap<_, Vec<_>> = HashMap::new();
-        for ((span, key), owner) in &previous {
-            if let Some(context) = adjacent_words(old, *span) {
+        for ((span, key), candidate) in &previous {
+            if let Some(context) = occurrence_context(old, candidate, reflow) {
                 by_context
-                    .entry((key.clone(), owner.clone(), context))
+                    .entry((key.clone(), candidate.owner.clone(), context))
                     .or_default()
                     .push(*span);
             }
         }
         after.retain(|candidate| {
             let key = candidate.key();
-            let Some(span) = adjacent_words(new, candidate.span).and_then(|context| {
+            let Some(span) = occurrence_context(new, candidate, reflow).and_then(|context| {
                 by_context
                     .get_mut(&(key.clone(), candidate.owner.clone(), context))
                     .and_then(Vec::pop)
@@ -278,26 +310,50 @@ fn remove_unchanged<'a>(
         });
     }
 
-    // Reserve repeated occurrences in the same property before matching by count.
+    // Keep the existing type-member fallback while confining object values to their own keys.
     let mut by_owner = HashMap::new();
     let mut counts = HashMap::new();
-    for ((_, key), owner) in previous {
-        if let Some(owner) = owner {
-            *by_owner.entry((key.clone(), owner)).or_insert(0) += 1;
+    for ((_, key), candidate) in previous {
+        let scope = candidate.object_owner();
+        if let Some(owner) = &candidate.owner {
+            *by_owner.entry((key.clone(), owner.clone())).or_insert(0) += 1;
         }
-        *counts.entry(key).or_insert(0) += 1;
+        *counts.entry((key, scope)).or_insert(0) += 1;
     }
     after.retain(|c| {
         if let Some(owner) = &c.owner
             && consume(&mut by_owner, (c.key(), owner.clone()))
         {
-            consume(&mut counts, c.key());
+            consume(&mut counts, (c.key(), c.object_owner()));
             false
         } else {
             true
         }
     });
-    after.retain(|c| !consume(&mut counts, c.key()));
+    after.retain(|c| !consume(&mut counts, (c.key(), c.object_owner())));
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum OccurrenceContext<'a> {
+    Expression(u128),
+    Words(&'a str, &'a str),
+}
+
+fn occurrence_context<'a>(
+    text: &'a str,
+    candidate: &Candidate<'_>,
+    reflow: bool,
+) -> Option<OccurrenceContext<'a>> {
+    candidate
+        .expression
+        .map(OccurrenceContext::Expression)
+        .or_else(|| {
+            if !reflow {
+                return None;
+            }
+            let (left, right) = adjacent_words(text, candidate.span)?;
+            Some(OccurrenceContext::Words(left, right))
+        })
 }
 
 fn adjacent_words(text: &str, (start, end): (usize, usize)) -> Option<(&str, &str)> {
@@ -328,6 +384,7 @@ fn member_name(node: Node<'_>) -> Option<Node<'_>> {
         "property_signature" | "public_field_definition" | "field_declaration" => {
             node.child_by_field_name("name")
         }
+        "pair" => node.child_by_field_name("key"),
         _ => None,
     }
 }
@@ -338,6 +395,13 @@ fn member_identity(lang: Lang, kind: &str, source: &str) -> SyntaxIdentity {
     } else {
         ecma_property_identity(kind, source)
     }
+}
+
+fn object_property_owner(parent: Option<&SyntaxIdentity>, key: &SyntaxIdentity) -> SyntaxIdentity {
+    // Fold the path once per property, including nested objects with repeated leaf keys.
+    let mut hash = DefaultHasher::new();
+    (parent, key).hash(&mut hash);
+    SyntaxIdentity::ObjectProperty(hash.finish())
 }
 
 fn ecma_property_identity(kind: &str, source: &str) -> SyntaxIdentity {
@@ -780,6 +844,7 @@ fn collect_nodes<'a>(
     src: &str,
     line: &'a str,
     prefix: usize,
+    tokens: Option<&TokenIndex<'_>>,
 ) -> (Vec<Candidate<'a>>, Option<Unterminated>) {
     let root = tree.root_node();
     let mut cursor = root.walk();
@@ -825,7 +890,12 @@ fn collect_nodes<'a>(
             let owner = member_name(node)
                 .and_then(|name| {
                     let text = original_text(name.byte_range())?;
-                    Some(member_identity(lang, name.kind(), text))
+                    let key = member_identity(lang, name.kind(), text);
+                    Some(if node.kind() == "pair" {
+                        object_property_owner(owner.as_ref(), &key)
+                    } else {
+                        key
+                    })
                 })
                 .or(owner);
             let emit = |concept, span: Range<usize>, detail: Option<Range<usize>>| {
@@ -845,6 +915,17 @@ fn collect_nodes<'a>(
                             detail.map(|text| SyntaxIdentity::Text(Rc::from(text)))
                         },
                         owner: owner.clone(),
+                        expression: match concept {
+                            SyntaxConceptId::OptionalChaining => tokens.and_then(|tokens| {
+                                let expr = if node.kind() == "optional_chain" {
+                                    node.parent()?
+                                } else {
+                                    node
+                                };
+                                Some(tokens.node_hash(expr))
+                            }),
+                            _ => None,
+                        },
                         symbol,
                     });
                 }
@@ -888,7 +969,7 @@ fn collect_fragment<'a>(
     let source = format!("{prefix}{line}{suffix}");
     let tree = parse_tree(lang, &source)?;
     (!tree.root_node().has_error())
-        .then(|| collect_nodes(lang, &tree, &source, line, prefix.len()).0)
+        .then(|| collect_nodes(lang, &tree, &source, line, prefix.len(), None).0)
 }
 
 fn collect_open_template(
@@ -907,7 +988,7 @@ fn collect_open_template(
     (template.kind() == "template_string"
         && !template.has_error()
         && template.byte_range() == (start..source.len()))
-        .then(|| collect_nodes(lang, &tree, &source, visible, 0).0)
+        .then(|| collect_nodes(lang, &tree, &source, visible, 0, None).0)
 }
 
 fn collect(lang: Lang, line: &str, prefer_member: bool) -> (Vec<Candidate<'_>>, LineContext) {
@@ -916,7 +997,7 @@ fn collect(lang: Lang, line: &str, prefer_member: bool) -> (Vec<Candidate<'_>>, 
     let Some(tree) = parse_tree(lang, line) else {
         return (Vec::new(), AsWritten);
     };
-    let (direct, unterminated) = collect_nodes(lang, &tree, line, line, 0);
+    let (direct, unterminated) = collect_nodes(lang, &tree, line, line, 0, None);
     if let Some(tail) = unterminated {
         let notes = match tail {
             Unterminated::Opaque => direct,
