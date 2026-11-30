@@ -11,7 +11,9 @@ mod cards;
 mod setup;
 
 pub use atlas::{AtlasMsg, atlas_text};
-pub use cards::{CardMsg, card_samples, card_text, label_chip, label_full, reason_text};
+pub use cards::{
+    CardMsg, card_samples, card_text, label_chip, label_full, reason_text, syntax_note_text,
+};
 #[cfg(test)]
 use setup::setup_samples;
 pub use setup::{SetupMsg, setup_en, setup_id};

@@ -1065,7 +1065,16 @@ fn handle_control(
             page,
             reply,
         } => {
-            queries.block_diff(id, card_id, seq, page, owned_roots.clone(), reply);
+            let syntax_notes = shared.lock().unwrap().settings.syntax_notes_in_diff;
+            queries.block_diff(
+                id,
+                card_id,
+                seq,
+                page,
+                owned_roots.clone(),
+                syntax_notes,
+                reply,
+            );
             LoopAction::Continue
         }
         Control::TranslateInstall { id, pair, reply } => {

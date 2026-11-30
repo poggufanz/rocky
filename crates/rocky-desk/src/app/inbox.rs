@@ -6,6 +6,7 @@ use gpui::Context;
 use rocky_proto::pipe::ServerMsg;
 
 use super::{DeskView, now_ms};
+use crate::card_detail_model::{DiffModel, DiffState};
 use crate::cards_nav;
 use crate::i18n::resolve_lang;
 use crate::settings_view::View;
@@ -42,6 +43,24 @@ impl DeskView {
                         | ServerMsg::Settings { settings } = &msg
                         {
                             pending_lang = Some(settings.lang);
+                            if let Some(diff) = self.block_diff.as_mut()
+                                && diff.set_syntax_notes_enabled(settings.syntax_notes_in_diff)
+                                && !matches!(msg, ServerMsg::Snapshot { .. })
+                                && matches!(
+                                    diff.state(),
+                                    DiffState::Loading | DiffState::Page { .. }
+                                )
+                            {
+                                // Note bytes can change page boundaries.
+                                let (mut refreshed, request) = DiffModel::open(
+                                    diff.card_id().to_owned(),
+                                    diff.seq(),
+                                    self.ctl.next_id(),
+                                );
+                                refreshed.set_syntax_notes_enabled(settings.syntax_notes_in_diff);
+                                *diff = refreshed;
+                                self.send_card_msg(request);
+                            }
                         }
                         if let ServerMsg::Ack { id, ok, .. } = &msg
                             && self.ctl.state.on_ack(*id, *ok)

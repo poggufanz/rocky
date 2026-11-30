@@ -18,6 +18,8 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::cards::store::{ObjectRead, read_object};
 
+mod syntax;
+
 /// Maximum number of cards returned in a single `Cards` page reply.
 pub const MAX_CARD_LIST_LIMIT: usize = 20;
 
@@ -526,11 +528,20 @@ where
 }
 
 /// Builds a paged `ServerMsg::BlockDiff` reply reading Listening objects from `home`.
-pub fn build_block_diff(id: u64, card: &Card, seq: u32, page: u32, home: &Path) -> ServerMsg {
+pub fn build_block_diff(
+    id: u64,
+    card: &Card,
+    seq: u32,
+    page: u32,
+    home: &Path,
+    syntax_notes: bool,
+) -> ServerMsg {
     let store_dir = card_store_dir(card, home);
-    build_block_diff_with(id, card, seq, page, |sha| match store_dir.as_deref() {
-        Some(dir) => read_object(dir, sha),
-        None => ObjectRead::Missing,
+    build_block_diff_with(id, card, seq, page, syntax_notes, |sha| {
+        match store_dir.as_deref() {
+            Some(dir) => read_object(dir, sha),
+            None => ObjectRead::Missing,
+        }
     })
 }
 
@@ -540,6 +551,7 @@ pub fn build_block_diff_with<F>(
     card: &Card,
     seq: u32,
     page: u32,
+    syntax_notes: bool,
     mut read_obj: F,
 ) -> ServerMsg
 where
@@ -571,6 +583,11 @@ where
     let after_norm = after_text.replace("\r\n", "\n");
     let diff = TextDiff::from_lines(&before_norm, &after_norm);
 
+    let mut notes = if syntax_notes {
+        syntax::notes_by_row(&block.path, &before_norm, &after_norm, &diff)
+    } else {
+        HashMap::new()
+    };
     let mut all_lines = Vec::new();
     for change in diff.iter_all_changes() {
         let kind = match change.tag() {
@@ -580,7 +597,20 @@ where
         };
         let raw = change.as_str().unwrap_or_default();
         let line_text = raw.strip_suffix('\n').unwrap_or(raw);
-        push_chunked_diff_lines(&mut all_lines, kind, line_text);
+        if let Some(notes) = change.new_index().and_then(|index| notes.remove(&index))
+            && kind == DiffLineKind::Added
+        {
+            let first = all_lines.len();
+            push_chunked_diff_lines_with_limit(
+                &mut all_lines,
+                kind,
+                line_text,
+                MAX_SINGLE_LINE_BYTES - syntax::WIRE_HEADROOM,
+            );
+            syntax::attach_notes(&mut all_lines[first..], line_text, notes);
+        } else {
+            push_chunked_diff_lines(&mut all_lines, kind, line_text);
+        }
     }
 
     let pages_vec = paginate_diff_lines(all_lines);
@@ -832,6 +862,7 @@ fn push_chunked_diff_lines_with_limit(
     let est_total = wrapper + text.chars().map(json_escaped_char_len).sum::<usize>();
     if est_total <= max_elem_bytes {
         let candidate = DiffLine {
+            syntax_notes: Vec::new(),
             kind,
             text: text.to_string(),
         };
@@ -862,6 +893,7 @@ fn push_chunked_diff_lines_with_limit(
         let mut end = split_at;
         loop {
             let candidate = DiffLine {
+                syntax_notes: Vec::new(),
                 kind,
                 text: text[..end].to_string(),
             };
@@ -938,6 +970,221 @@ mod tests {
     use rocky_proto::pipe::{LINE_CAP, ServerMsg, encode};
 
     use super::*;
+
+    #[test]
+    fn diff_syntax_pairs_replacements_and_uses_snapshot_context_for_both_origins() {
+        let common = "type Kept = Record<string, string>;\n".repeat(8);
+        let before = format!(
+            "type CodexHookArrays = {{\n    matcher: Record<string, string>;\n    retired: any;\n}};\n/*\n{common}    fake: string;\n*/\nconst ok = value;\n"
+        );
+        let after = format!(
+            "type CodexHookArrays = {{\n    first: number;\n    matcher?: Record<string, unknown>;\n}};\n/*\n{common}    fake?: unknown;\n*/\nconst ok = value?.prop;\n"
+        );
+        for via in [BlockVia::Edit, BlockVia::Bash] {
+            let mut block = test_block(1, "hooks.ts", None, Some("old"), Some("new"), true);
+            block.via = via;
+            let card = test_card("syntax", vec![block]);
+            let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+                ObjectRead::Text(if sha == "old" {
+                    before.clone()
+                } else {
+                    after.clone()
+                })
+            });
+            let ServerMsg::BlockDiff { lines, .. } =
+                rocky_proto::pipe::decode::<ServerMsg>(&encode(&msg)).unwrap()
+            else {
+                panic!("expected diff");
+            };
+            let notes: Vec<_> = lines
+                .iter()
+                .flat_map(|line| {
+                    line.syntax_notes.iter().map(|note| {
+                        assert_eq!(line.kind, DiffLineKind::Added);
+                        (
+                            line.text.as_str(),
+                            &line.text[note.span[0] as usize..note.span[1] as usize],
+                            note.symbol
+                                .map(|[start, end]| &line.text[start as usize..end as usize]),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                notes,
+                [
+                    (
+                        "    matcher?: Record<string, unknown>;",
+                        "?",
+                        Some("matcher")
+                    ),
+                    ("    matcher?: Record<string, unknown>;", "unknown", None),
+                    ("const ok = value?.prop;", "?.", None),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn diff_syntax_uses_typescript_type_and_expression_context() {
+        let before = "type Variant =\n    A\n    | B;\nconst value =\n    a\n    | b;\n";
+        let after =
+            "type Variant =\n    A\n    | B\n    | C;\nconst value =\n    a\n    | b\n    | c;\n";
+        let card = test_card(
+            "syntax",
+            vec![test_block(
+                1,
+                "src/types.ts",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+            ObjectRead::Text(if sha == "old" { before } else { after }.into())
+        });
+        let ServerMsg::BlockDiff { lines, .. } = msg else {
+            panic!("expected diff")
+        };
+        let annotated: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.syntax_notes.is_empty())
+            .collect();
+        assert_eq!(annotated.len(), 1);
+        assert_eq!(annotated[0].text, "    | C;");
+        assert_eq!(
+            annotated[0].syntax_notes[0].concept,
+            rocky_facts::SyntaxConceptId::UnionType.wire_id()
+        );
+    }
+
+    #[test]
+    fn diff_syntax_ignores_rust_raw_strings_and_preserves_utf8_positions() {
+        let before = concat!(
+            "const TEXT: &str = r#\"\n",
+            "/// unchanged\n",
+            "/// unchanged\n",
+            "/// unchanged\n",
+            "/// unchanged\n",
+            "    let ghost: i32 = old;\n",
+            "\"#;\n",
+            "fn open() -> Result<(), Error> {\n    let café = read();\n    Ok(())\n}\n",
+        );
+        let after = before
+            .replace("let ghost: i32 = old;", "let ghost: Option<i32> = old?;")
+            .replace("let café = read();", "let café = read()?;");
+        let card = test_card(
+            "syntax",
+            vec![test_block(
+                1,
+                "src/lib.rs",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+            ObjectRead::Text(if sha == "old" { before } else { &after }.into())
+        });
+        let ServerMsg::BlockDiff { lines, .. } = msg else {
+            panic!("expected diff")
+        };
+        let annotated: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.syntax_notes.is_empty())
+            .collect();
+        assert_eq!(annotated.len(), 1);
+        assert_eq!(annotated[0].text, "    let café = read()?;");
+        let note = &annotated[0].syntax_notes[0];
+        assert_eq!(
+            note.concept,
+            rocky_facts::SyntaxConceptId::TryOperator.wire_id()
+        );
+        let [start, end] = note.span;
+        assert_eq!(&annotated[0].text[start as usize..end as usize], "?");
+    }
+
+    #[test]
+    fn diff_syntax_caps_follow_real_hunks_across_escape_heavy_pages() {
+        use rocky_facts::SyntaxConceptId::*;
+
+        let context: String = (0..7).map(|i| format!("const kept{i} = {i};\n")).collect();
+        let padding = "\\u0001".repeat(13_000);
+        let after = format!(
+            "type A = {{ readonly a?: Record<string, unknown> }};\nconst pad = \"{padding}\" as const;\ntype U = unknown;\ntype U2 = unknown;\ntype B = Pick<Partial<A>, 'a'>;\ntype Overflow = Required<A>;\n{context}type U3 = unknown;\n"
+        );
+        let card = test_card(
+            "syntax",
+            vec![test_block(
+                1,
+                "src/types.ts",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let page = |index, enabled| {
+            build_block_diff_with(1, &card, 1, index, enabled, |sha| {
+                ObjectRead::Text(if sha == "old" {
+                    context.clone()
+                } else {
+                    after.clone()
+                })
+            })
+        };
+        let ServerMsg::BlockDiff { pages, .. } = page(0, true) else {
+            panic!("expected diff")
+        };
+        assert!(pages >= 2);
+        let mut by_page = Vec::new();
+        for index in 0..pages {
+            let wire = encode(&page(index, true));
+            assert!(wire.len() <= LINE_CAP);
+            let ServerMsg::BlockDiff { lines, .. } =
+                rocky_proto::pipe::decode::<ServerMsg>(&wire).unwrap()
+            else {
+                panic!("expected diff")
+            };
+            assert!(serde_json::to_vec(&lines).unwrap().len() <= DIFF_PAGE_BYTES);
+            let mut notes = Vec::new();
+            for line in lines {
+                assert!(serde_json::to_vec(&line).unwrap().len() <= MAX_SINGLE_LINE_BYTES);
+                assert!(line.syntax_notes.len() <= 3);
+                for note in line.syntax_notes {
+                    if note.concept == AsConst.wire_id() {
+                        let [start, end] = note.span;
+                        assert_eq!(&line.text[start as usize..end as usize], "as const");
+                    }
+                    notes.push(note.concept);
+                }
+            }
+            by_page.push(notes);
+        }
+        assert_eq!(
+            by_page[0],
+            [Readonly, OptionalProperty, RecordType].map(|id| id.wire_id())
+        );
+        assert_eq!(
+            by_page.into_iter().flatten().collect::<Vec<_>>(),
+            [
+                Readonly,
+                OptionalProperty,
+                RecordType,
+                AsConst,
+                UnknownType,
+                PickType,
+                UnknownType
+            ]
+            .map(|id| id.wire_id())
+        );
+        let ServerMsg::BlockDiff { lines, .. } = page(0, false) else {
+            panic!("expected diff")
+        };
+        assert!(lines.iter().all(|line| line.syntax_notes.is_empty()));
+    }
 
     fn test_block(
         seq: u32,
@@ -1284,7 +1531,7 @@ mod tests {
             _ => ObjectRead::Missing,
         };
 
-        let first = build_block_diff_with(31, &card, 1, 0, read);
+        let first = build_block_diff_with(31, &card, 1, 0, true, read);
         let ServerMsg::BlockDiff {
             lines,
             page,
@@ -1302,7 +1549,7 @@ mod tests {
 
         let mut total_lines = 0usize;
         for p in 0..*pages {
-            let reply = build_block_diff_with(31, &card, 1, p, read);
+            let reply = build_block_diff_with(31, &card, 1, p, true, read);
             assert!(encode(&reply).len() <= LINE_CAP);
             let ServerMsg::BlockDiff {
                 lines,
@@ -1345,7 +1592,7 @@ mod tests {
             ],
         );
 
-        let reply_missing_obj = build_block_diff_with(41, &card, 1, 0, |sha| match sha {
+        let reply_missing_obj = build_block_diff_with(41, &card, 1, 0, true, |sha| match sha {
             "sha-after" => ObjectRead::Text("hello\n".to_string()),
             _ => ObjectRead::Missing,
         });
@@ -1360,7 +1607,7 @@ mod tests {
             }
         );
 
-        let reply_unrecorded = build_block_diff_with(42, &card, 2, 0, |_| {
+        let reply_unrecorded = build_block_diff_with(42, &card, 2, 0, true, |_| {
             ObjectRead::Text("should not matter".to_string())
         });
         assert_eq!(
@@ -1374,7 +1621,8 @@ mod tests {
             }
         );
 
-        let reply_unknown_seq = build_block_diff_with(43, &card, 99, 0, |_| ObjectRead::Missing);
+        let reply_unknown_seq =
+            build_block_diff_with(43, &card, 99, 0, true, |_| ObjectRead::Missing);
         assert_eq!(
             reply_unknown_seq,
             ServerMsg::BlockDiff {
@@ -1428,7 +1676,7 @@ mod tests {
             _ => ObjectRead::Missing,
         };
 
-        let first = build_block_diff_with(51, &card, 1, 0, read);
+        let first = build_block_diff_with(51, &card, 1, 0, true, read);
         let ServerMsg::BlockDiff { pages, missing, .. } = first else {
             panic!("expected BlockDiff");
         };
@@ -1437,7 +1685,7 @@ mod tests {
 
         let mut reassembled = String::new();
         for p in 0..pages {
-            let reply = build_block_diff_with(51, &card, 1, p, read);
+            let reply = build_block_diff_with(51, &card, 1, p, true, read);
             let wire = encode(&reply);
             assert!(
                 wire.len() <= LINE_CAP,

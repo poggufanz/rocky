@@ -7,7 +7,7 @@
 use rocky_proto::pipe::ClientMsg;
 use rocky_proto::settings::{Lang, Settings};
 
-use crate::i18n::{CardMsg, Msg};
+use crate::i18n::{CardMsg, Msg, SetupMsg};
 
 /// One boolean setting the panel can toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,17 +16,19 @@ pub enum SettingId {
     History,
     ToolText,
     Cards,
+    SyntaxNotesInDiff,
     NotifyNeedsYou,
     NotifyFailed,
     NotifyDone,
 }
 
 impl SettingId {
-    pub const ALL: [SettingId; 7] = [
+    pub const ALL: [SettingId; 8] = [
         SettingId::SubagentTree,
         SettingId::History,
         SettingId::ToolText,
         SettingId::Cards,
+        SettingId::SyntaxNotesInDiff,
         SettingId::NotifyNeedsYou,
         SettingId::NotifyFailed,
         SettingId::NotifyDone,
@@ -39,6 +41,7 @@ impl SettingId {
             SettingId::History => "history",
             SettingId::ToolText => "tool_text",
             SettingId::Cards => "cards",
+            SettingId::SyntaxNotesInDiff => "syntax_notes_in_diff",
             SettingId::NotifyNeedsYou => "notify_needs_you",
             SettingId::NotifyFailed => "notify_failed",
             SettingId::NotifyDone => "notify_done",
@@ -52,6 +55,7 @@ impl SettingId {
             SettingId::History => s.history,
             SettingId::ToolText => s.tool_text,
             SettingId::Cards => s.cards,
+            SettingId::SyntaxNotesInDiff => s.syntax_notes_in_diff,
             SettingId::NotifyNeedsYou => s.notify_needs_you,
             SettingId::NotifyFailed => s.notify_failed,
             SettingId::NotifyDone => s.notify_done,
@@ -65,6 +69,7 @@ impl SettingId {
             SettingId::History => Msg::SettingHistory,
             SettingId::ToolText => Msg::SettingToolText,
             SettingId::Cards => Msg::Cards(CardMsg::SettingCards),
+            SettingId::SyntaxNotesInDiff => Msg::Setup(SetupMsg::SettingsSyntaxNotesInDiff),
             SettingId::NotifyNeedsYou => Msg::SettingNotifyNeedsYou,
             SettingId::NotifyFailed => Msg::SettingNotifyFailed,
             SettingId::NotifyDone => Msg::SettingNotifyDone,
@@ -293,4 +298,29 @@ mod tests {
             }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn syntax_notes_setting_uses_persisted_key_and_both_labels() {
+    use crate::i18n::{UiLang, tr};
+
+    let setting = SettingId::SyntaxNotesInDiff;
+    assert!(setting.get(&Settings::default()));
+    assert_eq!(
+        tr(UiLang::En, &setting.label()),
+        "Syntax explanations in diff"
+    );
+    assert_eq!(
+        tr(UiLang::Id, &setting.label()),
+        "Penjelasan sintaks pada diff"
+    );
+    assert_eq!(
+        set_bool(1, setting, false),
+        ClientMsg::Set {
+            id: 1,
+            name: "syntax_notes_in_diff".into(),
+            value: serde_json::json!(false),
+        }
+    );
 }

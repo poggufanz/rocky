@@ -2401,7 +2401,7 @@ fn command_only_replay_keeps_a_diff_and_flow_link_for_each_tracked_file() {
         assert_eq!(block.via, BlockVia::Bash);
         assert!(block.recorded);
         let ServerMsg::BlockDiff { missing, lines, .. } =
-            build_block_diff(1, card, block.seq, 0, &fx.home)
+            build_block_diff(1, card, block.seq, 0, &fx.home, true)
         else {
             panic!("expected a block diff");
         };
@@ -2479,7 +2479,7 @@ fn review_r1_cursor_completion_pair_without_pre_keeps_one_command_diff() {
     assert_eq!(step.seqs, [card.blocks[0].seq]);
     assert_eq!(card.blocks[0].via, BlockVia::Bash);
     assert!(matches!(
-        build_block_diff(1, &card, step.seqs[0], 0, &fx.home),
+        build_block_diff(1, &card, step.seqs[0], 0, &fx.home, true),
         ServerMsg::BlockDiff { missing: false, lines, .. }
             if lines.iter().any(|line| line.kind == DiffLineKind::Added)
     ));

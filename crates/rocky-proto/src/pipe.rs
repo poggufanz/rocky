@@ -543,6 +543,17 @@ pub enum DiffLineKind {
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syntax_notes: Vec<DiffSyntaxNote>,
+}
+
+/// A glossary ID and half-open UTF-8 byte ranges into this diff row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSyntaxNote {
+    pub concept: u8,
+    pub span: [u32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<[u32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1228,14 +1239,17 @@ mod tests {
                 id: 13,
                 lines: vec![
                     DiffLine {
+                        syntax_notes: Vec::new(),
                         kind: DiffLineKind::Context,
                         text: "fn f() {".into(),
                     },
                     DiffLine {
+                        syntax_notes: Vec::new(),
                         kind: DiffLineKind::Removed,
                         text: "  old();".into(),
                     },
                     DiffLine {
+                        syntax_notes: Vec::new(),
                         kind: DiffLineKind::Added,
                         text: "  new();".into(),
                     },
@@ -1258,6 +1272,32 @@ mod tests {
             let back: ServerMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
+    }
+
+    #[test]
+    fn block_diff_syntax_notes_are_compatible_with_legacy_rows() {
+        use super::{DiffLine, DiffLineKind, DiffSyntaxNote};
+
+        #[derive(serde::Deserialize)]
+        struct LegacyLine {
+            kind: DiffLineKind,
+            text: String,
+        }
+
+        let legacy = r#"{"kind":"added","text":"matcher?: unknown;"}"#;
+        let mut line: DiffLine = serde_json::from_str(legacy).unwrap();
+        assert!(line.syntax_notes.is_empty());
+        assert_eq!(serde_json::to_string(&line).unwrap(), legacy);
+        line.syntax_notes.push(DiffSyntaxNote {
+            concept: 0,
+            span: [7, 8],
+            symbol: Some([0, 7]),
+        });
+        let wire = serde_json::to_string(&line).unwrap();
+        let old_peer: LegacyLine = serde_json::from_str(&wire).unwrap();
+        assert_eq!(old_peer.kind, line.kind);
+        assert_eq!(old_peer.text, line.text);
+        assert_eq!(serde_json::from_str::<DiffLine>(&wire).unwrap(), line);
     }
 
     #[test]

@@ -1,41 +1,42 @@
 /// Stable identifiers for the syntax glossary and its localized copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum SyntaxConceptId {
-    OptionalProperty,
-    UnknownType,
-    AnyType,
-    Readonly,
-    PickType,
-    OmitType,
-    RecordType,
-    PartialType,
-    RequiredType,
-    AsConst,
-    NonNullAssertion,
-    NullishCoalescing,
-    OptionalChaining,
-    ExportType,
-    ImportType,
-    UnionType,
-    IntersectionType,
-    Extends,
-    Async,
-    Await,
-    TryOperator,
-    OptionType,
-    ResultType,
-    SerdeDefault,
-    SerdeFlatten,
-    SerdeSkipSerializingIf,
-    Arc,
-    Mutex,
-    Cow,
-    ImplTrait,
-    Unwrap,
-    Expect,
-    IfLet,
-    LetElse,
-    Lifetime,
+    OptionalProperty = 0,
+    UnknownType = 1,
+    AnyType = 2,
+    Readonly = 3,
+    PickType = 4,
+    OmitType = 5,
+    RecordType = 6,
+    PartialType = 7,
+    RequiredType = 8,
+    AsConst = 9,
+    NonNullAssertion = 10,
+    NullishCoalescing = 11,
+    OptionalChaining = 12,
+    ExportType = 13,
+    ImportType = 14,
+    UnionType = 15,
+    IntersectionType = 16,
+    Extends = 17,
+    Async = 18,
+    Await = 19,
+    TryOperator = 20,
+    OptionType = 21,
+    ResultType = 22,
+    SerdeDefault = 23,
+    SerdeFlatten = 24,
+    SerdeSkipSerializingIf = 25,
+    Arc = 26,
+    Mutex = 27,
+    Cow = 28,
+    ImplTrait = 29,
+    Unwrap = 30,
+    Expect = 31,
+    IfLet = 32,
+    LetElse = 33,
+    Lifetime = 34,
 }
 
 /// Curated English copy for one syntax concept.
@@ -47,6 +48,18 @@ pub struct SyntaxGlossaryEntry {
 }
 
 impl SyntaxConceptId {
+    /// Stable wire value. Keep existing discriminants when adding entries.
+    pub const fn wire_id(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_wire_id(id: u8) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|concept| concept.wire_id() == id)
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::OptionalProperty,
         Self::UnknownType,

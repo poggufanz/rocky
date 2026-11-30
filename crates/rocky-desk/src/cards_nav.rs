@@ -23,6 +23,7 @@ pub enum CardAction {
     OpenDiff(u32),
     BackFromDiff,
     DiffPage(u32),
+    ToggleSyntaxNote(usize, usize),
     ToggleOriginal(String),
 }
 

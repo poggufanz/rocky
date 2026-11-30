@@ -30,6 +30,7 @@ enum SyntaxIdentity {
     PrivateKey(Rc<str>),
 }
 
+#[derive(Clone)]
 struct Candidate<'a> {
     concept: SyntaxConceptId,
     span: (usize, usize),
@@ -78,13 +79,67 @@ pub fn explain_diff_change(lang: Lang, old_line: Option<&str>, new_line: &str) -
         }
         remove_unchanged(old_line, new_line, before, &mut added);
     }
+    distinct_notes(added).take(3).collect()
+}
+
+fn distinct_notes(added: Vec<Candidate<'_>>) -> impl Iterator<Item = SyntaxNote> {
     let mut seen = HashSet::new();
     added
         .into_iter()
-        .filter(|note| seen.insert(note.concept))
-        .take(3)
+        .filter(move |note| seen.insert(note.concept))
         .map(Candidate::note)
-        .collect()
+}
+
+/// Syntax candidates from one bounded file snapshot, indexed by their source byte offsets.
+pub struct DiffSyntax<'a> {
+    source: &'a str,
+    candidates: Vec<Candidate<'a>>,
+}
+
+impl<'a> DiffSyntax<'a> {
+    /// Parses a supported snapshot once. Oversized or unsupported snapshots yield no index.
+    pub fn new(lang: Lang, source: &'a str) -> Option<Self> {
+        if source.len() > MAX_BYTES {
+            return None;
+        }
+        let tree = parse_tree(lang, source)?;
+        let (candidates, _) = collect_nodes(lang, &tree, source, source, 0);
+        Some(Self { source, candidates })
+    }
+
+    /// Finds distinct changed concepts for one line. The caller applies display and hunk caps.
+    /// Use `None` for a known insertion and pass half-open UTF-8 byte ranges into the snapshots.
+    pub fn explain_line(
+        &self,
+        after: Range<usize>,
+        before: Option<(&Self, Range<usize>)>,
+    ) -> Vec<SyntaxNote> {
+        let Some(new_line) = self.source.get(after.clone()) else {
+            return Vec::new();
+        };
+        let mut added = self.line_candidates(after);
+        if let Some((old, range)) = before {
+            let Some(old_line) = old.source.get(range.clone()) else {
+                return Vec::new();
+            };
+            remove_unchanged(old_line, new_line, old.line_candidates(range), &mut added);
+        }
+        distinct_notes(added).collect()
+    }
+
+    fn line_candidates(&self, range: Range<usize>) -> Vec<Candidate<'a>> {
+        let start = self.candidates.partition_point(|c| c.span.0 < range.start);
+        self.candidates[start..]
+            .iter()
+            .take_while(|c| c.span.0 < range.end)
+            .filter(|c| c.span.1 <= range.end)
+            .cloned()
+            .map(|mut c| {
+                c.span = (c.span.0 - range.start, c.span.1 - range.start);
+                c
+            })
+            .collect()
+    }
 }
 
 fn remove_unchanged<'a>(

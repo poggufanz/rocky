@@ -168,6 +168,7 @@ fn assert_new_revision_closes_diff(source: RevisionSource) {
     let old_page = ServerMsg::BlockDiff {
         id: 2,
         lines: vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+original file".into(),
         }],
@@ -577,6 +578,7 @@ fn reconnect_refreshes_open_views() {
     diff.on_diff(
         14,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+ok".to_string(),
         }],
@@ -588,6 +590,7 @@ fn reconnect_refreshes_open_views() {
     diff.on_diff(
         15,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+p2".to_string(),
         }],
@@ -657,6 +660,7 @@ fn reconnect_refreshes_open_views() {
         &ServerMsg::BlockDiff {
             id: 18,
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "+refreshed".to_string(),
             }],
@@ -772,6 +776,7 @@ fn inbox_routes_card_messages() {
         &ServerMsg::BlockDiff {
             id: 3,
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "+line".to_string(),
             }],

@@ -286,6 +286,7 @@ fn stale_reply_ignored() {
     diff.on_diff(
         20,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Context,
             text: "fn a() {}".to_string(),
         }],
@@ -307,6 +308,7 @@ fn stale_reply_ignored() {
     diff.on_diff(
         21,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "page 1 stale".to_string(),
         }],
@@ -321,6 +323,7 @@ fn stale_reply_ignored() {
     diff.on_diff(
         22,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "page 2 fresh".to_string(),
         }],
@@ -332,6 +335,7 @@ fn stale_reply_ignored() {
         diff.state(),
         &DiffState::Page {
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "page 2 fresh".to_string(),
             }],
@@ -960,6 +964,7 @@ fn diff_pages_navigate_and_missing() {
     assert!(model.go(1, 2).is_none());
 
     let page0 = vec![DiffLine {
+        syntax_notes: Vec::new(),
         kind: DiffLineKind::Context,
         text: "line 0".to_string(),
     }];
@@ -990,6 +995,7 @@ fn diff_pages_navigate_and_missing() {
     assert_eq!(model.state(), &DiffState::Loading);
 
     let page1 = vec![DiffLine {
+        syntax_notes: Vec::new(),
         kind: DiffLineKind::Added,
         text: "line 1".to_string(),
     }];

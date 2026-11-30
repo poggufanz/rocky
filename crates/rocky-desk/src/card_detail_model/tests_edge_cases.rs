@@ -311,6 +311,7 @@ fn diff_zero_pages_blocks_navigation() {
     diff.on_diff(
         1,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Context,
             text: String::new(),
         }],
@@ -378,6 +379,7 @@ fn reopen_resets_detail_and_diff_to_loading_until_reply() {
     diff.on_diff(
         10,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Context,
             text: "page 0".to_string(),
         }],
@@ -389,6 +391,7 @@ fn reopen_resets_detail_and_diff_to_loading_until_reply() {
     diff.on_diff(
         11,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+page 1".to_string(),
         }],
@@ -423,6 +426,7 @@ fn reopen_resets_detail_and_diff_to_loading_until_reply() {
     diff.on_diff(
         11,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Context,
             text: "stale".to_string(),
         }],
@@ -433,6 +437,7 @@ fn reopen_resets_detail_and_diff_to_loading_until_reply() {
     assert_eq!(diff.state(), &DiffState::Loading);
 
     let refreshed_lines = vec![DiffLine {
+        syntax_notes: Vec::new(),
         kind: DiffLineKind::Added,
         text: "+refreshed page 1".to_string(),
     }];

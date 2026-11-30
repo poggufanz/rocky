@@ -668,6 +668,8 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::OutsideFiles { .. }
         | CardMsg::ViewFullDiff
         | CardMsg::DiffNotStored
+        | CardMsg::SyntaxNoteOffline
+        | CardMsg::SyntaxOptional
         | CardMsg::DiffPage { .. }
         | CardMsg::CardNotFound
         | CardMsg::CodeFold { .. }
@@ -717,7 +719,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    66
+    68
 }
 
 #[test]

@@ -42,6 +42,7 @@ enum QueryKind {
         seq: u32,
         page: u32,
         owned_roots: BTreeSet<String>,
+        syntax_notes: bool,
     },
 }
 
@@ -192,6 +193,7 @@ impl CardQueryLoop {
     }
 
     /// Queues a `block_diff` page request to run on the query worker.
+    #[allow(clippy::too_many_arguments)]
     pub fn block_diff(
         &mut self,
         id: u64,
@@ -199,6 +201,7 @@ impl CardQueryLoop {
         seq: u32,
         page: u32,
         owned_roots: BTreeSet<String>,
+        syntax_notes: bool,
         reply: SyncSender<ServerMsg>,
     ) {
         self.submit(
@@ -208,6 +211,7 @@ impl CardQueryLoop {
                 seq,
                 page,
                 owned_roots,
+                syntax_notes,
             },
             None,
             reply,
@@ -400,6 +404,7 @@ fn run_query(
             seq,
             page,
             owned_roots,
+            syntax_notes,
         } => {
             let reply = match store.get(&card_id) {
                 Some(card) => {
@@ -410,9 +415,11 @@ fn run_query(
                     } else {
                         match object_reader {
                             Some(read_obj) => {
-                                build_block_diff_with(id, &card, seq, page, |sha| read_obj(sha))
+                                build_block_diff_with(id, &card, seq, page, syntax_notes, |sha| {
+                                    read_obj(sha)
+                                })
                             }
-                            None => build_block_diff(id, &card, seq, page, home),
+                            None => build_block_diff(id, &card, seq, page, home, syntax_notes),
                         }
                     }
                 }
@@ -573,7 +580,7 @@ mod tests {
         assert_eq!(snippets.len(), 1);
 
         let (tx, rx) = mpsc::sync_channel(1);
-        queries.block_diff(3, "card-q-1".to_string(), 1, 0, owned.clone(), tx);
+        queries.block_diff(3, "card-q-1".to_string(), 1, 0, owned.clone(), true, tx);
         let ServerMsg::BlockDiff {
             id: 3,
             missing: false,
@@ -599,7 +606,7 @@ mod tests {
         );
 
         let (tx, rx) = mpsc::sync_channel(1);
-        queries.block_diff(5, "missing-card".to_string(), 1, 0, owned, tx);
+        queries.block_diff(5, "missing-card".to_string(), 1, 0, owned, true, tx);
         assert_eq!(
             wait_reply(&rx, &mut queries),
             ServerMsg::Ack {
@@ -788,7 +795,7 @@ mod tests {
         assert_eq!(card.card_id, "card-ok");
 
         let (tx3, rx3) = mpsc::sync_channel(1);
-        queries.block_diff(3, "card-panic".to_string(), 1, 0, owned, tx3);
+        queries.block_diff(3, "card-panic".to_string(), 1, 0, owned, true, tx3);
         assert_eq!(
             wait_reply(&rx3, &mut queries),
             ServerMsg::Ack {
@@ -924,7 +931,7 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::Relaxed), 0);
 
         let (tx2, rx2) = mpsc::sync_channel(1);
-        queries.block_diff(11, "card-revoked".to_string(), 1, 0, empty_owned, tx2);
+        queries.block_diff(11, "card-revoked".to_string(), 1, 0, empty_owned, true, tx2);
         assert_eq!(
             wait_reply(&rx2, &mut queries),
             ServerMsg::BlockDiff {
@@ -1063,7 +1070,7 @@ mod tests {
 
         let mut queries = CardQueryLoop::new(home, 1);
         let (tx, rx) = mpsc::sync_channel(1);
-        queries.block_diff(21, "unknown-card".to_string(), 1, 0, owned, tx);
+        queries.block_diff(21, "unknown-card".to_string(), 1, 0, owned, true, tx);
         assert_eq!(
             wait_reply(&rx, &mut queries),
             ServerMsg::Ack {
@@ -1140,7 +1147,15 @@ mod tests {
         let owned = BTreeSet::from([canon]);
 
         let (tx1, rx1) = mpsc::sync_channel(1);
-        queries.block_diff(31, "card-known".to_string(), 99, 0, owned.clone(), tx1);
+        queries.block_diff(
+            31,
+            "card-known".to_string(),
+            99,
+            0,
+            owned.clone(),
+            true,
+            tx1,
+        );
         assert_eq!(
             wait_reply(&rx1, &mut queries),
             ServerMsg::Ack {
@@ -1153,7 +1168,7 @@ mod tests {
         );
 
         let (tx2, rx2) = mpsc::sync_channel(1);
-        queries.block_diff(32, "card-known".to_string(), 1, 0, owned, tx2);
+        queries.block_diff(32, "card-known".to_string(), 1, 0, owned, true, tx2);
         assert_eq!(
             wait_reply(&rx2, &mut queries),
             ServerMsg::BlockDiff {
