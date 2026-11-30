@@ -2,7 +2,7 @@
 
 Notable changes per release. Dates are the release date.
 
-## 2.1.0 — 30 November 2026
+## Unreleased
 
 - `rocky wrap [--harness <name>] -- <cmd> [args...]` launches any CLI agent with its terminal streams and exit status preserved. It gives the child a Rocky session ID for `rocky run` attribution and sends best-effort session start and stop events when the Desk hook binary is available. Tool activity and rationale require a supported capture integration or explicit reporting.
 - Managed JSON hooks broaden Desk capture to Gemini CLI, Cursor, Copilot CLI, and Antigravity. Copilot CLI and VS Code Local share repository-hook handling. Gemini CLI 0.49.0 has a live hook fixture captured with offline model replay. The other new JSON hook adapters rely on fixture-based tests and available read-only probes.

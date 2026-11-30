@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/@poggufanz/rocky-cli?style=flat-square)](https://www.npmjs.com/package/@poggufanz/rocky-cli)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 
-[Release v2.1.0](https://github.com/poggufanz/rocky/releases/tag/v2.1.0) | [Changelog](CHANGELOG.md) | [License](LICENSE) | [Security](https://github.com/poggufanz/rocky/blob/main/SECURITY.md) | [Contributing](https://github.com/poggufanz/rocky/blob/main/CONTRIBUTING.md)
+[Release v2.0.0](https://github.com/poggufanz/rocky/releases/tag/v2.0.0) | [Changelog](CHANGELOG.md) | [License](LICENSE) | [Security](https://github.com/poggufanz/rocky/blob/main/SECURITY.md) | [Contributing](https://github.com/poggufanz/rocky/blob/main/CONTRIBUTING.md)
 
 Your AI writes code. Rocky helps you understand what you own. It remembers failed commands and later fixes, then brings that history back through the CLI, desktop app, and MCP. Supported agent hooks also keep a bounded record of what you asked for, which files changed, and why the agent said it changed them.
 
@@ -28,11 +28,11 @@ rocky
 
 On Windows x64 and Linux x64, `npm` also installs an optional platform package with the desktop app, its background process, and the hook binary. The first bare `rocky` copies them into `<ROCKY_HOME>/bin/` and opens the desktop app; elsewhere, and when the desktop app cannot start, the same command opens the browser view. For a machine without a desktop, use the `rocky setup` flags shown under What ships.
 
-Rocky Desk captures agent activity and builds change cards from supported hooks and plugins. For other CLI agents, `rocky wrap -- <cmd> [args...]` starts a Rocky session. See [Desk capture](docs/reference.md#rocky-desk-capture) and [`rocky wrap`](docs/reference.md#rocky-wrap).
+Rocky Desk captures live activity and builds change cards from Claude Code and Codex CLI hooks. When you enable Codex in Desk Settings, Rocky configures the Desk hooks in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). Open `/hooks` in Codex to review and trust the Rocky Desk hooks before they can run. See the [Desk capture reference](docs/reference.md#rocky-desk-capture).
 
 Requires Node.js 18 or newer. The package name is `@poggufanz/rocky-cli`; the unrelated unscoped `rocky-cli` package is not this project.
 
-Current release: `@poggufanz/rocky-cli@2.1.0`. See the [release notes](https://github.com/poggufanz/rocky/releases/tag/v2.1.0) or the full [changelog](CHANGELOG.md).
+Current release: `@poggufanz/rocky-cli@2.0.0`. See the [release notes](https://github.com/poggufanz/rocky/releases/tag/v2.0.0) or the full [changelog](CHANGELOG.md).
 
 **Agent self-setup (any harness).** Working with an agent outside Claude Code or Codex (OpenCode, Gemini CLI, anything else)? [docs/agents/INSTALL.md](docs/agents/INSTALL.md) covers the shell hook, the notify rationale lane, and optional MCP registration, and every step that edits your files asks for approval first. On Claude Code and Codex, `rocky setup --agent-hooks` and `rocky setup` capture more, automatically. To hand it to the agent:
 
