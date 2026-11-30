@@ -83,7 +83,14 @@ struct TurnBuildState {
     in_flight: bool,
     dirty: bool,
     latest_turn: Turn,
-    bash_scope: Option<(String, Vec<RangeInclusive<u64>>)>,
+    bash_scope: Option<BashScope>,
+}
+
+struct BashScope {
+    root: String,
+    windows: Vec<RangeInclusive<u64>>,
+    // Preserve observed ambiguity for this card after the source turn expires.
+    competitors: HashMap<TurnId, Vec<RangeInclusive<u64>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,7 +133,12 @@ impl BashTurn {
         root: &'a str,
         results: &'a [CaptureResult],
     ) -> impl Iterator<Item = RangeInclusive<u64>> + 'a {
-        self.windows
+        let windows: &[_] = if self.root.as_deref().is_none_or(|known| known == root) {
+            &self.windows
+        } else {
+            &[]
+        };
+        windows
             .iter()
             .map(move |&(start, anchor)| {
                 let end =
@@ -768,6 +780,9 @@ impl Engine {
                     ready_cards.push(card);
                 }
             }
+            if self.tracker.turn(&done.turn_id.0, done.turn_id.1).is_none() {
+                self.drop_idle_turn(&done.turn_id);
+            }
         }
 
         if self.removed {
@@ -1099,16 +1114,34 @@ impl Engine {
         });
         let versions_through_ms =
             compute_versions_through_ms(&turn, &results, root_canon.as_deref());
-        let other_bash = if let Some(root) = root_canon.as_deref().filter(|_| recorded) {
-            self.collect_other_bash(tid, root, &results, turn.started_ms..=versions_through_ms)
+        let previous_scope = self
+            .turn_states
+            .get_mut(tid)
+            .and_then(|state| state.bash_scope.take());
+        let bash_scope = if let Some(root) = root_canon.as_ref().filter(|_| recorded)
+            && let Some(bash) = BashTurn::from_turn(&turn)
+        {
+            let mut scope = BashScope {
+                root: root.clone(),
+                windows: bash.ranges(root, &results).collect(),
+                competitors: previous_scope
+                    .filter(|previous| previous.root == *root)
+                    .map_or_else(HashMap::new, |previous| previous.competitors),
+            };
+            self.refresh_competing_bash(
+                tid,
+                &results,
+                turn.started_ms..=versions_through_ms,
+                &mut scope,
+            );
+            Some(scope)
         } else {
-            Vec::new()
+            None
         };
-        let bash_scope = root_canon.as_ref().filter(|_| recorded).and_then(|root| {
-            self.bash_by_turn
-                .get(tid)
-                .map(|bash| (root.clone(), bash.ranges(root, &results).collect()))
-        });
+        let other_bash = bash_scope
+            .iter()
+            .flat_map(|scope| scope.competitors.values().flatten().cloned())
+            .collect();
         let state = self
             .turn_states
             .entry(tid.clone())
@@ -1176,56 +1209,88 @@ impl Engine {
         });
     }
 
-    fn collect_other_bash(
+    fn refresh_competing_bash(
         &self,
         tid: &TurnId,
-        root: &str,
         results: &[CaptureResult],
         horizon: RangeInclusive<u64>,
-    ) -> Vec<RangeInclusive<u64>> {
-        self.bash_by_turn
-            .iter()
-            .filter(|(other, bash)| *other != tid && bash.root.as_deref().is_none_or(|r| r == root))
-            .flat_map(|(_, bash)| bash.ranges(root, results))
-            .filter(|range| windows_overlap(range, &horizon))
-            .collect()
+        scope: &mut BashScope,
+    ) {
+        scope
+            .competitors
+            .retain(|other, _| !self.bash_by_turn.contains_key(other));
+        for (other, bash) in &self.bash_by_turn {
+            if other == tid {
+                continue;
+            }
+            let ranges: Vec<_> = bash
+                .ranges(&scope.root, results)
+                .filter(|range| {
+                    windows_overlap(range, &horizon)
+                        && scope.windows.iter().any(|own| windows_overlap(range, own))
+                })
+                .map(|range| {
+                    (*range.start()).max(*horizon.start())..=(*range.end()).min(*horizon.end())
+                })
+                .collect();
+            if !ranges.is_empty() {
+                scope.competitors.insert(other.clone(), ranges);
+            }
+        }
     }
 
     fn revise_competing_cards(&mut self, changes: &[(TurnId, Option<BashTurn>)], now_ms: u64) {
-        let mut by_root: HashMap<&str, Vec<_>> = HashMap::new();
+        let mut by_source_root: HashMap<Option<&str>, Vec<_>> = HashMap::new();
         for (tid, previous) in changes {
             for changed in [previous.as_ref(), self.bash_by_turn.get(tid)]
                 .into_iter()
                 .flatten()
             {
-                let Some(root) = changed.root.as_deref() else {
-                    continue;
-                };
+                by_source_root
+                    .entry(changed.root.as_deref())
+                    .or_default()
+                    .push((tid, changed));
+            }
+        }
+        if by_source_root.is_empty() {
+            return;
+        }
+        let mut ranges_by_target_root = HashMap::<&str, Vec<_>>::new();
+        for (other, state) in &mut self.turn_states {
+            if !(state.in_flight || state.emitted_rev > 0)
+                || state
+                    .latest_turn
+                    .ended_ms
+                    .is_none_or(|ended| now_ms >= ended.saturating_add(REVISION_WINDOW_MS))
+            {
+                continue;
+            }
+            let Some(scope) = &state.bash_scope else {
+                continue;
+            };
+            let root = scope.root.as_str();
+            let ranges = ranges_by_target_root.entry(root).or_insert_with(|| {
                 let results = self
                     .captures_by_root
                     .get(root)
                     .map_or(&[][..], Vec::as_slice);
-                by_root
-                    .entry(root)
-                    .or_default()
-                    .extend(changed.ranges(root, results).map(|range| (tid, range)));
-            }
-        }
-        if by_root.is_empty() {
-            return;
-        }
-        for (other, state) in &mut self.turn_states {
-            if (state.in_flight || state.emitted_rev > 0)
-                && state
-                    .latest_turn
-                    .ended_ms
-                    .is_some_and(|ended| now_ms < ended.saturating_add(REVISION_WINDOW_MS))
-                && let Some((root, ranges)) = &state.bash_scope
-                && let Some(changed) = by_root.get(root.as_str())
-                && changed.iter().any(|(tid, changed)| {
-                    *tid != other && ranges.iter().any(|seen| windows_overlap(changed, seen))
-                })
-            {
+                by_source_root
+                    .get(&Some(root))
+                    .into_iter()
+                    .chain(by_source_root.get(&None))
+                    .flatten()
+                    .flat_map(|(tid, changed)| {
+                        changed.ranges(root, results).map(|range| (*tid, range))
+                    })
+                    .collect()
+            });
+            if ranges.iter().any(|(tid, changed)| {
+                *tid != other
+                    && scope
+                        .windows
+                        .iter()
+                        .any(|seen| windows_overlap(changed, seen))
+            }) {
                 state.dirty = true;
             }
         }
@@ -1264,17 +1329,21 @@ impl Engine {
         let expired = self.tracker.expire(now_ms);
         for turn in expired {
             let tid = (turn.agent, turn.started_ms);
-            let still_active = self.pending_builds.contains_key(&tid)
-                || self
-                    .turn_states
-                    .get(&tid)
-                    .is_some_and(|s| s.in_flight || s.dirty);
-            if !still_active {
-                self.parent_card_ids.remove(&tid);
-                self.bash_by_turn.remove(&tid);
-                self.awaited_roots.remove(&tid);
-                self.turn_states.remove(&tid);
-            }
+            self.bash_by_turn.remove(&tid);
+            self.drop_idle_turn(&tid);
+        }
+    }
+
+    fn drop_idle_turn(&mut self, tid: &TurnId) {
+        if !self.pending_builds.contains_key(tid)
+            && self
+                .turn_states
+                .get(tid)
+                .is_none_or(|s| !s.in_flight && !s.dirty)
+        {
+            self.parent_card_ids.remove(tid);
+            self.awaited_roots.remove(tid);
+            self.turn_states.remove(tid);
         }
     }
 }

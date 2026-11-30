@@ -543,8 +543,8 @@ impl Tracker {
                 }
             }
             "PostToolUse" | "PostToolUseFailure" => {
-                let ok = ev.hook_event_name == "PostToolUse"
-                    && ev.exit_code.is_none_or(|code| code == 0);
+                let failed_hook = ev.hook_event_name == "PostToolUseFailure";
+                let mut ok = !failed_hook && ev.exit_code.is_none_or(|code| code == 0);
                 let lookup_key = ev
                     .tool_use_id
                     .as_ref()
@@ -613,11 +613,13 @@ impl Tracker {
                                     && let Some(post_ms) =
                                         window.post_ms.filter(|post| *post <= recv_ms)
                                     && command_observations_agree(window, ev, tool)
+                                    && (!failed_hook || same_command_text(window, ev))
                                 {
                                     // The native hook already observed completion and requested capture.
                                     completion_ms = post_ms;
                                     window.tool_use_id.clone_from(id);
                                     window.exit_code = ev.exit_code.or(window.exit_code);
+                                    ok &= window.exit_code.is_none_or(|code| code == 0);
                                     if ev.error_head.is_some() {
                                         window.error_head.clone_from(&ev.error_head);
                                     }
@@ -643,8 +645,7 @@ impl Tracker {
                                 }
                                 pending.next().and_then(|(idx, w)| {
                                     (w.tool_use_id.is_empty()
-                                        && ev.command.as_deref().is_some_and(|cmd| !cmd.is_empty())
-                                        && w.command == ev.command
+                                        && same_command_text(w, ev)
                                         && pending.next().is_none())
                                     .then_some(idx)
                                 })
@@ -1096,6 +1097,10 @@ fn command_observations_agree(window: &ToolWindow, ev: &HookEvent, tool: &str) -
             if canonical_path(pre, cfg!(windows)) != canonical_path(post, cfg!(windows)))
 }
 
+fn same_command_text(window: &ToolWindow, ev: &HookEvent) -> bool {
+    ev.command.as_deref().is_some_and(|cmd| !cmd.is_empty()) && window.command == ev.command
+}
+
 fn command_done_signal(turn: &Turn, post_ms: u64) -> Option<TrackerSignal> {
     let root = turn
         .repo
@@ -1315,6 +1320,46 @@ mod tests {
         assert_eq!(windows.len(), 3);
         assert!(windows[..2].iter().all(|w| w.tool_use_id.is_empty()));
         assert_eq!(windows[2].tool_use_id, "cmd");
+    }
+
+    #[test]
+    fn review_r2_cursor_unidentified_failure_is_a_distinct_command() {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for_with_event};
+        use serde_json::{Value, from_str, to_vec};
+
+        let fixture =
+            include_str!("../../../../src/test/fixtures/harnesses/desk-wave2-hook-events.json")
+                .replace("<WORKSPACE>", "/work/demo");
+        let replay: BTreeMap<String, Vec<(String, Value)>> = from_str(&fixture).unwrap();
+        let repo = repo(Some("/work/demo"));
+        let mut tracker = Tracker::new();
+        for (i, (name, raw)) in replay["cursor"].iter().enumerate() {
+            if matches!(name.as_str(), "preToolUse" | "postToolUse") {
+                continue;
+            }
+            let event = parse_hook_payload_for_with_event(
+                "cursor",
+                &to_vec(raw).unwrap(),
+                Capture {
+                    tool_text: true,
+                    prompt: true,
+                },
+                Some(name),
+            )
+            .unwrap();
+            tracker.on_event(&event, 1_000 + i as u64, &repo);
+        }
+
+        let turn = tracker.closed_turn(&key("cursor-session", "")).unwrap();
+        let [completed, failed] = turn.windows.as_slice() else {
+            panic!("expected two candidate commands, got {:?}", turn.windows);
+        };
+        assert_eq!(completed.command.as_deref(), Some("npm test"));
+        assert!(completed.tool_use_id.is_empty());
+        assert_eq!(completed.ok, Some(true));
+        assert_eq!(failed.tool_use_id, "unobserved");
+        assert_eq!(failed.ok, Some(false));
+        assert_eq!(failed.error_head.as_deref(), Some("a separate tool failed"));
     }
 
     #[test]
