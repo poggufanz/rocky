@@ -23,16 +23,23 @@ pub struct SyntaxNote {
     pub best_practice: &'static str,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SyntaxIdentity {
+    Text(Rc<str>),
+    ComputedKey(Rc<str>),
+    PrivateKey(Rc<str>),
+}
+
 struct Candidate<'a> {
     concept: SyntaxConceptId,
     span: (usize, usize),
-    identity: Option<Rc<str>>,
-    owner: Option<Rc<str>>,
+    identity: Option<SyntaxIdentity>,
+    owner: Option<SyntaxIdentity>,
     symbol: Option<&'a str>,
 }
 
 impl<'a> Candidate<'a> {
-    fn key(&self) -> (SyntaxConceptId, Option<Rc<str>>) {
+    fn key(&self) -> (SyntaxConceptId, Option<SyntaxIdentity>) {
         (self.concept, self.identity.clone())
     }
 
@@ -161,6 +168,14 @@ fn token<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
         .find(|child| child.kind() == kind && !child.is_missing())
 }
 
+fn ecma_property_identity(kind: &str, source: &str) -> SyntaxIdentity {
+    match kind {
+        "computed_property_name" => SyntaxIdentity::ComputedKey(Rc::from(source)),
+        "private_property_identifier" => SyntaxIdentity::PrivateKey(Rc::from(source)),
+        _ => SyntaxIdentity::Text(Rc::from(ecma_property_name(kind, source).as_ref())),
+    }
+}
+
 fn ecma_property_name<'a>(kind: &str, source: &'a str) -> Cow<'a, str> {
     let body = match kind {
         "string" => source
@@ -265,7 +280,10 @@ fn classify_ecma(
                     .parent()
                     .is_some_and(|body| body.kind() == "class_body")
                 && method.child_by_field_name("name").is_some_and(|name| {
-                    ecma_property_name(name.kind(), node_text(name, src)) == "constructor"
+                    matches!(
+                        ecma_property_identity(name.kind(), node_text(name, src)),
+                        SyntaxIdentity::Text(name) if name.as_ref() == "constructor"
+                    )
                 })
                 && token(method, "static").is_none()
             {
@@ -588,7 +606,7 @@ fn collect_nodes<'a>(
 ) -> (Vec<Candidate<'a>>, Option<Unterminated>) {
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let mut stack: Vec<(_, Option<Rc<str>>)> = vec![(root, None)];
+    let mut stack: Vec<(_, Option<SyntaxIdentity>)> = vec![(root, None)];
     let mut found = Vec::new();
     let mut last_end = 0;
     let mut unterminated = None;
@@ -635,9 +653,9 @@ fn collect_nodes<'a>(
                     .and_then(|name| {
                         let text = original_text(name.byte_range())?;
                         Some(if lang == Lang::Rust {
-                            Rc::from(text)
+                            SyntaxIdentity::Text(Rc::from(text))
                         } else {
-                            Rc::from(ecma_property_name(name.kind(), text).as_ref())
+                            ecma_property_identity(name.kind(), text)
                         })
                     })
                     .or(owner)
@@ -658,7 +676,7 @@ fn collect_nodes<'a>(
                         identity: if symbol.is_some() {
                             owner.clone()
                         } else {
-                            detail.map(Rc::from)
+                            detail.map(|text| SyntaxIdentity::Text(Rc::from(text)))
                         },
                         owner: owner.clone(),
                         symbol,
@@ -1240,6 +1258,12 @@ mod tests {
             r#"const x = { "constructor"(readonly count: number) {} };"#,
             &[],
         );
+        assert_notes(
+            Typescript,
+            None,
+            r#"class X { ["constructor"](readonly count: number) {} }"#,
+            &[],
+        );
     }
 
     #[test]
@@ -1295,6 +1319,52 @@ mod tests {
             Some(old),
             r#"type T = { "b": unknown; " a": unknown };"#,
             &[(UnknownType, "unknown")],
+        );
+    }
+
+    #[test]
+    fn computed_and_public_string_keys_own_distinct_occurrences() {
+        let old = r#"type T = { "[Symbol.iterator]": unknown };"#;
+        let new =
+            r#"type T = { [Symbol.iterator]: unknown; "[Symbol.iterator]": unknown; z: number };"#;
+        assert_notes(Typescript, Some(old), new, &[(UnknownType, "unknown")]);
+        assert_eq!(
+            explain_diff_change(Typescript, Some(old), new)[0].token_span,
+            (30, 37)
+        );
+
+        let old = "type T = { [Symbol.iterator]?: number };";
+        let new = r#"type T = { "[Symbol.iterator]"?: number };"#;
+        assert_notes(Typescript, Some(old), new, &[(OptionalProperty, "?")]);
+        assert_notes(
+            Typescript,
+            Some(old),
+            "type T = { [Symbol.iterator]?: string };",
+            &[],
+        );
+    }
+
+    #[test]
+    fn private_and_public_string_keys_have_distinct_optional_identity() {
+        let old = "class C { #id?: number }";
+        let new = r##"class C { "#id"?: number }"##;
+        assert_notes(Typescript, Some(old), new, &[(OptionalProperty, "?")]);
+        let note = &explain_diff_change(Typescript, Some(old), new)[0];
+        assert_eq!(note.token_span, (15, 16));
+        assert_eq!(note.symbol.as_deref(), Some(r##""#id""##));
+        assert_notes(Typescript, Some(new), old, &[(OptionalProperty, "?")]);
+        assert_eq!(
+            explain_diff_change(Typescript, Some(new), old)[0]
+                .symbol
+                .as_deref(),
+            Some("#id")
+        );
+        assert_notes(Typescript, Some(old), "class C { #id?: string }", &[]);
+        assert_notes(
+            Typescript,
+            Some("class C { id?: number }"),
+            r#"class C { "id"?: number }"#,
+            &[],
         );
     }
 
