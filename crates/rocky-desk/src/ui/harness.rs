@@ -193,6 +193,14 @@ mod tests {
         );
         assert_eq!(HarnessKind::from_id(Some("pi")).display_name(), "Pi");
         assert_eq!(HarnessKind::from_id(Some("omp")).display_name(), "OMP");
+        assert_eq!(
+            HarnessKind::from_id(Some("pi")).icon_path(),
+            Some("icons/pi.svg")
+        );
+        assert_eq!(
+            HarnessKind::from_id(Some("omp")).icon_path(),
+            Some("icons/omp.svg")
+        );
     }
 
     #[test]
