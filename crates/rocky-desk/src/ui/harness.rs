@@ -1,7 +1,7 @@
 //! Harness identity: which agent tool a session runs in, and its icon.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, FontWeight, Pixels, div, px, rgb, svg};
+use gpui::{AnyElement, Div, FontWeight, Pixels, div, img, px, rgb, svg};
 use rocky_proto::pipe::Status;
 
 use crate::ui::status::dot_el;
@@ -43,6 +43,22 @@ impl HarnessKind {
         }
     }
 
+    fn icon_path(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::ClaudeCode => "icons/claude.svg",
+            Self::Codex => "icons/codex.svg",
+            Self::GeminiCli => "icons/gemini.svg",
+            Self::Antigravity => "icons/antigravity.svg",
+            Self::Cursor => "icons/cursor.svg",
+            Self::CopilotCli => "icons/copilot.svg",
+            Self::VsCode => "icons/vscode.svg",
+            Self::OpenCode => "icons/opencode.svg",
+            Self::Pi => "icons/pi.svg",
+            Self::Omp => "icons/omp.svg",
+            Self::Other(_) => return None,
+        })
+    }
+
     pub fn display_name(&self) -> String {
         match self {
             HarnessKind::ClaudeCode => "Claude Code".to_string(),
@@ -62,7 +78,7 @@ impl HarnessKind {
     }
 }
 
-/// The harness mark at `size`. Known harnesses draw an SVG mask; others a letter circle.
+/// The harness mark at `size`, with a letter circle for unknown agents.
 pub fn harness_icon(kind: &HarnessKind, size: Pixels) -> AnyElement {
     harness_icon_with_theme(ThemeMode::default().palette(), kind, size)
 }
@@ -72,77 +88,39 @@ pub fn harness_icon_with_theme(
     kind: &HarnessKind,
     size: Pixels,
 ) -> AnyElement {
-    match kind {
-        HarnessKind::ClaudeCode => svg()
-            .path("icons/claude.svg")
+    let Some(path) = kind.icon_path() else {
+        let letter = kind
+            .display_name()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_string());
+        return div()
             .size(size)
             .flex_shrink_0()
-            .text_color(rgb(CLAUDE_COLOR))
-            .into_any_element(),
-        HarnessKind::Codex => svg()
-            .path("icons/codex.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::GeminiCli => svg()
-            .path("icons/gemini.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::Antigravity => svg()
-            .path("icons/antigravity.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::Cursor => svg()
-            .path("icons/cursor.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::CopilotCli | HarnessKind::VsCode => svg()
-            .path("icons/copilot.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::OpenCode => svg()
-            .path("icons/opencode.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::Pi | HarnessKind::Omp => svg()
-            .path("icons/pi.svg")
-            .size(size)
-            .flex_shrink_0()
-            .text_color(rgb(theme.text_primary))
-            .into_any_element(),
-        HarnessKind::Other(id) => {
-            let letter = id
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "A".to_string());
-            div()
-                .size(size)
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(theme.border_strong))
-                .text_color(rgb(theme.text_secondary))
-                .text_size(size * 0.55)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(letter)
-                .into_any_element()
-        }
-    }
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(theme.border_strong))
+            .text_color(rgb(theme.text_secondary))
+            .text_size(size * 0.55)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(letter)
+            .into_any_element();
+    };
+    let tint = match kind {
+        HarnessKind::ClaudeCode => CLAUDE_COLOR,
+        HarnessKind::Cursor | HarnessKind::CopilotCli | HarnessKind::OpenCode => theme.text_primary,
+        _ => return img(path).size(size).flex_shrink_0().into_any_element(),
+    };
+    svg()
+        .path(path)
+        .size(size)
+        .flex_shrink_0()
+        .text_color(rgb(tint))
+        .into_any_element()
 }
 
 /// A 22 px box holding the harness icon with a status dot at its corner.
@@ -215,6 +193,36 @@ mod tests {
         );
         assert_eq!(HarnessKind::from_id(Some("pi")).display_name(), "Pi");
         assert_eq!(HarnessKind::from_id(Some("omp")).display_name(), "OMP");
+    }
+
+    #[test]
+    fn each_named_harness_loads_its_own_logo() {
+        use crate::assets::DeskAssets;
+        use gpui::AssetSource;
+        use std::collections::HashSet;
+
+        let mut marks = HashSet::new();
+        for harness in [
+            "claude-code",
+            "codex",
+            "gemini-cli",
+            "antigravity",
+            "cursor",
+            "copilot-cli",
+            "vscode",
+            "opencode",
+            "pi",
+            "omp",
+        ] {
+            let kind = HarnessKind::from_id(Some(harness));
+            let path = kind.icon_path().expect(harness);
+            let bytes = DeskAssets.load(path).unwrap().expect(path);
+            assert!(
+                marks.insert(bytes),
+                "{harness} shares its logo with another harness"
+            );
+        }
+        assert!(HarnessKind::from_id(Some("generic")).icon_path().is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Embedded asset source: the harness icons the desk draws with `svg()`.
+//! Embedded harness logos for the Desk.
 
 use std::borrow::Cow;
 
@@ -13,8 +13,10 @@ const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../assets/icons/antigravity.svg")
 
 const OPENCODE_SVG: &[u8] = include_bytes!("../assets/icons/opencode.svg");
 const PI_SVG: &[u8] = include_bytes!("../assets/icons/pi.svg");
+const OMP_SVG: &[u8] = include_bytes!("../assets/icons/omp.svg");
+const VSCODE_SVG: &[u8] = include_bytes!("../assets/icons/vscode.svg");
 
-const ICON_PATHS: [&str; 8] = [
+const ICON_PATHS: [&str; 10] = [
     "icons/claude.svg",
     "icons/codex.svg",
     "icons/gemini.svg",
@@ -23,6 +25,8 @@ const ICON_PATHS: [&str; 8] = [
     "icons/antigravity.svg",
     "icons/opencode.svg",
     "icons/pi.svg",
+    "icons/omp.svg",
+    "icons/vscode.svg",
 ];
 
 /// Serves the SVG icons compiled into the desk binary.
@@ -39,6 +43,8 @@ impl AssetSource for DeskAssets {
             "icons/antigravity.svg" => Some(Cow::Borrowed(ANTIGRAVITY_SVG)),
             "icons/opencode.svg" => Some(Cow::Borrowed(OPENCODE_SVG)),
             "icons/pi.svg" => Some(Cow::Borrowed(PI_SVG)),
+            "icons/omp.svg" => Some(Cow::Borrowed(OMP_SVG)),
+            "icons/vscode.svg" => Some(Cow::Borrowed(VSCODE_SVG)),
             _ => None,
         })
     }
