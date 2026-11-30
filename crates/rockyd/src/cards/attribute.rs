@@ -22,7 +22,7 @@ use crate::cards::store::{Before, ObjectRead, Version};
 use crate::cards::transcript::TranscriptRead;
 use crate::cards::windows::{ToolKind, ToolWindow, Turn, TurnEnd};
 
-const WINDOW_CAP_MS: u64 = 30_000;
+use super::WINDOW_CAP_MS;
 const MAX_BASH_ATTR_MS: u64 = 120_000;
 pub(super) const QUOTE_MAX_CHARS: usize = 500;
 const PROMPT_MAX_CHARS: usize = 1_000;
@@ -268,9 +268,10 @@ struct BashInfoWin {
     orig_idx: usize,
     tool_use_id: String,
     cmd: String,
-    pre_ms: u64,
+    overlap_start_ms: u64,
+    attribution_start_ms: Option<u64>,
     end_ms: u64,
-    within_2_min: bool,
+    ended_by_cap: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -330,24 +331,23 @@ pub fn build_card(
     let cwd = input.turn.cwd.as_deref();
 
     let (edits, bashes) = collect_windows(
-        &input.turn.windows,
-        input.turn.ended_ms,
+        &input.turn,
         session_root_raw,
         session_root_abs.as_ref(),
         user_home_abs.as_ref(),
-        cwd,
         &input.results,
     );
 
+    let mut bash_links = BTreeMap::new();
     let (blocks, outside_count, saw_capture_late) = if input.recorded {
         build_recorded_blocks(
             input,
             edits,
             &bashes,
             session_root_raw,
-            &input.other_bash,
             read,
             stat,
+            &mut bash_links,
         )
     } else {
         let blocks = build_unconsented_blocks(&edits, &input.quotes);
@@ -374,6 +374,7 @@ pub fn build_card(
     let (flow, flow_more) = build_flow(
         &input.turn.windows,
         &card_blocks,
+        &bash_links,
         session_root_raw,
         session_root_abs.as_ref(),
         user_home_abs.as_ref(),
@@ -469,15 +470,13 @@ fn build_reads(
 }
 
 fn collect_windows(
-    windows: &[ToolWindow],
-    turn_ended_ms: Option<u64>,
+    turn: &Turn,
     session_root_raw: Option<&str>,
     session_root_abs: Option<&AbsPath>,
     user_home_abs: Option<&AbsPath>,
-    cwd: Option<&str>,
     results: &[CaptureResult],
 ) -> (Vec<EditInfo>, Vec<BashInfoWin>) {
-    let mut indexed: Vec<(usize, &ToolWindow)> = windows.iter().enumerate().collect();
+    let mut indexed: Vec<(usize, &ToolWindow)> = turn.windows.iter().enumerate().collect();
     indexed.sort_by_key(|(idx, w)| (w.pre_ms, *idx));
 
     let mut edits = Vec::new();
@@ -485,8 +484,9 @@ fn collect_windows(
     let root_cmp = session_root_raw.map(|r| canonical_path(r, cfg!(windows)));
 
     for (orig_idx, win) in indexed {
-        let (end_ms, ended_by_cap) =
-            compute_window_end(win, turn_ended_ms, root_cmp.as_deref(), results);
+        let (end_ms, capture_started_ms) =
+            compute_window_end(win, turn.ended_ms, root_cmp.as_deref(), results);
+        let ended_by_cap = capture_started_ms.is_none();
         match win.kind {
             ToolKind::Edit => {
                 let (resolved_abs, repo_rel, display_path) = classify_target_path(
@@ -494,7 +494,7 @@ fn collect_windows(
                     &win.tool,
                     session_root_abs,
                     user_home_abs,
-                    cwd,
+                    turn.cwd.as_deref(),
                 );
                 let repo_rel_key = repo_rel.as_deref().map(normalize_rel_key);
                 edits.push(EditInfo {
@@ -511,16 +511,27 @@ fn collect_windows(
                 });
             }
             ToolKind::Bash => {
-                let within_2_min = win
-                    .post_ms
-                    .is_some_and(|post| post.saturating_sub(win.pre_ms) <= MAX_BASH_ATTR_MS);
+                let attribution_start_ms = win.post_ms.and_then(|post| {
+                    if win.pre_observed {
+                        (post >= win.pre_ms && post - win.pre_ms <= MAX_BASH_ATTR_MS)
+                            .then_some(win.pre_ms)
+                    } else {
+                        capture_started_ms
+                    }
+                });
                 bashes.push(BashInfoWin {
                     orig_idx,
                     tool_use_id: win.tool_use_id.clone(),
                     cmd: win.command.clone().unwrap_or_default(),
-                    pre_ms: win.pre_ms,
+                    // An unobserved start may overlap earlier commands in the turn.
+                    overlap_start_ms: if win.pre_observed {
+                        win.pre_ms
+                    } else {
+                        turn.started_ms
+                    },
+                    attribution_start_ms,
                     end_ms,
-                    within_2_min,
+                    ended_by_cap,
                 });
             }
             ToolKind::Other => {}
@@ -574,16 +585,16 @@ pub(crate) fn collect_edit_windows_for_turn(
     out
 }
 
-fn compute_window_end(
+pub(super) fn compute_window_end(
     win: &ToolWindow,
     turn_ended_ms: Option<u64>,
     root_cmp: Option<&str>,
     results: &[CaptureResult],
-) -> (u64, bool) {
+) -> (u64, Option<u64>) {
     let anchor = win.post_ms.or(turn_ended_ms).unwrap_or(win.pre_ms);
     let cap = anchor.saturating_add(WINDOW_CAP_MS);
     let Some(expected_root) = root_cmp else {
-        return (cap, true);
+        return (cap, None);
     };
 
     let matching = results
@@ -591,13 +602,14 @@ fn compute_window_end(
         .filter(|r| {
             r.started_ms != 0
                 && r.started_ms >= anchor
+                && r.at_ms >= r.started_ms
                 && canonical_path(&r.root, cfg!(windows)) == expected_root
         })
         .min_by_key(|r| (r.started_ms, r.at_ms));
 
     match matching {
-        Some(res) if res.at_ms <= cap => (res.at_ms.max(win.pre_ms), false),
-        _ => (cap, true),
+        Some(res) if res.at_ms <= cap => (res.at_ms.max(win.pre_ms), Some(res.started_ms)),
+        _ => (cap, None),
     }
 }
 
@@ -633,13 +645,12 @@ fn build_recorded_blocks(
     mut edits: Vec<EditInfo>,
     bashes: &[BashInfoWin],
     session_root_raw: Option<&str>,
-    other_bash: &[ToolWindow],
     read: &dyn Fn(&str) -> ObjectRead,
     stat: &dyn Fn(&str) -> Option<u64>,
+    bash_links: &mut BTreeMap<usize, Vec<u32>>,
 ) -> (Vec<Block>, u64, bool) {
     let mut candidates: Vec<CandidateBlock> = Vec::new();
     let mut outside_count = 0u64;
-    let mut bash_groups: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
     let root_cmp = session_root_raw.map(|r| canonical_path(r, cfg!(windows)));
 
     if session_root_raw.is_some() && !input.store_error {
@@ -648,6 +659,9 @@ fn build_recorded_blocks(
 
         for v_idx in version_order {
             let ver = &input.versions[v_idx];
+            if ver.baseline && !ver.created && ver.prev.is_none() {
+                continue;
+            }
             let v_rel_key = normalize_rel_key(&ver.file_rel);
 
             let mut matched_edit_indices = Vec::new();
@@ -712,45 +726,40 @@ fn build_recorded_blocks(
                 continue;
             }
 
-            let overlapping_bashes: Vec<usize> = bashes
+            let mut overlapping_bashes = bashes
                 .iter()
-                .enumerate()
-                .filter(|(_, bw)| ver.ts >= bw.pre_ms && ver.ts <= bw.end_ms)
-                .map(|(i, _)| i)
-                .collect();
-
-            if overlapping_bashes.len() == 1 {
-                let bw_idx = overlapping_bashes[0];
-                let bw = &bashes[bw_idx];
-                if bw.within_2_min {
-                    let other_overlap = other_bash
-                        .iter()
-                        .filter(|ow| {
-                            let ow_end = if ow.post_ms.is_none() {
-                                input.versions_through_ms
-                            } else {
-                                compute_window_end(ow, None, root_cmp.as_deref(), &input.results).0
-                            };
-                            ow.kind == ToolKind::Bash
-                                && ow.agent != input.turn.agent
-                                && ver.ts >= ow.pre_ms
-                                && ver.ts <= ow_end
-                        })
-                        .count() as u32;
-                    let total_candidates = 1u32.saturating_add(other_overlap);
-                    bash_groups
-                        .entry(bw_idx)
-                        .or_default()
-                        .push((v_idx, total_candidates));
-                    continue;
+                .filter(|bw| ver.ts >= bw.overlap_start_ms && ver.ts <= bw.end_ms);
+            if let Some(bw) = overlapping_bashes.next()
+                && overlapping_bashes.next().is_none()
+                && bw.attribution_start_ms.is_some_and(|start| ver.ts >= start)
+            {
+                let other_overlap = input
+                    .other_bash
+                    .iter()
+                    .filter(|ow| {
+                        let ow_end = if ow.post_ms.is_none() {
+                            input.versions_through_ms
+                        } else {
+                            compute_window_end(ow, None, root_cmp.as_deref(), &input.results).0
+                        };
+                        ow.kind == ToolKind::Bash && ver.ts >= ow.pre_ms && ver.ts <= ow_end
+                    })
+                    .count() as u32;
+                let total_candidates = 1u32.saturating_add(other_overlap);
+                if let Some(block) = build_bash_block(input, bw, ver, total_candidates, read) {
+                    candidates.push(CandidateBlock {
+                        sort_key: (ver.ts, bw.orig_idx, v_idx, 0),
+                        block,
+                    });
                 }
+                continue;
             }
 
             outside_count = outside_count.saturating_add(1);
         }
     }
 
-    let mut saw_capture_late = false;
+    let mut saw_capture_late = bashes.iter().any(|bw| bw.ended_by_cap);
     for ew in &edits {
         if ew.matched_version {
             continue;
@@ -790,74 +799,63 @@ fn build_recorded_blocks(
         }
     }
 
-    for (bw_idx, items) in bash_groups {
-        if let Some(block) = build_bash_group_block(input, &bashes[bw_idx], &items, read) {
-            let earliest_ts = items
-                .iter()
-                .map(|(v_idx, _)| input.versions[*v_idx].ts)
-                .min()
-                .unwrap_or(bashes[bw_idx].pre_ms);
-            candidates.push(CandidateBlock {
-                sort_key: (earliest_ts, bashes[bw_idx].orig_idx, usize::MAX, 0),
-                block,
-            });
+    candidates.sort_by_key(|c| c.sort_key);
+    for (idx, c) in candidates.iter().take(MAX_BLOCKS).enumerate() {
+        if c.block
+            .bash
+            .as_ref()
+            .is_some_and(|bash| bash.candidates == 1)
+        {
+            bash_links
+                .entry(c.sort_key.1)
+                .or_default()
+                .push((idx + 1) as u32);
         }
     }
-
-    candidates.sort_by_key(|c| c.sort_key);
     let blocks = candidates.into_iter().map(|c| c.block).collect();
     (blocks, outside_count, saw_capture_late)
 }
 
-fn build_bash_group_block(
+fn build_bash_block(
     input: &BuildInput,
     bw: &BashInfoWin,
-    items: &[(usize, u32)],
+    ver: &Version,
+    candidates: u32,
     read: &dyn Fn(&str) -> ObjectRead,
 ) -> Option<Block> {
-    let mut max_candidates = 1u32;
-    let mut version_results: Vec<(String, VersionAnalysis)> = Vec::with_capacity(items.len());
-    for &(v_idx, cand) in items {
-        max_candidates = max_candidates.max(cand);
-        let ver = &input.versions[v_idx];
-        let analysis = analyze_version_pair(
-            &ver.file_rel,
-            ver.before(),
-            ver.deleted,
-            ver.sha.as_deref(),
-            read,
-        );
-        if !analysis.changes.is_empty() {
-            version_results.push((ver.file_rel.clone(), analysis));
-        }
-    }
-
-    if version_results.is_empty() {
+    let analysis = analyze_version_pair(
+        &ver.file_rel,
+        ver.before(),
+        ver.deleted,
+        ver.sha.as_deref(),
+        read,
+    );
+    if analysis.changes.is_empty() {
         return None;
     }
 
-    let tool_use_ids = if max_candidates == 1 {
+    let has_tool_id = candidates == 1 && !bw.tool_use_id.is_empty();
+    let tool_use_ids = if has_tool_id {
         vec![bw.tool_use_id.clone()]
     } else {
         Vec::new()
     };
-    let quote = if max_candidates == 1 {
+    let quote = if has_tool_id {
         lookup_quote(&input.quotes, Some(&bw.tool_use_id))
     } else {
         None
     };
     let bash = Some(BashInfo {
         cmd: bw.cmd.clone(),
-        candidates: max_candidates,
+        candidates,
     });
 
-    if version_results.len() == 1 && version_results[0].1.changes.len() == 1 {
-        let (path, analysis) = version_results.into_iter().next()?;
+    if analysis.changes.len() == 1 {
         let change = &analysis.changes[0];
         let span = analysis.spans[0];
         return Some(Block {
             seq: 0,
-            path,
+            path: ver.file_rel.clone(),
             symbol: change.symbol.as_ref().map(convert_symbol),
             labels: change.labels.iter().map(convert_label).collect(),
             importance: convert_importance(change.importance),
@@ -874,42 +872,27 @@ fn build_bash_group_block(
         });
     }
 
-    let primary_path = version_results[0].0.clone();
-    let single_version = version_results.len() == 1;
-    let before_sha = if single_version {
-        version_results[0].1.before_sha.clone()
-    } else {
-        None
-    };
-    let after_sha = if single_version {
-        version_results[0].1.after_sha.clone()
-    } else {
-        None
-    };
-
     let mut max_importance = Importance::None;
     let mut ranked_labels: Vec<(rocky_facts::Importance, FactLabel)> = Vec::new();
     let mut total_added = Some(0u32);
     let mut total_removed = Some(0u32);
 
-    for (_, analysis) in &version_results {
-        for (change, span) in analysis.changes.iter().zip(&analysis.spans) {
-            let imp = convert_importance(change.importance);
-            if imp > max_importance {
-                max_importance = imp;
-            }
-            let exported = change.symbol.as_ref().is_some_and(|s| s.exported);
-            for label in &change.labels {
-                ranked_labels.push((label.importance(exported), label.clone()));
-            }
-            match (total_added, span.added) {
-                (Some(acc), Some(v)) => total_added = Some(acc.saturating_add(v)),
-                _ => total_added = None,
-            }
-            match (total_removed, span.removed) {
-                (Some(acc), Some(v)) => total_removed = Some(acc.saturating_add(v)),
-                _ => total_removed = None,
-            }
+    for (change, span) in analysis.changes.iter().zip(&analysis.spans) {
+        let imp = convert_importance(change.importance);
+        if imp > max_importance {
+            max_importance = imp;
+        }
+        let exported = change.symbol.as_ref().is_some_and(|s| s.exported);
+        for label in &change.labels {
+            ranked_labels.push((label.importance(exported), label.clone()));
+        }
+        match (total_added, span.added) {
+            (Some(acc), Some(v)) => total_added = Some(acc.saturating_add(v)),
+            _ => total_added = None,
+        }
+        match (total_removed, span.removed) {
+            (Some(acc), Some(v)) => total_removed = Some(acc.saturating_add(v)),
+            _ => total_removed = None,
         }
     }
 
@@ -927,15 +910,15 @@ fn build_bash_group_block(
 
     Some(Block {
         seq: 0,
-        path: primary_path,
+        path: ver.file_rel.clone(),
         symbol: None,
         labels,
         importance: max_importance,
         via: BlockVia::Bash,
         tool_use_ids,
         bash,
-        before: before_sha,
-        after: after_sha,
+        before: analysis.before_sha,
+        after: analysis.after_sha,
         recorded: true,
         line: None,
         added: total_added,
@@ -1060,6 +1043,7 @@ fn to_fact_side(side: SideData<'_>) -> Side<'_> {
 fn build_flow(
     windows: &[ToolWindow],
     blocks: &[Block],
+    bash_links: &BTreeMap<usize, Vec<u32>>,
     root: Option<&str>,
     session_root_abs: Option<&AbsPath>,
     user_home_abs: Option<&AbsPath>,
@@ -1077,10 +1061,11 @@ fn build_flow(
     let flow = indexed
         .into_iter()
         .take(MAX_FLOW_STEPS)
-        .map(|(_, win)| {
+        .map(|(idx, win)| {
             flow_step_from_window(
                 win,
                 blocks,
+                bash_links.get(&idx).cloned().unwrap_or_default(),
                 root_canon.as_deref(),
                 session_root_abs,
                 user_home_abs,
@@ -1094,6 +1079,7 @@ fn build_flow(
 fn flow_step_from_window(
     win: &ToolWindow,
     blocks: &[Block],
+    bash_seqs: Vec<u32>,
     root_canon: Option<&str>,
     session_root_abs: Option<&AbsPath>,
     user_home_abs: Option<&AbsPath>,
@@ -1104,7 +1090,7 @@ fn flow_step_from_window(
         ToolKind::Bash => (
             FlowKind::Cmd,
             win.command.clone().unwrap_or_default(),
-            Vec::new(),
+            bash_seqs,
             if ok { None } else { win.exit_code },
             if ok { None } else { win.error_head.clone() },
             win.description.clone(),
@@ -1125,7 +1111,7 @@ fn flow_step_from_window(
         seqs,
         exit_code,
         error,
-        start_ms: Some(win.pre_ms),
+        start_ms: (win.kind != ToolKind::Bash || win.pre_observed).then_some(win.pre_ms),
         end_ms: win.post_ms,
         cwd: win
             .cwd
@@ -1499,6 +1485,7 @@ mod tests {
             cwd: None,
             description: None,
             pre_ms,
+            pre_observed: true,
             post_ms,
             ok,
             exit_code: None,
@@ -1524,6 +1511,7 @@ mod tests {
             cwd: None,
             description: None,
             pre_ms,
+            pre_observed: true,
             post_ms,
             ok,
             exit_code: None,
@@ -1668,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn via_bash_single_candidate_grouped() {
+    fn via_bash_single_candidate_keeps_both_files() {
         let mut input = base_input(base_turn(vec![bash_win(
             "bash-1",
             main_agent("sess-1"),
@@ -1705,25 +1693,30 @@ mod tests {
         };
 
         let card = build_card(&input, &read, &no_stat);
-        assert_eq!(card.blocks.len(), 1);
+        assert_eq!(card.blocks.len(), 2);
         assert_eq!(card.outside_count, 0);
-        let blk = &card.blocks[0];
-        assert_eq!(blk.via, BlockVia::Bash);
-        assert_eq!(
-            blk.bash,
-            Some(rocky_proto::cards::BashInfo {
-                cmd: "npm run gen".to_string(),
-                candidates: 1,
-            })
-        );
-        assert_eq!(blk.tool_use_ids, vec!["bash-1".to_string()]);
-        assert_eq!(
-            blk.quote.as_ref().map(|q| q.text.as_str()),
-            Some("Generating client files now.")
-        );
-        assert_eq!(blk.line, None);
-        assert_eq!(blk.added, Some(2));
-        assert_eq!(blk.removed, Some(1));
+        for (blk, (path, before, after)) in card.blocks.iter().zip([
+            ("src/gen/a.ts", Some("sha-a1"), "sha-a2"),
+            ("src/gen/b.ts", None, "sha-b2"),
+        ]) {
+            assert_eq!(blk.via, BlockVia::Bash);
+            assert_eq!(blk.path, path);
+            assert_eq!(blk.before.as_deref(), before);
+            assert_eq!(blk.after.as_deref(), Some(after));
+            assert_eq!(
+                blk.bash,
+                Some(rocky_proto::cards::BashInfo {
+                    cmd: "npm run gen".to_string(),
+                    candidates: 1,
+                })
+            );
+            assert_eq!(blk.tool_use_ids, ["bash-1"]);
+            assert_eq!(
+                blk.quote.as_ref().map(|q| q.text.as_str()),
+                Some("Generating client files now.")
+            );
+        }
+        assert_eq!(card.flow[0].seqs, [1, 2]);
     }
 
     #[test]
@@ -1804,6 +1797,60 @@ mod tests {
         );
         assert!(blk.tool_use_ids.is_empty());
         assert!(blk.quote.is_none());
+        assert!(card.flow[0].seqs.is_empty());
+    }
+
+    #[test]
+    fn post_only_bash_links_after_capture_without_claiming_an_earlier_version() {
+        let mut cmd = bash_win(
+            "",
+            main_agent("sess-1"),
+            "node edit.js",
+            3_000,
+            Some(3_000),
+            Some(true),
+        );
+        cmd.pre_observed = false;
+        let mut input = base_input(base_turn(vec![cmd]));
+        let mut baseline = ver("src/baseline.ts", 3_200, None, Some("before"));
+        baseline.baseline = true;
+        input.versions = vec![
+            ver("src/earlier.ts", 2_000, Some("before"), Some("after")),
+            ver("src/in-flight.ts", 3_050, Some("before"), Some("after")),
+            baseline,
+            ver("src/later.ts", 3_500, Some("before"), Some("after")),
+        ];
+        input.results = vec![CaptureResult {
+            root: test_root().into(),
+            started_ms: 3_100,
+            at_ms: 4_000,
+            coverage: "complete".into(),
+        }];
+        let read = |sha: &str| match sha {
+            "before" => ObjectRead::Text("export const value = 1;\n".into()),
+            "after" => ObjectRead::Text("export const value = 2;\n".into()),
+            _ => ObjectRead::Missing,
+        };
+        let card = build_card(&input, &read, &no_stat);
+        assert_eq!(card.outside_count, 2);
+        assert_eq!(card.blocks.len(), 1);
+        assert_eq!(card.blocks[0].path, "src/later.ts");
+        assert!(card.blocks[0].tool_use_ids.is_empty());
+        assert_eq!(card.flow[0].seqs, [card.blocks[0].seq]);
+        assert_eq!(card.flow[0].start_ms, None);
+
+        input.turn.windows.push(bash_win(
+            "other",
+            main_agent("sess-1"),
+            "node edit.js",
+            3_400,
+            Some(3_700),
+            Some(true),
+        ));
+        let card = build_card(&input, &read, &no_stat);
+        assert_eq!(card.outside_count, 3);
+        assert!(card.blocks.is_empty());
+        assert!(card.flow.iter().all(|step| step.seqs.is_empty()));
     }
 
     #[test]
@@ -2217,6 +2264,7 @@ mod tests {
             cwd: None,
             description: None,
             pre_ms,
+            pre_observed: true,
             post_ms: Some(pre_ms + 10),
             ok,
             exit_code: None,
@@ -2264,6 +2312,7 @@ mod tests {
     #[test]
     fn flow_order_and_durations() {
         let other_win = ToolWindow {
+            pre_observed: true,
             tool_use_id: "read-1".to_string(),
             agent: main_agent("sess-1"),
             kind: ToolKind::Other,
@@ -2577,7 +2626,7 @@ mod tests {
         let root_cmp = canonical_path(test_root(), cfg!(windows));
         assert_eq!(
             compute_window_end(&win, Some(20_000), Some(&root_cmp), &results),
-            (32_500, false)
+            (32_500, Some(2_500))
         );
         let mut cap_input = base_input(base_turn(vec![win]));
         cap_input.results = results;
@@ -2658,7 +2707,7 @@ mod tests {
     }
 
     #[test]
-    fn bash_group_excludes_interleaved_direct_edit() {
+    fn bash_diffs_exclude_interleaved_direct_edit() {
         let mut input = base_input(base_turn(vec![
             bash_win(
                 "bash-1",
@@ -2720,25 +2769,22 @@ mod tests {
         };
 
         let card = build_card(&input, &read, &no_stat);
-        assert_eq!(card.blocks.len(), 2);
+        assert_eq!(card.blocks.len(), 3);
 
-        let bash_blk = card
-            .blocks
-            .iter()
-            .find(|b| b.via == BlockVia::Bash)
-            .expect("bash block");
-        assert!(!bash_blk.labels.contains(&Label::SymbolRemoved {}));
-        assert!(bash_blk.labels.contains(&Label::SymbolAdded {}));
-        assert!(bash_blk.labels.contains(&Label::ReturnChanged {}));
-        assert_eq!(bash_blk.importance, Importance::Medium);
-        assert!(bash_blk.before.is_none());
-        assert!(bash_blk.after.is_none());
+        let [first, direct_blk, last] = card.blocks.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(first.via, BlockVia::Bash);
+        assert_eq!(last.via, BlockVia::Bash);
+        assert!(first.labels.contains(&Label::ReturnChanged {}));
+        assert!(last.labels.contains(&Label::SymbolAdded {}));
+        assert_eq!(first.before.as_deref(), Some("sha-a"));
+        assert_eq!(first.after.as_deref(), Some("sha-b"));
+        assert_eq!(last.before.as_deref(), Some("sha-c"));
+        assert_eq!(last.after.as_deref(), Some("sha-d"));
+        assert_eq!(card.flow[0].seqs, [first.seq, last.seq]);
 
-        let direct_blk = card
-            .blocks
-            .iter()
-            .find(|b| b.via == BlockVia::Edit)
-            .expect("direct edit block");
+        assert_eq!(direct_blk.via, BlockVia::Edit);
         assert_eq!(direct_blk.tool_use_ids, vec!["edit-1".to_string()]);
         assert_eq!(direct_blk.labels, vec![Label::SymbolRemoved {}]);
         assert_eq!(
@@ -2750,7 +2796,7 @@ mod tests {
     }
 
     #[test]
-    fn bash_group_preserves_reverted_changes() {
+    fn bash_diffs_preserve_reverted_changes() {
         let mut input = base_input(base_turn(vec![bash_win(
             "bash-1",
             main_agent("sess-1"),
@@ -2781,20 +2827,18 @@ mod tests {
         };
 
         let card = build_card(&input, &read, &no_stat);
-        assert_eq!(card.blocks.len(), 1);
-        let blk = &card.blocks[0];
-        assert_eq!(blk.via, BlockVia::Bash);
-        assert_eq!(
-            blk.bash,
-            Some(rocky_proto::cards::BashInfo {
-                cmd: "scripts/toggle.sh".to_string(),
-                candidates: 1,
-            })
-        );
-        assert!(blk.labels.contains(&Label::SymbolAdded {}));
-        assert!(blk.labels.contains(&Label::SymbolRemoved {}));
-        assert!(blk.before.is_none());
-        assert!(blk.after.is_none());
+        let [added, reverted] = card.blocks.as_slice() else {
+            panic!("expected both diffs for the same file")
+        };
+        assert_eq!(added.via, BlockVia::Bash);
+        assert_eq!(reverted.via, BlockVia::Bash);
+        assert!(added.labels.contains(&Label::SymbolAdded {}));
+        assert!(reverted.labels.contains(&Label::SymbolRemoved {}));
+        assert_eq!(added.before.as_deref(), Some("sha-a"));
+        assert_eq!(added.after.as_deref(), Some("sha-b"));
+        assert_eq!(reverted.before, added.after);
+        assert_eq!(reverted.after, added.before);
+        assert_eq!(card.flow[0].seqs, [added.seq, reverted.seq]);
     }
 
     #[test]

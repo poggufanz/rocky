@@ -44,6 +44,7 @@ pub struct ToolWindow {
     pub cwd: Option<String>,
     pub description: Option<String>,
     pub pre_ms: u64,
+    pub pre_observed: bool,
     pub post_ms: Option<u64>,
     pub ok: Option<bool>,
     pub exit_code: Option<i32>,
@@ -62,6 +63,7 @@ impl ToolWindow {
             cwd: ev.cwd.clone(),
             description: ev.description.clone(),
             pre_ms: recv_ms,
+            pre_observed: ev.hook_event_name == "PreToolUse",
             post_ms: None,
             ok: None,
             exit_code: None,
@@ -102,6 +104,12 @@ pub struct Turn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackerSignal {
     EditDone {
+        agent: AgentKey,
+        started_ms: u64,
+        root: String,
+        post_ms: u64,
+    },
+    CommandDone {
         agent: AgentKey,
         started_ms: u64,
         root: String,
@@ -472,6 +480,31 @@ impl Tracker {
                     return signals;
                 };
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
+                    if is_command_tool(&tool)
+                        && let Some(id) = ev.tool_use_id.as_deref().filter(|id| !id.is_empty())
+                        && let Some(window) = turn.windows.iter_mut().find(|window| {
+                            window.kind == ToolKind::Bash
+                                && !window.pre_observed
+                                && window.tool_use_id == id
+                        })
+                    {
+                        if window.post_ms.is_some_and(|post| recv_ms <= post) {
+                            window.pre_ms = recv_ms;
+                            window.pre_observed = true;
+                            window.cwd = ev.cwd.clone().or(window.cwd.take());
+                            window.command = ev.command.clone().or(window.command.take());
+                            window.description =
+                                ev.description.clone().or(window.description.take());
+                            fill_metadata(turn, ev, repo);
+                            if is_late {
+                                signals.push(TrackerSignal::Late {
+                                    agent: key,
+                                    started_ms: turn.started_ms,
+                                });
+                            }
+                        }
+                        return signals;
+                    }
                     let mut window = ToolWindow::observed(ev, &key, tool, recv_ms);
                     resolve_patch_target(&mut window, None, turn.cwd.as_deref());
                     fill_metadata(turn, ev, repo);
@@ -497,18 +530,22 @@ impl Tracker {
             "PostToolUse" | "PostToolUseFailure" => {
                 let ok = ev.hook_event_name == "PostToolUse"
                     && ev.exit_code.is_none_or(|code| code == 0);
-                let Some(tool_use_id) = ev.tool_use_id.as_deref().filter(|id| !id.is_empty())
-                else {
-                    return signals;
-                };
-                let lookup_key = (key.clone(), tool_use_id.to_owned());
-                if self.completed_patches.contains_key(&lookup_key)
-                    || self.expired_patches.contains(&lookup_key)
-                {
+                let lookup_key = ev
+                    .tool_use_id
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| (key.clone(), id.clone()));
+                if lookup_key.as_ref().is_some_and(|lookup| {
+                    self.completed_patches.contains_key(lookup)
+                        || self.expired_patches.contains(lookup)
+                }) {
                     return signals;
                 }
-                let (wref, standalone) = match self.open_windows.get_mut(&lookup_key) {
-                    Some(refs) => {
+                let open = lookup_key.as_ref().and_then(|lookup| {
+                    self.open_windows.get_mut(lookup).map(|refs| (lookup, refs))
+                });
+                let (wref, standalone) = match open {
+                    Some((lookup, refs)) => {
                         let Some(pos) = refs.iter().rposition(|wref| {
                             self.turns.get(&wref.turn_id).is_some_and(|turn| {
                                 (turn.status == TurnEnd::Open
@@ -522,13 +559,18 @@ impl Tracker {
                         };
                         let wref = refs.remove(pos);
                         if refs.is_empty() {
-                            self.open_windows.remove(&lookup_key);
+                            self.open_windows.remove(lookup);
                         }
                         (wref, false)
                     }
-                    None if ev.hook_event_name == "PostToolUse"
-                        && ev.tool_name.as_deref() == Some("apply_patch") =>
-                    {
+                    None => {
+                        let Some(tool) = ev.tool_name.as_deref().filter(|tool| {
+                            ev.hook_event_name == "PostToolUse"
+                                && (is_command_tool(tool)
+                                    || (*tool == "apply_patch" && lookup_key.is_some()))
+                        }) else {
+                            return signals;
+                        };
                         let Some((turn_id, _)) = self.turn_for_event(&key, recv_ms, ev, true)
                         else {
                             return signals;
@@ -536,14 +578,38 @@ impl Tracker {
                         let Some(turn) = self.turns.get_mut(&turn_id) else {
                             return signals;
                         };
-                        // The completion is the only observed time for this edit.
-                        let window_idx = turn.windows.len();
-                        turn.windows.push(ToolWindow::observed(
-                            ev,
-                            &key,
-                            "apply_patch".into(),
-                            recv_ms,
-                        ));
+                        if let Some((_, id)) = &lookup_key
+                            && turn.windows.iter().any(|w| w.tool_use_id == *id)
+                        {
+                            return signals;
+                        }
+                        let matched = if lookup_key.is_none() {
+                            let mut pending = turn.windows.iter().enumerate().filter(|(_, w)| {
+                                w.tool == tool && w.post_ms.is_none() && w.pre_ms <= recv_ms
+                            });
+                            match pending.next() {
+                                Some((idx, w))
+                                    if w.tool_use_id.is_empty() && pending.next().is_none() =>
+                                {
+                                    Some(idx)
+                                }
+                                Some(_) => {
+                                    // Native shell notifications can precede an ID-bearing completion.
+                                    fill_metadata(turn, ev, repo);
+                                    signals.extend(command_done_signal(turn, recv_ms));
+                                    return signals;
+                                }
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let window_idx = matched.unwrap_or_else(|| {
+                            let idx = turn.windows.len();
+                            turn.windows
+                                .push(ToolWindow::observed(ev, &key, tool.into(), recv_ms));
+                            idx
+                        });
                         (
                             WindowRef {
                                 turn_id,
@@ -552,22 +618,23 @@ impl Tracker {
                             true,
                         )
                     }
-                    None => return signals,
                 };
                 let Some(turn) = self.turns.get_mut(&wref.turn_id) else {
                     return signals;
                 };
                 let is_late = turn.status != TurnEnd::Open;
                 let started_ms = turn.started_ms;
-                let edit_signal = close_window_at(turn, wref.window_idx, recv_ms, ok, ev, repo);
-                if turn.windows[wref.window_idx].tool == "apply_patch" {
+                let flush = close_window_at(turn, wref.window_idx, recv_ms, ok, ev, repo);
+                if turn.windows[wref.window_idx].tool == "apply_patch"
+                    && let Some(lookup_key) = lookup_key
+                {
                     self.completed_patches.insert(
                         lookup_key,
                         CompletedPatch {
                             window: wref,
                             standalone: standalone.then(|| StandalonePatch {
                                 post_target: ev.target_path.clone(),
-                                flushed: edit_signal.is_some(),
+                                flushed: flush.is_some(),
                             }),
                         },
                     );
@@ -578,7 +645,7 @@ impl Tracker {
                         started_ms,
                     });
                 }
-                if let Some(sig) = edit_signal {
+                if let Some(sig) = flush {
                     signals.push(sig);
                 }
             }
@@ -885,6 +952,7 @@ fn reconcile_patch_pre(
 ) -> Option<TrackerSignal> {
     let window = &mut turn.windows[window_idx];
     window.pre_ms = window.pre_ms.min(recv_ms);
+    window.pre_observed = true;
     let post_target = standalone.post_target.as_deref();
     let post_cwd = window.cwd.as_deref();
     let pre_cwd = ev.cwd.as_deref();
@@ -920,7 +988,7 @@ fn reconcile_patch_pre(
     }
 }
 
-/// Closes the window at `window_idx` and returns `Some(EditDone)` when it is an in-repo edit.
+/// Closes the window at `window_idx` and requests capture for a command or in-repo edit.
 fn close_window_at(
     turn: &mut Turn,
     window_idx: usize,
@@ -951,7 +1019,26 @@ fn close_window_at(
         }
     }
     fill_metadata(turn, ev, repo);
-    edit_done_signal(turn, &turn.windows[window_idx])
+    let window = &turn.windows[window_idx];
+    if window.kind == ToolKind::Bash {
+        return command_done_signal(turn, recv_ms);
+    }
+    edit_done_signal(turn, window)
+}
+
+fn command_done_signal(turn: &Turn, post_ms: u64) -> Option<TrackerSignal> {
+    let root = turn
+        .repo
+        .root
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())?;
+    Some(TrackerSignal::CommandDone {
+        agent: turn.agent.clone(),
+        started_ms: turn.started_ms,
+        root: root.to_owned(),
+        post_ms,
+    })
 }
 
 fn edit_done_signal(turn: &Turn, window: &ToolWindow) -> Option<TrackerSignal> {
@@ -1084,6 +1171,58 @@ mod tests {
         e.target_path = target.map(str::to_string);
         e.command = command.map(str::to_string);
         e
+    }
+
+    #[test]
+    fn standalone_command_completion_flushes_before_turn_closed() {
+        let mut tracker = Tracker::new();
+        let repo = repo(Some("C:/repo"));
+        let agent = key("s", "");
+        tracker.on_event(&ev("UserPromptSubmit", "s", None), 100, &repo);
+        let post = tool_ev(
+            "PostToolUse",
+            "s",
+            None,
+            "Bash",
+            "cmd",
+            None,
+            Some("sed -i s/a/b/ file.ts"),
+        );
+
+        let signals = tracker.on_event(&post, 200, &repo);
+        assert_eq!(
+            signals,
+            [TrackerSignal::CommandDone {
+                agent: agent.clone(),
+                started_ms: 100,
+                root: "C:/repo".into(),
+                post_ms: 200,
+            }]
+        );
+        let windows = &tracker.open_turn(&agent).unwrap().windows;
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].kind, ToolKind::Bash);
+        assert!(!windows[0].pre_observed);
+        assert_eq!(windows[0].pre_ms, 200);
+        assert_eq!(windows[0].post_ms, Some(200));
+        assert!(tracker.on_event(&post, 201, &repo).is_empty());
+
+        assert_eq!(
+            tracker.on_event(&ev("Stop", "s", None), 300, &repo),
+            vec![TrackerSignal::TurnClosed(agent.clone())]
+        );
+        let pre = tool_ev("PreToolUse", "s", None, "Bash", "cmd", None, None);
+        assert_eq!(
+            tracker.on_event(&pre, 150, &repo),
+            [TrackerSignal::Late {
+                agent: agent.clone(),
+                started_ms: 100
+            }]
+        );
+        let windows = &tracker.closed_turn(&agent).unwrap().windows;
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].pre_observed);
+        assert_eq!((windows[0].pre_ms, windows[0].post_ms), (150, Some(200)));
     }
 
     #[test]
@@ -1752,14 +1891,18 @@ mod tests {
                 )
                 .is_empty()
         );
-        assert!(
-            tracker
-                .on_event(
-                    &tool_ev("PostToolUse", "S1", None, "Bash", "t3", None, None),
-                    1_500,
-                    &r
-                )
-                .is_empty()
+        assert_eq!(
+            tracker.on_event(
+                &tool_ev("PostToolUse", "S1", None, "Bash", "t3", None, None),
+                1_500,
+                &r,
+            ),
+            [TrackerSignal::CommandDone {
+                agent: key("S1", ""),
+                started_ms: 1_000,
+                root: "C:/repo".into(),
+                post_ms: 1_500,
+            }]
         );
         let edit_sigs = tracker.on_event(
             &tool_ev(
@@ -1869,7 +2012,15 @@ mod tests {
             1_200,
             &r,
         );
-        assert!(sigs.is_empty());
+        assert_eq!(
+            sigs,
+            [TrackerSignal::CommandDone {
+                agent: key("S1", ""),
+                started_ms: 1_000,
+                root: "C:/repo".into(),
+                post_ms: 1_200,
+            }]
+        );
 
         tracker.on_event(
             &tool_ev(
@@ -2475,10 +2626,18 @@ mod tests {
                 5_300,
                 &r
             ),
-            vec![TrackerSignal::Late {
-                agent: key("S1", ""),
-                started_ms: 1_000,
-            }]
+            vec![
+                TrackerSignal::Late {
+                    agent: key("S1", ""),
+                    started_ms: 1_000,
+                },
+                TrackerSignal::CommandDone {
+                    agent: key("S1", ""),
+                    started_ms: 1_000,
+                    root: "C:/repo".into(),
+                    post_ms: 5_300,
+                },
+            ]
         );
         assert_eq!(
             tracker.on_event(

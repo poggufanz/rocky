@@ -27,7 +27,8 @@ use sha2::{Digest, Sha256};
 
 use crate::capture::CaptureResult;
 use crate::cards::attribute::{
-    BuildInput, QUOTE_MAX_CHARS, build_card, collect_edit_windows_for_turn, select_prompt,
+    BuildInput, QUOTE_MAX_CHARS, build_card, collect_edit_windows_for_turn, compute_window_end,
+    select_prompt,
 };
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
@@ -580,8 +581,6 @@ impl Engine {
                 self.tracker.on_prompt(prompt);
             }
 
-            let is_post_tool =
-                ev.hook_event_name == "PostToolUse" || ev.hook_event_name == "PostToolUseFailure";
             let mut awaited_turns: HashSet<TurnId> = HashSet::new();
             let mut closed_turns: Vec<TurnId> = Vec::new();
             let mut late_turns: Vec<TurnId> = Vec::new();
@@ -589,6 +588,12 @@ impl Engine {
             for sig in signals {
                 match sig {
                     TrackerSignal::EditDone {
+                        agent,
+                        started_ms,
+                        root,
+                        post_ms,
+                    }
+                    | TrackerSignal::CommandDone {
                         agent,
                         started_ms,
                         root,
@@ -606,16 +611,16 @@ impl Engine {
                     TrackerSignal::TurnClosed(closed_key) => {
                         if let Some(turn) = self.tracker.closed_turn(&closed_key).cloned() {
                             let tid = (closed_key, turn.started_ms);
-                            self.record_completed_bashes_for_turn(&tid, &turn);
+                            if let Some(req) = self.uncovered_command_flush(&tid, &turn) {
+                                self.record_awaited_root(&tid, &req.root, req.post_ms);
+                                flushes.push(req);
+                            }
                             closed_turns.push(tid.clone());
                             touched_turns.insert(tid);
                         }
                     }
                     TrackerSignal::Late { agent, started_ms } => {
                         let tid = (agent, started_ms);
-                        if is_post_tool && self.record_completed_bash_at(&tid, *recv_ms) {
-                            awaited_turns.insert(tid.clone());
-                        }
                         late_turns.push(tid.clone());
                         touched_turns.insert(tid);
                     }
@@ -623,11 +628,7 @@ impl Engine {
             }
 
             if let Some(open_turn) = self.tracker.open_turn(&key) {
-                let tid = (key.clone(), open_turn.started_ms);
-                if is_post_tool {
-                    self.record_completed_bash_at(&tid, *recv_ms);
-                }
-                touched_turns.insert(tid);
+                touched_turns.insert((key, open_turn.started_ms));
             }
 
             for tid in closed_turns {
@@ -682,7 +683,7 @@ impl Engine {
         }
         for res in results {
             let canon = canonical_path(&res.root, cfg!(windows));
-            if res.started_ms > 0 {
+            if res.started_ms > 0 && res.at_ms >= res.started_ms {
                 self.latest_valid_capture
                     .entry(canon.clone())
                     .and_modify(|prev| *prev = (*prev).max(res.started_ms))
@@ -850,49 +851,31 @@ impl Engine {
             .or_insert(post_ms);
     }
 
-    fn record_completed_bashes_for_turn(&mut self, tid: &TurnId, turn: &Turn) {
-        let Some(root) = turn
+    fn uncovered_command_flush(&self, tid: &TurnId, turn: &Turn) -> Option<FlushRequest> {
+        let ended_ms = turn.ended_ms?;
+        let root = turn
             .repo
             .root
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return;
-        };
-        for win in &turn.windows {
-            if win.kind == ToolKind::Bash
-                && let Some(post_ms) = win.post_ms
-            {
-                self.record_awaited_root(tid, root, post_ms);
-            }
-        }
-    }
-
-    fn record_completed_bash_at(&mut self, tid: &TurnId, post_ms: u64) -> bool {
-        let Some(turn) = self.tracker.turn(&tid.0, tid.1) else {
-            return false;
-        };
-        let Some(root) = turn
-            .repo
-            .root
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-        else {
-            return false;
-        };
-        let has_bash = turn
+            .filter(|s| !s.is_empty())?;
+        let latest = turn
             .windows
             .iter()
-            .any(|w| w.kind == ToolKind::Bash && w.post_ms == Some(post_ms));
-        if has_bash {
-            self.record_awaited_root(tid, &root, post_ms);
-            true
-        } else {
-            false
-        }
+            .filter(|w| w.kind == ToolKind::Bash)
+            .map(|w| w.post_ms.unwrap_or(ended_ms))
+            .max()?;
+        let canon = canonical_path(root, cfg!(windows));
+        let awaited = self
+            .awaited_roots
+            .get(tid)
+            .and_then(|roots| roots.get(&canon));
+        awaited
+            .is_none_or(|&post_ms| post_ms < latest)
+            .then(|| FlushRequest {
+                root: root.to_owned(),
+                post_ms: ended_ms.max(latest),
+            })
     }
 
     fn record_parent_for_subagent(&mut self, sub_key: &AgentKey) {
@@ -920,7 +903,6 @@ impl Engine {
         let Some(turn) = self.tracker.closed_turn_at(&tid.0, tid.1).cloned() else {
             return;
         };
-        self.record_completed_bashes_for_turn(tid, &turn);
         let awaited = self.awaited_roots.get(tid).cloned().unwrap_or_default();
         self.pending_builds.insert(
             tid.clone(),
@@ -936,9 +918,6 @@ impl Engine {
         let Some(turn) = self.tracker.closed_turn_at(&tid.0, tid.1).cloned() else {
             return;
         };
-        if awaited_this_event {
-            self.record_completed_bashes_for_turn(tid, &turn);
-        }
         let awaited = self.awaited_roots.get(tid).cloned().unwrap_or_default();
         if let Some(pending) = self.pending_builds.get_mut(tid) {
             pending.turn = turn;
@@ -1137,17 +1116,38 @@ impl Engine {
 
     fn collect_other_bash(&self, turn: &Turn, through_ms: u64) -> Vec<ToolWindow> {
         let mut out = Vec::new();
-        for windows in self.bash_by_turn.values() {
+        let Some(root) = turn
+            .repo
+            .root
+            .as_ref()
+            .map(|r| canonical_path(r, cfg!(windows)))
+        else {
+            return out;
+        };
+        for ((agent, started_ms), windows) in &self.bash_by_turn {
+            if (*agent == turn.agent && *started_ms == turn.started_ms)
+                || self
+                    .tracker
+                    .turn(agent, *started_ms)
+                    .and_then(|other| other.repo.root.as_ref())
+                    .is_some_and(|other_root| canonical_path(other_root, cfg!(windows)) != root)
+            {
+                continue;
+            }
             for win in windows {
-                if win.agent == turn.agent || win.kind != ToolKind::Bash {
-                    continue;
-                }
+                let lower = if win.pre_observed {
+                    win.pre_ms
+                } else {
+                    *started_ms
+                };
                 let win_end_upper = match win.post_ms {
                     Some(post) => post.saturating_add(WINDOW_CAP_MS),
                     None => through_ms,
                 };
-                if win.pre_ms <= through_ms && win_end_upper >= turn.started_ms {
-                    out.push(win.clone());
+                if lower <= through_ms && win_end_upper >= turn.started_ms {
+                    let mut window = win.clone();
+                    window.pre_ms = lower;
+                    out.push(window);
                 }
             }
         }
@@ -1441,22 +1441,7 @@ fn compute_versions_through_ms(
 ) -> u64 {
     let mut upper = turn.ended_ms.unwrap_or(turn.started_ms);
     for win in &turn.windows {
-        let anchor = win.post_ms.or(turn.ended_ms).unwrap_or(win.pre_ms);
-        let cap = anchor.saturating_add(WINDOW_CAP_MS);
-        let win_end = root_canon
-            .and_then(|root| {
-                results
-                    .iter()
-                    .filter(|r| {
-                        r.started_ms != 0
-                            && r.started_ms >= anchor
-                            && canonical_path(&r.root, cfg!(windows)) == root
-                    })
-                    .min_by_key(|r| (r.started_ms, r.at_ms))
-                    .filter(|r| r.at_ms <= cap)
-                    .map(|r| r.at_ms.max(win.pre_ms))
-            })
-            .unwrap_or(cap);
+        let (win_end, _) = compute_window_end(win, turn.ended_ms, root_canon, results);
         upper = upper.max(win_end);
     }
     upper
@@ -1769,7 +1754,14 @@ mod tests {
                 Ingestor::new().ingest_once(&spool, &mut state, &mut repo_of, &mut history, 2_100);
             let mut engine = Engine::new(home.path().to_path_buf(), 1).with_user_home(None);
             let flushes = engine.on_ingest(&out, &mut repo_of, 2_100);
-            assert_eq!(flushes.len(), 2, "{harness}");
+            assert_eq!(
+                flushes
+                    .iter()
+                    .map(|flush| flush.post_ms)
+                    .collect::<Vec<_>>(),
+                [1_020, 2_020, 2_040],
+                "{harness}"
+            );
             let ctx = EngineCtx {
                 cards: true,
                 ..Default::default()
