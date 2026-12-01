@@ -1059,3 +1059,60 @@ fn server_relays_translate_messages() {
     let detail: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
     assert!(matches!(detail, ServerMsg::CardDetail { id: 3, .. }));
 }
+
+#[test]
+fn syntax_note_ack_reaches_control_without_a_reply() {
+    use rocky_proto::syntax::NoteEvent;
+
+    let home = home();
+    let hub = Arc::new(Hub::new());
+    let (control_tx, control_rx) = mpsc::channel();
+    let _handle = serve(
+        home.path(),
+        Arc::clone(&hub),
+        Arc::new(snapshot_msg),
+        control_tx,
+    )
+    .unwrap();
+
+    let pipe = pipe_name(home.path());
+    let mut client = connect(&pipe);
+    hello_subscribe(&mut client);
+
+    let ack = ClientMsg::SyntaxNoteAck {
+        note_id: "card-1:src/a.ts:42".into(),
+        event: NoteEvent::Rendered,
+        at_ms: 1_700_000_000_900,
+        live: true,
+    };
+    client.send(&encode(&ack));
+    let Control::SyntaxNoteAck { ack: relayed } = next_control(&control_rx) else {
+        panic!("expected Control::SyntaxNoteAck");
+    };
+    assert_eq!(relayed, ack);
+
+    // The ack owes no reply: the next control request still arrives in order.
+    client.send(&encode(&ClientMsg::Timeline {
+        id: 7,
+        key: AgentKey {
+            session_id: "s1".into(),
+            agent_id: String::new(),
+        },
+    }));
+    let Control::Timeline { id, reply, .. } = next_control(&control_rx) else {
+        panic!("expected Control::Timeline");
+    };
+    assert_eq!(id, 7);
+    reply
+        .send(ServerMsg::Timeline {
+            id,
+            key: AgentKey {
+                session_id: "s1".into(),
+                agent_id: String::new(),
+            },
+            entries: Vec::new(),
+        })
+        .unwrap();
+    let line: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
+    assert!(matches!(line, ServerMsg::Timeline { id: 7, .. }));
+}

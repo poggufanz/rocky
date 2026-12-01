@@ -1,5 +1,6 @@
 //! Tests for the bounded syntax-note worker.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -11,7 +12,10 @@ use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::syntax::{NoteEvent, SyntaxNote};
 
-use super::{EditSeen, MAX_KEPT_VERSIONS, PANIC_PROBE, QUEUE_CAP, SyntaxNotes, TestGate};
+use super::{
+    EditSeen, MAX_KEPT_VERSIONS, PANIC_PROBE, PROBE_ENV, QUEUE_CAP, SyntaxNotes, TestGate,
+    probe_enabled,
+};
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::card_id;
@@ -724,6 +728,90 @@ fn unknown_ack_logs_nothing() {
         11,
     );
     assert!(notes.drain_log().is_empty());
+}
+
+#[test]
+fn probe_requires_literal_one() {
+    let env = |value: Option<&str>| {
+        let value = value.map(str::to_string);
+        move |key: &str| (key == PROBE_ENV).then(|| value.clone()).flatten()
+    };
+    assert!(probe_enabled(env(Some("1"))));
+    for value in ["true", "0", "", "yes", " 1", "1 "] {
+        assert!(
+            !probe_enabled(env(Some(value))),
+            "{value:?} is not the gate"
+        );
+    }
+    assert!(
+        !probe_enabled(env(None)),
+        "an unset variable keeps the probe off"
+    );
+}
+
+#[test]
+fn broadcast_gate_drops_a_note_once_its_root_is_not_allowed() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_100, "one\n");
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    // The root is still allowed: the gate drops nothing on the way to the broadcast.
+    let allowed = BTreeSet::from([fx.root.clone()]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = Vec::new();
+    while got.is_empty() {
+        assert_eq!(
+            notes.retain_roots(&allowed),
+            0,
+            "an owned root drops nothing"
+        );
+        got.extend(notes.service(DRAIN_MS));
+        assert!(
+            Instant::now() < deadline,
+            "the owned root's note never arrived"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(got.len(), 1);
+
+    // A later edit loses consent before the daemon can drain it.
+    fx.version("src/b.ts", 300_100, "two\n");
+    notes.on_edit(fx.edit(300_000, "src/b.ts"));
+    notes.on_capture(&[receipt(&fx.root, 300_050, 300_500)], 300_501);
+    assert_eq!(
+        wait_gate(&mut notes, &BTreeSet::new()),
+        1,
+        "the ended root drops its one pending note"
+    );
+    assert_no_note_arrives(
+        &mut notes,
+        400_000,
+        "the gate dropped the ended root's note",
+    );
+    assert!(
+        notes
+            .drain_log()
+            .iter()
+            .any(|line| line.contains("not_allowed=1")),
+        "the drop is disclosed"
+    );
+}
+
+/// Polls the broadcast gate until the worker pumps a finished note into it.
+fn wait_gate(notes: &mut SyntaxNotes, allowed: &BTreeSet<String>) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let dropped = notes.retain_roots(allowed);
+        if dropped > 0 || Instant::now() >= deadline {
+            return dropped;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

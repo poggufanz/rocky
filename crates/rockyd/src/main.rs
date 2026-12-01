@@ -23,11 +23,12 @@ use rocky_proto::pipe::{
 };
 use rocky_proto::settings::Settings;
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, TranslateStatus, quote_key};
+use rockyd::capture::CaptureResult;
 use rockyd::cards::detail::CardsQuote;
 use rockyd::cards::query::CardQueryLoop;
 use rockyd::cards::storage::CardStore;
 use rockyd::cards::transcript::claude_config_dirs;
-use rockyd::cards::{Engine, EngineCtx};
+use rockyd::cards::{Engine, EngineCtx, FlushRequest};
 use rockyd::gaps::Gaps;
 use rockyd::guard::records::startup_setup;
 use rockyd::history::{HISTORY_CAP_BYTES, History, replay};
@@ -37,6 +38,7 @@ use rockyd::server::{BindError, Control, Hub, serve};
 use rockyd::settings;
 use rockyd::spool::{Ingestor, MAX_BYTES, MAX_FILES, prune};
 use rockyd::state::StatusState;
+use rockyd::syntax_notes::{SyntaxNotes, probe_enabled};
 use rockyd::translate::Translator;
 use serde_json::Value;
 
@@ -266,6 +268,9 @@ fn main() {
     let mut cards = Engine::new(home.clone(), workers);
     cards.set_enabled(settings.cards);
     let mut queries = CardQueryLoop::new(home.clone(), cards.worker_count());
+    // ponytail: probe gate until the real note surface ships; remove with it
+    let mut syntax =
+        probe_enabled(|key| std::env::var(key).ok()).then(|| SyntaxNotes::new(home.clone()));
 
     let mut guards = GuardLoop::new(home.clone(), &log, now_ms());
     guards.check(&shared, &hub, &log);
@@ -278,6 +283,7 @@ fn main() {
         &mut guards,
         &mut cards,
         None,
+        syntax.as_mut(),
     );
     guards.check(&shared, &hub, &log);
     let mut config_dirs = claude_config_dirs(&home);
@@ -321,6 +327,9 @@ fn main() {
         // Drain every pending control request so shutdown stays prompt and a
         // burst of sets/timelines never waits for the next rescan.
         while let Ok(ctrl) = control_rx.try_recv() {
+            if route_probe_control(&ctrl, &mut syntax, now_ms()) {
+                continue;
+            }
             let owned_roots = captures.owned_roots();
             if let LoopAction::Stop {
                 id,
@@ -390,6 +399,7 @@ fn main() {
                 &mut guards,
                 &mut cards,
                 Some(&mut captures),
+                syntax.as_mut(),
             );
             config_dirs = claude_config_dirs(&home);
         }
@@ -410,6 +420,15 @@ fn main() {
         // ponytail: rebuilt every 25 ms; cache it on the guard if the set grows large.
         let capture_results = captures.service(&guards.allowed_roots(), &shared, &hub, &log);
         cards.on_capture(&capture_results);
+        service_syntax_notes(
+            &mut syntax,
+            &capture_results,
+            &captures.owned_roots(),
+            &shared,
+            &hub,
+            &log,
+            now_ms(),
+        );
         service_cards(
             &mut cards,
             &captures.owned_roots(),
@@ -460,6 +479,7 @@ fn rescan(
     guards: &mut GuardLoop,
     cards: &mut Engine,
     captures: Option<&mut CaptureLoop>,
+    syntax: Option<&mut SyntaxNotes>,
 ) {
     let mut repo_of = resolve_repo;
     rescan_with(
@@ -471,6 +491,7 @@ fn rescan(
         guards,
         cards,
         captures,
+        syntax,
         &mut repo_of,
     );
 }
@@ -504,6 +525,7 @@ fn rescan_with(
     guards: &mut GuardLoop,
     cards: &mut Engine,
     captures: Option<&mut CaptureLoop>,
+    syntax: Option<&mut SyntaxNotes>,
     resolve: &mut dyn FnMut(&str) -> RepoInfo,
 ) {
     let now = now_ms();
@@ -595,6 +617,7 @@ fn rescan_with(
     if cards_enabled {
         let flushes = cards.on_ingest(&out, &mut cached_resolve, now);
         if let Some(cap) = captures {
+            hand_flush_edits(&flushes, syntax);
             for req in flushes {
                 cap.flush(&req.root, now);
             }
@@ -612,6 +635,72 @@ fn rescan_with(
             health.spool_pending
         ));
     }
+}
+
+/// Tells the probe worker about the direct edits its following captures will cover.
+///
+/// Only a direct `EditDone` flush carries an edit; command flushes and turn-close catch-ups
+/// reach capture exactly as before. With the probe off the worker is `None`, so every edit is
+/// ignored.
+fn hand_flush_edits(flushes: &[FlushRequest], mut syntax: Option<&mut SyntaxNotes>) {
+    let Some(notes) = syntax.as_mut() else {
+        return;
+    };
+    for req in flushes {
+        if let Some(edit) = req.edit.clone() {
+            notes.on_edit(edit);
+        }
+    }
+}
+
+/// Hands one capture receipt to the probe worker and broadcasts what it produced.
+///
+/// The consent gates are read here, at the broadcast boundary: a note for a root whose capture
+/// or card consent ended before this pass is dropped before it can reveal a path. Only the roots
+/// capture currently owns are kept, and only while cards are on. With the probe off nothing
+/// runs, so the daemon behaves exactly as before.
+fn service_syntax_notes(
+    syntax: &mut Option<SyntaxNotes>,
+    capture_results: &[CaptureResult],
+    owned_roots: &std::collections::BTreeSet<String>,
+    shared: &Arc<Mutex<Shared>>,
+    hub: &Hub,
+    log: &RotatingLog,
+    now_ms: u64,
+) {
+    let Some(notes) = syntax.as_mut() else {
+        return;
+    };
+    notes.on_capture(capture_results, now_ms);
+    let allowed = {
+        let s = shared.lock().unwrap();
+        if s.settings.cards && !s.cards_removed {
+            owned_roots.clone()
+        } else {
+            std::collections::BTreeSet::new()
+        }
+    };
+    notes.retain_roots(&allowed);
+    for msg in notes.service(now_ms) {
+        hub.broadcast(&msg);
+    }
+    for line in notes.drain_log() {
+        log.line(&line);
+    }
+}
+
+/// Routes a probe-only control message that needs no reply. Returns whether it was one.
+///
+/// Acks reach the loop even when the probe is off; without a worker there is nothing to log and
+/// no reply is owed. Everything else falls through to `handle_control`.
+fn route_probe_control(ctrl: &Control, syntax: &mut Option<SyntaxNotes>, now_ms: u64) -> bool {
+    let Control::SyntaxNoteAck { ack } = ctrl else {
+        return false;
+    };
+    if let Some(notes) = syntax.as_mut() {
+        notes.on_ack(ack, now_ms);
+    }
+    true
 }
 
 fn service_cards(
@@ -1129,6 +1218,9 @@ fn handle_control(
             }
             LoopAction::Continue
         }
+        // The loop routes acks through `route_probe_control` before dispatch, so this arm only
+        // keeps the match exhaustive; an ack needs no reply.
+        Control::SyntaxNoteAck { .. } => LoopAction::Continue,
     }
 }
 
@@ -1139,6 +1231,7 @@ mod tests {
         Block, BlockSymbol, BlockVia, CARD_VERSION, Card, CardStatus, Coverage, CoverageState,
         Importance, SymbolKind,
     };
+    use rocky_proto::paths::canonical_path;
     use rockyd::cards::store::ObjectRead;
 
     fn make_test_shared(home: &Path) -> Arc<Mutex<Shared>> {
@@ -1715,6 +1808,7 @@ mod tests {
                 &mut guards,
                 &mut cards,
                 None,
+                None,
             );
             let _ = ingest_done_tx.send(());
             queries
@@ -1945,6 +2039,7 @@ mod tests {
                 &mut guards,
                 &mut cards,
                 None,
+                None,
             );
             assert!(
                 shared
@@ -2094,6 +2189,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
         );
         let owned = BTreeSet::new();
         service_cards(&mut cards, &owned, &[], &shared, &hub, &log);
@@ -2141,6 +2237,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
         );
         service_cards(&mut cards, &owned, &[], &shared, &hub, &log);
 
@@ -2183,6 +2280,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
         );
         service_cards(&mut cards, &owned, &[], &shared, &hub, &log);
@@ -2311,6 +2409,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
         );
         service_cards(&mut cards, &owned, &[], &shared, &hub, &log);
         entered_rx
@@ -2386,6 +2485,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2507,6 +2607,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
         );
         service_cards(&mut cards, &owned, &[], &shared, &hub, &log);
         entered_rx
@@ -2553,6 +2654,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2612,6 +2714,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
         assert_eq!(resolve_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -2633,6 +2736,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
         assert_eq!(resolve_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
@@ -2652,6 +2756,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
         assert_eq!(resolve_calls.load(std::sync::atomic::Ordering::Relaxed), 2);
@@ -2669,6 +2774,360 @@ mod tests {
         rx.try_iter()
             .map(|line| rocky_proto::pipe::decode::<ServerMsg>(line.trim_end()).unwrap())
             .collect()
+    }
+
+    /// Writes one captured version and its object into the Listening store for `root`.
+    fn write_probe_version(
+        home: &Path,
+        root: &str,
+        file_rel: &str,
+        ts: u64,
+        sha: &str,
+        text: &str,
+    ) {
+        use std::io::Write as _;
+
+        use rocky_proto::paths::{listening_store_dir, repo_id};
+
+        let store = listening_store_dir(home, &repo_id(root, cfg!(windows)));
+        std::fs::create_dir_all(store.join("objects")).unwrap();
+        std::fs::write(store.join("objects").join(sha), text).unwrap();
+        let mut events = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(store.join("events.jsonl"))
+            .unwrap();
+        writeln!(
+            events,
+            "{}",
+            serde_json::json!({
+                "v": 1,
+                "node": "file_version",
+                "ts": ts,
+                "refs": {"fileRel": file_rel, "version": sha, "created": true},
+            })
+        )
+        .unwrap();
+    }
+
+    /// Replays one direct edit the way the hook stream delivers it.
+    fn probe_edit_events(
+        cwd: &str,
+        session: &str,
+        turn: &str,
+        at: u64,
+    ) -> Vec<(rocky_proto::hook::HookEvent, u64)> {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+        let event = |name: &str, value: serde_json::Value, ms: u64| {
+            let mut payload = serde_json::json!({
+                "hook_event_name": name,
+                "session_id": session,
+                "turn_id": turn,
+                "cwd": cwd,
+            });
+            if let serde_json::Value::Object(fields) = value {
+                for (field, value) in fields {
+                    payload[field] = value;
+                }
+            }
+            (
+                parse_hook_payload_for(
+                    "codex",
+                    &serde_json::to_vec(&payload).unwrap(),
+                    Capture {
+                        tool_text: true,
+                        prompt: true,
+                    },
+                )
+                .unwrap(),
+                ms,
+            )
+        };
+        vec![
+            event(
+                "UserPromptSubmit",
+                serde_json::json!({"prompt": "fix it"}),
+                at,
+            ),
+            event(
+                "PreToolUse",
+                serde_json::json!({
+                    "tool_name": "Edit",
+                    "tool_use_id": "edit-1",
+                    "tool_input": {"file_path": format!("{cwd}/src/a.ts")},
+                }),
+                at + 50,
+            ),
+            event(
+                "PostToolUse",
+                serde_json::json!({
+                    "tool_name": "Edit",
+                    "tool_use_id": "edit-1",
+                    "tool_input": {"file_path": format!("{cwd}/src/a.ts")},
+                }),
+                at + 100,
+            ),
+        ]
+    }
+
+    /// Replays one command-only turn, which must never start a probe job.
+    fn command_events(
+        cwd: &str,
+        session: &str,
+        turn: &str,
+        at: u64,
+    ) -> Vec<(rocky_proto::hook::HookEvent, u64)> {
+        let mut prompt = rocky_proto::hook::HookEvent {
+            hook_event_name: "UserPromptSubmit".into(),
+            session_id: session.into(),
+            turn_id: Some(turn.into()),
+            cwd: Some(cwd.into()),
+            ..Default::default()
+        };
+        let mut pre = prompt.clone();
+        pre.hook_event_name = "PreToolUse".into();
+        pre.tool_name = Some("Bash".into());
+        pre.tool_use_id = Some("cmd-1".into());
+        pre.command = Some("npm test".into());
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+        prompt.prompt = Some("fix it".into());
+        vec![(prompt, at), (pre, at + 50), (post, at + 100)]
+    }
+
+    /// The capture receipt a flush request earns right after its edit or command.
+    fn probe_receipt(root: &str, post_ms: u64) -> CaptureResult {
+        CaptureResult {
+            root: root.to_string(),
+            started_ms: post_ms + 10,
+            at_ms: post_ms + 40,
+            coverage: "complete".into(),
+        }
+    }
+
+    #[test]
+    fn no_syntax_notes_without_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let root = canonical_path(&home.join("repo").to_string_lossy(), cfg!(windows));
+        let shared = make_test_shared(&home);
+        let hub = Hub::new();
+        let rx = hub.subscribe_for_test();
+        let log = RotatingLog::new(&log_path(&home));
+        let owned = std::collections::BTreeSet::from([root.clone()]);
+        let repo = RepoInfo {
+            root: Some(root.clone()),
+            ..stub_repo_resolver("")
+        };
+        let mut engine = Engine::new(home.clone(), 1).with_user_home(None);
+        let mut syntax: Option<SyntaxNotes> = None;
+
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = at + 100;
+        write_probe_version(
+            &home,
+            &root,
+            "src/a.ts",
+            post_ms + 20,
+            &"a".repeat(64),
+            "one\ntwo\n",
+        );
+        let flushes = engine.on_ingest(
+            &rockyd::spool::IngestOutput {
+                events: probe_edit_events(&root, "probe-session", "probe-turn", at),
+                ..Default::default()
+            },
+            &mut |_| repo.clone(),
+            now_ms(),
+        );
+        let [flush] = flushes.as_slice() else {
+            panic!("expected one edit flush, got {flushes:?}");
+        };
+        assert!(
+            flush.edit.is_some(),
+            "the replay must carry probe facts or the off case proves nothing"
+        );
+        hand_flush_edits(&flushes, syntax.as_mut());
+        service_syntax_notes(
+            &mut syntax,
+            &[probe_receipt(&root, post_ms)],
+            &owned,
+            &shared,
+            &hub,
+            &log,
+            post_ms + 41,
+        );
+
+        thread::sleep(Duration::from_millis(50));
+        service_syntax_notes(&mut syntax, &[], &owned, &shared, &hub, &log, post_ms + 100);
+        assert!(
+            !drain_server_msgs(&rx)
+                .iter()
+                .any(|msg| matches!(msg, ServerMsg::SyntaxNote { .. })),
+            "the probe is off, so no note may reach a desk"
+        );
+    }
+
+    #[test]
+    fn probe_edit_reaches_the_desk_and_its_ack_is_logged() {
+        use rocky_proto::pipe::ClientMsg;
+        use rocky_proto::syntax::NoteEvent;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let root = canonical_path(&home.join("repo").to_string_lossy(), cfg!(windows));
+        let shared = make_test_shared(&home);
+        let hub = Hub::new();
+        let rx = hub.subscribe_for_test();
+        let log = RotatingLog::new(&log_path(&home));
+        let owned = std::collections::BTreeSet::from([root.clone()]);
+        let repo = RepoInfo {
+            root: Some(root.clone()),
+            ..stub_repo_resolver("")
+        };
+        let mut engine = Engine::new(home.clone(), 1).with_user_home(None);
+        let mut syntax = Some(SyntaxNotes::new(home.clone()));
+
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = at + 100;
+        write_probe_version(
+            &home,
+            &root,
+            "src/a.ts",
+            post_ms + 20,
+            &"a".repeat(64),
+            "one\ntwo\n",
+        );
+        let flushes = engine.on_ingest(
+            &rockyd::spool::IngestOutput {
+                events: probe_edit_events(&root, "probe-session", "probe-turn", at),
+                ..Default::default()
+            },
+            &mut |_| repo.clone(),
+            now_ms(),
+        );
+        let [flush] = flushes.as_slice() else {
+            panic!("expected one edit flush, got {flushes:?}");
+        };
+        assert_eq!(
+            flush.edit.as_ref().map(|edit| edit.file_rel.as_str()),
+            Some("src/a.ts")
+        );
+        hand_flush_edits(&flushes, syntax.as_mut());
+
+        let drain = post_ms + 41;
+        service_syntax_notes(
+            &mut syntax,
+            &[probe_receipt(&root, post_ms)],
+            &owned,
+            &shared,
+            &hub,
+            &log,
+            drain,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut notes = Vec::new();
+        while notes.is_empty() {
+            service_syntax_notes(&mut syntax, &[], &owned, &shared, &hub, &log, drain);
+            notes.extend(
+                drain_server_msgs(&rx)
+                    .into_iter()
+                    .filter_map(|msg| match msg {
+                        ServerMsg::SyntaxNote { note } => Some(note),
+                        _ => None,
+                    }),
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the probe note never reached the hub"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
+        assert_eq!(
+            note.key,
+            AgentKey {
+                session_id: "probe-session".into(),
+                agent_id: String::new(),
+            }
+        );
+        assert_eq!(note.card_id.len(), 32, "the note names a card");
+        assert_eq!(note.file_rel, "src/a.ts");
+        assert_eq!(note.emitted_ms, drain, "the broadcast time is the stamp");
+        assert_eq!(note.text, "src/a.ts: 2 lines after edit");
+
+        let ack = ClientMsg::SyntaxNoteAck {
+            note_id: note.note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: drain + 5,
+            live: true,
+        };
+        assert!(
+            route_probe_control(&Control::SyntaxNoteAck { ack }, &mut syntax, drain + 6),
+            "the ack is a probe control message"
+        );
+        let logs = syntax.as_mut().unwrap().drain_log();
+        assert!(
+            logs.iter()
+                .any(|line| line.contains(&note.note_id) && line.contains("edit_to_render_ms=")),
+            "the render ack is logged: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn command_only_flush_never_emits_a_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let root = canonical_path(&home.join("repo").to_string_lossy(), cfg!(windows));
+        let shared = make_test_shared(&home);
+        let hub = Hub::new();
+        let rx = hub.subscribe_for_test();
+        let log = RotatingLog::new(&log_path(&home));
+        let owned = std::collections::BTreeSet::from([root.clone()]);
+        let repo = RepoInfo {
+            root: Some(root.clone()),
+            ..stub_repo_resolver("")
+        };
+        let mut engine = Engine::new(home.clone(), 1).with_user_home(None);
+        let mut syntax = Some(SyntaxNotes::new(home.clone()));
+
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = at + 100;
+        let flushes = engine.on_ingest(
+            &rockyd::spool::IngestOutput {
+                events: command_events(&root, "probe-session", "command-turn", at),
+                ..Default::default()
+            },
+            &mut |_| repo.clone(),
+            now_ms(),
+        );
+        assert!(!flushes.is_empty(), "a finished command flushes capture");
+        assert!(
+            flushes.iter().all(|flush| flush.edit.is_none()),
+            "{flushes:?}"
+        );
+        hand_flush_edits(&flushes, syntax.as_mut());
+        service_syntax_notes(
+            &mut syntax,
+            &[probe_receipt(&root, post_ms)],
+            &owned,
+            &shared,
+            &hub,
+            &log,
+            post_ms + 41,
+        );
+
+        thread::sleep(Duration::from_millis(50));
+        service_syntax_notes(&mut syntax, &[], &owned, &shared, &hub, &log, post_ms + 100);
+        assert!(
+            !drain_server_msgs(&rx)
+                .iter()
+                .any(|msg| matches!(msg, ServerMsg::SyntaxNote { .. })),
+            "a command flush never starts a probe job"
+        );
     }
 
     fn stub_repo_resolver(cwd: &str) -> RepoInfo {
@@ -2720,6 +3179,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
             &mut resolver,
         );
@@ -2807,6 +3267,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
 
@@ -2852,6 +3313,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
             &mut resolver,
         );
@@ -2992,6 +3454,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
         let deadline = Instant::now() + Duration::from_millis(100);
@@ -3097,6 +3560,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
             &mut resolver,
         );
@@ -3211,6 +3675,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
         assert!(std::fs::read_dir(&spool).unwrap().next().is_none());
@@ -3292,6 +3757,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
             &mut resolver,
         );
@@ -3378,6 +3844,7 @@ mod tests {
             &mut guards,
             &mut cards,
             None,
+            None,
             &mut resolver,
         );
         let key = AgentKey {
@@ -3443,6 +3910,7 @@ mod tests {
             &mut ingest,
             &mut guards,
             &mut cards,
+            None,
             None,
             &mut resolver,
         );

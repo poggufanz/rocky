@@ -12,6 +12,11 @@
 //! edits, per-root read caches, root readers, dedupe memory, the in-memory log, pending notes,
 //! and noted acks.
 //!
+//! The daemon builds the worker only when [`probe_enabled`] reads the literal `1` from
+//! [`PROBE_ENV`]; otherwise nothing here runs, so the daemon behaves exactly as before the
+//! probe. A daemon that gates by consent calls [`SyntaxNotes::retain_roots`] before every
+//! broadcast.
+//!
 //! Replay safety does not depend on ordering. A note is emitted for a version in its job's
 //! window (`edit_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
 //! before, so equal timestamps, interleaved files, and windows handled out of order can neither
@@ -22,7 +27,7 @@
 //! Notes are stamped once, when the daemon drains them for its broadcast
 //! ([`SyntaxNotes::service`]), so an ack's `edit_to_emit_ms` includes the capture-to-drain gap.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
@@ -38,6 +43,15 @@ use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::attribute::{matching_capture, normalize_rel_key};
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
+
+/// Environment variable that turns the live syntax-note probe on.
+pub const PROBE_ENV: &str = "ROCKY_SYNTAX_NOTE_PROBE";
+
+/// Whether the probe is on. Only the literal `"1"` enables it; an unset or any other value
+/// keeps the daemon exactly as it was before the probe.
+pub fn probe_enabled(get: impl Fn(&str) -> Option<String>) -> bool {
+    get(PROBE_ENV).as_deref() == Some("1")
+}
 
 /// Jobs the daemon may queue before the newest ones are dropped.
 pub const QUEUE_CAP: usize = 32;
@@ -112,7 +126,7 @@ struct Job {
 
 /// What the worker thread sends back to the daemon loop.
 enum WorkerMsg {
-    Note(SyntaxNote),
+    Note { root: String, note: SyntaxNote },
     Log(String),
 }
 
@@ -276,12 +290,20 @@ struct PendingNote {
     note: SyntaxNote,
 }
 
+/// One finished note plus the root it was built for, so the broadcast gate can drop it.
+///
+/// The root never enters a note: it is kept only here, inside the daemon.
+struct QueuedNote {
+    root: String,
+    note: SyntaxNote,
+}
+
 /// Daemon-owned handle on the syntax-note worker.
 pub struct SyntaxNotes {
     jobs: SyncSender<Job>,
     results: Receiver<WorkerMsg>,
     awaited: HashMap<String, EditSeen>,
-    pending: VecDeque<SyntaxNote>,
+    pending: VecDeque<QueuedNote>,
     log: VecDeque<String>,
     remembered: VecDeque<(String, NoteTimes)>,
     dropped: u64,
@@ -401,17 +423,41 @@ impl SyntaxNotes {
     /// Drains finished notes for the daemon's broadcast at `now_ms`, without blocking.
     ///
     /// Every note is stamped once here, so `emitted_ms` is the broadcast time the daemon will
-    /// use and an ack's `edit_to_emit_ms` includes the capture-to-drain gap.
+    /// use and an ack's `edit_to_emit_ms` includes the capture-to-drain gap. A daemon that gates
+    /// by consent calls [`Self::retain_roots`] just before this.
     pub fn service(&mut self, now_ms: u64) -> Vec<ServerMsg> {
         self.pump();
-        let drained: Vec<SyntaxNote> = self.pending.drain(..).collect();
+        let drained: Vec<QueuedNote> = self.pending.drain(..).collect();
         let mut out = Vec::with_capacity(drained.len());
-        for mut note in drained {
-            note.emitted_ms = now_ms;
-            self.remember(&note);
-            out.push(ServerMsg::SyntaxNote { note });
+        for mut queued in drained {
+            queued.note.emitted_ms = now_ms;
+            self.remember(&queued.note);
+            out.push(ServerMsg::SyntaxNote { note: queued.note });
         }
         out
+    }
+
+    /// Drops notes waiting for the broadcast whose root is no longer allowed.
+    ///
+    /// The daemon re-reads the card and capture gates every pass and calls this just before
+    /// [`Self::service`], so a note built for a root whose consent ended cannot reach a desk.
+    /// Only a count is logged; a root never enters the protocol.
+    pub fn retain_roots(&mut self, allowed: &BTreeSet<String>) -> usize {
+        self.pump();
+        if self.pending.is_empty() {
+            return 0;
+        }
+        let allowed: HashSet<String> = allowed
+            .iter()
+            .map(|root| canonical_path(root, cfg!(windows)))
+            .collect();
+        let before = self.pending.len();
+        self.pending.retain(|queued| allowed.contains(&queued.root));
+        let dropped = before - self.pending.len();
+        if dropped > 0 {
+            self.push_log(format!("syntax-note: notes dropped not_allowed={dropped}"));
+        }
+        dropped
     }
 
     /// Logs the round trip the desk reported for a note this worker emitted.
@@ -470,12 +516,12 @@ impl SyntaxNotes {
                 return;
             };
             match msg {
-                WorkerMsg::Note(note) => {
+                WorkerMsg::Note { root, note } => {
                     if self.pending.len() >= MAX_PENDING {
                         self.pending.pop_front();
                         self.push_log("syntax-note: note dropped unsent".to_string());
                     }
-                    self.pending.push_back(note);
+                    self.pending.push_back(QueuedNote { root, note });
                 }
                 WorkerMsg::Log(line) => self.push_log(line),
             }
@@ -661,7 +707,10 @@ fn run_job(
     }
     let mut trimmed = 0usize;
     for pending in pending {
-        let _ = results.send(WorkerMsg::Note(pending.note));
+        let _ = results.send(WorkerMsg::Note {
+            root: job.root.clone(),
+            note: pending.note,
+        });
         trimmed = trimmed.saturating_add(served.mark(&job.root, &pending.file, pending.ts));
     }
     if trimmed > 0 {

@@ -39,6 +39,7 @@ use crate::cards::windows::{
     PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn, TurnId,
 };
 use crate::spool::IngestOutput;
+use crate::syntax_notes::EditSeen;
 
 const CAPTURE_WAIT_MS: u64 = 4_000;
 const STORE_RETRY_DELAY_MS: u64 = 1_000;
@@ -54,6 +55,11 @@ pub const CARD_WORKER_THREAD_PREFIX: &str = "rocky-card-worker-";
 pub struct FlushRequest {
     pub root: String,
     pub post_ms: u64,
+    pub agent: AgentKey,
+    pub started_ms: u64,
+    /// The direct edit this flush covers, when the tracker named one. Command flushes and
+    /// turn-close catch-ups leave it `None`, so they reach capture exactly as before.
+    pub edit: Option<EditSeen>,
 }
 
 /// Snapshot of daemon settings and capture state consumed by [`Engine::poll`].
@@ -639,11 +645,35 @@ impl Engine {
 
             for (tid, sig) in signals {
                 match sig {
-                    TrackerSignal::EditDone { root, post_ms, .. }
-                    | TrackerSignal::CommandDone { root, post_ms, .. } => {
+                    TrackerSignal::EditDone {
+                        agent,
+                        started_ms,
+                        root,
+                        post_ms,
+                        edit,
+                    } => {
                         flushes.push(FlushRequest {
                             root: root.clone(),
                             post_ms,
+                            agent,
+                            started_ms,
+                            edit,
+                        });
+                        self.record_awaited_root(&tid, &root, post_ms);
+                        awaited_turns.insert(tid);
+                    }
+                    TrackerSignal::CommandDone {
+                        agent,
+                        started_ms,
+                        root,
+                        post_ms,
+                    } => {
+                        flushes.push(FlushRequest {
+                            root: root.clone(),
+                            post_ms,
+                            agent,
+                            started_ms,
+                            edit: None,
                         });
                         self.record_awaited_root(&tid, &root, post_ms);
                         awaited_turns.insert(tid);
@@ -1018,6 +1048,9 @@ impl Engine {
             .then(|| FlushRequest {
                 root: root.to_owned(),
                 post_ms: ended_ms.max(latest),
+                agent: turn.agent.clone(),
+                started_ms: turn.started_ms,
+                edit: None,
             })
     }
 
@@ -1789,6 +1822,95 @@ mod tests {
         );
     }
 
+    #[test]
+    fn edit_done_flush_request_carries_agent_and_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+        pre.turn_id = Some("turn-1".into());
+        pre.tool_name = Some("Edit".into());
+        pre.tool_use_id = Some("edit-1".into());
+        pre.target_path = Some(format!("{cwd}/src/a.ts"));
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+
+        let flushes = engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000), (pre, 1_050), (post, 1_100)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_100,
+        );
+        let [flush] = flushes.as_slice() else {
+            panic!("expected one edit flush, got {flushes:?}");
+        };
+        assert_eq!(
+            flush.agent,
+            AgentKey {
+                session_id: "s".into(),
+                agent_id: String::new(),
+            }
+        );
+        assert_eq!(flush.started_ms, 1_000);
+        assert_eq!(flush.root.as_str(), cwd);
+        assert_eq!(flush.post_ms, 1_100);
+        let seen = flush
+            .edit
+            .as_ref()
+            .expect("an edit flush carries its probe edit");
+        assert_eq!(seen.card_id, harness_card_id("s", "", "turn-1"));
+        assert_eq!(seen.file_rel, "src/a.ts");
+    }
+
+    #[test]
+    fn command_flush_request_carries_no_probe_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+        pre.turn_id = Some("turn-1".into());
+        pre.tool_name = Some("Bash".into());
+        pre.tool_use_id = Some("cmd-1".into());
+        pre.command = Some("npm test".into());
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+
+        let flushes = engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000), (pre, 1_050), (post, 1_100)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_100,
+        );
+        let [flush] = flushes.as_slice() else {
+            panic!("expected one command flush, got {flushes:?}");
+        };
+        assert_eq!(
+            flush.agent,
+            AgentKey {
+                session_id: "s".into(),
+                agent_id: String::new(),
+            }
+        );
+        assert_eq!(flush.started_ms, 1_000);
+        assert!(flush.edit.is_none(), "a command flush has no direct edit");
+    }
+
     fn test_hook_event(name: &str, session_id: &str, cwd: Option<&str>) -> HookEvent {
         HookEvent {
             hook_event_name: name.to_string(),
@@ -2304,6 +2426,7 @@ mod tests {
                 started_ms: 1_000,
                 root: root.into(),
                 post_ms: 1_200,
+                edit: None,
             }]
         );
         assert!(tracker.on_event(&edit, 1_201, &repo).is_empty());

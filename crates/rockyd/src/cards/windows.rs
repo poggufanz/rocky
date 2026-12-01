@@ -7,7 +7,8 @@ use rocky_proto::hook::{CursorShellEvent, HookEvent};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, RepoInfo};
 
-use super::attribute::{is_absolute_edit_target, resolve_edit_target};
+use super::attribute::{edit_path_key, is_absolute_edit_target, resolve_edit_target};
+use crate::syntax_notes::EditSeen;
 
 /// How long after a turn closes late events still update that turn.
 pub const REVISION_WINDOW_MS: u64 = 60_000;
@@ -129,6 +130,9 @@ pub enum TrackerSignal {
         started_ms: u64,
         root: String,
         post_ms: u64,
+        /// The direct-edit facts a live syntax note needs; `None` when the turn has no stable
+        /// card identity yet, so the probe fails open for this edit.
+        edit: Option<EditSeen>,
     },
     CommandDone {
         agent: AgentKey,
@@ -1281,11 +1285,36 @@ fn edit_done_signal(turn: &Turn, window: &ToolWindow) -> Option<TrackerSignal> {
     if window.ok != Some(true) || window.kind != ToolKind::Edit || !path_under_root(target, root) {
         return None;
     }
+    let post_ms = window.post_ms?;
     Some(TrackerSignal::EditDone {
         agent: turn.agent.clone(),
         started_ms: turn.started_ms,
         root: root.to_string(),
-        post_ms: window.post_ms?,
+        post_ms,
+        edit: probe_edit(turn, root, target, post_ms),
+    })
+}
+
+/// The direct-edit facts a live syntax note needs, or `None` when the probe must fail open.
+///
+/// The card identity is read, never reserved: an already reserved [`Turn::card_id`] wins,
+/// otherwise the existing native-key computation names it when `turn_id` is present. A turn
+/// with neither is skipped, because reserving the legacy timestamp fallback here would change
+/// the card a later harness key would otherwise name.
+fn probe_edit(turn: &Turn, root: &str, target: &str, post_ms: u64) -> Option<EditSeen> {
+    let card_id = match &turn.card_id {
+        Some(id) => id.clone(),
+        None => {
+            let turn_id = turn.turn_id.as_deref().filter(|id| !id.is_empty())?;
+            super::harness_card_id(&turn.agent.session_id, &turn.agent.agent_id, turn_id)
+        }
+    };
+    Some(EditSeen {
+        agent: turn.agent.clone(),
+        card_id,
+        root: root.to_string(),
+        post_ms,
+        file_rel: edit_path_key(target, root)?,
     })
 }
 
@@ -1681,6 +1710,7 @@ mod tests {
                 started_ms: 1_000,
                 root: "/work/demo".into(),
                 post_ms: 1_200,
+                edit: None,
             }]
         );
 
@@ -1987,6 +2017,7 @@ mod tests {
                 started_ms: 1_000,
                 root: "/repo".into(),
                 post_ms: 1_200,
+                edit: None,
             };
             let initial = tracker.on_event(&post, 1_200, &r);
             assert_eq!(initial, post_path.map(|_| flush.clone()).as_slice());
@@ -2225,7 +2256,8 @@ mod tests {
                 agent: key("S1", ""),
                 started_ms: 1_000,
                 root: "C:/repo".into(),
-                post_ms: 1_600
+                post_ms: 1_600,
+                edit: None,
             }]
         );
 
@@ -2264,7 +2296,8 @@ mod tests {
                     agent: key("S1", ""),
                     started_ms: 1_000,
                     root: "C:/repo".into(),
-                    post_ms: ts + 50
+                    post_ms: ts + 50,
+                    edit: None,
                 }]
             );
         }
@@ -2406,6 +2439,7 @@ mod tests {
             started_ms: 1_000,
             root: "C:/repo".into(),
             post_ms: late_ms,
+            edit: None,
         }));
 
         let closed = tracker.closed_turn(&key("S1", "")).unwrap();
@@ -2900,6 +2934,7 @@ mod tests {
                     started_ms: 3_000,
                     root: "C:/repo".into(),
                     post_ms: 5_200,
+                    edit: None,
                 },
             ]
         );
@@ -2919,6 +2954,7 @@ mod tests {
                     started_ms: 3_000,
                     root: "C:/repo".into(),
                     post_ms: 5_250,
+                    edit: None,
                 },
             ]
         );
@@ -2957,6 +2993,7 @@ mod tests {
                     started_ms: 1_000,
                     root: "C:/repo".into(),
                     post_ms: 5_400,
+                    edit: None,
                 },
             ]
         );
@@ -3192,6 +3229,131 @@ mod tests {
         assert_eq!(
             turn.windows[1].description.as_deref(),
             Some("Original desc")
+        );
+    }
+
+    #[test]
+    fn late_native_key_skips_the_probe_and_keeps_the_harness_card() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/repo"));
+        let agent = key("s", "");
+
+        tracker.on_event(&ev("UserPromptSubmit", "s", None), 1_000, &r);
+        tracker.on_event(
+            &tool_ev(
+                "PreToolUse",
+                "s",
+                None,
+                "Edit",
+                "e1",
+                Some("/repo/sample.txt"),
+                None,
+            ),
+            1_100,
+            &r,
+        );
+        let sigs = tracker.on_event(
+            &tool_ev(
+                "PostToolUse",
+                "s",
+                None,
+                "Edit",
+                "e1",
+                Some("/repo/sample.txt"),
+                None,
+            ),
+            1_200,
+            &r,
+        );
+        assert_eq!(
+            sigs,
+            vec![TrackerSignal::EditDone {
+                agent: agent.clone(),
+                started_ms: 1_000,
+                root: "/repo".into(),
+                post_ms: 1_200,
+                edit: None,
+            }],
+            "a turn with no stable card identity skips the probe"
+        );
+        let open = tracker.open_turn(&agent).unwrap();
+        assert!(
+            open.card_id.is_none(),
+            "a read-only probe must not reserve the timestamp fallback"
+        );
+        let tid = open.tracking_id;
+
+        let mut keyed = tool_ev("PreToolUse", "s", None, "Read", "r1", None, None);
+        keyed.turn_id = Some("native-1".into());
+        tracker.on_event(&keyed, 1_250, &r);
+        assert_eq!(
+            tracker.turn_by_id_mut(tid).unwrap().assign_card_id(),
+            crate::cards::harness_card_id("s", "", "native-1"),
+            "the late native key names the card the probe never touched"
+        );
+    }
+
+    #[test]
+    fn reserved_fallback_card_id_stays_on_the_probe_note() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("/repo"));
+        let agent = key("s", "");
+
+        tracker.on_event(&ev("UserPromptSubmit", "s", None), 1_000, &r);
+        let tid = tracker.open_turn(&agent).unwrap().tracking_id;
+        let fallback = tracker
+            .turn_by_id_mut(tid)
+            .unwrap()
+            .assign_card_id()
+            .to_owned();
+
+        tracker.on_event(
+            &tool_ev(
+                "PreToolUse",
+                "s",
+                None,
+                "Edit",
+                "e1",
+                Some("/repo/sample.txt"),
+                None,
+            ),
+            1_100,
+            &r,
+        );
+        let sigs = tracker.on_event(
+            &tool_ev(
+                "PostToolUse",
+                "s",
+                None,
+                "Edit",
+                "e1",
+                Some("/repo/sample.txt"),
+                None,
+            ),
+            1_200,
+            &r,
+        );
+        let [
+            TrackerSignal::EditDone {
+                edit: Some(seen), ..
+            },
+        ] = sigs.as_slice()
+        else {
+            panic!("expected the probe edit, got {sigs:?}");
+        };
+        assert_eq!(seen.card_id, fallback, "the reserved identity is the card");
+        assert_eq!(seen.agent, agent);
+        assert_eq!(seen.root, "/repo");
+        assert_eq!(seen.post_ms, 1_200);
+        assert_eq!(seen.file_rel, "sample.txt");
+
+        let mut keyed = tool_ev("PreToolUse", "s", None, "Read", "r1", None, None);
+        keyed.turn_id = Some("native-1".into());
+        tracker.on_event(&keyed, 1_250, &r);
+        assert_eq!(
+            tracker.turn_by_id_mut(tid).unwrap().assign_card_id(),
+            fallback,
+            "a later native key cannot rename the reserved card"
         );
     }
 }
