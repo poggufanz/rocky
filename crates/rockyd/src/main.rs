@@ -294,8 +294,7 @@ fn main() {
         &mut guards,
         &mut cards,
         None,
-        // The startup replay has no capture loop, so these notes stay live-only.
-        Some(&mut syntax),
+        None,
     );
     guards.check(&shared, &hub, &log);
     let mut config_dirs = claude_config_dirs(&home);

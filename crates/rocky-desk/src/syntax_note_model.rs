@@ -215,12 +215,12 @@ impl SyntaxNoteModel {
     }
 
     /// Expands or collapses one known concept's best practice. Returns whether the panel must
-    /// be redrawn; an unknown concept or a missing note changes nothing.
-    pub fn toggle_concept(&mut self, concept: u8) -> bool {
+    /// be redrawn; a click from a superseded note changes nothing.
+    pub fn toggle_concept(&mut self, note_id: &str, concept: u8) -> bool {
         let Some(shown) = self.shown.as_ref() else {
             return false;
         };
-        if !shown.concepts.contains(&concept) {
+        if shown.note.note_id != note_id || !shown.concepts.contains(&concept) {
             return false;
         }
         self.open_concept = (self.open_concept != Some(concept)).then_some(concept);
@@ -734,6 +734,10 @@ mod tests {
         assert!(model.admit(older, &live(&[&k]), true, 1_005));
         assert!(model.admit(newer.clone(), &live(&[&k]), true, 1_025));
         assert_eq!(model.visible_for(&k), Some(&newer));
+        assert!(!model.toggle_concept("n1", KNOWN));
+        assert_eq!(model.open_concept(), None);
+        assert!(model.toggle_concept("n2", KNOWN));
+        assert_eq!(model.open_concept(), Some(KNOWN));
 
         // The superseded note's frame must not ack it after the replacement.
         frame(&model, "n1", &k, 1_030);
@@ -1112,9 +1116,12 @@ mod tests {
             Some("rust@2.0.0"),
             "the heading names the first concept the panel explains"
         );
-        assert!(model.toggle_concept(21));
+        assert!(model.toggle_concept("n1", 21));
         assert_eq!(model.open_concept(), Some(21));
-        assert!(!model.toggle_concept(0), "an absent concept has no row");
+        assert!(
+            !model.toggle_concept("n1", 0),
+            "an absent concept has no row"
+        );
     }
 
     #[test]
@@ -1197,7 +1204,7 @@ mod tests {
         let k = key("s1", "");
         let note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
         assert!(model.on_note(note, &live(&[&k]), true, &rust_and_ts(), 1_005));
-        assert!(model.toggle_concept(21));
+        assert!(model.toggle_concept("n1", 21));
         frame_drawing(&model, "n1", &k, &[20, 21], 1_040);
 
         // The dictionary loses the expanded concept before the frame is confirmed.

@@ -818,8 +818,8 @@ fn run_job(
     let started = Instant::now();
     let budget = Duration::from_millis(budget_ms);
 
-    // A pack can be removed between dispatch and this job. Reject the file's language before
-    // the store is opened, so an uncovered edit costs no read and no object diagnostic.
+    // Check the dispatch-time coverage before opening the store. Service checks current
+    // coverage again before sending the result.
     if !job.covered.covers(lang_for_path(&job.file_rel)) {
         return;
     }

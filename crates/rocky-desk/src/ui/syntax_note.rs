@@ -62,6 +62,7 @@ pub(crate) fn live_syntax_note<T: 'static>(
         drawn.push(*concept);
         concept_rows = concept_rows.child(concept_row(
             theme,
+            &note_id,
             *concept,
             title,
             summary,
@@ -157,6 +158,7 @@ pub(crate) fn live_syntax_note<T: 'static>(
 #[allow(clippy::too_many_arguments)]
 fn concept_row<T: 'static>(
     theme: &ThemePalette,
+    note_id: &str,
     concept: u8,
     title: &str,
     summary: &str,
@@ -190,8 +192,11 @@ fn concept_row<T: 'static>(
                 .child(best_practice.to_string()),
         );
     }
+    let note_id = note_id.to_string();
     let mut row = div()
-        .id(SharedString::from(format!("syntax-concept:{concept}")))
+        .id(SharedString::from(format!(
+            "syntax-concept:{note_id}:{concept}"
+        )))
         .flex()
         .flex_col()
         .px_1()
@@ -207,7 +212,15 @@ fn concept_row<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             // The row behind this concept opens the live activity.
             cx.stop_propagation();
-            on_action(this, CardAction::ToggleSyntaxConcept(concept), window, cx);
+            on_action(
+                this,
+                CardAction::ToggleSyntaxConcept {
+                    note_id: note_id.clone(),
+                    concept,
+                },
+                window,
+                cx,
+            );
         }))
         .child(body);
     if expanded {

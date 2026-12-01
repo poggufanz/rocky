@@ -151,8 +151,8 @@ impl DeskView {
                     cx.notify();
                 }
             }
-            CardAction::ToggleSyntaxConcept(concept) => {
-                if self.syntax_notes.toggle_concept(concept) {
+            CardAction::ToggleSyntaxConcept { note_id, concept } => {
+                if self.syntax_notes.toggle_concept(&note_id, concept) {
                     cx.notify();
                 }
             }

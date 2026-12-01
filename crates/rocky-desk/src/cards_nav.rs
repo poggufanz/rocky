@@ -25,7 +25,10 @@ pub enum CardAction {
     DiffPage(u32),
     ToggleSyntaxNote(usize, usize),
     /// Expands or collapses one concept's best practice in the live note panel.
-    ToggleSyntaxConcept(u8),
+    ToggleSyntaxConcept {
+        note_id: String,
+        concept: u8,
+    },
     ToggleOriginal(String),
     /// Closes the live syntax note shown on the running activity row, by the id it painted.
     CloseSyntaxNote(String),
