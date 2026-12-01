@@ -4,12 +4,16 @@
 //! tests need `node` on PATH.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rocky_proto::paths::{listening_dir, repo_consents_path};
+use rocky_proto::paths::{
+    listening_dir, listening_store_dir, log_path, repo_consents_path, repo_id, spool_dir,
+};
 use rocky_proto::pipe::{CaptureHealth, CaptureState, ClientMsg, CmdName, Health, ServerMsg};
+use rocky_proto::syntax::NoteEvent;
 use rockyd::capture::RESTARTS;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -122,19 +126,37 @@ fn consent_repo(layout: &Layout) {
 /// Starts the daemon for `layout`. The user home is the temp one and no Claude config dir is
 /// inherited, so nothing outside the temp dir is read or written.
 fn spawn_daemon(layout: &Layout) -> KillOnDrop {
-    KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_rockyd"))
-            .env("ROCKY_HOME", &layout.home)
-            .env("HOME", &layout.user)
-            .env("USERPROFILE", &layout.user)
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("XDG_RUNTIME_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn rockyd"),
-    )
+    spawn_daemon_with(layout, |command| command)
+}
+
+/// Like [`spawn_daemon`], with the probe explicitly on or off regardless of the test process
+/// environment.
+fn spawn_daemon_probe(layout: &Layout, probe: bool) -> KillOnDrop {
+    spawn_daemon_with(layout, |command| {
+        if probe {
+            command.env("ROCKY_SYNTAX_NOTE_PROBE", "1")
+        } else {
+            command.env_remove("ROCKY_SYNTAX_NOTE_PROBE")
+        }
+    })
+}
+
+fn spawn_daemon_with(
+    layout: &Layout,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> KillOnDrop {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rockyd"));
+    command
+        .env("ROCKY_HOME", &layout.home)
+        .env("HOME", &layout.user)
+        .env("USERPROFILE", &layout.user)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure(&mut command);
+    KillOnDrop(command.spawn().expect("spawn rockyd"))
 }
 
 /// Polls `condition` until it holds. Panics with `what` at the anti-hang guard.
@@ -330,6 +352,289 @@ fn quit_stops_the_capture_child() {
         capture_log(&layout.home).last().map(String::as_str),
         Some("eof")
     );
+}
+
+/// Waits until the fake capture child owns the repo and answers one reconcile, so a later edit
+/// flush is certain to reach it.
+fn wait_capture_ready(layout: &Layout) {
+    wait_until("the capture child to start", || {
+        listen_runs(&layout.home) == 1
+    });
+    let mut edits = 0u32;
+    wait_until("a reconcile request for the repo", || {
+        edits += 1;
+        fs::write(layout.repo.join("a.txt"), edits.to_string()).expect("edit a repo file");
+        !capture_log(&layout.home).is_empty()
+    });
+}
+
+#[test]
+fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
+    let layout = layout();
+    init_git_repo(&layout.repo);
+    seed(&layout, "echo");
+    consent_repo(&layout);
+    let mut daemon = spawn_daemon_probe(&layout, true);
+    let mut client = subscribe(&layout.home);
+    wait_capture_ready(&layout);
+
+    let (post_ms, _file) = seed_probe_edit(&layout);
+    let msg = read_until(&mut client, "the probe syntax note", |msg| {
+        matches!(msg, ServerMsg::SyntaxNote { .. })
+    });
+    let ServerMsg::SyntaxNote { note } = msg else {
+        unreachable!();
+    };
+    assert_eq!(note.key.session_id, "probe-e2e");
+    assert_eq!(note.key.agent_id, "");
+    assert_eq!(note.file_rel, "src/a.ts");
+    assert_eq!(note.edit_ms, post_ms);
+    assert!(note.emitted_ms >= post_ms, "{note:?}");
+    assert_eq!(note.text, "src/a.ts: 2 lines after edit");
+    assert_eq!(
+        note.note_id,
+        format!("{}:src/a.ts:{post_ms}", note.card_id),
+        "the exact note identity"
+    );
+
+    // The note names the same card the desk sees for this turn.
+    let card = probe_card(&mut client, false);
+    assert_eq!(card.session_id, "probe-e2e");
+    assert_eq!(card.card_id, note.card_id);
+
+    // The desk ack is persisted by the daemon's rotating log, not just held in memory.
+    client.send(&ClientMsg::SyntaxNoteAck {
+        note_id: note.note_id.clone(),
+        event: NoteEvent::Rendered,
+        at_ms: now_ms(),
+        live: true,
+    });
+    let wanted = format!("syntax-note: id={} edit_to_emit_ms=", note.note_id);
+    wait_until("the ack line in the daemon log", || {
+        fs::read_to_string(log_path(&layout.home)).is_ok_and(|log| {
+            log.lines()
+                .any(|line| line.contains(&wanted) && line.contains("edit_to_render_ms="))
+        })
+    });
+    quit(&mut daemon, &mut client);
+}
+
+#[test]
+fn probe_unset_never_emits_a_note_for_the_same_eligible_edit() {
+    let layout = layout();
+    init_git_repo(&layout.repo);
+    seed(&layout, "echo");
+    consent_repo(&layout);
+    let mut daemon = spawn_daemon_probe(&layout, false);
+    let mut client = subscribe(&layout.home);
+    wait_capture_ready(&layout);
+
+    let (_post_ms, _file) = seed_probe_edit(&layout);
+
+    // The same eligible data the probe-on case turns into a note also produced a published card
+    // whose block carries the seeded version, so the edit's capture receipt was really processed.
+    let card = probe_card(&mut client, true);
+    assert_eq!(card.session_id, "probe-e2e");
+    let after = "a".repeat(64);
+    assert!(
+        card.blocks
+            .iter()
+            .any(|block| block.path == "src/a.ts" && block.after.as_deref() == Some(after.as_str())),
+        "the card must carry the version the probe would have noted: {card:?}"
+    );
+
+    // One more synchronous request drains everything already queued; a note here would fail.
+    client.send(&ClientMsg::Set {
+        id: 8,
+        name: "cards".into(),
+        value: json!(true),
+    });
+    let start = Instant::now();
+    loop {
+        let msg = client.recv();
+        assert!(
+            !matches!(msg, ServerMsg::SyntaxNote { .. }),
+            "the probe is off, so no note may reach the desk: {msg:?}"
+        );
+        if matches!(&msg, ServerMsg::Ack { id: 8, .. }) {
+            break;
+        }
+        assert!(start.elapsed() < GUARD, "the set ack never arrived");
+    }
+    quit(&mut daemon, &mut client);
+    let log = fs::read_to_string(log_path(&layout.home)).unwrap_or_default();
+    assert!(
+        !log.contains("syntax-note:"),
+        "the probe is off, so nothing may log a syntax note: {log:?}"
+    );
+}
+
+/// Replays one edit turn whose store version sits in the capture window; returns
+/// `(post_ms, target_path)`.
+fn seed_probe_edit(layout: &Layout) -> (u64, String) {
+    let root = root_text(layout);
+    let file = format!("{root}/src/a.ts");
+    let t0 = now_ms();
+    let post_ms = t0 + 2;
+    seed_version(layout, "src/a.ts", post_ms, &"a".repeat(64), "one\ntwo\n");
+    let shared = |name: &str, recv_ms: u64, extra: Value| {
+        let mut event = json!({
+            "hook_event_name": name,
+            "session_id": "probe-e2e",
+            "turn_id": "probe-turn",
+            "cwd": root,
+        });
+        if let Value::Object(fields) = extra {
+            for (key, value) in fields {
+                event[key] = value;
+            }
+        }
+        write_spool_event(&layout.home, recv_ms, recv_ms - t0, event);
+    };
+    shared("UserPromptSubmit", t0, json!({"prompt": "fix it"}));
+    shared(
+        "PreToolUse",
+        t0 + 1,
+        json!({"tool_name": "Edit", "tool_use_id": "edit-1", "target_path": file}),
+    );
+    shared(
+        "PostToolUse",
+        post_ms,
+        json!({"tool_name": "Edit", "tool_use_id": "edit-1", "target_path": file}),
+    );
+    shared("Stop", t0 + 3, json!({}));
+    (post_ms, file)
+}
+
+/// A committed git repo, so the daemon resolves a real root for the session cwd.
+fn init_git_repo(repo: &Path) {
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "--quiet", "--template="]);
+    fs::write(repo.join("README.md"), "fixture\n").expect("write README");
+    git(&["add", "--", "README.md"]);
+    git(&[
+        "-c",
+        "user.name=Rocky",
+        "-c",
+        "user.email=rocky@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--quiet",
+        "-m",
+        "init",
+    ]);
+}
+
+/// Appends one version and its object to the repo's Listening store.
+fn seed_version(layout: &Layout, file_rel: &str, ts: u64, sha: &str, text: &str) {
+    let store = listening_store_dir(&layout.home, &repo_id(&root_text(layout), cfg!(windows)));
+    fs::create_dir_all(store.join("objects")).expect("create store objects");
+    fs::write(store.join("objects").join(sha), text).expect("write object");
+    let mut events = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(store.join("events.jsonl"))
+        .expect("open store events");
+    writeln!(
+        events,
+        "{}",
+        json!({
+            "v": 1,
+            "node": "file_version",
+            "ts": ts,
+            "refs": {"fileRel": file_rel, "version": sha, "created": true},
+        })
+    )
+    .expect("append store event");
+}
+
+/// Writes one spool event record, named in receive order.
+fn write_spool_event(home: &Path, recv_ms: u64, seq: u64, event: Value) {
+    let spool = spool_dir(home);
+    fs::create_dir_all(&spool).expect("create spool dir");
+    fs::write(
+        spool.join(format!("{recv_ms:013}-{seq:03}.json")),
+        json!({
+            "v": 1,
+            "harness": "claude-code",
+            "recv_ms": recv_ms,
+            "kind": "event",
+            "event": event,
+        })
+        .to_string(),
+    )
+    .expect("write spool event");
+}
+
+/// The published card for the probe test's turn, polled until it appears.
+fn probe_card(client: &mut transport::Client, reject_notes: bool) -> rocky_proto::cards::Card {
+    let start = Instant::now();
+    loop {
+        client.send(&ClientMsg::Cards {
+            id: 7,
+            query: None,
+            before: None,
+            limit: 10,
+            translate_to: None,
+        });
+        let want = |msg: &ServerMsg| matches!(msg, ServerMsg::Cards { id: 7, .. });
+        let msg = if reject_notes {
+            read_until_no_note(client, "a cards reply", want)
+        } else {
+            read_until(client, "a cards reply", want)
+        };
+        if let ServerMsg::Cards { items, .. } = msg
+            && let Some(card) = items
+                .into_iter()
+                .find(|card| card.session_id == "probe-e2e")
+        {
+            return card;
+        }
+        assert!(start.elapsed() < GUARD, "the probe card never appeared");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Like [`read_until`], but a syntax note anywhere on the way fails the test.
+fn read_until_no_note(
+    client: &mut transport::Client,
+    what: &str,
+    want: impl Fn(&ServerMsg) -> bool,
+) -> ServerMsg {
+    let start = Instant::now();
+    loop {
+        let msg = client.recv();
+        assert!(
+            !matches!(msg, ServerMsg::SyntaxNote { .. }),
+            "an unexpected syntax note arrived while waiting for {what}: {msg:?}"
+        );
+        if want(&msg) {
+            return msg;
+        }
+        assert!(start.elapsed() < GUARD, "{what} never arrived");
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
 }
 
 #[cfg(windows)]

@@ -14,8 +14,8 @@
 //!
 //! The daemon builds the worker only when [`probe_enabled`] reads the literal `1` from
 //! [`PROBE_ENV`]; otherwise nothing here runs, so the daemon behaves exactly as before the
-//! probe. A daemon that gates by consent calls [`SyntaxNotes::retain_roots`] before every
-//! broadcast.
+//! probe. Every broadcast goes through [`SyntaxNotes::service`], which re-checks the current
+//! consent set before it stamps or drains anything.
 //!
 //! Replay safety does not depend on ordering. A note is emitted for a version in its job's
 //! window (`edit_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
@@ -307,6 +307,8 @@ pub struct SyntaxNotes {
     log: VecDeque<String>,
     remembered: VecDeque<(String, NoteTimes)>,
     dropped: u64,
+    /// Jobs handed to the worker, for tests that prove a revoked receipt dispatched none.
+    dispatched: u64,
 }
 
 impl SyntaxNotes {
@@ -345,6 +347,7 @@ impl SyntaxNotes {
             log,
             remembered: VecDeque::new(),
             dropped: 0,
+            dispatched: 0,
         }
     }
 
@@ -401,7 +404,7 @@ impl SyntaxNotes {
         for job in jobs {
             let root = job.root.clone();
             match self.jobs.try_send(job) {
-                Ok(()) => {}
+                Ok(()) => self.dispatched = self.dispatched.saturating_add(1),
                 Err(TrySendError::Full(_)) => {
                     self.dropped = self.dropped.saturating_add(1);
                     self.push_log(format!(
@@ -420,13 +423,16 @@ impl SyntaxNotes {
         }
     }
 
-    /// Drains finished notes for the daemon's broadcast at `now_ms`, without blocking.
+    /// One broadcast pass: pump, discard what the gates disallow, stamp, remember, and drain.
     ///
-    /// Every note is stamped once here, so `emitted_ms` is the broadcast time the daemon will
-    /// use and an ack's `edit_to_emit_ms` includes the capture-to-drain gap. A daemon that gates
-    /// by consent calls [`Self::retain_roots`] just before this.
-    pub fn service(&mut self, now_ms: u64) -> Vec<ServerMsg> {
+    /// Every note is stamped here with `now_ms`, the daemon's broadcast time, so an ack's
+    /// `edit_to_emit_ms` includes the capture-to-drain gap. A worker result that arrived since
+    /// the last pass is pumped first and then filtered against `allowed`, so an in-flight note
+    /// for a root whose consent ended can never be stamped or broadcast. A result that arrives
+    /// while this runs stays in the channel and is checked on the next pass.
+    pub fn service(&mut self, allowed: &BTreeSet<String>, now_ms: u64) -> Vec<ServerMsg> {
         self.pump();
+        self.forget_disallowed(allowed);
         let drained: Vec<QueuedNote> = self.pending.drain(..).collect();
         let mut out = Vec::with_capacity(drained.len());
         for mut queued in drained {
@@ -437,27 +443,51 @@ impl SyntaxNotes {
         out
     }
 
-    /// Drops notes waiting for the broadcast whose root is no longer allowed.
-    ///
-    /// The daemon re-reads the card and capture gates every pass and calls this just before
-    /// [`Self::service`], so a note built for a root whose consent ended cannot reach a desk.
-    /// Only a count is logged; a root never enters the protocol.
-    pub fn retain_roots(&mut self, allowed: &BTreeSet<String>) -> usize {
+    /// Awaited direct edits the worker still holds for a capture (test seam).
+    #[doc(hidden)]
+    pub fn held_edits(&self) -> usize {
+        self.awaited.len()
+    }
+
+    /// Jobs handed to the worker so far (test seam).
+    #[doc(hidden)]
+    pub fn dispatched_jobs(&self) -> u64 {
+        self.dispatched
+    }
+
+    /// Pumps finished worker results and returns how many wait for the broadcast (test seam).
+    #[doc(hidden)]
+    pub fn pending_notes(&mut self) -> usize {
         self.pump();
-        if self.pending.is_empty() {
+        self.pending.len()
+    }
+
+    /// Drops awaited edits and pending notes for roots outside `allowed`.
+    ///
+    /// The daemon re-reads the card and capture gates every pass and passes that set here, so a
+    /// note or edit built for a root whose consent ended cannot survive to a later broadcast.
+    /// Only counts are logged; a root never enters the protocol.
+    fn forget_disallowed(&mut self, allowed: &BTreeSet<String>) -> usize {
+        if self.awaited.is_empty() && self.pending.is_empty() {
             return 0;
         }
         let allowed: HashSet<String> = allowed
             .iter()
             .map(|root| canonical_path(root, cfg!(windows)))
             .collect();
-        let before = self.pending.len();
-        self.pending.retain(|queued| allowed.contains(&queued.root));
-        let dropped = before - self.pending.len();
-        if dropped > 0 {
-            self.push_log(format!("syntax-note: notes dropped not_allowed={dropped}"));
+        let awaited = self.awaited.len();
+        self.awaited.retain(|root, _| allowed.contains(root));
+        let edits = awaited - self.awaited.len();
+        if edits > 0 {
+            self.push_log(format!("syntax-note: edits dropped not_allowed={edits}"));
         }
-        dropped
+        let pending = self.pending.len();
+        self.pending.retain(|queued| allowed.contains(&queued.root));
+        let notes = pending - self.pending.len();
+        if notes > 0 {
+            self.push_log(format!("syntax-note: notes dropped not_allowed={notes}"));
+        }
+        edits + notes
     }
 
     /// Logs the round trip the desk reported for a note this worker emitted.

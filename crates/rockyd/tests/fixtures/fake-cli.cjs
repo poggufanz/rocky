@@ -78,6 +78,7 @@ function listen() {
       const lines = readline.createInterface({ input: process.stdin });
       lines.on("line", (line) => {
         logLine(line);
+        const started_ms = Date.now();
         out({
           v: 1,
           kind: "result",
@@ -85,6 +86,7 @@ function listen() {
           coverage: "complete",
           gaps: 0,
           reason: null,
+          started_ms,
           at_ms: Date.now(),
         });
       });

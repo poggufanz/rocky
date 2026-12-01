@@ -13,9 +13,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rocky_proto::paths::{desk_dir, socket_path};
-use rocky_proto::pipe::{ClientMsg, Health, ServerMsg, Status, decode, encode};
+use rocky_proto::pipe::{AgentKey, ClientMsg, Health, ServerMsg, Status, decode, encode};
 use rocky_proto::settings::Settings;
-use rockyd::server::{BindError, Hub, serve};
+use rocky_proto::syntax::NoteEvent;
+use rockyd::server::{BindError, Control, Hub, serve};
 use tempfile::TempDir;
 
 const GUARD: Duration = Duration::from_secs(10);
@@ -170,6 +171,78 @@ fn stale_socket_file_is_replaced() {
     client.send(&hello_line());
     let hello: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
     assert!(matches!(hello, ServerMsg::Hello { .. }), "{hello:?}");
+}
+
+/// Next control message, guarded like the pipe tests' helper.
+fn next_control(rx: &mpsc::Receiver<Control>) -> Control {
+    let start = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(c) => return c,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(start.elapsed() < GUARD, "control never arrived");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("control gone"),
+        }
+    }
+}
+
+#[test]
+fn syntax_note_ack_reaches_control_without_a_reply() {
+    let _serial = serialize();
+    let home = home();
+    let hub = Arc::new(Hub::new());
+    let (control_tx, control_rx) = mpsc::channel();
+    let _handle = serve(
+        home.path(),
+        Arc::clone(&hub),
+        Arc::new(snapshot_msg),
+        control_tx,
+    )
+    .unwrap();
+
+    let mut client = connect(&socket_path(home.path()));
+    client.send(&hello_line());
+    let hello: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
+    assert!(matches!(hello, ServerMsg::Hello { .. }), "{hello:?}");
+    client.send(&encode(&ClientMsg::Subscribe));
+    let snap: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
+    assert!(matches!(snap, ServerMsg::Snapshot { .. }), "{snap:?}");
+
+    let ack = ClientMsg::SyntaxNoteAck {
+        note_id: "card-1:src/a.ts:42".into(),
+        event: NoteEvent::Rendered,
+        at_ms: 1_700_000_000_900,
+        live: true,
+    };
+    client.send(&encode(&ack));
+    let Control::SyntaxNoteAck { ack: relayed } = next_control(&control_rx) else {
+        panic!("expected Control::SyntaxNoteAck");
+    };
+    assert_eq!(relayed, ack);
+
+    // No reply is owed: the next request still routes and answers on the same socket.
+    let key = AgentKey {
+        session_id: "s1".into(),
+        agent_id: String::new(),
+    };
+    client.send(&encode(&ClientMsg::Timeline {
+        id: 7,
+        key: key.clone(),
+    }));
+    let Control::Timeline { id, reply, .. } = next_control(&control_rx) else {
+        panic!("expected Control::Timeline");
+    };
+    assert_eq!(id, 7);
+    reply
+        .send(ServerMsg::Timeline {
+            id,
+            key,
+            entries: Vec::new(),
+        })
+        .unwrap();
+    let reply: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
+    assert!(matches!(reply, ServerMsg::Timeline { id: 7, .. }));
 }
 
 #[test]

@@ -16,7 +16,9 @@ use capture_loop::CaptureLoop;
 use guard_loop::GuardLoop;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rocky_proto::history::{HISTORY_VERSION, HistoryBody, HistoryLine};
-use rocky_proto::paths::{desk_dir, history_dir, log_path, rocky_home, settings_path, spool_dir};
+use rocky_proto::paths::{
+    canonical_path, desk_dir, history_dir, log_path, rocky_home, settings_path, spool_dir,
+};
 use rocky_proto::pipe::{
     AgentKey, AgentStatus, CaptureHealth, Health, LINE_CAP, PendingRepo, PromptText, RepoInfo,
     ServerMsg, SetupAction, SetupHealth, StatusOp, encode,
@@ -271,6 +273,9 @@ fn main() {
     // ponytail: probe gate until the real note surface ships; remove with it
     let mut syntax =
         probe_enabled(|key| std::env::var(key).ok()).then(|| SyntaxNotes::new(home.clone()));
+    if syntax.is_some() {
+        log.line("syntax-note: probe on");
+    }
 
     let mut guards = GuardLoop::new(home.clone(), &log, now_ms());
     guards.check(&shared, &hub, &log);
@@ -283,7 +288,8 @@ fn main() {
         &mut guards,
         &mut cards,
         None,
-        syntax.as_mut(),
+        // The startup replay has no capture loop, so the probe stays live-only.
+        None,
     );
     guards.check(&shared, &hub, &log);
     let mut config_dirs = claude_config_dirs(&home);
@@ -617,7 +623,10 @@ fn rescan_with(
     if cards_enabled {
         let flushes = cards.on_ingest(&out, &mut cached_resolve, now);
         if let Some(cap) = captures {
-            hand_flush_edits(&flushes, syntax);
+            // Read the live ownership once, then hand only admitted edits to the probe. `flush`
+            // re-checks the same ownership itself, so unowned roots keep their old behavior.
+            let owned = cap.owned_roots();
+            hand_flush_edits(&flushes, &owned, syntax);
             for req in flushes {
                 cap.flush(&req.root, now);
             }
@@ -639,26 +648,43 @@ fn rescan_with(
 
 /// Tells the probe worker about the direct edits its following captures will cover.
 ///
-/// Only a direct `EditDone` flush carries an edit; command flushes and turn-close catch-ups
-/// reach capture exactly as before. With the probe off the worker is `None`, so every edit is
-/// ignored.
-fn hand_flush_edits(flushes: &[FlushRequest], mut syntax: Option<&mut SyntaxNotes>) {
+/// Only a direct `EditDone` flush carries an edit, and only a root capture owns right now is
+/// admitted: command flushes and turn-close catch-ups reach capture exactly as before, and an
+/// unowned repo never enters the awaited map or logs its path on expiry. With the probe off the
+/// worker is `None`, so every edit is ignored.
+fn hand_flush_edits(
+    flushes: &[FlushRequest],
+    owned_roots: &std::collections::BTreeSet<String>,
+    mut syntax: Option<&mut SyntaxNotes>,
+) {
     let Some(notes) = syntax.as_mut() else {
         return;
     };
     for req in flushes {
-        if let Some(edit) = req.edit.clone() {
+        let Some(edit) = req.edit.clone() else {
+            continue;
+        };
+        if root_allowed(&edit.root, owned_roots) {
             notes.on_edit(edit);
         }
     }
 }
 
+/// Whether `root` is one of `allowed`, compared with the canonical spelling the worker uses.
+fn root_allowed(root: &str, allowed: &std::collections::BTreeSet<String>) -> bool {
+    let canonical = canonical_path(root, cfg!(windows));
+    allowed
+        .iter()
+        .any(|candidate| canonical_path(candidate, cfg!(windows)) == canonical)
+}
+
 /// Hands one capture receipt to the probe worker and broadcasts what it produced.
 ///
-/// The consent gates are read here, at the broadcast boundary: a note for a root whose capture
-/// or card consent ended before this pass is dropped before it can reveal a path. Only the roots
-/// capture currently owns are kept, and only while cards are on. With the probe off nothing
-/// runs, so the daemon behaves exactly as before.
+/// Both consent gates are read here, at the dispatch and broadcast boundary: receipts for roots
+/// capture no longer owns are not dispatched, a note or awaited edit for a root whose capture or
+/// card consent ended is discarded before it can reveal a path, and only a still-allowed note is
+/// stamped and broadcast. With the probe off nothing runs, so the daemon behaves exactly as
+/// before.
 fn service_syntax_notes(
     syntax: &mut Option<SyntaxNotes>,
     capture_results: &[CaptureResult],
@@ -671,17 +697,19 @@ fn service_syntax_notes(
     let Some(notes) = syntax.as_mut() else {
         return;
     };
-    notes.on_capture(capture_results, now_ms);
-    let allowed = {
+    let cards_on = {
         let s = shared.lock().unwrap();
-        if s.settings.cards && !s.cards_removed {
-            owned_roots.clone()
-        } else {
-            std::collections::BTreeSet::new()
-        }
+        s.settings.cards && !s.cards_removed
     };
-    notes.retain_roots(&allowed);
-    for msg in notes.service(now_ms) {
+    let no_roots = std::collections::BTreeSet::new();
+    let allowed = if cards_on { owned_roots } else { &no_roots };
+    let admitted: Vec<CaptureResult> = capture_results
+        .iter()
+        .filter(|result| root_allowed(&result.root, allowed))
+        .cloned()
+        .collect();
+    notes.on_capture(&admitted, now_ms);
+    for msg in notes.service(allowed, now_ms) {
         hub.broadcast(&msg);
     }
     for line in notes.drain_log() {
@@ -1233,6 +1261,7 @@ mod tests {
     };
     use rocky_proto::paths::canonical_path;
     use rockyd::cards::store::ObjectRead;
+    use std::path::PathBuf;
 
     fn make_test_shared(home: &Path) -> Arc<Mutex<Shared>> {
         Arc::new(Mutex::new(Shared {
@@ -2948,7 +2977,7 @@ mod tests {
             flush.edit.is_some(),
             "the replay must carry probe facts or the off case proves nothing"
         );
-        hand_flush_edits(&flushes, syntax.as_mut());
+        hand_flush_edits(&flushes, &owned, syntax.as_mut());
         service_syntax_notes(
             &mut syntax,
             &[probe_receipt(&root, post_ms)],
@@ -3014,7 +3043,7 @@ mod tests {
             flush.edit.as_ref().map(|edit| edit.file_rel.as_str()),
             Some("src/a.ts")
         );
-        hand_flush_edits(&flushes, syntax.as_mut());
+        hand_flush_edits(&flushes, &owned, syntax.as_mut());
 
         let drain = post_ms + 41;
         service_syntax_notes(
@@ -3054,7 +3083,11 @@ mod tests {
                 agent_id: String::new(),
             }
         );
-        assert_eq!(note.card_id.len(), 32, "the note names a card");
+        assert_eq!(
+            note.card_id,
+            rockyd::cards::harness_card_id("probe-session", "", "probe-turn"),
+            "the note names the turn's card"
+        );
         assert_eq!(note.file_rel, "src/a.ts");
         assert_eq!(note.emitted_ms, drain, "the broadcast time is the stamp");
         assert_eq!(note.text, "src/a.ts: 2 lines after edit");
@@ -3096,6 +3129,15 @@ mod tests {
 
         let at = now_ms().saturating_sub(2_000);
         let post_ms = at + 100;
+        // An eligible version sits in the window, so a command that did start a job would emit.
+        write_probe_version(
+            &home,
+            &root,
+            "src/a.ts",
+            post_ms,
+            &"b".repeat(64),
+            "one\ntwo\n",
+        );
         let flushes = engine.on_ingest(
             &rockyd::spool::IngestOutput {
                 events: command_events(&root, "probe-session", "command-turn", at),
@@ -3109,7 +3151,7 @@ mod tests {
             flushes.iter().all(|flush| flush.edit.is_none()),
             "{flushes:?}"
         );
-        hand_flush_edits(&flushes, syntax.as_mut());
+        hand_flush_edits(&flushes, &owned, syntax.as_mut());
         service_syntax_notes(
             &mut syntax,
             &[probe_receipt(&root, post_ms)],
@@ -3127,6 +3169,265 @@ mod tests {
                 .iter()
                 .any(|msg| matches!(msg, ServerMsg::SyntaxNote { .. })),
             "a command flush never starts a probe job"
+        );
+    }
+
+    /// One isolated probe fixture wired like the daemon loop: temp home, one owned git root,
+    /// engine, worker, hub and rotating log.
+    struct ProbeLoop {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+        root: String,
+        shared: Arc<Mutex<Shared>>,
+        hub: Hub,
+        rx: mpsc::Receiver<String>,
+        log: RotatingLog,
+        owned: std::collections::BTreeSet<String>,
+        repo: RepoInfo,
+        engine: Engine,
+        syntax: Option<SyntaxNotes>,
+    }
+
+    impl ProbeLoop {
+        fn new(probe: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().to_path_buf();
+            let root = canonical_path(&home.join("repo").to_string_lossy(), cfg!(windows));
+            let hub = Hub::new();
+            ProbeLoop {
+                rx: hub.subscribe_for_test(),
+                shared: make_test_shared(&home),
+                log: RotatingLog::new(&log_path(&home)),
+                owned: std::collections::BTreeSet::from([root.clone()]),
+                repo: RepoInfo {
+                    root: Some(root.clone()),
+                    ..stub_repo_resolver("")
+                },
+                engine: Engine::new(home.clone(), 1).with_user_home(None),
+                syntax: probe.then(|| SyntaxNotes::new(home.clone())),
+                hub,
+                root,
+                home,
+                _temp: temp,
+            }
+        }
+
+        /// Replays one eligible edit, hands its flush to the probe, and returns `post_ms`.
+        fn edit(&mut self, session: &str, turn: &str, at: u64) -> u64 {
+            let post_ms = at + 100;
+            write_probe_version(
+                &self.home,
+                &self.root,
+                "src/a.ts",
+                post_ms,
+                &format!("{post_ms:064x}"),
+                "one\ntwo\n",
+            );
+            let repo = self.repo.clone();
+            let flushes = self.engine.on_ingest(
+                &rockyd::spool::IngestOutput {
+                    events: probe_edit_events(&self.root, session, turn, at),
+                    ..Default::default()
+                },
+                &mut |_| repo.clone(),
+                now_ms(),
+            );
+            assert!(
+                flushes.iter().any(|flush| flush.edit.is_some()),
+                "the replay must carry probe facts: {flushes:?}"
+            );
+            hand_flush_edits(&flushes, &self.owned, self.syntax.as_mut());
+            post_ms
+        }
+
+        fn receipt(&self, post_ms: u64) -> CaptureResult {
+            probe_receipt(&self.root, post_ms)
+        }
+
+        fn service(
+            &mut self,
+            results: &[CaptureResult],
+            owned: &std::collections::BTreeSet<String>,
+            now_ms: u64,
+        ) {
+            service_syntax_notes(
+                &mut self.syntax,
+                results,
+                owned,
+                &self.shared,
+                &self.hub,
+                &self.log,
+                now_ms,
+            );
+        }
+
+        fn notes(&self) -> Vec<rocky_proto::syntax::SyntaxNote> {
+            drain_server_msgs(&self.rx)
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    ServerMsg::SyntaxNote { note } => Some(note),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn held_edits(&self) -> usize {
+            self.syntax.as_ref().unwrap().held_edits()
+        }
+
+        fn pending_notes(&mut self) -> usize {
+            self.syntax.as_mut().unwrap().pending_notes()
+        }
+
+        fn dispatched_jobs(&self) -> u64 {
+            self.syntax.as_ref().unwrap().dispatched_jobs()
+        }
+
+        fn log_text(&self) -> String {
+            std::fs::read_to_string(log_path(&self.home)).unwrap_or_default()
+        }
+    }
+
+    /// Polls until the worker has finished `want` notes, without letting the gate see them.
+    fn wait_probe_pending(probe: &mut ProbeLoop, want: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe.pending_notes() < want {
+            assert!(
+                Instant::now() < deadline,
+                "the worker never finished {want} notes"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn late_result_after_revocation_is_never_broadcast() {
+        let mut probe = ProbeLoop::new(true);
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = probe.edit("probe-session", "probe-turn", at);
+        let receipt = probe.receipt(post_ms);
+        let owned = probe.owned.clone();
+        probe.service(&[receipt], &owned, post_ms + 41);
+
+        // The worker finishes after that pass, so the note is already pending when the root is
+        // revoked. One gated service call must pump it and still refuse to stamp or broadcast it.
+        assert_eq!(
+            probe.dispatched_jobs(),
+            1,
+            "the admitted receipt queued one job"
+        );
+        wait_probe_pending(&mut probe, 1);
+        let revoked = std::collections::BTreeSet::new();
+        probe.service(&[], &revoked, post_ms + 100);
+
+        assert!(
+            probe.notes().is_empty(),
+            "a note for a revoked root must not reach the desk"
+        );
+        assert_eq!(
+            probe.pending_notes(),
+            0,
+            "the pending note is discarded, not held"
+        );
+        assert!(
+            probe.log_text().contains("notes dropped not_allowed=1"),
+            "the drop is disclosed: {:?}",
+            probe.log_text()
+        );
+    }
+
+    #[test]
+    fn revoked_or_disabled_awaits_are_discarded() {
+        let mut probe = ProbeLoop::new(true);
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = probe.edit("probe-session", "probe-turn", at);
+        assert_eq!(probe.held_edits(), 1, "the admitted edit is awaited");
+
+        // Cards off: the card gate alone must clear the awaited edit.
+        probe.shared.lock().unwrap().settings.cards = false;
+        let owned = probe.owned.clone();
+        probe.service(&[], &owned, post_ms + 1);
+        assert_eq!(probe.held_edits(), 0, "cards off discards the await");
+        assert!(
+            probe.log_text().contains("edits dropped not_allowed=1"),
+            "the drop is disclosed: {:?}",
+            probe.log_text()
+        );
+
+        // Cards removed: same result with a fresh await.
+        {
+            let mut s = probe.shared.lock().unwrap();
+            s.settings.cards = true;
+            s.cards_removed = true;
+        }
+        let post_ms = probe.edit("probe-session", "probe-turn-2", post_ms + 1_000);
+        assert_eq!(probe.held_edits(), 1);
+        probe.service(&[], &owned, post_ms + 1);
+        assert_eq!(probe.held_edits(), 0, "cards removed discards the await");
+
+        // Consent gone with cards on: the capture gate discards it too.
+        {
+            let mut s = probe.shared.lock().unwrap();
+            s.cards_removed = false;
+            s.settings.cards = true;
+        }
+        let post_ms = probe.edit("probe-session", "probe-turn-3", post_ms + 1_000);
+        assert_eq!(probe.held_edits(), 1);
+        probe.service(&[], &std::collections::BTreeSet::new(), post_ms + 1);
+        assert_eq!(probe.held_edits(), 0, "revoked consent discards the await");
+    }
+
+    #[test]
+    fn receipt_for_a_revoked_root_is_not_dispatched() {
+        let mut probe = ProbeLoop::new(true);
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = probe.edit("probe-session", "probe-turn", at);
+        assert_eq!(probe.held_edits(), 1, "the admitted edit is awaited");
+
+        // Consent ended before this receipt arrived: it must not match the await or queue a job.
+        let receipt = probe.receipt(post_ms);
+        probe.service(&[receipt], &std::collections::BTreeSet::new(), post_ms + 41);
+        assert_eq!(
+            probe.dispatched_jobs(),
+            0,
+            "a receipt for an unowned root starts no worker job"
+        );
+        assert_eq!(probe.held_edits(), 0, "the await is discarded, not matched");
+        assert_eq!(probe.pending_notes(), 0);
+        assert!(probe.notes().is_empty());
+        assert!(
+            probe.log_text().contains("edits dropped not_allowed=1"),
+            "the discard is disclosed: {:?}",
+            probe.log_text()
+        );
+    }
+
+    #[test]
+    fn unowned_edit_is_never_awaited() {
+        let mut probe = ProbeLoop::new(true);
+        let at = now_ms().saturating_sub(2_000);
+        let repo = probe.repo.clone();
+        let flushes = probe.engine.on_ingest(
+            &rockyd::spool::IngestOutput {
+                events: probe_edit_events(&probe.root, "probe-session", "probe-turn", at),
+                ..Default::default()
+            },
+            &mut |_| repo.clone(),
+            now_ms(),
+        );
+        assert!(
+            flushes.iter().all(|flush| flush.edit.is_some()),
+            "the edit flush carries probe facts"
+        );
+        hand_flush_edits(
+            &flushes,
+            &std::collections::BTreeSet::new(),
+            probe.syntax.as_mut(),
+        );
+        assert_eq!(
+            probe.held_edits(),
+            0,
+            "an unowned repo must not enter the awaited map"
         );
     }
 

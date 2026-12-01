@@ -1766,7 +1766,10 @@ pub fn card_id(session_id: &str, agent_id: &str, started_ms: u64) -> String {
     render_card_id(hash)
 }
 
-fn harness_card_id(session_id: &str, agent_id: &str, turn_id: &str) -> String {
+/// Computes the harness-turn identifier for a turn that has a native `turn_id`.
+///
+/// Public so the daemon's tests can assert the exact identity a probe note carries.
+pub fn harness_card_id(session_id: &str, agent_id: &str, turn_id: &str) -> String {
     let mut hash = Sha256::new();
     for field in [session_id, agent_id, turn_id] {
         hash.update((field.len() as u64).to_be_bytes());
