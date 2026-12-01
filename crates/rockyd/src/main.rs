@@ -3306,11 +3306,13 @@ mod tests {
         let at = now_ms().saturating_sub(2_000);
         let post_ms = probe.edit("probe-session", "probe-turn", at);
         let receipt = probe.receipt(post_ms);
-        let owned = probe.owned.clone();
-        probe.service(&[receipt], &owned, post_ms + 41);
+        probe
+            .syntax
+            .as_mut()
+            .unwrap()
+            .on_capture(&[receipt], post_ms + 41);
 
-        // The worker finishes after that pass, so the note is already pending when the root is
-        // revoked. One gated service call must pump it and still refuse to stamp or broadcast it.
+        // Wait for the result without giving an allowed service pass a chance to broadcast it.
         assert_eq!(
             probe.dispatched_jobs(),
             1,

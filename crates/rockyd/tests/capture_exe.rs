@@ -370,8 +370,7 @@ fn wait_capture_ready(layout: &Layout) {
 
 #[test]
 fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
-    let layout = layout();
-    init_git_repo(&layout.repo);
+    let layout = git_layout();
     seed(&layout, "echo");
     consent_repo(&layout);
     let mut daemon = spawn_daemon_probe(&layout, true);
@@ -421,8 +420,7 @@ fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
 
 #[test]
 fn probe_unset_never_emits_a_note_for_the_same_eligible_edit() {
-    let layout = layout();
-    init_git_repo(&layout.repo);
+    let layout = git_layout();
     seed(&layout, "echo");
     consent_repo(&layout);
     let mut daemon = spawn_daemon_probe(&layout, false);
@@ -506,8 +504,13 @@ fn seed_probe_edit(layout: &Layout) -> (u64, String) {
     (post_ms, file)
 }
 
-/// A committed git repo, so the daemon resolves a real root for the session cwd.
-fn init_git_repo(repo: &Path) {
+/// Use the same resolved repo root for fixtures and the daemon's Git lookup.
+fn git_layout() -> Layout {
+    let mut layout = layout();
+    let repo = fs::canonicalize(&layout.repo).expect("resolve fixture repo");
+    let root = repo.to_str().expect("fixture repo path is UTF-8");
+    layout.repo = PathBuf::from(root.strip_prefix(r"\\?\").unwrap_or(root));
+    let repo = &layout.repo;
     let git = |args: &[&str]| {
         let status = Command::new("git")
             .args(args)
@@ -538,6 +541,7 @@ fn init_git_repo(repo: &Path) {
         "-m",
         "init",
     ]);
+    layout
 }
 
 /// Appends one version and its object to the repo's Listening store.
