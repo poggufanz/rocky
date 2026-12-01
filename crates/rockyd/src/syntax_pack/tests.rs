@@ -465,6 +465,38 @@ fn linked_intermediate_pack_directories_are_refused() {
 }
 
 #[test]
+fn replacing_the_packs_root_with_a_link_triggers_one_reload() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "rust", "dev");
+    write_marker(home.path(), &unpinned_marker("rust"));
+    let (loaded, logs) = InstalledPacks::load(home.path());
+    assert!(logs.is_empty(), "{logs:?}");
+    assert!(loaded.covers(Lang::Rust));
+    assert!(!loaded.changed_since_load(home.path()));
+
+    let packs_root = home.path().join("packs");
+    let real = home.path().join("packs-real");
+    fs::rename(&packs_root, &real).unwrap();
+    if !link_directory(&real, &packs_root) {
+        eprintln!("directory links are unavailable; skipping the packs reload case");
+        return;
+    }
+
+    let (refused, logs) = InstalledPacks::load(home.path());
+    assert!(!refused.covers(Lang::Rust));
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(logs[0].contains("syntax-pack: packs refused"), "{logs:?}");
+    assert_eq!(
+        (
+            loaded.changed_since_load(home.path()),
+            refused.changed_since_load(home.path()),
+        ),
+        (true, false),
+        "the swap must invalidate loaded packs and the refusal must settle"
+    );
+}
+
+#[test]
 fn non_directory_pack_components_are_refused() {
     let root_file = tempfile::tempdir().unwrap();
     fs::write(root_file.path().join("packs"), "not a directory").unwrap();

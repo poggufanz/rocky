@@ -99,7 +99,7 @@ impl InstalledPacks {
                 return (installed, logs);
             }
         }
-        installed.marker = marker_stamp(&marker_path);
+        installed.marker = marker_stamp(&dir);
 
         let bytes = match read_json(&marker_path) {
             Ok(Some(bytes)) => bytes,
@@ -194,9 +194,9 @@ impl InstalledPacks {
         self.coverage
     }
 
-    /// Whether `installed.json` changed since this load.
+    /// Whether the installed marker or its availability changed since this load.
     pub fn changed_since_load(&self, rocky_home: &Path) -> bool {
-        marker_stamp(&packs_dir(rocky_home).join(MARKER_FILE)) != self.marker
+        marker_stamp(&packs_dir(rocky_home)) != self.marker
     }
 }
 
@@ -318,8 +318,11 @@ fn pack_version_dir(packs_dir: &Path, id: &str, version: &str) -> Result<PathBuf
     Ok(version_dir)
 }
 
-fn marker_stamp(path: &Path) -> Option<MarkerStamp> {
-    let metadata = fs::symlink_metadata(path).ok()?;
+fn marker_stamp(dir: &Path) -> Option<MarkerStamp> {
+    if !matches!(require_real_optional_dir(dir, "packs"), Ok(true)) {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(dir.join(MARKER_FILE)).ok()?;
     Some(MarkerStamp {
         modified: metadata.modified().ok(),
         len: metadata.len(),
