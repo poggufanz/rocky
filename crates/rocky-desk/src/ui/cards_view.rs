@@ -15,12 +15,14 @@ use crate::clock::relative_time;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::GraceState;
 use crate::search_input::SearchInput;
+use crate::syntax_note_model::SyntaxNoteModel;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{
     OnWorkspaceAction, count_badge, filter_label, group_color, status_filters,
 };
 use crate::ui::status::{dot_el, status_pill};
+use crate::ui::syntax_note::live_syntax_note;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{mono_font, tooltip_view, via_cmd_badge};
 
@@ -34,6 +36,10 @@ pub(crate) struct Activity<'a> {
     pub filter: StatusFilter,
     pub search: &'a SearchInput,
     pub search_focus: &'a FocusHandle,
+    /// Live syntax notes: at most one is drawn, inside its live row.
+    pub syntax_note: &'a SyntaxNoteModel,
+    /// A modal overlay covers the list, so no note may be drawn (or paint a frame).
+    pub notes_hidden: bool,
     pub loading: bool,
     pub empty: CardMsg,
     pub has_more: bool,
@@ -386,6 +392,22 @@ fn activity_card<T: 'static>(
         );
     }
     card = card.child(tags);
+    // A grace row (`Just finished`/`Stopped`/`Offline`) is no live turn, and a modal overlay
+    // covers the list entirely; neither may show or ack a note.
+    if !data.notes_hidden
+        && row.grace.is_none()
+        && let ActivityId::Live(_, key) = &row.id
+        && let Some(note) = data.syntax_note.visible_for(key)
+    {
+        card = card.child(live_syntax_note(
+            theme,
+            lang,
+            note,
+            data.syntax_note.frames(),
+            cx,
+            on_action,
+        ));
+    }
     card
 }
 

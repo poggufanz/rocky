@@ -4,6 +4,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::Settings;
+use crate::syntax::{NoteEvent, SyntaxNote};
 use crate::translate::{QuoteLang, QuoteTranslation, TranslatePair, TranslateStatus};
 
 pub const PROTOCOL_VERSION: u32 = 6;
@@ -370,6 +371,13 @@ pub enum ClientMsg {
     TranslateRemove {
         id: u64,
     },
+    /// The desk rendered or closed one live syntax note.
+    SyntaxNoteAck {
+        note_id: String,
+        event: NoteEvent,
+        at_ms: u64,
+        live: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -478,6 +486,10 @@ pub enum ServerMsg {
         page: u32,
         pages: u32,
         missing: bool,
+    },
+    /// A live syntax note for one place in a card's file.
+    SyntaxNote {
+        note: SyntaxNote,
     },
 }
 

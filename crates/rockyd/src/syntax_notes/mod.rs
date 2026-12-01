@@ -1,0 +1,855 @@
+//! Bounded worker that turns captured direct edits into live syntax notes.
+//!
+//! The daemon tells [`SyntaxNotes`] about a direct edit ([`SyntaxNotes::on_edit`]) and about
+//! finished captures ([`SyntaxNotes::on_capture`]). One background thread reads the Listening
+//! store for the edited root and returns one note per captured version of the edit target
+//! through [`SyntaxNotes::service`]. The worker reads only the store's `events.jsonl` and
+//! `objects/`: no transcripts, no model calls, no network, no file writes.
+//!
+//! A job is bounded twice. The daemon may queue at most [`QUEUE_CAP`] jobs before the newest
+//! ones are dropped and counted, and one job may spend at most [`JOB_BUDGET_MS`] reading before
+//! it is abandoned with a log line and no note. Every other buffer has a cap too: awaited
+//! edits, per-root read caches, root readers, dedupe memory, the in-memory log, pending notes,
+//! and noted acks.
+//!
+//! The daemon builds the worker only when [`probe_enabled`] reads the literal `1` from
+//! [`PROBE_ENV`]; otherwise nothing here runs, so the daemon behaves exactly as before the
+//! probe. Every broadcast goes through [`SyntaxNotes::service`], which re-checks the current
+//! consent set before it stamps or drains anything.
+//!
+//! Replay safety does not depend on ordering. A note is emitted for a version in its job's
+//! window (`pre_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
+//! before, so equal timestamps, interleaved files, and windows handled out of order can neither
+//! duplicate a note nor hide a version another job has not served yet. The window opens at the
+//! edit's observed `PreToolUse` boundary so the version written between the tool start and its
+//! `PostToolUse` still qualifies; the post boundary stays the receipt anchor and the latency
+//! origin. The dedupe memory is shared by every root and outlives the per-root read caches,
+//! which are only an optimization: a rebuilt reader re-reads the log tail and dedupe still
+//! holds.
+//!
+//! Notes are stamped once, when the daemon drains them for its broadcast
+//! ([`SyntaxNotes::service`]), so an ack's `edit_to_emit_ms` includes the capture-to-drain gap.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
+use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
+use rocky_proto::syntax::{NoteEvent, SyntaxNote};
+
+use crate::capture::CaptureResult;
+use crate::cards::WINDOW_CAP_MS;
+use crate::cards::attribute::{matching_capture, normalize_rel_key};
+use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
+
+/// Environment variable that turns the live syntax-note probe on.
+pub const PROBE_ENV: &str = "ROCKY_SYNTAX_NOTE_PROBE";
+
+/// Whether the probe is on. Only the literal `"1"` enables it; an unset or any other value
+/// keeps the daemon exactly as it was before the probe.
+pub fn probe_enabled(get: impl Fn(&str) -> Option<String>) -> bool {
+    get(PROBE_ENV).as_deref() == Some("1")
+}
+
+/// Jobs the daemon may queue before the newest ones are dropped.
+pub const QUEUE_CAP: usize = 32;
+
+/// Wall time one job may spend reading the store and its objects.
+pub const JOB_BUDGET_MS: u64 = 150;
+
+/// Thread name shared with the daemon panic hook so one job's panic cannot abort `rockyd`.
+pub const WORKER_THREAD_NAME: &str = "rockyd-syntax-notes";
+
+/// Versions kept per root so a later capture still sees what an earlier read ran past.
+const MAX_KEPT_VERSIONS: usize = 1024;
+
+/// Served `(root, file, timestamp)` triples remembered for dedupe.
+const MAX_SERVED: usize = 2048;
+
+/// Root readers kept alive; past this the least recently used one is rebuilt lazily.
+const MAX_ROOT_STORES: usize = 32;
+
+/// Awaited edits kept before the oldest is dropped.
+const MAX_AWAITED: usize = 64;
+
+/// Lines the in-memory log holds before the oldest is dropped.
+const MAX_LOG_LINES: usize = 256;
+
+/// Notes waiting for the daemon's next drain.
+const MAX_PENDING: usize = 256;
+
+/// Notes remembered for ack latency, and how long one stays remembered.
+const MAX_REMEMBERED: usize = 256;
+const ACK_MEMORY_MS: u64 = 10 * 60_000;
+
+/// An awaited edit and a dedupe entry older than this can no longer match a receipt.
+const EDIT_TTL_MS: u64 = 2 * WINDOW_CAP_MS;
+const SERVED_TTL_MS: u64 = 2 * WINDOW_CAP_MS;
+
+/// Longest value copied into a log field, so one event stays one bounded line.
+const MAX_LOG_FIELD_CHARS: usize = 200;
+
+/// Test-only marker: an edit target that makes one job panic inside the worker.
+#[cfg(test)]
+const PANIC_PROBE: &str = "\u{0}syntax-note-test-probe";
+
+/// One direct edit the daemon captured and the worker awaits a capture for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditSeen {
+    pub agent: AgentKey,
+    /// Card the edit belongs to, resolved by the caller.
+    pub card_id: String,
+    /// Absolute repo root of the edit.
+    pub root: String,
+    /// The observed `PreToolUse` time when the tool reported one, else the post time.
+    ///
+    /// The file write can land between the two, so version attribution starts here. It is never
+    /// used as the receipt anchor or the latency origin.
+    pub pre_ms: u64,
+    /// When the edit finished, in Unix milliseconds.
+    pub post_ms: u64,
+    /// Repo-relative path of the edited file.
+    pub file_rel: String,
+}
+
+/// One unit of work for the worker thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Job {
+    key: AgentKey,
+    card_id: String,
+    /// Canonical repo root.
+    root: String,
+    file_rel: String,
+    /// Earliest version timestamp the job may serve.
+    pre_ms: u64,
+    /// Post-edit anchor for the matching receipt and the latency origin.
+    post_ms: u64,
+    /// Capture end the job reads through.
+    at_ms: u64,
+    /// Daemon time when the capture was handed over; ages dedupe memory.
+    capture_ms: u64,
+}
+
+/// What the worker thread sends back to the daemon loop.
+enum WorkerMsg {
+    Note { root: String, note: SyntaxNote },
+    Log(String),
+}
+
+/// Test-only hook: while closed, the worker never takes a job, so a test can fill the queue.
+/// The daemon always passes `None`.
+#[cfg_attr(not(test), allow(dead_code))]
+struct TestGate {
+    open: Mutex<bool>,
+    can_take: Condvar,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl TestGate {
+    fn closed() -> Self {
+        TestGate {
+            open: Mutex::new(false),
+            can_take: Condvar::new(),
+        }
+    }
+
+    fn wait_open(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = self.can_take.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.can_take.notify_all();
+    }
+}
+
+/// Served notes shared by every root: `(root, normalized file, version timestamp)`.
+///
+/// This is what makes replay order-independent. It lives outside the per-root readers, so
+/// evicting a root and rebuilding its reader cannot repeat a note. Entries older than
+/// [`SERVED_TTL_MS`] cannot match a dispatched job any more and are dropped silently; the hard
+/// cap is a backstop and reports what it trimmed.
+#[derive(Default)]
+struct ServedMemory {
+    order: VecDeque<(String, String, u64)>,
+    set: HashSet<(String, String, u64)>,
+}
+
+impl ServedMemory {
+    fn contains(&self, root: &str, file: &str, ts: u64) -> bool {
+        self.set.contains(&(root.to_string(), file.to_string(), ts))
+    }
+
+    fn mark(&mut self, root: &str, file: &str, ts: u64) -> usize {
+        let entry = (root.to_string(), file.to_string(), ts);
+        if self.set.insert(entry.clone()) {
+            self.order.push_back(entry);
+        }
+        self.trim_to_cap()
+    }
+
+    /// Drops entries no dispatched job can match any more and the cap overflow.
+    ///
+    /// Only cap trims are returned: they can allow a duplicate note after a rebuild, so they
+    /// are disclosed. Age trims are exact.
+    fn prune(&mut self, now_ms: u64) -> usize {
+        let oldest = now_ms.saturating_sub(SERVED_TTL_MS);
+        if self.order.iter().any(|(_, _, ts)| *ts < oldest) {
+            self.order.retain(|(_, _, ts)| *ts >= oldest);
+            self.set = self.order.iter().cloned().collect();
+        }
+        self.trim_to_cap()
+    }
+
+    fn trim_to_cap(&mut self) -> usize {
+        let mut trimmed = 0;
+        while self.order.len() > MAX_SERVED {
+            if let Some(entry) = self.order.pop_front() {
+                self.set.remove(&entry);
+                trimmed += 1;
+            }
+        }
+        trimmed
+    }
+}
+
+/// Whether a version can never produce a note: a deletion, or a baseline with no prior content.
+fn note_noise(version: &Version) -> bool {
+    version.deleted || version.baseline && !version.created && version.prev.is_none()
+}
+
+/// One repository's reader plus the versions already read from it.
+struct RootStore {
+    reader: StoreReader,
+    store_dir: PathBuf,
+    versions: Vec<Version>,
+    last_used: u64,
+}
+
+impl RootStore {
+    fn new(store_dir: PathBuf) -> Self {
+        Self {
+            reader: StoreReader::new(store_dir.clone()),
+            store_dir,
+            versions: Vec::new(),
+            last_used: 0,
+        }
+    }
+
+    /// Reads newly appended versions in, keeping earlier unserved ones cached.
+    ///
+    /// Deletions and contentless baselines are dropped here: they can never produce a note, so
+    /// letting them occupy the cache would evict real versions. Returns `None` when the store
+    /// cannot be read, else whether the log tail was cut. Kept versions stay bounded: served
+    /// ones are dropped first, then the oldest. A cap trim is unserved read-ahead a later job
+    /// may miss, so the caller discloses it.
+    fn refresh(&mut self, root: &str, served: &ServedMemory) -> Option<bool> {
+        let batch = self.reader.versions_since_with_restart(0).ok()?;
+        if batch.restarted {
+            // The log was replaced; source it again. Served memory still blocks repeats.
+            self.versions.clear();
+        }
+        self.versions.extend(batch.versions);
+        self.versions.retain(|v| {
+            !note_noise(v) && !served.contains(root, &normalize_rel_key(&v.file_rel), v.ts)
+        });
+        Some(batch.tail_cut)
+    }
+
+    /// Drops cached versions past the cap, returning how many unserved ones went.
+    fn trim_cache(&mut self) -> usize {
+        let drop = self.versions.len().saturating_sub(MAX_KEPT_VERSIONS);
+        if drop > 0 {
+            self.versions.drain(..drop);
+        }
+        drop
+    }
+
+    /// Versions this job may serve: the edit target inside the job's window, never served.
+    fn window_versions(
+        &self,
+        root: &str,
+        target: &str,
+        pre_ms: u64,
+        at_ms: u64,
+        served: &ServedMemory,
+    ) -> Vec<Version> {
+        self.versions
+            .iter()
+            .filter(|v| {
+                !note_noise(v)
+                    && v.ts >= pre_ms
+                    && v.ts <= at_ms
+                    && normalize_rel_key(&v.file_rel) == target
+                    && !served.contains(root, target, v.ts)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NoteTimes {
+    edit_ms: u64,
+    emitted_ms: u64,
+}
+
+/// One note this job will send once the budget holds.
+struct PendingNote {
+    file: String,
+    ts: u64,
+    note: SyntaxNote,
+}
+
+/// One finished note plus the root it was built for, so the broadcast gate can drop it.
+///
+/// The root never enters a note: it is kept only here, inside the daemon.
+struct QueuedNote {
+    root: String,
+    note: SyntaxNote,
+}
+
+/// Daemon-owned handle on the syntax-note worker.
+pub struct SyntaxNotes {
+    jobs: SyncSender<Job>,
+    results: Receiver<WorkerMsg>,
+    awaited: HashMap<String, EditSeen>,
+    pending: VecDeque<QueuedNote>,
+    log: VecDeque<String>,
+    remembered: VecDeque<(String, NoteTimes)>,
+    dropped: u64,
+    /// Jobs handed to the worker, for tests that prove a revoked receipt dispatched none.
+    dispatched: u64,
+}
+
+impl SyntaxNotes {
+    /// Spawns the one worker thread for `rocky_home`.
+    pub fn new(rocky_home: PathBuf) -> Self {
+        Self::start(rocky_home, None, JOB_BUDGET_MS)
+    }
+
+    #[cfg(test)]
+    fn new_with_gate(rocky_home: PathBuf, gate: Arc<TestGate>) -> Self {
+        Self::start(rocky_home, Some(gate), JOB_BUDGET_MS)
+    }
+
+    #[cfg(test)]
+    fn new_with_budget(rocky_home: PathBuf, budget_ms: u64) -> Self {
+        Self::start(rocky_home, None, budget_ms)
+    }
+
+    fn start(rocky_home: PathBuf, gate: Option<Arc<TestGate>>, budget_ms: u64) -> Self {
+        let (job_tx, job_rx) = mpsc::sync_channel(QUEUE_CAP);
+        let (result_tx, result_rx) = mpsc::channel();
+        let mut log = VecDeque::new();
+        let spawned = thread::Builder::new()
+            .name(WORKER_THREAD_NAME.to_string())
+            .spawn(move || worker_loop(rocky_home, job_rx, result_tx, gate, budget_ms));
+        if spawned.is_err() {
+            // Without a worker every job lands on a closed channel: report it once here and
+            // let `on_capture` log each dropped job.
+            log.push_back("syntax-note: worker failed to start".to_string());
+        }
+        Self {
+            jobs: job_tx,
+            results: result_rx,
+            awaited: HashMap::new(),
+            pending: VecDeque::new(),
+            log,
+            remembered: VecDeque::new(),
+            dropped: 0,
+            dispatched: 0,
+        }
+    }
+
+    /// Records the direct edit a following capture should serve.
+    ///
+    /// One edit is awaited per canonical root; a newer edit replaces an older one. The map is
+    /// capped and edits no capture can cover are dropped with a disclosure.
+    pub fn on_edit(&mut self, edit: EditSeen) {
+        let root = canonical_path(&edit.root, cfg!(windows));
+        if self.awaited.len() >= MAX_AWAITED
+            && !self.awaited.contains_key(&root)
+            && let Some((oldest, _)) = self
+                .awaited
+                .iter()
+                .min_by_key(|(_, awaited)| awaited.post_ms)
+                .map(|(key, awaited)| (key.clone(), awaited.post_ms))
+            && let Some(dropped) = self.awaited.remove(&oldest)
+        {
+            self.push_log(format!(
+                "syntax-note: edit dropped awaited_full root={}",
+                one_line(&dropped.root)
+            ));
+        }
+        let edit = EditSeen {
+            root: root.clone(),
+            ..edit
+        };
+        self.awaited.insert(root, edit);
+    }
+
+    /// Queues one job for each awaited edit this capture covers.
+    ///
+    /// A capture only serves an edit when it began at or after the edit and its end is the
+    /// window the worker reads through. Jobs that do not fit in the queue are dropped and
+    /// counted; `on_capture` never blocks the daemon.
+    pub fn on_capture(&mut self, results: &[CaptureResult], now_ms: u64) {
+        self.expire_awaited(now_ms);
+        let jobs: Vec<Job> = self
+            .awaited
+            .iter()
+            .filter_map(|(root, edit)| {
+                let window = matching_capture(edit.post_ms, root, results)?;
+                Some(Job {
+                    key: edit.agent.clone(),
+                    card_id: edit.card_id.clone(),
+                    root: root.clone(),
+                    file_rel: edit.file_rel.clone(),
+                    pre_ms: edit.pre_ms,
+                    post_ms: edit.post_ms,
+                    at_ms: window.at_ms,
+                    capture_ms: now_ms,
+                })
+            })
+            .collect();
+        for job in jobs {
+            let root = job.root.clone();
+            match self.jobs.try_send(job) {
+                Ok(()) => self.dispatched = self.dispatched.saturating_add(1),
+                Err(TrySendError::Full(_)) => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    self.push_log(format!(
+                        "syntax-note: job dropped queue_full root={}",
+                        one_line(&root)
+                    ));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.push_log(format!(
+                        "syntax-note: job dropped worker_gone root={}",
+                        one_line(&root)
+                    ));
+                }
+            }
+            self.awaited.remove(&root);
+        }
+    }
+
+    /// One broadcast pass: pump, discard what the gates disallow, stamp, remember, and drain.
+    ///
+    /// Every note is stamped here with `now_ms`, the daemon's broadcast time, so an ack's
+    /// `edit_to_emit_ms` includes the capture-to-drain gap. A worker result that arrived since
+    /// the last pass is pumped first and then filtered against `allowed`, so an in-flight note
+    /// for a root whose consent ended can never be stamped or broadcast. A result that arrives
+    /// while this runs stays in the channel and is checked on the next pass.
+    pub fn service(&mut self, allowed: &BTreeSet<String>, now_ms: u64) -> Vec<ServerMsg> {
+        self.pump();
+        self.forget_disallowed(allowed);
+        let drained: Vec<QueuedNote> = self.pending.drain(..).collect();
+        let mut out = Vec::with_capacity(drained.len());
+        for mut queued in drained {
+            queued.note.emitted_ms = now_ms;
+            self.remember(&queued.note);
+            out.push(ServerMsg::SyntaxNote { note: queued.note });
+        }
+        out
+    }
+
+    /// Awaited direct edits the worker still holds for a capture (test seam).
+    #[doc(hidden)]
+    pub fn held_edits(&self) -> usize {
+        self.awaited.len()
+    }
+
+    /// Jobs handed to the worker so far (test seam).
+    #[doc(hidden)]
+    pub fn dispatched_jobs(&self) -> u64 {
+        self.dispatched
+    }
+
+    /// Pumps finished worker results and returns how many wait for the broadcast (test seam).
+    #[doc(hidden)]
+    pub fn pending_notes(&mut self) -> usize {
+        self.pump();
+        self.pending.len()
+    }
+
+    /// Drops awaited edits and pending notes for roots outside `allowed`.
+    ///
+    /// The daemon re-reads the card and capture gates every pass and passes that set here, so a
+    /// note or edit built for a root whose consent ended cannot survive to a later broadcast.
+    /// Only counts are logged; a root never enters the protocol.
+    fn forget_disallowed(&mut self, allowed: &BTreeSet<String>) -> usize {
+        if self.awaited.is_empty() && self.pending.is_empty() {
+            return 0;
+        }
+        let allowed: HashSet<String> = allowed
+            .iter()
+            .map(|root| canonical_path(root, cfg!(windows)))
+            .collect();
+        let awaited = self.awaited.len();
+        self.awaited.retain(|root, _| allowed.contains(root));
+        let edits = awaited - self.awaited.len();
+        if edits > 0 {
+            self.push_log(format!("syntax-note: edits dropped not_allowed={edits}"));
+        }
+        let pending = self.pending.len();
+        self.pending.retain(|queued| allowed.contains(&queued.root));
+        let notes = pending - self.pending.len();
+        if notes > 0 {
+            self.push_log(format!("syntax-note: notes dropped not_allowed={notes}"));
+        }
+        edits + notes
+    }
+
+    /// Logs the round trip the desk reported for a note this worker emitted.
+    ///
+    /// A rendered ack keeps the latency line; a closed ack is logged under its own wording.
+    /// Acks for notes this worker never emitted are ignored.
+    pub fn on_ack(&mut self, ack: &ClientMsg, now_ms: u64) {
+        let ClientMsg::SyntaxNoteAck {
+            note_id,
+            event,
+            at_ms,
+            live,
+        } = ack
+        else {
+            return;
+        };
+        self.remembered
+            .retain(|(_, times)| now_ms.saturating_sub(times.emitted_ms) <= ACK_MEMORY_MS);
+        let Some(times) = self
+            .remembered
+            .iter()
+            .find_map(|(id, times)| (id == note_id).then_some(*times))
+        else {
+            return;
+        };
+        let id = one_line(note_id);
+        let line = match event {
+            NoteEvent::Rendered => format!(
+                "syntax-note: id={id} edit_to_emit_ms={} edit_to_render_ms={} live={live}",
+                times.emitted_ms.saturating_sub(times.edit_ms),
+                at_ms.saturating_sub(times.edit_ms)
+            ),
+            NoteEvent::Closed => format!(
+                "syntax-note: id={id} closed edit_to_close_ms={} live={live}",
+                at_ms.saturating_sub(times.edit_ms)
+            ),
+        };
+        self.push_log(line);
+    }
+
+    /// Drains the lines this worker wants logged.
+    pub fn drain_log(&mut self) -> Vec<String> {
+        self.pump();
+        self.log.drain(..).collect()
+    }
+
+    /// Jobs dropped because the queue was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Moves finished worker messages into the pending notes and log, in order.
+    fn pump(&mut self) {
+        loop {
+            let Ok(msg) = self.results.try_recv() else {
+                return;
+            };
+            match msg {
+                WorkerMsg::Note { root, note } => {
+                    if self.pending.len() >= MAX_PENDING {
+                        self.pending.pop_front();
+                        self.push_log("syntax-note: note dropped unsent".to_string());
+                    }
+                    self.pending.push_back(QueuedNote { root, note });
+                }
+                WorkerMsg::Log(line) => self.push_log(line),
+            }
+        }
+    }
+
+    fn remember(&mut self, note: &SyntaxNote) {
+        if self.remembered.len() >= MAX_REMEMBERED {
+            self.remembered.pop_front();
+        }
+        self.remembered.push_back((
+            note.note_id.clone(),
+            NoteTimes {
+                edit_ms: note.edit_ms,
+                emitted_ms: note.emitted_ms,
+            },
+        ));
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.log.len() >= MAX_LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
+    /// Drops awaited edits no receipt can cover any more and says so.
+    fn expire_awaited(&mut self, now_ms: u64) {
+        let mut expired = Vec::new();
+        for (root, edit) in &self.awaited {
+            if now_ms > edit.post_ms.saturating_add(EDIT_TTL_MS) {
+                expired.push(root.clone());
+            }
+        }
+        for root in expired {
+            if let Some(edit) = self.awaited.remove(&root) {
+                self.push_log(format!(
+                    "syntax-note: edit expired root={}",
+                    one_line(&edit.root)
+                ));
+            }
+        }
+    }
+}
+
+fn worker_loop(
+    rocky_home: PathBuf,
+    jobs: Receiver<Job>,
+    results: Sender<WorkerMsg>,
+    gate: Option<Arc<TestGate>>,
+    budget_ms: u64,
+) {
+    let mut stores: HashMap<String, RootStore> = HashMap::new();
+    let mut served = ServedMemory::default();
+    let mut tick = 0u64;
+    loop {
+        if let Some(gate) = gate.as_ref() {
+            gate.wait_open();
+        }
+        let Ok(job) = jobs.recv() else {
+            return;
+        };
+        tick = tick.saturating_add(1);
+        if !stores.contains_key(&job.root)
+            && stores.len() >= MAX_ROOT_STORES
+            && let Some(lru) = stores
+                .iter()
+                .min_by_key(|(_, store)| store.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            // Only the read cache goes: served memory is shared, so a rebuilt reader cannot
+            // repeat a note.
+            stores.remove(&lru);
+        }
+        let store_dir = listening_store_dir(&rocky_home, &repo_id(&job.root, cfg!(windows)));
+        let store = stores
+            .entry(job.root.clone())
+            .or_insert_with(|| RootStore::new(store_dir));
+        store.last_used = tick;
+        let contained = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_job(store, &job, &results, &mut served, budget_ms);
+        }));
+        if contained.is_err() {
+            // The daemon panic hook names this thread and logs the targeted line; containing
+            // the unwind keeps the worker alive for the next job, and a rebuilt reader recovers
+            // anything a half-finished job had already consumed.
+            stores.remove(&job.root);
+        }
+    }
+}
+
+/// Turns one job into notes for the captured versions of the edit target.
+fn run_job(
+    store: &mut RootStore,
+    job: &Job,
+    results: &Sender<WorkerMsg>,
+    served: &mut ServedMemory,
+    budget_ms: u64,
+) {
+    let started = Instant::now();
+    let budget = Duration::from_millis(budget_ms);
+
+    #[cfg(test)]
+    if job.file_rel == PANIC_PROBE {
+        send_log(results, "syntax-note: test probe armed");
+        panic!("syntax note test probe");
+    }
+
+    let Some(tail_cut) = store.refresh(&job.root, served) else {
+        send_log(
+            results,
+            &format!("syntax-note: store unreadable root={}", one_line(&job.root)),
+        );
+        return;
+    };
+    if tail_cut {
+        send_log(
+            results,
+            &format!("syntax-note: store tail cut root={}", one_line(&job.root)),
+        );
+    }
+    let trimmed = served.prune(job.capture_ms);
+    if trimmed > 0 {
+        send_log(
+            results,
+            &format!("syntax-note: dedupe trimmed entries={trimmed}"),
+        );
+    }
+
+    // The window opens at the observed tool start, so content written between the pre and post
+    // boundary still qualifies, and it never re-serves a triple this root already served.
+    let target = normalize_rel_key(&job.file_rel);
+    let candidates = store.window_versions(&job.root, &target, job.pre_ms, job.at_ms, served);
+    // One note id is `card:file:timestamp`; two versions with the same timestamp in one job
+    // would share it. Keep the first; the served-memory entry for that timestamp covers the rest.
+    let mut seen_ts = HashSet::new();
+    let candidates: Vec<Version> = candidates
+        .into_iter()
+        .filter(|version| seen_ts.insert(version.ts))
+        .collect();
+    let evicted = store.trim_cache();
+    if evicted > 0 {
+        send_log(
+            results,
+            &format!(
+                "syntax-note: coverage lost versions={evicted} root={}",
+                one_line(&job.root)
+            ),
+        );
+    }
+    if started.elapsed() >= budget {
+        send_log(results, &abandoned(job, budget_ms));
+        return;
+    }
+
+    let mut pending = Vec::new();
+    for version in candidates {
+        if started.elapsed() >= budget {
+            send_log(results, &abandoned(job, budget_ms));
+            return;
+        }
+        let Some(text) = object_text(store, &version, results) else {
+            continue;
+        };
+        pending.push(PendingNote {
+            file: target.clone(),
+            ts: version.ts,
+            note: SyntaxNote {
+                note_id: format!("{}:{}:{}", job.card_id, version.file_rel, version.ts),
+                key: job.key.clone(),
+                card_id: job.card_id.clone(),
+                file_rel: version.file_rel.clone(),
+                edit_ms: job.post_ms,
+                // Stamped by `service` when the daemon actually drains it.
+                emitted_ms: 0,
+                text: format!(
+                    "{}: {} lines after edit",
+                    version.file_rel,
+                    text.lines().count()
+                ),
+            },
+        });
+    }
+
+    // A job that ran out of budget is abandoned whole: it logs, emits nothing, and consumes
+    // nothing, so a later overlapping capture can still serve these versions.
+    if started.elapsed() >= budget {
+        send_log(results, &abandoned(job, budget_ms));
+        return;
+    }
+    let mut trimmed = 0usize;
+    for pending in pending {
+        let _ = results.send(WorkerMsg::Note {
+            root: job.root.clone(),
+            note: pending.note,
+        });
+        trimmed = trimmed.saturating_add(served.mark(&job.root, &pending.file, pending.ts));
+    }
+    if trimmed > 0 {
+        send_log(
+            results,
+            &format!("syntax-note: dedupe trimmed entries={trimmed}"),
+        );
+    }
+}
+
+/// Reads the post-edit object for one version, logging why no note can be built.
+fn object_text(
+    store: &RootStore,
+    version: &Version,
+    results: &Sender<WorkerMsg>,
+) -> Option<String> {
+    let Some(sha) = version.sha.as_deref() else {
+        send_log(results, &object_missing(version));
+        return None;
+    };
+    match read_object(&store.store_dir, sha) {
+        ObjectRead::Text(text) => Some(text),
+        ObjectRead::Missing => {
+            send_log(results, &object_missing(version));
+            None
+        }
+        ObjectRead::TooLarge => {
+            send_log(
+                results,
+                &format!(
+                    "syntax-note: object too large file={} version_ts={}",
+                    one_line(&version.file_rel),
+                    version.ts
+                ),
+            );
+            None
+        }
+        ObjectRead::Invalid => {
+            send_log(
+                results,
+                &format!(
+                    "syntax-note: object invalid file={} version_ts={}",
+                    one_line(&version.file_rel),
+                    version.ts
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn object_missing(version: &Version) -> String {
+    format!(
+        "syntax-note: object missing file={} version_ts={}",
+        one_line(&version.file_rel),
+        version.ts
+    )
+}
+
+fn abandoned(job: &Job, budget_ms: u64) -> String {
+    format!(
+        "syntax-note: job abandoned budget_ms={budget_ms} root={} file={}",
+        one_line(&job.root),
+        one_line(&job.file_rel)
+    )
+}
+
+fn send_log(results: &Sender<WorkerMsg>, line: &str) {
+    let _ = results.send(WorkerMsg::Log(line.to_string()));
+}
+
+/// Copies one value into a log field: no control characters, bounded length.
+fn one_line(value: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in value.chars().enumerate() {
+        if index >= MAX_LOG_FIELD_CHARS {
+            break;
+        }
+        out.push(if ch.is_control() { '?' } else { ch });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

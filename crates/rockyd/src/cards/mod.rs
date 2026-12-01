@@ -25,6 +25,7 @@ use rocky_proto::cards::Card;
 use rocky_proto::hook::HookEvent;
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, CaptureHealth, CaptureState, Gap, RepoInfo};
+use rocky_proto::syntax::SyntaxNote;
 use sha2::{Digest, Sha256};
 
 use crate::capture::CaptureResult;
@@ -39,10 +40,11 @@ use crate::cards::windows::{
     PromptIn, REVISION_WINDOW_MS, ToolKind, Tracker, TrackerSignal, Turn, TurnId,
 };
 use crate::spool::IngestOutput;
+use crate::syntax_notes::EditSeen;
 
 const CAPTURE_WAIT_MS: u64 = 4_000;
 const STORE_RETRY_DELAY_MS: u64 = 1_000;
-const WINDOW_CAP_MS: u64 = 30_000;
+pub(crate) const WINDOW_CAP_MS: u64 = 30_000;
 const MAX_CACHED_VERSIONS: usize = 20_000;
 const MAX_CACHED_RESULTS_PER_ROOT: usize = 256;
 
@@ -54,6 +56,11 @@ pub const CARD_WORKER_THREAD_PREFIX: &str = "rocky-card-worker-";
 pub struct FlushRequest {
     pub root: String,
     pub post_ms: u64,
+    pub agent: AgentKey,
+    pub started_ms: u64,
+    /// The direct edit this flush covers, when the tracker named one. Command flushes and
+    /// turn-close catch-ups leave it `None`, so they reach capture exactly as before.
+    pub edit: Option<EditSeen>,
 }
 
 /// Snapshot of daemon settings and capture state consumed by [`Engine::poll`].
@@ -639,11 +646,35 @@ impl Engine {
 
             for (tid, sig) in signals {
                 match sig {
-                    TrackerSignal::EditDone { root, post_ms, .. }
-                    | TrackerSignal::CommandDone { root, post_ms, .. } => {
+                    TrackerSignal::EditDone {
+                        agent,
+                        started_ms,
+                        root,
+                        post_ms,
+                        edit,
+                    } => {
                         flushes.push(FlushRequest {
                             root: root.clone(),
                             post_ms,
+                            agent,
+                            started_ms,
+                            edit,
+                        });
+                        self.record_awaited_root(&tid, &root, post_ms);
+                        awaited_turns.insert(tid);
+                    }
+                    TrackerSignal::CommandDone {
+                        agent,
+                        started_ms,
+                        root,
+                        post_ms,
+                    } => {
+                        flushes.push(FlushRequest {
+                            root: root.clone(),
+                            post_ms,
+                            agent,
+                            started_ms,
+                            edit: None,
                         });
                         self.record_awaited_root(&tid, &root, post_ms);
                         awaited_turns.insert(tid);
@@ -702,6 +733,32 @@ impl Engine {
     pub fn on_capture(&mut self, results: &[CaptureResult]) {
         if !self.removed {
             self.received_captures.extend_from_slice(results);
+        }
+    }
+
+    /// Whether `note` still belongs to the open turn for its agent.
+    ///
+    /// A worker job can finish after its turn closed, and the same `AgentKey` can already be
+    /// running a newer turn whose card the desk has not seen. The desk would draw the earlier
+    /// note on the newer live row, so the daemon broadcasts a note only while the exact card is
+    /// still the open turn's identity. A turn with no reserved or native identity is not current.
+    pub fn note_is_current(&self, note: &SyntaxNote) -> bool {
+        let Some(turn) = self.tracker.open_turn(&note.key) else {
+            return false;
+        };
+        if turn.status != windows::TurnEnd::Open {
+            return false;
+        }
+        match &turn.card_id {
+            Some(id) => id == &note.card_id,
+            None => turn
+                .turn_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| {
+                    harness_card_id(&turn.agent.session_id, &turn.agent.agent_id, id)
+                        == note.card_id
+                }),
         }
     }
 
@@ -1018,6 +1075,9 @@ impl Engine {
             .then(|| FlushRequest {
                 root: root.to_owned(),
                 post_ms: ended_ms.max(latest),
+                agent: turn.agent.clone(),
+                started_ms: turn.started_ms,
+                edit: None,
             })
     }
 
@@ -1733,7 +1793,10 @@ pub fn card_id(session_id: &str, agent_id: &str, started_ms: u64) -> String {
     render_card_id(hash)
 }
 
-fn harness_card_id(session_id: &str, agent_id: &str, turn_id: &str) -> String {
+/// Computes the harness-turn identifier for a turn that has a native `turn_id`.
+///
+/// Public so the daemon's tests can assert the exact identity a probe note carries.
+pub fn harness_card_id(session_id: &str, agent_id: &str, turn_id: &str) -> String {
     let mut hash = Sha256::new();
     for field in [session_id, agent_id, turn_id] {
         hash.update((field.len() as u64).to_be_bytes());
@@ -1787,6 +1850,203 @@ mod tests {
             harness_card_id("s\0a", "b", "t"),
             harness_card_id("s", "a\0b", "t")
         );
+    }
+
+    #[test]
+    fn edit_done_flush_request_carries_agent_and_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+        pre.turn_id = Some("turn-1".into());
+        pre.tool_name = Some("Edit".into());
+        pre.tool_use_id = Some("edit-1".into());
+        pre.target_path = Some(format!("{cwd}/src/a.ts"));
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+
+        let flushes = engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000), (pre, 1_050), (post, 1_100)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_100,
+        );
+        let [flush] = flushes.as_slice() else {
+            panic!("expected one edit flush, got {flushes:?}");
+        };
+        assert_eq!(
+            flush.agent,
+            AgentKey {
+                session_id: "s".into(),
+                agent_id: String::new(),
+            }
+        );
+        assert_eq!(flush.started_ms, 1_000);
+        assert_eq!(flush.root.as_str(), cwd);
+        assert_eq!(flush.post_ms, 1_100);
+        let seen = flush
+            .edit
+            .as_ref()
+            .expect("an edit flush carries its probe edit");
+        assert_eq!(seen.card_id, harness_card_id("s", "", "turn-1"));
+        assert_eq!(seen.pre_ms, 1_050);
+        assert_eq!(seen.post_ms, 1_100);
+        assert_eq!(seen.file_rel, "src/a.ts");
+    }
+
+    #[test]
+    fn closed_turn_keeps_the_edit_flush_and_drops_the_probe_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+        pre.turn_id = Some("turn-1".into());
+        pre.tool_name = Some("Edit".into());
+        pre.tool_use_id = Some("edit-1".into());
+        pre.target_path = Some(format!("{cwd}/src/a.ts"));
+        let mut stop = test_hook_event("Stop", "s", Some(cwd));
+        stop.turn_id = Some("turn-1".into());
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+
+        let flushes = engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000), (pre, 1_050), (stop, 1_100), (post, 1_150)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_150,
+        );
+        let edit_flushes: Vec<_> = flushes
+            .iter()
+            .filter(|flush| flush.post_ms == 1_150)
+            .collect();
+        assert_eq!(edit_flushes.len(), 1, "{flushes:?}");
+        assert!(
+            edit_flushes[0].edit.is_none(),
+            "a closed turn must not offer a live candidate"
+        );
+    }
+
+    #[test]
+    fn note_is_current_only_for_the_open_turn_card() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+        let key = AgentKey {
+            session_id: "s".into(),
+            agent_id: String::new(),
+        };
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_000,
+        );
+        let note = |card_id: &str| SyntaxNote {
+            note_id: format!("{card_id}:src/a.ts:1100"),
+            key: key.clone(),
+            card_id: card_id.to_string(),
+            file_rel: "src/a.ts".to_string(),
+            edit_ms: 1_100,
+            emitted_ms: 1_200,
+            text: "src/a.ts: 2 lines after edit".to_string(),
+        };
+        let first = note(&harness_card_id("s", "", "turn-1"));
+        assert!(engine.note_is_current(&first));
+
+        let stop = test_hook_event("Stop", "s", Some(cwd));
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![(stop, 1_300)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_300,
+        );
+        assert!(
+            !engine.note_is_current(&first),
+            "the card is no longer a live turn once it closes"
+        );
+
+        let mut next = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        next.turn_id = Some("turn-2".into());
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![(next, 1_400)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_400,
+        );
+        assert!(
+            !engine.note_is_current(&first),
+            "the reused key belongs to the next turn's card"
+        );
+        assert!(engine.note_is_current(&note(&harness_card_id("s", "", "turn-2"))));
+    }
+
+    #[test]
+    fn command_flush_request_carries_no_probe_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+        pre.turn_id = Some("turn-1".into());
+        pre.tool_name = Some("Bash".into());
+        pre.tool_use_id = Some("cmd-1".into());
+        pre.command = Some("npm test".into());
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+
+        let flushes = engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000), (pre, 1_050), (post, 1_100)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_100,
+        );
+        let [flush] = flushes.as_slice() else {
+            panic!("expected one command flush, got {flushes:?}");
+        };
+        assert_eq!(
+            flush.agent,
+            AgentKey {
+                session_id: "s".into(),
+                agent_id: String::new(),
+            }
+        );
+        assert_eq!(flush.started_ms, 1_000);
+        assert!(flush.edit.is_none(), "a command flush has no direct edit");
     }
 
     fn test_hook_event(name: &str, session_id: &str, cwd: Option<&str>) -> HookEvent {
@@ -2304,6 +2564,7 @@ mod tests {
                 started_ms: 1_000,
                 root: root.into(),
                 post_ms: 1_200,
+                edit: None,
             }]
         );
         assert!(tracker.on_event(&edit, 1_201, &repo).is_empty());

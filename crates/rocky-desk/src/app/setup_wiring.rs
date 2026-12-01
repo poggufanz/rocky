@@ -146,6 +146,11 @@ impl DeskView {
             self.finish_removed(cx);
             return true;
         }
+        // Closing hides the window. A note behind it must not survive to be acked or to
+        // reappear on restore; the pending frame is revoked with the note.
+        if self.syntax_notes.clear(now_ms()) {
+            cx.notify();
+        }
         false
     }
 

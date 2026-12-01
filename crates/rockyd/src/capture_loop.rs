@@ -148,6 +148,13 @@ impl CaptureLoop {
         self.last_allowed = allowed.clone();
     }
 
+    pub(crate) fn refresh_inputs_if_needed(&mut self, allowed: &BTreeSet<String>) {
+        let pinged = self.consent_pings.try_iter().count() > 0;
+        if pinged || *allowed != self.last_allowed {
+            self.check(allowed);
+        }
+    }
+
     /// The capture work for one pass of the daemon loop: a check when the consent store or the
     /// allowed roots moved, the child's lines and exit, file changes, the core's next actions,
     /// the repo watches, and the health.
@@ -158,10 +165,7 @@ impl CaptureLoop {
         hub: &Hub,
         log: &RotatingLog,
     ) -> Vec<CaptureResult> {
-        let pinged = self.consent_pings.try_iter().count() > 0;
-        if pinged || *allowed != self.last_allowed {
-            self.check(allowed);
-        }
+        self.refresh_inputs_if_needed(allowed);
         let results = self.drain_child(log);
         self.wake_changed_roots();
         self.run_actions(log);
@@ -175,6 +179,15 @@ impl CaptureLoop {
     /// Returns the repository roots currently owned by this capture child.
     pub(crate) fn owned_roots(&self) -> BTreeSet<String> {
         self.capture.watch_roots()
+    }
+
+    /// The owned roots whose consent is still current.
+    ///
+    /// The child's root list can lag a revocation until its next collector tick, so the probe
+    /// boundary uses this intersection instead of [`Self::owned_roots`]. Card capture and the
+    /// watcher keep using the child's list unchanged.
+    pub(crate) fn allowed_owned_roots(&self) -> BTreeSet<String> {
+        self.capture.allowed_owned_roots()
     }
 
     /// Triggers a capture reconcile flush when `root` matches an owned capture root.
@@ -523,8 +536,13 @@ mod tests {
     use std::path::Path;
 
     use notify::Watcher;
+    use rockyd::capture::{CaptureLine, RootOwner};
+    use rockyd::log::RotatingLog;
 
-    use super::{canonical_root, consented_roots, extra_roots, root_of, try_watch, under_home};
+    use super::{
+        CaptureLoop, canonical_root, consented_roots, extra_roots, repo_consents_path, root_of,
+        try_watch, under_home,
+    };
 
     fn roots(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|item| (*item).to_string()).collect()
@@ -674,5 +692,53 @@ mod tests {
 
         fs::write(&path, vec![0xff, 0xfe, b'{']).unwrap();
         assert!(consented_roots(&path).is_empty(), "not UTF-8");
+    }
+
+    #[test]
+    fn consent_ping_drops_a_revoked_root_while_the_child_list_lags() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RotatingLog::new(&dir.path().join("rockyd.log"));
+        let mut captures = CaptureLoop::new(dir.path().to_path_buf(), &log);
+        let (ping, pings) = std::sync::mpsc::channel();
+        captures.consent_pings = pings;
+        let path = repo_consents_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"C:/a": true, "C:/b": true}"#).unwrap();
+        let allowed = BTreeSet::new();
+        captures.check(&allowed);
+        captures.capture.child_started();
+        captures.capture.line(CaptureLine::Roots(vec![
+            RootOwner {
+                root: "C:/a".to_string(),
+                owner: true,
+            },
+            RootOwner {
+                root: "C:/b".to_string(),
+                owner: true,
+            },
+        ]));
+        assert_eq!(captures.owned_roots(), roots(&["C:/a", "C:/b"]));
+
+        fs::write(&path, r#"{"C:/b": true}"#).unwrap();
+        captures.refresh_inputs_if_needed(&allowed);
+        assert_eq!(captures.allowed_owned_roots(), roots(&["C:/a", "C:/b"]));
+
+        ping.send(()).unwrap();
+        captures.refresh_inputs_if_needed(&allowed);
+
+        assert_eq!(
+            captures.owned_roots(),
+            roots(&["C:/a", "C:/b"]),
+            "the stale child list is unchanged"
+        );
+        assert_eq!(
+            captures.allowed_owned_roots(),
+            roots(&["C:/b"]),
+            "the probe boundary drops the revoked root before the child relists"
+        );
+
+        fs::write(&path, r#"{"C:/a": true, "C:/b": true}"#).unwrap();
+        captures.refresh_inputs_if_needed(&allowed);
+        assert_eq!(captures.allowed_owned_roots(), roots(&["C:/b"]));
     }
 }

@@ -112,6 +112,8 @@ pub enum Control {
         id: u64,
         reply: SyncSender<ServerMsg>,
     },
+    /// A desk's live syntax note ack. The loop logs it; no reply is owed.
+    SyntaxNoteAck { ack: ClientMsg },
 }
 
 /// Broadcast hub: one bounded queue per subscribed client. `broadcast` never
@@ -516,6 +518,12 @@ fn handle_client<S>(
                     if !relay(control, hub, client_id, id, |reply| {
                         Control::TranslateRemove { id, reply }
                     }) {
+                        break;
+                    }
+                }
+                Ok(ack @ ClientMsg::SyntaxNoteAck { .. }) => {
+                    // No reply is owed, so a gone daemon simply ends this client.
+                    if control.send(Control::SyntaxNoteAck { ack }).is_err() {
                         break;
                     }
                 }

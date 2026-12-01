@@ -5,17 +5,24 @@ use std::sync::mpsc;
 use gpui::Context;
 use rocky_proto::pipe::ServerMsg;
 
-use super::{DeskView, now_ms};
+use super::{DeskView, WindowSurface, now_ms};
 use crate::card_detail_model::{DiffModel, DiffState};
 use crate::cards_nav;
 use crate::i18n::resolve_lang;
 use crate::settings_view::View;
 
 impl DeskView {
-    pub(super) fn on_inbox(&mut self, cx: &mut Context<Self>, window_active: bool) {
+    pub(super) fn on_inbox(
+        &mut self,
+        cx: &mut Context<Self>,
+        window_active: bool,
+        surface: WindowSurface,
+    ) {
         self.drain_notice_errors();
-        let mut changed = self.ctl.on_worker();
         let now = now_ms();
+        let mut changed = self.ctl.on_worker();
+        // A presented frame since the last tick is the only evidence a note was on screen.
+        changed |= self.settle_syntax_notes(surface, now);
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut outcomes = Vec::new();
@@ -117,6 +124,7 @@ impl DeskView {
                                 requests.push(key);
                             }
                         }
+                        self.on_syntax_msg(&for_notify, surface, now);
                         if settings_msg {
                             self.register_notices();
                         }
@@ -149,6 +157,8 @@ impl DeskView {
             } else {
                 self.ctl.outbox = None;
                 self.ctl.timeline_fetch.reset();
+                // A restarted pipe must not bring a previous connection's note back.
+                self.syntax_notes.clear(now_ms());
                 let action = self.ctl.state.on_disconnect(now_ms());
                 self.ctl.act(action);
                 changed = true;
@@ -177,6 +187,9 @@ impl DeskView {
             self.request_plan();
             changed = true;
         }
+        // Settle against the screen this tick ends on: a consent screen can replace Activity
+        // above, and a note admitted earlier must not outlive the view that showed it.
+        changed |= self.settle_syntax_notes(surface, now);
         if let Some(lang) = pending_lang {
             self.sync_lang(lang, cx);
         }

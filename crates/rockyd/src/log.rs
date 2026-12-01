@@ -70,13 +70,29 @@ pub fn is_card_worker_thread_name(name: Option<&str>) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Installs the daemon process panic hook: contains card worker panics and aborts all others.
+/// The log line for a worker thread whose panic the daemon may contain, if any.
+///
+/// Containment is by exact thread name: card-engine workers keep their existing line, the
+/// syntax-note worker (`rockyd-syntax-notes`) gets its own. Every other thread, including the
+/// main thread, still takes the default hook and the abort. The line names no path or content.
+fn containment_line(name: Option<&str>) -> Option<&'static str> {
+    if is_card_worker_thread_name(name) {
+        return Some("cards: 1 worker panic");
+    }
+    if name == Some(crate::syntax_notes::WORKER_THREAD_NAME) {
+        return Some("syntax-note: worker panic");
+    }
+    None
+}
+
+/// Installs the daemon process panic hook: contains card and syntax worker panics and aborts
+/// all others.
 pub fn install_panic_hook(log: Arc<RotatingLog>) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let current = std::thread::current();
-        if is_card_worker_thread_name(current.name()) {
-            log.line("cards: 1 worker panic");
+        if let Some(line) = containment_line(current.name()) {
+            log.line(line);
             return;
         }
         default_hook(info);
@@ -146,5 +162,24 @@ mod tests {
         assert!(!is_card_worker_thread_name(Some("rocky-card-worker-a")));
         assert!(!is_card_worker_thread_name(Some("rockyd-cards-0")));
         assert!(!is_card_worker_thread_name(Some("main")));
+    }
+
+    #[test]
+    fn panic_routing_contains_card_and_syntax_workers_only() {
+        assert_eq!(
+            containment_line(Some("rocky-card-worker-0")),
+            Some("cards: 1 worker panic")
+        );
+        assert_eq!(
+            containment_line(Some(crate::syntax_notes::WORKER_THREAD_NAME)),
+            Some("syntax-note: worker panic")
+        );
+        // The syntax worker is contained by its exact name, never by a prefix or a case fold.
+        assert_eq!(containment_line(Some("rockyd-syntax-notes-0")), None);
+        assert_eq!(containment_line(Some("Rockyd-syntax-notes")), None);
+        assert_eq!(containment_line(Some("rockyd-syntax-note")), None);
+        assert_eq!(containment_line(Some("rocky-card-worker-")), None);
+        assert_eq!(containment_line(Some("main")), None);
+        assert_eq!(containment_line(None), None);
     }
 }

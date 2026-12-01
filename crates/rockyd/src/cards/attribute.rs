@@ -236,7 +236,7 @@ fn seg_eq(a: &str, b: &str) -> bool {
     }
 }
 
-fn normalize_rel_key(file_rel: &str) -> String {
+pub(crate) fn normalize_rel_key(file_rel: &str) -> String {
     let slash = file_rel.trim().replace('\\', "/");
     let trimmed = slash.strip_prefix("./").unwrap_or(&slash);
     let cleaned = normalize_segments(
@@ -598,7 +598,7 @@ pub(super) fn capture_window_end<'a>(
     (matching.map_or(cap, |res| res.at_ms), matching)
 }
 
-pub(super) fn matching_capture<'a>(
+pub(crate) fn matching_capture<'a>(
     anchor: u64,
     expected_root: &str,
     results: &'a [CaptureResult],

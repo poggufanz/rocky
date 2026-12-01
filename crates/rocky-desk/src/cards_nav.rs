@@ -25,6 +25,8 @@ pub enum CardAction {
     DiffPage(u32),
     ToggleSyntaxNote(usize, usize),
     ToggleOriginal(String),
+    /// Closes the live syntax note shown on the running activity row, by the id it painted.
+    CloseSyntaxNote(String),
 }
 
 impl CardAction {

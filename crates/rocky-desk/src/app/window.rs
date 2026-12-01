@@ -15,7 +15,7 @@ use gpui_tray::Tray;
 use rocky_proto::paths::desk_dir;
 use rocky_proto::pipe::{ClientMsg, CmdName, Status};
 
-use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, daemon_exe};
+use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurface, daemon_exe};
 use crate::autostart::RunOptions;
 use crate::conn::{ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
@@ -31,6 +31,7 @@ use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
 use crate::settings_view::View;
 use crate::setup_settings::SetupSettings;
+use crate::syntax_note_model::SyntaxNoteModel;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
@@ -50,6 +51,36 @@ fn show_window(view: &Entity<DeskView>, cx: &mut App) {
             window.activate_window();
         });
     }
+}
+
+/// Whether the OS currently shows the desk window's surface.
+///
+/// A hidden or minimized window is not visible: a syntax note painted behind it must not ack
+/// as rendered.
+#[cfg(windows)]
+pub(crate) fn window_visible(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    // Fully qualified: gpui's inherent `Window::window_handle` returns its own handle type.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(w) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = w.hwnd.get() as _;
+    // SAFETY: the HWND belongs to this live gpui window on this (UI) thread; both calls only
+    // read its state.
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+/// gpui 0.2.2 cannot tell a hidden window from a minimized one off Windows. Only the active
+/// window is proven on screen, so the fallback is conservative: an unfocused or minimized desk
+/// neither admits, keeps, nor acks a note. Windows, where the probe runs, checks the real
+/// window state above.
+#[cfg(not(windows))]
+pub(crate) fn window_visible(window: &Window) -> bool {
+    window.is_window_active()
 }
 
 /// Hide or show the desk window. gpui 0.2.2 has no hide on Windows, so close
@@ -124,9 +155,19 @@ fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, 
                         if v.read(cx).user_shown {
                             return false;
                         }
-                        window
+                        let minimized = window
                             .update(cx, |_, window, _| window.minimize_window())
-                            .is_ok()
+                            .is_ok();
+                        if minimized {
+                            // A minimized window is hidden: a note behind it must not return
+                            // on restore or ack a frame nobody saw.
+                            v.update(cx, |desk, cx| {
+                                if desk.syntax_notes.clear(super::now_ms()) {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        minimized
                     })
                     .unwrap_or(false);
                 if !again {
@@ -230,6 +271,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_target: None,
                 cards: Default::default(),
                 linger: Default::default(),
+                syntax_notes: SyntaxNoteModel::new(),
                 card_detail: None,
                 live_detail: None,
                 block_diff: None,
@@ -415,10 +457,22 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 // `v.update` would double-borrow.
                                 let handle = v.read(cx).window;
                                 let active = handle.and_then(|h| h.is_active(cx)).unwrap_or(false);
+                                // Also read outside the lease: the window's root view is
+                                // this entity. Shown means the OS paints the surface now;
+                                // width picks the inspector's side or overlay policy.
+                                let surface = handle
+                                    .and_then(|h| {
+                                        h.update(cx, |_, window, _| WindowSurface {
+                                            visible: window_visible(window),
+                                            width: f32::from(window.viewport_size().width),
+                                        })
+                                        .ok()
+                                    })
+                                    .unwrap_or_default();
                                 let mut menu_stale = false;
                                 let mut show = false;
                                 v.update(cx, |v, cx| {
-                                    v.on_inbox(cx, active);
+                                    v.on_inbox(cx, active, surface);
                                     v.poll_timelines();
                                     v.poll_search_debounce(cx);
                                     v.on_clicks();

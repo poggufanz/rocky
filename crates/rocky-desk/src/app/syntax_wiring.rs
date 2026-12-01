@@ -1,0 +1,312 @@
+//! Desk wiring for live syntax notes: admission, the frame ack, and Close.
+
+use std::collections::BTreeSet;
+
+use gpui::{Context, Window};
+use rocky_proto::cards::CardStatus;
+use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp};
+
+use super::{DeskView, WindowSurface, now_ms, window_visible};
+use crate::cards_model::{ActivityGroups, InspectorPlacement};
+use crate::settings_view::View;
+use crate::syntax_note_model::{SyntaxNoteModel, live_keys};
+use crate::ui::title_bar::Tab;
+use crate::view::is_active_status;
+
+/// Whether the workspace draws the Activity list unobstructed.
+///
+/// A modal overlay covers the list, so its rows are painted behind an opaque scrim: a note
+/// there reaches no user and must not be admitted, drawn, or acked. The placement policy is
+/// the existing inspector one, not a second copy of the width rule.
+pub(crate) fn activity_is_drawn(
+    view: View,
+    tab: Tab,
+    placement: Option<InspectorPlacement>,
+) -> bool {
+    matches!(view, View::Agents | View::CardDetail)
+        && tab == Tab::Agents
+        && placement != Some(InspectorPlacement::Overlay)
+}
+
+/// The key whose turn this message ends, when the daemon says the turn is over.
+///
+/// A finish, stop, or remove ends the turn even if the same key starts another one later in the
+/// same inbox batch, so the previous turn's note can never ride into the new turn.
+pub(crate) fn ended_turn(msg: &ServerMsg) -> Option<&AgentKey> {
+    match msg {
+        ServerMsg::Status {
+            op: StatusOp::Remove,
+            agent,
+        } => Some(&agent.key),
+        ServerMsg::Status { agent, .. } if !is_active_status(agent.status) => Some(&agent.key),
+        _ => None,
+    }
+}
+
+/// Whether a snapshot still lists `key` as a turn that is running.
+pub(crate) fn snapshot_keeps(agents: &[AgentStatus], key: &AgentKey) -> bool {
+    agents
+        .iter()
+        .any(|agent| &agent.key == key && is_active_status(agent.status))
+}
+
+/// Ends the shown note's turn before the rest of a batch can start a new one on that key.
+///
+/// A snapshot is the whole live state, so a key missing from it (or no longer active) has
+/// finished too. The candidate and its pending frame go together.
+pub(crate) fn end_shown_turn(model: &mut SyntaxNoteModel, msg: &ServerMsg, now_ms: u64) -> bool {
+    if let Some(key) = ended_turn(msg)
+        && model.shown_key() == Some(key)
+    {
+        return model.drop_shown(now_ms);
+    }
+    if let ServerMsg::Snapshot { agents, .. } = msg
+        && let Some(key) = model.shown_key().cloned()
+        && !snapshot_keeps(agents, &key)
+    {
+        return model.drop_shown(now_ms);
+    }
+    false
+}
+
+impl DeskView {
+    /// Routes the messages the note channel reads: notes to admit, cards that finish a turn.
+    pub(super) fn on_syntax_msg(&mut self, msg: &ServerMsg, surface: WindowSurface, now: u64) {
+        end_shown_turn(&mut self.syntax_notes, msg, now);
+        match msg {
+            ServerMsg::Card { item } if item.status != CardStatus::Open => {
+                self.syntax_notes.mark_card_known(&item.card_id, now);
+            }
+            ServerMsg::Cards { items, .. } => {
+                for card in items.iter().filter(|card| card.status != CardStatus::Open) {
+                    self.syntax_notes.mark_card_known(&card.card_id, now);
+                }
+            }
+            ServerMsg::SyntaxNote { note } => {
+                let live = self.live_activity_keys(now, surface.width);
+                self.syntax_notes
+                    .on_note(note.clone(), &live, surface.visible, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Confirms a presented panel frame, then drops a note whose row, turn, or window is gone.
+    pub(super) fn settle_syntax_notes(&mut self, surface: WindowSurface, now: u64) -> bool {
+        if !self.syntax_notes.is_showing() {
+            return false;
+        }
+        let live = self.live_activity_keys(now, surface.width);
+        if let Some(msg) = self.syntax_notes.confirm_frame(&live, surface.visible) {
+            self.send_card_msg(msg);
+        }
+        self.syntax_notes.prune(&live, surface.visible, now)
+    }
+
+    /// Closes the note the user clicked: one ack for the frame it already showed, then the
+    /// closed ack. A newer note that replaced it between paint and click is left alone.
+    pub(super) fn close_syntax_note(
+        &mut self,
+        note_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = now_ms();
+        if self.syntax_notes.shown_id() != Some(note_id) {
+            return;
+        }
+        let width = f32::from(window.viewport_size().width);
+        let live = self.live_activity_keys(now, width);
+        if let Some(msg) = self
+            .syntax_notes
+            .confirm_frame(&live, window_visible(window))
+        {
+            self.send_card_msg(msg);
+        }
+        if let Some(msg) = self.syntax_notes.close_if(note_id, now) {
+            self.send_card_msg(msg);
+            cx.notify();
+        }
+    }
+
+    /// Keys of the live activity rows the workspace draws right now.
+    ///
+    /// Empty off the Activity page or behind a modal overlay: a note can only reach the frame
+    /// inside a visible live row, so nothing is admitted while another tab, screen, filter, or
+    /// overlay hides that row.
+    fn live_activity_keys(&self, now: u64, width: f32) -> BTreeSet<AgentKey> {
+        let placement = self
+            .workspace_state
+            .inspector_placement(width, self.ctl.view);
+        if !activity_is_drawn(self.ctl.view, self.active_tab(), placement) {
+            return BTreeSet::new();
+        }
+        let scope = self.workspace_state.project.clone();
+        let rows = self.cards.activity(
+            self.ctl.ui_lang,
+            (scope.as_ref(), self.workspace_state.session.as_deref()),
+            self.ctl.model.agents(),
+            &self.linger,
+            now,
+        );
+        live_keys(&ActivityGroups::new(rows), self.activity_filter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo, ServerMsg, Status, StatusOp};
+    use rocky_proto::syntax::SyntaxNote;
+
+    use super::{activity_is_drawn, end_shown_turn, ended_turn, snapshot_keeps};
+    use crate::cards_model::InspectorPlacement;
+    use crate::settings_view::View;
+    use crate::syntax_note_model::SyntaxNoteModel;
+    use crate::ui::title_bar::Tab;
+
+    #[test]
+    fn notes_are_admitted_only_while_the_activity_list_is_visible() {
+        for view in [View::Agents, View::CardDetail] {
+            assert!(
+                activity_is_drawn(view, Tab::Agents, None),
+                "no inspector: {view:?}"
+            );
+            assert!(
+                activity_is_drawn(view, Tab::Agents, Some(InspectorPlacement::Side)),
+                "side inspector keeps the list: {view:?}"
+            );
+            assert!(
+                !activity_is_drawn(view, Tab::Agents, Some(InspectorPlacement::Overlay)),
+                "the overlay covers the list: {view:?}"
+            );
+            assert!(!activity_is_drawn(view, Tab::Flow, None), "{view:?}");
+            assert!(!activity_is_drawn(view, Tab::Settings, None), "{view:?}");
+        }
+        for view in [
+            View::BlockDiff,
+            View::Settings,
+            View::Consent,
+            View::Removed,
+        ] {
+            for tab in [Tab::Agents, Tab::Flow, Tab::Settings] {
+                assert!(!activity_is_drawn(view, tab, None), "{view:?} {tab:?}");
+                assert!(
+                    !activity_is_drawn(view, tab, Some(InspectorPlacement::Overlay)),
+                    "{view:?} {tab:?}"
+                );
+            }
+        }
+    }
+
+    fn key() -> AgentKey {
+        AgentKey {
+            session_id: "s1".to_string(),
+            agent_id: String::new(),
+        }
+    }
+
+    fn status_msg(status: Status) -> ServerMsg {
+        ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent: AgentStatus {
+                key: key(),
+                agent_type: None,
+                status,
+                action: None,
+                summary: None,
+                description: None,
+                failures: 0,
+                last_event_ms: 1_000,
+                quiet_10m: false,
+                repo: RepoInfo {
+                    root: Some("/repo".to_string()),
+                    main_root: None,
+                    name: "repo".to_string(),
+                    branch: None,
+                },
+                prompt: None,
+                harness: None,
+            },
+        }
+    }
+
+    fn note(id: &str, card_id: &str, emitted_ms: u64) -> SyntaxNote {
+        SyntaxNote {
+            note_id: id.to_string(),
+            key: key(),
+            card_id: card_id.to_string(),
+            file_rel: "src/main.rs".to_string(),
+            edit_ms: emitted_ms.saturating_sub(10),
+            emitted_ms,
+            text: "src/main.rs: 12 lines after edit".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_finish_ends_the_turn_and_a_new_turn_in_the_same_batch_keeps_only_its_note() {
+        let mut model = SyntaxNoteModel::new();
+        let live = BTreeSet::from([key()]);
+        assert!(model.on_note(note("n1", "c1", 1_000), &live, true, 1_000));
+        let slot = model.frames();
+        let scheduled = slot.revision();
+
+        // Status::Done arrives first: the candidate and its pending frame end here.
+        assert!(end_shown_turn(&mut model, &status_msg(Status::Done), 1_010));
+        assert!(
+            !slot.record(scheduled, "n1", &key(), 1_015),
+            "a frame painted before the finish is revoked"
+        );
+
+        // The same key starts a new turn later in the batch.
+        assert_eq!(ended_turn(&status_msg(Status::Working)), None);
+        assert!(!end_shown_turn(
+            &mut model,
+            &status_msg(Status::Working),
+            1_020
+        ));
+        assert!(
+            !model.on_note(note("n1", "c1", 1_000), &live, true, 1_025),
+            "the previous turn's note stays gone"
+        );
+        assert!(model.on_note(note("n2", "c2", 1_030), &live, true, 1_035));
+        assert_eq!(
+            model.visible_for(&key()).map(|note| note.note_id.as_str()),
+            Some("n2")
+        );
+    }
+
+    #[test]
+    fn ended_turn_covers_finish_stop_and_remove_only() {
+        for status in [Status::Done, Status::Failed, Status::Idle, Status::Ended] {
+            assert_eq!(ended_turn(&status_msg(status)), Some(&key()), "{status:?}");
+        }
+        for status in [Status::Working, Status::NeedsYou] {
+            assert_eq!(ended_turn(&status_msg(status)), None, "{status:?}");
+        }
+        let removed = ServerMsg::Status {
+            op: StatusOp::Remove,
+            agent: match status_msg(Status::Working) {
+                ServerMsg::Status { agent, .. } => agent,
+                other => panic!("fixture is a status: {other:?}"),
+            },
+        };
+        assert_eq!(ended_turn(&removed), Some(&key()));
+    }
+
+    #[test]
+    fn snapshot_keeps_only_agents_that_are_still_running() {
+        let running = match status_msg(Status::Working) {
+            ServerMsg::Status { agent, .. } => agent,
+            other => panic!("fixture is a status: {other:?}"),
+        };
+        let idle = match status_msg(Status::Idle) {
+            ServerMsg::Status { agent, .. } => agent,
+            other => panic!("fixture is a status: {other:?}"),
+        };
+        assert!(snapshot_keeps(std::slice::from_ref(&running), &running.key));
+        assert!(!snapshot_keeps(std::slice::from_ref(&idle), &idle.key));
+        assert!(!snapshot_keeps(&[], &running.key));
+    }
+}
