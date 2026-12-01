@@ -124,21 +124,21 @@ pub(crate) fn admit_live_note(
     enabled && model.on_note(note.clone(), live, window_visible, glossary, now_ms)
 }
 
-/// Ends the shown note's turn before the rest of a batch can start a new one on that key.
+/// Applies authoritative turn endings before the rest of a batch can start a new turn.
 ///
 /// A snapshot is the whole live state, so a key missing from it (or no longer active) has
 /// finished too. The candidate and its pending frame go together.
 pub(crate) fn end_shown_turn(model: &mut SyntaxNoteModel, msg: &ServerMsg, now_ms: u64) -> bool {
-    if let Some(key) = ended_turn(msg)
-        && model.shown_key() == Some(key)
-    {
-        return model.drop_shown(now_ms);
+    if let Some(key) = ended_turn(msg) {
+        model.retain_turns(|active| active != key);
+        return model.shown_key() == Some(key) && model.drop_shown(now_ms);
     }
-    if let ServerMsg::Snapshot { agents, .. } = msg
-        && let Some(key) = model.shown_key().cloned()
-        && !snapshot_keeps(agents, &key)
-    {
-        return model.drop_shown(now_ms);
+    if let ServerMsg::Snapshot { agents, .. } = msg {
+        model.retain_turns(|key| snapshot_keeps(agents, key));
+        let ended = model
+            .shown_key()
+            .is_some_and(|key| !snapshot_keeps(agents, key));
+        return ended && model.drop_shown(now_ms);
     }
     false
 }
@@ -220,7 +220,7 @@ impl DeskView {
         {
             self.send_card_msg(msg);
         }
-        if let Some(msg) = self.syntax_notes.close_if(note_id, now, &live) {
+        if let Some(msg) = self.syntax_notes.close_if(note_id, now) {
             self.send_card_msg(msg);
             cx.notify();
         }
@@ -597,7 +597,7 @@ mod tests {
             1_005
         ));
         confirm(&mut model, "n1", &live, 1_010);
-        assert!(model.close(1_100, &live).is_some());
+        assert!(model.close(1_100).is_some());
 
         // A snapshot turns the channel off while another turn's note is on screen.
         assert!(admit_live_note(

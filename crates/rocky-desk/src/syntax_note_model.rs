@@ -34,10 +34,6 @@ const HOUR_MS: u64 = 3_600_000;
 const MEMORY_CAP: usize = 256;
 /// Memory older than this cannot belong to a live turn any more.
 const MEMORY_TTL_MS: u64 = 10 * 60_000;
-/// Turn caps and mutes kept at once. Eviction only forgets turns whose agent is no longer live,
-/// so a running turn keeps the cap and Close mute it earned for its whole turn.
-const TURN_MEMORY_CAP: usize = 64;
-
 /// One presented panel frame: which note it showed, which concepts it drew, and when the
 /// presentation was confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +234,10 @@ impl SyntaxNoteModel {
         self.turns.retain(|turn| turn.card_id != card_id);
     }
 
+    pub(crate) fn retain_turns(&mut self, keep: impl Fn(&AgentKey) -> bool) {
+        self.turns.retain(|turn| keep(&turn.key));
+    }
+
     /// Admits `note` for a live row in a visible window. Returns whether it is now the visible
     /// note. Never acks: [`Self::confirm_frame`] sends the `Rendered` ack once it is on screen.
     ///
@@ -361,7 +361,7 @@ impl SyntaxNoteModel {
         self.charges.push_back(frame.at_ms);
         self.charges
             .retain(|at| frame.at_ms.saturating_sub(*at) < HOUR_MS);
-        self.register_turn(&key, &card_id, live_keys).shown += 1;
+        self.register_turn(&key, &card_id).shown += 1;
         Some(ClientMsg::SyntaxNoteAck {
             note_id,
             event: NoteEvent::Rendered,
@@ -431,12 +431,12 @@ impl SyntaxNoteModel {
     /// Closes the shown note: a `Closed` ack for the user's Close, and the panel paints nothing.
     /// A note that was never on screen has no Close, so this ack only follows a live panel. The
     /// closed note's turn stays muted, so automatic notes do not return before that turn ends.
-    pub fn close(&mut self, now_ms: u64, live_keys: &BTreeSet<AgentKey>) -> Option<ClientMsg> {
+    pub fn close(&mut self, now_ms: u64) -> Option<ClientMsg> {
         let shown = self.shown.take()?;
         self.frames.clear();
         self.open_concept = None;
         self.notes.remember(&shown.note.note_id, now_ms);
-        self.register_turn(&shown.note.key, &shown.note.card_id, live_keys)
+        self.register_turn(&shown.note.key, &shown.note.card_id)
             .muted = true;
         Some(ClientMsg::SyntaxNoteAck {
             note_id: shown.note.note_id,
@@ -448,16 +448,11 @@ impl SyntaxNoteModel {
     }
 
     /// Closes the note the user clicked, which may already have been replaced by a newer one.
-    pub fn close_if(
-        &mut self,
-        note_id: &str,
-        now_ms: u64,
-        live_keys: &BTreeSet<AgentKey>,
-    ) -> Option<ClientMsg> {
+    pub fn close_if(&mut self, note_id: &str, now_ms: u64) -> Option<ClientMsg> {
         if self.shown_id() != Some(note_id) {
             return None;
         }
-        self.close(now_ms, live_keys)
+        self.close(now_ms)
     }
 
     /// Drops the shown note without an ack: the pipe restarted, so it cannot reappear later.
@@ -489,32 +484,14 @@ impl SyntaxNoteModel {
     /// The mutable presentation state of `(key, card_id)`, registering a new turn on first use.
     ///
     /// A different card on the same key is a new turn with its own caps and mute; the previous
-    /// card's state is kept until `mark_card_known` finishes it, so admitting an interleaved
-    /// candidate never erases a turn that is still running. The queue is bounded, but only
-    /// entries for agents the caller no longer reports live are evicted; a running turn keeps
-    /// its state even when that means a few more entries than the cap.
-    fn register_turn(
-        &mut self,
-        key: &AgentKey,
-        card_id: &str,
-        live_keys: &BTreeSet<AgentKey>,
-    ) -> &mut TurnUse {
+    /// card's state is kept until the daemon reports the card or agent turn finished.
+    fn register_turn(&mut self, key: &AgentKey, card_id: &str) -> &mut TurnUse {
         if let Some(index) = self
             .turns
             .iter()
             .position(|turn| &turn.key == key && turn.card_id == card_id)
         {
             return &mut self.turns[index];
-        }
-        while self.turns.len() >= TURN_MEMORY_CAP {
-            let Some(index) = self
-                .turns
-                .iter()
-                .position(|turn| !live_keys.contains(&turn.key))
-            else {
-                break;
-            };
-            self.turns.remove(index);
         }
         self.turns.push_back(TurnUse {
             key: key.clone(),
@@ -766,7 +743,7 @@ mod tests {
         assert_eq!(rendered(ack).0, "n2");
 
         // Once the newest is closed, the replay of the superseded one stays gone.
-        assert!(model.close(1_060, &live(&[&k])).is_some());
+        assert!(model.close(1_060).is_some());
         assert!(!model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_070));
         assert_eq!(model.visible_for(&k), None);
     }
@@ -780,16 +757,13 @@ mod tests {
         frame(&model, "n1", &k, 1_030);
         assert!(model.confirm_frame(&live(&[&k]), true).is_some());
 
-        let ack = model.close(1_100, &live(&[&k])).expect("closed ack");
+        let ack = model.close(1_100).expect("closed ack");
         assert_eq!(
             rendered(ack),
             ("n1".to_string(), NoteEvent::Closed, 1_100, true)
         );
         assert_eq!(model.visible_for(&k), None);
-        assert!(
-            model.close(1_200, &live(&[&k])).is_none(),
-            "one close per note"
-        );
+        assert!(model.close(1_200).is_none(), "one close per note");
         assert!(
             model.confirm_frame(&live(&[&k]), true).is_none(),
             "a closed note never acks rendered"
@@ -892,10 +866,7 @@ mod tests {
 
         assert!(model.clear(1_030));
         assert_eq!(model.visible_for(&k), None);
-        assert!(
-            model.close(1_040, &live(&[&k])).is_none(),
-            "a restart is not a close"
-        );
+        assert!(model.close(1_040).is_none(), "a restart is not a close");
         assert!(model.confirm_frame(&live(&[&k]), true).is_none());
         assert!(!model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_050));
     }
@@ -959,14 +930,14 @@ mod tests {
         assert!(model.admit(note("n2", &k, "c1", 1_010), &live(&[&k]), true, 1_015));
 
         assert!(
-            model.close_if("n1", 1_020, &live(&[&k])).is_none(),
+            model.close_if("n1", 1_020).is_none(),
             "the button belonged to the replaced note"
         );
         assert_eq!(
             model.visible_for(&k).map(|note| note.note_id.as_str()),
             Some("n2")
         );
-        let ack = model.close_if("n2", 1_030, &live(&[&k])).expect("closed");
+        let ack = model.close_if("n2", 1_030).expect("closed");
         assert_eq!(rendered(ack).0, "n2");
     }
 
@@ -1031,7 +1002,7 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_005));
         frame(&model, "n1", &k, 1_020);
         assert!(model.confirm_frame(&live(&[&k]), true).is_some());
-        assert!(model.close(1_100, &live(&[&k])).is_some());
+        assert!(model.close(1_100).is_some());
 
         assert!(
             !model.admit(note("n2", &k, "c1", 62_000), &live(&[&k]), true, 62_005),
@@ -1052,7 +1023,7 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_005));
         frame(&model, "n1", &k, 1_020);
         assert!(model.confirm_frame(&live(&[&k]), true).is_some());
-        assert!(model.close(1_100, &live(&[&k])).is_some());
+        assert!(model.close(1_100).is_some());
         assert_eq!(model.turns.len(), 1);
 
         model.mark_card_known("c1", 1_200);
@@ -1153,10 +1124,7 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_005));
         assert!(model.prune_glossary(&SyntaxGlossaryModel::new(), 1_100));
         assert_eq!(model.visible_for(&k), None);
-        assert!(
-            model.close(1_200, &live(&[&k])).is_none(),
-            "a pruned note is not a close"
-        );
+        assert!(model.close(1_200).is_none(), "a pruned note is not a close");
     }
 
     /// A note that names `concepts`, in order, for a dictionary to explain.
@@ -1386,7 +1354,7 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live, true, 1_005));
         frame(&model, "n1", &k, 1_020);
         assert!(model.confirm_frame(&live, true).is_some());
-        assert!(model.close(1_100, &live).is_some());
+        assert!(model.close(1_100).is_some());
 
         assert!(model.admit(note("n2", &k, "c2", 62_000), &live, true, 62_005));
         frame(&model, "n2", &k, 62_010);
@@ -1403,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn many_confirmed_other_turns_never_evict_a_live_turns_caps_and_mute() {
+    fn other_confirmed_turns_preserve_a_filtered_turns_caps_and_mute() {
         let mut model = SyntaxNoteModel::new();
         let live_key = key("live", "");
         let live_set = live(&[&live_key]);
@@ -1412,7 +1380,7 @@ mod tests {
             frame(&model, id, &live_key, at + 10);
             assert!(model.confirm_frame(&live_set, true).is_some());
         }
-        assert!(model.close(123_000, &live_set).is_some());
+        assert!(model.close(123_000).is_some());
         assert!(
             !model.admit(
                 note("n3", &live_key, "c1", 184_000),
@@ -1423,32 +1391,27 @@ mod tests {
             "the turn is capped and muted"
         );
 
-        // Every other turn shows a note and finishes, while the first turn stays live. The
-        // sequence starts after the first charges aged out, and just over 450 s between notes
-        // keeps the eight-per-hour budget from dropping any of them.
+        // The first turn stays active and is filtered out while other agents' notes appear.
+        // Start after its charges age out, then space the notes within the hourly budget.
         let step = HOUR_MS / MAX_PER_HOUR as u64 + 1_000;
         let mut at = 4_000_000;
         for index in 0..70u64 {
             let other = key(&format!("other{index}"), "");
-            let keeping_it_live = live(&[&other, &live_key]);
+            let visible = live(&[&other]);
             assert!(model.admit(
                 note(&format!("o{index}"), &other, "c1", at),
-                &keeping_it_live,
+                &visible,
                 true,
                 at + 5,
             ));
             frame(&model, &format!("o{index}"), &other, at + 10);
-            assert!(model.confirm_frame(&keeping_it_live, true).is_some());
+            assert!(model.confirm_frame(&visible, true).is_some());
             at += step;
         }
 
-        assert!(
-            model.turns.len() <= TURN_MEMORY_CAP,
-            "old finished turns are evicted instead of the live one"
-        );
         let turn = model
             .turn_use(&live_key, "c1")
-            .expect("the first turn is still remembered");
+            .expect("filtering the first turn out of Activity preserves its history");
         assert_eq!(turn.shown, MAX_AUTO_PER_TURN, "the live turn keeps its cap");
         assert!(turn.muted, "the live turn keeps its Close mute");
 
@@ -1462,6 +1425,8 @@ mod tests {
             ),
             "the live turn still refuses automatic notes"
         );
+        model.retain_turns(|key| key == &live_key);
+        assert_eq!(model.turns.len(), 1);
     }
 
     fn row(
