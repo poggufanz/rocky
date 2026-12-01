@@ -2,9 +2,10 @@
 //!
 //! The daemon tells [`SyntaxNotes`] about a direct edit ([`SyntaxNotes::on_edit`]) and about
 //! finished captures ([`SyntaxNotes::on_capture`]). One background thread reads the Listening
-//! store for the edited root and returns one note per captured version of the edit target
-//! through [`SyntaxNotes::service`]. The worker reads only the store's `events.jsonl` and
-//! `objects/`: no transcripts, no model calls, no network, no file writes.
+//! store for the edited root, diffs each captured version against the content it replaced, and
+//! returns the first added line that carries a concept from an installed syntax pack, through
+//! [`SyntaxNotes::service`]. The worker reads only the store's `events.jsonl` and `objects/`: no
+//! transcripts, no model calls, no network, no file writes.
 //!
 //! A job is bounded twice. The daemon may queue at most [`QUEUE_CAP`] jobs before the newest
 //! ones are dropped and counted, and one job may spend at most [`JOB_BUDGET_MS`] reading before
@@ -12,10 +13,14 @@
 //! edits, per-root read caches, root readers, dedupe memory, the in-memory log, pending notes,
 //! and noted acks.
 //!
-//! The daemon builds the worker only when [`probe_enabled`] reads the literal `1` from
-//! [`PROBE_ENV`]; otherwise nothing here runs, so the daemon behaves exactly as before the
-//! probe. Every broadcast goes through [`SyntaxNotes::service`], which re-checks the current
-//! consent set before it stamps or drains anything.
+//! Nothing is sent for a language whose pack is not installed, for a file whose before-content
+//! is unknown, or while the live setting is off. Every broadcast goes through
+//! [`SyntaxNotes::service`], which re-checks the current consent set, pack coverage, and setting
+//! before it stamps or drains anything.
+//!
+//! The per-concept daily cap lives here: a concept a Desk rendered is not sent again for the
+//! rest of that UTC day. Desk acks are the only evidence, so a note that is not shown costs
+//! nothing.
 //!
 //! Replay safety does not depend on ordering. A note is emitted for a version in its job's
 //! window (`pre_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
@@ -38,6 +43,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rocky_facts::lang_for_path;
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::syntax::{NoteEvent, SyntaxNote};
@@ -45,16 +51,12 @@ use rocky_proto::syntax::{NoteEvent, SyntaxNote};
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::attribute::{matching_capture, normalize_rel_key};
-use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
+use crate::cards::detail::syntax::first_live_line;
+use crate::cards::store::{Before, ObjectRead, StoreReader, Version, read_object};
+use crate::syntax_pack::PackCoverage;
 
-/// Environment variable that turns the live syntax-note probe on.
-pub const PROBE_ENV: &str = "ROCKY_SYNTAX_NOTE_PROBE";
-
-/// Whether the probe is on. Only the literal `"1"` enables it; an unset or any other value
-/// keeps the daemon exactly as it was before the probe.
-pub fn probe_enabled(get: impl Fn(&str) -> Option<String>) -> bool {
-    get(PROBE_ENV).as_deref() == Some("1")
-}
+/// One UTC day in Unix milliseconds.
+const DAY_MS: u64 = 86_400_000;
 
 /// Jobs the daemon may queue before the newest ones are dropped.
 pub const QUEUE_CAP: usize = 32;
@@ -96,7 +98,7 @@ const MAX_LOG_FIELD_CHARS: usize = 200;
 
 /// Test-only marker: an edit target that makes one job panic inside the worker.
 #[cfg(test)]
-const PANIC_PROBE: &str = "\u{0}syntax-note-test-probe";
+const PANIC_TARGET: &str = "\u{0}syntax-note-test-probe";
 
 /// One direct edit the daemon captured and the worker awaits a capture for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,11 +135,19 @@ struct Job {
     at_ms: u64,
     /// Daemon time when the capture was handed over; ages dedupe memory.
     capture_ms: u64,
+    /// Installed pack coverage when the daemon dispatched the job.
+    covered: PackCoverage,
+    /// Concepts a Desk already rendered today when the daemon dispatched the job.
+    shown_today: BTreeSet<u8>,
 }
 
 /// What the worker thread sends back to the daemon loop.
 enum WorkerMsg {
-    Note { root: String, note: SyntaxNote },
+    Note {
+        root: String,
+        note: SyntaxNote,
+        capture_ms: u64,
+    },
     Log(String),
 }
 
@@ -311,10 +321,20 @@ struct PendingNote {
 
 /// One finished note plus the root it was built for, so the broadcast gate can drop it.
 ///
-/// The root never enters a note: it is kept only here, inside the daemon.
+/// The root never enters a note: it is kept only here, inside the daemon. `capture_ms` is the
+/// job's dispatch time, which is what a later setting-off pass uses to reject stale results.
 struct QueuedNote {
     root: String,
     note: SyntaxNote,
+    capture_ms: u64,
+}
+
+/// One emitted note the daemon still accepts acks for.
+struct Remembered {
+    note_id: String,
+    times: NoteTimes,
+    /// Concepts on the emitted note, charged to the day a Rendered ack arrives.
+    concepts: Vec<u8>,
 }
 
 /// Daemon-owned handle on the syntax-note worker.
@@ -324,7 +344,13 @@ pub struct SyntaxNotes {
     awaited: HashMap<String, EditSeen>,
     pending: VecDeque<QueuedNote>,
     log: VecDeque<String>,
-    remembered: VecDeque<(String, NoteTimes)>,
+    remembered: VecDeque<Remembered>,
+    /// Concept wire id -> UTC day it was last rendered, so it is sent once per day.
+    // ponytail: UTC day, in-memory; exposure log persists this later
+    days: HashMap<u8, u64>,
+    /// Daemon time of the last pass with the live setting off; notes dispatched at or before it
+    /// are stale and must not surface after re-enable.
+    muted_ms: u64,
     dropped: u64,
     /// Jobs handed to the worker, for tests that prove a revoked receipt dispatched none.
     dispatched: u64,
@@ -365,6 +391,8 @@ impl SyntaxNotes {
             pending: VecDeque::new(),
             log,
             remembered: VecDeque::new(),
+            days: HashMap::new(),
+            muted_ms: 0,
             dropped: 0,
             dispatched: 0,
         }
@@ -400,10 +428,19 @@ impl SyntaxNotes {
     /// Queues one job for each awaited edit this capture covers.
     ///
     /// A capture only serves an edit when it began at or after the edit and its end is the
-    /// window the worker reads through. Jobs that do not fit in the queue are dropped and
+    /// window the worker reads through. Each job snapshots the pack coverage and the concepts
+    /// already rendered today, so the worker can drop an uncovered language or an ineligible
+    /// concept without spending a slot on it. Jobs that do not fit in the queue are dropped and
     /// counted; `on_capture` never blocks the daemon.
-    pub fn on_capture(&mut self, results: &[CaptureResult], now_ms: u64) {
+    pub fn on_capture(&mut self, results: &[CaptureResult], covered: PackCoverage, now_ms: u64) {
         self.expire_awaited(now_ms);
+        let today = now_ms / DAY_MS;
+        let shown_today: BTreeSet<u8> = self
+            .days
+            .iter()
+            .filter(|(_, day)| **day == today)
+            .map(|(concept, _)| *concept)
+            .collect();
         let jobs: Vec<Job> = self
             .awaited
             .iter()
@@ -418,6 +455,8 @@ impl SyntaxNotes {
                     post_ms: edit.post_ms,
                     at_ms: window.at_ms,
                     capture_ms: now_ms,
+                    covered,
+                    shown_today: shown_today.clone(),
                 })
             })
             .collect();
@@ -450,15 +489,69 @@ impl SyntaxNotes {
     /// the last pass is pumped first and then filtered against `allowed`, so an in-flight note
     /// for a root whose consent ended can never be stamped or broadcast. A result that arrives
     /// while this runs stays in the channel and is checked on the next pass.
-    pub fn service(&mut self, allowed: &BTreeSet<String>, now_ms: u64) -> Vec<ServerMsg> {
+    ///
+    /// The drain is also the last gate for the two decisions a job made at dispatch: the pack
+    /// may have been removed since, and a concept may have been rendered since, an in-flight
+    /// race the job could not see. Both are rechecked against the current values.
+    ///
+    /// With the live setting off nothing is emitted: awaited edits and pending notes are
+    /// discarded, and every result dispatched at or before that pass is remembered as muted, so
+    /// re-enabling cannot surface a stale note.
+    pub fn service(
+        &mut self,
+        allowed: &BTreeSet<String>,
+        covered: PackCoverage,
+        live_on: bool,
+        now_ms: u64,
+    ) -> Vec<ServerMsg> {
         self.pump();
+        if !live_on {
+            self.muted_ms = now_ms;
+            let edits = self.awaited.len();
+            self.awaited.clear();
+            let notes = self.pending.len();
+            self.pending.clear();
+            if edits > 0 {
+                self.push_log(format!("syntax-note: edits dropped live_off={edits}"));
+            }
+            if notes > 0 {
+                self.push_log(format!("syntax-note: notes dropped live_off={notes}"));
+            }
+            return Vec::new();
+        }
         self.forget_disallowed(allowed);
+        let today = now_ms / DAY_MS;
         let drained: Vec<QueuedNote> = self.pending.drain(..).collect();
         let mut out = Vec::with_capacity(drained.len());
+        let mut stale = 0usize;
+        let mut uncovered = 0usize;
         for mut queued in drained {
+            if queued.capture_ms <= self.muted_ms {
+                stale += 1;
+                continue;
+            }
+            if !covered.covers(lang_for_path(&queued.note.file_rel)) {
+                uncovered += 1;
+                continue;
+            }
+            queued
+                .note
+                .notes
+                .retain(|note| self.days.get(&note.concept).copied() != Some(today));
+            if queued.note.notes.is_empty() {
+                continue;
+            }
             queued.note.emitted_ms = now_ms;
             self.remember(&queued.note);
             out.push(ServerMsg::SyntaxNote { note: queued.note });
+        }
+        if stale > 0 {
+            self.push_log(format!("syntax-note: notes dropped live_off={stale}"));
+        }
+        if uncovered > 0 {
+            self.push_log(format!(
+                "syntax-note: notes dropped not_covered={uncovered}"
+            ));
         }
         out
     }
@@ -510,10 +603,11 @@ impl SyntaxNotes {
         edits + notes
     }
 
-    /// Logs the round trip the desk reported for a note this worker emitted.
+    /// Logs the round trip the desk reported for a note this worker emitted, and charges a
+    /// rendered note's concepts to the current UTC day.
     ///
-    /// A rendered ack keeps the latency line; a closed ack is logged under its own wording.
-    /// Acks for notes this worker never emitted are ignored.
+    /// A rendered ack keeps the latency line; a closed ack is logged under its own wording and
+    /// charges nothing. Acks for notes this worker never emitted are ignored.
     pub fn on_ack(&mut self, ack: &ClientMsg, now_ms: u64) {
         let ClientMsg::SyntaxNoteAck {
             note_id,
@@ -524,22 +618,30 @@ impl SyntaxNotes {
         else {
             return;
         };
-        self.remembered
-            .retain(|(_, times)| now_ms.saturating_sub(times.emitted_ms) <= ACK_MEMORY_MS);
-        let Some(times) = self
+        self.remembered.retain(|remembered| {
+            now_ms.saturating_sub(remembered.times.emitted_ms) <= ACK_MEMORY_MS
+        });
+        let Some(remembered) = self
             .remembered
             .iter()
-            .find_map(|(id, times)| (id == note_id).then_some(*times))
+            .find(|remembered| &remembered.note_id == note_id)
         else {
             return;
         };
+        let times = remembered.times;
         let id = one_line(note_id);
         let line = match event {
-            NoteEvent::Rendered => format!(
-                "syntax-note: id={id} edit_to_emit_ms={} edit_to_render_ms={} live={live}",
-                times.emitted_ms.saturating_sub(times.edit_ms),
-                at_ms.saturating_sub(times.edit_ms)
-            ),
+            NoteEvent::Rendered => {
+                let today = now_ms / DAY_MS;
+                for concept in &remembered.concepts {
+                    self.days.insert(*concept, today);
+                }
+                format!(
+                    "syntax-note: id={id} edit_to_emit_ms={} edit_to_render_ms={} live={live}",
+                    times.emitted_ms.saturating_sub(times.edit_ms),
+                    at_ms.saturating_sub(times.edit_ms)
+                )
+            }
             NoteEvent::Closed => format!(
                 "syntax-note: id={id} closed edit_to_close_ms={} live={live}",
                 at_ms.saturating_sub(times.edit_ms)
@@ -566,12 +668,20 @@ impl SyntaxNotes {
                 return;
             };
             match msg {
-                WorkerMsg::Note { root, note } => {
+                WorkerMsg::Note {
+                    root,
+                    note,
+                    capture_ms,
+                } => {
                     if self.pending.len() >= MAX_PENDING {
                         self.pending.pop_front();
                         self.push_log("syntax-note: note dropped unsent".to_string());
                     }
-                    self.pending.push_back(QueuedNote { root, note });
+                    self.pending.push_back(QueuedNote {
+                        root,
+                        note,
+                        capture_ms,
+                    });
                 }
                 WorkerMsg::Log(line) => self.push_log(line),
             }
@@ -582,13 +692,14 @@ impl SyntaxNotes {
         if self.remembered.len() >= MAX_REMEMBERED {
             self.remembered.pop_front();
         }
-        self.remembered.push_back((
-            note.note_id.clone(),
-            NoteTimes {
+        self.remembered.push_back(Remembered {
+            note_id: note.note_id.clone(),
+            times: NoteTimes {
                 edit_ms: note.edit_ms,
                 emitted_ms: note.emitted_ms,
             },
-        ));
+            concepts: note.notes.iter().map(|note| note.concept).collect(),
+        });
     }
 
     fn push_log(&mut self, line: String) {
@@ -675,9 +786,9 @@ fn run_job(
     let budget = Duration::from_millis(budget_ms);
 
     #[cfg(test)]
-    if job.file_rel == PANIC_PROBE {
-        send_log(results, "syntax-note: test probe armed");
-        panic!("syntax note test probe");
+    if job.file_rel == PANIC_TARGET {
+        send_log(results, "syntax-note: test panic armed");
+        panic!("syntax note test panic");
     }
 
     let Some(tail_cut) = store.refresh(&job.root, served) else {
@@ -728,25 +839,28 @@ fn run_job(
     }
 
     let mut pending = Vec::new();
+    let covered = |lang| job.covered.covers(lang);
+    let skip = |concept: u8| job.shown_today.contains(&concept);
     for version in candidates {
         if started.elapsed() >= budget {
             send_log(results, &abandoned(job, budget_ms));
             return;
         }
-        let Some(text) = object_text(store, &version, results) else {
+        let Some(after) = object_text(store, &version, results) else {
             continue;
         };
-        // Interim live payload: the after-file's last line stands in for the added line until
-        // the diff-driven selection lands.
-        let line_no = text.lines().count().max(1) as u32;
-        let line: String = text
-            .lines()
-            .last()
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(200)
-            .collect();
+        let Some(before) = before_text(store, &version, results) else {
+            continue;
+        };
+        if started.elapsed() >= budget {
+            send_log(results, &abandoned(job, budget_ms));
+            return;
+        }
+        let Some((line_no, line, notes)) =
+            first_live_line(&version.file_rel, &before, &after, &covered, &skip)
+        else {
+            continue;
+        };
         pending.push(PendingNote {
             file: target.clone(),
             ts: version.ts,
@@ -760,7 +874,7 @@ fn run_job(
                 emitted_ms: 0,
                 line_no,
                 line,
-                notes: Vec::new(),
+                notes,
             },
         });
     }
@@ -776,6 +890,7 @@ fn run_job(
         let _ = results.send(WorkerMsg::Note {
             root: job.root.clone(),
             note: pending.note,
+            capture_ms: job.capture_ms,
         });
         trimmed = trimmed.saturating_add(served.mark(&job.root, &pending.file, pending.ts));
     }
@@ -784,6 +899,59 @@ fn run_job(
             results,
             &format!("syntax-note: dedupe trimmed entries={trimmed}"),
         );
+    }
+}
+
+/// Reads the before-content for one version, logging why no note can be built.
+///
+/// `Absent` is a file the capture saw created, so its before-content is empty. `Unknown` may
+/// not claim what changed, so it yields no note and no log. A known object that is missing or
+/// too large gets one bounded line, like a missing post-edit object.
+fn before_text(
+    store: &RootStore,
+    version: &Version,
+    results: &Sender<WorkerMsg>,
+) -> Option<String> {
+    let prev = match version.before() {
+        Before::Known(prev) => prev,
+        Before::Absent => return Some(String::new()),
+        Before::Unknown => return None,
+    };
+    match read_object(&store.store_dir, &prev) {
+        ObjectRead::Text(text) => Some(text),
+        ObjectRead::Missing => {
+            send_log(
+                results,
+                &format!(
+                    "syntax-note: before object missing file={} version_ts={}",
+                    one_line(&version.file_rel),
+                    version.ts
+                ),
+            );
+            None
+        }
+        ObjectRead::TooLarge => {
+            send_log(
+                results,
+                &format!(
+                    "syntax-note: before object too large file={} version_ts={}",
+                    one_line(&version.file_rel),
+                    version.ts
+                ),
+            );
+            None
+        }
+        ObjectRead::Invalid => {
+            send_log(
+                results,
+                &format!(
+                    "syntax-note: before object invalid file={} version_ts={}",
+                    one_line(&version.file_rel),
+                    version.ts
+                ),
+            );
+            None
+        }
     }
 }
 

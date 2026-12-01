@@ -19,7 +19,7 @@ use similar::{ChangeTag, TextDiff};
 use crate::cards::store::{ObjectRead, read_object};
 use crate::syntax_pack::PackCoverage;
 
-mod syntax;
+pub(crate) mod syntax;
 
 /// Maximum number of cards returned in a single `Cards` page reply.
 pub const MAX_CARD_LIST_LIMIT: usize = 20;

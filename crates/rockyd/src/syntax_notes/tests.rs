@@ -12,14 +12,22 @@ use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::syntax::{NoteEvent, SyntaxNote};
 
-use super::{
-    EditSeen, MAX_KEPT_VERSIONS, PANIC_PROBE, PROBE_ENV, QUEUE_CAP, SyntaxNotes, TestGate,
-    probe_enabled,
-};
+use super::{EditSeen, MAX_KEPT_VERSIONS, PANIC_TARGET, QUEUE_CAP, SyntaxNotes, TestGate};
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::card_id;
 use crate::cards::store::MAX_OBJECT_BYTES;
+use crate::syntax_pack::PackCoverage;
+
+/// One UTC day in Unix milliseconds.
+const DAY_MS: u64 = 86_400_000;
+
+/// A created file whose added line carries the optional-property and unknown-type concepts.
+const CONCEPT_FILE: &str = "type Hooks = {\n    matcher?: unknown;\n};\n";
+
+/// The same file with one more concept-bearing line after it.
+const CONCEPT_FILE_GROWN: &str =
+    "type Hooks = {\n    matcher?: unknown;\n    extra?: unknown;\n};\n";
 
 const POST_MS: u64 = 200_000;
 const RECEIPT_STARTED_MS: u64 = 200_050;
@@ -36,6 +44,8 @@ struct Fixture {
     agent: AgentKey,
     started_ms: u64,
     writes: u64,
+    /// Last object written per file, so a later version names the content it replaced.
+    last_sha: std::collections::HashMap<String, String>,
 }
 
 impl Fixture {
@@ -54,6 +64,7 @@ impl Fixture {
             },
             started_ms: 1_000_000,
             writes: 0,
+            last_sha: std::collections::HashMap::new(),
         }
     }
 
@@ -75,7 +86,22 @@ impl Fixture {
     }
 
     /// Appends one `file_version` event and writes its object.
+    ///
+    /// The first version of a file is recorded as created and every later one names the object
+    /// it replaced, so the worker sees a real before-content instead of `Before::Unknown`.
     fn version(&mut self, file_rel: &str, ts: u64, text: &str) -> String {
+        let refs = match self.last_sha.get(file_rel) {
+            Some(prev) => format!(",\"prev\":\"{prev}\""),
+            None => ",\"created\":true".to_string(),
+        };
+        let sha = self.version_with_refs(file_rel, ts, text, &refs);
+        self.last_sha.insert(file_rel.to_string(), sha.clone());
+        sha
+    }
+
+    /// Appends one version whose before-content is unknown, the way a first capture after a
+    /// restart reports it.
+    fn unknown_version(&mut self, file_rel: &str, ts: u64, text: &str) -> String {
         self.version_with_refs(file_rel, ts, text, "")
     }
 
@@ -151,6 +177,11 @@ impl Fixture {
         BTreeSet::from([self.root.clone()])
     }
 
+    /// The installed pack languages the daemon would pass for this home.
+    fn coverage(&self) -> PackCoverage {
+        PackCoverage::all()
+    }
+
     /// A set that holds some other root, so nothing here is allowed.
     fn other_root(&self) -> BTreeSet<String> {
         BTreeSet::from([format!("{}-other", self.root)])
@@ -176,13 +207,14 @@ fn receipt(root: &str, started_ms: u64, at_ms: u64) -> CaptureResult {
 fn wait_notes(
     notes: &mut SyntaxNotes,
     allowed: &BTreeSet<String>,
+    covered: PackCoverage,
     want: usize,
     drain_ms: u64,
 ) -> Vec<SyntaxNote> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut got = Vec::new();
     loop {
-        for msg in notes.service(allowed, drain_ms) {
+        for msg in notes.service(allowed, covered, true, drain_ms) {
             match msg {
                 ServerMsg::SyntaxNote { note } => got.push(note),
                 other => panic!("unexpected daemon message: {other:?}"),
@@ -220,16 +252,21 @@ fn wait_for_log(notes: &mut SyntaxNotes, needle: &str) -> Vec<String> {
 fn assert_no_note_arrives(
     notes: &mut SyntaxNotes,
     allowed: &BTreeSet<String>,
+    covered: PackCoverage,
     drain_ms: u64,
     reason: &str,
 ) {
     thread::sleep(Duration::from_millis(50));
-    let got = notes.service(allowed, drain_ms);
+    let got = notes.service(allowed, covered, true, drain_ms);
     assert!(got.is_empty(), "{reason}: {got:?}");
 }
 
 fn note_ids(notes: &[SyntaxNote]) -> Vec<String> {
     notes.iter().map(|note| note.note_id.clone()).collect()
+}
+
+fn concepts(note: &SyntaxNote) -> Vec<u8> {
+    note.notes.iter().map(|note| note.concept).collect()
 }
 
 /// Releases the worker gate even when an assertion fails.
@@ -242,12 +279,254 @@ impl Drop for GateGuard {
 }
 
 #[test]
+fn emits_concept_note_for_covered_edit() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 100_000, "type Hooks = {\n};\n");
+    fx.version("src/a.ts", 200_300, CONCEPT_FILE);
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200300")]);
+    assert_eq!(got[0].line_no, 2);
+    assert_eq!(got[0].line, "matcher?: unknown;");
+    assert_eq!(concepts(&got[0]), vec![0, 1]);
+    assert_eq!(got[0].file_rel, "src/a.ts");
+}
+
+#[test]
+fn unknown_before_emits_nothing() {
+    let mut fx = Fixture::new();
+    fx.unknown_version("src/a.ts", 200_200, CONCEPT_FILE);
+    fx.version("src/b.ts", 200_250, CONCEPT_FILE);
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+    // The barrier job is queued behind the unknown-before job, so its note proves both ran.
+    notes.on_edit(fx.edit(POST_MS, "src/b.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/b.ts:200250")]);
+}
+
+#[test]
+fn absent_before_treats_file_as_new() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200200")]);
+    assert_eq!(got[0].line_no, 2);
+    assert_eq!(got[0].line, "matcher?: unknown;");
+}
+
+#[test]
+fn rendered_concept_skipped_same_utc_day_and_returns_next_day() {
+    let mut fx = Fixture::new();
+    // Near the end of a UTC day, so the same concepts can cross the boundary below.
+    let boundary = 3 * DAY_MS;
+    let mut notes = fx.notes();
+    let card = fx.card();
+
+    fx.version("src/a.ts", boundary - 1_350, CONCEPT_FILE);
+    notes.on_edit(fx.edit(boundary - 1_400, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, boundary - 1_390, boundary - 1_300)],
+        fx.coverage(),
+        boundary - 1_290,
+    );
+    let first = wait_notes(
+        &mut notes,
+        &fx.allowed(),
+        fx.coverage(),
+        1,
+        boundary - 1_250,
+    );
+    assert_eq!(concepts(&first[0]), vec![0, 1]);
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: first[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: boundary - 1_200,
+            live: true,
+        },
+        boundary - 1_200,
+    );
+    notes.drain_log();
+
+    // Same UTC day: every concept on the one new line was already rendered.
+    fx.version("src/a.ts", boundary - 900, CONCEPT_FILE_GROWN);
+    notes.on_edit(fx.edit(boundary - 1_000, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, boundary - 950, boundary - 800)],
+        fx.coverage(),
+        boundary - 790,
+    );
+    assert_no_note_arrives(
+        &mut notes,
+        &fx.allowed(),
+        fx.coverage(),
+        boundary - 750,
+        "a concept rendered on the same UTC day must not be sent again",
+    );
+
+    // The next UTC day clears the per-day cap.
+    let next =
+        "type Hooks = {\n    matcher?: unknown;\n    extra?: unknown;\n    last?: unknown;\n};\n";
+    fx.version("src/a.ts", boundary + 100, next);
+    notes.on_edit(fx.edit(boundary + 50, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, boundary + 100, boundary + 200)],
+        fx.coverage(),
+        boundary + 210,
+    );
+    let third = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, boundary + 250);
+    assert_eq!(
+        note_ids(&third),
+        vec![format!("{card}:src/a.ts:{}", boundary + 100)]
+    );
+    assert_eq!(concepts(&third[0]), vec![0, 1]);
+}
+
+#[test]
+fn removed_pack_stops_notes() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+    let mut notes = fx.notes();
+
+    // No pack installed when the job is dispatched: the worker selects nothing.
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        PackCoverage::default(),
+        CAPTURE_NOW_MS,
+    );
+    assert_no_note_arrives(
+        &mut notes,
+        &fx.allowed(),
+        PackCoverage::default(),
+        DRAIN_MS,
+        "an uncovered language has no live note",
+    );
+
+    // The pack goes away while a job is in flight: the drain rechecks coverage.
+    fx.version("src/a.ts", 300_200, CONCEPT_FILE_GROWN);
+    notes.on_edit(fx.edit(300_000, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, 300_050, 300_500)],
+        fx.coverage(),
+        300_501,
+    );
+    wait_pending(&mut notes, 1);
+    assert!(
+        notes
+            .service(&fx.allowed(), PackCoverage::default(), true, 300_750)
+            .is_empty(),
+        "a note whose pack was removed must not be broadcast"
+    );
+    assert!(
+        notes
+            .drain_log()
+            .iter()
+            .any(|line| line.contains("notes dropped not_covered=1")),
+        "the coverage drop is disclosed"
+    );
+}
+
+#[test]
+fn live_setting_off_emits_nothing() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+    let gate = Arc::new(TestGate::closed());
+    let _guard = GateGuard(Arc::clone(&gate));
+    let mut notes = SyntaxNotes::new_with_gate(fx.home_path(), Arc::clone(&gate));
+
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+    // This edit is still awaited when the setting goes off.
+    notes.on_edit(fx.edit(POST_MS, "src/b.ts"));
+
+    assert!(
+        notes
+            .service(&fx.allowed(), fx.coverage(), false, DRAIN_MS)
+            .is_empty(),
+        "the live setting is off"
+    );
+    assert_eq!(notes.held_edits(), 0, "the held edit is discarded");
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("edits dropped live_off=1")),
+        "{logs:?}"
+    );
+
+    // The gated job finishes after the setting went off. Re-enabling must not pop its note up.
+    gate.release();
+    wait_pending(&mut notes, 1);
+    assert!(
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, DRAIN_MS + 1)
+            .is_empty(),
+        "a note computed before the setting went off must not surface after re-enable"
+    );
+    assert!(
+        notes
+            .drain_log()
+            .iter()
+            .any(|line| line.contains("notes dropped live_off=1")),
+        "the stale drop is disclosed"
+    );
+
+    // A new edit after re-enable still emits.
+    fx.version("src/a.ts", 300_200, CONCEPT_FILE_GROWN);
+    notes.on_edit(fx.edit(300_000, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, 300_050, 300_500)],
+        fx.coverage(),
+        300_501,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 300_750);
+    assert_eq!(got.len(), 1);
+}
+
+#[test]
 fn emits_one_note_per_captured_version() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 100_000, "old\n");
-    fx.version("src/a.ts", 200_100, "one\ntwo\n");
-    fx.version("src/other.ts", 200_300, "unrelated\n");
-    fx.version("src/a.ts", 200_400, "one\ntwo\nthree\n");
+    fx.version("src/a.ts", 100_000, "type Hooks = {\n};\n");
+    fx.version("src/a.ts", 200_100, CONCEPT_FILE);
+    fx.version("src/other.ts", 200_300, CONCEPT_FILE);
+    fx.version("src/a.ts", 200_400, CONCEPT_FILE_GROWN);
     fx.version("src/a.ts", 200_600, "late\n");
 
     let mut notes = fx.notes();
@@ -256,13 +535,15 @@ fn emits_one_note_per_captured_version() {
     notes.on_edit(wanted);
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 2, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 2, DRAIN_MS);
     assert_no_note_arrives(
         &mut notes,
         &fx.allowed(),
+        fx.coverage(),
         DRAIN_MS,
         "only the two matching versions emit",
     );
@@ -289,24 +570,29 @@ fn emits_one_note_per_captured_version() {
         .map(|note| (note.line_no, note.line.as_str()))
         .collect();
     lines.sort();
-    assert_eq!(lines, vec![(2, "two"), (3, "three")]);
+    assert_eq!(
+        lines,
+        vec![(2, "matcher?: unknown;"), (3, "extra?: unknown;")]
+    );
 }
 
 #[test]
 fn ignores_capture_before_edit() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_100, "one\n");
+    fx.version("src/a.ts", 200_100, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, POST_MS - 500, POST_MS + 300)],
+        fx.coverage(),
         POST_MS + 301,
     );
 
     assert_no_note_arrives(
         &mut notes,
         &fx.allowed(),
+        fx.coverage(),
         DRAIN_MS,
         "a capture that began before the edit must not emit",
     );
@@ -315,20 +601,28 @@ fn ignores_capture_before_edit() {
 #[test]
 fn later_capture_still_sees_versions_read_ahead() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_200, "a\n");
-    fx.version("src/a.ts", 200_700, "b\nc\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+    fx.version("src/a.ts", 200_700, CONCEPT_FILE_GROWN);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(200_000, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_050, 200_500)], 200_501);
-    let first = wait_notes(&mut notes, &fx.allowed(), 1, 200_750);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_050, 200_500)],
+        fx.coverage(),
+        200_501,
+    );
+    let first = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 200_750);
     assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:200200")]);
 
     // The first job read past its window; the later capture must still see 200_700.
     notes.on_edit(fx.edit(200_600, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_650, 200_900)], 200_901);
-    let second = wait_notes(&mut notes, &fx.allowed(), 1, 201_000);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_650, 200_900)],
+        fx.coverage(),
+        200_901,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 201_000);
     assert_eq!(note_ids(&second), vec![format!("{card}:src/a.ts:200700")]);
     assert_eq!(second[0].edit_ms, 200_600);
 }
@@ -336,15 +630,19 @@ fn later_capture_still_sees_versions_read_ahead() {
 #[test]
 fn content_between_edit_and_receipt_start_emits() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_300, "one\n");
+    fx.version("src/a.ts", 200_300, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     // The receipt starts 600 ms after the edit; its version is older than that start.
-    notes.on_capture(&[receipt(&fx.root, 200_600, 200_900)], 200_901);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_600, 200_900)],
+        fx.coverage(),
+        200_901,
+    );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, 201_000);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 201_000);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200300")]);
 }
 
@@ -352,14 +650,18 @@ fn content_between_edit_and_receipt_start_emits() {
 fn version_between_pre_and_post_emits_with_post_latency() {
     let mut fx = Fixture::new();
     // The write lands after the tool started but before its PostToolUse was observed.
-    fx.version("src/a.ts", 200_300, "one\n");
+    fx.version("src/a.ts", 200_300, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit_at(200_000, 200_500, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_550, 200_900)], 200_901);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_550, 200_900)],
+        fx.coverage(),
+        200_901,
+    );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, 200_950);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 200_950);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200300")]);
     assert_eq!(
         got[0].edit_ms, 200_500,
@@ -370,19 +672,24 @@ fn version_between_pre_and_post_emits_with_post_latency() {
 #[test]
 fn duplicate_version_timestamp_in_one_job_yields_one_note() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_300, "one\n");
-    fx.version("src/a.ts", 200_300, "one\ntwo\n");
-    fx.version("src/a.ts", 200_400, "one\ntwo\nthree\n");
+    fx.version("src/a.ts", 200_300, CONCEPT_FILE);
+    fx.version("src/a.ts", 200_300, CONCEPT_FILE_GROWN);
+    fx.version(
+        "src/a.ts",
+        200_400,
+        "type Hooks = {\n    matcher?: unknown;\n    extra?: unknown;\n    more?: unknown;\n};\n",
+    );
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 2, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 2, DRAIN_MS);
     let mut ids = note_ids(&got);
     ids.sort();
     assert_eq!(
@@ -396,6 +703,7 @@ fn duplicate_version_timestamp_in_one_job_yields_one_note() {
     assert_no_note_arrives(
         &mut notes,
         &fx.allowed(),
+        fx.coverage(),
         DRAIN_MS,
         "a duplicate timestamp must not emit twice",
     );
@@ -421,14 +729,18 @@ fn baseline_and_deleted_versions_do_not_fill_the_cache() {
         ));
     }
     fx.append(&noise);
-    fx.version("src/a.ts", 300_400, "one\n");
+    fx.version("src/a.ts", 300_400, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit_at(300_000, 300_300, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 300_350, 300_800)], 300_801);
+    notes.on_capture(
+        &[receipt(&fx.root, 300_350, 300_800)],
+        fx.coverage(),
+        300_801,
+    );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, 300_900);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 300_900);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:300400")]);
     let logs = notes.drain_log();
     assert!(
@@ -440,30 +752,44 @@ fn baseline_and_deleted_versions_do_not_fill_the_cache() {
 #[test]
 fn equal_timestamp_is_served_once() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 1_000_500, "one\n");
-    fx.version("src/b.ts", 1_000_550, "barrier\n");
+    fx.version("src/a.ts", 1_000_500, CONCEPT_FILE);
+    fx.version("src/b.ts", 1_000_550, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 1_000_050, 1_000_500)], 1_000_501);
-    let first = wait_notes(&mut notes, &fx.allowed(), 1, 1_000_900);
+    notes.on_capture(
+        &[receipt(&fx.root, 1_000_050, 1_000_500)],
+        fx.coverage(),
+        1_000_501,
+    );
+    let first = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 1_000_900);
     assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:1000500")]);
 
     // A later window that starts at the previous end still covers the same timestamp.
     notes.on_edit(fx.edit(1_000_400, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 1_000_550, 1_000_900)], 1_000_901);
+    notes.on_capture(
+        &[receipt(&fx.root, 1_000_550, 1_000_900)],
+        fx.coverage(),
+        1_000_901,
+    );
     // Barrier: this job is queued after the repeat window and must still emit.
     notes.on_edit(fx.edit(1_000_400, "src/b.ts"));
-    notes.on_capture(&[receipt(&fx.root, 1_000_550, 1_000_900)], 1_000_901);
-    let barrier = wait_notes(&mut notes, &fx.allowed(), 1, 1_001_200);
+    notes.on_capture(
+        &[receipt(&fx.root, 1_000_550, 1_000_900)],
+        fx.coverage(),
+        1_000_901,
+    );
+    let barrier = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 1_001_200);
     assert_eq!(
         note_ids(&barrier),
         vec![format!("{card}:src/b.ts:1000550")],
         "a served timestamp must not be emitted twice"
     );
     assert!(
-        notes.service(&fx.allowed(), 1_001_300).is_empty(),
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, 1_001_300)
+            .is_empty(),
         "the repeat window must not emit after its barrier"
     );
 }
@@ -471,20 +797,28 @@ fn equal_timestamp_is_served_once() {
 #[test]
 fn interleaved_files_in_one_root_both_emit() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_300, "a\n");
-    fx.version("src/b.ts", 200_350, "b\n");
+    fx.version("src/a.ts", 200_300, CONCEPT_FILE);
+    fx.version("src/b.ts", 200_350, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(200_000, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_050, 200_500)], 200_501);
-    let first = wait_notes(&mut notes, &fx.allowed(), 1, 200_750);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_050, 200_500)],
+        fx.coverage(),
+        200_501,
+    );
+    let first = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 200_750);
     assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:200300")]);
 
     // b.ts was recorded inside the first capture but its receipt is the second one.
     notes.on_edit(fx.edit(200_200, "src/b.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_600, 200_900)], 200_901);
-    let second = wait_notes(&mut notes, &fx.allowed(), 1, 201_000);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_600, 200_900)],
+        fx.coverage(),
+        200_901,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 201_000);
     assert_eq!(
         note_ids(&second),
         vec![format!("{card}:src/b.ts:200350")],
@@ -495,21 +829,29 @@ fn interleaved_files_in_one_root_both_emit() {
 #[test]
 fn reordered_windows_keep_the_earlier_version() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_200, "early\n");
-    fx.version("src/a.ts", 200_700, "late\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+    fx.version("src/a.ts", 200_700, CONCEPT_FILE_GROWN);
 
     let mut notes = fx.notes();
     let card = fx.card();
     // The later window is handled first.
     notes.on_edit(fx.edit(200_600, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_650, 200_900)], 200_901);
-    let first = wait_notes(&mut notes, &fx.allowed(), 1, 201_000);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_650, 200_900)],
+        fx.coverage(),
+        200_901,
+    );
+    let first = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 201_000);
     assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:200700")]);
 
     // The earlier window arrives after it and must still serve its own version.
     notes.on_edit(fx.edit(200_100, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 200_150, 200_500)], 200_501);
-    let second = wait_notes(&mut notes, &fx.allowed(), 1, 201_100);
+    notes.on_capture(
+        &[receipt(&fx.root, 200_150, 200_500)],
+        fx.coverage(),
+        200_501,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 201_100);
     assert_eq!(
         note_ids(&second),
         vec![format!("{card}:src/a.ts:200200")],
@@ -521,17 +863,18 @@ fn reordered_windows_keep_the_earlier_version() {
 fn cache_eviction_is_disclosed_without_dropping_the_target() {
     let mut fx = Fixture::new();
     fx.bulk_versions(MAX_KEPT_VERSIONS + 5, 100_000);
-    fx.version("src/a.ts", 200_200, "one\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200200")]);
     let logs = notes.drain_log();
     assert!(
@@ -544,7 +887,7 @@ fn cache_eviction_is_disclosed_without_dropping_the_target() {
 #[test]
 fn expired_edit_is_dropped_and_disclosed() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_200, "one\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
@@ -552,10 +895,15 @@ fn expired_edit_is_dropped_and_disclosed() {
     let late = POST_MS + 2 * WINDOW_CAP_MS + 1;
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         late,
     );
 
-    assert!(notes.service(&fx.allowed(), late + 1).is_empty());
+    assert!(
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, late + 1)
+            .is_empty()
+    );
     let logs = notes.drain_log();
     assert!(
         logs.iter()
@@ -567,18 +915,21 @@ fn expired_edit_is_dropped_and_disclosed() {
 #[test]
 fn zero_budget_abandons_with_log_and_no_note() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_200, "one\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
 
     let mut notes = SyntaxNotes::new_with_budget(fx.home_path(), 0);
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
     let logs = wait_for_log(&mut notes, "syntax-note: job abandoned budget_ms=0");
     assert!(
-        notes.service(&fx.allowed(), DRAIN_MS).is_empty(),
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, DRAIN_MS)
+            .is_empty(),
         "an abandoned job must not emit"
     );
     assert!(
@@ -590,23 +941,25 @@ fn zero_budget_abandons_with_log_and_no_note() {
 #[test]
 fn panic_in_one_job_does_not_stop_the_worker() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_200, "one\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
-    notes.on_edit(fx.edit(POST_MS, PANIC_PROBE));
+    notes.on_edit(fx.edit(POST_MS, PANIC_TARGET));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
     assert_eq!(
         note_ids(&got),
         vec![format!("{card}:src/a.ts:200200")],
@@ -615,8 +968,8 @@ fn panic_in_one_job_does_not_stop_the_worker() {
     let logs = notes.drain_log();
     assert!(
         logs.iter()
-            .any(|line| line.contains("syntax-note: test probe armed")),
-        "the probe job must actually have run: {logs:?}"
+            .any(|line| line.contains("syntax-note: test panic armed")),
+        "the panic job must actually have run: {logs:?}"
     );
 }
 
@@ -624,40 +977,43 @@ fn panic_in_one_job_does_not_stop_the_worker() {
 fn baseline_snapshot_is_skipped() {
     let mut fx = Fixture::new();
     fx.version_with_refs("src/a.ts", 200_200, "baseline\n", ",\"baseline\":true");
-    fx.version("src/b.ts", 200_250, "one\n");
+    fx.version("src/b.ts", 200_250, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
     // The barrier job is queued behind the baseline job, so its note proves both finished.
     notes.on_edit(fx.edit(POST_MS, "src/b.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/b.ts:200250")]);
 }
 
 #[test]
 fn path_spellings_share_one_target() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_200, "one\n");
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     let card = fx.card();
     notes.on_edit(fx.edit(POST_MS, ".\\src\\a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200200")]);
 }
 
@@ -674,6 +1030,7 @@ fn drops_jobs_when_queue_full() {
         let started = Instant::now();
         notes.on_capture(
             &[receipt(&fx.root, post_ms + 1, post_ms + 100)],
+            fx.coverage(),
             post_ms + 101,
         );
         assert!(
@@ -702,12 +1059,15 @@ fn missing_object_yields_log_not_note() {
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
     let logs = wait_for_log(&mut notes, "syntax-note: object missing");
     assert!(
-        notes.service(&fx.allowed(), DRAIN_MS).is_empty(),
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, DRAIN_MS)
+            .is_empty(),
         "a missing object must not emit"
     );
     assert!(
@@ -732,12 +1092,15 @@ fn oversized_object_yields_log_not_note() {
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
     let logs = wait_for_log(&mut notes, "syntax-note: object too large");
     assert!(
-        notes.service(&fx.allowed(), DRAIN_MS).is_empty(),
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, DRAIN_MS)
+            .is_empty(),
         "an oversized object must not emit"
     );
     assert!(
@@ -750,12 +1113,16 @@ fn oversized_object_yields_log_not_note() {
 #[test]
 fn ack_logs_latency_line() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 1_000_200, "one\n");
+    fx.version("src/a.ts", 1_000_200, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 1_000_050, 1_000_500)], 1_000_501);
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, 1_000_700);
+    notes.on_capture(
+        &[receipt(&fx.root, 1_000_050, 1_000_500)],
+        fx.coverage(),
+        1_000_501,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 1_000_700);
     let id = got[0].note_id.clone();
     assert_eq!(got[0].emitted_ms, 1_000_700);
     assert!(notes.drain_log().is_empty());
@@ -796,14 +1163,18 @@ fn ack_logs_latency_line() {
 #[test]
 fn emit_stamp_includes_capture_to_drain_gap() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 1_000_200, "one\n");
+    fx.version("src/a.ts", 1_000_200, CONCEPT_FILE);
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
-    notes.on_capture(&[receipt(&fx.root, 1_000_050, 1_000_500)], 1_000_501);
+    notes.on_capture(
+        &[receipt(&fx.root, 1_000_050, 1_000_500)],
+        fx.coverage(),
+        1_000_501,
+    );
 
     // The daemon drains 599 ms after it handed the capture over.
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, 1_001_100);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 1_001_100);
     let note = &got[0];
     assert_eq!(
         note.emitted_ms, 1_001_100,
@@ -848,32 +1219,14 @@ fn unknown_ack_logs_nothing() {
 }
 
 #[test]
-fn probe_requires_literal_one() {
-    let env = |value: Option<&str>| {
-        let value = value.map(str::to_string);
-        move |key: &str| (key == PROBE_ENV).then(|| value.clone()).flatten()
-    };
-    assert!(probe_enabled(env(Some("1"))));
-    for value in ["true", "0", "", "yes", " 1", "1 "] {
-        assert!(
-            !probe_enabled(env(Some(value))),
-            "{value:?} is not the gate"
-        );
-    }
-    assert!(
-        !probe_enabled(env(None)),
-        "an unset variable keeps the probe off"
-    );
-}
-
-#[test]
 fn service_gate_drops_a_pending_note_for_a_root_that_is_no_longer_allowed() {
     let mut fx = Fixture::new();
-    fx.version("src/a.ts", 200_100, "one\n");
+    fx.version("src/a.ts", 200_100, CONCEPT_FILE);
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
 
@@ -881,7 +1234,7 @@ fn service_gate_drops_a_pending_note_for_a_root_that_is_no_longer_allowed() {
     // any consent check, exactly the window the old retain-then-service split left open.
     wait_pending(&mut notes, 1);
     assert_eq!(
-        notes.service(&fx.other_root(), DRAIN_MS),
+        notes.service(&fx.other_root(), fx.coverage(), true, DRAIN_MS),
         Vec::new(),
         "a note that arrived for an ended root must not be stamped or broadcast"
     );
@@ -895,11 +1248,15 @@ fn service_gate_drops_a_pending_note_for_a_root_that_is_no_longer_allowed() {
     );
 
     // The same pump-and-drain serves a still allowed root's note.
-    fx.version("src/b.ts", 300_100, "two\n");
+    fx.version("src/b.ts", 300_100, CONCEPT_FILE);
     notes.on_edit(fx.edit(300_000, "src/b.ts"));
-    notes.on_capture(&[receipt(&fx.root, 300_050, 300_500)], 300_501);
+    notes.on_capture(
+        &[receipt(&fx.root, 300_050, 300_500)],
+        fx.coverage(),
+        300_501,
+    );
     wait_pending(&mut notes, 1);
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, 400_000);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 400_000);
     assert_eq!(got.len(), 1);
 }
 
@@ -911,7 +1268,9 @@ fn service_gate_drops_awaited_edits_for_ended_consent() {
     assert_eq!(notes.held_edits(), 1, "the edit is awaited");
 
     assert!(
-        notes.service(&fx.other_root(), POST_MS + 1).is_empty(),
+        notes
+            .service(&fx.other_root(), fx.coverage(), true, POST_MS + 1)
+            .is_empty(),
         "no capture and no consent means no note"
     );
     assert_eq!(
@@ -928,7 +1287,11 @@ fn service_gate_drops_awaited_edits_for_ended_consent() {
     );
 
     notes.on_edit(fx.edit(POST_MS + 10, "src/a.ts"));
-    assert!(notes.service(&fx.allowed(), POST_MS + 11).is_empty());
+    assert!(
+        notes
+            .service(&fx.allowed(), fx.coverage(), true, POST_MS + 11)
+            .is_empty()
+    );
     assert_eq!(notes.held_edits(), 1, "an allowed edit stays awaited");
 }
 
@@ -949,16 +1312,17 @@ fn log_lines_stay_on_one_line_for_control_characters() {
     let mut fx = Fixture::new();
     // The store parses this JSON escape into a real newline in `file_rel`.
     let sha = fx.sha();
-    fs::write(fx.store.join("objects").join(&sha), "one\n").unwrap();
-    fx.event("src/odd\\nname.ts", 200_200, &sha);
+    fs::write(fx.store.join("objects").join(&sha), CONCEPT_FILE).unwrap();
+    fx.event_with_refs("src/odd\\nname.ts", 200_200, &sha, ",\"created\":true");
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(POST_MS, "src/odd\nname.ts"));
     notes.on_capture(
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
         CAPTURE_NOW_MS,
     );
-    let got = wait_notes(&mut notes, &fx.allowed(), 1, DRAIN_MS);
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
     assert!(got[0].note_id.contains("src/odd\nname.ts"));
 
     notes.on_ack(
