@@ -380,6 +380,42 @@ pub enum ClientMsg {
     },
 }
 
+/// One localized pair of strings. `en` is always present; `id` carries the
+/// Indonesian copy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LocalizedText {
+    pub en: String,
+    pub id: String,
+}
+
+/// One syntax dictionary entry as the daemon serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    /// Stable wire id from `rocky_facts::SyntaxConceptId`.
+    pub concept: u8,
+    /// Source pack label, `"<id>@<version>"` or `"<id>@dev"`.
+    pub pack: String,
+    pub title: LocalizedText,
+    pub summary: LocalizedText,
+    pub best_practice: LocalizedText,
+    pub link: String,
+}
+
+/// One installed syntax dictionary pack, as Settings lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackInfo {
+    pub id: String,
+    pub version: String,
+    pub pinned: bool,
+}
+
+/// The installed syntax dictionary: pack metadata plus every served entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyntaxGlossary {
+    pub packs: Vec<PackInfo>,
+    pub entries: Vec<GlossaryEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -399,6 +435,8 @@ pub enum ServerMsg {
         repo_pending: Vec<PendingRepo>,
         #[serde(default)]
         translate: TranslateStatus,
+        #[serde(default)]
+        syntax: SyntaxGlossary,
     },
     Status {
         op: StatusOp,
@@ -479,6 +517,10 @@ pub enum ServerMsg {
     },
     Translate {
         status: TranslateStatus,
+    },
+    /// The full installed dictionary after a pack install, removal, or reload.
+    SyntaxGlossary {
+        glossary: SyntaxGlossary,
     },
     BlockDiff {
         id: u64,
@@ -616,10 +658,10 @@ mod tests {
 
     use crate::pipe::{
         AgentKey, AgentStatus, AttemptOutcome, CaptureHealth, CaptureState, ClientMsg, CmdName,
-        ConsentState, GapReason, Health, LINE_CAP, Outcome, PendingRepo, RelatedAttempt,
-        RepoDecisionState, RepoEntry, RepoInfo, ServerMsg, SetupAction, SetupHealth, SetupTarget,
-        Status, StatusOp, TargetState, TimelineEntry, TimelineKind, WireError, WorktreeEntry,
-        decode, encode,
+        ConsentState, GapReason, GlossaryEntry, Health, LINE_CAP, LocalizedText, Outcome, PackInfo,
+        PendingRepo, RelatedAttempt, RepoDecisionState, RepoEntry, RepoInfo, ServerMsg,
+        SetupAction, SetupHealth, SetupTarget, Status, StatusOp, SyntaxGlossary, TargetState,
+        TimelineEntry, TimelineKind, WireError, WorktreeEntry, decode, encode,
     };
     use crate::settings::Settings;
 
@@ -824,6 +866,7 @@ mod tests {
                 settings: Settings::default(),
                 repo_pending: Vec::new(),
                 translate: crate::translate::TranslateStatus::default(),
+                syntax: SyntaxGlossary::default(),
             },
             ServerMsg::Snapshot {
                 agents: Vec::new(),
@@ -832,6 +875,7 @@ mod tests {
                 settings: Settings::default(),
                 repo_pending: vec![pending_repo()],
                 translate: crate::translate::TranslateStatus::default(),
+                syntax: SyntaxGlossary::default(),
             },
             ServerMsg::ConsentPlan {
                 id: 14,
@@ -980,11 +1024,65 @@ mod tests {
                 settings: Settings::default(),
                 repo_pending: vec![pending_repo()],
                 translate: crate::translate::TranslateStatus::default(),
+                syntax: SyntaxGlossary::default(),
             },
         ];
         for m in server {
             assert_eq!(decode::<ServerMsg>(encode(&m).trim_end()).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn syntax_glossary_round_trips_and_snapshot_defaults_it() {
+        let glossary = SyntaxGlossary {
+            packs: vec![PackInfo {
+                id: "rust".into(),
+                version: "1.0.0".into(),
+                pinned: true,
+            }],
+            entries: vec![GlossaryEntry {
+                concept: 20,
+                pack: "rust@1.0.0".into(),
+                title: LocalizedText {
+                    en: "Try operator".into(),
+                    id: "Operator try".into(),
+                },
+                summary: LocalizedText {
+                    en: "The ? operator returns early on failure.".into(),
+                    id: "Operator ? keluar lebih awal saat gagal.".into(),
+                },
+                best_practice: LocalizedText {
+                    en: "Use ? when the caller can handle the result.".into(),
+                    id: "Pakai ? saat pemanggil dapat menangani hasilnya.".into(),
+                },
+                link: "https://doc.rust-lang.org/reference/expressions/operator-expr.html".into(),
+            }],
+        };
+        let msg = ServerMsg::SyntaxGlossary {
+            glossary: glossary.clone(),
+        };
+        assert_eq!(decode::<ServerMsg>(encode(&msg).trim_end()).unwrap(), msg);
+
+        let snapshot = ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Health::default(),
+            settings: Settings::default(),
+            repo_pending: Vec::new(),
+            translate: crate::translate::TranslateStatus::default(),
+            syntax: glossary,
+        };
+        assert_eq!(
+            decode::<ServerMsg>(encode(&snapshot).trim_end()).unwrap(),
+            snapshot
+        );
+
+        // Old snapshots without syntax decode as no packs, no entries.
+        let old = r#"{"v":6,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        let ServerMsg::Snapshot { syntax, .. } = decode::<ServerMsg>(old).unwrap() else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(syntax, SyntaxGlossary::default());
     }
 
     #[test]
@@ -1591,12 +1689,16 @@ mod tests {
             "unexpected pending key: {encoded_empty_detail}"
         );
 
-        // Old ServerMsg::Snapshot without translate parses with TranslateStatus::default().
+        // Old ServerMsg::Snapshot without translate or syntax parses with defaults.
         let old_snap = r#"{"v":6,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
-        let ServerMsg::Snapshot { translate, .. } = decode::<ServerMsg>(old_snap).unwrap() else {
+        let ServerMsg::Snapshot {
+            translate, syntax, ..
+        } = decode::<ServerMsg>(old_snap).unwrap()
+        else {
             panic!("expected Snapshot");
         };
         assert_eq!(translate, TranslateStatus::default());
+        assert_eq!(syntax, SyntaxGlossary::default());
 
         // Round-trip new and updated ServerMsg variants.
         let qt = QuoteTranslation {
@@ -1646,6 +1748,7 @@ mod tests {
                 settings: Settings::default(),
                 repo_pending: Vec::new(),
                 translate: status,
+                syntax: SyntaxGlossary::default(),
             },
         ];
         for msg in &server_msgs {

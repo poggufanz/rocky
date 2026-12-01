@@ -20,6 +20,7 @@ use crate::cards::detail::{
 use crate::cards::storage::CardStore;
 use crate::cards::store::ObjectRead;
 use crate::cards::{BoundedWorkers, CARD_WORKER_THREAD_PREFIX, WORKER_DROP_TIMEOUT};
+use crate::syntax_pack::PackCoverage;
 
 /// Custom object reader injected by tests into [`CardQueryLoop::new_with_object_reader`].
 pub type QueryObjectReader = Arc<dyn Fn(&str) -> ObjectRead + Send + Sync>;
@@ -43,6 +44,7 @@ enum QueryKind {
         page: u32,
         owned_roots: BTreeSet<String>,
         syntax_notes: bool,
+        coverage: PackCoverage,
     },
 }
 
@@ -202,6 +204,7 @@ impl CardQueryLoop {
         page: u32,
         owned_roots: BTreeSet<String>,
         syntax_notes: bool,
+        coverage: PackCoverage,
         reply: SyncSender<ServerMsg>,
     ) {
         self.submit(
@@ -212,6 +215,7 @@ impl CardQueryLoop {
                 page,
                 owned_roots,
                 syntax_notes,
+                coverage,
             },
             None,
             reply,
@@ -405,6 +409,7 @@ fn run_query(
             page,
             owned_roots,
             syntax_notes,
+            coverage,
         } => {
             let reply = match store.get(&card_id) {
                 Some(card) => {
@@ -414,12 +419,18 @@ fn run_query(
                         missing_diff(id)
                     } else {
                         match object_reader {
-                            Some(read_obj) => {
-                                build_block_diff_with(id, &card, seq, page, syntax_notes, |sha| {
-                                    read_obj(sha)
-                                })
+                            Some(read_obj) => build_block_diff_with(
+                                id,
+                                &card,
+                                seq,
+                                page,
+                                syntax_notes,
+                                coverage,
+                                |sha| read_obj(sha),
+                            ),
+                            None => {
+                                build_block_diff(id, &card, seq, page, home, syntax_notes, coverage)
                             }
-                            None => build_block_diff(id, &card, seq, page, home, syntax_notes),
                         }
                     }
                 }
@@ -580,7 +591,16 @@ mod tests {
         assert_eq!(snippets.len(), 1);
 
         let (tx, rx) = mpsc::sync_channel(1);
-        queries.block_diff(3, "card-q-1".to_string(), 1, 0, owned.clone(), true, tx);
+        queries.block_diff(
+            3,
+            "card-q-1".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
         let ServerMsg::BlockDiff {
             id: 3,
             missing: false,
@@ -606,7 +626,16 @@ mod tests {
         );
 
         let (tx, rx) = mpsc::sync_channel(1);
-        queries.block_diff(5, "missing-card".to_string(), 1, 0, owned, true, tx);
+        queries.block_diff(
+            5,
+            "missing-card".to_string(),
+            1,
+            0,
+            owned,
+            true,
+            PackCoverage::all(),
+            tx,
+        );
         assert_eq!(
             wait_reply(&rx, &mut queries),
             ServerMsg::Ack {
@@ -795,7 +824,16 @@ mod tests {
         assert_eq!(card.card_id, "card-ok");
 
         let (tx3, rx3) = mpsc::sync_channel(1);
-        queries.block_diff(3, "card-panic".to_string(), 1, 0, owned, true, tx3);
+        queries.block_diff(
+            3,
+            "card-panic".to_string(),
+            1,
+            0,
+            owned,
+            true,
+            PackCoverage::all(),
+            tx3,
+        );
         assert_eq!(
             wait_reply(&rx3, &mut queries),
             ServerMsg::Ack {
@@ -931,7 +969,16 @@ mod tests {
         assert_eq!(read_calls.load(Ordering::Relaxed), 0);
 
         let (tx2, rx2) = mpsc::sync_channel(1);
-        queries.block_diff(11, "card-revoked".to_string(), 1, 0, empty_owned, true, tx2);
+        queries.block_diff(
+            11,
+            "card-revoked".to_string(),
+            1,
+            0,
+            empty_owned,
+            true,
+            PackCoverage::all(),
+            tx2,
+        );
         assert_eq!(
             wait_reply(&rx2, &mut queries),
             ServerMsg::BlockDiff {
@@ -1070,7 +1117,16 @@ mod tests {
 
         let mut queries = CardQueryLoop::new(home, 1);
         let (tx, rx) = mpsc::sync_channel(1);
-        queries.block_diff(21, "unknown-card".to_string(), 1, 0, owned, true, tx);
+        queries.block_diff(
+            21,
+            "unknown-card".to_string(),
+            1,
+            0,
+            owned,
+            true,
+            PackCoverage::all(),
+            tx,
+        );
         assert_eq!(
             wait_reply(&rx, &mut queries),
             ServerMsg::Ack {
@@ -1154,6 +1210,7 @@ mod tests {
             0,
             owned.clone(),
             true,
+            PackCoverage::all(),
             tx1,
         );
         assert_eq!(
@@ -1168,7 +1225,16 @@ mod tests {
         );
 
         let (tx2, rx2) = mpsc::sync_channel(1);
-        queries.block_diff(32, "card-known".to_string(), 1, 0, owned, true, tx2);
+        queries.block_diff(
+            32,
+            "card-known".to_string(),
+            1,
+            0,
+            owned,
+            true,
+            PackCoverage::all(),
+            tx2,
+        );
         assert_eq!(
             wait_reply(&rx2, &mut queries),
             ServerMsg::BlockDiff {

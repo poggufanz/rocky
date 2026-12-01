@@ -79,6 +79,7 @@ fn workspace_round_two_saved_turn_replaces_offline_grace_after_remove_or_snapsho
             settings: Default::default(),
             repo_pending: Vec::new(),
             translate: Default::default(),
+            syntax: Default::default(),
         },
     ];
     for event in events {

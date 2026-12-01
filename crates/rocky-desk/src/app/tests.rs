@@ -92,6 +92,7 @@ fn working_snapshot(agents: Vec<AgentStatus>) -> ServerMsg {
         settings: Settings::default(),
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
+        syntax: Default::default(),
     }
 }
 
@@ -552,6 +553,7 @@ fn atlas_sync_requests_idle_session_timelines_once() {
             settings: Settings::default(),
             repo_pending: Vec::new(),
             translate: rocky_proto::translate::TranslateStatus::default(),
+            syntax: Default::default(),
         },
         100_000,
     );
@@ -578,6 +580,7 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
         settings: Settings::default(),
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
+        syntax: Default::default(),
     };
     ctl.outbox = None;
     ctl.model.apply(snapshot.clone());
@@ -754,6 +757,7 @@ fn translate_snapshot(on: bool, ready: Vec<TranslatePair>) -> ServerMsg {
             ready,
             ..TranslateStatus::default()
         },
+        syntax: Default::default(),
     }
 }
 

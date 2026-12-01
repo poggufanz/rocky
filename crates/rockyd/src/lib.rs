@@ -11,4 +11,5 @@ pub mod settings;
 pub mod spool;
 pub mod state;
 pub mod syntax_notes;
+pub mod syntax_pack;
 pub mod translate;

@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use rocky_facts::{DiffAnchorKey, DiffSyntax, SyntaxConceptId, SyntaxOccurrence, lang_for_path};
+use rocky_facts::{
+    DiffAnchorKey, DiffSyntax, Lang, SyntaxConceptId, SyntaxOccurrence, lang_for_path,
+};
 use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 use similar::{DiffOp, DiffTag, TextDiff};
 
@@ -21,6 +23,7 @@ pub(super) fn annotated_rows(
     before: &str,
     after: &str,
     diff: &TextDiff<'_, '_, str>,
+    covered: &dyn Fn(Lang) -> bool,
 ) -> HashMap<usize, Vec<DiffLine>> {
     if !diff
         .ops()
@@ -30,6 +33,9 @@ pub(super) fn annotated_rows(
         return HashMap::new();
     }
     let lang = lang_for_path(path);
+    if !covered(lang) {
+        return HashMap::new();
+    }
     let Some(after) = DiffSyntax::new(lang, after) else {
         return HashMap::new();
     };
@@ -393,5 +399,29 @@ fn attach_notes(
             }
         }
         offset = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn annotated_concepts(covered: &dyn Fn(Lang) -> bool) -> Vec<u8> {
+        let before = "type Hooks = {\n};\n";
+        let after = "type Hooks = {\n    matcher?: unknown;\n};\n";
+        let diff = TextDiff::from_lines(before, after);
+        annotated_rows("hooks.ts", before, after, &diff, covered)
+            .into_values()
+            .flatten()
+            .flat_map(|line| line.syntax_notes.into_iter().map(|note| note.concept))
+            .collect()
+    }
+
+    #[test]
+    fn uncovered_language_yields_no_rows() {
+        assert!(annotated_concepts(&|_| false).is_empty());
+        assert!(
+            annotated_concepts(&|_| true).contains(&SyntaxConceptId::OptionalProperty.wire_id())
+        );
     }
 }

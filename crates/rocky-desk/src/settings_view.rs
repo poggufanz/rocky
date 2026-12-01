@@ -153,6 +153,7 @@ mod tests {
             settings,
             repo_pending: Vec::new(),
             translate: rocky_proto::translate::TranslateStatus::default(),
+            syntax: Default::default(),
         }
     }
 
