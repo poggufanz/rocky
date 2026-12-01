@@ -161,7 +161,11 @@ fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, 
                         if minimized {
                             // A minimized window is hidden: a note behind it must not return
                             // on restore or ack a frame nobody saw.
-                            v.update(cx, |desk, _| desk.syntax_notes.clear(super::now_ms()));
+                            v.update(cx, |desk, cx| {
+                                if desk.syntax_notes.clear(super::now_ms()) {
+                                    cx.notify();
+                                }
+                            });
                         }
                         minimized
                     })

@@ -1286,12 +1286,19 @@ fn edit_done_signal(turn: &Turn, window: &ToolWindow) -> Option<TrackerSignal> {
         return None;
     }
     let post_ms = window.post_ms?;
+    // Only an observed pre event widens the version window. A window first seen at
+    // `PostToolUse` has no earlier boundary, so the post time stays the conservative start.
+    let pre_ms = if window.pre_observed {
+        window.pre_ms.min(post_ms)
+    } else {
+        post_ms
+    };
     Some(TrackerSignal::EditDone {
         agent: turn.agent.clone(),
         started_ms: turn.started_ms,
         root: root.to_string(),
         post_ms,
-        edit: probe_edit(turn, root, target, post_ms),
+        edit: probe_edit(turn, root, target, pre_ms, post_ms),
     })
 }
 
@@ -1300,8 +1307,20 @@ fn edit_done_signal(turn: &Turn, window: &ToolWindow) -> Option<TrackerSignal> {
 /// The card identity is read, never reserved: an already reserved [`Turn::card_id`] wins,
 /// otherwise the existing native-key computation names it when `turn_id` is present. A turn
 /// with neither is skipped, because reserving the legacy timestamp fallback here would change
-/// the card a later harness key would otherwise name.
-fn probe_edit(turn: &Turn, root: &str, target: &str, post_ms: u64) -> Option<EditSeen> {
+/// the card a later harness key would otherwise name. A closed turn is skipped too: its card
+/// may still be unpublished while the same [`AgentKey`] is already running the next turn, and a
+/// note shown on that live row would carry a previous turn's text. The edit flush itself stays
+/// unchanged; only the live candidate is suppressed.
+fn probe_edit(
+    turn: &Turn,
+    root: &str,
+    target: &str,
+    pre_ms: u64,
+    post_ms: u64,
+) -> Option<EditSeen> {
+    if turn.status != TurnEnd::Open {
+        return None;
+    }
     let card_id = match &turn.card_id {
         Some(id) => id.clone(),
         None => {
@@ -1313,6 +1332,7 @@ fn probe_edit(turn: &Turn, root: &str, target: &str, post_ms: u64) -> Option<Edi
         agent: turn.agent.clone(),
         card_id,
         root: root.to_string(),
+        pre_ms,
         post_ms,
         file_rel: edit_path_key(target, root)?,
     })
@@ -3344,6 +3364,7 @@ mod tests {
         assert_eq!(seen.card_id, fallback, "the reserved identity is the card");
         assert_eq!(seen.agent, agent);
         assert_eq!(seen.root, "/repo");
+        assert_eq!(seen.pre_ms, 1_100);
         assert_eq!(seen.post_ms, 1_200);
         assert_eq!(seen.file_rel, "sample.txt");
 
@@ -3354,6 +3375,53 @@ mod tests {
             tracker.turn_by_id_mut(tid).unwrap().assign_card_id(),
             fallback,
             "a later native key cannot rename the reserved card"
+        );
+    }
+
+    #[test]
+    fn late_edit_on_a_closed_turn_keeps_the_flush_but_not_the_probe_edit() {
+        let mut tracker = Tracker::new();
+        let r = repo(Some("C:/repo"));
+        let agent = key("s", "");
+
+        let mut prompt = ev("UserPromptSubmit", "s", None);
+        prompt.turn_id = Some("turn-1".into());
+        tracker.on_event(&prompt, 1_000, &r);
+        let mut pre = tool_ev(
+            "PreToolUse",
+            "s",
+            None,
+            "Edit",
+            "e1",
+            Some("C:/repo/a.ts"),
+            None,
+        );
+        pre.turn_id = Some("turn-1".into());
+        tracker.on_event(&pre, 1_100, &r);
+        tracker.on_event(&ev("Stop", "s", None), 1_200, &r);
+        assert!(tracker.open_turn(&agent).is_none(), "the turn is closed");
+
+        let mut late = pre.clone();
+        late.hook_event_name = "PostToolUse".into();
+        let sigs = tracker.on_event(&late, 1_300, &r);
+
+        assert!(sigs.contains(&TrackerSignal::Late {
+            agent: agent.clone(),
+            started_ms: 1_000,
+        }));
+        assert!(
+            sigs.contains(&TrackerSignal::EditDone {
+                agent,
+                started_ms: 1_000,
+                root: "C:/repo".into(),
+                post_ms: 1_300,
+                edit: None,
+            }),
+            "a closed turn still flushes capture but offers no live candidate: {sigs:?}"
+        );
+        assert_eq!(
+            tracker.closed_turn(&key("s", "")).unwrap().windows[0].post_ms,
+            Some(1_300)
         );
     }
 }

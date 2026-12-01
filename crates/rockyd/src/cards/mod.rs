@@ -25,6 +25,7 @@ use rocky_proto::cards::Card;
 use rocky_proto::hook::HookEvent;
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, CaptureHealth, CaptureState, Gap, RepoInfo};
+use rocky_proto::syntax::SyntaxNote;
 use sha2::{Digest, Sha256};
 
 use crate::capture::CaptureResult;
@@ -732,6 +733,32 @@ impl Engine {
     pub fn on_capture(&mut self, results: &[CaptureResult]) {
         if !self.removed {
             self.received_captures.extend_from_slice(results);
+        }
+    }
+
+    /// Whether `note` still belongs to the open turn for its agent.
+    ///
+    /// A worker job can finish after its turn closed, and the same `AgentKey` can already be
+    /// running a newer turn whose card the desk has not seen. The desk would draw the earlier
+    /// note on the newer live row, so the daemon broadcasts a note only while the exact card is
+    /// still the open turn's identity. A turn with no reserved or native identity is not current.
+    pub fn note_is_current(&self, note: &SyntaxNote) -> bool {
+        let Some(turn) = self.tracker.open_turn(&note.key) else {
+            return false;
+        };
+        if turn.status != windows::TurnEnd::Open {
+            return false;
+        }
+        match &turn.card_id {
+            Some(id) => id == &note.card_id,
+            None => turn
+                .turn_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .is_some_and(|id| {
+                    harness_card_id(&turn.agent.session_id, &turn.agent.agent_id, id)
+                        == note.card_id
+                }),
         }
     }
 
@@ -1870,7 +1897,115 @@ mod tests {
             .as_ref()
             .expect("an edit flush carries its probe edit");
         assert_eq!(seen.card_id, harness_card_id("s", "", "turn-1"));
+        assert_eq!(seen.pre_ms, 1_050);
+        assert_eq!(seen.post_ms, 1_100);
         assert_eq!(seen.file_rel, "src/a.ts");
+    }
+
+    #[test]
+    fn closed_turn_keeps_the_edit_flush_and_drops_the_probe_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        let mut pre = test_hook_event("PreToolUse", "s", Some(cwd));
+        pre.turn_id = Some("turn-1".into());
+        pre.tool_name = Some("Edit".into());
+        pre.tool_use_id = Some("edit-1".into());
+        pre.target_path = Some(format!("{cwd}/src/a.ts"));
+        let mut stop = test_hook_event("Stop", "s", Some(cwd));
+        stop.turn_id = Some("turn-1".into());
+        let mut post = pre.clone();
+        post.hook_event_name = "PostToolUse".into();
+
+        let flushes = engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000), (pre, 1_050), (stop, 1_100), (post, 1_150)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_150,
+        );
+        let edit_flushes: Vec<_> = flushes
+            .iter()
+            .filter(|flush| flush.post_ms == 1_150)
+            .collect();
+        assert_eq!(edit_flushes.len(), 1, "{flushes:?}");
+        assert!(
+            edit_flushes[0].edit.is_none(),
+            "a closed turn must not offer a live candidate"
+        );
+    }
+
+    #[test]
+    fn note_is_current_only_for_the_open_turn_card() {
+        let home = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(home.path().to_owned(), 1);
+        let cwd = home.path().to_str().unwrap();
+        let mut repo = empty_repo_info();
+        repo.root = Some(cwd.to_owned());
+        let mut repo_of = |_: &str| repo.clone();
+        let key = AgentKey {
+            session_id: "s".into(),
+            agent_id: String::new(),
+        };
+
+        let mut prompt = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        prompt.turn_id = Some("turn-1".into());
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![(prompt, 1_000)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_000,
+        );
+        let note = |card_id: &str| SyntaxNote {
+            note_id: format!("{card_id}:src/a.ts:1100"),
+            key: key.clone(),
+            card_id: card_id.to_string(),
+            file_rel: "src/a.ts".to_string(),
+            edit_ms: 1_100,
+            emitted_ms: 1_200,
+            text: "src/a.ts: 2 lines after edit".to_string(),
+        };
+        let first = note(&harness_card_id("s", "", "turn-1"));
+        assert!(engine.note_is_current(&first));
+
+        let stop = test_hook_event("Stop", "s", Some(cwd));
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![(stop, 1_300)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_300,
+        );
+        assert!(
+            !engine.note_is_current(&first),
+            "the card is no longer a live turn once it closes"
+        );
+
+        let mut next = test_hook_event("UserPromptSubmit", "s", Some(cwd));
+        next.turn_id = Some("turn-2".into());
+        engine.on_ingest(
+            &IngestOutput {
+                events: vec![(next, 1_400)],
+                ..Default::default()
+            },
+            &mut repo_of,
+            1_400,
+        );
+        assert!(
+            !engine.note_is_current(&first),
+            "the reused key belongs to the next turn's card"
+        );
+        assert!(engine.note_is_current(&note(&harness_card_id("s", "", "turn-2"))));
     }
 
     #[test]

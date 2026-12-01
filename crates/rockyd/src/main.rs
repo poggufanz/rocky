@@ -429,7 +429,8 @@ fn main() {
         service_syntax_notes(
             &mut syntax,
             &capture_results,
-            &captures.owned_roots(),
+            &captures.allowed_owned_roots(),
+            &cards,
             &shared,
             &hub,
             &log,
@@ -623,9 +624,13 @@ fn rescan_with(
     if cards_enabled {
         let flushes = cards.on_ingest(&out, &mut cached_resolve, now);
         if let Some(cap) = captures {
-            // Read the live ownership once, then hand only admitted edits to the probe. `flush`
-            // re-checks the same ownership itself, so unowned roots keep their old behavior.
-            let owned = cap.owned_roots();
+            // The probe reads the authoritative consent set, not a child list that can lag a
+            // revocation by one collector tick. `flush` re-checks the live ownership itself, so
+            // unowned roots keep their old behavior.
+            if syntax.is_some() {
+                cap.check(&guards.allowed_roots());
+            }
+            let owned = cap.allowed_owned_roots();
             hand_flush_edits(&flushes, &owned, syntax);
             for req in flushes {
                 cap.flush(&req.root, now);
@@ -683,12 +688,15 @@ fn root_allowed(root: &str, allowed: &std::collections::BTreeSet<String>) -> boo
 /// Both consent gates are read here, at the dispatch and broadcast boundary: receipts for roots
 /// capture no longer owns are not dispatched, a note or awaited edit for a root whose capture or
 /// card consent ended is discarded before it can reveal a path, and only a still-allowed note is
-/// stamped and broadcast. With the probe off nothing runs, so the daemon behaves exactly as
-/// before.
+/// stamped and broadcast. A note whose turn has closed is not shown live: the same `AgentKey`
+/// can already belong to a newer turn whose card the desk does not know yet. With the probe off
+/// nothing runs, so the daemon behaves exactly as before.
+#[allow(clippy::too_many_arguments)]
 fn service_syntax_notes(
     syntax: &mut Option<SyntaxNotes>,
     capture_results: &[CaptureResult],
     owned_roots: &std::collections::BTreeSet<String>,
+    cards: &Engine,
     shared: &Arc<Mutex<Shared>>,
     hub: &Hub,
     log: &RotatingLog,
@@ -709,8 +717,20 @@ fn service_syntax_notes(
         .cloned()
         .collect();
     notes.on_capture(&admitted, now_ms);
+    let mut closed_turn = 0usize;
     for msg in notes.service(allowed, now_ms) {
+        if let ServerMsg::SyntaxNote { note } = &msg
+            && !cards.note_is_current(note)
+        {
+            closed_turn += 1;
+            continue;
+        }
         hub.broadcast(&msg);
+    }
+    if closed_turn > 0 {
+        log.line(&format!(
+            "syntax-note: notes dropped turn_ended={closed_turn}"
+        ));
     }
     for line in notes.drain_log() {
         log.line(&line);
@@ -2982,6 +3002,7 @@ mod tests {
             &mut syntax,
             &[probe_receipt(&root, post_ms)],
             &owned,
+            &engine,
             &shared,
             &hub,
             &log,
@@ -2989,7 +3010,16 @@ mod tests {
         );
 
         thread::sleep(Duration::from_millis(50));
-        service_syntax_notes(&mut syntax, &[], &owned, &shared, &hub, &log, post_ms + 100);
+        service_syntax_notes(
+            &mut syntax,
+            &[],
+            &owned,
+            &engine,
+            &shared,
+            &hub,
+            &log,
+            post_ms + 100,
+        );
         assert!(
             !drain_server_msgs(&rx)
                 .iter()
@@ -3050,6 +3080,7 @@ mod tests {
             &mut syntax,
             &[probe_receipt(&root, post_ms)],
             &owned,
+            &engine,
             &shared,
             &hub,
             &log,
@@ -3059,7 +3090,16 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut notes = Vec::new();
         while notes.is_empty() {
-            service_syntax_notes(&mut syntax, &[], &owned, &shared, &hub, &log, drain);
+            service_syntax_notes(
+                &mut syntax,
+                &[],
+                &owned,
+                &engine,
+                &shared,
+                &hub,
+                &log,
+                drain,
+            );
             notes.extend(
                 drain_server_msgs(&rx)
                     .into_iter()
@@ -3156,6 +3196,7 @@ mod tests {
             &mut syntax,
             &[probe_receipt(&root, post_ms)],
             &owned,
+            &engine,
             &shared,
             &hub,
             &log,
@@ -3163,7 +3204,16 @@ mod tests {
         );
 
         thread::sleep(Duration::from_millis(50));
-        service_syntax_notes(&mut syntax, &[], &owned, &shared, &hub, &log, post_ms + 100);
+        service_syntax_notes(
+            &mut syntax,
+            &[],
+            &owned,
+            &engine,
+            &shared,
+            &hub,
+            &log,
+            post_ms + 100,
+        );
         assert!(
             !drain_server_msgs(&rx)
                 .iter()
@@ -3254,6 +3304,7 @@ mod tests {
                 &mut self.syntax,
                 results,
                 owned,
+                &self.engine,
                 &self.shared,
                 &self.hub,
                 &self.log,
@@ -3333,6 +3384,60 @@ mod tests {
         );
         assert!(
             probe.log_text().contains("notes dropped not_allowed=1"),
+            "the drop is disclosed: {:?}",
+            probe.log_text()
+        );
+    }
+
+    #[test]
+    fn queued_note_for_a_closed_turn_is_not_shown_on_the_next_turn() {
+        use rocky_proto::hook::HookEvent;
+
+        let mut probe = ProbeLoop::new(true);
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = probe.edit("probe-session", "probe-turn-1", at);
+        let receipt = probe.receipt(post_ms);
+        probe
+            .syntax
+            .as_mut()
+            .unwrap()
+            .on_capture(&[receipt], post_ms + 41);
+        wait_probe_pending(&mut probe, 1);
+
+        // Turn 1 closes and turn 2 opens on the same AgentKey before turn 1's card is
+        // published, so the desk still sees the key as live with no card for the note.
+        let mut stop = HookEvent {
+            hook_event_name: "Stop".into(),
+            session_id: "probe-session".into(),
+            cwd: Some(probe.root.clone()),
+            ..Default::default()
+        };
+        let mut next = stop.clone();
+        stop.turn_id = Some("probe-turn-1".into());
+        next.hook_event_name = "UserPromptSubmit".into();
+        next.turn_id = Some("probe-turn-2".into());
+        next.prompt = Some("next".into());
+        let repo = probe.repo.clone();
+        probe.engine.on_ingest(
+            &rockyd::spool::IngestOutput {
+                events: vec![(stop, post_ms + 100), (next, post_ms + 200)],
+                ..Default::default()
+            },
+            &mut |_| repo.clone(),
+            post_ms + 200,
+        );
+
+        let owned = probe.owned.clone();
+        probe.service(&[], &owned, post_ms + 300);
+
+        assert!(
+            probe.notes().is_empty(),
+            "a note from the finished turn must not surface on the reused live key"
+        );
+        assert!(
+            probe
+                .log_text()
+                .contains("syntax-note: notes dropped turn_ended=1"),
             "the drop is disclosed: {:?}",
             probe.log_text()
         );

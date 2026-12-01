@@ -8,6 +8,7 @@
 
 pub mod child;
 
+use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{CaptureHealth, CaptureState};
 use rocky_proto::respawn::RespawnPolicy;
 use serde::Deserialize;
@@ -309,6 +310,25 @@ impl Capture {
     /// The roots the caller should watch: the ones the child owns.
     pub fn watch_roots(&self) -> BTreeSet<String> {
         self.owned().map(str::to_owned).collect()
+    }
+
+    /// The owned roots that are still in the current consent set.
+    ///
+    /// The child's `roots` line can lag a revocation by one collector tick, so [`Self::owned`]
+    /// keeps returning a repo whose consent has ended. Callers that gate on the current boundary
+    /// intersect the listed roots with `consented ∪ extra` themselves instead of waiting for the
+    /// next `roots` line. The comparison uses the same canonical spelling as the worker.
+    pub fn allowed_owned_roots(&self) -> BTreeSet<String> {
+        let allowed: BTreeSet<String> = self
+            .consented
+            .iter()
+            .chain(&self.extra)
+            .map(|root| canonical_path(root, cfg!(windows)))
+            .collect();
+        self.owned()
+            .filter(|root| allowed.contains(&canonical_path(root, cfg!(windows))))
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn health(&self) -> Vec<CaptureHealth> {

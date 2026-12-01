@@ -396,6 +396,9 @@ fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
         "the exact note identity"
     );
 
+    // The note is a live candidate: it must reach the desk before the turn closes.
+    seed_probe_stop(&layout, post_ms + 1);
+
     // The note names the same card the desk sees for this turn.
     let card = probe_card(&mut client, false);
     assert_eq!(card.session_id, "probe-e2e");
@@ -427,7 +430,8 @@ fn probe_unset_never_emits_a_note_for_the_same_eligible_edit() {
     let mut client = subscribe(&layout.home);
     wait_capture_ready(&layout);
 
-    let (_post_ms, _file) = seed_probe_edit(&layout);
+    let (post_ms, _file) = seed_probe_edit(&layout);
+    seed_probe_stop(&layout, post_ms + 1);
 
     // The same eligible data the probe-on case turns into a note also produced a published card
     // whose block carries the seeded version, so the edit's capture receipt was really processed.
@@ -500,8 +504,24 @@ fn seed_probe_edit(layout: &Layout) -> (u64, String) {
         post_ms,
         json!({"tool_name": "Edit", "tool_use_id": "edit-1", "target_path": file}),
     );
-    shared("Stop", t0 + 3, json!({}));
     (post_ms, file)
+}
+
+/// Closes the probe test's turn after its live window has been exercised.
+fn seed_probe_stop(layout: &Layout, recv_ms: u64) {
+    let root = root_text(layout);
+    let at = now_ms().max(recv_ms);
+    write_spool_event(
+        &layout.home,
+        at,
+        3,
+        json!({
+            "hook_event_name": "Stop",
+            "session_id": "probe-e2e",
+            "turn_id": "probe-turn",
+            "cwd": root,
+        }),
+    );
 }
 
 /// Use the same resolved repo root for fixtures and the daemon's Git lookup.

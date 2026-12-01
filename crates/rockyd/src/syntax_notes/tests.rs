@@ -128,10 +128,15 @@ impl Fixture {
     }
 
     fn edit(&self, post_ms: u64, file_rel: &str) -> EditSeen {
+        self.edit_at(post_ms, post_ms, file_rel)
+    }
+
+    fn edit_at(&self, pre_ms: u64, post_ms: u64, file_rel: &str) -> EditSeen {
         EditSeen {
             agent: self.agent.clone(),
             card_id: self.card(),
             root: self.root.clone(),
+            pre_ms,
             post_ms,
             file_rel: file_rel.to_string(),
         }
@@ -344,6 +349,95 @@ fn content_between_edit_and_receipt_start_emits() {
 
     let got = wait_notes(&mut notes, &fx.allowed(), 1, 201_000);
     assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200300")]);
+}
+
+#[test]
+fn version_between_pre_and_post_emits_with_post_latency() {
+    let mut fx = Fixture::new();
+    // The write lands after the tool started but before its PostToolUse was observed.
+    fx.version("src/a.ts", 200_300, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit_at(200_000, 200_500, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 200_550, 200_900)], 200_901);
+
+    let got = wait_notes(&mut notes, &fx.allowed(), 1, 200_950);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200300")]);
+    assert_eq!(
+        got[0].edit_ms, 200_500,
+        "the post boundary stays the latency origin"
+    );
+}
+
+#[test]
+fn duplicate_version_timestamp_in_one_job_yields_one_note() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_300, "one\n");
+    fx.version("src/a.ts", 200_300, "one\ntwo\n");
+    fx.version("src/a.ts", 200_400, "one\ntwo\nthree\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), 2, DRAIN_MS);
+    let mut ids = note_ids(&got);
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            format!("{card}:src/a.ts:200300"),
+            format!("{card}:src/a.ts:200400"),
+        ],
+        "the duplicate id collapses; the distinct version still emits"
+    );
+    assert_no_note_arrives(
+        &mut notes,
+        &fx.allowed(),
+        DRAIN_MS,
+        "a duplicate timestamp must not emit twice",
+    );
+}
+
+#[test]
+fn baseline_and_deleted_versions_do_not_fill_the_cache() {
+    let mut fx = Fixture::new();
+    let sha = format!("{:064x}", 7);
+    let mut noise = String::new();
+    for index in 0..MAX_KEPT_VERSIONS + 5 {
+        noise.push_str(&event_json(
+            &format!("src/baseline{index}.ts"),
+            100_000 + index as u64,
+            &sha,
+            ",\"baseline\":true",
+        ));
+        noise.push_str(&event_json(
+            &format!("src/deleted{index}.ts"),
+            200_000 + index as u64,
+            &sha,
+            ",\"deleted\":true",
+        ));
+    }
+    fx.append(&noise);
+    fx.version("src/a.ts", 300_400, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit_at(300_000, 300_300, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 300_350, 300_800)], 300_801);
+
+    let got = wait_notes(&mut notes, &fx.allowed(), 1, 300_900);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:300400")]);
+    let logs = notes.drain_log();
+    assert!(
+        !logs.iter().any(|line| line.contains("coverage lost")),
+        "baseline and deleted rows must not consume the cache: {logs:?}"
+    );
 }
 
 #[test]

@@ -170,8 +170,6 @@ impl DeskView {
             self.quit(cx);
             return;
         }
-        // A turn that ended or a card that landed in this batch drops an
-        // unpainted note before the next frame can show a previous turn's text.
         outcomes.extend(self.requests.expire(now_ms()));
         if !outcomes.is_empty() {
             changed = true;

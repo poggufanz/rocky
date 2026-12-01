@@ -177,6 +177,15 @@ impl CaptureLoop {
         self.capture.watch_roots()
     }
 
+    /// The owned roots whose consent is still current.
+    ///
+    /// The child's root list can lag a revocation until its next collector tick, so the probe
+    /// boundary uses this intersection instead of [`Self::owned_roots`]. Card capture and the
+    /// watcher keep using the child's list unchanged.
+    pub(crate) fn allowed_owned_roots(&self) -> BTreeSet<String> {
+        self.capture.allowed_owned_roots()
+    }
+
     /// Triggers a capture reconcile flush when `root` matches an owned capture root.
     pub(crate) fn flush(&mut self, root: &str, now_ms: u64) {
         let target = canonical_path(root, cfg!(windows));
@@ -523,8 +532,12 @@ mod tests {
     use std::path::Path;
 
     use notify::Watcher;
+    use rockyd::capture::{CaptureLine, RootOwner};
+    use rockyd::log::RotatingLog;
 
-    use super::{canonical_root, consented_roots, extra_roots, root_of, try_watch, under_home};
+    use super::{
+        CaptureLoop, canonical_root, consented_roots, extra_roots, root_of, try_watch, under_home,
+    };
 
     fn roots(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|item| (*item).to_string()).collect()
@@ -674,5 +687,44 @@ mod tests {
 
         fs::write(&path, vec![0xff, 0xfe, b'{']).unwrap();
         assert!(consented_roots(&path).is_empty(), "not UTF-8");
+    }
+
+    #[test]
+    fn allowed_owned_roots_drops_a_revoked_root_while_the_child_list_lags() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RotatingLog::new(&dir.path().join("rockyd.log"));
+        let mut captures = CaptureLoop::new(dir.path().to_path_buf(), &log);
+        captures
+            .capture
+            .set_inputs(roots(&["C:/a", "C:/b"]), BTreeSet::new(), true);
+        captures.capture.child_started();
+        captures.capture.line(CaptureLine::Roots(vec![
+            RootOwner {
+                root: "C:/a".to_string(),
+                owner: true,
+            },
+            RootOwner {
+                root: "C:/b".to_string(),
+                owner: true,
+            },
+        ]));
+        assert_eq!(captures.owned_roots(), roots(&["C:/a", "C:/b"]));
+
+        // Revoking one repo updates consent at once; the child keeps listing both roots
+        // until its next collector tick.
+        captures
+            .capture
+            .set_inputs(roots(&["C:/b"]), BTreeSet::new(), true);
+
+        assert_eq!(
+            captures.owned_roots(),
+            roots(&["C:/a", "C:/b"]),
+            "the stale child list is unchanged"
+        );
+        assert_eq!(
+            captures.allowed_owned_roots(),
+            roots(&["C:/b"]),
+            "the probe boundary drops the revoked root before the child relists"
+        );
     }
 }

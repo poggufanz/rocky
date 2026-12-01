@@ -18,11 +18,14 @@
 //! consent set before it stamps or drains anything.
 //!
 //! Replay safety does not depend on ordering. A note is emitted for a version in its job's
-//! window (`edit_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
+//! window (`pre_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
 //! before, so equal timestamps, interleaved files, and windows handled out of order can neither
-//! duplicate a note nor hide a version another job has not served yet. The dedupe memory is
-//! shared by every root and outlives the per-root read caches, which are only an optimization:
-//! a rebuilt reader re-reads the log tail and dedupe still holds.
+//! duplicate a note nor hide a version another job has not served yet. The window opens at the
+//! edit's observed `PreToolUse` boundary so the version written between the tool start and its
+//! `PostToolUse` still qualifies; the post boundary stays the receipt anchor and the latency
+//! origin. The dedupe memory is shared by every root and outlives the per-root read caches,
+//! which are only an optimization: a rebuilt reader re-reads the log tail and dedupe still
+//! holds.
 //!
 //! Notes are stamped once, when the daemon drains them for its broadcast
 //! ([`SyntaxNotes::service`]), so an ack's `edit_to_emit_ms` includes the capture-to-drain gap.
@@ -103,6 +106,11 @@ pub struct EditSeen {
     pub card_id: String,
     /// Absolute repo root of the edit.
     pub root: String,
+    /// The observed `PreToolUse` time when the tool reported one, else the post time.
+    ///
+    /// The file write can land between the two, so version attribution starts here. It is never
+    /// used as the receipt anchor or the latency origin.
+    pub pre_ms: u64,
     /// When the edit finished, in Unix milliseconds.
     pub post_ms: u64,
     /// Repo-relative path of the edited file.
@@ -117,7 +125,10 @@ struct Job {
     /// Canonical repo root.
     root: String,
     file_rel: String,
-    edit_ms: u64,
+    /// Earliest version timestamp the job may serve.
+    pre_ms: u64,
+    /// Post-edit anchor for the matching receipt and the latency origin.
+    post_ms: u64,
     /// Capture end the job reads through.
     at_ms: u64,
     /// Daemon time when the capture was handed over; ages dedupe memory.
@@ -210,6 +221,11 @@ impl ServedMemory {
     }
 }
 
+/// Whether a version can never produce a note: a deletion, or a baseline with no prior content.
+fn note_noise(version: &Version) -> bool {
+    version.deleted || version.baseline && !version.created && version.prev.is_none()
+}
+
 /// One repository's reader plus the versions already read from it.
 struct RootStore {
     reader: StoreReader,
@@ -230,9 +246,11 @@ impl RootStore {
 
     /// Reads newly appended versions in, keeping earlier unserved ones cached.
     ///
-    /// Returns `None` when the store cannot be read, else whether the log tail was cut. Kept
-    /// versions stay bounded: served ones are dropped first, then the oldest. A cap trim is
-    /// unserved read-ahead a later job may miss, so the caller discloses it.
+    /// Deletions and contentless baselines are dropped here: they can never produce a note, so
+    /// letting them occupy the cache would evict real versions. Returns `None` when the store
+    /// cannot be read, else whether the log tail was cut. Kept versions stay bounded: served
+    /// ones are dropped first, then the oldest. A cap trim is unserved read-ahead a later job
+    /// may miss, so the caller discloses it.
     fn refresh(&mut self, root: &str, served: &ServedMemory) -> Option<bool> {
         let batch = self.reader.versions_since_with_restart(0).ok()?;
         if batch.restarted {
@@ -240,8 +258,9 @@ impl RootStore {
             self.versions.clear();
         }
         self.versions.extend(batch.versions);
-        self.versions
-            .retain(|v| !served.contains(root, &normalize_rel_key(&v.file_rel), v.ts));
+        self.versions.retain(|v| {
+            !note_noise(v) && !served.contains(root, &normalize_rel_key(&v.file_rel), v.ts)
+        });
         Some(batch.tail_cut)
     }
 
@@ -259,15 +278,15 @@ impl RootStore {
         &self,
         root: &str,
         target: &str,
-        from_ms: u64,
+        pre_ms: u64,
         at_ms: u64,
         served: &ServedMemory,
     ) -> Vec<Version> {
         self.versions
             .iter()
             .filter(|v| {
-                !(v.deleted || v.baseline && !v.created && v.prev.is_none())
-                    && v.ts >= from_ms
+                !note_noise(v)
+                    && v.ts >= pre_ms
                     && v.ts <= at_ms
                     && normalize_rel_key(&v.file_rel) == target
                     && !served.contains(root, target, v.ts)
@@ -395,7 +414,8 @@ impl SyntaxNotes {
                     card_id: edit.card_id.clone(),
                     root: root.clone(),
                     file_rel: edit.file_rel.clone(),
-                    edit_ms: edit.post_ms,
+                    pre_ms: edit.pre_ms,
+                    post_ms: edit.post_ms,
                     at_ms: window.at_ms,
                     capture_ms: now_ms,
                 })
@@ -681,10 +701,17 @@ fn run_job(
         );
     }
 
-    // The window opens at the edit, so content captured between the edit and a later receipt
-    // still qualifies, and it never re-serves a triple this root already served.
+    // The window opens at the observed tool start, so content written between the pre and post
+    // boundary still qualifies, and it never re-serves a triple this root already served.
     let target = normalize_rel_key(&job.file_rel);
-    let candidates = store.window_versions(&job.root, &target, job.edit_ms, job.at_ms, served);
+    let candidates = store.window_versions(&job.root, &target, job.pre_ms, job.at_ms, served);
+    // One note id is `card:file:timestamp`; two versions with the same timestamp in one job
+    // would share it. Keep the first; the served-memory entry for that timestamp covers the rest.
+    let mut seen_ts = HashSet::new();
+    let candidates: Vec<Version> = candidates
+        .into_iter()
+        .filter(|version| seen_ts.insert(version.ts))
+        .collect();
     let evicted = store.trim_cache();
     if evicted > 0 {
         send_log(
@@ -717,7 +744,7 @@ fn run_job(
                 key: job.key.clone(),
                 card_id: job.card_id.clone(),
                 file_rel: version.file_rel.clone(),
-                edit_ms: job.edit_ms,
+                edit_ms: job.post_ms,
                 // Stamped by `service` when the daemon actually drains it.
                 emitted_ms: 0,
                 text: format!(
