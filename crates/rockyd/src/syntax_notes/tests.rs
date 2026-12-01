@@ -176,12 +176,11 @@ fn wait_notes(notes: &mut SyntaxNotes, want: usize, drain_ms: u64) -> Vec<Syntax
     }
 }
 
-/// Polls both `service()` and `drain_log()` until a log line contains `needle`.
-fn wait_for_log(notes: &mut SyntaxNotes, needle: &str, drain_ms: u64) -> Vec<String> {
+/// Polls for a log line while leaving notes available to the caller's assertions.
+fn wait_for_log(notes: &mut SyntaxNotes, needle: &str) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut logs = Vec::new();
     loop {
-        let _ = notes.service(drain_ms);
         logs.extend(notes.drain_log());
         if logs.iter().any(|line| line.contains(needle)) {
             return logs;
@@ -194,11 +193,10 @@ fn wait_for_log(notes: &mut SyntaxNotes, needle: &str, drain_ms: u64) -> Vec<Str
     }
 }
 
-/// Runs one job and waits until the worker is idle by queuing a barrier job behind it.
-fn settle(notes: &mut SyntaxNotes, drain_ms: u64) {
-    let _ = notes.service(drain_ms);
+fn assert_no_note_arrives(notes: &mut SyntaxNotes, drain_ms: u64, reason: &str) {
     thread::sleep(Duration::from_millis(50));
-    let _ = notes.service(drain_ms);
+    let got = notes.service(drain_ms);
+    assert!(got.is_empty(), "{reason}: {got:?}");
 }
 
 fn note_ids(notes: &[SyntaxNote]) -> Vec<String> {
@@ -233,7 +231,7 @@ fn emits_one_note_per_captured_version() {
     );
 
     let got = wait_notes(&mut notes, 2, DRAIN_MS);
-    settle(&mut notes, DRAIN_MS);
+    assert_no_note_arrives(&mut notes, DRAIN_MS, "only the two matching versions emit");
     assert_eq!(got.len(), 2, "got {:?}", note_ids(&got));
 
     let mut ids = note_ids(&got);
@@ -275,11 +273,10 @@ fn ignores_capture_before_edit() {
         POST_MS + 301,
     );
 
-    assert!(notes.service(DRAIN_MS).is_empty());
-    settle(&mut notes, DRAIN_MS);
-    assert!(
-        notes.service(DRAIN_MS).is_empty(),
-        "a capture that began before the edit must not emit"
+    assert_no_note_arrives(
+        &mut notes,
+        DRAIN_MS,
+        "a capture that began before the edit must not emit",
     );
 }
 
@@ -344,7 +341,6 @@ fn equal_timestamp_is_served_once() {
         vec![format!("{card}:src/b.ts:1000550")],
         "a served timestamp must not be emitted twice"
     );
-    settle(&mut notes, 1_001_300);
     assert!(
         notes.service(1_001_300).is_empty(),
         "the repeat window must not emit after its barrier"
@@ -459,11 +455,7 @@ fn zero_budget_abandons_with_log_and_no_note() {
         CAPTURE_NOW_MS,
     );
 
-    let logs = wait_for_log(
-        &mut notes,
-        "syntax-note: job abandoned budget_ms=0",
-        DRAIN_MS,
-    );
+    let logs = wait_for_log(&mut notes, "syntax-note: job abandoned budget_ms=0");
     assert!(
         notes.service(DRAIN_MS).is_empty(),
         "an abandoned job must not emit"
@@ -592,7 +584,7 @@ fn missing_object_yields_log_not_note() {
         CAPTURE_NOW_MS,
     );
 
-    let logs = wait_for_log(&mut notes, "syntax-note: object missing", DRAIN_MS);
+    let logs = wait_for_log(&mut notes, "syntax-note: object missing");
     assert!(
         notes.service(DRAIN_MS).is_empty(),
         "a missing object must not emit"
@@ -622,7 +614,7 @@ fn oversized_object_yields_log_not_note() {
         CAPTURE_NOW_MS,
     );
 
-    let logs = wait_for_log(&mut notes, "syntax-note: object too large", DRAIN_MS);
+    let logs = wait_for_log(&mut notes, "syntax-note: object too large");
     assert!(
         notes.service(DRAIN_MS).is_empty(),
         "an oversized object must not emit"
