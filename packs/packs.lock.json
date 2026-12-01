@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "packs": {
+    "rust": {
+      "latest": "1.0.0",
+      "versions": {
+        "1.0.0": {
+          "manifest.json": "35bd82236848b70592241278f2e2268a52373e8e9679141ae7a2b38f6b6addb6",
+          "concepts.json": "b3843b02cce169044121101cbc73ef53de55927608bc0ca02695cf44319ae7c5"
+        }
+      }
+    },
+    "typescript": {
+      "latest": "1.0.0",
+      "versions": {
+        "1.0.0": {
+          "manifest.json": "28c361d0ea5834d4672b15ab94031cca68182fe87cd7871540ddd29e7ea146d6",
+          "concepts.json": "0fb6ad755a0c25e7e9de9a8810fa3d1b073a17abf2894f9458c75e450a77aa5b"
+        }
+      }
+    }
+  }
+}
