@@ -426,16 +426,18 @@ fn main() {
         // ponytail: rebuilt every 25 ms; cache it on the guard if the set grows large.
         let capture_results = captures.service(&guards.allowed_roots(), &shared, &hub, &log);
         cards.on_capture(&capture_results);
-        service_syntax_notes(
-            &mut syntax,
-            &capture_results,
-            &captures.allowed_owned_roots(),
-            &cards,
-            &shared,
-            &hub,
-            &log,
-            now_ms(),
-        );
+        if syntax.is_some() {
+            service_syntax_notes(
+                &mut syntax,
+                &capture_results,
+                &captures.allowed_owned_roots(),
+                &cards,
+                &shared,
+                &hub,
+                &log,
+                now_ms(),
+            );
+        }
         service_cards(
             &mut cards,
             &captures.owned_roots(),
@@ -624,14 +626,11 @@ fn rescan_with(
     if cards_enabled {
         let flushes = cards.on_ingest(&out, &mut cached_resolve, now);
         if let Some(cap) = captures {
-            // The probe reads the authoritative consent set, not a child list that can lag a
-            // revocation by one collector tick. `flush` re-checks the live ownership itself, so
-            // unowned roots keep their old behavior.
-            if syntax.is_some() {
-                cap.check(&guards.allowed_roots());
+            if syntax.is_some() && flushes.iter().any(|request| request.edit.is_some()) {
+                // Apply pending consent changes before admitting edits from the child's root list.
+                cap.refresh_inputs_if_needed(&guards.allowed_roots());
+                hand_flush_edits(&flushes, &cap.allowed_owned_roots(), syntax);
             }
-            let owned = cap.allowed_owned_roots();
-            hand_flush_edits(&flushes, &owned, syntax);
             for req in flushes {
                 cap.flush(&req.root, now);
             }

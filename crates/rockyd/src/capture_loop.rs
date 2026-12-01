@@ -148,6 +148,13 @@ impl CaptureLoop {
         self.last_allowed = allowed.clone();
     }
 
+    pub(crate) fn refresh_inputs_if_needed(&mut self, allowed: &BTreeSet<String>) {
+        let pinged = self.consent_pings.try_iter().count() > 0;
+        if pinged || *allowed != self.last_allowed {
+            self.check(allowed);
+        }
+    }
+
     /// The capture work for one pass of the daemon loop: a check when the consent store or the
     /// allowed roots moved, the child's lines and exit, file changes, the core's next actions,
     /// the repo watches, and the health.
@@ -158,10 +165,7 @@ impl CaptureLoop {
         hub: &Hub,
         log: &RotatingLog,
     ) -> Vec<CaptureResult> {
-        let pinged = self.consent_pings.try_iter().count() > 0;
-        if pinged || *allowed != self.last_allowed {
-            self.check(allowed);
-        }
+        self.refresh_inputs_if_needed(allowed);
         let results = self.drain_child(log);
         self.wake_changed_roots();
         self.run_actions(log);
@@ -536,7 +540,8 @@ mod tests {
     use rockyd::log::RotatingLog;
 
     use super::{
-        CaptureLoop, canonical_root, consented_roots, extra_roots, root_of, try_watch, under_home,
+        CaptureLoop, canonical_root, consented_roots, extra_roots, repo_consents_path, root_of,
+        try_watch, under_home,
     };
 
     fn roots(items: &[&str]) -> BTreeSet<String> {
@@ -690,13 +695,17 @@ mod tests {
     }
 
     #[test]
-    fn allowed_owned_roots_drops_a_revoked_root_while_the_child_list_lags() {
+    fn consent_ping_drops_a_revoked_root_while_the_child_list_lags() {
         let dir = tempfile::tempdir().unwrap();
         let log = RotatingLog::new(&dir.path().join("rockyd.log"));
         let mut captures = CaptureLoop::new(dir.path().to_path_buf(), &log);
-        captures
-            .capture
-            .set_inputs(roots(&["C:/a", "C:/b"]), BTreeSet::new(), true);
+        let (ping, pings) = std::sync::mpsc::channel();
+        captures.consent_pings = pings;
+        let path = repo_consents_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"C:/a": true, "C:/b": true}"#).unwrap();
+        let allowed = BTreeSet::new();
+        captures.check(&allowed);
         captures.capture.child_started();
         captures.capture.line(CaptureLine::Roots(vec![
             RootOwner {
@@ -710,11 +719,12 @@ mod tests {
         ]));
         assert_eq!(captures.owned_roots(), roots(&["C:/a", "C:/b"]));
 
-        // Revoking one repo updates consent at once; the child keeps listing both roots
-        // until its next collector tick.
-        captures
-            .capture
-            .set_inputs(roots(&["C:/b"]), BTreeSet::new(), true);
+        fs::write(&path, r#"{"C:/b": true}"#).unwrap();
+        captures.refresh_inputs_if_needed(&allowed);
+        assert_eq!(captures.allowed_owned_roots(), roots(&["C:/a", "C:/b"]));
+
+        ping.send(()).unwrap();
+        captures.refresh_inputs_if_needed(&allowed);
 
         assert_eq!(
             captures.owned_roots(),
@@ -726,5 +736,9 @@ mod tests {
             roots(&["C:/b"]),
             "the probe boundary drops the revoked root before the child relists"
         );
+
+        fs::write(&path, r#"{"C:/a": true, "C:/b": true}"#).unwrap();
+        captures.refresh_inputs_if_needed(&allowed);
+        assert_eq!(captures.allowed_owned_roots(), roots(&["C:/b"]));
     }
 }
