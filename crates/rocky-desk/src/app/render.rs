@@ -301,6 +301,7 @@ impl DeskView {
                         filter: self.activity_filter,
                         search: &self.search,
                         search_focus: &self.search_focus,
+                        syntax_note: &self.syntax_notes,
                         loading: list.loading(),
                         empty: list.empty_msg_for(scope.as_ref()),
                         has_more: list.has_more(),

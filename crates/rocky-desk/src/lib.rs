@@ -30,6 +30,7 @@ pub mod settings_view;
 pub mod setup_lines;
 pub mod setup_settings;
 pub mod spawn;
+pub mod syntax_note_model;
 pub mod toast;
 pub mod translate_model;
 pub mod ui;

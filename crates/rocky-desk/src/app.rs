@@ -10,7 +10,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowHandle};
 use gpui_tray::Tray;
@@ -37,6 +36,7 @@ use crate::search_input::{Debounce, SearchInput};
 use crate::settings_view::{SettingId, View, set_bool, set_lang};
 use crate::setup_settings::SetupSettings;
 use crate::spawn::daemon_exe_name;
+use crate::syntax_note_model::SyntaxNoteModel;
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
 use crate::ui::flow_view::FlowHover;
@@ -56,19 +56,18 @@ mod notifications;
 mod panels;
 mod render;
 mod setup_wiring;
+mod syntax_wiring;
 mod translate_wiring;
 mod tray;
 mod window;
 
 pub use window::run;
+pub(crate) use window::window_visible;
 
 gpui::actions!(rocky, [OpenRocky, StopRecording, QuitDesk]);
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+    crate::clock::now_ms()
 }
 
 struct Controller {
@@ -243,6 +242,8 @@ struct DeskView {
     /// Paginated, searchable change cards list state.
     cards: WorkspaceCards,
     linger: SessionLinger,
+    /// The one live syntax note shown in Activity, and its frame acks.
+    syntax_notes: SyntaxNoteModel,
     /// Open change card detail view-model, when viewing a card.
     card_detail: Option<DetailModel>,
     live_detail: Option<LiveSelection>,

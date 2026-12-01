@@ -31,6 +31,7 @@ use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
 use crate::settings_view::View;
 use crate::setup_settings::SetupSettings;
+use crate::syntax_note_model::SyntaxNoteModel;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
@@ -50,6 +51,37 @@ fn show_window(view: &Entity<DeskView>, cx: &mut App) {
             window.activate_window();
         });
     }
+}
+
+/// Whether the OS currently shows the desk window's surface.
+///
+/// A hidden or minimized window is not visible: a syntax note painted behind it must not ack
+/// as rendered.
+#[cfg(windows)]
+pub(crate) fn window_visible(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    // Fully qualified: gpui's inherent `Window::window_handle` returns its own handle type.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(w) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = w.hwnd.get() as _;
+    // SAFETY: the HWND belongs to this live gpui window on this (UI) thread; both calls only
+    // read its state.
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+/// gpui 0.2.2 exposes no hidden or minimized state off Windows, and the desk hides there by
+/// minimizing, which stops the window's frames. A painted frame is therefore the only evidence
+/// available, so this reports visible and the panel's frame stays the gate. Windows, where the
+/// probe runs, checks the real window state above.
+#[cfg(not(windows))]
+pub(crate) fn window_visible(window: &Window) -> bool {
+    let _ = window;
+    true
 }
 
 /// Hide or show the desk window. gpui 0.2.2 has no hide on Windows, so close
@@ -230,6 +262,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_target: None,
                 cards: Default::default(),
                 linger: Default::default(),
+                syntax_notes: SyntaxNoteModel::new(),
                 card_detail: None,
                 live_detail: None,
                 block_diff: None,
@@ -415,10 +448,17 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 // `v.update` would double-borrow.
                                 let handle = v.read(cx).window;
                                 let active = handle.and_then(|h| h.is_active(cx)).unwrap_or(false);
+                                // Also read outside the lease: the window's root view is
+                                // this entity. Shown means the OS paints the surface now.
+                                let shown = handle
+                                    .and_then(|h| {
+                                        h.update(cx, |_, window, _| window_visible(window)).ok()
+                                    })
+                                    .unwrap_or(false);
                                 let mut menu_stale = false;
                                 let mut show = false;
                                 v.update(cx, |v, cx| {
-                                    v.on_inbox(cx, active);
+                                    v.on_inbox(cx, active, shown);
                                     v.poll_timelines();
                                     v.poll_search_debounce(cx);
                                     v.on_clicks();

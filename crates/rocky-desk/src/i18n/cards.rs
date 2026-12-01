@@ -45,6 +45,8 @@ pub enum CardMsg {
     ViewFullDiff,
     DiffNotStored,
     SyntaxNoteOffline,
+    /// Heading of the live note panel on a running activity row.
+    SyntaxNoteLive,
     SyntaxOptional,
     DiffPage {
         page: u32,
@@ -172,6 +174,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::ViewFullDiff,
         CardMsg::DiffNotStored,
         CardMsg::SyntaxNoteOffline,
+        CardMsg::SyntaxNoteLive,
         CardMsg::SyntaxOptional,
         CardMsg::DiffPage { page: 1, total: 3 },
         CardMsg::CardNotFound,
@@ -302,6 +305,7 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::ViewFullDiff => "View changes".to_string(),
         CardMsg::DiffNotStored => "The code for this edit is no longer stored".to_string(),
         CardMsg::SyntaxNoteOffline => "Syntax note · offline".to_string(),
+        CardMsg::SyntaxNoteLive => "Syntax note · local · probe".to_string(),
         CardMsg::SyntaxOptional => "optional".to_string(),
         CardMsg::DiffPage { page, total } => format!("Page {page} of {total}"),
         CardMsg::CardNotFound => "This card no longer exists".to_string(),
@@ -432,6 +436,7 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::ViewFullDiff => "Lihat perubahan".to_string(),
         CardMsg::DiffNotStored => "Kode edit ini sudah tidak tersimpan".to_string(),
         CardMsg::SyntaxNoteOffline => "Catatan sintaks · luring".to_string(),
+        CardMsg::SyntaxNoteLive => "Catatan sintaks · lokal · probe".to_string(),
         CardMsg::SyntaxOptional => "opsional".to_string(),
         CardMsg::DiffPage { page, total } => format!("Halaman {page}/{total}"),
         CardMsg::CardNotFound => "Kartu ini sudah tidak ada".to_string(),

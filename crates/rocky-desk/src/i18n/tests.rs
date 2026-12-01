@@ -669,6 +669,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::ViewFullDiff
         | CardMsg::DiffNotStored
         | CardMsg::SyntaxNoteOffline
+        | CardMsg::SyntaxNoteLive
         | CardMsg::SyntaxOptional
         | CardMsg::DiffPage { .. }
         | CardMsg::CardNotFound
@@ -719,7 +720,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    68
+    69
 }
 
 #[test]
@@ -1088,6 +1089,20 @@ fn translate_settings_copy_in_both_languages() {
         }),
         "Permintaan gagal: disk full"
     );
+}
+
+#[test]
+fn live_syntax_note_label_is_the_probe_copy_and_close_is_translated() {
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::SyntaxNoteLive),
+        "Syntax note · local · probe"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::SyntaxNoteLive),
+        "Catatan sintaks · lokal · probe"
+    );
+    assert_eq!(card_text(UiLang::En, &CardMsg::CloseCard), "Close");
+    assert_eq!(card_text(UiLang::Id, &CardMsg::CloseCard), "Tutup");
 }
 
 #[test]

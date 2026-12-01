@@ -12,10 +12,17 @@ use crate::i18n::resolve_lang;
 use crate::settings_view::View;
 
 impl DeskView {
-    pub(super) fn on_inbox(&mut self, cx: &mut Context<Self>, window_active: bool) {
+    pub(super) fn on_inbox(
+        &mut self,
+        cx: &mut Context<Self>,
+        window_active: bool,
+        window_visible: bool,
+    ) {
         self.drain_notice_errors();
-        let mut changed = self.ctl.on_worker();
         let now = now_ms();
+        let mut changed = self.ctl.on_worker();
+        // A frame painted since the last tick is the only evidence a note was on screen.
+        changed |= self.settle_syntax_notes(window_visible, now);
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut outcomes = Vec::new();
@@ -117,6 +124,7 @@ impl DeskView {
                                 requests.push(key);
                             }
                         }
+                        self.on_syntax_msg(&for_notify, window_visible, now);
                         if settings_msg {
                             self.register_notices();
                         }
@@ -149,6 +157,8 @@ impl DeskView {
             } else {
                 self.ctl.outbox = None;
                 self.ctl.timeline_fetch.reset();
+                // A restarted pipe must not bring a previous connection's note back.
+                self.syntax_notes.clear(now_ms());
                 let action = self.ctl.state.on_disconnect(now_ms());
                 self.ctl.act(action);
                 changed = true;
@@ -160,6 +170,9 @@ impl DeskView {
             self.quit(cx);
             return;
         }
+        // A turn that ended or a card that landed in this batch drops an
+        // unpainted note before the next frame can show a previous turn's text.
+        changed |= self.settle_syntax_notes(window_visible, now);
         outcomes.extend(self.requests.expire(now_ms()));
         if !outcomes.is_empty() {
             changed = true;

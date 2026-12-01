@@ -2,6 +2,14 @@
 
 use crate::i18n::{UiLang, workspace_text};
 
+/// Wall-clock milliseconds since the Unix epoch, or 0 before it.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
 /// UTC `HH:MM` for a Unix millisecond timestamp.
 pub fn utc_hhmm(ms: u64) -> String {
     let secs = ms / 1000;

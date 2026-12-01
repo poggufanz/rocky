@@ -17,6 +17,7 @@ pub mod settings_kit;
 pub mod setup_settings;
 pub mod sidebar;
 pub mod status;
+pub mod syntax_note;
 pub mod theme;
 pub mod title_bar;
 pub mod tooltip;
