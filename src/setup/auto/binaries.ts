@@ -100,15 +100,31 @@ export function binariesCurrent(rockyHome: string, version: string, platform: No
 }
 
 function holdsVersion(path: string, version: string): boolean {
+  return recordedVersion(path) === version;
+}
+
+/** The version in a valid binaries record, or undefined when it cannot be trusted. */
+function recordedVersion(path: string): string | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf8"));
   } catch {
-    return false;
+    return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
-  if (!("v" in parsed) || !("version" in parsed)) return false;
-  return parsed.v === 1 && parsed.version === version;
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  if (!("v" in parsed) || !("version" in parsed)) return undefined;
+  return parsed.v === 1 && typeof parsed.version === "string" ? parsed.version : undefined;
+}
+
+/**
+ * The desk binary a previous Rocky installed here. The ownership record is the
+ * only proof: a loose executable in the bin directory may belong to another
+ * tool and must not be run for a shutdown.
+ */
+export function managedDeskPath(rockyHome: string, platform: NodeJS.Platform): string | undefined {
+  if (recordedVersion(binariesRecordPath(rockyHome)) === undefined) return undefined;
+  const desk = join(binDir(rockyHome), binaryFileName("rocky-desk", platform));
+  return isFile(desk) ? desk : undefined;
 }
 
 export type SyncResult =

@@ -265,6 +265,34 @@ fn version_mismatch_v3_client_refused() {
 }
 
 #[test]
+fn version_mismatch_v6_client_refused() {
+    let home = home();
+    let hub = Arc::new(Hub::new());
+    let (control_tx, _control_rx) = mpsc::channel();
+    let _handle = serve(
+        home.path(),
+        Arc::clone(&hub),
+        Arc::new(snapshot_msg),
+        control_tx,
+    )
+    .unwrap();
+
+    let pipe = pipe_name(home.path());
+    let mut client = connect(&pipe);
+    // The v7 note shape changed; a v6 desk must see the version error before
+    // any body, then EOF.
+    client.send("{\"v\":6,\"type\":\"hello\",\"client\":\"desk\",\"version\":\"y\"}\n");
+    let err: ServerMsg = decode(&client.read_line().unwrap()).unwrap();
+    assert_eq!(
+        err,
+        ServerMsg::Error {
+            code: "version".into()
+        }
+    );
+    assert!(client.read_line().is_none(), "expected EOF after error");
+}
+
+#[test]
 fn second_bind_is_taken() {
     let home = home();
     let hub = Arc::new(Hub::new());
@@ -303,7 +331,7 @@ fn long_line_disconnects_client() {
     // No hello: one over-long line must be dropped without reading it all.
     let big = "x".repeat(LINE_CAP + 100);
     client.send(&format!(
-        "{{\"v\":6,\"type\":\"hello\",\"client\":\"{big}\"}}\n"
+        "{{\"v\":7,\"type\":\"hello\",\"client\":\"{big}\"}}\n"
     ));
     assert!(client.read_line().is_none(), "expected EOF");
 }

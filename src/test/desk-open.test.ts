@@ -46,7 +46,7 @@ interface RigOptions {
   rockyHome: string;
   packagePresent?: boolean;
   cliChanged?: boolean;
-  quitCode?: number;
+  quitCode?: number | ((deskExe: string) => number);
   syncResult?: SyncResult;
   launchOutcome?: LaunchOutcome;
 }
@@ -55,7 +55,7 @@ interface Rig {
   deps: DeskOpenDeps;
   calls: string[];
   said: string[];
-  quitTarget: string | undefined;
+  quitTargets: string[];
   launchTarget: string | undefined;
 }
 
@@ -64,7 +64,7 @@ function rig(options: RigOptions): Rig {
   const pkg = platformPackage();
   const calls: string[] = [];
   const said: string[] = [];
-  const state: Rig = { calls, said, quitTarget: undefined, launchTarget: undefined, deps: {} as DeskOpenDeps };
+  const state: Rig = { calls, said, quitTargets: [], launchTarget: undefined, deps: {} as DeskOpenDeps };
   state.deps = {
     rockyHome: options.rockyHome,
     platform: PLATFORM,
@@ -76,7 +76,8 @@ function rig(options: RigOptions): Rig {
     resolvePackage: () => (options.packagePresent === false ? undefined : pkg),
     runQuit: (exe) => {
       calls.push("quit");
-      state.quitTarget = exe;
+      state.quitTargets.push(exe);
+      if (typeof options.quitCode === "function") return options.quitCode(exe);
       return options.quitCode ?? 0;
     },
     sync: () => {
@@ -98,14 +99,18 @@ function rig(options: RigOptions): Rig {
   return state;
 }
 
-/** An installed home whose record and three targets satisfy binariesCurrent. */
-function installedHome(t: TestContext): string {
+/** An installed home whose record names `version` and whose three targets exist. */
+function installedHome(t: TestContext, version: string = VERSION): string {
   const rockyHome = join(sandbox(t), "home");
   const bin = join(rockyHome, "bin");
   mkdirSync(bin, { recursive: true });
   for (const name of BINARY_NAMES) writeFileSync(join(bin, binaryFileName(name, PLATFORM)), "binary");
-  writeFileSync(binariesRecordPath(rockyHome), JSON.stringify({ v: 1, version: VERSION }));
+  writeFileSync(binariesRecordPath(rockyHome), JSON.stringify({ v: 1, version }));
   return rockyHome;
+}
+
+function installedDesk(rockyHome: string): string {
+  return join(rockyHome, "bin", binaryFileName("rocky-desk", PLATFORM));
 }
 
 async function waitForPid(marker: string): Promise<number | undefined> {
@@ -169,9 +174,50 @@ test("desk open: fresh home quits, syncs, launches, then applies setup", async (
 
   assert.equal(await openDesk(source.deps), "opened");
   assert.deepEqual(source.calls, ["quit", "sync", "launch", "apply"]);
-  assert.equal(source.quitTarget, pkg.binaries["rocky-desk"]);
+  assert.deepEqual(source.quitTargets, [pkg.binaries["rocky-desk"]]);
   assert.equal(source.launchTarget, join(rockyHome, "bin", binaryFileName("rocky-desk", PLATFORM)));
   assert.deepEqual(source.said, []);
+});
+
+test("desk open: a managed old desk quits before the package copy is swapped in", async (t) => {
+  const rockyHome = installedHome(t, "9.0.0");
+  const oldDesk = installedDesk(rockyHome);
+  const source = rig({ rockyHome, quitCode: (exe) => (exe === oldDesk ? 0 : 7) });
+
+  assert.equal(await openDesk(source.deps), "opened");
+  assert.deepEqual(source.calls, ["quit", "sync", "launch", "apply"]);
+  assert.deepEqual(source.quitTargets, [oldDesk]);
+  assert.deepEqual(source.said, []);
+});
+
+test("desk open: a managed quit that fails falls back to the package desk", async (t) => {
+  const rockyHome = installedHome(t, "9.0.0");
+  const oldDesk = installedDesk(rockyHome);
+  const source = rig({ rockyHome, quitCode: (exe) => (exe === oldDesk ? 2 : 0) });
+
+  assert.equal(await openDesk(source.deps), "opened");
+  assert.deepEqual(source.calls, ["quit", "quit", "sync", "launch", "apply"]);
+  assert.deepEqual(source.quitTargets, [oldDesk, platformPackage().binaries["rocky-desk"]]);
+  assert.deepEqual(source.said, []);
+});
+
+test("desk open: a managed record without its desk falls back to the package desk", async (t) => {
+  const rockyHome = installedHome(t, "9.0.0");
+  rmSync(installedDesk(rockyHome), { force: true });
+  const source = rig({ rockyHome });
+
+  assert.equal(await openDesk(source.deps), "opened");
+  assert.deepEqual(source.quitTargets, [platformPackage().binaries["rocky-desk"]]);
+});
+
+test("desk open: an unmanaged desk binary is never asked to quit", async (t) => {
+  const rockyHome = join(sandbox(t), "home");
+  mkdirSync(join(rockyHome, "bin"), { recursive: true });
+  writeFileSync(installedDesk(rockyHome), "not rocky's");
+  const source = rig({ rockyHome });
+
+  assert.equal(await openDesk(source.deps), "opened");
+  assert.deepEqual(source.quitTargets, [platformPackage().binaries["rocky-desk"]]);
 });
 
 test("desk open: current binaries only launch", async (t) => {
@@ -201,6 +247,7 @@ test("desk open: a desk that will not close still gets the swap and a note", asy
 
   assert.equal(await openDesk(source.deps), "opened");
   assert.deepEqual(source.calls, ["quit", "sync", "launch", "apply"]);
+  assert.deepEqual(source.quitTargets, [platformPackage().binaries["rocky-desk"]]);
   assert.equal(source.said.length, 1);
   assert.ok(source.said[0].includes("Quit Rocky from its tray menu"));
   assert.ok(source.said[0].includes(VERSION));

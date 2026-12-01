@@ -4,6 +4,7 @@ import { resolveRockyPaths } from "../core/state-paths.js";
 import {
   binariesCurrent,
   binaryFileName,
+  managedDeskPath,
   resolvePlatformPackage,
   syncBinaries,
   type PlatformPackage,
@@ -84,6 +85,23 @@ export interface DeskOpenDeps {
 }
 
 /**
+ * Ask the desk that is running now to quit. A previously managed desk speaks
+ * the installed binaries' protocol, so it goes first; the package copy is only
+ * a fallback because a mismatched protocol cannot answer the quit in time.
+ */
+function quitRunningDesk(
+  deps: DeskOpenDeps,
+  managedDesk: string | undefined,
+  packagedDesk: string,
+): number {
+  if (managedDesk !== undefined) {
+    const code = deps.runQuit(managedDesk);
+    if (code === 0) return 0;
+  }
+  return deps.runQuit(packagedDesk);
+}
+
+/**
  * Copy the desk binaries in when the home is behind and open the desk. Every
  * non-open answer lets the caller fall back to the browser view; only
  * "opened" means a window is (or just became) the screen's owner.
@@ -96,7 +114,11 @@ export async function openDesk(deps: DeskOpenDeps): Promise<"opened" | "unavaila
   const bin = binDir(deps.rockyHome);
   let swapped = false;
   if (!binariesCurrent(deps.rockyHome, pkg.version, deps.platform)) {
-    const quitCode = deps.runQuit(pkg.binaries["rocky-desk"]);
+    const quitCode = quitRunningDesk(
+      deps,
+      managedDeskPath(deps.rockyHome, deps.platform),
+      pkg.binaries["rocky-desk"],
+    );
     const result = deps.sync(deps.rockyHome, pkg, deps.platform);
     if (result.state === "error") {
       deps.say(`rocky: cannot install the desktop app into ${bin}: ${result.detail}`);
