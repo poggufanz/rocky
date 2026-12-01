@@ -389,7 +389,8 @@ fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
     assert_eq!(note.file_rel, "src/a.ts");
     assert_eq!(note.edit_ms, post_ms);
     assert!(note.emitted_ms >= post_ms, "{note:?}");
-    assert_eq!(note.text, "src/a.ts: 2 lines after edit");
+    assert_eq!(note.line_no, 2);
+    assert_eq!(note.line, "two");
     assert_eq!(
         note.note_id,
         format!("{}:src/a.ts:{post_ms}", note.card_id),

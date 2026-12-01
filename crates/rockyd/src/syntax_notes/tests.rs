@@ -284,15 +284,12 @@ fn emits_one_note_per_captured_version() {
         assert_eq!(note.edit_ms, POST_MS);
         assert_eq!(note.emitted_ms, DRAIN_MS, "stamped once at drain");
     }
-    let mut texts: Vec<&str> = got.iter().map(|note| note.text.as_str()).collect();
-    texts.sort();
-    assert_eq!(
-        texts,
-        vec![
-            "src/a.ts: 2 lines after edit",
-            "src/a.ts: 3 lines after edit"
-        ]
-    );
+    let mut lines: Vec<(u32, &str)> = got
+        .iter()
+        .map(|note| (note.line_no, note.line.as_str()))
+        .collect();
+    lines.sort();
+    assert_eq!(lines, vec![(2, "two"), (3, "three")]);
 }
 
 #[test]

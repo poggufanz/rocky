@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::pipe::AgentKey;
+use crate::pipe::{AgentKey, DiffSyntaxNote};
 
 /// One syntax note the daemon sends for a place in a card's file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,7 +17,12 @@ pub struct SyntaxNote {
     pub edit_ms: u64,
     /// When the daemon emitted the note, in Unix milliseconds.
     pub emitted_ms: u64,
-    pub text: String,
+    /// 1-based line number in the after-file.
+    pub line_no: u32,
+    /// The added line, trimmed and at most 200 characters.
+    pub line: String,
+    /// Concept notes on `line`, spans relative to the trimmed line.
+    pub notes: Vec<DiffSyntaxNote>,
 }
 
 /// What the desk did with one syntax note.
@@ -30,7 +35,7 @@ pub enum NoteEvent {
 
 #[cfg(test)]
 mod tests {
-    use crate::pipe::{AgentKey, ClientMsg, ServerMsg, decode, encode};
+    use crate::pipe::{AgentKey, ClientMsg, DiffSyntaxNote, ServerMsg, decode, encode};
     use crate::syntax::{NoteEvent, SyntaxNote};
 
     fn key() -> AgentKey {
@@ -48,8 +53,36 @@ mod tests {
             file_rel: "src/main.rs".into(),
             edit_ms: 1_700_000_000_000,
             emitted_ms: 1_700_000_000_120,
-            text: "missing semicolon".into(),
+            line_no: 3,
+            line: "matcher?: unknown;".into(),
+            notes: vec![DiffSyntaxNote {
+                concept: 0,
+                span: [7, 8],
+                symbol: None,
+            }],
         }
+    }
+
+    #[test]
+    fn syntax_note_round_trips_with_concepts() {
+        let note = note();
+        let json = serde_json::to_string(&note).unwrap();
+        assert!(json.contains(r#""line_no":3"#), "{json}");
+        assert!(json.contains(r#""line":"matcher?: unknown;""#), "{json}");
+        assert!(
+            json.contains(r#""notes":[{"concept":0,"span":[7,8]}]"#),
+            "{json}"
+        );
+        assert!(!json.contains(r#""text""#), "{json}");
+        let back: SyntaxNote = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, note);
+    }
+
+    #[test]
+    fn settings_default_live_notes_on() {
+        let settings: crate::settings::Settings =
+            serde_json::from_str(r#"{"history":false}"#).unwrap();
+        assert!(settings.syntax_notes_live);
     }
 
     #[test]

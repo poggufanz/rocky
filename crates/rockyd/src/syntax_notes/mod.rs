@@ -736,6 +736,17 @@ fn run_job(
         let Some(text) = object_text(store, &version, results) else {
             continue;
         };
+        // Interim live payload: the after-file's last line stands in for the added line until
+        // the diff-driven selection lands.
+        let line_no = text.lines().count().max(1) as u32;
+        let line: String = text
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
         pending.push(PendingNote {
             file: target.clone(),
             ts: version.ts,
@@ -747,11 +758,9 @@ fn run_job(
                 edit_ms: job.post_ms,
                 // Stamped by `service` when the daemon actually drains it.
                 emitted_ms: 0,
-                text: format!(
-                    "{}: {} lines after edit",
-                    version.file_rel,
-                    text.lines().count()
-                ),
+                line_no,
+                line,
+                notes: Vec::new(),
             },
         });
     }

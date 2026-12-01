@@ -26,7 +26,7 @@ pub(crate) fn panel_on_screen(panel: Bounds<Pixels>, mask: Bounds<Pixels>) -> bo
     !panel.intersect(&mask).is_empty()
 }
 
-/// One note on its live row: the probe label, the file, the note text, and Close.
+/// One note on its live row: the probe label, the file, the code line, and Close.
 pub(crate) fn live_syntax_note<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
@@ -79,9 +79,12 @@ pub(crate) fn live_syntax_note<T: 'static>(
         )
         .child(
             div()
+                .min_w_0()
+                .truncate()
+                .font_family(mono_font())
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_secondary))
-                .child(note.text.clone()),
+                .child(note.line.clone()),
         );
 
     div()

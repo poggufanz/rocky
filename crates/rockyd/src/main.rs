@@ -3160,7 +3160,8 @@ mod tests {
         );
         assert_eq!(note.file_rel, "src/a.ts");
         assert_eq!(note.emitted_ms, drain, "the broadcast time is the stamp");
-        assert_eq!(note.text, "src/a.ts: 2 lines after edit");
+        assert_eq!(note.line_no, 2);
+        assert_eq!(note.line, "two");
 
         let ack = ClientMsg::SyntaxNoteAck {
             note_id: note.note_id.clone(),

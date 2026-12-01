@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_VERSION: u32 = 1;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
@@ -28,6 +32,8 @@ pub struct Settings {
     pub autostart_asked: bool,
     pub translate_quotes: bool,
     pub syntax_notes_in_diff: bool,
+    #[serde(default = "default_true")]
+    pub syntax_notes_live: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +51,7 @@ impl Default for Settings {
             autostart_asked: false,
             translate_quotes: false,
             syntax_notes_in_diff: true,
+            syntax_notes_live: true,
         }
     }
 }
@@ -57,7 +64,7 @@ mod tests {
     fn default_settings_wire_matches_spec() {
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"v":1,"subagent_tree":true,"history":true,"tool_text":true,"cards":true,"notify_needs_you":true,"notify_failed":true,"notify_done":true,"lang":"auto","autostart_asked":false,"translate_quotes":false,"syntax_notes_in_diff":true}"#
+            r#"{"v":1,"subagent_tree":true,"history":true,"tool_text":true,"cards":true,"notify_needs_you":true,"notify_failed":true,"notify_done":true,"lang":"auto","autostart_asked":false,"translate_quotes":false,"syntax_notes_in_diff":true,"syntax_notes_live":true}"#
         );
     }
 

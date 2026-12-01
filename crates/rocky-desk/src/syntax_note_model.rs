@@ -342,7 +342,9 @@ mod tests {
             file_rel: "src/main.rs".to_string(),
             edit_ms: emitted_ms.saturating_sub(10),
             emitted_ms,
-            text: "src/main.rs: 12 lines after edit".to_string(),
+            line_no: 12,
+            line: "let value = 1;".to_string(),
+            notes: Vec::new(),
         }
     }
 
