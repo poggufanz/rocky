@@ -377,6 +377,10 @@ pub enum ClientMsg {
         event: NoteEvent,
         at_ms: u64,
         live: bool,
+        /// Concepts the desk actually drew, when it could explain only part of the note.
+        /// Omitted by a desk that reports the whole note.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concepts: Option<Vec<u8>>,
     },
 }
 

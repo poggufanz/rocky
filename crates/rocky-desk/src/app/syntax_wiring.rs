@@ -106,6 +106,8 @@ impl DeskView {
     /// Replaces the installed dictionary from a snapshot or an incremental message.
     pub(super) fn on_glossary_msg(&mut self, msg: &ServerMsg) {
         apply_glossary_msg(&mut self.syntax_glossary, self.block_diff.as_mut(), msg);
+        self.syntax_notes
+            .prune_glossary(&self.syntax_glossary, now_ms());
     }
 
     /// Routes the messages the note channel reads: notes to admit, cards that finish a turn.
@@ -122,8 +124,13 @@ impl DeskView {
             }
             ServerMsg::SyntaxNote { note } => {
                 let live = self.live_activity_keys(now, surface.width);
-                self.syntax_notes
-                    .on_note(note.clone(), &live, surface.visible, now);
+                self.syntax_notes.on_note(
+                    note.clone(),
+                    &live,
+                    surface.visible,
+                    &self.syntax_glossary,
+                    now,
+                );
             }
             _ => {}
         }
@@ -284,15 +291,26 @@ mod tests {
             emitted_ms,
             line_no: 12,
             line: "let value = 1;".to_string(),
-            notes: Vec::new(),
+            notes: vec![rocky_proto::pipe::DiffSyntaxNote {
+                concept: 20,
+                span: [4, 9],
+                symbol: None,
+            }],
         }
+    }
+
+    fn served_model(concept: u8) -> SyntaxGlossaryModel {
+        let mut model = SyntaxGlossaryModel::new();
+        model.replace(served_glossary(Some(concept)));
+        model
     }
 
     #[test]
     fn a_finish_ends_the_turn_and_a_new_turn_in_the_same_batch_keeps_only_its_note() {
         let mut model = SyntaxNoteModel::new();
         let live = BTreeSet::from([key()]);
-        assert!(model.on_note(note("n1", "c1", 1_000), &live, true, 1_000));
+        let glossary = served_model(20);
+        assert!(model.on_note(note("n1", "c1", 1_000), &live, true, &glossary, 1_000));
         let slot = model.frames();
         let scheduled = slot.revision();
 
@@ -311,10 +329,10 @@ mod tests {
             1_020
         ));
         assert!(
-            !model.on_note(note("n1", "c1", 1_000), &live, true, 1_025),
+            !model.on_note(note("n1", "c1", 1_000), &live, true, &glossary, 1_025),
             "the previous turn's note stays gone"
         );
-        assert!(model.on_note(note("n2", "c2", 1_030), &live, true, 1_035));
+        assert!(model.on_note(note("n2", "c2", 1_030), &live, true, &glossary, 1_035));
         assert_eq!(
             model.visible_for(&key()).map(|note| note.note_id.as_str()),
             Some("n2")

@@ -18,18 +18,20 @@ pub enum SettingId {
     ToolText,
     Cards,
     SyntaxNotesInDiff,
+    SyntaxNotesLive,
     NotifyNeedsYou,
     NotifyFailed,
     NotifyDone,
 }
 
 impl SettingId {
-    pub const ALL: [SettingId; 8] = [
+    pub const ALL: [SettingId; 9] = [
         SettingId::SubagentTree,
         SettingId::History,
         SettingId::ToolText,
         SettingId::Cards,
         SettingId::SyntaxNotesInDiff,
+        SettingId::SyntaxNotesLive,
         SettingId::NotifyNeedsYou,
         SettingId::NotifyFailed,
         SettingId::NotifyDone,
@@ -43,6 +45,7 @@ impl SettingId {
             SettingId::ToolText => "tool_text",
             SettingId::Cards => "cards",
             SettingId::SyntaxNotesInDiff => "syntax_notes_in_diff",
+            SettingId::SyntaxNotesLive => "syntax_notes_live",
             SettingId::NotifyNeedsYou => "notify_needs_you",
             SettingId::NotifyFailed => "notify_failed",
             SettingId::NotifyDone => "notify_done",
@@ -57,6 +60,7 @@ impl SettingId {
             SettingId::ToolText => s.tool_text,
             SettingId::Cards => s.cards,
             SettingId::SyntaxNotesInDiff => s.syntax_notes_in_diff,
+            SettingId::SyntaxNotesLive => s.syntax_notes_live,
             SettingId::NotifyNeedsYou => s.notify_needs_you,
             SettingId::NotifyFailed => s.notify_failed,
             SettingId::NotifyDone => s.notify_done,
@@ -71,6 +75,7 @@ impl SettingId {
             SettingId::ToolText => Msg::SettingToolText,
             SettingId::Cards => Msg::Cards(CardMsg::SettingCards),
             SettingId::SyntaxNotesInDiff => Msg::Setup(SetupMsg::SettingsSyntaxNotesInDiff),
+            SettingId::SyntaxNotesLive => Msg::Setup(SetupMsg::SettingsSyntaxNotesLive),
             SettingId::NotifyNeedsYou => Msg::SettingNotifyNeedsYou,
             SettingId::NotifyFailed => Msg::SettingNotifyFailed,
             SettingId::NotifyDone => Msg::SettingNotifyDone,
@@ -313,6 +318,31 @@ mod tests {
             }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn live_syntax_notes_setting_uses_persisted_key_and_both_labels() {
+    use crate::i18n::{UiLang, tr};
+
+    let setting = SettingId::SyntaxNotesLive;
+    assert!(setting.get(&Settings::default()));
+    assert_eq!(
+        tr(UiLang::En, &setting.label()),
+        "Syntax notes while agents edit"
+    );
+    assert_eq!(
+        tr(UiLang::Id, &setting.label()),
+        "Catatan syntax saat agent mengedit"
+    );
+    assert_eq!(
+        set_bool(2, setting, false),
+        ClientMsg::Set {
+            id: 2,
+            name: "syntax_notes_live".into(),
+            value: serde_json::json!(false),
+        }
+    );
 }
 
 #[cfg(test)]

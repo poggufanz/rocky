@@ -409,6 +409,7 @@ fn rendered_concept_skipped_same_utc_day_and_returns_next_day() {
             event: NoteEvent::Rendered,
             at_ms: boundary - 1_200,
             live: true,
+            concepts: None,
         },
         boundary - 1_200,
     );
@@ -446,6 +447,68 @@ fn rendered_concept_skipped_same_utc_day_and_returns_next_day() {
         vec![format!("{card}:src/a.ts:{}", boundary + 100)]
     );
     assert_eq!(concepts(&third[0]), vec![0, 1]);
+}
+
+#[test]
+fn rendered_ack_charges_only_the_concepts_the_desk_drew() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 1_000_200, CONCEPT_FILE);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, 1_000_050, 1_000_500)],
+        fx.coverage(),
+        1_000_501,
+    );
+    let first = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 1_000_700);
+    assert_eq!(concepts(&first[0]), vec![0, 1]);
+
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: first[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: 1_001_200,
+            live: true,
+            concepts: Some(vec![0]),
+        },
+        1_001_201,
+    );
+    let today = 1_001_201 / DAY_MS;
+    assert_eq!(
+        notes.days.get(&0),
+        Some(&today),
+        "the concept the panel drew is charged"
+    );
+    assert!(
+        !notes.days.contains_key(&1),
+        "a concept the panel could not explain is not charged"
+    );
+    notes.drain_log();
+
+    // The next edit may still explain the concept the desk never drew.
+    fx.version("src/a.ts", 1_100_200, CONCEPT_FILE_GROWN);
+    notes.on_edit(fx.edit(1_100_000, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, 1_100_050, 1_100_500)],
+        fx.coverage(),
+        1_100_501,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 1_100_700);
+    assert_eq!(second[0].line, "extra?: unknown;");
+    assert_eq!(concepts(&second[0]), vec![1]);
+
+    // An older desk omits the field: the whole emitted note is charged, as before.
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: second[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: 1_100_900,
+            live: true,
+            concepts: None,
+        },
+        1_100_901,
+    );
+    assert!(notes.days.contains_key(&1));
 }
 
 #[test]
@@ -1248,6 +1311,7 @@ fn ack_logs_latency_line() {
             event: NoteEvent::Rendered,
             at_ms: 1_001_200,
             live: true,
+            concepts: None,
         },
         1_001_201,
     );
@@ -1264,6 +1328,7 @@ fn ack_logs_latency_line() {
             event: NoteEvent::Closed,
             at_ms: 1_002_000,
             live: true,
+            concepts: None,
         },
         1_002_001,
     );
@@ -1304,6 +1369,7 @@ fn emit_stamp_includes_capture_to_drain_gap() {
             event: NoteEvent::Rendered,
             at_ms: 1_001_700,
             live: true,
+            concepts: None,
         },
         1_001_701,
     );
@@ -1327,6 +1393,7 @@ fn unknown_ack_logs_nothing() {
             event: NoteEvent::Rendered,
             at_ms: 10,
             live: false,
+            concepts: None,
         },
         11,
     );
@@ -1446,6 +1513,7 @@ fn log_lines_stay_on_one_line_for_control_characters() {
             event: NoteEvent::Rendered,
             at_ms: POST_MS + 400,
             live: true,
+            concepts: None,
         },
         POST_MS + 401,
     );

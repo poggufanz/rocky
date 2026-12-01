@@ -1,8 +1,10 @@
 //! The live syntax-note panel drawn inside one activity row.
 //!
-//! The panel draws the note a daemon probe emitted for the row's running turn. It never takes
-//! focus, never opens a window, and never scrolls. Its frame callback reports where the panel
-//! was actually painted, so the model only acks a note the window really showed.
+//! The panel draws the note a daemon emitted for the row's running turn: the code line and one
+//! row per concept the served dictionary explains. Clicking a concept reveals its best
+//! practice. It never takes focus, never opens a window, and never scrolls. Its frame callback
+//! reports where the panel was actually painted, so the model only acks a note the window
+//! really showed.
 
 use gpui::prelude::*;
 use gpui::{
@@ -13,7 +15,8 @@ use rocky_proto::syntax::SyntaxNote;
 
 use crate::cards_nav::CardAction;
 use crate::i18n::{CardMsg, UiLang, card_text};
-use crate::syntax_note_model::FrameSlot;
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
+use crate::syntax_note_model::{FrameSlot, note_pack};
 use crate::ui::cards_view::OnCardAction;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::mono_font;
@@ -26,19 +29,45 @@ pub(crate) fn panel_on_screen(panel: Bounds<Pixels>, mask: Bounds<Pixels>) -> bo
     !panel.intersect(&mask).is_empty()
 }
 
-/// One note on its live row: the probe label, the file, the code line, and Close.
+/// One note on its live row: the pack label, the file and line, the code line, the concepts,
+/// and Close.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn live_syntax_note<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     note: &SyntaxNote,
+    concepts: &[u8],
+    open: Option<u8>,
+    glossary: &SyntaxGlossaryModel,
     frames: FrameSlot,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> AnyElement {
+    // The model drops a note whose dictionary text is gone; this guard keeps a paint between
+    // that message and the next redraw from inventing a label without a pack.
+    let Some(pack) = note_pack(concepts, glossary) else {
+        return div().into_any_element();
+    };
     let note_id = note.note_id.clone();
     let seen_id = note_id.clone();
     let seen_key = note.key.clone();
     let revision = frames.revision();
+    let mut concept_rows = div().flex().flex_col().gap_1();
+    for concept in concepts {
+        let Some((title, summary, best_practice)) = glossary.text(*concept, lang) else {
+            continue;
+        };
+        concept_rows = concept_rows.child(concept_row(
+            theme,
+            *concept,
+            title,
+            summary,
+            best_practice,
+            open == Some(*concept),
+            cx,
+            on_action,
+        ));
+    }
     let panel = div()
         .id(SharedString::from(format!("syntax-note:{note_id}")))
         .flex()
@@ -62,7 +91,12 @@ pub(crate) fn live_syntax_note<T: 'static>(
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.text_secondary))
-                        .child(card_text(lang, &CardMsg::SyntaxNoteLive)),
+                        .child(card_text(
+                            lang,
+                            &CardMsg::SyntaxNoteLive {
+                                pack: pack.to_string(),
+                            },
+                        )),
                 )
                 .child(close_button(theme, lang, note_id, cx, on_action)),
         )
@@ -74,7 +108,7 @@ pub(crate) fn live_syntax_note<T: 'static>(
                     .font_family(mono_font())
                     .text_size(px(11.5))
                     .text_color(rgb(theme.text_primary))
-                    .child(note.file_rel.clone()),
+                    .child(format!("{}:{}", note.file_rel, note.line_no)),
             ),
         )
         .child(
@@ -85,7 +119,8 @@ pub(crate) fn live_syntax_note<T: 'static>(
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_secondary))
                 .child(note.line.clone()),
-        );
+        )
+        .child(concept_rows);
 
     div()
         .on_children_prepainted(move |children, window, _cx| {
@@ -112,6 +147,69 @@ pub(crate) fn live_syntax_note<T: 'static>(
         })
         .child(panel)
         .into_any_element()
+}
+
+/// One concept: its title and summary, plus the best practice once the row is open.
+#[allow(clippy::too_many_arguments)]
+fn concept_row<T: 'static>(
+    theme: &ThemePalette,
+    concept: u8,
+    title: &str,
+    summary: &str,
+    best_practice: &str,
+    expanded: bool,
+    cx: &mut Context<T>,
+    on_action: OnCardAction<T>,
+) -> Stateful<Div> {
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text_primary))
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(summary.to_string()),
+        );
+    if expanded {
+        body = body.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_primary))
+                .child(best_practice.to_string()),
+        );
+    }
+    let mut row = div()
+        .id(SharedString::from(format!("syntax-concept:{concept}")))
+        .flex()
+        .flex_col()
+        .px_1()
+        .py_1()
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // The row behind this concept opens the live activity.
+            cx.stop_propagation();
+            on_action(this, CardAction::ToggleSyntaxConcept(concept), window, cx);
+        }))
+        .child(body);
+    if expanded {
+        row = row.bg(rgb(theme.bg_selected));
+    }
+    row
 }
 
 fn close_button<T: 'static>(

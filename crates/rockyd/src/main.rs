@@ -3358,6 +3358,7 @@ mod tests {
             event: NoteEvent::Rendered,
             at_ms: drain + 5,
             live: true,
+            concepts: None,
         };
         assert!(
             route_syntax_note_ack(&Control::SyntaxNoteAck { ack }, &mut syntax, drain + 6),

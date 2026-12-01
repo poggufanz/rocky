@@ -637,6 +637,7 @@ impl SyntaxNotes {
             event,
             at_ms,
             live,
+            concepts,
         } = ack
         else {
             return;
@@ -656,7 +657,16 @@ impl SyntaxNotes {
         let line = match event {
             NoteEvent::Rendered => {
                 let today = now_ms / DAY_MS;
+                // A desk that explains only part of the note reports the concepts it drew;
+                // charge those and nothing else. An older desk omits the field and keeps the
+                // whole-note behavior.
                 for concept in &remembered.concepts {
+                    if concepts
+                        .as_ref()
+                        .is_some_and(|drawn| !drawn.contains(concept))
+                    {
+                        continue;
+                    }
                     self.days.insert(*concept, today);
                 }
                 format!(

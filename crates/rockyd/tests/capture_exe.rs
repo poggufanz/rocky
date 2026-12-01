@@ -435,6 +435,7 @@ fn covered_edit_emits_a_concept_note_and_logs_its_ack() {
         event: NoteEvent::Rendered,
         at_ms: now_ms(),
         live: true,
+        concepts: None,
     });
     let wanted = format!("syntax-note: id={} edit_to_emit_ms=", note.note_id);
     wait_until("the ack line in the daemon log", || {

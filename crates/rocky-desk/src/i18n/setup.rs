@@ -135,6 +135,7 @@ pub enum SetupMsg {
     SettingsLanguage,
     SettingsLanguageNote,
     SettingsSyntaxNotesInDiff,
+    SettingsSyntaxNotesLive,
     SettingsSyntaxPacks,
     SettingsSyntaxPackNone,
     SettingsAutostartNote,
@@ -326,6 +327,7 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::SettingsLanguage,
         SetupMsg::SettingsLanguageNote,
         SetupMsg::SettingsSyntaxNotesInDiff,
+        SetupMsg::SettingsSyntaxNotesLive,
         SetupMsg::SettingsSyntaxPacks,
         SetupMsg::SettingsSyntaxPackNone,
         SetupMsg::SettingsAutostartNote,
@@ -505,6 +507,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::SettingsLanguage => "Language".to_string(),
         SetupMsg::SettingsLanguageNote => "Auto follows your system language.".to_string(),
         SetupMsg::SettingsSyntaxNotesInDiff => "Syntax explanations in diff".to_string(),
+        SetupMsg::SettingsSyntaxNotesLive => "Syntax notes while agents edit".to_string(),
         SetupMsg::SettingsSyntaxPacks => "Syntax dictionaries".to_string(),
         SetupMsg::SettingsSyntaxPackNone => {
             "Install a syntax dictionary: rocky pack add rust".to_string()
@@ -720,6 +723,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::SettingsLanguage => "Bahasa".to_string(),
         SetupMsg::SettingsLanguageNote => "Auto mengikuti bahasa sistem.".to_string(),
         SetupMsg::SettingsSyntaxNotesInDiff => "Penjelasan sintaks pada diff".to_string(),
+        SetupMsg::SettingsSyntaxNotesLive => "Catatan syntax saat agent mengedit".to_string(),
         SetupMsg::SettingsSyntaxPacks => "Kamus sintaks".to_string(),
         SetupMsg::SettingsSyntaxPackNone => {
             "Pasang kamus syntax: rocky pack add rust".to_string()

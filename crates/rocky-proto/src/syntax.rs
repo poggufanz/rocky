@@ -101,11 +101,29 @@ mod tests {
             event: NoteEvent::Rendered,
             at_ms: 1_700_000_000_200,
             live: true,
+            concepts: Some(vec![0]),
         };
         let line = encode(&msg);
         assert!(line.contains(r#""type":"syntax_note_ack""#), "{line}");
         assert!(line.contains(r#""event":"rendered""#), "{line}");
+        assert!(line.contains(r#""concepts":[0]"#), "{line}");
         let back: ClientMsg = decode(&line).unwrap();
         assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn ack_without_concepts_decodes_as_the_legacy_whole_note() {
+        let line = r#"{"v":7,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
+        let back: ClientMsg = decode(line).unwrap();
+        assert_eq!(
+            back,
+            ClientMsg::SyntaxNoteAck {
+                note_id: "n1".into(),
+                event: NoteEvent::Rendered,
+                at_ms: 1,
+                live: true,
+                concepts: None,
+            }
+        );
     }
 }

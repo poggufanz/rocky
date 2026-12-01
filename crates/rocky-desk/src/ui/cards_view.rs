@@ -15,6 +15,7 @@ use crate::clock::relative_time;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::GraceState;
 use crate::search_input::SearchInput;
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
@@ -38,6 +39,8 @@ pub(crate) struct Activity<'a> {
     pub search_focus: &'a FocusHandle,
     /// Live syntax notes: at most one is drawn, inside its live row.
     pub syntax_note: &'a SyntaxNoteModel,
+    /// The installed dictionary the panel explains concepts from.
+    pub syntax_glossary: &'a SyntaxGlossaryModel,
     /// A modal overlay covers the list, so no note may be drawn (or paint a frame).
     pub notes_hidden: bool,
     pub loading: bool,
@@ -403,6 +406,9 @@ fn activity_card<T: 'static>(
             theme,
             lang,
             note,
+            data.syntax_note.known_concepts(),
+            data.syntax_note.open_concept(),
+            data.syntax_glossary,
             data.syntax_note.frames(),
             cx,
             on_action,
