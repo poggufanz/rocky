@@ -138,6 +138,8 @@ function allowedPackPath(path) {
     || path.startsWith("dist/listening/")
     || path.startsWith("dist/translate/")
     || path.startsWith("dist/desk/")
+    || path === "packs/packs.lock.json"
+    || /^packs\/(?:rust|typescript)\/\d+\.\d+\.\d+\/(?:manifest|concepts)\.json$/.test(path)
     || path.startsWith("assets/gui/")
     || path === "assets/teach-agent.md"
     || path === "assets/teach-agent.en.md";
@@ -168,6 +170,7 @@ function assertPackResult(packed) {
     "dist/index.js",
     "dist/agent/schema.js",
     "dist/harnesses/index.js",
+    "packs/packs.lock.json",
   ]) {
     assert.ok(paths.includes(required), `missing packed path: ${required}`);
   }
