@@ -342,14 +342,8 @@ fn main() {
             if route_syntax_note_ack(&ctrl, &mut syntax, now_ms()) {
                 continue;
             }
-            apply_note_setting(&ctrl, &mut syntax);
             let owned_roots = captures.owned_roots();
-            if let LoopAction::Stop {
-                id,
-                reply,
-                flushed,
-                quit,
-            } = handle_control(
+            let action = handle_control(
                 ctrl,
                 &shared,
                 &hub,
@@ -360,7 +354,18 @@ fn main() {
                 &mut queries,
                 &mut guards,
                 &mut translator,
-            ) {
+            );
+            if matches!(action, LoopAction::DisableSyntaxNotes) {
+                // An off/on pair can arrive before the next service pass.
+                syntax.live_off();
+            }
+            if let LoopAction::Stop {
+                id,
+                reply,
+                flushed,
+                quit,
+            } = action
+            {
                 // Wait for the client thread to flush the ack before
                 // exiting: without this, `process::exit` can race the
                 // writer thread and the client never sees the ack. Only
@@ -766,20 +771,6 @@ fn route_syntax_note_ack(ctrl: &Control, notes: &mut SyntaxNotes, now_ms: u64) -
     true
 }
 
-/// Applies a live-setting disable to the worker the moment its control arrives.
-///
-/// The loop reads controls in one pass, so the setting can be off and on again before the next
-/// broadcast pass looks at it. Invalidating here, rather than waiting for `service` to see the
-/// setting off, keeps a same-pass toggle from reviving a result computed under the old setting.
-fn apply_note_setting(ctrl: &Control, notes: &mut SyntaxNotes) {
-    if let Control::Set { name, value, .. } = ctrl
-        && name == "syntax_notes_live"
-        && value.as_bool() == Some(false)
-    {
-        notes.live_off();
-    }
-}
-
 fn service_cards(
     cards: &mut Engine,
     owned_roots: &std::collections::BTreeSet<String>,
@@ -1141,6 +1132,7 @@ fn handle_set(
 
 enum LoopAction {
     Continue,
+    DisableSyntaxNotes,
     Stop {
         id: u64,
         reply: SyncSender<ServerMsg>,
@@ -1186,8 +1178,15 @@ fn handle_control(
                 (s.settings.cards, s.cards_removed)
             };
             cards.set_enabled(cards_on && !removed);
+            let disable_syntax_notes = name == "syntax_notes_live"
+                && value.as_bool() == Some(false)
+                && matches!(msg, ServerMsg::Ack { ok: true, .. });
             let _ = reply.send(msg);
-            LoopAction::Continue
+            if disable_syntax_notes {
+                LoopAction::DisableSyntaxNotes
+            } else {
+                LoopAction::Continue
+            }
         }
         Control::Timeline { id, key, reply } => {
             let entries = shared.lock().unwrap().state.timeline(&key);
@@ -3034,17 +3033,6 @@ mod tests {
         }
     }
 
-    /// One `set` control for the live syntax-note setting, as the desk sends it.
-    fn live_control(value: bool) -> Control {
-        let (reply, _rx) = mpsc::sync_channel(1);
-        Control::Set {
-            id: 1,
-            name: "syntax_notes_live".into(),
-            value: serde_json::json!(value),
-            reply,
-        }
-    }
-
     /// Installs the bundled pinned TypeScript pack into `home` and loads it.
     fn install_typescript_pack(home: &Path) -> InstalledPacks {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/typescript/1.0.0");
@@ -3546,6 +3534,28 @@ mod tests {
             note_receipt(&self.root, post_ms)
         }
 
+        fn set_live(&mut self, value: bool) -> (LoopAction, ServerMsg) {
+            let (reply, rx) = mpsc::sync_channel(1);
+            let action = handle_control(
+                Control::Set {
+                    id: 1,
+                    name: "syntax_notes_live".into(),
+                    value: Value::Bool(value),
+                    reply,
+                },
+                &self.shared,
+                &self.hub,
+                &self.log,
+                &self.home,
+                &self.owned,
+                &mut self.engine,
+                &mut CardQueryLoop::new(self.home.clone(), 1),
+                &mut GuardLoop::new(self.home.clone(), &self.log, now_ms()),
+                &mut Translator::new(self.home.clone()),
+            );
+            (action, rx.try_recv().unwrap())
+        }
+
         fn service(
             &mut self,
             results: &[CaptureResult],
@@ -3652,11 +3662,21 @@ mod tests {
         notes.syntax.on_capture(&[receipt], covered, post_ms + 41);
         wait_note_pending(&mut notes, 1);
 
-        // The desk disables and re-enables live notes before the next service pass, so that
-        // pass only sees the setting on. The note computed under the old setting must not
-        // surface under the new one.
-        apply_note_setting(&live_control(false), &mut notes.syntax);
-        apply_note_setting(&live_control(true), &mut notes.syntax);
+        let settings = settings_path(&notes.home);
+        std::fs::create_dir(&settings).unwrap();
+        let (action, reply) = notes.set_live(false);
+        assert!(matches!(reply, ServerMsg::Ack { ok: false, .. }));
+        assert!(matches!(action, LoopAction::Continue));
+        std::fs::remove_dir(&settings).unwrap();
+
+        // Apply both successful controls before the next service pass.
+        let (action, reply) = notes.set_live(false);
+        assert!(matches!(reply, ServerMsg::Ack { ok: true, .. }));
+        assert!(matches!(action, LoopAction::DisableSyntaxNotes));
+        notes.syntax.live_off();
+        let (action, reply) = notes.set_live(true);
+        assert!(matches!(reply, ServerMsg::Ack { ok: true, .. }));
+        assert!(matches!(action, LoopAction::Continue));
         let owned = notes.owned.clone();
         notes.service(&[], &owned, post_ms + 300);
 
