@@ -1224,6 +1224,7 @@ fn syntax_review_reconnect_snapshot_requests_current_page_only_for_same_preferen
             },
             repo_pending: Vec::new(),
             translate: Default::default(),
+            syntax: Default::default(),
         };
         route_card_msg(
             &snapshot,

@@ -43,6 +43,7 @@ fn snapshot(agents: Vec<AgentStatus>) -> ServerMsg {
         settings: Settings::default(),
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
+        syntax: Default::default(),
     }
 }
 
@@ -674,6 +675,7 @@ fn view_model_keeps_translate_status() {
         settings: Settings::default(),
         repo_pending: Vec::new(),
         translate: s.clone(),
+        syntax: Default::default(),
     });
     assert_eq!(m.translate_status(), &s);
 

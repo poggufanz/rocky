@@ -17,6 +17,7 @@ use rocky_proto::pipe::{
 use similar::{ChangeTag, TextDiff};
 
 use crate::cards::store::{ObjectRead, read_object};
+use crate::syntax_pack::PackCoverage;
 
 mod syntax;
 
@@ -535,14 +536,21 @@ pub fn build_block_diff(
     page: u32,
     home: &Path,
     syntax_notes: bool,
+    coverage: PackCoverage,
 ) -> ServerMsg {
     let store_dir = card_store_dir(card, home);
-    build_block_diff_with(id, card, seq, page, syntax_notes, |sha| {
-        match store_dir.as_deref() {
+    build_block_diff_with(
+        id,
+        card,
+        seq,
+        page,
+        syntax_notes,
+        coverage,
+        |sha| match store_dir.as_deref() {
             Some(dir) => read_object(dir, sha),
             None => ObjectRead::Missing,
-        }
-    })
+        },
+    )
 }
 
 /// Testable core of [`build_block_diff`] taking an explicit object reader.
@@ -552,6 +560,7 @@ pub fn build_block_diff_with<F>(
     seq: u32,
     page: u32,
     syntax_notes: bool,
+    coverage: PackCoverage,
     mut read_obj: F,
 ) -> ServerMsg
 where
@@ -584,7 +593,8 @@ where
     let diff = TextDiff::from_lines(&before_norm, &after_norm);
 
     let mut annotated = if syntax_notes {
-        syntax::annotated_rows(&block.path, &before_norm, &after_norm, &diff)
+        let covered = |lang| coverage.covers(lang);
+        syntax::annotated_rows(&block.path, &before_norm, &after_norm, &diff, &covered)
     } else {
         HashMap::new()
     };
@@ -979,7 +989,7 @@ mod tests {
             )],
         );
         let page = |index| {
-            build_block_diff_with(1, &card, 1, index, true, |sha| {
+            build_block_diff_with(1, &card, 1, index, true, PackCoverage::all(), |sha| {
                 ObjectRead::Text(if sha == "old" { before } else { after }.into())
             })
         };
@@ -1033,7 +1043,7 @@ mod tests {
         std::fs::create_dir_all(&objects).unwrap();
         std::fs::write(objects.join(old), before).unwrap();
         std::fs::write(objects.join(new), after).unwrap();
-        let page = build_block_diff(1, &card, 1, 0, home.path(), true);
+        let page = build_block_diff(1, &card, 1, 0, home.path(), true, PackCoverage::all());
         let ServerMsg::BlockDiff {
             lines,
             missing: false,
@@ -1649,7 +1659,7 @@ mod tests {
             let mut block = test_block(1, "hooks.ts", None, Some("old"), Some("new"), true);
             block.via = via;
             let card = test_card("syntax", vec![block]);
-            let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+            let msg = build_block_diff_with(1, &card, 1, 0, true, PackCoverage::all(), |sha| {
                 ObjectRead::Text(if sha == "old" {
                     before.clone()
                 } else {
@@ -1706,7 +1716,7 @@ mod tests {
                 true,
             )],
         );
-        let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+        let msg = build_block_diff_with(1, &card, 1, 0, true, PackCoverage::all(), |sha| {
             ObjectRead::Text(if sha == "old" { before } else { after }.into())
         });
         let ServerMsg::BlockDiff { lines, .. } = msg else {
@@ -1750,7 +1760,7 @@ mod tests {
                 true,
             )],
         );
-        let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+        let msg = build_block_diff_with(1, &card, 1, 0, true, PackCoverage::all(), |sha| {
             ObjectRead::Text(if sha == "old" { before } else { &after }.into())
         });
         let ServerMsg::BlockDiff { lines, .. } = msg else {
@@ -1792,7 +1802,7 @@ mod tests {
             )],
         );
         let page = |index, enabled| {
-            build_block_diff_with(1, &card, 1, index, enabled, |sha| {
+            build_block_diff_with(1, &card, 1, index, enabled, PackCoverage::all(), |sha| {
                 ObjectRead::Text(if sha == "old" {
                     context.clone()
                 } else {
@@ -2196,7 +2206,7 @@ mod tests {
             _ => ObjectRead::Missing,
         };
 
-        let first = build_block_diff_with(31, &card, 1, 0, true, read);
+        let first = build_block_diff_with(31, &card, 1, 0, true, PackCoverage::all(), read);
         let ServerMsg::BlockDiff {
             lines,
             page,
@@ -2214,7 +2224,7 @@ mod tests {
 
         let mut total_lines = 0usize;
         for p in 0..*pages {
-            let reply = build_block_diff_with(31, &card, 1, p, true, read);
+            let reply = build_block_diff_with(31, &card, 1, p, true, PackCoverage::all(), read);
             assert!(encode(&reply).len() <= LINE_CAP);
             let ServerMsg::BlockDiff {
                 lines,
@@ -2257,10 +2267,18 @@ mod tests {
             ],
         );
 
-        let reply_missing_obj = build_block_diff_with(41, &card, 1, 0, true, |sha| match sha {
-            "sha-after" => ObjectRead::Text("hello\n".to_string()),
-            _ => ObjectRead::Missing,
-        });
+        let reply_missing_obj = build_block_diff_with(
+            41,
+            &card,
+            1,
+            0,
+            true,
+            PackCoverage::all(),
+            |sha| match sha {
+                "sha-after" => ObjectRead::Text("hello\n".to_string()),
+                _ => ObjectRead::Missing,
+            },
+        );
         assert_eq!(
             reply_missing_obj,
             ServerMsg::BlockDiff {
@@ -2272,9 +2290,10 @@ mod tests {
             }
         );
 
-        let reply_unrecorded = build_block_diff_with(42, &card, 2, 0, true, |_| {
-            ObjectRead::Text("should not matter".to_string())
-        });
+        let reply_unrecorded =
+            build_block_diff_with(42, &card, 2, 0, true, PackCoverage::all(), |_| {
+                ObjectRead::Text("should not matter".to_string())
+            });
         assert_eq!(
             reply_unrecorded,
             ServerMsg::BlockDiff {
@@ -2287,7 +2306,9 @@ mod tests {
         );
 
         let reply_unknown_seq =
-            build_block_diff_with(43, &card, 99, 0, true, |_| ObjectRead::Missing);
+            build_block_diff_with(43, &card, 99, 0, true, PackCoverage::all(), |_| {
+                ObjectRead::Missing
+            });
         assert_eq!(
             reply_unknown_seq,
             ServerMsg::BlockDiff {
@@ -2341,7 +2362,7 @@ mod tests {
             _ => ObjectRead::Missing,
         };
 
-        let first = build_block_diff_with(51, &card, 1, 0, true, read);
+        let first = build_block_diff_with(51, &card, 1, 0, true, PackCoverage::all(), read);
         let ServerMsg::BlockDiff { pages, missing, .. } = first else {
             panic!("expected BlockDiff");
         };
@@ -2350,7 +2371,7 @@ mod tests {
 
         let mut reassembled = String::new();
         for p in 0..pages {
-            let reply = build_block_diff_with(51, &card, 1, p, true, read);
+            let reply = build_block_diff_with(51, &card, 1, p, true, PackCoverage::all(), read);
             let wire = encode(&reply);
             assert!(
                 wire.len() <= LINE_CAP,

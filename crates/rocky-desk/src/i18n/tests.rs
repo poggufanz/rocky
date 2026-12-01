@@ -668,9 +668,8 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::OutsideFiles { .. }
         | CardMsg::ViewFullDiff
         | CardMsg::DiffNotStored
-        | CardMsg::SyntaxNoteOffline
+        | CardMsg::SyntaxNotePack { .. }
         | CardMsg::SyntaxNoteLive
-        | CardMsg::SyntaxOptional
         | CardMsg::DiffPage { .. }
         | CardMsg::CardNotFound
         | CardMsg::CodeFold { .. }
@@ -720,7 +719,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    69
+    68
 }
 
 #[test]
@@ -1103,6 +1102,21 @@ fn live_syntax_note_label_is_the_probe_copy_and_close_is_translated() {
     );
     assert_eq!(card_text(UiLang::En, &CardMsg::CloseCard), "Close");
     assert_eq!(card_text(UiLang::Id, &CardMsg::CloseCard), "Tutup");
+}
+
+#[test]
+fn expanded_syntax_note_names_the_local_pack() {
+    let note = CardMsg::SyntaxNotePack {
+        pack: "rust@1.0.0".into(),
+    };
+    assert_eq!(
+        card_text(UiLang::En, &note),
+        "Syntax note · local · pack rust@1.0.0"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &note),
+        "Catatan sintaks · lokal · paket rust@1.0.0"
+    );
 }
 
 #[test]

@@ -98,6 +98,7 @@ The first run fails and Rocky remembers it; the second run works, and Rocky know
 | Host setup | `rocky setup` registers supported hosts after consent; `rocky setup --remove` also removes a voice skill left by an older release (refuses while desk consent is approved). |
 | `rocky hook` | Manage the optional Bash, WSL, and PowerShell shell hooks. |
 | `rocky model` | Configure optional loopback Ollama (`status\|use\|off`). |
+| `rocky pack` | Install the bundled Rust or TypeScript syntax dictionary (`add\|list\|remove`); pinned files are verified before an installed pack changes. |
 | `rocky hook gate-event`, `rocky hook agent-event generic` | Advisory PreToolUse hook endpoint and the universal agent notify endpoint. |
 
 Setup stays explicit:
@@ -143,7 +144,7 @@ Change cards record one summary per agent turn or subagent (`file › symbol` bl
 
 ## Privacy and local state
 
-Persistent state lives under `ROCKY_HOME`; the default is `~/.rocky`. The main record is append-only JSONL at `memory.jsonl`. Depending on the features you use, that directory can also hold config, watch logs, a transient agent spool, labels, and guard rules.
+Persistent state lives under `ROCKY_HOME`; the default is `~/.rocky`. The main record is append-only JSONL at `memory.jsonl`. Depending on the features you use, that directory can also hold config, watch logs, a transient agent spool, labels, and guard rules. Installed syntax dictionary packs live in `packs/` under the same directory; they ship inside the npm package, so `rocky pack add` reads only local files.
 
 Memory can contain commands, errors, working directories, prompts, bounded file excerpts, and an agent's stated rationale. Treat it as developer history: read it, back it up, or delete it on your terms.
 

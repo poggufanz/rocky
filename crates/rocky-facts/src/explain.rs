@@ -11,17 +11,14 @@ use crate::syntax::{
     TokenIndex, first_non_comment_named_child, is_comment_kind, node_text, parse_tree,
     single_non_comment_named_child, walk_leaves,
 };
-use crate::{Lang, SyntaxConceptId, syntax_glossary};
+use crate::{Lang, SyntaxConceptId};
 
-/// A glossary entry attached to a half-open UTF-8 byte range in the new line.
+/// A detected concept attached to a half-open UTF-8 byte range in the new line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxNote {
     pub concept: SyntaxConceptId,
     pub token_span: (usize, usize),
     pub symbol: Option<String>,
-    pub title: &'static str,
-    pub summary: &'static str,
-    pub best_practice: &'static str,
 }
 
 /// A diff occurrence whose optional symbol borrows the snapshot.
@@ -70,14 +67,10 @@ impl<'a> Candidate<'a> {
     }
 
     fn note(self) -> SyntaxNote {
-        let entry = syntax_glossary(self.concept);
         SyntaxNote {
             concept: self.concept,
             token_span: self.span,
             symbol: self.symbol.map(String::from),
-            title: entry.title,
-            summary: entry.summary,
-            best_practice: entry.best_practice,
         }
     }
 }
@@ -1907,20 +1900,12 @@ mod tests {
     }
 
     #[test]
-    fn async_generator_note_describes_the_return_value() {
+    fn async_generator_note_detects_the_async_concept_and_its_pack_key() {
         let source = "async function* values() { yield 1; }";
         assert_notes(Javascript, None, source, &[(Async, "async")]);
         let note = &explain_diff_change(Javascript, None, source)[0];
-        assert!(
-            note.summary.contains("async generator object"),
-            "{}",
-            note.summary
-        );
-        assert!(
-            note.summary.contains("returns a promise"),
-            "{}",
-            note.summary
-        );
+        assert_eq!(note.concept, Async);
+        assert_eq!(note.concept.key(), "typescript.async");
     }
 
     #[test]

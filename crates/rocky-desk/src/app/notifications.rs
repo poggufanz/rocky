@@ -227,6 +227,7 @@ mod tests {
             },
             repo_pending,
             translate: rocky_proto::translate::TranslateStatus::default(),
+            syntax: Default::default(),
         }
     }
 

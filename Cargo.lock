@@ -4504,7 +4504,6 @@ dependencies = [
  "interprocess",
  "libc",
  "raw-window-handle",
- "rocky-facts",
  "rocky-proto",
  "rockyd",
  "serde_json",

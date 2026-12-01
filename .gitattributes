@@ -3,6 +3,7 @@
 *.ps1 text eol=lf
 *.ts text eol=lf
 *.rs text eol=lf
+packs/**/*.json text eol=lf
 src/shell/*.js text eol=lf
 fixtures/facts/** -text
 fixtures/transcripts/** -text

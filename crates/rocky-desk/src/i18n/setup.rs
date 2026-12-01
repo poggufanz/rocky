@@ -135,6 +135,8 @@ pub enum SetupMsg {
     SettingsLanguage,
     SettingsLanguageNote,
     SettingsSyntaxNotesInDiff,
+    SettingsSyntaxPacks,
+    SettingsSyntaxPackNone,
     SettingsAutostartNote,
     SettingsHistoryNote,
     SettingsToolTextNote,
@@ -324,6 +326,8 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::SettingsLanguage,
         SetupMsg::SettingsLanguageNote,
         SetupMsg::SettingsSyntaxNotesInDiff,
+        SetupMsg::SettingsSyntaxPacks,
+        SetupMsg::SettingsSyntaxPackNone,
         SetupMsg::SettingsAutostartNote,
         SetupMsg::SettingsHistoryNote,
         SetupMsg::SettingsToolTextNote,
@@ -501,6 +505,10 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::SettingsLanguage => "Language".to_string(),
         SetupMsg::SettingsLanguageNote => "Auto follows your system language.".to_string(),
         SetupMsg::SettingsSyntaxNotesInDiff => "Syntax explanations in diff".to_string(),
+        SetupMsg::SettingsSyntaxPacks => "Syntax dictionaries".to_string(),
+        SetupMsg::SettingsSyntaxPackNone => {
+            "Install a syntax dictionary: rocky pack add rust".to_string()
+        }
         SetupMsg::SettingsAutostartNote => {
             "Starts in the tray, without opening a window.".to_string()
         }
@@ -712,6 +720,10 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::SettingsLanguage => "Bahasa".to_string(),
         SetupMsg::SettingsLanguageNote => "Auto mengikuti bahasa sistem.".to_string(),
         SetupMsg::SettingsSyntaxNotesInDiff => "Penjelasan sintaks pada diff".to_string(),
+        SetupMsg::SettingsSyntaxPacks => "Kamus sintaks".to_string(),
+        SetupMsg::SettingsSyntaxPackNone => {
+            "Pasang kamus syntax: rocky pack add rust".to_string()
+        }
         SetupMsg::SettingsAutostartNote => "Mulai di tray, tanpa membuka jendela.".to_string(),
         SetupMsg::SettingsHistoryNote => {
             "Event agent 24 jam terakhir disimpan di disk, jadi timeline tetap ada setelah restart."

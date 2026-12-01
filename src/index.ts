@@ -44,7 +44,7 @@ usage: rocky <verb> [args]
   review  check | brief | what | how | why | teach
   memory  digest | quiz | export | concepts | sessions | invariants |
           journal | repl
-  setup   hook install|uninstall|status | setup | mcp | model
+  setup   hook install|uninstall|status | setup | mcp | model | pack
 There is no telemetry. A registry lookup (rocky check) sends package names
 only, to registry.npmjs.org, and only with your consent. The GUI fetches its
 model list from models.dev. GUI chat code questions go to your BYOK model.
@@ -116,6 +116,14 @@ usage:
   rocky model use [--exposure sanitized|raw] <installed-model>
                             probe an installed Ollama model, then enable local AI.
   rocky model off           disable local AI in rocky. Ollama stays untouched.
+  rocky pack add <id> [--from <dir>]
+                            install the bundled syntax dictionary pack for one
+                            language. Every file is verified against the bundled
+                            lock before it replaces an installed pack. No network.
+                            --from installs a local manifest.json and
+                            concepts.json as unpinned dev data.
+  rocky pack list           list installed syntax packs and versions.
+  rocky pack remove <id>    remove one installed syntax pack and its files.
   rocky
                             open the desktop app where it is installed,
                             otherwise the browser view on Main.
@@ -761,6 +769,8 @@ async function main(): Promise<number> {
         return (await import("./commands/attempts.js")).attempts(rest);
       case "model":
         return (await import("./commands/model.js")).model(rest);
+      case "pack":
+        return (await import("./commands/pack.js")).packCommand(rest);
       case "stats":
         return (await import("./commands/stats.js")).stats(rest);
       case "journal":

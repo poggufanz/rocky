@@ -2,12 +2,12 @@
 
 use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, px, rgb};
-use rocky_facts::SyntaxConceptId;
 use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 
 use crate::card_detail_model::{BlockView, DetailModel, DetailState, DiffModel, DiffState};
 use crate::cards_model::TooltipLine;
-use crate::i18n::{CardMsg, UiLang, card_text, syntax_note_text};
+use crate::i18n::{CardMsg, UiLang, card_text};
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::theme::ThemePalette;
@@ -22,6 +22,7 @@ pub fn block_diff_view<T: 'static>(
     lang: UiLang,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
+    glossary: &SyntaxGlossaryModel,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> impl IntoElement {
@@ -67,7 +68,7 @@ pub fn block_diff_view<T: 'static>(
         }
         Some(DiffState::Page { lines, page, pages }) => {
             out = out.child(diff_card(
-                theme, detail, diff, lines, *page, *pages, lang, cx, on_action,
+                theme, detail, diff, glossary, lines, *page, *pages, lang, cx, on_action,
             ));
         }
     }
@@ -83,6 +84,7 @@ fn diff_card<T: 'static>(
     theme: &'static ThemePalette,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
+    glossary: &SyntaxGlossaryModel,
     lines: &[DiffLine],
     page: u32,
     pages: u32,
@@ -108,10 +110,10 @@ fn diff_card<T: 'static>(
         code = code.child(diff_line_view(theme, line));
         if let Some(model) = diff
             && !model.syntax_notes(row).is_empty()
+            && let Some(notes) =
+                syntax_note_row(theme, lang, row, line, model, glossary, cx, on_action)
         {
-            code = code.child(syntax_note_row(
-                theme, lang, row, line, model, cx, on_action,
-            ));
+            code = code.child(notes);
         }
     }
     card = card.child(code);
@@ -238,24 +240,31 @@ fn diff_line_view(theme: &ThemePalette, line: &DiffLine) -> Div {
     diff_code_line(theme, tone, line.text.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn syntax_note_row<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     row: usize,
     line: &DiffLine,
     model: &DiffModel,
+    glossary: &SyntaxGlossaryModel,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
-) -> Div {
+) -> Option<Div> {
     let mut chips = div().flex().flex_wrap().gap_1();
     let mut expanded = None;
-    for (index, note) in model.syntax_notes(row).iter().enumerate() {
-        let Some(concept) = SyntaxConceptId::from_wire_id(note.concept) else {
+    let mut any = false;
+    for (index, note) in model.visible_syntax_notes(row, glossary) {
+        let Some(entry) = glossary.entry(note.concept) else {
             continue;
         };
-        let copy = syntax_note_text(lang, concept);
+        let Some((title, summary, best_practice)) = glossary.text(note.concept, lang) else {
+            continue;
+        };
+        any = true;
+        let title = title.to_string();
         let open = model.open_syntax_note() == Some((row, index));
-        let label = syntax_chip_label(lang, &line.text, note, copy.title);
+        let label = syntax_chip_label(&line.text, note, &title);
         chips = chips.child(
             div()
                 .id(SharedString::from(format!("syntax-note:{row}:{index}")))
@@ -277,7 +286,7 @@ fn syntax_note_row<T: 'static>(
                     on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
                 }))
                 .tooltip(move |window, cx| {
-                    tooltip_view(theme, vec![TooltipLine::text(copy.title)], window, cx)
+                    tooltip_view(theme, vec![TooltipLine::text(title.clone())], window, cx)
                 })
                 .child(label),
         );
@@ -298,28 +307,38 @@ fn syntax_note_row<T: 'static>(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme.text_secondary))
-                            .child(card_text(lang, &CardMsg::SyntaxNoteOffline)),
+                            .child(card_text(
+                                lang,
+                                &CardMsg::SyntaxNotePack {
+                                    pack: entry.pack.clone(),
+                                },
+                            )),
                     )
-                    .child(div().child(copy.summary))
+                    .child(div().child(summary.to_string()))
                     .child(
                         div()
                             .text_color(rgb(theme.text_secondary))
-                            .child(copy.best_practice),
+                            .child(best_practice.to_string()),
                     ),
             );
         }
     }
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .child(chips)
-        .children(expanded)
+    if !any {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(chips)
+            .children(expanded),
+    )
 }
 
-fn syntax_chip_label(lang: UiLang, text: &str, note: &DiffSyntaxNote, title: &str) -> String {
+fn syntax_chip_label(text: &str, note: &DiffSyntaxNote, title: &str) -> String {
     let [start, end] = note.span;
     let Some(token) = text.get(start as usize..end as usize) else {
         return title.to_string();
@@ -327,19 +346,15 @@ fn syntax_chip_label(lang: UiLang, text: &str, note: &DiffSyntaxNote, title: &st
     if token.chars().take(33).count() > 32 {
         return title.to_string();
     }
-    if note.concept == SyntaxConceptId::OptionalProperty.wire_id()
-        && let Some(symbol) = note
-            .symbol
-            .and_then(|[start, end]| text.get(start as usize..end as usize))
-        && !symbol.is_empty()
-        && symbol.chars().take(33).count() <= 32
-    {
-        return format!(
-            "{symbol}{token}: {}",
-            card_text(lang, &CardMsg::SyntaxOptional)
-        );
+    let symbol = note
+        .symbol
+        .filter(|symbol| *symbol != note.span)
+        .and_then(|[start, end]| text.get(start as usize..end as usize))
+        .filter(|symbol| !symbol.is_empty() && symbol.chars().take(33).count() <= 32);
+    match symbol {
+        Some(symbol) => format!("{symbol}{token}: {title}"),
+        None => token.to_string(),
     }
-    token.to_string()
 }
 
 #[cfg(test)]
@@ -347,19 +362,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn syntax_chip_preserves_source_symbol_and_localizes_optional_label() {
+    fn syntax_chip_preserves_source_symbol_and_uses_pack_title() {
         let note = DiffSyntaxNote {
-            concept: SyntaxConceptId::OptionalProperty.wire_id(),
+            concept: 0,
             span: [5, 6],
             symbol: Some([0, 5]),
         };
         assert_eq!(
-            syntax_chip_label(UiLang::En, "café?: unknown;", &note, ""),
-            "café?: optional"
+            syntax_chip_label("café?: unknown;", &note, "Optional property"),
+            "café?: Optional property"
         );
         assert_eq!(
-            syntax_chip_label(UiLang::Id, "café?: unknown;", &note, ""),
-            "café?: opsional"
+            syntax_chip_label("café?: unknown;", &note, "Properti opsional"),
+            "café?: Properti opsional"
+        );
+    }
+
+    #[test]
+    fn ordinary_chip_keeps_its_source_token() {
+        let note = DiffSyntaxNote {
+            concept: 0,
+            span: [7, 14],
+            symbol: None,
+        };
+        assert_eq!(
+            syntax_chip_label("value: unknown;", &note, "Unknown type"),
+            "unknown"
         );
     }
 }

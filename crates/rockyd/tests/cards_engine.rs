@@ -21,6 +21,7 @@ use rockyd::cards::windows::PromptIn;
 use rockyd::cards::{Engine, EngineCtx, card_id};
 use rockyd::log::{RotatingLog, install_panic_hook};
 use rockyd::spool::IngestOutput;
+use rockyd::syntax_pack::PackCoverage;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -2423,7 +2424,7 @@ fn command_only_replay_keeps_a_diff_and_flow_link_for_each_tracked_file() {
         assert_eq!(block.via, BlockVia::Bash);
         assert!(block.recorded);
         let ServerMsg::BlockDiff { missing, lines, .. } =
-            build_block_diff(1, card, block.seq, 0, &fx.home, true)
+            build_block_diff(1, card, block.seq, 0, &fx.home, true, PackCoverage::all())
         else {
             panic!("expected a block diff");
         };
@@ -2501,7 +2502,7 @@ fn review_r1_cursor_completion_pair_without_pre_keeps_one_command_diff() {
     assert_eq!(step.seqs, [card.blocks[0].seq]);
     assert_eq!(card.blocks[0].via, BlockVia::Bash);
     assert!(matches!(
-        build_block_diff(1, &card, step.seqs[0], 0, &fx.home, true),
+        build_block_diff(1, &card, step.seqs[0], 0, &fx.home, true, PackCoverage::all()),
         ServerMsg::BlockDiff { missing: false, lines, .. }
             if lines.iter().any(|line| line.kind == DiffLineKind::Added)
     ));
@@ -4098,7 +4099,7 @@ fn assert_store_read_recovery<F: FnOnce()>(expires: bool, hold_log: impl FnOnce(
     assert_eq!(preserved.rev, first.rev);
     assert_eq!(preserved.flow[0].seqs, [1]);
     assert!(matches!(
-        build_block_diff(1, &preserved, 1, 0, &fx.home, true),
+        build_block_diff(1, &preserved, 1, 0, &fx.home, true, PackCoverage::all()),
         ServerMsg::BlockDiff { missing: false, .. }
     ));
     if expires {
@@ -4219,7 +4220,7 @@ fn final_review_retracts_last_persisted_block_and_flow_links() {
         assert_eq!(first.flow[0].seqs, [1]);
         let original = store.get(&first.card_id).unwrap();
         assert!(matches!(
-            build_block_diff(1, &original, 1, 0, &fx.home, true),
+            build_block_diff(1, &original, 1, 0, &fx.home, true, PackCoverage::all()),
             ServerMsg::BlockDiff { missing: false, .. }
         ));
         let events = if kind == "same-turn-command" {
@@ -4252,7 +4253,7 @@ fn final_review_retracts_last_persisted_block_and_flow_links() {
         assert!(corrected.blocks.is_empty());
         assert!(corrected.flow.iter().all(|step| step.seqs.is_empty()));
         assert!(matches!(
-            build_block_diff(1, &corrected, 1, 0, &fx.home, true),
+            build_block_diff(1, &corrected, 1, 0, &fx.home, true, PackCoverage::all()),
             ServerMsg::BlockDiff { missing: true, .. }
         ));
         assert!(matches!(

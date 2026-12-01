@@ -76,6 +76,7 @@ impl DeskView {
                         }
                         let for_notify = msg.clone();
                         self.setup.on_server_msg(&for_notify);
+                        self.on_glossary_msg(&for_notify);
                         if let ServerMsg::Snapshot { translate, .. }
                         | ServerMsg::Translate { status: translate } = &for_notify
                         {

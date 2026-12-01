@@ -4,14 +4,47 @@ use std::collections::BTreeSet;
 
 use gpui::{Context, Window};
 use rocky_proto::cards::CardStatus;
-use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp};
+use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp, SyntaxGlossary};
 
 use super::{DeskView, WindowSurface, now_ms, window_visible};
+use crate::card_detail_model::DiffModel;
 use crate::cards_model::{ActivityGroups, InspectorPlacement};
 use crate::settings_view::View;
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::{SyntaxNoteModel, live_keys};
 use crate::ui::title_bar::Tab;
 use crate::view::is_active_status;
+
+/// Replaces the served dictionary and closes an expansion whose concept is gone.
+pub(crate) fn apply_glossary(
+    model: &mut SyntaxGlossaryModel,
+    diff: Option<&mut DiffModel>,
+    glossary: &SyntaxGlossary,
+) {
+    model.replace(glossary.clone());
+    if let Some(diff) = diff {
+        diff.prune_syntax_notes_selection(model);
+    }
+}
+
+/// Applies a snapshot's dictionary or an incremental dictionary message.
+pub(crate) fn apply_glossary_msg(
+    model: &mut SyntaxGlossaryModel,
+    diff: Option<&mut DiffModel>,
+    msg: &ServerMsg,
+) -> bool {
+    match msg {
+        ServerMsg::Snapshot { syntax, .. } => {
+            apply_glossary(model, diff, syntax);
+            true
+        }
+        ServerMsg::SyntaxGlossary { glossary } => {
+            apply_glossary(model, diff, glossary);
+            true
+        }
+        _ => false,
+    }
+}
 
 /// Whether the workspace draws the Activity list unobstructed.
 ///
@@ -70,6 +103,11 @@ pub(crate) fn end_shown_turn(model: &mut SyntaxNoteModel, msg: &ServerMsg, now_m
 }
 
 impl DeskView {
+    /// Replaces the installed dictionary from a snapshot or an incremental message.
+    pub(super) fn on_glossary_msg(&mut self, msg: &ServerMsg) {
+        apply_glossary_msg(&mut self.syntax_glossary, self.block_diff.as_mut(), msg);
+    }
+
     /// Routes the messages the note channel reads: notes to admit, cards that finish a turn.
     pub(super) fn on_syntax_msg(&mut self, msg: &ServerMsg, surface: WindowSurface, now: u64) {
         end_shown_turn(&mut self.syntax_notes, msg, now);
@@ -160,9 +198,13 @@ mod tests {
     use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo, ServerMsg, Status, StatusOp};
     use rocky_proto::syntax::SyntaxNote;
 
-    use super::{activity_is_drawn, end_shown_turn, ended_turn, snapshot_keeps};
+    use super::{
+        activity_is_drawn, apply_glossary_msg, end_shown_turn, ended_turn, snapshot_keeps,
+    };
+    use crate::card_detail_model::DiffModel;
     use crate::cards_model::InspectorPlacement;
     use crate::settings_view::View;
+    use crate::syntax_glossary_model::SyntaxGlossaryModel;
     use crate::syntax_note_model::SyntaxNoteModel;
     use crate::ui::title_bar::Tab;
 
@@ -308,5 +350,105 @@ mod tests {
         assert!(snapshot_keeps(std::slice::from_ref(&running), &running.key));
         assert!(!snapshot_keeps(std::slice::from_ref(&idle), &idle.key));
         assert!(!snapshot_keeps(&[], &running.key));
+    }
+
+    fn localized(en: &str, id: &str) -> rocky_proto::pipe::LocalizedText {
+        rocky_proto::pipe::LocalizedText {
+            en: en.to_string(),
+            id: id.to_string(),
+        }
+    }
+
+    fn served_glossary(concept: Option<u8>) -> rocky_proto::pipe::SyntaxGlossary {
+        let Some(concept) = concept else {
+            return rocky_proto::pipe::SyntaxGlossary::default();
+        };
+        rocky_proto::pipe::SyntaxGlossary {
+            packs: vec![rocky_proto::pipe::PackInfo {
+                id: "rust".into(),
+                version: "1.0.0".into(),
+                pinned: true,
+            }],
+            entries: vec![rocky_proto::pipe::GlossaryEntry {
+                concept,
+                pack: "rust@1.0.0".into(),
+                title: localized("Option type", "Tipe Option"),
+                summary: localized("Summary", "Ringkasan"),
+                best_practice: localized("Practice", "Praktik"),
+                link: "https://example.com/docs".into(),
+            }],
+        }
+    }
+
+    fn snapshot(syntax: rocky_proto::pipe::SyntaxGlossary) -> ServerMsg {
+        ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Default::default(),
+            settings: Default::default(),
+            repo_pending: Vec::new(),
+            translate: Default::default(),
+            syntax,
+        }
+    }
+
+    #[test]
+    fn snapshot_and_incremental_messages_replace_the_dictionary() {
+        let mut model = SyntaxGlossaryModel::new();
+        assert!(apply_glossary_msg(
+            &mut model,
+            None,
+            &snapshot(served_glossary(Some(20)))
+        ));
+        assert!(model.entry(20).is_some());
+        assert_eq!(model.packs().len(), 1);
+
+        assert!(apply_glossary_msg(
+            &mut model,
+            None,
+            &ServerMsg::SyntaxGlossary {
+                glossary: served_glossary(None),
+            }
+        ));
+        assert!(model.entry(20).is_none());
+        assert!(model.packs().is_empty());
+    }
+
+    #[test]
+    fn a_removed_pack_closes_its_open_note() {
+        let mut model = SyntaxGlossaryModel::new();
+        let (mut diff, _) = DiffModel::open("card".into(), 7, 1);
+        diff.on_diff(
+            1,
+            vec![rocky_proto::pipe::DiffLine {
+                kind: rocky_proto::pipe::DiffLineKind::Added,
+                text: "value: Option<T>;".into(),
+                syntax_notes: vec![rocky_proto::pipe::DiffSyntaxNote {
+                    concept: 20,
+                    span: [7, 13],
+                    symbol: None,
+                }],
+            }],
+            0,
+            1,
+            false,
+        );
+        assert!(apply_glossary_msg(
+            &mut model,
+            Some(&mut diff),
+            &snapshot(served_glossary(Some(20)))
+        ));
+        diff.toggle_syntax_note(0, 0);
+        assert_eq!(diff.open_syntax_note(), Some((0, 0)));
+
+        assert!(apply_glossary_msg(
+            &mut model,
+            Some(&mut diff),
+            &ServerMsg::SyntaxGlossary {
+                glossary: served_glossary(None),
+            }
+        ));
+        assert_eq!(diff.open_syntax_note(), None);
+        assert!(diff.visible_syntax_notes(0, &model).is_empty());
     }
 }

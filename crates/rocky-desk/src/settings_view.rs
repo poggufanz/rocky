@@ -7,7 +7,8 @@
 use rocky_proto::pipe::ClientMsg;
 use rocky_proto::settings::{Lang, Settings};
 
-use crate::i18n::{CardMsg, Msg, SetupMsg};
+use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, tr};
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 
 /// One boolean setting the panel can toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,19 @@ pub fn set_bool(id: u64, setting: SettingId, value: bool) -> ClientMsg {
     }
 }
 
+/// Installed dictionaries with their versions, or the install hint when none are.
+pub fn syntax_packs_note(model: &SyntaxGlossaryModel, lang: UiLang) -> String {
+    if model.packs().is_empty() {
+        return tr(lang, &Msg::Setup(SetupMsg::SettingsSyntaxPackNone));
+    }
+    model
+        .packs()
+        .iter()
+        .map(|pack| format!("{} {}", pack.id, pack.version))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// `set` message for the UI language.
 pub fn set_lang(id: u64, lang: Lang) -> ClientMsg {
     let value = match lang {
@@ -153,6 +167,7 @@ mod tests {
             settings,
             repo_pending: Vec::new(),
             translate: rocky_proto::translate::TranslateStatus::default(),
+            syntax: Default::default(),
         }
     }
 
@@ -322,5 +337,41 @@ fn syntax_notes_setting_uses_persisted_key_and_both_labels() {
             name: "syntax_notes_in_diff".into(),
             value: serde_json::json!(false),
         }
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn syntax_packs_note_shows_versions_or_the_install_hint() {
+    use rocky_proto::pipe::{PackInfo, SyntaxGlossary};
+
+    let mut model = SyntaxGlossaryModel::new();
+    assert_eq!(
+        syntax_packs_note(&model, UiLang::En),
+        "Install a syntax dictionary: rocky pack add rust"
+    );
+    assert_eq!(
+        syntax_packs_note(&model, UiLang::Id),
+        "Pasang kamus syntax: rocky pack add rust"
+    );
+
+    model.replace(SyntaxGlossary {
+        packs: vec![
+            PackInfo {
+                id: "rust".into(),
+                version: "1.0.0".into(),
+                pinned: true,
+            },
+            PackInfo {
+                id: "typescript".into(),
+                version: "1.0.0".into(),
+                pinned: false,
+            },
+        ],
+        entries: Vec::new(),
+    });
+    assert_eq!(
+        syntax_packs_note(&model, UiLang::En),
+        "rust 1.0.0, typescript 1.0.0"
     );
 }

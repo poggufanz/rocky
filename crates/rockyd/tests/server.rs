@@ -143,6 +143,7 @@ fn snapshot_msg() -> ServerMsg {
         settings: Settings::default(),
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
+        syntax: Default::default(),
     }
 }
 
@@ -896,6 +897,7 @@ fn cards_detail_diff_and_broadcast_over_pipe() {
                 page,
                 home.path(),
                 enabled,
+                rockyd::syntax_pack::PackCoverage::all(),
             ))
             .unwrap();
         let ServerMsg::BlockDiff {

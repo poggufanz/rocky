@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "rust",
+  "version": "1.0.0",
+  "files": ["concepts.json"]
+}

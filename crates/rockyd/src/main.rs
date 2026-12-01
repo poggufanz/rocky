@@ -41,6 +41,7 @@ use rockyd::settings;
 use rockyd::spool::{Ingestor, MAX_BYTES, MAX_FILES, prune};
 use rockyd::state::StatusState;
 use rockyd::syntax_notes::{SyntaxNotes, probe_enabled};
+use rockyd::syntax_pack::InstalledPacks;
 use rockyd::translate::Translator;
 use serde_json::Value;
 
@@ -79,6 +80,8 @@ struct Shared {
     cards_removed: bool,
     /// Last-known quote translation readiness and install progress.
     translate: TranslateStatus,
+    /// Installed syntax dictionary packs and the glossary they serve.
+    packs: InstalledPacks,
 }
 
 impl Shared {
@@ -122,6 +125,7 @@ fn snapshot_of(s: &Shared) -> ServerMsg {
         settings: s.settings.clone(),
         repo_pending: s.repo_pending.clone(),
         translate: s.translate.clone(),
+        syntax: s.packs.glossary(),
     }
 }
 
@@ -145,6 +149,10 @@ fn main() {
     // The setup status comes from local files only (no Node run), so the first
     // snapshot a desk reads already carries the real consent state.
     let setup = startup_setup(&home);
+    let (packs, pack_logs) = InstalledPacks::load(&home);
+    for line in pack_logs {
+        log.line(&line);
+    }
     let shared = Arc::new(Mutex::new(Shared {
         state: StatusState::new(),
         last_known: HashMap::new(),
@@ -163,6 +171,7 @@ fn main() {
         cards: CardStore::new(home.clone()),
         cards_removed: false,
         translate: TranslateStatus::default(),
+        packs,
     }));
 
     let hub = Arc::new(Hub::new());
@@ -417,6 +426,7 @@ fn main() {
         if now.duration_since(last_tick) >= TICK_EVERY {
             last_tick = now;
             tick_once(&shared, &hub, &log);
+            reload_syntax_packs(&home, &shared, &hub, &log);
             guards.check(&shared, &hub, &log);
             captures.check(&guards.allowed_roots());
             config_dirs = claude_config_dirs(&home);
@@ -975,6 +985,21 @@ fn service_translate(
     }
 }
 
+/// Reloads the installed packs when `installed.json` moved since the last load,
+/// then broadcasts the new glossary.
+fn reload_syntax_packs(home: &Path, shared: &Arc<Mutex<Shared>>, hub: &Hub, log: &RotatingLog) {
+    if !shared.lock().unwrap().packs.changed_since_load(home) {
+        return;
+    }
+    let (packs, lines) = InstalledPacks::load(home);
+    for line in lines {
+        log.line(&line);
+    }
+    let glossary = packs.glossary();
+    shared.lock().unwrap().packs = packs;
+    hub.broadcast(&ServerMsg::SyntaxGlossary { glossary });
+}
+
 /// Minute tick: prune old history and gaps, then broadcast done→idle upserts,
 /// ended/child removals, and health when it moved.
 fn tick_once(shared: &Arc<Mutex<Shared>>, hub: &Hub, log: &RotatingLog) {
@@ -1203,7 +1228,10 @@ fn handle_control(
             page,
             reply,
         } => {
-            let syntax_notes = shared.lock().unwrap().settings.syntax_notes_in_diff;
+            let (syntax_notes, coverage) = {
+                let s = shared.lock().unwrap();
+                (s.settings.syntax_notes_in_diff, s.packs.coverage())
+            };
             queries.block_diff(
                 id,
                 card_id,
@@ -1211,6 +1239,7 @@ fn handle_control(
                 page,
                 owned_roots.clone(),
                 syntax_notes,
+                coverage,
                 reply,
             );
             LoopAction::Continue
@@ -1298,6 +1327,7 @@ mod tests {
             cards: CardStore::new(home.to_path_buf()),
             cards_removed: false,
             translate: TranslateStatus::default(),
+            packs: InstalledPacks::default(),
         }))
     }
 
@@ -1383,6 +1413,7 @@ mod tests {
         use rockyd::cards::detail::build_block_diff;
         use rockyd::cards::storage::{Publication, PublicationMode};
         use rockyd::spool::IngestOutput;
+        use rockyd::syntax_pack::PackCoverage;
         use std::io::Write;
 
         let temp = tempfile::tempdir().unwrap();
@@ -1609,7 +1640,7 @@ mod tests {
                 assert_eq!(reopened.get(&full.card_id).unwrap(), *full);
                 assert_eq!(reopened.page(None, None, 10).0, std::slice::from_ref(full));
                 assert!(matches!(
-                    build_block_diff(1, &current, 1, 0, &home, true),
+                    build_block_diff(1, &current, 1, 0, &home, true, PackCoverage::all()),
                     ServerMsg::BlockDiff { missing: false, ref lines, .. }
                         if lines.iter().any(|line| line.text.contains("export const one"))
                 ));
@@ -4894,6 +4925,44 @@ mod tests {
             panic!("expected Snapshot, got {snap:?}");
         };
         assert_eq!(translate, expected);
+    }
+
+    #[test]
+    fn marker_change_reloads_packs_and_snapshots_the_glossary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let shared = make_test_shared(&home);
+        let hub = Hub::new();
+        let rx = hub.subscribe_for_test();
+        let log = RotatingLog::new(&log_path(&home));
+
+        reload_syntax_packs(&home, &shared, &hub, &log);
+        assert!(rx.try_recv().is_err());
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/typescript/1.0.0");
+        let installed = home.join("packs/typescript/1.0.0");
+        std::fs::create_dir_all(&installed).unwrap();
+        for name in ["manifest.json", "concepts.json"] {
+            std::fs::copy(source.join(name), installed.join(name)).unwrap();
+        }
+        std::fs::write(
+            home.join("packs/installed.json"),
+            r#"{"schema":1,"packs":{"typescript":{"version":"1.0.0","pinned":true}}}"#,
+        )
+        .unwrap();
+
+        reload_syntax_packs(&home, &shared, &hub, &log);
+        let line = rx.try_recv().unwrap();
+        let ServerMsg::SyntaxGlossary { glossary } = rocky_proto::pipe::decode(&line).unwrap()
+        else {
+            panic!("expected a glossary broadcast");
+        };
+        assert_eq!(glossary.entries.len(), 20);
+        assert!(shared.lock().unwrap().packs.covers(rocky_facts::Lang::Tsx));
+        let ServerMsg::Snapshot { syntax, .. } = snapshot_of(&shared.lock().unwrap()) else {
+            panic!("expected Snapshot");
+        };
+        assert_eq!(syntax.entries.len(), 20);
     }
 
     fn request_cards_page(

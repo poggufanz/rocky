@@ -11,7 +11,7 @@ mod text;
 
 pub use analyze::analyze;
 pub use explain::{DiffAnchorKey, DiffSyntax, SyntaxNote, SyntaxOccurrence, explain_diff_change};
-pub use glossary::{SyntaxConceptId, SyntaxGlossaryEntry, syntax_glossary};
+pub use glossary::{PackLanguage, SyntaxConceptId, pack_language_for};
 pub use lang::lang_for_path;
 pub use model::*;
 pub use snippet::{SnippetLine, debug, snippet, snippets};
