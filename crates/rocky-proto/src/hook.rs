@@ -109,6 +109,10 @@ struct Raw<'a> {
     session_id: Option<String>,
     #[serde(default, deserialize_with = "string_or_ignored")]
     turn_id: Option<String>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    prompt_id: Option<String>,
+    #[serde(default, deserialize_with = "string_or_ignored")]
+    generation_id: Option<String>,
     cwd: Option<String>,
     agent_id: Option<String>,
     agent_type: Option<String>,
@@ -349,6 +353,7 @@ impl HarnessWireFamily {
 enum Dialect {
     Claude,
     Codex,
+    Cursor,
     Vendor,
     Plugin,
 }
@@ -703,7 +708,12 @@ fn parse_vendor_family<'a>(
         input.file_path = input.file_path.or(antigravity_args.target_file);
     }
     raw.hook_event_name = Some(normalized.to_owned());
-    let mut event = project_hook(raw, input, capture, Dialect::Vendor)?;
+    let dialect = if harness == "cursor" {
+        Dialect::Cursor
+    } else {
+        Dialect::Vendor
+    };
+    let mut event = project_hook(raw, input, capture, dialect)?;
     if event.tool_name.as_deref().is_some_and(is_command_tool) {
         event.cursor_shell_event = cursor_shell_event;
     }
@@ -729,8 +739,13 @@ fn project_hook(
         .ok_or(DropReason::Parse)?;
     let session_id = raw.session_id.ok_or(DropReason::Parse)?;
     let codex = dialect == Dialect::Codex;
-    let plugin = dialect == Dialect::Plugin;
-    let vendor = dialect == Dialect::Vendor || plugin;
+    let vendor = matches!(dialect, Dialect::Cursor | Dialect::Vendor | Dialect::Plugin);
+    let turn_id = match dialect {
+        Dialect::Claude => raw.prompt_id,
+        Dialect::Cursor => raw.generation_id,
+        Dialect::Codex | Dialect::Plugin => raw.turn_id,
+        Dialect::Vendor => None,
+    };
     if vendor && let Some(tool) = &mut raw.tool_name {
         let canonical = match tool.as_str() {
             "write_file" => Some("Write"),
@@ -851,11 +866,7 @@ fn project_hook(
     Ok(HookEvent {
         hook_event_name: cut(name, ID_CAP, &mut truncated),
         session_id: cut(session_id, ID_CAP, &mut truncated),
-        turn_id: cut_opt(
-            raw.turn_id.filter(|id| (codex || plugin) && !id.is_empty()),
-            ID_CAP,
-            &mut truncated,
-        ),
+        turn_id: cut_opt(turn_id.filter(|id| !id.is_empty()), ID_CAP, &mut truncated),
         cwd: cut_opt(raw.cwd, PATH_CAP, &mut truncated),
         agent_id: cut_opt(raw.agent_id, ID_CAP, &mut truncated),
         agent_type: cut_opt(raw.agent_type, ID_CAP, &mut truncated),

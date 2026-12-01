@@ -3076,6 +3076,222 @@ fn round2_equal_start_turns_remain_distinct_after_expiry_and_restart() {
 }
 
 #[test]
+fn round3_claude_prompt_key_keeps_parent_links_at_either_reservation_time() {
+    use rocky_proto::hook::{Capture, parse_hook_payload_for};
+
+    for known_at_reservation in [true, false] {
+        let fx = Fixture::new("s");
+        let mut engine = Engine::new(fx.home.clone(), 1);
+        let event = |name: &str, agent: Option<&str>, path: Option<&str>| {
+            let mut raw = json!({"hook_event_name":name, "session_id":"s", "cwd":fx.repo_canon});
+            if name != "UserPromptSubmit" || known_at_reservation {
+                raw["prompt_id"] = json!("shared-prompt");
+            }
+            if let Some(agent) = agent {
+                raw["agent_id"] = json!(agent);
+            }
+            if let Some(path) = path {
+                raw["tool_name"] = json!("Edit");
+                raw["tool_use_id"] = json!(path);
+                raw["tool_input"] = json!({"file_path":fx.file_abs(path)});
+            }
+            parse_hook_payload_for(
+                "claude-code",
+                &serde_json::to_vec(&raw).unwrap(),
+                Capture {
+                    tool_text: true,
+                    prompt: true,
+                },
+            )
+            .unwrap()
+        };
+        let child = Some("child");
+        ingest_command_events(
+            &mut engine,
+            &fx,
+            vec![
+                (event("UserPromptSubmit", None, None), 1_000),
+                (event("SubagentStart", child, None), 1_010),
+                (event("PreToolUse", None, Some("src/main.ts")), 1_020),
+                (event("PostToolUse", None, Some("src/main.ts")), 1_022),
+                (event("PreToolUse", child, Some("src/child.ts")), 1_030),
+                (event("PostToolUse", child, Some("src/child.ts")), 1_032),
+                (event("SubagentStop", child, None), 1_100),
+                (event("Stop", None, None), 1_110),
+            ],
+            1_110,
+        );
+        for (path, ts) in [("src/main.ts", 1_023), ("src/child.ts", 1_033)] {
+            let sha = fx.put_object(1, path);
+            fx.append_version(path, ts, &sha, None, true);
+        }
+        command_capture(&mut engine, &fx, 1_120, 1_150);
+        let cards = poll_until_cards(&mut engine, 1_200, &fx.ctx(true), 2);
+        let parent = cards.iter().find(|card| card.agent_id.is_empty()).unwrap();
+        let subagent = cards.iter().find(|card| card.agent_id == "child").unwrap();
+        assert_ne!(parent.card_id, subagent.card_id);
+        assert_eq!(
+            subagent.parent_card_id.as_deref(),
+            Some(parent.card_id.as_str())
+        );
+        assert_eq!(
+            parent.card_id == card_id("s", "", 1_000),
+            !known_at_reservation
+        );
+        assert_eq!(parent.blocks[0].path, "src/main.ts");
+        assert_eq!(subagent.blocks[0].path, "src/child.ts");
+    }
+}
+
+#[test]
+fn round3_native_turns_stay_distinct_through_spool_expiry_and_restart() {
+    use rockyd::cards::storage::CardStore;
+
+    for harness in ["codex", "pi", "claude-code", "cursor"] {
+        let mut ids = None;
+        for mode in ["retained", "expired", "restart"] {
+            let fx = Fixture::new("s");
+            let mut engine = Engine::new(fx.home.clone(), 1);
+            let mut store = CardStore::new(fx.home.clone());
+            let first = publish_native_edit(&mut engine, &fx, harness, "turn-A", "first", 1_500);
+            store.append(&first).unwrap();
+            let now = match mode {
+                "expired" => {
+                    assert!(engine.poll(61_100, &fx.ctx(true)).is_empty());
+                    62_000
+                }
+                "restart" => {
+                    engine = Engine::new(fx.home.clone(), 1);
+                    1_501
+                }
+                _ => 1_501,
+            };
+            let second = publish_native_edit(&mut engine, &fx, harness, "turn-B", "second", now);
+            store.append(&second).unwrap();
+            let mut reopened = CardStore::new(fx.home.clone());
+            let old = reopened.get(&first.card_id).unwrap();
+            let new = reopened.get(&second.card_id).unwrap();
+            let pair = [first.card_id.as_str(), second.card_id.as_str()];
+            eprintln!(
+                "{harness} {mode}: {} -> {}, {} -> {}",
+                pair[0], old.blocks[0].path, pair[1], new.blocks[0].path
+            );
+            assert_eq!(old, first, "{harness} {mode}");
+            assert_eq!(new, second, "{harness} {mode}");
+            assert_ne!(pair[0], pair[1], "{harness} {mode}");
+            match &ids {
+                Some(expected) => assert_eq!(&pair, expected, "{harness} {mode}"),
+                None => ids = Some([first.card_id, second.card_id]),
+            }
+        }
+    }
+}
+
+fn publish_native_edit(
+    engine: &mut Engine,
+    fx: &Fixture,
+    harness: &str,
+    turn: &str,
+    name: &str,
+    now: u64,
+) -> Card {
+    use rocky_proto::hook::{Capture, parse_hook_payload_for};
+    use rocky_proto::spool::{SPOOL_VERSION, SpoolBody, SpoolRecord};
+    use rockyd::history::History;
+    use rockyd::spool::Ingestor;
+    use rockyd::state::StatusState;
+
+    let rel = format!("src/{name}.ts");
+    let path = fx.file_abs(&rel);
+    let sha = fx.put_object(1, &format!("export const {name} = true;\n"));
+    fx.append_version(&rel, 1_014, &sha, None, true);
+    let spool = fx.home.join("spool");
+    fs::create_dir_all(&spool).unwrap();
+    for (index, (native, canonical, recv_ms)) in [
+        ("beforeSubmitPrompt", "UserPromptSubmit", 1_000),
+        ("preToolUse", "PreToolUse", 1_010),
+        ("postToolUse", "PostToolUse", 1_013),
+        ("stop", "Stop", 1_100),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut payload = json!({"cwd": fx.repo_canon});
+        match harness {
+            "cursor" => {
+                payload["conversation_id"] = json!("s");
+                payload["generation_id"] = json!(turn);
+                payload["hook_event_name"] = json!(native);
+            }
+            "pi" => {
+                payload["sessionId"] = json!("s");
+                payload["turnId"] = json!(turn);
+                payload["eventName"] = json!(canonical);
+            }
+            _ => {
+                payload["session_id"] = json!("s");
+                payload[if harness == "codex" {
+                    "turn_id"
+                } else {
+                    "prompt_id"
+                }] = json!(turn);
+                payload["hook_event_name"] = json!(canonical);
+            }
+        }
+        if matches!(canonical, "PreToolUse" | "PostToolUse") {
+            if harness == "pi" {
+                payload["toolName"] = json!("edit");
+                payload["toolUseId"] = json!(name);
+                payload["filePath"] = json!(path);
+            } else {
+                payload["tool_name"] = json!("Edit");
+                payload["tool_use_id"] = json!(name);
+                payload["tool_input"] = json!({"file_path":path});
+            }
+        }
+        let event = parse_hook_payload_for(
+            harness,
+            &serde_json::to_vec(&payload).unwrap(),
+            Capture {
+                tool_text: true,
+                prompt: true,
+            },
+        )
+        .unwrap();
+        let record = SpoolRecord {
+            v: SPOOL_VERSION,
+            harness: harness.into(),
+            recv_ms,
+            config_dir: None,
+            body: SpoolBody::Event { event },
+        };
+        fs::write(
+            spool.join(format!("{recv_ms:013}-{index}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut repo_of = |_: &str| fx.repo_info();
+    let mut history = History::open(&fx.home.join("history"), 1024 * 1024, true);
+    let out = Ingestor::new().ingest_once(
+        &spool,
+        &mut StatusState::new(),
+        &mut repo_of,
+        &mut history,
+        now,
+    );
+    assert_eq!(out.events.len(), 4);
+    engine.on_ingest(&out, &mut repo_of, now);
+    command_capture(engine, fx, 1_080, 1_090);
+    let card = poll_until_cards(engine, now, &fx.ctx(true), 1).remove(0);
+    assert_eq!(card.blocks.len(), 1);
+    assert_eq!(card.blocks[0].path, rel);
+    assert!(card.blocks[0].recorded);
+    assert_eq!(card.flow[0].seqs, [1]);
+    card
+}
+
+#[test]
 fn round2_keyed_replay_keeps_its_id_and_leaves_legacy_card_addressable() {
     use rockyd::cards::storage::CardStore;
 

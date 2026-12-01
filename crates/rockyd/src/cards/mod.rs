@@ -32,6 +32,7 @@ use crate::cards::attribute::{
     BuildInput, QUOTE_MAX_CHARS, build_card, compute_window_end, matching_capture, select_prompt,
 };
 use crate::cards::evidence::{BashScope, Overlap, OwnedEvidence, TurnEvidence, WindowChange};
+use crate::cards::storage::Publication;
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
 use crate::cards::windows::{
@@ -755,8 +756,18 @@ impl Engine {
         prior.push(receipt);
     }
 
-    /// Collects completed cards, dispatches ready builds to workers, and expires old turns.
+    /// Collects cards using an in-memory publication history.
     pub fn poll(&mut self, now_ms: u64, ctx: &EngineCtx) -> Vec<Card> {
+        self.poll_with_publish(now_ms, ctx, |_, _| Publication::Appended)
+    }
+
+    /// Collects completed cards, advances accepted revisions, and dispatches ready builds.
+    pub fn poll_with_publish(
+        &mut self,
+        now_ms: u64,
+        ctx: &EngineCtx,
+        mut publish: impl FnMut(&Card, Option<&Card>) -> Publication,
+    ) -> Vec<Card> {
         let owned = ctx
             .owned_roots
             .iter()
@@ -798,8 +809,13 @@ impl Engine {
                     });
                     if !unchanged {
                         card.rev = next_rev;
-                        state.published = Some(card.clone());
-                        ready_cards.push(card);
+                        let outcome = publish(&card, state.published.as_ref());
+                        if outcome != Publication::Rejected {
+                            if outcome == Publication::Appended {
+                                ready_cards.push(card.clone());
+                            }
+                            state.published = Some(card);
+                        }
                     }
                 }
             }

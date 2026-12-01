@@ -36,6 +36,13 @@ pub struct CardStore {
     disk_reads: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication {
+    Appended,
+    Current,
+    Rejected,
+}
+
 impl CardStore {
     /// Creates a store rooted at `rocky_home`.
     pub fn new(rocky_home: PathBuf) -> CardStore {
@@ -54,9 +61,21 @@ impl CardStore {
         self.files.clear();
     }
 
-    /// Appends one card revision line to its repo JSONL file (or `_none.jsonl`),
-    /// rotating the file through `<file>.tmp` if it exceeds 8 MiB.
+    /// Imports a card revision, keeping any equal or newer stored revision.
     pub fn append(&mut self, card: &Card) -> io::Result<()> {
+        self.append_checked(card, |_| true).map(|_| ())
+    }
+
+    /// Publishes only a revision that follows the publisher's accepted predecessor.
+    pub fn publish(&mut self, card: &Card, previous: Option<&Card>) -> io::Result<Publication> {
+        self.append_checked(card, |stored| Some(stored) == previous)
+    }
+
+    fn append_checked(
+        &mut self,
+        card: &Card,
+        follows: impl FnOnce(&Card) -> bool,
+    ) -> io::Result<Publication> {
         if self.removed {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -64,32 +83,54 @@ impl CardStore {
             ));
         }
         let path = card_file_path(&self.rocky_home, &card.repo_id)?;
+        ensure_cards_dir(&self.rocky_home)?;
+        self.refresh_cache();
+        if let Some(stored) = self.latest_card(&card.card_id) {
+            if stored == card {
+                return Ok(Publication::Current);
+            }
+            if card.rev <= stored.rev || !follows(stored) {
+                return Ok(Publication::Rejected);
+            }
+        }
+
         let mut line = serde_json::to_vec(card).map_err(io::Error::other)?;
         line.push(b'\n');
 
-        ensure_cards_dir(&self.rocky_home)?;
-
-        let len = {
+        let (before, after, written) = {
             let mut file = open_append_private(&path)?;
-            let existing_len = file.metadata()?.len();
+            let before = file.metadata()?;
+            let existing_len = before.len();
+            let mut written = line.len() as u64;
             if existing_len > 0 {
                 let mut last = [0u8; 1];
                 file.seek(SeekFrom::Start(existing_len - 1))?;
                 if file.read(&mut last)? == 1 && last[0] != b'\n' {
                     file.write_all(b"\n")?;
+                    written += 1;
                 }
             }
             file.write_all(&line)?;
             file.flush()?;
-            file.metadata()?.len()
+            (before, file.metadata()?, written)
         };
 
-        self.files.remove(&path);
-
-        if len > MAX_CARD_FILE_BYTES {
+        if after.len() > MAX_CARD_FILE_BYTES {
+            self.files.remove(&path);
             rotate_file(&path)?;
+        } else if let Some(cached) = self.files.get_mut(&path)
+            && cached.len == before.len()
+            && cached.modified.is_some()
+            && cached.modified == before.modified().ok()
+            && after.len() == before.len().saturating_add(written)
+        {
+            cached.len = after.len();
+            cached.modified = after.modified().ok();
+            cached.cards.insert(card.card_id.clone(), card.clone());
+        } else {
+            self.files.remove(&path);
         }
-        Ok(())
+        Ok(Publication::Appended)
     }
 
     /// Returns one page of latest card revisions matching `query` strictly after
@@ -138,6 +179,10 @@ impl CardStore {
     /// Returns the latest revision for `card_id`, if present on disk.
     pub fn get(&mut self, card_id: &str) -> Option<Card> {
         self.refresh_cache();
+        self.latest_card(card_id).cloned()
+    }
+
+    fn latest_card(&self, card_id: &str) -> Option<&Card> {
         let mut best: Option<&Card> = None;
         for cached in self.files.values() {
             if let Some(card) = cached.cards.get(card_id)
@@ -146,7 +191,7 @@ impl CardStore {
                 best = Some(card);
             }
         }
-        best.cloned()
+        best
     }
 
     fn latest_cards(&self) -> Vec<&Card> {
@@ -474,7 +519,7 @@ fn read_cards_file(path: &Path) -> Option<CachedFile> {
         };
         match cards.get_mut(&card.card_id) {
             Some(existing) => {
-                if card.rev >= existing.rev {
+                if card.rev > existing.rev {
                     *existing = card;
                 }
             }
@@ -493,7 +538,6 @@ fn read_cards_file(path: &Path) -> Option<CachedFile> {
 struct CardGroup {
     card_id: String,
     latest_rev: u32,
-    latest_ended_ms: Option<u64>,
     latest_sort_key: u64,
     line_idx: usize,
     line_bytes: Vec<u8>,
@@ -535,11 +579,8 @@ fn rotate_file(path: &Path) -> io::Result<()> {
             let sort_key = card_sort_key(&card);
             match groups.get_mut(&card.card_id) {
                 Some(group) => {
-                    let is_newer = card.rev > group.latest_rev
-                        || (card.rev == group.latest_rev && card.ended_ms >= group.latest_ended_ms);
-                    if is_newer {
+                    if card.rev > group.latest_rev {
                         group.latest_rev = card.rev;
-                        group.latest_ended_ms = card.ended_ms;
                         group.latest_sort_key = sort_key;
                         group.line_idx = cur_idx;
                         group.line_bytes = line_bytes;
@@ -551,7 +592,6 @@ fn rotate_file(path: &Path) -> io::Result<()> {
                         CardGroup {
                             card_id: card.card_id,
                             latest_rev: card.rev,
-                            latest_ended_ms: card.ended_ms,
                             latest_sort_key: sort_key,
                             line_idx: cur_idx,
                             line_bytes,
@@ -767,6 +807,60 @@ mod tests {
 
         let mut fresh = CardStore::new(dir.path().to_path_buf());
         assert_eq!(fresh.get("card-1").unwrap().rev, 2);
+    }
+
+    #[test]
+    fn round3_same_log_keeps_first_equal_revision_and_higher_retractions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = "0123456789abcdef0123456789abcdef";
+        let mut store = CardStore::new(dir.path().into());
+        let full = make_card(
+            "stable",
+            1,
+            repo,
+            Some("/work/r"),
+            Some(2_000),
+            &["a.rs", "b.rs"],
+        );
+        let partial = make_card("stable", 1, repo, Some("/work/r"), Some(4_000), &["b.rs"]);
+        let path = cards_file(dir.path(), repo);
+        store.append(&full).unwrap();
+        let initial_len = fs::metadata(&path).unwrap().len();
+        store.append(&partial).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), initial_len);
+        assert_eq!(store.get("stable"), Some(full.clone()));
+
+        // Logs written before the publication guard can already contain equal revisions.
+        let mut line = serde_json::to_vec(&partial).unwrap();
+        line.push(b'\n');
+        append_raw(&path, &line);
+        assert_eq!(
+            CardStore::new(dir.path().into()).get("stable"),
+            Some(full.clone())
+        );
+        super::rotate_file(&path).unwrap();
+        assert_eq!(
+            CardStore::new(dir.path().into())
+                .get("stable")
+                .unwrap()
+                .blocks
+                .len(),
+            2
+        );
+
+        let retracted = make_card("stable", 2, repo, Some("/work/r"), Some(3_000), &[]);
+        assert_eq!(
+            store.publish(&retracted, Some(&partial)).unwrap(),
+            super::Publication::Rejected
+        );
+        assert_eq!(
+            store.publish(&retracted, Some(&full)).unwrap(),
+            super::Publication::Appended
+        );
+        assert_eq!(
+            CardStore::new(dir.path().into()).get("stable"),
+            Some(retracted)
+        );
     }
 
     #[test]
