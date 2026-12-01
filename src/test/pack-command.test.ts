@@ -407,18 +407,121 @@ test("a stale lock from an exited process does not block the next add", () => {
   const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
   assert.equal(exited.status, 0);
   assert.ok(exited.pid > 0);
-  mkdirSync(join(home, "packs"), { recursive: true });
-  writeFileSync(
-    join(home, "packs", ".lock"),
-    `${JSON.stringify({ pid: exited.pid, token: "stale", at: Date.now() })}\n`,
-    "utf8",
-  );
+  const lock = join(home, "packs", ".lock");
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(join(lock, `${exited.pid}-0123456789ab`), "", "utf8");
 
   const result = runPack(home, ["add", "rust"]);
 
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(existsSync(join(home, "packs", ".lock")), false);
+  assert.equal(existsSync(lock), false);
   assertBundledBytes(home, "rust");
+});
+
+test("an abandoned empty lock directory does not block the next add", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const lock = join(home, "packs", ".lock");
+  mkdirSync(lock, { recursive: true });
+
+  const result = runPack(home, ["add", "rust"]);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(existsSync(lock), false);
+  assertBundledBytes(home, "rust");
+});
+
+test("an unrecognized lock shape is refused without deleting it", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const lock = join(home, "packs", ".lock");
+  mkdirSync(join(home, "packs"), { recursive: true });
+  writeFileSync(lock, "legacy lock file\n", "utf8");
+
+  const fileResult = runPack(home, ["add", "rust"]);
+
+  assert.equal(fileResult.status, 1, fileResult.stderr);
+  assert.match(fileResult.stderr, /^rocky: Pack state is not writable\. Nothing changed\.$/mu);
+  assert.match(fileResult.stderr, /lock path is not a regular directory$/mu);
+  assert.equal(statSync(lock).isFile(), true);
+  assert.equal(existsSync(markerPath(home)), false);
+
+  rmSync(lock);
+  mkdirSync(lock);
+  writeFileSync(join(lock, "first"), "", "utf8");
+  writeFileSync(join(lock, "second"), "", "utf8");
+
+  const directoryResult = runPack(home, ["add", "rust"]);
+
+  assert.equal(directoryResult.status, 1, directoryResult.stderr);
+  assert.match(directoryResult.stderr, /^rocky: Pack state is not writable\. Nothing changed\.$/mu);
+  assert.match(directoryResult.stderr, /lock directory holds more than one entry$/mu);
+  assert.deepEqual(sortedEntries(lock), ["first", "second"]);
+  assert.equal(existsSync(markerPath(home)), false);
+});
+
+test("a reclaimer leaves a successor generation published mid-handoff", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  assert.ok(exited.pid > 0);
+  const lock = join(home, "packs", ".lock");
+  const staleOwner = `${exited.pid}-0123456789ab`;
+  const successorOwner = `${process.pid}-fedcba987654`;
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(join(lock, staleOwner), "", "utf8");
+  const preload = join(temporaryDirectory("rocky-pack-preload-"), "successor-lock.cjs");
+  writeFileSync(preload, [
+    "const fs = require('node:fs');",
+    "const { syncBuiltinESMExports } = require('node:module');",
+    "const originalRemove = fs.rmSync;",
+    `const stalePath = ${JSON.stringify(join(lock, staleOwner))};`,
+    `const successorPath = ${JSON.stringify(join(lock, successorOwner))};`,
+    "fs.rmSync = (path, ...rest) => {",
+    "  const result = originalRemove(path, ...rest);",
+    "  if (String(path) === stalePath) fs.writeFileSync(successorPath, '');",
+    "  return result;",
+    "};",
+    "syncBuiltinESMExports();",
+    "",
+  ].join("\n"), "utf8");
+
+  const result = runPack(home, ["add", "rust"], {}, preload);
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /^rocky: Pack state is busy\. Another pack command is running\. Try again\.$/mu);
+  assert.deepEqual(sortedEntries(lock), [successorOwner], "the live successor generation must stay");
+  assert.deepEqual(sortedEntries(join(home, "packs")), [".lock"], "the staged generation must be cleaned up");
+  assert.equal(existsSync(markerPath(home)), false);
+});
+
+test("two commands contending after an exited owner keep both marker entries", async () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  assert.ok(exited.pid > 0);
+  const lock = join(home, "packs", ".lock");
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(join(lock, `${exited.pid}-0123456789ab`), "", "utf8");
+
+  const [rust, typescript] = await Promise.all([
+    spawnPack(home, ["add", "rust"]),
+    spawnPack(home, ["add", "typescript"]),
+  ]);
+
+  assert.equal(rust.signal, null, rust.stderr);
+  assert.equal(typescript.signal, null, typescript.stderr);
+  assert.equal(rust.status, 0, rust.stderr);
+  assert.equal(typescript.status, 0, typescript.stderr);
+  assert.equal(existsSync(lock), false);
+  assert.deepEqual(readMarker(home), {
+    schema: 1,
+    packs: {
+      rust: { version: "1.0.0", pinned: true },
+      typescript: { version: "1.0.0", pinned: true },
+    },
+  });
+  assert.deepEqual(sortedEntries(join(home, "packs")), ["installed.json", "rust", "typescript"]);
+  assertBundledBytes(home, "rust");
+  assertBundledBytes(home, "typescript");
 });
 
 test("remove deletes a version directory with extra entries", () => {

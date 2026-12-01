@@ -88,11 +88,18 @@ impl InstalledPacks {
     pub fn load(rocky_home: &Path) -> (Self, Vec<String>) {
         let dir = packs_dir(rocky_home);
         let marker_path = dir.join(MARKER_FILE);
-        let mut installed = Self {
-            marker: marker_stamp(&marker_path),
-            ..Self::default()
-        };
+        let mut installed = Self::default();
         let mut logs = Vec::new();
+
+        match require_real_optional_dir(&dir, "packs") {
+            Ok(true) => {}
+            Ok(false) => return (installed, logs),
+            Err(reason) => {
+                logs.push(refusal_line("packs", &reason));
+                return (installed, logs);
+            }
+        }
+        installed.marker = marker_stamp(&marker_path);
 
         let bytes = match read_json(&marker_path) {
             Ok(Some(bytes)) => bytes,
@@ -142,7 +149,13 @@ impl InstalledPacks {
                 continue;
             }
 
-            let pack_dir = dir.join(&id).join(&record.version);
+            let pack_dir = match pack_version_dir(&dir, &id, &record.version) {
+                Ok(pack_dir) => pack_dir,
+                Err(reason) => {
+                    logs.push(refusal_line(&label, &reason));
+                    continue;
+                }
+            };
             match load_pack(
                 pack,
                 &id,
@@ -257,6 +270,54 @@ fn packs_dir(rocky_home: &Path) -> PathBuf {
     rocky_home.join("packs")
 }
 
+/// Rejects symlinks and Windows reparse points, including junctions.
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_real_dir(metadata: &fs::Metadata) -> bool {
+    !is_symlink_or_reparse(metadata) && metadata.file_type().is_dir()
+}
+
+/// A component directory must be real, and a missing one is reported separately
+/// so the packs root can stay quiet when nothing is installed.
+fn require_real_optional_dir(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if is_real_dir(&metadata) => Ok(true),
+        Ok(_) => Err(format!("{label} is not a regular directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot stat {label} ({})", error.kind())),
+    }
+}
+
+fn require_real_dir(path: &Path, label: &str) -> Result<(), String> {
+    match require_real_optional_dir(path, label)? {
+        true => Ok(()),
+        false => Err(format!("{label} is missing")),
+    }
+}
+
+/// Resolve `<packs>/<id>/<version>` only when every component is a real
+/// directory, so a link can never redirect the reads below it.
+fn pack_version_dir(packs_dir: &Path, id: &str, version: &str) -> Result<PathBuf, String> {
+    let id_dir = packs_dir.join(id);
+    require_real_dir(&id_dir, "pack directory")?;
+    let version_dir = id_dir.join(version);
+    require_real_dir(&version_dir, "version directory")?;
+    Ok(version_dir)
+}
+
 fn marker_stamp(path: &Path) -> Option<MarkerStamp> {
     let metadata = fs::symlink_metadata(path).ok()?;
     Some(MarkerStamp {
@@ -311,6 +372,7 @@ fn load_pack(
 
 /// Pack directories are data only: two regular files, nothing else.
 fn check_layout(dir: &Path) -> Result<(), String> {
+    require_real_dir(dir, "version directory")?;
     let entries = fs::read_dir(dir)
         .map_err(|error| format!("cannot list version directory ({})", error.kind()))?;
     let mut names = BTreeSet::new();

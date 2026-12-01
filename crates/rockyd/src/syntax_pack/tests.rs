@@ -387,6 +387,129 @@ fn unsafe_components_and_entries_are_refused_with_one_line_logs() {
     );
 }
 
+/// Creates a directory link where the platform allows it, using a junction on
+/// Windows when symlink privileges are unavailable. Returns false when the
+/// environment refuses both, so the caller can skip instead of asserting.
+fn link_directory(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+        false
+    }
+}
+
+fn assert_pack_refused(home: &Path, label: &str) -> Vec<String> {
+    let (packs, logs) = InstalledPacks::load(home);
+    assert!(!packs.covers(Lang::Rust), "{logs:?}");
+    assert!(packs.glossary().entries.is_empty());
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(
+        logs[0].contains(&format!("syntax-pack: {label} refused")),
+        "{logs:?}"
+    );
+    assert!(!logs[0].contains('\n'), "{logs:?}");
+    logs
+}
+
+#[test]
+fn linked_intermediate_pack_directories_are_refused() {
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "rust", "dev");
+    write_marker(home.path(), &unpinned_marker("rust"));
+    let real = home.path().join("packs-real");
+    fs::rename(home.path().join("packs"), &real).unwrap();
+    if !link_directory(&real, &home.path().join("packs")) {
+        eprintln!("directory links are unavailable; skipping the packs link case");
+        return;
+    }
+    assert_pack_refused(home.path(), "packs");
+
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "rust", "dev");
+    write_marker(home.path(), &unpinned_marker("rust"));
+    let real = home.path().join("packs").join("rust-real");
+    fs::rename(home.path().join("packs").join("rust"), &real).unwrap();
+    if !link_directory(&real, &home.path().join("packs").join("rust")) {
+        eprintln!("directory links are unavailable; skipping the pack id link case");
+        return;
+    }
+    assert_pack_refused(home.path(), "rust@dev");
+
+    let home = tempfile::tempdir().unwrap();
+    install(home.path(), "rust", "dev");
+    write_marker(home.path(), &unpinned_marker("rust"));
+    let real = home.path().join("packs").join("rust").join("dev-real");
+    fs::rename(home.path().join("packs").join("rust").join("dev"), &real).unwrap();
+    if !link_directory(&real, &home.path().join("packs").join("rust").join("dev")) {
+        eprintln!("directory links are unavailable; skipping the version link case");
+        return;
+    }
+    assert_pack_refused(home.path(), "rust@dev");
+}
+
+#[test]
+fn non_directory_pack_components_are_refused() {
+    let root_file = tempfile::tempdir().unwrap();
+    fs::write(root_file.path().join("packs"), "not a directory").unwrap();
+    let (packs, logs) = InstalledPacks::load(root_file.path());
+    assert!(!packs.covers(Lang::Rust));
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(logs[0].contains("syntax-pack: packs refused"), "{logs:?}");
+
+    let id_file = tempfile::tempdir().unwrap();
+    fs::create_dir_all(id_file.path().join("packs")).unwrap();
+    fs::write(id_file.path().join("packs").join("rust"), "not a directory").unwrap();
+    write_marker(id_file.path(), &unpinned_marker("rust"));
+    let logs = assert_pack_refused(id_file.path(), "rust@dev");
+    assert!(logs[0].contains("pack directory is not a regular directory"));
+
+    let version_file = tempfile::tempdir().unwrap();
+    fs::create_dir_all(version_file.path().join("packs").join("rust")).unwrap();
+    fs::write(
+        version_file.path().join("packs").join("rust").join("dev"),
+        "not a directory",
+    )
+    .unwrap();
+    write_marker(version_file.path(), &unpinned_marker("rust"));
+    let logs = assert_pack_refused(version_file.path(), "rust@dev");
+    assert!(logs[0].contains("version directory is not a regular directory"));
+}
+
+#[test]
+fn rocky_home_may_be_a_link() {
+    let real_home = tempfile::tempdir().unwrap();
+    install(real_home.path(), "rust", "dev");
+    write_marker(real_home.path(), &unpinned_marker("rust"));
+    let parent = tempfile::tempdir().unwrap();
+    let linked_home = parent.path().join("home");
+    if !link_directory(real_home.path(), &linked_home) {
+        eprintln!("directory links are unavailable; skipping the linked home case");
+        return;
+    }
+
+    let (packs, logs) = InstalledPacks::load(&linked_home);
+    assert!(logs.is_empty(), "{logs:?}");
+    assert!(packs.covers(Lang::Rust));
+    assert_eq!(packs.glossary().entries.len(), 15);
+}
+
 #[test]
 fn marker_change_and_removal_are_seen() {
     let home = tempfile::tempdir().unwrap();

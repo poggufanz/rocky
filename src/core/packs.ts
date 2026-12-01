@@ -12,18 +12,24 @@
  * directory and its manifest is preserved byte for byte. Content rules stay in
  * `rockyd`; this module checks identity, layout, size, and pinned bytes only.
  *
- * Mutation is serialized by `<ROCKY_HOME>/packs/.lock`. The lock records a pid
- * and a token, so a crash leaves a stale file that the next command can reclaim.
- * Staged bytes are written under a unique `.part-` name inside the pack id
- * directory (same volume), verified again after the write, and only then moved
- * over the active version. The marker is published by rename. When anything
- * fails before the marker rename, the previous marker and pack bytes stay usable.
+ * Mutation is serialized by the `<ROCKY_HOME>/packs/.lock` directory. A complete
+ * staged generation directory holding one `<pid>-<token>` owner entry is
+ * published by rename, so a live generation can never be replaced: POSIX
+ * refuses to replace a non-empty directory, and Windows refuses to replace any
+ * existing directory. A releaser or stale reclaimer removes only the exact
+ * owner entry it saw and then tries a nonrecursive `rmdir`, which fails against
+ * a live successor's non-empty generation. Staged bytes are written under a
+ * unique `.part-` name inside the pack id directory (same volume), verified
+ * again after the write, and only then moved over the active version. The marker
+ * is published by rename. When anything fails before the marker rename, the
+ * previous marker and pack bytes stay usable.
  */
 
 import { createHash, randomBytes } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
+  opendirSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -47,10 +53,9 @@ const PACK_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+$/u;
 const HASH_PATTERN = /^[0-9a-f]{64}$/u;
 const TEMP_DIRECTORY_PATTERN = /^(?:dev|\d+\.\d+\.\d+)\.(?:part|old|staged)-[0-9a-z-]+$/u;
+const OWNER_NAME_PATTERN = /^([1-9][0-9]*)-[0-9a-f]{12}$/u;
 const LOCK_WAIT_MS = 5_000;
 const LOCK_POLL_MS = 25;
-const LOCK_INIT_GRACE_MS = 2_000;
-const LOCK_HARD_STALE_MS = 10 * 60_000;
 const MAX_MARKER_BYTES = 64 * 1024;
 
 export interface PackStatus {
@@ -414,74 +419,156 @@ function processAlive(pid: number): boolean {
   }
 }
 
-/** Reclaim a lock whose owner exited, or whose write never finished. */
-function clearIfStale(lockPath: string): boolean {
-  let raw: string;
-  let modifiedAt: number;
+type LockInspection =
+  | { kind: "missing" }
+  | { kind: "empty" }
+  | { kind: "owner"; ownerName: string; ownerPid: number }
+  | { kind: "unsafe"; detail: string };
+
+/**
+ * Classify the shared lock directory without following links and without
+ * trusting file contents. A generation is complete before it is published, so
+ * anything other than zero entries or one well-formed owner entry is state this
+ * process must never reclaim.
+ */
+function inspectLock(lockPath: string): LockInspection {
+  let stat: ReturnType<typeof lstatSync>;
   try {
-    const stat = lstatSync(lockPath);
-    if (stat.isSymbolicLink() || !stat.isFile()) return false;
-    modifiedAt = stat.mtimeMs;
-    raw = readFileSync(lockPath, "utf8");
+    stat = lstatSync(lockPath);
   } catch (error) {
-    return errorCode(error) === "ENOENT";
+    if (errorCode(error) === "ENOENT") return { kind: "missing" };
+    return { kind: "unsafe", detail: errorCode(error) ?? "unknown error" };
   }
-
-  let pid: number | undefined;
-  let createdAt: number | undefined;
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return { kind: "unsafe", detail: "lock path is not a regular directory" };
+  }
+  let directory;
   try {
-    const parsed = JSON.parse(raw) as { pid?: unknown; at?: unknown };
-    if (typeof parsed === "object" && parsed !== null) {
-      if (typeof parsed.pid === "number") pid = parsed.pid;
-      if (typeof parsed.at === "number") createdAt = parsed.at;
+    directory = opendirSync(lockPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { kind: "missing" };
+    return { kind: "unsafe", detail: errorCode(error) ?? "unknown error" };
+  }
+  try {
+    const first = directory.readSync();
+    if (first === null) return { kind: "empty" };
+    if (directory.readSync() !== null) {
+      return { kind: "unsafe", detail: "lock directory holds more than one entry" };
     }
-  } catch {
-    // A lock caught mid-write. Its age decides, not its owner.
+    const match = OWNER_NAME_PATTERN.exec(first.name);
+    if (match === null) {
+      return { kind: "unsafe", detail: "lock directory holds an unrecognized entry" };
+    }
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+      return { kind: "unsafe", detail: "lock directory holds an unrecognized entry" };
+    }
+    const entry = lstatOrUndefined(join(lockPath, first.name));
+    if (entry === undefined) return { kind: "empty" };
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      return { kind: "unsafe", detail: "lock owner is not a regular file" };
+    }
+    return { kind: "owner", ownerName: first.name, ownerPid: pid };
+  } catch (error) {
+    return { kind: "unsafe", detail: errorCode(error) ?? "unknown error" };
+  } finally {
+    try {
+      directory.closeSync();
+    } catch {
+      // A directory handle that is already closed needs no cleanup.
+    }
   }
+}
 
-  const age = Date.now() - (createdAt ?? modifiedAt);
-  const stale = pid === undefined
-    ? age > LOCK_INIT_GRACE_MS
-    : age > LOCK_HARD_STALE_MS || !processAlive(pid);
-  if (!stale) return false;
+/**
+ * Remove one stale generation. Deleting only the exact owner-name entry keeps a
+ * live successor safe: its generation holds a different entry name, so the
+ * nonrecursive `rmdir` below fails instead of taking the successor's lock.
+ */
+function reclaimStaleLock(lockPath: string, ownerName: string): boolean {
   try {
-    rmSync(lockPath, { force: true });
+    rmSync(join(lockPath, ownerName), { force: true });
+  } catch {
+    return false;
+  }
+  try {
+    rmdirSync(lockPath);
     return true;
   } catch {
     return false;
   }
 }
 
+function releaseMutationLock(lockPath: string, ownerName: string): void {
+  try {
+    rmSync(join(lockPath, ownerName), { force: true });
+  } catch {
+    return;
+  }
+  try {
+    rmdirSync(lockPath);
+  } catch {
+    // A live successor published a new generation; it stays in place.
+  }
+}
+
 function acquireMutationLock(root: string): () => void {
   ensureRoot(root);
   const lockPath = join(root, LOCK_FILE);
-  const token = randomBytes(8).toString("hex");
+  const ownerName = `${process.pid}-${randomBytes(6).toString("hex")}`;
+  const staged = join(root, `${LOCK_FILE}.part-${uniqueSuffix()}`);
+  try {
+    mkdirSync(staged);
+    writeFileSync(join(staged, ownerName), "", { flag: "wx" });
+  } catch (error) {
+    removeTreeQuiet(staged);
+    throw new PackCommandError(
+      "Pack state is not writable. Nothing changed.",
+      `${staged}: ${errorCode(error) ?? "unknown error"}`,
+    );
+  }
   const deadline = Date.now() + LOCK_WAIT_MS;
-  while (Date.now() < deadline) {
-    try {
-      writeFileSync(
-        lockPath,
-        `${JSON.stringify({ pid: process.pid, token, at: Date.now() })}\n`,
-        { encoding: "utf8", flag: "wx" },
-      );
-      return () => {
-        try {
-          const held = JSON.parse(readFileSync(lockPath, "utf8")) as { token?: unknown };
-          if (held.token === token) rmSync(lockPath, { force: true });
-        } catch {
-          // A lock this process cannot read is left for stale recovery.
-        }
-      };
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") {
+  try {
+    while (Date.now() < deadline) {
+      const observed = inspectLock(lockPath);
+      if (observed.kind === "unsafe") {
         throw new PackCommandError(
           "Pack state is not writable. Nothing changed.",
-          `${lockPath}: ${errorCode(error) ?? "unknown error"}`,
+          `${lockPath}: ${observed.detail}`,
         );
       }
+      try {
+        renameSync(staged, lockPath);
+        return () => releaseMutationLock(lockPath, ownerName);
+      } catch {
+        // The destination exists or cannot be replaced on this platform.
+      }
+      const lock = inspectLock(lockPath);
+      if (lock.kind === "unsafe") {
+        throw new PackCommandError(
+          "Pack state is not writable. Nothing changed.",
+          `${lockPath}: ${lock.detail}`,
+        );
+      }
+      if (lock.kind === "owner" && !processAlive(lock.ownerPid)) {
+        if (!reclaimStaleLock(lockPath, lock.ownerName)) sleepSync(LOCK_POLL_MS);
+        continue;
+      }
+      if (lock.kind === "empty") {
+        // POSIX can replace an empty directory by rename; Windows cannot, so an
+        // abandoned empty generation is removed before the next attempt.
+        try {
+          rmdirSync(lockPath);
+        } catch {
+          sleepSync(LOCK_POLL_MS);
+        }
+        continue;
+      }
+      sleepSync(LOCK_POLL_MS);
     }
-    if (clearIfStale(lockPath)) continue;
-    sleepSync(LOCK_POLL_MS);
+  } finally {
+    // A successful publish consumed the staged directory.
+    removeTreeQuiet(staged);
   }
   throw new PackCommandError("Pack state is busy. Another pack command is running. Try again.");
 }
