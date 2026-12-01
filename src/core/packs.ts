@@ -42,6 +42,8 @@ const DATA_FILES = ["manifest.json", "concepts.json"] as const;
 const MARKER_FILE = "installed.json";
 const LOCK_FILE = ".lock";
 const DEV_VERSION = "dev";
+/** The bundled lock generator's single-component pack id rule. */
+const PACK_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+$/u;
 const HASH_PATTERN = /^[0-9a-f]{64}$/u;
 const TEMP_DIRECTORY_PATTERN = /^(?:dev|\d+\.\d+\.\d+)\.(?:part|old|staged)-[0-9a-z-]+$/u;
@@ -105,6 +107,19 @@ export class PackCommandError extends Error {
   }
 }
 
+/**
+ * Pack maps hold user- and lock-provided keys. A null prototype keeps names
+ * such as `constructor` or `__proto__` from resolving inherited properties or
+ * mutating a prototype when the map is rebuilt.
+ */
+function emptyRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function hasOwnEntry<T>(record: Record<string, T>, key: string): boolean {
+  return Object.hasOwn(record, key);
+}
+
 function errorCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
   const code = (error as { code?: unknown }).code;
@@ -151,7 +166,7 @@ function isEntryShapeValid(entry: PackEntry): boolean {
 function lockedFiles(value: unknown): Record<string, string> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
-  const files: Record<string, string> = {};
+  const files = emptyRecord<string>();
   for (const name of DATA_FILES) {
     const hash = record[name];
     if (typeof hash !== "string" || !HASH_PATTERN.test(hash)) return undefined;
@@ -172,22 +187,23 @@ function parsePackLock(raw: string): PackLockFile | undefined {
   if (value.schema !== 1 || typeof value.packs !== "object" || value.packs === null || Array.isArray(value.packs)) {
     return undefined;
   }
-  const packs: Record<string, LockedPack> = {};
+  const packs = emptyRecord<LockedPack>();
   for (const [id, pack] of Object.entries(value.packs as Record<string, unknown>)) {
+    if (!PACK_ID_PATTERN.test(id)) return undefined;
     if (typeof pack !== "object" || pack === null || Array.isArray(pack)) return undefined;
     const record = pack as Record<string, unknown>;
     if (typeof record.latest !== "string" || !isSafeVersion(record.latest)) return undefined;
     if (typeof record.versions !== "object" || record.versions === null || Array.isArray(record.versions)) {
       return undefined;
     }
-    const versions: Record<string, Record<string, string>> = {};
+    const versions = emptyRecord<Record<string, string>>();
     for (const [version, files] of Object.entries(record.versions as Record<string, unknown>)) {
       if (!isSafeVersion(version)) return undefined;
       const hashes = lockedFiles(files);
       if (hashes === undefined) return undefined;
       versions[version] = hashes;
     }
-    if (versions[record.latest] === undefined) return undefined;
+    if (!hasOwnEntry(versions, record.latest)) return undefined;
     packs[id] = { latest: record.latest, versions };
   }
   return { schema: 1, packs };
@@ -221,7 +237,7 @@ function availableIds(lock: PackLockFile): string[] {
 }
 
 function requireLockedPack(lock: PackLockFile, id: string): LockedPack {
-  const pack = lock.packs[id];
+  const pack = hasOwnEntry(lock.packs, id) ? lock.packs[id] : undefined;
   if (pack === undefined) {
     throw new PackCommandError(`Unknown pack "${id}". Available: ${availableIds(lock).join(", ")}.`);
   }
@@ -244,9 +260,9 @@ function parseMarker(raw: string): PackMarker | undefined {
   const value = parsed as Record<string, unknown>;
   if (value.schema !== 1) return undefined;
   const rawPacks = value.packs;
-  if (rawPacks === undefined) return { schema: 1, packs: {} };
+  if (rawPacks === undefined) return { schema: 1, packs: emptyRecord<PackEntry>() };
   if (typeof rawPacks !== "object" || rawPacks === null || Array.isArray(rawPacks)) return undefined;
-  const packs: Record<string, PackEntry> = {};
+  const packs = emptyRecord<PackEntry>();
   for (const [id, entry] of Object.entries(rawPacks as Record<string, unknown>)) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return undefined;
     const record = entry as Record<string, unknown>;
@@ -286,10 +302,10 @@ function normalizedEntries(
   marker: PackMarker,
   lock: PackLockFile,
 ): Record<string, PackEntry> {
-  const entries: Record<string, PackEntry> = {};
+  const entries = emptyRecord<PackEntry>();
   for (const id of Object.keys(marker.packs).sort()) {
     const entry = marker.packs[id];
-    if (entry === undefined || lock.packs[id] === undefined || !isEntryShapeValid(entry)) continue;
+    if (entry === undefined || !hasOwnEntry(lock.packs, id) || !isEntryShapeValid(entry)) continue;
     entries[id] = { version: entry.version, pinned: entry.pinned };
   }
   return entries;
@@ -308,9 +324,7 @@ function writeMarkerAtomic(root: string, entries: Record<string, PackEntry>): vo
     } catch {
       // A leftover temp file is harmless; the next marker write uses a new name.
     }
-    throw new PackCommandError(
-      "Pack files were written but installed.json could not be updated. The previous pack state remains.",
-    );
+    throw new Error("installed.json could not be updated");
   }
 }
 
@@ -654,10 +668,18 @@ function writeStagedVersion(idDirectory: string, version: string, files: Map<str
   return staged;
 }
 
+interface PublishedVersion {
+  target: string;
+  backup?: string;
+  /** False when the installed bytes already matched and nothing was replaced. */
+  created: boolean;
+}
+
 /**
  * Publish verified staged bytes over `<id>/<version>`. The previous directory is
  * renamed aside first and restored if the second rename fails, so a reader never
- * sees a half-written version and a failed swap leaves the old bytes in place.
+ * sees a half-written version. The caller keeps `backup` until the marker is
+ * committed and removes it only after that succeeds.
  */
 function publishVersion(
   id: string,
@@ -665,9 +687,9 @@ function publishVersion(
   version: string,
   staged: string,
   files: Map<string, Buffer>,
-): void {
+): PublishedVersion {
   try {
-    publishVersionBytes(id, idDirectory, version, staged, files);
+    return publishVersionBytes(id, idDirectory, version, staged, files);
   } catch (error) {
     removeTreeQuiet(staged);
     throw error;
@@ -680,7 +702,7 @@ function publishVersionBytes(
   version: string,
   staged: string,
   files: Map<string, Buffer>,
-): void {
+): PublishedVersion {
   const target = join(idDirectory, version);
   const existing = lstatOrUndefined(target);
   if (existing !== undefined) {
@@ -690,7 +712,7 @@ function publishVersionBytes(
     }
     if (directoryMatches(target, files)) {
       removeTreeQuiet(staged);
-      return;
+      return { target, created: false };
     }
     const backup = join(idDirectory, `${version}.old-${uniqueSuffix()}`);
     try {
@@ -720,8 +742,7 @@ function publishVersionBytes(
         errorCode(error) ?? "unknown error",
       );
     }
-    removeTreeQuiet(backup);
-    return;
+    return { target, backup, created: true };
   }
   try {
     renameSync(staged, target);
@@ -731,6 +752,43 @@ function publishVersionBytes(
       "Pack files could not be put in place. Nothing changed.",
       errorCode(error) ?? "unknown error",
     );
+  }
+  return { target, created: true };
+}
+
+interface RollbackResult {
+  restored: boolean;
+  detail?: string;
+}
+
+/**
+ * Undo a publication whose marker never committed. The previous directory is
+ * moved back when one exists; a first install removes its unreferenced version.
+ * A failed rollback leaves both recoverable paths in place for the next add.
+ */
+function rollbackPublishedVersion(publication: PublishedVersion): RollbackResult {
+  if (!publication.created) return { restored: true };
+  let newRemoved = false;
+  try {
+    rmSync(publication.target, { recursive: true, force: true });
+    newRemoved = true;
+  } catch {
+    // The new directory is still in place; report both paths below.
+  }
+  if (publication.backup === undefined) {
+    return newRemoved ? { restored: true } : { restored: false, detail: `new files: ${publication.target}` };
+  }
+  if (!newRemoved) {
+    return {
+      restored: false,
+      detail: `previous files: ${publication.backup}; new files: ${publication.target}`,
+    };
+  }
+  try {
+    renameSync(publication.backup, publication.target);
+    return { restored: true };
+  } catch {
+    return { restored: false, detail: `previous files: ${publication.backup}` };
   }
 }
 
@@ -751,10 +809,34 @@ function cleanupOtherVersions(idDirectory: string, keepVersion: string): void {
   }
 }
 
-function removeIdDirectories(root: string, id: string): void {
+interface ManagedDirectory {
+  path: string;
+}
+
+interface RemovePlan {
+  idDirectory?: string;
+  managed: ManagedDirectory[];
+}
+
+/**
+ * Read and validate every managed entry before remove mutates anything. A
+ * symlink or non-directory under a managed name refuses the whole command, so
+ * one bad entry cannot leave valid siblings half-deleted.
+ */
+function planManagedDirectories(root: string, id: string): RemovePlan {
   const idDirectory = existingIdDirectory(root, id);
-  if (idDirectory === undefined) return;
-  for (const name of readdirSync(idDirectory)) {
+  if (idDirectory === undefined) return { managed: [] };
+  let names: string[];
+  try {
+    names = readdirSync(idDirectory);
+  } catch (error) {
+    throw new PackCommandError(
+      "Pack state could not be read. Nothing was removed.",
+      `${idDirectory}: ${errorCode(error) ?? "unknown error"}`,
+    );
+  }
+  const managed: ManagedDirectory[] = [];
+  for (const name of names) {
     if (!isManagedDirectoryName(name)) continue;
     const path = join(idDirectory, name);
     const stat = lstatOrUndefined(path);
@@ -762,16 +844,30 @@ function removeIdDirectories(root: string, id: string): void {
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
       throw new PackCommandError("Pack directory is not a regular directory. Nothing was removed.", path);
     }
+    managed.push({ path });
+  }
+  return { idDirectory, managed };
+}
+
+/**
+ * Delete the prevalidated managed directories after the marker commit. A cleanup
+ * failure is reported with the id and command that retries it; the next remove
+ * sees no marker entry and finishes the leftover cleanup.
+ */
+function removeManagedDirectories(plan: RemovePlan, id: string, committed: boolean): void {
+  for (const entry of plan.managed) {
     try {
-      rmSync(path, { recursive: true, force: true });
+      rmSync(entry.path, { recursive: true, force: true });
     } catch (error) {
       throw new PackCommandError(
-        "Pack files could not be removed. Nothing else was changed.",
-        `${path}: ${errorCode(error) ?? "unknown error"}`,
+        committed
+          ? `Pack ${id} was removed from installed.json, but some files could not be deleted. Run rocky pack remove ${id} again.`
+          : `Pack files could not be deleted. Run rocky pack remove ${id} again.`,
+        `${entry.path}: ${errorCode(error) ?? "unknown error"}`,
       );
     }
   }
-  removeDirectoryIfEmpty(idDirectory);
+  if (plan.idDirectory !== undefined) removeDirectoryIfEmpty(plan.idDirectory);
 }
 
 /**
@@ -797,10 +893,22 @@ export async function addPack(opts: {
       : readDevSource(opts.from, id);
     idDirectory = ensureIdDirectory(root, id);
     const staged = writeStagedVersion(idDirectory, source.version, source.files);
-    publishVersion(id, idDirectory, source.version, staged, source.files);
-    const entries = state.kind === "ok" ? normalizedEntries(state.marker, lock) : {};
+    const publication = publishVersion(id, idDirectory, source.version, staged, source.files);
+    const entries = state.kind === "ok" ? normalizedEntries(state.marker, lock) : emptyRecord<PackEntry>();
     entries[id] = { version: source.version, pinned: source.pinned };
-    writeMarkerAtomic(root, entries);
+    try {
+      writeMarkerAtomic(root, entries);
+    } catch {
+      const rollback = rollbackPublishedVersion(publication);
+      if (rollback.restored) {
+        throw new PackCommandError("installed.json could not be updated. The previous pack state remains.");
+      }
+      throw new PackCommandError(
+        `installed.json could not be updated and the previous pack files could not be restored. Run rocky pack add ${id} again.`,
+        rollback.detail,
+      );
+    }
+    if (publication.backup !== undefined) removeTreeQuiet(publication.backup);
     cleanupOtherVersions(idDirectory, source.version);
     return { id, version: source.version, pinned: source.pinned, repaired: state.kind === "malformed" };
   } catch (error) {
@@ -828,7 +936,7 @@ export function listPacks(env: NodeJS.ProcessEnv): PackStatus[] {
   }
   const statuses: PackStatus[] = [];
   for (const [id, entry] of Object.entries(state.marker.packs)) {
-    if (lock.packs[id] === undefined || !isEntryShapeValid(entry)) continue;
+    if (!hasOwnEntry(lock.packs, id) || !isEntryShapeValid(entry)) continue;
     const idDirectory = existingIdDirectory(root, id);
     if (idDirectory === undefined) continue;
     const directory = join(idDirectory, entry.version);
@@ -867,13 +975,18 @@ export function removePack(id: string, env: NodeJS.ProcessEnv): boolean {
         "installed.json: not a schema 1 marker",
       );
     }
-    const present = state.kind === "ok" && state.marker.packs[id] !== undefined;
-    removeIdDirectories(root, id);
+    const plan = planManagedDirectories(root, id);
+    const present = state.kind === "ok" && hasOwnEntry(state.marker.packs, id);
     if (present) {
       const entries = normalizedEntries(state.marker, lock);
       delete entries[id];
-      writeMarkerAtomic(root, entries);
+      try {
+        writeMarkerAtomic(root, entries);
+      } catch {
+        throw new PackCommandError("Pack state was not updated. Nothing was removed.");
+      }
     }
+    removeManagedDirectories(plan, id, present);
     return present;
   } finally {
     release();

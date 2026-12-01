@@ -62,8 +62,10 @@ function runPack(
   home: string,
   args: readonly string[],
   extra: NodeJS.ProcessEnv = {},
+  preload?: string,
 ): SpawnSyncReturns<string> {
-  return spawnSync(process.execPath, [cli, "pack", ...args], {
+  const nodeArgs = preload === undefined ? [cli] : ["--require", preload, cli];
+  return spawnSync(process.execPath, [...nodeArgs, "pack", ...args], {
     cwd: packageRoot,
     env: environment(home, extra),
     encoding: "utf8",
@@ -132,6 +134,42 @@ function validDevManifest(id: string, version = "9.9.9"): string {
     version,
     files: ["concepts.json"],
   }, null, 2)}\n`;
+}
+
+/**
+ * A test-only Node preload that fails the atomic marker rename and/or a managed
+ * directory cleanup. The CLI imports these as ESM named bindings, so the patch
+ * must be published through `syncBuiltinESMExports` before the entry loads.
+ */
+function failurePreload(options: { failMarkerRename?: boolean; removeSuffix?: string } = {}): string {
+  const preload = join(temporaryDirectory("rocky-pack-preload-"), "fail-pack.cjs");
+  writeFileSync(preload, [
+    "const fs = require('node:fs');",
+    "const { syncBuiltinESMExports } = require('node:module');",
+    "const originalRename = fs.renameSync;",
+    "const originalRemove = fs.rmSync;",
+    `const failMarker = ${options.failMarkerRename === true ? "true" : "false"};`,
+    `const removeSuffix = ${JSON.stringify(options.removeSuffix ?? "")};`,
+    "fs.renameSync = (from, to, ...rest) => {",
+    "  if (failMarker && String(to).endsWith('installed.json')) {",
+    "    throw Object.assign(new Error('injected marker rename failure'), { code: 'EACCES' });",
+    "  }",
+    "  return originalRename(from, to, ...rest);",
+    "};",
+    "fs.rmSync = (path, ...rest) => {",
+    "  if (removeSuffix !== '' && String(path).replaceAll('\\\\', '/').endsWith(removeSuffix)) {",
+    "    throw Object.assign(new Error('injected cleanup failure'), { code: 'EACCES' });",
+    "  }",
+    "  return originalRemove(path, ...rest);",
+    "};",
+    "syncBuiltinESMExports();",
+    "",
+  ].join("\n"), "utf8");
+  return preload;
+}
+
+function markerFailurePreload(): string {
+  return failurePreload({ failMarkerRename: true });
 }
 
 function seedBundledVersion(home: string, id: string): string {
@@ -457,4 +495,200 @@ test("pack needs a known subcommand", () => {
   const result = runPack(home, []);
   assert.equal(result.status, 2, result.stderr);
   assert.match(result.stderr, /usage: rocky pack add <id> \[--from <dir>\] \| list \| remove <id>/u);
+});
+
+test("prototype-named packs follow the unknown-id contract and change nothing", () => {
+  for (const id of ["constructor", "toString", "__proto__"]) {
+    for (const verb of ["add", "remove"] as const) {
+      const home = temporaryDirectory("rocky-pack-home-");
+      const result = runPack(home, [verb, id]);
+      assert.equal(result.status, 1, `${verb} ${id}: ${result.stderr}`);
+      assert.equal(
+        result.stderr,
+        `rocky: Unknown pack "${id}". Available: rust, typescript.\n`,
+        `${verb} ${id}: inherited properties must not resolve a pack`,
+      );
+      assert.equal(existsSync(join(home, "packs")), false, `${verb} ${id} must not touch pack state`);
+    }
+  }
+
+  const home = temporaryDirectory("rocky-pack-home-");
+  const source = writeDevSource(temporaryDirectory("rocky-pack-dev-"), validDevManifest("rust"));
+  const result = runPack(home, ["add", "constructor", "--from", source]);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stderr, 'rocky: Unknown pack "constructor". Available: rust, typescript.\n');
+  assert.equal(existsSync(join(home, "packs")), false, "an unknown id must be refused before reading the source");
+});
+
+test("a corrupted lock id is refused before any pack state is created", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const source = copyBundledPacks();
+  const lockPath = join(source, "packs.lock.json");
+  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as {
+    packs: Record<string, unknown>;
+  };
+  lock.packs["../escape"] = lock.packs.rust;
+  Object.defineProperty(lock.packs, "__proto__", {
+    value: lock.packs.rust,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`, "utf8");
+
+  const result = runPack(home, ["add", "rust"], {
+    ROCKY_TEST_SEAMS: "1",
+    ROCKY_PACK_SOURCE_DIR: source,
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /^rocky: Pack lock is invalid\. Reinstall Rocky to restore it\.$/mu);
+  assert.match(result.stderr, /packs\.lock\.json$/mu);
+  assert.equal(existsSync(join(home, "packs")), false);
+});
+
+test("remove commits installed.json before deleting and changes nothing when the marker fails", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const destination = seedBundledVersion(home, "rust");
+  const before = readFileSync(join(destination, "concepts.json"));
+
+  const result = runPack(home, ["remove", "rust"], {}, markerFailurePreload());
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /^rocky: Pack state was not updated\. Nothing was removed\.$/mu);
+  assert.deepEqual(readMarker(home), {
+    schema: 1,
+    packs: { rust: { version: "1.0.0", pinned: true } },
+  });
+  assert.deepEqual(readFileSync(join(destination, "concepts.json")), before);
+  assert.deepEqual(sortedEntries(join(home, "packs")), ["installed.json", "rust"]);
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.0.0"]);
+
+  const retry = runPack(home, ["remove", "rust"]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(retry.stderr, "rocky: Removed rust.\n");
+  assert.equal(existsSync(join(home, "packs", "rust")), false);
+});
+
+test("remove rejects an invalid managed entry before deleting valid siblings", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const destination = seedBundledVersion(home, "rust");
+  writeFileSync(join(home, "packs", "rust", "dev"), "not a pack directory\n", "utf8");
+
+  const result = runPack(home, ["remove", "rust"]);
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /^rocky: Pack directory is not a regular directory\. Nothing was removed\.$/mu);
+  assertBundledBytes(home, "rust");
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.0.0", "dev"]);
+  assert.deepEqual(readMarker(home), {
+    schema: 1,
+    packs: { rust: { version: "1.0.0", pinned: true } },
+  });
+
+  rmSync(join(home, "packs", "rust", "dev"));
+  const retry = runPack(home, ["remove", "rust"]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(existsSync(join(home, "packs", "rust")), false);
+});
+
+test("a dev-to-dev change restores the previous bytes when the marker write fails", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const manifest = validDevManifest("rust");
+  const first = writeDevSource(temporaryDirectory("rocky-pack-dev-"), manifest, '{"schema":1,"entries":[{"marker":"first"}]}\n');
+  assert.equal(runPack(home, ["add", "rust", "--from", first]).status, 0);
+  const installedManifest = readFileSync(join(versionDirectory(home, "rust", "dev"), "manifest.json"));
+  const installedConcepts = readFileSync(join(versionDirectory(home, "rust", "dev"), "concepts.json"));
+
+  const second = writeDevSource(temporaryDirectory("rocky-pack-dev-"), manifest, '{"schema":1,"entries":[{"marker":"second"}]}\n');
+  const failed = runPack(home, ["add", "rust", "--from", second], {}, markerFailurePreload());
+
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, /^rocky: installed\.json could not be updated\. The previous pack state remains\.$/mu);
+  assert.deepEqual(readMarker(home), {
+    schema: 1,
+    packs: { rust: { version: "dev", pinned: false } },
+  });
+  assert.deepEqual(readFileSync(join(versionDirectory(home, "rust", "dev"), "manifest.json")), installedManifest);
+  assert.deepEqual(readFileSync(join(versionDirectory(home, "rust", "dev"), "concepts.json")), installedConcepts);
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["dev"]);
+
+  const retry = runPack(home, ["add", "rust", "--from", second]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(
+    readFileSync(join(versionDirectory(home, "rust", "dev"), "concepts.json"), "utf8"),
+    /"marker":"second"/u,
+  );
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["dev"]);
+});
+
+test("a failed first install removes the unreferenced version and leaves no marker", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const source = writeDevSource(temporaryDirectory("rocky-pack-dev-"), validDevManifest("rust"));
+
+  const failed = runPack(home, ["add", "rust", "--from", source], {}, markerFailurePreload());
+
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, /^rocky: installed\.json could not be updated\. The previous pack state remains\.$/mu);
+  assert.equal(existsSync(join(home, "packs", "rust")), false);
+  assert.equal(existsSync(markerPath(home)), false);
+
+  const retry = runPack(home, ["add", "rust", "--from", source]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.deepEqual(readMarker(home), {
+    schema: 1,
+    packs: { rust: { version: "dev", pinned: false } },
+  });
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["dev"]);
+});
+
+test("remove reports a cleanup failure after the commit and a rerun finishes it", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  seedBundledVersion(home, "rust");
+
+  const result = runPack(home, ["remove", "rust"], {}, failurePreload({ removeSuffix: "rust/1.0.0" }));
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(
+    result.stderr,
+    /^rocky: Pack rust was removed from installed\.json, but some files could not be deleted\. Run rocky pack remove rust again\.$/mu,
+  );
+  assert.deepEqual(readMarker(home), { schema: 1, packs: {} });
+  assertBundledBytes(home, "rust");
+
+  const retry = runPack(home, ["remove", "rust"]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(retry.stderr, "rocky: Pack rust is not installed.\n");
+  assert.equal(existsSync(join(home, "packs", "rust")), false);
+});
+
+test("a failed rollback keeps both recoverable paths and a retry finishes the add", () => {
+  const home = temporaryDirectory("rocky-pack-home-");
+  const manifest = validDevManifest("rust");
+  const first = writeDevSource(temporaryDirectory("rocky-pack-dev-"), manifest, '{"schema":1,"entries":[{"marker":"first"}]}\n');
+  assert.equal(runPack(home, ["add", "rust", "--from", first]).status, 0);
+  const second = writeDevSource(temporaryDirectory("rocky-pack-dev-"), manifest, '{"schema":1,"entries":[{"marker":"second"}]}\n');
+
+  const failed = runPack(home, ["add", "rust", "--from", second], {}, failurePreload({
+    failMarkerRename: true,
+    removeSuffix: "rust/dev",
+  }));
+
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(
+    failed.stderr,
+    /^rocky: installed\.json could not be updated and the previous pack files could not be restored\. Run rocky pack add rust again\.$/mu,
+  );
+  assert.match(failed.stderr, /^previous files: .+[/\\]dev\.old-[0-9a-z-]+; new files: .+[/\\]dev$/mu);
+  const entries = sortedEntries(join(home, "packs", "rust"));
+  assert.equal(entries.includes("dev"), true);
+  assert.equal(entries.some((name) => /^dev\.old-[0-9a-z-]+$/u.test(name)), true);
+
+  const retry = runPack(home, ["add", "rust", "--from", second]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.match(
+    readFileSync(join(versionDirectory(home, "rust", "dev"), "concepts.json"), "utf8"),
+    /"marker":"second"/u,
+  );
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["dev"]);
 });
