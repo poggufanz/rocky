@@ -511,6 +511,24 @@ Each Rocky generation request sends `keep_alive: 0`, asking Ollama to unload tha
 
 The optional local AI boundary is fixed plain HTTP to `127.0.0.1` with an explicit port. Each generation request is capped at 64 KiB, each response at 256 KiB, and each request at 20 seconds; `rocky model use` shares a 30-second deadline across installed-model discovery and the capability probe. Invalid, unavailable, cancelled, or over-limit model output falls back to deterministic evidence, and configuration is saved only after both discovery and probe succeed.
 
+## Syntax packs
+
+Rocky Desk's diff chips and card notes read a syntax dictionary from installed language packs. Each pack is data only: one `manifest.json` and one `concepts.json`.
+
+| Command | What it does |
+| --- | --- |
+| `rocky pack add <id>` | Install the bundled latest version of a pack. |
+| `rocky pack list` | Show installed packs, versions, and whether each is pinned. |
+| `rocky pack remove <id>` | Remove one pack and its marker entry. |
+
+The known ids are `rust` and `typescript`. The bundled copy ships inside the npm package under `packs/`; `rocky pack add` reads only that local copy and never touches the network. `packs/packs.lock.json` pins both data files of every released version by sha256. Rocky verifies the bundled bytes before it replaces an installed version, stages the new version beside the old one, and writes `installed.json` through a temp file and rename. `rockyd` repeats the pin check at load time, so an edited file is refused even when the marker names it.
+
+Installed packs live under `ROCKY_HOME/packs/<id>/<version>/` (the default is `~/.rocky/packs/...`), with one schema-1 `installed.json` marker in `ROCKY_HOME/packs/`. Each JSON file is capped at 64 KiB. `rocky pack remove` deletes the pack's version directories and its marker entry. A malformed marker is rebuilt by the next `rocky pack add`; an unreadable marker, a failed checksum, or a failed write leaves the previous marker and pack bytes usable. Add and remove share a local mutation lock, so overlapping commands run one at a time; a lock left by a crashed command is reclaimed.
+
+`rocky pack add <id> --from <dir>` installs a local development directory. It must hold exactly `manifest.json` and `concepts.json`, and `manifest.json` must name the requested id. The install is recorded as unpinned under the `dev` directory and the source manifest is kept byte for byte, so notes from it are labeled `pack <id>@dev`. Pack content rules (EN and ID text, the 160-character summary cap, causal wording, canonical links, known and unique keys) are enforced by `rockyd`; the CLI checks identity, layout, size, and pinned bytes only.
+
+No pack installed for a file's language means no syntax notes for that language. Rocky never downloads a pack automatically.
+
 ## Project structure
 
 ```

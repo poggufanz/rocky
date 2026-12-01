@@ -584,6 +584,58 @@ async function main() {
     installedLock,
     "installed pack files do not match the pinned lock",
   );
+
+  // Real installed-CLI lifecycle: the tarball's own `rocky pack` must install
+  // the pinned Rust pack, prove the installed bytes match the shipped lock,
+  // install and remove an unpinned dev pack, then remove the pinned pack. This
+  // exercises the same marker and directory layout `rockyd` reads.
+  const packHome = join(rockyHome, "packs");
+  const runInstalledPack = (...args) => {
+    const result = childResult(process.execPath, [installedEntry, "pack", ...args], { env });
+    assertSuccess(result, `installed pack ${args.join(" ")}`);
+    assert.equal(result.stdout, "", `installed pack ${args.join(" ")} kept stdout clean`);
+    return result;
+  };
+  const emptyList = runInstalledPack("list");
+  assert.match(emptyList.stderr, /^rocky: No syntax packs installed\.$/m);
+  const pinnedInstall = runInstalledPack("add", "rust");
+  assert.match(pinnedInstall.stderr, /^rocky: Installed rust 1\.0\.0\.$/m);
+  const installedVersion = join(packHome, "rust", "1.0.0");
+  for (const name of ["manifest.json", "concepts.json"]) {
+    const bytes = readFileSync(join(installedVersion, name));
+    assert.equal(
+      createHash("sha256").update(bytes).digest("hex"),
+      installedLock.packs.rust.versions["1.0.0"][name],
+      `installed pack ${name} does not match the shipped lock`,
+    );
+  }
+  assert.deepEqual(JSON.parse(readFileSync(join(packHome, "installed.json"), "utf8")), {
+    schema: 1,
+    packs: { rust: { version: "1.0.0", pinned: true } },
+  });
+  const installedList = runInstalledPack("list");
+  assert.match(installedList.stderr, /^rust 1\.0\.0 \(pinned\)$/m);
+  const devSource = join(packDirectory, "dev-pack");
+  mkdirSync(devSource, { recursive: true });
+  writeFileSync(join(devSource, "manifest.json"), `${JSON.stringify({
+    schema: 1,
+    id: "typescript",
+    version: "9.9.9",
+    files: ["concepts.json"],
+  }, null, 2)}\n`, "utf8");
+  writeFileSync(join(devSource, "concepts.json"), '{"schema":1,"entries":[]}\n', "utf8");
+  const devInstall = runInstalledPack("add", "typescript", "--from", devSource);
+  assert.match(devInstall.stderr, /^rocky: Installed typescript dev\.$/m);
+  assert.equal(existsSync(join(packHome, "typescript", "dev", "manifest.json")), true);
+  assert.match(runInstalledPack("remove", "typescript").stderr, /^rocky: Removed typescript\.$/m);
+  assert.equal(existsSync(join(packHome, "typescript")), false);
+  assert.match(runInstalledPack("remove", "rust").stderr, /^rocky: Removed rust\.$/m);
+  assert.equal(existsSync(join(packHome, "rust")), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(packHome, "installed.json"), "utf8")), {
+    schema: 1,
+    packs: {},
+  });
+
   const installedMetadata = JSON.parse(readFileSync(join(installedRoot, "package.json"), "utf8"));
   assert.equal(installedMetadata.name, PACKAGE_NAME);
   assert.equal(installedMetadata.version, PACKAGE_VERSION);

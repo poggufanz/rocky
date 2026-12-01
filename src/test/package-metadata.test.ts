@@ -41,6 +41,7 @@ const expectedFiles = [
   "assets/gui",
   "assets/teach-agent.md",
   "assets/teach-agent.en.md",
+  "packs",
   "README.md",
   "LICENSE",
   "CHANGELOG.md",
@@ -113,6 +114,8 @@ function allowedPackPath(path: string): boolean {
     || path.startsWith("dist/listening/")
     || path.startsWith("dist/translate/")
     || path.startsWith("dist/desk/")
+    || path === "packs/packs.lock.json"
+    || /^packs\/(?:rust|typescript)\/\d+\.\d+\.\d+\/(?:manifest|concepts)\.json$/.test(path)
     || path.startsWith("assets/gui/")
     || path === "assets/teach-agent.md"
     || path === "assets/teach-agent.en.md";
