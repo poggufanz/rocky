@@ -328,6 +328,39 @@ fn unknown_before_emits_nothing() {
 }
 
 #[test]
+fn unknown_before_reads_neither_object() {
+    let mut fx = Fixture::new();
+    // The baseline is unknown and the after object is missing. The worker must reject the
+    // unknown before-content before it opens the after object, so nothing is read or logged.
+    fx.event("src/a.ts", 200_200, &format!("{:064x}", 92));
+    fx.version("src/b.ts", 200_250, CONCEPT_FILE);
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+    // The barrier job is queued behind the unknown-before job, so its note proves both ran.
+    notes.on_edit(fx.edit(POST_MS, "src/b.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/b.ts:200250")]);
+    let logs = notes.drain_log();
+    assert!(
+        !logs.iter().any(|line| line.contains("object")),
+        "an unknown baseline must not open an object: {logs:?}"
+    );
+}
+
+#[test]
 fn absent_before_treats_file_as_new() {
     let mut fx = Fixture::new();
     fx.version("src/a.ts", 200_200, CONCEPT_FILE);
@@ -461,6 +494,41 @@ fn removed_pack_stops_notes() {
 }
 
 #[test]
+fn uncovered_edit_is_never_queued_or_read() {
+    let mut fx = Fixture::new();
+    // A Markdown target has no pack and its object is missing. It must not take a queue slot,
+    // so the worker never opens the store and no object diagnostic appears.
+    fx.event("docs/notes.md", 200_200, &format!("{:064x}", 93));
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(POST_MS, "docs/notes.md"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+
+    assert_eq!(
+        notes.dispatched_jobs(),
+        0,
+        "an uncovered language spends no queue slot"
+    );
+    assert_eq!(notes.held_edits(), 0, "the dead edit is not kept");
+    assert_no_note_arrives(
+        &mut notes,
+        &fx.allowed(),
+        fx.coverage(),
+        DRAIN_MS,
+        "an uncovered language has no live note",
+    );
+    let logs = notes.drain_log();
+    assert!(
+        !logs.iter().any(|line| line.contains("object")),
+        "an uncovered edit must not read an object: {logs:?}"
+    );
+}
+
+#[test]
 fn live_setting_off_emits_nothing() {
     let mut fx = Fixture::new();
     fx.version("src/a.ts", 200_200, CONCEPT_FILE);
@@ -518,6 +586,48 @@ fn live_setting_off_emits_nothing() {
     );
     let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 300_750);
     assert_eq!(got.len(), 1);
+}
+
+#[test]
+fn same_millisecond_re_enable_still_emits_the_new_edit() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+    let gate = Arc::new(TestGate::closed());
+    let _guard = GateGuard(Arc::clone(&gate));
+    let mut notes = SyntaxNotes::new_with_gate(fx.home_path(), Arc::clone(&gate));
+    let card = fx.card();
+
+    // One job is in flight when the setting goes off.
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+    let off_ms = DRAIN_MS;
+    assert!(
+        notes
+            .service(&fx.allowed(), fx.coverage(), false, off_ms)
+            .is_empty()
+    );
+
+    // The setting is back on and the next edit is dispatched in that same millisecond. The
+    // stale job must go, and the new one must not be mistaken for it.
+    fx.version("src/b.ts", 300_200, CONCEPT_FILE);
+    notes.on_edit(fx.edit(300_000, "src/b.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, 300_050, 300_500)],
+        fx.coverage(),
+        off_ms,
+    );
+
+    gate.release();
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, off_ms);
+    assert_eq!(
+        note_ids(&got),
+        vec![format!("{card}:src/b.ts:300200")],
+        "a new edit at the disable timestamp is not stale"
+    );
 }
 
 #[test]
@@ -1053,7 +1163,12 @@ fn drops_jobs_when_queue_full() {
 #[test]
 fn missing_object_yields_log_not_note() {
     let mut fx = Fixture::new();
-    fx.event("src/a.ts", 200_200, &format!("{:064x}", 99));
+    fx.event_with_refs(
+        "src/a.ts",
+        200_200,
+        &format!("{:064x}", 99),
+        ",\"created\":true",
+    );
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
@@ -1086,7 +1201,7 @@ fn oversized_object_yields_log_not_note() {
         vec![b'x'; MAX_OBJECT_BYTES as usize + 1],
     )
     .unwrap();
-    fx.event("src/a.ts", 200_200, &sha);
+    fx.event_with_refs("src/a.ts", 200_200, &sha, ",\"created\":true");
 
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(POST_MS, "src/a.ts"));

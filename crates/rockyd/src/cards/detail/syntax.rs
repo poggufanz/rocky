@@ -28,17 +28,17 @@ pub(super) fn annotated_rows(
     diff: &TextDiff<'_, '_, str>,
     covered: &dyn Fn(Lang) -> bool,
 ) -> HashMap<usize, Vec<DiffLine>> {
-    annotated_rows_with_skip(path, before, after, diff, covered, &|_| false)
+    annotated_rows_with_skip(path, before, after, diff, covered, &|_| false, None)
 }
 
 /// The first added line a live note can point at: its 1-based number, trimmed text, and the
 /// eligible concepts on it in source order.
 ///
 /// Builds the diff exactly as the card detail does, then walks added rows in after-file order.
-/// `skip` filters concepts the daemon will not send again today. Skipped concepts are removed
-/// before they can occupy a per-line or per-hunk slot, so an earlier row full of skipped
-/// concepts cannot hide a later eligible one. Spans come back relative to the trimmed line,
-/// which is cut to [`LIVE_LINE_CHARS`]; concepts past the cut are dropped.
+/// `skip` filters concepts the daemon will not send again today. Skipped concepts, and concepts
+/// outside the part of the row a note can show, are removed before they can occupy a per-line or
+/// per-hunk slot, so an earlier row full of them cannot hide a later eligible one. Spans come
+/// back relative to the trimmed line, which is cut to [`LIVE_LINE_CHARS`].
 pub(crate) fn first_live_line(
     path: &str,
     before: &str,
@@ -49,7 +49,15 @@ pub(crate) fn first_live_line(
     let before = before.replace("\r\n", "\n");
     let after = after.replace("\r\n", "\n");
     let diff = TextDiff::from_lines(&before, &after);
-    let annotated = annotated_rows_with_skip(path, &before, &after, &diff, covered, skip);
+    let annotated = annotated_rows_with_skip(
+        path,
+        &before,
+        &after,
+        &diff,
+        covered,
+        skip,
+        Some(LIVE_LINE_CHARS),
+    );
     let mut rows: Vec<usize> = annotated.keys().copied().collect();
     rows.sort_unstable();
 
@@ -73,17 +81,16 @@ pub(crate) fn first_live_line(
             text.push_str(&chunk.text);
         }
 
-        let lead = (text.len() - text.trim_start().len()) as u32;
-        let line: String = text.trim().chars().take(LIVE_LINE_CHARS).collect();
-        let end = lead + line.len() as u32;
+        let (line, lead, end) = live_line(&text, LIVE_LINE_CHARS);
         let mut kept: Vec<DiffSyntaxNote> = notes
             .into_iter()
-            .filter(|note| note.span[0] >= lead && note.span[1] <= end)
+            .filter(|note| note.span[0] as usize >= lead && note.span[1] as usize <= end)
             .take(NOTES_PER_LINE)
             .collect();
         if kept.is_empty() {
             continue;
         }
+        let lead = lead as u32;
         for note in &mut kept {
             note.span = [note.span[0] - lead, note.span[1] - lead];
             note.symbol = note.symbol.and_then(|[start, stop]| {
@@ -95,6 +102,20 @@ pub(crate) fn first_live_line(
     None
 }
 
+/// The trimmed line a live note points at, the byte offset its first character sits at, and the
+/// byte end of the part a note may cover.
+fn live_line(text: &str, max_chars: usize) -> (String, usize, usize) {
+    let lead = text.len() - text.trim_start().len();
+    let line: String = text.trim().chars().take(max_chars).collect();
+    let end = lead + line.len();
+    (line, lead, end)
+}
+
+/// Annotates the added side, optionally as far as a live note can show it.
+///
+/// `max_live_chars` drops every concept outside the trimmed, cut line before it can mark that
+/// concept seen or spend a per-line or per-hunk slot on a row that produces no note. `None` keeps
+/// the card diff, which carries the whole line.
 fn annotated_rows_with_skip(
     path: &str,
     before: &str,
@@ -102,6 +123,7 @@ fn annotated_rows_with_skip(
     diff: &TextDiff<'_, '_, str>,
     covered: &dyn Fn(Lang) -> bool,
     skip: &dyn Fn(u8) -> bool,
+    max_live_chars: Option<usize>,
 ) -> HashMap<usize, Vec<DiffLine>> {
     if !diff
         .ops()
@@ -201,11 +223,20 @@ fn annotated_rows_with_skip(
                 if seen.len() == NOTES_PER_HUNK {
                     break;
                 }
-                notes.retain(|note| !skip(note.concept.wire_id()) && !seen.contains(&note.concept));
+                let text = display_text(diff.new_slice(row).unwrap_or_default());
+                let window = max_live_chars.map(|max| {
+                    let (_, lead, end) = live_line(text, max);
+                    (lead, end)
+                });
+                notes.retain(|note| {
+                    window.is_none_or(|(lead, end)| {
+                        note.token_span.0 >= lead && note.token_span.1 <= end
+                    }) && !skip(note.concept.wire_id())
+                        && !seen.contains(&note.concept)
+                });
                 if notes.is_empty() {
                     continue;
                 }
-                let text = display_text(diff.new_slice(row).unwrap_or_default());
                 let mut chunks = Vec::new();
                 push_chunked_diff_lines_with_limit(
                     &mut chunks,
@@ -213,7 +244,7 @@ fn annotated_rows_with_skip(
                     text,
                     MAX_SINGLE_LINE_BYTES - WIRE_HEADROOM,
                 );
-                attach_notes(&mut chunks, text, notes, &mut seen, skip);
+                attach_notes(&mut chunks, text, notes, &mut seen);
                 annotated.insert(row, chunks);
             }
         }
@@ -444,7 +475,6 @@ fn attach_notes(
     text: &str,
     notes: Vec<SyntaxOccurrence<'_>>,
     seen: &mut HashSet<SyntaxConceptId>,
-    skip: &dyn Fn(u8) -> bool,
 ) {
     let mut notes = notes.into_iter().peekable();
     let mut offset = 0;
@@ -461,9 +491,6 @@ fn attach_notes(
             }
             let note = notes.next().unwrap();
             let (start, stop) = note.token_span;
-            if skip(note.concept.wire_id()) {
-                continue;
-            }
             if let Some(span) = project(start, stop)
                 && seen.insert(note.concept)
             {
@@ -599,6 +626,38 @@ mod tests {
         assert_eq!(line, "e?: Partial<T>;");
         let concepts: Vec<u8> = notes.iter().map(|note| note.concept).collect();
         assert_eq!(concepts, vec![SyntaxConceptId::PartialType.wire_id()]);
+    }
+
+    #[test]
+    fn first_live_line_ignores_concepts_past_the_cut_on_an_earlier_row() {
+        // The first added row runs past the 200-character cut, so its concepts sit where a
+        // live note cannot point. They must not mark the concepts seen or spend the hunk
+        // budget, or the same concepts on the short row after them would be hidden.
+        let filler: String = (0..30)
+            .map(|index| format!("p{index:03}: string; "))
+            .collect();
+        let before = "type T = {\n};\n";
+        let after = format!("type T = {{\n    {filler}zz?: unknown;\n    y?: unknown;\n}};\n");
+
+        let diff = TextDiff::from_lines(before, &after);
+        let annotated = annotated_rows("t.ts", before, &after, &diff, &|_| true);
+        assert!(
+            annotated.contains_key(&1),
+            "the long row must carry concepts or this test proves nothing"
+        );
+
+        let (line_no, line, notes) = first_live_line("t.ts", before, &after, &|_| true, &|_| false)
+            .expect("the short row after the long one is eligible");
+
+        assert_eq!(line_no, 3);
+        assert_eq!(line, "y?: unknown;");
+        assert_eq!(
+            notes.iter().map(|note| note.concept).collect::<Vec<_>>(),
+            vec![
+                SyntaxConceptId::OptionalProperty.wire_id(),
+                SyntaxConceptId::UnknownType.wire_id(),
+            ]
+        );
     }
 
     #[test]

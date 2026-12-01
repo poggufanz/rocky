@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use capture_loop::CaptureLoop;
 use guard_loop::GuardLoop;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use rocky_facts::lang_for_path;
 use rocky_proto::history::{HISTORY_VERSION, HistoryBody, HistoryLine};
 use rocky_proto::paths::{
     canonical_path, desk_dir, history_dir, log_path, rocky_home, settings_path, spool_dir,
@@ -41,7 +42,7 @@ use rockyd::settings;
 use rockyd::spool::{Ingestor, MAX_BYTES, MAX_FILES, prune};
 use rockyd::state::StatusState;
 use rockyd::syntax_notes::SyntaxNotes;
-use rockyd::syntax_pack::InstalledPacks;
+use rockyd::syntax_pack::{InstalledPacks, PackCoverage};
 use rockyd::translate::Translator;
 use serde_json::Value;
 
@@ -341,6 +342,7 @@ fn main() {
             if route_syntax_note_ack(&ctrl, &mut syntax, now_ms()) {
                 continue;
             }
+            apply_note_setting(&ctrl, &mut syntax);
             let owned_roots = captures.owned_roots();
             if let LoopAction::Stop {
                 id,
@@ -631,11 +633,14 @@ fn rescan_with(
     if cards_enabled {
         let flushes = cards.on_ingest(&out, &mut cached_resolve, now);
         if let Some(cap) = captures {
-            let live_on = shared.lock().unwrap().settings.syntax_notes_live;
+            let (live_on, covered) = {
+                let s = shared.lock().unwrap();
+                (s.settings.syntax_notes_live, s.packs.coverage())
+            };
             if live_on && flushes.iter().any(|request| request.edit.is_some()) {
                 // Apply pending consent changes before admitting edits from the child's root list.
                 cap.refresh_inputs_if_needed(&guards.allowed_roots());
-                hand_flush_edits(&flushes, &cap.allowed_owned_roots(), syntax);
+                hand_flush_edits(&flushes, &cap.allowed_owned_roots(), syntax, &covered);
             }
             for req in flushes {
                 cap.flush(&req.root, now);
@@ -660,12 +665,15 @@ fn rescan_with(
 ///
 /// Only a direct `EditDone` flush carries an edit, and only a root capture owns right now is
 /// admitted: command flushes and turn-close catch-ups reach capture exactly as before, and an
-/// unowned repo never enters the awaited map or logs its path on expiry. A caller without a live
-/// channel, or with the live setting off, admits no edit at all.
+/// unowned repo never enters the awaited map or logs its path on expiry. An edit whose language
+/// has no installed pack can never produce a note, so it is rejected here too and cannot replace
+/// an awaited covered edit for the same root. A caller without a live channel, or with the live
+/// setting off, admits no edit at all.
 fn hand_flush_edits(
     flushes: &[FlushRequest],
     owned_roots: &std::collections::BTreeSet<String>,
     mut notes: Option<&mut SyntaxNotes>,
+    covered: &PackCoverage,
 ) {
     let Some(notes) = notes.as_mut() else {
         return;
@@ -674,7 +682,7 @@ fn hand_flush_edits(
         let Some(edit) = req.edit.clone() else {
             continue;
         };
-        if root_allowed(&edit.root, owned_roots) {
+        if root_allowed(&edit.root, owned_roots) && covered.covers(lang_for_path(&edit.file_rel)) {
             notes.on_edit(edit);
         }
     }
@@ -756,6 +764,20 @@ fn route_syntax_note_ack(ctrl: &Control, notes: &mut SyntaxNotes, now_ms: u64) -
     };
     notes.on_ack(ack, now_ms);
     true
+}
+
+/// Applies a live-setting disable to the worker the moment its control arrives.
+///
+/// The loop reads controls in one pass, so the setting can be off and on again before the next
+/// broadcast pass looks at it. Invalidating here, rather than waiting for `service` to see the
+/// setting off, keeps a same-pass toggle from reviving a result computed under the old setting.
+fn apply_note_setting(ctrl: &Control, notes: &mut SyntaxNotes) {
+    if let Control::Set { name, value, .. } = ctrl
+        && name == "syntax_notes_live"
+        && value.as_bool() == Some(false)
+    {
+        notes.live_off();
+    }
 }
 
 fn service_cards(
@@ -2888,6 +2910,17 @@ mod tests {
         turn: &str,
         at: u64,
     ) -> Vec<(rocky_proto::hook::HookEvent, u64)> {
+        note_edit_events_for(cwd, session, turn, at, "src/a.ts")
+    }
+
+    /// Replays one direct edit of `file_rel` the way the hook stream delivers it.
+    fn note_edit_events_for(
+        cwd: &str,
+        session: &str,
+        turn: &str,
+        at: u64,
+        file_rel: &str,
+    ) -> Vec<(rocky_proto::hook::HookEvent, u64)> {
         use rocky_proto::hook::{Capture, parse_hook_payload_for};
 
         let event = |name: &str, value: serde_json::Value, ms: u64| {
@@ -2926,7 +2959,7 @@ mod tests {
                 serde_json::json!({
                     "tool_name": "Edit",
                     "tool_use_id": "edit-1",
-                    "tool_input": {"file_path": format!("{cwd}/src/a.ts")},
+                    "tool_input": {"file_path": format!("{cwd}/{file_rel}")},
                 }),
                 at + 50,
             ),
@@ -2935,7 +2968,7 @@ mod tests {
                 serde_json::json!({
                     "tool_name": "Edit",
                     "tool_use_id": "edit-1",
-                    "tool_input": {"file_path": format!("{cwd}/src/a.ts")},
+                    "tool_input": {"file_path": format!("{cwd}/{file_rel}")},
                 }),
                 at + 100,
             ),
@@ -2974,6 +3007,41 @@ mod tests {
             started_ms: post_ms + 10,
             at_ms: post_ms + 40,
             coverage: "complete".into(),
+        }
+    }
+
+    /// One direct-edit flush for `file_rel`, as the engine emits after a tool call.
+    fn note_flush(root: &str, post_ms: u64, file_rel: &str) -> FlushRequest {
+        use rockyd::syntax_notes::EditSeen;
+
+        let agent = AgentKey {
+            session_id: "note-session".into(),
+            agent_id: String::new(),
+        };
+        FlushRequest {
+            root: root.to_string(),
+            post_ms,
+            agent: agent.clone(),
+            started_ms: post_ms.saturating_sub(50),
+            edit: Some(EditSeen {
+                card_id: rockyd::cards::harness_card_id("note-session", "", "note-turn"),
+                agent,
+                root: root.to_string(),
+                pre_ms: post_ms.saturating_sub(50),
+                post_ms,
+                file_rel: file_rel.to_string(),
+            }),
+        }
+    }
+
+    /// One `set` control for the live syntax-note setting, as the desk sends it.
+    fn live_control(value: bool) -> Control {
+        let (reply, _rx) = mpsc::sync_channel(1);
+        Control::Set {
+            id: 1,
+            name: "syntax_notes_live".into(),
+            value: serde_json::json!(value),
+            reply,
         }
     }
 
@@ -3045,7 +3113,13 @@ mod tests {
             flush.edit.is_some(),
             "the replay must carry edit facts or the no-pack case proves nothing"
         );
-        hand_flush_edits(&flushes, &owned, Some(&mut syntax));
+        let covered = shared.lock().unwrap().packs.coverage();
+        hand_flush_edits(&flushes, &owned, Some(&mut syntax), &covered);
+        assert_eq!(
+            syntax.held_edits(),
+            0,
+            "an uncovered edit is not awaited, so the worker never reads it"
+        );
         service_syntax_notes(
             &mut syntax,
             &[note_receipt(&root, post_ms)],
@@ -3113,7 +3187,12 @@ mod tests {
             &mut |_| repo.clone(),
             now_ms(),
         );
-        hand_flush_edits(&flushes, &owned, Some(&mut syntax));
+        hand_flush_edits(
+            &flushes,
+            &owned,
+            Some(&mut syntax),
+            &shared.lock().unwrap().packs.coverage(),
+        );
         service_syntax_notes(
             &mut syntax,
             &[note_receipt(&root, post_ms)],
@@ -3213,7 +3292,12 @@ mod tests {
             flush.edit.as_ref().map(|edit| edit.file_rel.as_str()),
             Some("src/a.ts")
         );
-        hand_flush_edits(&flushes, &owned, Some(&mut syntax));
+        hand_flush_edits(
+            &flushes,
+            &owned,
+            Some(&mut syntax),
+            &shared.lock().unwrap().packs.coverage(),
+        );
 
         let drain = post_ms + 41;
         service_syntax_notes(
@@ -3341,7 +3425,12 @@ mod tests {
             flushes.iter().all(|flush| flush.edit.is_none()),
             "{flushes:?}"
         );
-        hand_flush_edits(&flushes, &owned, Some(&mut syntax));
+        hand_flush_edits(
+            &flushes,
+            &owned,
+            Some(&mut syntax),
+            &shared.lock().unwrap().packs.coverage(),
+        );
         service_syntax_notes(
             &mut syntax,
             &[note_receipt(&root, post_ms)],
@@ -3421,11 +3510,16 @@ mod tests {
 
         /// Replays one eligible edit, hands its flush to the worker, and returns `post_ms`.
         fn edit(&mut self, session: &str, turn: &str, at: u64) -> u64 {
+            self.edit_file(session, turn, at, "src/a.ts")
+        }
+
+        /// Replays one edit of `file_rel`, hands its flush to the worker, and returns `post_ms`.
+        fn edit_file(&mut self, session: &str, turn: &str, at: u64, file_rel: &str) -> u64 {
             let post_ms = at + 100;
             write_note_version(
                 &self.home,
                 &self.root,
-                "src/a.ts",
+                file_rel,
                 post_ms,
                 &format!("{post_ms:064x}"),
                 CONCEPT_FILE,
@@ -3433,7 +3527,7 @@ mod tests {
             let repo = self.repo.clone();
             let flushes = self.engine.on_ingest(
                 &rockyd::spool::IngestOutput {
-                    events: note_edit_events(&self.root, session, turn, at),
+                    events: note_edit_events_for(&self.root, session, turn, at, file_rel),
                     ..Default::default()
                 },
                 &mut |_| repo.clone(),
@@ -3443,7 +3537,8 @@ mod tests {
                 flushes.iter().any(|flush| flush.edit.is_some()),
                 "the replay must carry edit facts: {flushes:?}"
             );
-            hand_flush_edits(&flushes, &self.owned, Some(&mut self.syntax));
+            let covered = self.coverage();
+            hand_flush_edits(&flushes, &self.owned, Some(&mut self.syntax), &covered);
             post_ms
         }
 
@@ -3544,6 +3639,52 @@ mod tests {
             notes.log_text().contains("notes dropped not_allowed=1"),
             "the drop is disclosed: {:?}",
             notes.log_text()
+        );
+    }
+
+    #[test]
+    fn live_off_and_on_in_one_control_pass_still_drops_in_flight_notes() {
+        let mut notes = NoteLoop::with_typescript_pack();
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = notes.edit("note-session", "note-turn", at);
+        let receipt = notes.receipt(post_ms);
+        let covered = notes.coverage();
+        notes.syntax.on_capture(&[receipt], covered, post_ms + 41);
+        wait_note_pending(&mut notes, 1);
+
+        // The desk disables and re-enables live notes before the next service pass, so that
+        // pass only sees the setting on. The note computed under the old setting must not
+        // surface under the new one.
+        apply_note_setting(&live_control(false), &mut notes.syntax);
+        apply_note_setting(&live_control(true), &mut notes.syntax);
+        let owned = notes.owned.clone();
+        notes.service(&[], &owned, post_ms + 300);
+
+        assert!(
+            notes.notes().is_empty(),
+            "a note from before the disable must not surface after the same-pass re-enable"
+        );
+        assert!(
+            notes
+                .log_text()
+                .contains("syntax-note: notes dropped live_off=1"),
+            "the stale drop is disclosed: {:?}",
+            notes.log_text()
+        );
+
+        // The setting is on again, so a later eligible edit still emits.
+        let next = notes.edit("note-session", "note-turn-2", post_ms + 1_000);
+        let receipt = notes.receipt(next);
+        let covered = notes.coverage();
+        notes
+            .syntax
+            .on_capture(&[receipt], covered, post_ms + 1_141);
+        wait_note_pending(&mut notes, 1);
+        notes.service(&[], &owned, post_ms + 1_200);
+        assert_eq!(
+            notes.notes().len(),
+            1,
+            "live notes still work after the toggle"
         );
     }
 
@@ -3681,15 +3822,64 @@ mod tests {
             flushes.iter().all(|flush| flush.edit.is_some()),
             "the edit flush carries edit facts"
         );
+        let covered = notes.coverage();
         hand_flush_edits(
             &flushes,
             &std::collections::BTreeSet::new(),
             Some(&mut notes.syntax),
+            &covered,
         );
         assert_eq!(
             notes.held_edits(),
             0,
             "an unowned repo must not enter the awaited map"
+        );
+    }
+
+    #[test]
+    fn uncovered_edit_is_not_awaited_and_cannot_displace_a_covered_one() {
+        let mut notes = NoteLoop::with_typescript_pack();
+        let covered = notes.coverage();
+
+        // A Markdown edit has no pack: it must never enter the awaited map or spend a job.
+        let markdown = note_flush(&notes.root, 200_100, "docs/notes.md");
+        hand_flush_edits(&[markdown], &notes.owned, Some(&mut notes.syntax), &covered);
+        assert_eq!(
+            notes.held_edits(),
+            0,
+            "an uncovered language is not awaited"
+        );
+        assert_eq!(
+            notes.dispatched_jobs(),
+            0,
+            "an uncovered edit queues nothing and reads nothing"
+        );
+        assert!(
+            !notes.log_text().contains("object"),
+            "an uncovered edit logs no object diagnostic: {:?}",
+            notes.log_text()
+        );
+
+        // A covered edit is awaited. A later uncovered edit for the same root arrives before its
+        // capture and must not replace it: the receipt still starts the covered job.
+        let at = now_ms().saturating_sub(2_000);
+        let post_ms = notes.edit("note-session", "note-turn", at);
+        assert_eq!(notes.held_edits(), 1, "the covered edit is awaited");
+        let markdown = note_flush(&notes.root, post_ms + 100, "docs/notes.md");
+        hand_flush_edits(&[markdown], &notes.owned, Some(&mut notes.syntax), &covered);
+        assert_eq!(
+            notes.held_edits(),
+            1,
+            "an uncovered edit must not displace the covered await"
+        );
+
+        let owned = notes.owned.clone();
+        let receipt = notes.receipt(post_ms);
+        notes.service(&[receipt], &owned, post_ms + 141);
+        assert_eq!(
+            notes.dispatched_jobs(),
+            1,
+            "the covered edit still dispatches its job"
         );
     }
 

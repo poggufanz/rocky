@@ -96,9 +96,10 @@ const SERVED_TTL_MS: u64 = 2 * WINDOW_CAP_MS;
 /// Longest value copied into a log field, so one event stays one bounded line.
 const MAX_LOG_FIELD_CHARS: usize = 200;
 
-/// Test-only marker: an edit target that makes one job panic inside the worker.
+/// Test-only marker: an edit target that makes one job panic inside the worker. Its source
+/// extension keeps it covered, so the job reaches the panic probe with no test branch.
 #[cfg(test)]
-const PANIC_TARGET: &str = "\u{0}syntax-note-test-probe";
+const PANIC_TARGET: &str = "\u{0}syntax-note-test-probe.ts";
 
 /// One direct edit the daemon captured and the worker awaits a capture for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +136,8 @@ struct Job {
     at_ms: u64,
     /// Daemon time when the capture was handed over; ages dedupe memory.
     capture_ms: u64,
+    /// Live-setting epoch when the daemon dispatched the job.
+    live_epoch: u64,
     /// Installed pack coverage when the daemon dispatched the job.
     covered: PackCoverage,
     /// Concepts a Desk already rendered today when the daemon dispatched the job.
@@ -146,7 +149,7 @@ enum WorkerMsg {
     Note {
         root: String,
         note: SyntaxNote,
-        capture_ms: u64,
+        live_epoch: u64,
     },
     Log(String),
 }
@@ -321,12 +324,12 @@ struct PendingNote {
 
 /// One finished note plus the root it was built for, so the broadcast gate can drop it.
 ///
-/// The root never enters a note: it is kept only here, inside the daemon. `capture_ms` is the
-/// job's dispatch time, which is what a later setting-off pass uses to reject stale results.
+/// The root never enters a note: it is kept only here, inside the daemon. `live_epoch` is the
+/// job's dispatch epoch, which is what a later disable uses to reject a stale result.
 struct QueuedNote {
     root: String,
     note: SyntaxNote,
-    capture_ms: u64,
+    live_epoch: u64,
 }
 
 /// One emitted note the daemon still accepts acks for.
@@ -348,9 +351,10 @@ pub struct SyntaxNotes {
     /// Concept wire id -> UTC day it was last rendered, so it is sent once per day.
     // ponytail: UTC day, in-memory; exposure log persists this later
     days: HashMap<u8, u64>,
-    /// Daemon time of the last pass with the live setting off; notes dispatched at or before it
-    /// are stale and must not surface after re-enable.
-    muted_ms: u64,
+    /// Monotonic invalidation of the live setting. Every disable advances it, and a result
+    /// dispatched under an older epoch is never surfaced after re-enable, whatever the clock
+    /// says.
+    live_epoch: u64,
     dropped: u64,
     /// Jobs handed to the worker, for tests that prove a revoked receipt dispatched none.
     dispatched: u64,
@@ -392,7 +396,7 @@ impl SyntaxNotes {
             log,
             remembered: VecDeque::new(),
             days: HashMap::new(),
-            muted_ms: 0,
+            live_epoch: 0,
             dropped: 0,
             dispatched: 0,
         }
@@ -428,10 +432,11 @@ impl SyntaxNotes {
     /// Queues one job for each awaited edit this capture covers.
     ///
     /// A capture only serves an edit when it began at or after the edit and its end is the
-    /// window the worker reads through. Each job snapshots the pack coverage and the concepts
-    /// already rendered today, so the worker can drop an uncovered language or an ineligible
-    /// concept without spending a slot on it. Jobs that do not fit in the queue are dropped and
-    /// counted; `on_capture` never blocks the daemon.
+    /// window the worker reads through. An edit whose language has no installed pack can never
+    /// produce a note, so it is dropped here instead of taking a queue slot; every queued job
+    /// snapshots the pack coverage, the live-setting epoch, and the concepts already rendered
+    /// today. Jobs that do not fit in the queue are dropped and counted; `on_capture` never
+    /// blocks the daemon.
     pub fn on_capture(&mut self, results: &[CaptureResult], covered: PackCoverage, now_ms: u64) {
         self.expire_awaited(now_ms);
         let today = now_ms / DAY_MS;
@@ -441,25 +446,33 @@ impl SyntaxNotes {
             .filter(|(_, day)| **day == today)
             .map(|(concept, _)| *concept)
             .collect();
-        let jobs: Vec<Job> = self
-            .awaited
-            .iter()
-            .filter_map(|(root, edit)| {
-                let window = matching_capture(edit.post_ms, root, results)?;
-                Some(Job {
-                    key: edit.agent.clone(),
-                    card_id: edit.card_id.clone(),
-                    root: root.clone(),
-                    file_rel: edit.file_rel.clone(),
-                    pre_ms: edit.pre_ms,
-                    post_ms: edit.post_ms,
-                    at_ms: window.at_ms,
-                    capture_ms: now_ms,
-                    covered,
-                    shown_today: shown_today.clone(),
-                })
-            })
-            .collect();
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut dead: Vec<String> = Vec::new();
+        for (root, edit) in &self.awaited {
+            let Some(window) = matching_capture(edit.post_ms, root, results) else {
+                continue;
+            };
+            if !covered.covers(lang_for_path(&edit.file_rel)) {
+                dead.push(root.clone());
+                continue;
+            }
+            jobs.push(Job {
+                key: edit.agent.clone(),
+                card_id: edit.card_id.clone(),
+                root: root.clone(),
+                file_rel: edit.file_rel.clone(),
+                pre_ms: edit.pre_ms,
+                post_ms: edit.post_ms,
+                at_ms: window.at_ms,
+                capture_ms: now_ms,
+                live_epoch: self.live_epoch,
+                covered,
+                shown_today: shown_today.clone(),
+            });
+        }
+        for root in dead {
+            self.awaited.remove(&root);
+        }
         for job in jobs {
             let root = job.root.clone();
             match self.jobs.try_send(job) {
@@ -495,8 +508,8 @@ impl SyntaxNotes {
     /// race the job could not see. Both are rechecked against the current values.
     ///
     /// With the live setting off nothing is emitted: awaited edits and pending notes are
-    /// discarded, and every result dispatched at or before that pass is remembered as muted, so
-    /// re-enabling cannot surface a stale note.
+    /// discarded, and the epoch advances, so every result dispatched earlier is rejected when
+    /// the setting comes back on.
     pub fn service(
         &mut self,
         allowed: &BTreeSet<String>,
@@ -506,17 +519,7 @@ impl SyntaxNotes {
     ) -> Vec<ServerMsg> {
         self.pump();
         if !live_on {
-            self.muted_ms = now_ms;
-            let edits = self.awaited.len();
-            self.awaited.clear();
-            let notes = self.pending.len();
-            self.pending.clear();
-            if edits > 0 {
-                self.push_log(format!("syntax-note: edits dropped live_off={edits}"));
-            }
-            if notes > 0 {
-                self.push_log(format!("syntax-note: notes dropped live_off={notes}"));
-            }
+            self.live_off();
             return Vec::new();
         }
         self.forget_disallowed(allowed);
@@ -526,7 +529,7 @@ impl SyntaxNotes {
         let mut stale = 0usize;
         let mut uncovered = 0usize;
         for mut queued in drained {
-            if queued.capture_ms <= self.muted_ms {
+            if queued.live_epoch != self.live_epoch {
                 stale += 1;
                 continue;
             }
@@ -554,6 +557,26 @@ impl SyntaxNotes {
             ));
         }
         out
+    }
+
+    /// Turns the worker off: advances the epoch and discards held work.
+    ///
+    /// The daemon applies this as soon as a disable control arrives, so an enable in the same
+    /// drain pass cannot revive anything computed under the old setting. The epoch only moves
+    /// forward and never consults the clock, so same-millisecond edits and clock steps keep
+    /// their order.
+    pub fn live_off(&mut self) {
+        self.live_epoch = self.live_epoch.wrapping_add(1);
+        let edits = self.awaited.len();
+        self.awaited.clear();
+        let notes = self.pending.len();
+        self.pending.clear();
+        if edits > 0 {
+            self.push_log(format!("syntax-note: edits dropped live_off={edits}"));
+        }
+        if notes > 0 {
+            self.push_log(format!("syntax-note: notes dropped live_off={notes}"));
+        }
     }
 
     /// Awaited direct edits the worker still holds for a capture (test seam).
@@ -671,7 +694,7 @@ impl SyntaxNotes {
                 WorkerMsg::Note {
                     root,
                     note,
-                    capture_ms,
+                    live_epoch,
                 } => {
                     if self.pending.len() >= MAX_PENDING {
                         self.pending.pop_front();
@@ -680,7 +703,7 @@ impl SyntaxNotes {
                     self.pending.push_back(QueuedNote {
                         root,
                         note,
-                        capture_ms,
+                        live_epoch,
                     });
                 }
                 WorkerMsg::Log(line) => self.push_log(line),
@@ -785,6 +808,12 @@ fn run_job(
     let started = Instant::now();
     let budget = Duration::from_millis(budget_ms);
 
+    // A pack can be removed between dispatch and this job. Reject the file's language before
+    // the store is opened, so an uncovered edit costs no read and no object diagnostic.
+    if !job.covered.covers(lang_for_path(&job.file_rel)) {
+        return;
+    }
+
     #[cfg(test)]
     if job.file_rel == PANIC_TARGET {
         send_log(results, "syntax-note: test panic armed");
@@ -846,6 +875,11 @@ fn run_job(
             send_log(results, &abandoned(job, budget_ms));
             return;
         }
+        // An unknown baseline can never be diffed, so reject it before opening the after
+        // object: no read and no misleading missing/too-large line for a file that has no note.
+        if matches!(version.before(), Before::Unknown) {
+            continue;
+        }
         let Some(after) = object_text(store, &version, results) else {
             continue;
         };
@@ -890,7 +924,7 @@ fn run_job(
         let _ = results.send(WorkerMsg::Note {
             root: job.root.clone(),
             note: pending.note,
-            capture_ms: job.capture_ms,
+            live_epoch: job.live_epoch,
         });
         trimmed = trimmed.saturating_add(served.mark(&job.root, &pending.file, pending.ts));
     }
