@@ -46,6 +46,12 @@ pub enum Publication {
     Current(u32),
     Pending,
     Rejected,
+    Removed,
+}
+
+pub enum PublicationMode<'a> {
+    Publish(Option<&'a Card>),
+    Recover,
 }
 
 impl CardStore {
@@ -92,20 +98,37 @@ impl CardStore {
     pub fn poll_publish(
         &mut self,
         card: &Card,
-        previous: Option<&Card>,
+        mode: PublicationMode<'_>,
+        target_seen: &mut bool,
         rotation_failed: impl FnOnce(io::Error),
     ) -> io::Result<Publication> {
+        if self.removed {
+            return Ok(Publication::Removed);
+        }
+        let path = card_file_path(&self.rocky_home, &card.repo_id)?;
+        if *target_seen {
+            ensure_regular_file(&path)?;
+        }
         if self
             .loading
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
+            || !self.poll_refresh(&path)?
         {
+            // Another candidate can finish the shared scan before this one polls again.
+            *target_seen =
+                *target_seen || fs::symlink_metadata(&path).is_ok_and(|meta| is_real_file(&meta));
             return Ok(Publication::Pending);
         }
-        let path = self.prepare_append(card)?;
-        if !self.poll_refresh()? {
-            return Ok(Publication::Pending);
-        }
+        let PublicationMode::Publish(previous) = mode else {
+            let matching = self
+                .latest_card(&card.card_id)
+                .filter(|stored| replay_matches(card, stored));
+            return Ok(matching.map_or(Publication::Rejected, |stored| {
+                Publication::Current(stored.rev)
+            }));
+        };
+        ensure_cards_dir(&self.rocky_home)?;
         self.publish_cached(card, previous, &path, |error| {
             rotation_failed(error);
             Ok(())
@@ -131,20 +154,17 @@ impl CardStore {
         path: &Path,
         rotation_failed: impl FnOnce(io::Error) -> io::Result<()>,
     ) -> io::Result<Publication> {
-        if let Some(stored) = self.latest_card(&card.card_id) {
-            if stored == card {
+        let latest = self.latest_card(&card.card_id);
+        if let Some(stored) = latest {
+            if stored == card || (previous.is_none() && replay_matches(card, stored)) {
                 return Ok(Publication::Current(stored.rev));
             }
-            if previous.is_none() && card.rev != stored.rev {
-                let mut replay = card.clone();
-                replay.rev = stored.rev;
-                if &replay == stored {
-                    return Ok(Publication::Current(stored.rev));
-                }
-            }
-            if card.rev <= stored.rev || Some(stored) != previous {
+            if card.rev <= stored.rev {
                 return Ok(Publication::Rejected);
             }
+        }
+        if latest != previous {
+            return Ok(Publication::Rejected);
         }
         self.append_row(card, path, rotation_failed)?;
         Ok(Publication::Appended)
@@ -304,12 +324,22 @@ impl CardStore {
         }))
     }
 
-    fn poll_refresh(&mut self) -> io::Result<bool> {
+    fn poll_refresh(&mut self, target: &Path) -> io::Result<bool> {
         if let Some(worker) = self.loading.take() {
             let loaded = worker
                 .join()
                 .map_err(|_| io::Error::other("card log loader panicked"))?;
-            self.install_files(loaded)?;
+            check_cards_dir(&self.rocky_home)?;
+            if self.files.contains_key(target) || loaded.iter().any(|(path, _)| path == target) {
+                ensure_regular_file(target)?;
+            }
+            self.install_files(loaded.into_iter().filter(|(path, loaded)| {
+                // A vanished unrelated log cannot supply a predecessor in the current view.
+                path == target
+                    || loaded.is_ok()
+                    || !fs::symlink_metadata(path)
+                        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+            }))?;
         }
         // Recheck membership and stamps after the worker returns. Purge can change them.
         let changed = self.changed_files()?;
@@ -409,6 +439,15 @@ impl CardStore {
         self.files.retain(|path, _| seen.contains(path));
         result.map(|()| changed)
     }
+}
+
+fn replay_matches(card: &Card, stored: &Card) -> bool {
+    if card.rev == stored.rev {
+        return card == stored;
+    }
+    let mut replay = card.clone();
+    replay.rev = stored.rev;
+    &replay == stored
 }
 
 fn card_sort_key(card: &Card) -> u64 {
@@ -1059,7 +1098,7 @@ mod tests {
 
     #[test]
     fn round4_cold_publication_checks_rootless_and_unrelated_logs_off_thread() {
-        use super::Publication;
+        use super::{Publication, PublicationMode};
         use std::io::BufWriter;
         use std::time::{Duration, Instant};
 
@@ -1097,9 +1136,15 @@ mod tests {
 
             let mut store = CardStore::new(dir.path().into());
             let rooted = make_card("same-turn", 3, "r", Some("/work/r"), Some(2_000), &["a.rs"]);
-            let attempt = |store: &mut CardStore, previous| {
+            let mut target_seen = false;
+            let mut attempt = |store: &mut CardStore, previous| {
                 store
-                    .poll_publish(&rooted, previous, |error| panic!("{error}"))
+                    .poll_publish(
+                        &rooted,
+                        PublicationMode::Publish(previous),
+                        &mut target_seen,
+                        |error| panic!("{error}"),
+                    )
                     .unwrap()
             };
             let started = Instant::now();
@@ -1690,7 +1735,7 @@ mod tests {
 
     #[test]
     fn failed_rotation_leaves_original_intact() {
-        use super::Publication;
+        use super::{Publication, PublicationMode};
         use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1716,16 +1761,27 @@ mod tests {
         let mut errors = 0;
         assert_eq!(
             store
-                .poll_publish(&revised, Some(&overflow), |_| errors += 1)
+                .poll_publish(
+                    &revised,
+                    PublicationMode::Publish(Some(&overflow)),
+                    &mut false,
+                    |_| { errors += 1 }
+                )
                 .unwrap(),
             Publication::Appended
         );
         assert_eq!(errors, 1);
         let started = Instant::now();
         let mut reopened = CardStore::new(dir.path().into());
+        let mut target_seen = false;
         loop {
             match reopened
-                .poll_publish(&revised, None, |_| panic!("rotation should not run"))
+                .poll_publish(
+                    &revised,
+                    PublicationMode::Publish(None),
+                    &mut target_seen,
+                    |_| panic!("rotation should not run"),
+                )
                 .unwrap()
             {
                 Publication::Pending => {
@@ -1738,6 +1794,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn round5_disappearing_log_is_revalidated_before_publication() {
+        use super::{Publication, PublicationMode, read_cards_file};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        for remove_target in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let mut store = CardStore::new(home.into());
+            let target = make_card("new", 1, "target", Some("/target"), Some(2_000), &[]);
+            let repo = if remove_target { "target" } else { "other" };
+            let old = make_card("old", 1, repo, Some("/old"), Some(1_000), &[]);
+            CardStore::new(home.into()).append(&old).unwrap();
+            let path = cards_file(home, repo);
+            let changed = store.changed_files().unwrap();
+            assert_eq!(changed.as_slice(), std::slice::from_ref(&path));
+
+            // Hold the actual file read at the worker boundary after enumeration.
+            let (resume, paused) = mpsc::channel();
+            store.loading = Some(thread::spawn(move || {
+                paused.recv().unwrap();
+                changed
+                    .into_iter()
+                    .map(|path| {
+                        let loaded = read_cards_file(&path);
+                        assert_eq!(
+                            loaded.as_ref().unwrap_err().kind(),
+                            std::io::ErrorKind::NotFound
+                        );
+                        (path, loaded)
+                    })
+                    .collect()
+            }));
+            let poll = |store: &mut CardStore, card: &Card, seen: &mut bool| {
+                store.poll_publish(card, PublicationMode::Publish(None), seen, |error| {
+                    panic!("{error}")
+                })
+            };
+            let mut target_seen = false;
+            assert_eq!(
+                poll(&mut store, &target, &mut target_seen).unwrap(),
+                Publication::Pending
+            );
+            assert_eq!(target_seen, remove_target);
+            fs::remove_file(&path).unwrap();
+            resume.send(()).unwrap();
+            let settle = |store: &mut CardStore, card: &Card, seen: &mut bool| {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    match poll(store, card, seen) {
+                        Ok(Publication::Pending) => {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        settled => break settled,
+                    }
+                }
+            };
+            let mut reopened = CardStore::new(home.into());
+            if remove_target {
+                let other = make_card("other", 1, "", None, Some(3_000), &[]);
+                assert_eq!(
+                    settle(&mut store, &other, &mut false).unwrap(),
+                    Publication::Appended
+                );
+                assert_eq!(
+                    settle(&mut store, &target, &mut target_seen)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+                assert!(!path.exists());
+                assert_eq!(reopened.get(&target.card_id), None);
+            } else {
+                assert_eq!(
+                    settle(&mut store, &target, &mut target_seen).unwrap(),
+                    Publication::Appended
+                );
+                assert_eq!(reopened.get(&target.card_id).as_ref(), Some(&target));
+                assert_eq!(
+                    fs::read_to_string(cards_file(home, "target"))
+                        .unwrap()
+                        .lines()
+                        .count(),
+                    1
+                );
+            }
+            assert!(reopened.get(&old.card_id).is_none());
+        }
+    }
+
+    #[test]
+    fn round5_present_unreadable_predecessor_blocks_publication() {
+        use super::{Publication, PublicationMode};
+        use std::io::{Error, ErrorKind};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut store = CardStore::new(home.into());
+        let old = make_card("shared", 2, "", None, Some(1_000), &[]);
+        CardStore::new(home.into()).append(&old).unwrap();
+        let path = cards_none_file(home);
+        let target = make_card("shared", 1, "target", Some("/target"), Some(2_000), &[]);
+        assert_eq!(
+            store.changed_files().unwrap().as_slice(),
+            std::slice::from_ref(&path)
+        );
+
+        // Simulate a completed failed open while the regular file is still present.
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+            let path = path.clone();
+            store.loading = Some(thread::spawn(move || vec![(path, Err(Error::from(kind)))]));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut target_seen = false;
+            loop {
+                match store.poll_publish(
+                    &target,
+                    PublicationMode::Publish(None),
+                    &mut target_seen,
+                    |error| panic!("{error}"),
+                ) {
+                    Ok(Publication::Pending) => {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    result => {
+                        assert_eq!(result.unwrap_err().kind(), kind);
+                        break;
+                    }
+                }
+            }
+            assert!(store.loading.is_none());
+        }
+        assert!(!cards_file(home, "target").exists());
+        assert_eq!(CardStore::new(home.into()).get(&old.card_id), Some(old));
     }
 
     #[test]

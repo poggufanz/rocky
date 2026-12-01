@@ -32,7 +32,7 @@ use crate::cards::attribute::{
     BuildInput, QUOTE_MAX_CHARS, build_card, compute_window_end, matching_capture, select_prompt,
 };
 use crate::cards::evidence::{BashScope, Overlap, OwnedEvidence, TurnEvidence, WindowChange};
-use crate::cards::storage::Publication;
+use crate::cards::storage::{Publication, PublicationMode};
 use crate::cards::store::{ObjectRead, StoreReader, Version, read_object};
 use crate::cards::transcript::{Quote, TranscriptRead, read_quotes, validate_transcript_path};
 use crate::cards::windows::{
@@ -88,6 +88,7 @@ struct EvidenceChange {
 
 struct TurnBuildState {
     published: Option<Card>,
+    target_seen: bool,
     in_flight: bool,
     dirty: bool,
     ended_ms: Option<u64>,
@@ -769,7 +770,10 @@ impl Engine {
 
     /// Collects cards using an in-memory publication history.
     pub fn poll(&mut self, now_ms: u64, ctx: &EngineCtx) -> Vec<Card> {
-        self.poll_with_publish(now_ms, ctx, |_, _| Publication::Appended)
+        self.poll_with_publish(now_ms, ctx, |_, mode, _| match mode {
+            PublicationMode::Publish(_) => Publication::Appended,
+            PublicationMode::Recover => Publication::Rejected,
+        })
     }
 
     /// Collects completed cards, advances accepted revisions, and dispatches ready builds.
@@ -777,7 +781,7 @@ impl Engine {
         &mut self,
         now_ms: u64,
         ctx: &EngineCtx,
-        mut publish: impl FnMut(&Card, Option<&Card>) -> Publication,
+        mut publish: impl FnMut(&Card, PublicationMode<'_>, &mut bool) -> Publication,
     ) -> Vec<Card> {
         let owned = ctx
             .owned_roots
@@ -809,9 +813,11 @@ impl Engine {
                     state.dirty = true;
                     state.store_retry_at_ms = Some(now_ms.saturating_add(STORE_RETRY_DELAY_MS));
                 }
+                // A stale build can establish the last durable revision for its replacement.
+                let recover = state.dirty && state.published.is_none();
                 if !self.removed
                     && ctx.cards
-                    && !state.dirty
+                    && (!state.dirty || recover)
                     && let Some(mut card) = done.card.take()
                 {
                     let next_rev = card.rev;
@@ -821,8 +827,13 @@ impl Engine {
                     });
                     if !unchanged {
                         card.rev = next_rev;
-                        match publish(&card, state.published.as_ref()) {
-                            Publication::Appended => {
+                        let mode = if recover {
+                            PublicationMode::Recover
+                        } else {
+                            PublicationMode::Publish(state.published.as_ref())
+                        };
+                        match publish(&card, mode, &mut state.target_seen) {
+                            Publication::Appended if !recover => {
                                 ready_cards.push(card.clone());
                                 state.published = Some(card);
                             }
@@ -836,7 +847,8 @@ impl Engine {
                                 self.deferred_publications.push(done);
                                 continue;
                             }
-                            Publication::Rejected => {}
+                            Publication::Removed => state.dirty = false,
+                            Publication::Appended | Publication::Rejected => {}
                         }
                     }
                 }
@@ -1238,6 +1250,7 @@ impl Engine {
             .entry(*tid)
             .or_insert_with(|| TurnBuildState {
                 published: None,
+                target_seen: false,
                 in_flight: false,
                 dirty: false,
                 ended_ms: turn.ended_ms,
@@ -1250,6 +1263,7 @@ impl Engine {
         state.bash_scope = bash_scope;
         state.in_flight = true;
         state.dirty = false;
+        state.target_seen = false;
         state.store_retry_at_ms = None;
         let next_rev = state
             .published
