@@ -79,8 +79,9 @@ fn load_latest_cards(dir: &Path) -> io::Result<Vec<Card>> {
     };
 
     let mut by_id: HashMap<String, Card> = HashMap::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort_unstable();
+    for path in paths {
         if path.extension() != Some(OsStr::new("jsonl")) {
             continue;
         }
@@ -115,7 +116,7 @@ fn read_cards_file(path: &Path, by_id: &mut HashMap<String, Card>) -> io::Result
         };
         match by_id.get_mut(&card.card_id) {
             Some(existing) => {
-                if is_newer_revision(&card, existing) {
+                if card.rev >= existing.rev {
                     *existing = card;
                 }
             }
@@ -125,11 +126,6 @@ fn read_cards_file(path: &Path, by_id: &mut HashMap<String, Card>) -> io::Result
         }
     }
     Ok(())
-}
-
-fn is_newer_revision(candidate: &Card, current: &Card) -> bool {
-    candidate.rev > current.rev
-        || (candidate.rev == current.rev && candidate.ended_ms > current.ended_ms)
 }
 
 fn card_sort_key(card: &Card) -> u64 {

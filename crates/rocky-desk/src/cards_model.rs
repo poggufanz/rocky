@@ -132,7 +132,7 @@ pub struct CardRow {
 pub struct FileChip {
     pub name: String,
     pub edits: u32,
-    pub command_edit: bool,
+    pub via_cmd: bool,
     pub high: bool,
     pub matched: bool,
     /// Full path first, then the labels and words of its edits.

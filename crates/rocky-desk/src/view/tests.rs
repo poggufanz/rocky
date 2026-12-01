@@ -551,6 +551,7 @@ fn desk_ignores_card_messages() {
         m.apply(ServerMsg::BlockDiff {
             id: 3,
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "let x = 1;".into(),
             }],

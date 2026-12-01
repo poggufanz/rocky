@@ -198,6 +198,18 @@ impl DeskView {
                 .into_any_element(),
             );
         }
+        let switch = |this_setting: SettingId, note: Option<String>, cx: &mut Context<Self>| {
+            kit::toggle_row(
+                theme,
+                SharedString::from(format!("setting:{}", this_setting.wire_name())),
+                tr(lang, &this_setting.label()),
+                note,
+                this_setting.get(&settings),
+                editable,
+                cx.listener(move |this, _, _, _| this.toggle_setting(this_setting)),
+            )
+            .into_any_element()
+        };
         let mut general: Vec<AnyElement> = vec![
             kit::row(
                 theme,
@@ -207,6 +219,7 @@ impl DeskView {
             )
             .into_any_element(),
             self.translate_settings_row(lang, editable, settings.translate_quotes, cx),
+            switch(SettingId::SyntaxNotesInDiff, None, cx),
             kit::toggle_row(
                 theme,
                 SharedString::from("setting:autostart"),
@@ -249,18 +262,6 @@ impl DeskView {
             .child(kit::section(theme, setup(SetupMsg::SettingsGeneral), None))
             .child(kit::group(theme, general));
 
-        let switch = |this_setting: SettingId, note: Option<String>, cx: &mut Context<Self>| {
-            kit::toggle_row(
-                theme,
-                SharedString::from(format!("setting:{}", this_setting.wire_name())),
-                tr(lang, &this_setting.label()),
-                note,
-                this_setting.get(&settings),
-                editable,
-                cx.listener(move |this, _, _, _| this.toggle_setting(this_setting)),
-            )
-            .into_any_element()
-        };
         let tool_text_note = if !settings.tool_text && settings.history {
             tr(lang, &Msg::ToolTextHistoryNote)
         } else {

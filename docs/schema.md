@@ -705,7 +705,12 @@ card files, and temporary files.
 `rockyd` is the only writer. Updates to a turn append a full `Card` object
 with the same `card_id` and a higher `rev`. Readers keep the latest revision
 per `card_id` (highest `rev`; equal `rev` prefers the later line in a file,
-and across logs keeps the later log read). CLI and MCP readers inspect up to
+and across logs keeps the later log in the reader's traversal). Desk traverses
+logs in filename order. CLI and MCP read the target repo's log first (or
+`_none.jsonl` outside a repository), then the remaining logs in filename order.
+These tie rules apply to existing rows. The daemon rejects new conflicting
+revisions and can resume a turn from an identical replay of its stored card.
+CLI and MCP readers inspect up to
 the trailing `16 MiB` of a card file (advancing to the next line boundary when a
 cut lands mid-line) and skip lines larger than `1 MiB`. When querying one target
 file, readers inspect the target repo's log (and sibling worktree/repo logs
@@ -751,7 +756,7 @@ One JSON object per line:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `v` | integer | Schema version (`1`). |
-| `card_id` | string | First 32 lowercase hex chars of `SHA-256(session_id \|\| \0 \|\| agent_id \|\| \0 \|\| started_ms)`. |
+| `card_id` | string | Opaque identifier assigned to the turn. See card identity below. |
 | `rev` | integer | Revision counter within `card_id`. |
 | `repo_id` | string | Repository id, or `"_none"` outside Git. |
 | `root` | string | Workspace or worktree root path (`""` outside Git). |
@@ -767,13 +772,36 @@ One JSON object per line:
 | `prompt` | string | Main agent prompt from `UserPromptSubmit`, or subagent's first user message (≤1,000 chars); stored raw. |
 | `prompt_truncated` | boolean | `true` if `prompt` was cut at scan or character bounds. |
 | `importance` | string | Maximum block importance across all attributed blocks for the turn (computed before the `30`-block truncation, so omitted overflow blocks count): `"none"`, `"low"`, `"medium"`, or `"high"`. |
-| `blocks` | `Block[]` | Attributed file/symbol changes, capped at `30` entries per card. |
+| `blocks` | `Block[]` | Attributed file/symbol changes, capped at `30` entries per card. A higher revision can carry an empty list when it withdraws all earlier attribution. |
 | `more_count` | integer | Number of overflow blocks omitted beyond `30` (`#[serde(default)]`). |
 | `flow` | `FlowStep[]` | Chronological command (`Bash`/`PowerShell`) and edit steps, capped at `100` entries per card. |
 | `flow_more` | integer | Number of overflow steps omitted beyond `100` (`#[serde(default)]`). |
 | `outside_count` | integer | Observed repo edits during the turn not attributed to agent tools. |
 | `coverage` | `Coverage` | Capture and attribution completeness summary. |
 | `sequence` | `Sequence` \| omitted | Optional matched pattern summary detected from `flow` (`#[serde(default, skip_serializing_if = "Option::is_none")]`). |
+
+#### Card identity
+
+New card IDs use the first 32 lowercase hex characters of SHA-256. The daemon
+assigns the ID when it first reserves the card for a build or a subagent’s
+parent link. Revisions keep that ID.
+
+- If a nonempty harness turn ID is known at assignment, the preimage is
+  `frame(session_id) || frame(agent_id) || frame(turn_id) || "\0rocky-card-harness-turn"`.
+  Each `frame` is an unsigned 64-bit big-endian UTF-8 byte length followed by the
+  UTF-8 bytes. The suffix is one NUL byte followed by the ASCII text. The clock
+  and tracker state do not enter this formula, so a replay with the same keys
+  can start at a different timestamp and still use the same ID.
+- Otherwise the timestamp-based preimage remains
+  `UTF8(session_id) || "\0" || UTF8(agent_id) || "\0" || decimal(started_ms)`,
+  with the timestamp encoded as ASCII decimal. A harness ID learned after
+  assignment does not change an existing ID. Timestamp-based identities
+  require distinct start timestamps to distinguish turns within a session and agent.
+
+Readers use the stored IDs verbatim, including IDs written by older daemons.
+Clients use the ID supplied by the daemon for lookup and parent links. Older
+rows have no harness turn ID field, so replay with an available harness key can
+create a keyed card alongside its historical row without changing that row’s ID.
 
 #### `Block`
 
@@ -856,6 +884,8 @@ card line it cannot parse.
 `{ "state": "full" \| "partial", "reasons": CoverageReason[] }` where each
 reason is one of `"daemon_gap"`, `"capture_late"`, `"capture_off"`,
 `"too_large"`, `"transcript_unreadable"`, or `"turn_unclosed"`.
+The existing `"capture_late"` reason also covers a reconcile that reports
+partial coverage.
 
 ### Prompt kinds
 
@@ -1212,7 +1242,16 @@ Daemon → Client:
 - `cards`: `{"v":4,"type":"cards","id":u64,"items":Card[],"next":string?}` — page of list cards (block `quote.text` capped to `200` Unicode scalar chars; no code snippets). When more cards may follow, `next` holds `"<key_ms>:<card_id>"` where `key_ms` is `ended_ms ?? started_ms`.
 - `card`: `{"v":4,"type":"card","item":Card}` — live broadcast when a card is created or revised (uses the same `200`-char quote cap; dropped rather than overflowing `64 KiB` if shrinking cannot fit it).
 - `card_detail`: `{"v":4,"type":"card_detail","id":u64,"card":Card,"snippets":BlockSnippet[]}` — `BlockSnippet` is `{"seq":u32,"lines":SnippetLine[]}` with `"t"`-tagged lines: `"context"|"added"|"removed"` (`{"t":..., "text":string}`) and `"fold"|"more"` (`{"t":..., "lines":u32}`). Code snippets are assembled only for recorded blocks in capture-consented repos (`card.root` in owned roots), capped at `20` codable blocks; unowned repos or missing/oversized objects omit snippets and add `capture_off` / `too_large` coverage reasons.
-- `block_diff`: `{"v":4,"type":"block_diff","id":u64,"lines":DiffLine[],"page":u32,"pages":u32,"missing":bool}` — `DiffLine` is `{"kind":"context"|"added"|"removed","text":string}`, paginated to at most `48 KiB` of serialized lines per page. Missing/evicted Listening objects, unrecorded blocks, or unowned repo cards return `missing: true` with `lines: []`, `pages: 0`.
+- `block_diff`: `{"v":4,"type":"block_diff","id":u64,"lines":DiffLine[],"page":u32,"pages":u32,"missing":bool}` — `DiffLine` is `{"kind":"context"|"added"|"removed","text":string,"syntax_notes":DiffSyntaxNote[]?}`, paginated to at most `48 KiB` of serialized lines per page. Missing/evicted Listening objects, unrecorded blocks, or unowned repo cards return `missing: true` with `lines: []`, `pages: 0`.
+
+`DiffSyntaxNote` is `{"concept":u8,"span":[u32,u32],"symbol":[u32,u32]?}`.
+`concept` identifies the offline glossary entry. `span` locates the syntax
+token and the optional `symbol` locates its associated name. Both are half-open
+UTF-8 byte ranges in the displayed row's `text`, including after line wrapping.
+An empty `syntax_notes` list is omitted. Older peers can ignore the field, and
+new peers read older rows without it as having no notes. The boolean
+`syntax_notes_in_diff` setting defaults to `true` when absent from saved
+settings or a peer's settings payload. Setting it to `false` omits notes.
 
 ### Frame shrinking and card query errors
 

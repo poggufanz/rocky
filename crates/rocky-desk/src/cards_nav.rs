@@ -23,6 +23,7 @@ pub enum CardAction {
     OpenDiff(u32),
     BackFromDiff,
     DiffPage(u32),
+    ToggleSyntaxNote(usize, usize),
     ToggleOriginal(String),
 }
 
@@ -190,6 +191,12 @@ pub fn route_card_msg(
     lang: UiLang,
 ) -> bool {
     match msg {
+        ServerMsg::Snapshot { settings, .. } => {
+            if let Some(diff) = diff.as_mut() {
+                diff.on_reconnect_settings(settings.syntax_notes_in_diff);
+            }
+            false
+        }
         ServerMsg::Cards {
             id,
             items,

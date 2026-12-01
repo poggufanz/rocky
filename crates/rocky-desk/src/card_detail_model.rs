@@ -416,6 +416,7 @@ pub struct BlockView {
     pub symbol: Option<String>,
     pub head: String,
     pub chips: Vec<(String, bool)>,
+    pub via_cmd: bool,
     pub code: Vec<CodeLine>,
     pub diffable: bool,
 }
@@ -434,7 +435,8 @@ pub enum CodeLine {
 pub struct Step {
     pub ok: bool,
     pub kind: FlowKind,
-    pub command_edit: bool,
+    /// Distinct recorded paths attributed to this command.
+    pub edited_files: usize,
     pub title: String,
     pub dur: String,
     pub exit: Option<String>,
@@ -502,7 +504,7 @@ pub(crate) fn recorded_timeline(card: &Card, lang: UiLang) -> (Vec<Step>, Option
         .flow
         .iter()
         .take(MAX_TIMELINE_STEPS)
-        .map(|step| build_step(step, &card.root, &block_by_seq, lang))
+        .map(|step| build_step(step, card, &block_by_seq, lang))
         .collect();
     let overflow = card.flow.len().saturating_sub(MAX_TIMELINE_STEPS) + card.flow_more as usize;
     let more = (overflow > 0).then(|| card_text(lang, &CardMsg::TimelineMoreSteps { n: overflow }));
@@ -679,6 +681,7 @@ fn build_block_view(
         symbol,
         head,
         chips: build_block_chips(block, card_root, lang),
+        via_cmd: block.recorded && block.via == BlockVia::Bash,
         code,
         diffable: block.recorded && (block.before.is_some() || block.after.is_some()),
     }
@@ -725,9 +728,32 @@ fn map_snippet_line(line: &SnippetLine, lang: UiLang) -> CodeLine {
     }
 }
 
+pub(crate) fn command_edited_files(step: &FlowStep, blocks: &[Block]) -> usize {
+    if step.kind != FlowKind::Cmd {
+        return 0;
+    }
+    // Older cards stored the exact command tool ID without block sequences.
+    let legacy_tool_id = step
+        .tool_use_id
+        .as_ref()
+        .filter(|id| step.seqs.is_empty() && !id.is_empty());
+    blocks
+        .iter()
+        .filter(|block| {
+            block.recorded
+                && block.via == BlockVia::Bash
+                && block.bash.as_ref().is_none_or(|bash| bash.candidates <= 1)
+                && (step.seqs.contains(&block.seq)
+                    || legacy_tool_id.is_some_and(|id| block.tool_use_ids.contains(id)))
+        })
+        .map(|block| block.path.as_str())
+        .collect::<HashSet<_>>()
+        .len()
+}
+
 fn build_step(
     step: &FlowStep,
-    card_root: &str,
+    card: &Card,
     block_by_seq: &HashMap<u32, &Block>,
     lang: UiLang,
 ) -> Step {
@@ -744,22 +770,12 @@ fn build_step(
     Step {
         ok: step.ok,
         kind: step.kind,
-        command_edit: step.kind == FlowKind::Cmd
-            && block_by_seq.values().any(|block| {
-                block.recorded
-                    && block.via == BlockVia::Bash
-                    && block.bash.as_ref().is_none_or(|bash| bash.candidates <= 1)
-                    && (step.seqs.contains(&block.seq)
-                        || step
-                            .tool_use_id
-                            .as_ref()
-                            .is_some_and(|id| !id.is_empty() && block.tool_use_ids.contains(id)))
-            }),
+        edited_files: command_edited_files(step, &card.blocks),
         title: build_step_title(step, block_by_seq),
         dur: format_step_dur(step.dur_ms),
         exit,
         error,
-        subs: build_step_subs(step, card_root, block_by_seq, lang),
+        subs: build_step_subs(step, &card.root, block_by_seq, lang),
     }
 }
 

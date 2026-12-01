@@ -121,14 +121,25 @@ pub(crate) fn hit_side(radius: f32) -> f32 {
 
 /// The clickable box of a star, centered on the star. Placement, id, and
 /// click handling belong to the caller.
-pub(crate) fn hit_box(theme: &ThemePalette, kind: StarKind, radius: f32, selected: bool) -> Div {
+pub(crate) fn hit_box(
+    theme: &ThemePalette,
+    kind: StarKind,
+    radius: f32,
+    selected: bool,
+    command_edit: bool,
+) -> Div {
+    let side = hit_side(radius);
     div()
-        .size(px(hit_side(radius)))
+        .relative()
+        .size(px(side))
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
         .child(star(theme, kind, radius, selected))
+        .when(command_edit, |el| {
+            el.child(ring(side, 2.0 * (radius + 2.5), 1.5, theme.accent))
+        })
 }
 
 fn legend_item(swatch: Div, text: String) -> Div {

@@ -111,6 +111,7 @@ fn read_head_hash(file: &mut File, len: usize) -> io::Result<[u8; 32]> {
 #[derive(Debug)]
 pub struct StoreReader {
     store_dir: PathBuf,
+    observed_log: bool,
     offset: u64,
     file_id: Option<FileIdentity>,
     head: Option<HeadFingerprint>,
@@ -121,13 +122,14 @@ impl StoreReader {
     pub fn new(store_dir: PathBuf) -> StoreReader {
         StoreReader {
             store_dir,
+            observed_log: false,
             offset: 0,
             file_id: None,
             head: None,
         }
     }
 
-    fn reset_state(&mut self) {
+    fn reset_cursor(&mut self) {
         self.offset = 0;
         self.file_id = None;
         self.head = None;
@@ -170,41 +172,30 @@ impl StoreReader {
     /// reports whether the reader restarted from a shrunk or replaced log.
     pub fn versions_since_with_restart(&mut self, from_ms: u64) -> io::Result<StoreBatch> {
         let events_path = self.store_dir.join(EVENTS_FILE);
-        let meta = match fs::symlink_metadata(&events_path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let had_state = self.offset > 0 || self.head.is_some() || self.file_id.is_some();
-                self.reset_state();
-                return Ok(StoreBatch {
-                    versions: Vec::new(),
-                    tail_cut: false,
-                    restarted: had_state,
-                });
+        let opened = fs::symlink_metadata(&events_path).and_then(|meta| {
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "events.jsonl must be a regular file",
+                ));
             }
-            Err(e) => return Err(e),
-        };
-        if !meta.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "events.jsonl must be a regular file",
-            ));
-        }
-
-        let mut file = match open_nofollow_readonly(&events_path) {
+            open_nofollow_readonly(&events_path)
+        });
+        let mut file = match opened {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let had_state = self.offset > 0 || self.head.is_some() || self.file_id.is_some();
-                self.reset_state();
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.observed_log => {
                 return Ok(StoreBatch {
                     versions: Vec::new(),
                     tail_cut: false,
-                    restarted: had_state,
+                    restarted: false,
                 });
             }
+            // A previously opened log may reappear after rotation, even at offset zero.
             Err(e) => return Err(e),
         };
 
         let len = file.metadata()?.len();
+        self.observed_log = true;
         let opened_id = read_file_identity(&file).ok();
         let mut restarted = self.offset > 0 && len < self.offset;
         #[cfg(unix)]
@@ -219,8 +210,7 @@ impl StoreReader {
             && prev_head.len > 0
         {
             let head_matches = len >= prev_head.len as u64
-                && read_head_hash(&mut file, prev_head.len)
-                    .is_ok_and(|hash| hash == prev_head.hash);
+                && read_head_hash(&mut file, prev_head.len)? == prev_head.hash;
             if !head_matches {
                 restarted = true;
             }
@@ -233,7 +223,7 @@ impl StoreReader {
         if start >= len {
             self.offset = len;
             if self.offset == 0 {
-                self.reset_state();
+                self.reset_cursor();
             } else {
                 self.refresh_identity(&mut file, opened_id, restarted);
             }
@@ -249,7 +239,7 @@ impl StoreReader {
             let mut prev = [0u8; 1];
             if file.read(&mut prev)? == 0 {
                 let had_state = self.offset > 0 || self.head.is_some() || self.file_id.is_some();
-                self.reset_state();
+                self.reset_cursor();
                 return Ok(StoreBatch {
                     versions: Vec::new(),
                     tail_cut: false,
@@ -266,7 +256,7 @@ impl StoreReader {
         let mut buf = Vec::with_capacity(to_read as usize);
         file.by_ref().take(to_read).read_to_end(&mut buf)?;
         if buf.is_empty() {
-            let keep_base = file.metadata().ok().is_some_and(|m| m.len() >= base);
+            let keep_base = file.metadata()?.len() >= base;
             if keep_base && base > 0 {
                 self.offset = base;
                 self.refresh_identity(&mut file, opened_id, restarted);
@@ -277,7 +267,7 @@ impl StoreReader {
                 });
             }
             let had_state = self.offset > 0 || self.head.is_some() || self.file_id.is_some();
-            self.reset_state();
+            self.reset_cursor();
             return Ok(StoreBatch {
                 versions: Vec::new(),
                 tail_cut: false,
@@ -291,7 +281,7 @@ impl StoreReader {
                 None => {
                     self.offset = base;
                     if self.offset == 0 {
-                        self.reset_state();
+                        self.reset_cursor();
                     } else {
                         self.refresh_identity(&mut file, opened_id, restarted);
                     }
@@ -315,7 +305,7 @@ impl StoreReader {
                 base
             };
             if self.offset == 0 {
-                self.reset_state();
+                self.reset_cursor();
             } else {
                 self.refresh_identity(&mut file, opened_id, restarted);
             }
@@ -1073,6 +1063,27 @@ mod tests {
         assert!(!tail_cut);
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].file_rel, "new.ts");
+    }
+
+    #[test]
+    fn round2_readable_empty_log_is_observed_even_without_a_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let held = events.with_extension("held");
+        let mut reader = StoreReader::new(dir.path().to_path_buf());
+        let empty = reader.versions_since_with_restart(0).unwrap();
+        assert!(empty.versions.is_empty());
+        assert!(!empty.restarted);
+
+        fs::write(&events, "").unwrap();
+        assert_eq!(reader.versions_since_with_restart(0).unwrap(), empty);
+        fs::rename(&events, &held).unwrap();
+        assert_eq!(
+            reader.versions_since_with_restart(0).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        fs::rename(held, events).unwrap();
+        assert_eq!(reader.versions_since_with_restart(0).unwrap(), empty);
     }
 
     #[test]

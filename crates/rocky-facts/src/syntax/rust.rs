@@ -189,7 +189,7 @@ fn extract_impl_type_name(mut ty: Node<'_>, src: &str) -> String {
     tokens.join(" ")
 }
 
-fn unwrap_callee(mut node: Node<'_>) -> Node<'_> {
+pub(crate) fn unwrap_callee(mut node: Node<'_>) -> Node<'_> {
     loop {
         match node.kind() {
             "parenthesized_expression" => {

@@ -136,17 +136,22 @@ fn assert_selected_turn_handoff(saved_first: bool) {
 
 #[test]
 fn final_review_card_push_closes_a_diff_when_its_sequence_changes_path() {
-    assert_new_revision_closes_diff(RevisionSource::Push);
+    assert_new_revision_closes_diff(RevisionSource::Push, false);
+}
+
+#[test]
+fn final_review_card_push_closes_a_diff_when_the_last_block_is_retracted() {
+    assert_new_revision_closes_diff(RevisionSource::Push, true);
 }
 
 #[test]
 fn final_review_detail_reply_closes_a_diff_when_its_sequence_changes_path() {
-    assert_new_revision_closes_diff(RevisionSource::Detail);
+    assert_new_revision_closes_diff(RevisionSource::Detail, false);
 }
 
 #[test]
 fn residual_review_card_list_reply_closes_a_diff_and_refreshes_the_selected_card() {
-    assert_new_revision_closes_diff(RevisionSource::List);
+    assert_new_revision_closes_diff(RevisionSource::List, false);
 }
 
 enum RevisionSource {
@@ -155,7 +160,7 @@ enum RevisionSource {
     List,
 }
 
-fn assert_new_revision_closes_diff(source: RevisionSource) {
+fn assert_new_revision_closes_diff(source: RevisionSource, retract: bool) {
     let mut view = View::CardDetail;
     let mut cards = CardsModel::new();
     let original = sample_card("changed");
@@ -168,6 +173,7 @@ fn assert_new_revision_closes_diff(source: RevisionSource) {
     let old_page = ServerMsg::BlockDiff {
         id: 2,
         lines: vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+original file".into(),
         }],
@@ -196,7 +202,11 @@ fn assert_new_revision_closes_diff(source: RevisionSource) {
 
     let mut revised = original;
     revised.rev += 1;
-    revised.blocks[0].path = "src/late.rs".into();
+    if retract {
+        revised.blocks.clear();
+    } else {
+        revised.blocks[0].path = "src/late.rs".into();
+    }
     let announcement = match source {
         RevisionSource::Push => Some(ServerMsg::Card {
             item: revised.clone(),
@@ -283,8 +293,27 @@ fn assert_new_revision_closes_diff(source: RevisionSource) {
     let DetailState::Ready(ready) = detail.as_ref().unwrap().state() else {
         panic!("expected refreshed card");
     };
-    assert_eq!(ready.blocks().next().unwrap().path, "src/late.rs");
-    assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 5).is_some());
+    assert_eq!(
+        ready.blocks().next().map(|block| block.path.as_str()),
+        (!retract).then_some("src/late.rs")
+    );
+    if retract {
+        assert_eq!(
+            map_workspace_key(
+                "d",
+                false,
+                false,
+                WorkspaceKeyState {
+                    view,
+                    detail: detail.as_ref(),
+                    ..WorkspaceKeyState::default()
+                },
+            ),
+            None
+        );
+    } else {
+        assert!(open_diff(&mut view, detail.as_ref(), &mut diff, seq, 5).is_some());
+    }
 }
 
 #[test]
@@ -577,6 +606,7 @@ fn reconnect_refreshes_open_views() {
     diff.on_diff(
         14,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+ok".to_string(),
         }],
@@ -588,6 +618,7 @@ fn reconnect_refreshes_open_views() {
     diff.on_diff(
         15,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "+p2".to_string(),
         }],
@@ -657,6 +688,7 @@ fn reconnect_refreshes_open_views() {
         &ServerMsg::BlockDiff {
             id: 18,
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "+refreshed".to_string(),
             }],
@@ -772,6 +804,7 @@ fn inbox_routes_card_messages() {
         &ServerMsg::BlockDiff {
             id: 3,
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "+line".to_string(),
             }],
@@ -1157,4 +1190,77 @@ fn route_card_msg_handles_failed_cards_ack_first() {
             translate_to: None,
         })
     );
+}
+
+#[test]
+fn syntax_review_reconnect_snapshot_requests_current_page_only_for_same_preference() {
+    use rocky_proto::pipe::{Health, Status};
+    use rocky_proto::settings::Settings;
+
+    for (previous, current, expected_page) in [
+        (true, false, 0),
+        (false, true, 0),
+        (true, true, 1),
+        (false, false, 1),
+    ] {
+        let mut view = View::BlockDiff;
+        let mut cards = CardsModel::new();
+        let mut detail = None;
+        let (mut open, _) = DiffModel::open("card".into(), 7, 1);
+        open.set_syntax_notes_enabled(previous);
+        open.on_diff(1, Vec::new(), 0, 2, false);
+        let _ = open.go(1, 2).unwrap();
+        open.on_diff(2, Vec::new(), 1, 2, false);
+        // A pending reply for the old layout can already be queued behind the snapshot.
+        let _ = open.go(1, 3).unwrap();
+        let mut diff = Some(open);
+        let snapshot = ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Health::default(),
+            settings: Settings {
+                syntax_notes_in_diff: current,
+                ..Default::default()
+            },
+            repo_pending: Vec::new(),
+            translate: Default::default(),
+        };
+        route_card_msg(
+            &snapshot,
+            &mut view,
+            &mut cards,
+            &mut detail,
+            &mut diff,
+            UiLang::En,
+        );
+        route_card_msg(
+            &ServerMsg::BlockDiff {
+                id: 3,
+                lines: Vec::new(),
+                page: 1,
+                pages: 2,
+                missing: false,
+            },
+            &mut view,
+            &mut cards,
+            &mut detail,
+            &mut diff,
+            UiLang::En,
+        );
+        let mut ids = 10..;
+        let sent = on_reconnect(&mut cards, None, diff.as_mut(), None, || {
+            ids.next().unwrap()
+        });
+        assert_eq!(
+            sent.last(),
+            Some(&ClientMsg::BlockDiff {
+                id: 11,
+                card_id: "card".into(),
+                seq: 7,
+                page: expected_page,
+            }),
+            "{previous} -> {current}"
+        );
+        assert_eq!(diff.as_ref().unwrap().page(), expected_page);
+    }
 }

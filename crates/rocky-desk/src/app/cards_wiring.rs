@@ -118,6 +118,14 @@ impl DeskView {
                     seq,
                     id,
                 ) {
+                    if let Some(diff) = self.block_diff.as_mut() {
+                        diff.set_syntax_notes_enabled(
+                            self.ctl
+                                .model
+                                .settings()
+                                .is_none_or(|s| s.syntax_notes_in_diff),
+                        );
+                    }
                     self.send_card_msg(msg);
                     self.modal_focus.focus(window);
                     cx.notify();
@@ -134,6 +142,12 @@ impl DeskView {
                     && let Some(msg) = diff.go(page, id)
                 {
                     self.send_card_msg(msg);
+                    cx.notify();
+                }
+            }
+            CardAction::ToggleSyntaxNote(row, note) => {
+                if let Some(diff) = self.block_diff.as_mut() {
+                    diff.toggle_syntax_note(row, note);
                     cx.notify();
                 }
             }

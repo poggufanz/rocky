@@ -291,6 +291,7 @@ mod tests {
             row,
             radius: 2.5,
             kind,
+            edited_files: 0,
             label: None,
         }
     }

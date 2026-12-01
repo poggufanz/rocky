@@ -22,7 +22,7 @@ use crate::ui::sidebar::{
 };
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{chip_badge, mono_font, tooltip_view};
+use crate::ui::tooltip::{mono_font, tooltip_view, via_cmd_badge};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -431,10 +431,8 @@ fn file_chip(
                 .child(format!("\u{00d7}{}", chip.edits)),
         );
     }
-    if chip.command_edit {
-        el = el.child(
-            chip_badge(theme, card_text(lang, &CardMsg::CommandLinkedEdit), false).flex_none(),
-        );
+    if chip.via_cmd {
+        el = el.child(via_cmd_badge(theme, lang));
     }
     if !chip.tooltip.is_empty() {
         let lines = chip.tooltip.clone();

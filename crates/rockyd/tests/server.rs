@@ -708,11 +708,11 @@ fn cards_detail_diff_and_broadcast_over_pipe() {
     .unwrap();
     std::fs::write(
         objects_dir.join(&after_sha),
-        "fn calc(x: i32) -> i32 {\n    x + 2\n}\n",
+        "fn calc(x: i32) -> i32 {\n    Some(x + 2).unwrap()\n}\n",
     )
     .unwrap();
 
-    let card = Card {
+    let mut card = Card {
         v: CARD_VERSION,
         card_id: "card-pipe-1".to_string(),
         rev: 1,
@@ -766,6 +766,10 @@ fn cards_detail_diff_and_broadcast_over_pipe() {
         },
     };
 
+    let mut bash = card.blocks[0].clone();
+    bash.seq = 2;
+    bash.via = BlockVia::Bash;
+    card.blocks.push(bash);
     let mut store = CardStore::new(home.path().to_path_buf());
     store.append(&card).unwrap();
 
@@ -861,43 +865,60 @@ fn cards_detail_diff_and_broadcast_over_pipe() {
         panic!("expected ServerMsg::CardDetail");
     };
     assert_eq!(detail_card.card_id, "card-pipe-1");
-    assert_eq!(snippets.len(), 1);
+    assert_eq!(snippets.len(), 2);
     assert_eq!(snippets[0].seq, 1);
     assert!(!snippets[0].lines.is_empty());
 
-    // 3. ClientMsg::BlockDiff
-    sub.send(&encode(&ClientMsg::BlockDiff {
-        id: 12,
-        card_id: "card-pipe-1".into(),
-        seq: 1,
-        page: 0,
-    }));
-    let Control::BlockDiff {
-        id,
-        card_id,
-        seq,
-        page,
-        reply,
-    } = next_control(&control_rx)
-    else {
-        panic!("expected Control::BlockDiff");
-    };
-    let found = store.get(&card_id).unwrap();
-    reply
-        .send(build_block_diff(id, &found, seq, page, home.path()))
-        .unwrap();
-    let diff_msg: ServerMsg = decode(&sub.read_line().unwrap()).unwrap();
-    let ServerMsg::BlockDiff {
-        id: 12,
-        lines,
-        page: 0,
-        pages: 1,
-        missing: false,
-    } = diff_msg
-    else {
-        panic!("expected ServerMsg::BlockDiff");
-    };
-    assert!(!lines.is_empty());
+    // 3. The same stored snapshot delta is available for both block origins over IPC.
+    for (seq, enabled) in [(1, true), (2, true), (2, false)] {
+        sub.send(&encode(&ClientMsg::BlockDiff {
+            id: 12,
+            card_id: "card-pipe-1".into(),
+            seq,
+            page: 0,
+        }));
+        let Control::BlockDiff {
+            id,
+            card_id,
+            seq,
+            page,
+            reply,
+        } = next_control(&control_rx)
+        else {
+            panic!("expected Control::BlockDiff")
+        };
+        let found = store.get(&card_id).unwrap();
+        reply
+            .send(build_block_diff(
+                id,
+                &found,
+                seq,
+                page,
+                home.path(),
+                enabled,
+            ))
+            .unwrap();
+        let ServerMsg::BlockDiff {
+            id: 12,
+            lines,
+            page: 0,
+            pages: 1,
+            missing: false,
+        } = decode(&sub.read_line().unwrap()).unwrap()
+        else {
+            panic!("expected ServerMsg::BlockDiff")
+        };
+        let concepts: Vec<_> = lines
+            .iter()
+            .flat_map(|line| line.syntax_notes.iter().map(|note| note.concept))
+            .collect();
+        assert!(!lines.is_empty());
+        if enabled {
+            assert_eq!(concepts, [rocky_facts::SyntaxConceptId::Unwrap.wire_id()]);
+        } else {
+            assert!(concepts.is_empty());
+        }
+    }
 }
 
 #[test]

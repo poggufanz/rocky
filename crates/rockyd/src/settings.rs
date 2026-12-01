@@ -69,6 +69,7 @@ pub fn apply_set(s: &Settings, name: &str, value: &Value) -> Result<Settings, &'
         "notify_done" => next.notify_done = b(value)?,
         "autostart_asked" => next.autostart_asked = b(value)?,
         "translate_quotes" => next.translate_quotes = b(value)?,
+        "syntax_notes_in_diff" => next.syntax_notes_in_diff = b(value)?,
         "lang" => {
             next.lang =
                 serde_json::from_value::<Lang>(value.clone()).map_err(|_| "invalid value")?

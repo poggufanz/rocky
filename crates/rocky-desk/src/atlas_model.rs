@@ -1,7 +1,12 @@
 //! Pure projections behind the agents star atlas: no UI types here.
 
-use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo};
-use std::collections::{BTreeMap, BTreeSet};
+use rocky_proto::cards::FlowKind;
+use rocky_proto::failure::is_command_tool;
+use rocky_proto::pipe::{AgentKey, AgentStatus, Outcome, RepoInfo, TimelineEntry, TimelineKind};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::card_detail_model::command_edited_files;
+use crate::cards_model::{CardsModel, card_project, workspace_project};
 
 pub mod constellation;
 pub mod detail;
@@ -64,6 +69,65 @@ impl SkyWindow {
 pub struct StepRef {
     pub key: AgentKey,
     pub ms: u64,
+}
+
+fn command_edit_counts(
+    agent: &AgentStatus,
+    cards: &CardsModel,
+    entries: &[TimelineEntry],
+) -> HashMap<u64, usize> {
+    let project = workspace_project(agent);
+    let mut commands = HashMap::new();
+    for card in cards.items().iter().filter(|card| {
+        card.session_id == agent.key.session_id
+            && card.agent_id == agent.key.agent_id
+            && card_project(card) == project
+    }) {
+        for step in card.flow.iter().filter(|step| step.kind == FlowKind::Cmd) {
+            if let Some(ms) = step.start_ms {
+                commands
+                    .entry(ms)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some((step, &card.blocks)));
+            }
+        }
+    }
+
+    // Both views use the pre-hook receipt time for a step. Require the same
+    // completion too, since the chart feed does not carry the tool-use ID.
+    let mut seen = HashSet::new();
+    let mut counts = HashMap::new();
+    for entry in entries
+        .iter()
+        .filter(|e| matches!(e.kind, TimelineKind::Tool | TimelineKind::NeedsYou))
+    {
+        if !seen.insert(entry.ms) {
+            counts.remove(&entry.ms);
+            continue;
+        }
+        let Some(Some((step, blocks))) = commands.get(&entry.ms) else {
+            continue;
+        };
+        let Some(end) = entry.dur_ms.and_then(|dur| entry.ms.checked_add(dur)) else {
+            continue;
+        };
+        let outcome = if step.ok {
+            Outcome::Ok
+        } else {
+            Outcome::Failed
+        };
+        if entry.kind == TimelineKind::Tool
+            && entry.tool_name.as_deref().is_some_and(is_command_tool)
+            && entry.outcome == Some(outcome)
+            && step.end_ms == Some(end)
+        {
+            let count = command_edited_files(step, blocks);
+            if count > 0 {
+                counts.insert(entry.ms, count);
+            }
+        }
+    }
+    counts
 }
 
 #[derive(Debug, Clone, Default)]

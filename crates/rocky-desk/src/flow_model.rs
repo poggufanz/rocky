@@ -707,7 +707,69 @@ fn short_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocky_proto::cards::{Block, BlockVia, Coverage, CoverageState, Importance};
+    use rocky_proto::cards::{
+        BashInfo, Block, BlockVia, Coverage, CoverageState, FlowKind, FlowStep, Importance,
+    };
+
+    #[test]
+    fn command_edit_counts_distinct_recorded_paths_per_timeline_step() {
+        let mut card = card("commands", "session", "", 1_000, &[], &[]);
+        let bash = |seq, path| Block {
+            seq,
+            via: BlockVia::Bash,
+            bash: Some(BashInfo {
+                cmd: "same command text".into(),
+                candidates: 1,
+            }),
+            ..block(path)
+        };
+        card.blocks = vec![
+            bash(1, "src/a.rs"),
+            bash(2, "src/a.rs"),
+            bash(3, "tests/a.rs"),
+            Block {
+                seq: 4,
+                ..block("src/direct.rs")
+            },
+            Block {
+                recorded: false,
+                ..bash(5, "src/unrecorded.rs")
+            },
+            Block {
+                tool_use_ids: vec!["legacy-id".into()],
+                ..bash(6, "src/other.rs")
+            },
+        ];
+        let step = |kind, seqs, tool_use_id: Option<&str>| FlowStep {
+            kind,
+            text: "same command text".into(),
+            ok: true,
+            dur_ms: 50,
+            seqs,
+            exit_code: None,
+            error: None,
+            start_ms: None,
+            end_ms: None,
+            cwd: None,
+            tool_use_id: tool_use_id.map(str::to_owned),
+            desc: None,
+        };
+        card.flow = vec![
+            step(FlowKind::Cmd, vec![1, 2, 2, 3, 4, 5, 99], Some("legacy-id")),
+            step(FlowKind::Cmd, vec![], None),
+            step(FlowKind::Cmd, vec![6], None),
+            step(FlowKind::Edit, vec![4], None),
+        ];
+        let turns = recorded_turns(&[&card], UiLang::En);
+        assert_eq!(
+            turns[0]
+                .steps
+                .iter()
+                .map(|step| step.edited_files)
+                .collect::<Vec<_>>(),
+            [2, 0, 1, 0]
+        );
+    }
 
     #[test]
     fn workspace_round_two_flow_falls_back_only_when_the_selected_project_disappears() {

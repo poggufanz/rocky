@@ -622,6 +622,8 @@ fn service_cards(
     hub: &Hub,
     log: &RotatingLog,
 ) {
+    use rockyd::cards::storage::Publication;
+
     let ctx = {
         let s = shared.lock().unwrap();
         EngineCtx {
@@ -632,29 +634,29 @@ fn service_cards(
             config_dirs: config_dirs.to_vec(),
         }
     };
-    let built = cards.poll(now_ms(), &ctx);
+    let mut errs = 0u64;
+    let appended = cards.poll_with_publish(now_ms(), &ctx, |card, mode, target_seen| {
+        let mut s = shared.lock().unwrap();
+        match s.cards.poll_publish(card, mode, target_seen, |_| errs += 1) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                errs += 1;
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Publication::Removed
+                } else {
+                    Publication::Rejected
+                }
+            }
+        }
+    });
     let panics = cards.take_worker_panics();
     if panics > 0 {
         log.line(&format!("cards: {panics} worker panics"));
     }
-    if !built.is_empty() {
-        let mut errs = 0u64;
-        let mut appended = Vec::with_capacity(built.len());
-        {
-            let mut s = shared.lock().unwrap();
-            for card in built {
-                if s.cards.append(&card).is_err() {
-                    errs += 1;
-                } else {
-                    appended.push(card);
-                }
-            }
-        }
-        if errs > 0 {
-            log.line(&format!("cards: {errs} append errors"));
-        }
-        broadcast_appended_cards(appended, hub, log);
+    if errs > 0 {
+        log.line(&format!("cards: {errs} append errors"));
     }
+    broadcast_appended_cards(appended, hub, log);
 }
 
 fn broadcast_appended_cards(appended: Vec<rocky_proto::cards::Card>, hub: &Hub, log: &RotatingLog) {
@@ -1065,7 +1067,16 @@ fn handle_control(
             page,
             reply,
         } => {
-            queries.block_diff(id, card_id, seq, page, owned_roots.clone(), reply);
+            let syntax_notes = shared.lock().unwrap().settings.syntax_notes_in_diff;
+            queries.block_diff(
+                id,
+                card_id,
+                seq,
+                page,
+                owned_roots.clone(),
+                syntax_notes,
+                reply,
+            );
             LoopAction::Continue
         }
         Control::TranslateInstall { id, pair, reply } => {
@@ -1202,6 +1213,409 @@ mod tests {
                 state: CoverageState::Full,
                 reasons: Vec::new(),
             },
+        }
+    }
+
+    #[test]
+    fn round3_partial_restart_replay_cannot_publish_over_recorded_edits() {
+        check_restart_replay(1, false);
+    }
+
+    #[test]
+    fn round4_complete_replay_resumes_persisted_revision_two() {
+        check_restart_replay(2, false);
+    }
+
+    #[test]
+    fn round5_late_read_during_cold_revision_one_replay() {
+        check_restart_replay(1, true);
+    }
+
+    #[test]
+    fn round5_late_read_during_cold_revision_two_replay() {
+        check_restart_replay(2, true);
+    }
+
+    fn check_restart_replay(revision: u32, overlap: bool) {
+        use rocky_proto::hook::{Capture, parse_hook_payload_for};
+        use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
+        use rockyd::cards::detail::build_block_diff;
+        use rockyd::cards::storage::{Publication, PublicationMode};
+        use rockyd::spool::IngestOutput;
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let root = canonical_path(&home.join("repo").to_string_lossy(), cfg!(windows));
+        let store_dir = listening_store_dir(&home, &repo_id(&root, cfg!(windows)));
+        std::fs::create_dir_all(store_dir.join("objects")).unwrap();
+        let shared = make_test_shared(&home);
+        let hub = Hub::new();
+        let rx = hub.subscribe_for_test();
+        let log = RotatingLog::new(&log_path(&home));
+        let owned = std::collections::BTreeSet::from([root.clone()]);
+        let repo = RepoInfo {
+            root: Some(root.clone()),
+            ..stub_repo_resolver("")
+        };
+        let start = now_ms() - 2_000;
+        let event = |key: &str, name: &str, file: Option<&str>| {
+            let mut payload = serde_json::json!({
+                "hook_event_name": name, "session_id": "replay-session", "turn_id": key, "cwd": root,
+            });
+            if let Some(file) = file {
+                payload["tool_name"] = serde_json::json!("Edit");
+                payload["tool_use_id"] = serde_json::json!(file);
+                payload["tool_input"] =
+                    serde_json::json!({"file_path": format!("{root}/src/{file}.ts")});
+            }
+            parse_hook_payload_for(
+                "codex",
+                &serde_json::to_vec(&payload).unwrap(),
+                Capture {
+                    tool_text: true,
+                    prompt: true,
+                },
+            )
+            .unwrap()
+        };
+        let ingest_turn = |engine: &mut Engine, key: &str, files: &[&str], at: u64| {
+            let mut events = vec![(event(key, "UserPromptSubmit", None), at)];
+            for (i, file) in files.iter().enumerate() {
+                let pre = at + 10 + i as u64 * 10;
+                events.push((event(key, "PreToolUse", Some(file)), pre));
+                events.push((event(key, "PostToolUse", Some(file)), pre + 3));
+                let sha = if *file == "one" {
+                    "1".repeat(64)
+                } else {
+                    "2".repeat(64)
+                };
+                std::fs::write(
+                    store_dir.join("objects").join(&sha),
+                    format!("export const {file} = true;\n"),
+                )
+                .unwrap();
+                let mut versions = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(store_dir.join("events.jsonl"))
+                    .unwrap();
+                writeln!(versions, "{}", serde_json::json!({
+                    "v": 1, "node": "file_version", "ts": pre + 4,
+                    "refs": {"fileRel": format!("src/{file}.ts"), "version": sha, "created": true}
+                })).unwrap();
+            }
+            events.push((event(key, "Stop", None), at + 100));
+            engine.on_ingest(
+                &IngestOutput {
+                    events,
+                    ..Default::default()
+                },
+                &mut |_| repo.clone(),
+                now_ms(),
+            );
+            engine.on_capture(&[rockyd::capture::CaptureResult {
+                root: root.clone(),
+                started_ms: at + 80,
+                at_ms: at + 90,
+                coverage: "complete".into(),
+            }]);
+        };
+        let service = |engine: &mut Engine| {
+            service_cards(engine, &owned, &[], &shared, &hub, &log);
+            assert_eq!(engine.outstanding_builds(), 1, "expected a real card build");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while engine.outstanding_builds() > 0 {
+                service_cards(engine, &owned, &[], &shared, &hub, &log);
+                assert!(Instant::now() < deadline, "card worker should settle");
+                thread::sleep(Duration::from_millis(5));
+            }
+            drain_server_msgs(&rx)
+        };
+        let mut original = Engine::new(home.clone(), 1);
+        ingest_turn(&mut original, "replayed", &["one", "two"], start);
+        let initial = service(&mut original);
+        let [ServerMsg::Card { item: full }] = initial.as_slice() else {
+            panic!("expected published card")
+        };
+        assert_eq!(full.rev, 1);
+        assert_eq!(
+            full.blocks
+                .iter()
+                .map(|b| b.path.as_str())
+                .collect::<Vec<_>>(),
+            ["src/one.ts", "src/two.ts"]
+        );
+        assert_eq!(full.flow[0].seqs, [1]);
+        assert_eq!(full.flow[1].seqs, [2]);
+        let ingest_read = |engine: &mut Engine, key: &str, file: &str, at| {
+            let mut read = event(key, "PreToolUse", None);
+            read.tool_name = Some("Read".into());
+            read.tool_use_id = Some(file.into());
+            read.target_path = Some(format!("{root}/src/{file}.ts"));
+            engine.on_ingest(
+                &IngestOutput {
+                    events: vec![(read, at)],
+                    ..Default::default()
+                },
+                &mut |_| repo.clone(),
+                now_ms(),
+            );
+        };
+        let second;
+        let full = if revision == 2 {
+            ingest_read(&mut original, "replayed", "first-read", start + 40);
+            second = service(&mut original);
+            let [ServerMsg::Card { item }] = second.as_slice() else {
+                panic!("expected original revision 2")
+            };
+            assert_eq!(item.rev, 2);
+            assert_eq!(item.reads, ["src/first-read.ts"]);
+            item
+        } else {
+            full
+        };
+        drop(original);
+        let wait_for_pending =
+            |engine: &mut Engine, expected: Option<&rocky_proto::cards::Card>| {
+                shared.lock().unwrap().cards = CardStore::new(home.clone());
+                let ctx = EngineCtx {
+                    cards: true,
+                    owned_roots: owned.clone(),
+                    capture: Vec::new(),
+                    gaps: Vec::new(),
+                    config_dirs: Vec::new(),
+                };
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    let mut offered = false;
+                    let appended =
+                        engine.poll_with_publish(now_ms(), &ctx, |card, mode, target_seen| {
+                            assert!(matches!(mode, PublicationMode::Publish(None)));
+                            if let Some(expected) = expected {
+                                let mut replay = card.clone();
+                                replay.rev = expected.rev;
+                                assert_eq!(&replay, expected);
+                            }
+                            let outcome = shared
+                                .lock()
+                                .unwrap()
+                                .cards
+                                .poll_publish(card, mode, target_seen, |error| panic!("{error}"))
+                                .unwrap();
+                            assert_eq!(outcome, Publication::Pending);
+                            offered = true;
+                            outcome
+                        });
+                    assert!(appended.is_empty());
+                    if offered {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "expected a pending publication");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+        let mut full_replay = Engine::new(home.clone(), 1);
+        ingest_turn(&mut full_replay, "replayed", &["one", "two"], start);
+        if !overlap || revision == 2 {
+            assert!(
+                service(&mut full_replay).is_empty(),
+                "the initial replay needs no broadcast"
+            );
+        }
+        if revision == 2 {
+            ingest_read(&mut full_replay, "replayed", "first-read", start + 40);
+        }
+        if !overlap && revision == 2 {
+            assert!(
+                service(&mut full_replay).is_empty(),
+                "an identical replay needs no broadcast"
+            );
+        }
+        let check_partial_replays = |full: &rocky_proto::cards::Card| {
+            for shifted in [1_000, 0] {
+                let at = start + shifted;
+                let mut replay = Engine::new(home.clone(), 1);
+                ingest_turn(&mut replay, "replayed", &["two"], at);
+                let first_attempt = if overlap {
+                    wait_for_pending(&mut replay, None);
+                    Vec::new()
+                } else {
+                    service(&mut replay)
+                };
+                let current = CardStore::new(home.clone()).get(&full.card_id).unwrap();
+                eprintln!(
+                    "replayed start shift={shifted}; initial messages={}, stored paths={:?}",
+                    first_attempt.len(),
+                    current
+                        .blocks
+                        .iter()
+                        .map(|block| block.path.as_str())
+                        .collect::<Vec<_>>()
+                );
+                ingest_read(&mut replay, "replayed", "first-read", at + 40);
+                let rebuild = service(&mut replay);
+                assert!(
+                    first_attempt.is_empty(),
+                    "partial replay must not broadcast: {first_attempt:?}"
+                );
+                assert!(
+                    rebuild.is_empty(),
+                    "a rebuild of the partial replay must not broadcast: {rebuild:?}"
+                );
+                assert_eq!(current, *full);
+                let mut reopened = CardStore::new(home.clone());
+                assert_eq!(reopened.get(&full.card_id).unwrap(), *full);
+                assert_eq!(reopened.page(None, None, 10).0, std::slice::from_ref(full));
+                assert!(matches!(
+                    build_block_diff(1, &current, 1, 0, &home, true),
+                    ServerMsg::BlockDiff { missing: false, ref lines, .. }
+                        if lines.iter().any(|line| line.text.contains("export const one"))
+                ));
+            }
+        };
+        if overlap {
+            wait_for_pending(&mut full_replay, Some(full));
+        } else {
+            check_partial_replays(full);
+        }
+        ingest_read(&mut full_replay, "replayed", "notes", start + 50);
+        let messages = service(&mut full_replay);
+        let [ServerMsg::Card { item: revised }] = messages.as_slice() else {
+            panic!("expected an update from the matching persisted revision")
+        };
+        assert_eq!(revised.card_id, full.card_id);
+        assert_eq!(revised.rev, revision + 1);
+        assert_eq!(revised.blocks, full.blocks);
+        assert_eq!(revised.flow, full.flow);
+        let mut reads = full.reads.clone();
+        reads.push("src/notes.ts".into());
+        assert_eq!(revised.reads, reads);
+        let mut reopened = CardStore::new(home.clone());
+        assert_eq!(reopened.get(&full.card_id).unwrap(), *revised);
+        assert_eq!(
+            reopened.page(None, None, 10).0,
+            std::slice::from_ref(revised)
+        );
+        assert!(drain_server_msgs(&rx).is_empty());
+
+        if overlap {
+            check_partial_replays(revised);
+            let mut unpublished = Engine::new(home.clone(), 1);
+            ingest_turn(&mut unpublished, "unpublished", &["one"], start);
+            wait_for_pending(&mut unpublished, None);
+            ingest_read(&mut unpublished, "unpublished", "notes", start + 50);
+            let messages = service(&mut unpublished);
+            let [ServerMsg::Card { item }] = messages.as_slice() else {
+                panic!("expected only the fresh unpublished card");
+            };
+            assert_eq!(item.rev, 1);
+            assert_eq!(item.reads, ["src/notes.ts"]);
+            assert_eq!(
+                CardStore::new(home.clone()).get(&item.card_id).as_ref(),
+                Some(item)
+            );
+            let log_file = rocky_proto::paths::cards_file(&home, &item.repo_id);
+            let rows: Vec<_> = std::fs::read_to_string(log_file)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<rocky_proto::cards::Card>(line).unwrap())
+                .filter(|card| card.card_id == item.card_id)
+                .collect();
+            assert_eq!(rows, std::slice::from_ref(item));
+        }
+
+        let mut retraction = Engine::new(home.clone(), 1);
+        let at = now_ms() - 300;
+        let bash = |name| {
+            let mut hook = event("retraction", name, None);
+            hook.tool_name = Some("Bash".into());
+            hook.tool_use_id = Some("bash".into());
+            hook.command = Some("git status".into());
+            hook
+        };
+        retraction.on_ingest(
+            &IngestOutput {
+                events: vec![
+                    (event("retraction", "UserPromptSubmit", None), at),
+                    (bash("PreToolUse"), at + 10),
+                    (bash("PostToolUse"), at + 20),
+                    (event("retraction", "Stop", None), at + 100),
+                ],
+                ..Default::default()
+            },
+            &mut |_| repo.clone(),
+            now_ms(),
+        );
+        let events_file = store_dir.join("events.jsonl");
+        let mut versions = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&events_file)
+            .unwrap();
+        writeln!(
+            versions,
+            "{}",
+            serde_json::json!({
+                "v": 1, "node": "file_version", "ts": at + 25,
+                "refs": {"fileRel": "src/one.ts", "version": "1".repeat(64), "created": true}
+            })
+        )
+        .unwrap();
+        drop(versions);
+        let capture = |from, to| rockyd::capture::CaptureResult {
+            root: root.clone(),
+            started_ms: at + from,
+            at_ms: at + to,
+            coverage: "complete".into(),
+        };
+        retraction.on_capture(&[capture(40, 50)]);
+        let messages = service(&mut retraction);
+        let [ServerMsg::Card { item: recorded }] = messages.as_slice() else {
+            panic!("expected Bash card")
+        };
+        assert_eq!(recorded.flow[0].seqs, [1]);
+        if revision == 2 {
+            ingest_read(&mut retraction, "retraction", "bash-read", at + 55);
+            let messages = service(&mut retraction);
+            let [ServerMsg::Card { item }] = messages.as_slice() else {
+                panic!("expected revision 2 before the retraction")
+            };
+            assert_eq!(item.rev, 2);
+            assert_eq!(item.blocks, recorded.blocks);
+            assert_eq!(item.flow, recorded.flow);
+        }
+        std::fs::write(events_file, "").unwrap();
+        retraction.on_capture(&[capture(30, 45)]);
+        let messages = service(&mut retraction);
+        let [ServerMsg::Card { item: withdrawn }] = messages.as_slice() else {
+            panic!("expected genuine retraction")
+        };
+        assert_eq!(withdrawn.card_id, recorded.card_id);
+        assert_eq!(withdrawn.rev, revision + 1);
+        assert!(withdrawn.blocks.is_empty());
+        assert!(withdrawn.flow[0].seqs.is_empty());
+        assert_eq!(
+            CardStore::new(home.clone()).get(&recorded.card_id).unwrap(),
+            *withdrawn
+        );
+
+        if overlap {
+            let mut purged = Engine::new(home.clone(), 1);
+            ingest_turn(&mut purged, "purged", &["one"], start);
+            wait_for_pending(&mut purged, None);
+            ingest_read(&mut purged, "purged", "notes", start + 50);
+            std::fs::remove_file(rocky_proto::paths::cards_file(&home, &recorded.repo_id)).unwrap();
+            for _ in 0..3 {
+                service_cards(&mut purged, &owned, &[], &shared, &hub, &log);
+                assert_eq!(purged.outstanding_builds(), 0);
+            }
+            assert!(drain_server_msgs(&rx).is_empty());
+            assert!(
+                CardStore::new(home.clone())
+                    .page(None, None, 10)
+                    .0
+                    .is_empty()
+            );
         }
     }
 

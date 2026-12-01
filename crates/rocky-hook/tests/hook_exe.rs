@@ -118,6 +118,60 @@ fn read_record(path: &Path) -> SpoolRecord {
 }
 
 #[test]
+fn round3_native_turn_keys_reach_desk_spool_with_harness_precedence() {
+    for (harness, event_name, session_key, turn_key) in [
+        ("claude-code", "UserPromptSubmit", "session_id", "prompt_id"),
+        (
+            "cursor",
+            "beforeSubmitPrompt",
+            "conversation_id",
+            "generation_id",
+        ),
+    ] {
+        for (key, expected) in [
+            (serde_json::json!("native-turn"), Some("native-turn")),
+            (serde_json::json!(""), None),
+            (serde_json::json!({"bad": true}), None),
+            (serde_json::Value::Null, None),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut payload = serde_json::json!({
+                "hook_event_name": event_name,
+                "turn_id": "foreign-turn",
+                "prompt_id": "foreign-prompt",
+                "generation_id": "foreign-generation",
+            });
+            payload[session_key] = serde_json::json!("session");
+            if key.is_null() {
+                payload.as_object_mut().unwrap().remove(turn_key);
+            } else {
+                payload[turn_key] = key;
+            }
+            let response = if harness == "cursor" {
+                b"{\"continue\":true}\n".to_vec()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                run(
+                    &["desk-hook", harness],
+                    &serde_json::to_vec(&payload).unwrap(),
+                    home.path()
+                ),
+                (0, response, vec![]),
+            );
+            let record = read_record(&spool_files(home.path())[0]);
+            let SpoolBody::Event { event } = record.body else {
+                panic!("native payload should produce a spool event");
+            };
+            assert_eq!(event.session_id, "session");
+            assert_eq!(event.hook_event_name, "UserPromptSubmit");
+            assert_eq!(event.turn_id.as_deref(), expected, "{harness}");
+        }
+    }
+}
+
+#[test]
 fn valid_payload_writes_one_record() {
     let home = tempfile::tempdir().unwrap();
     let (code, out, err) = run(&["desk-hook", "claude-code"], EDIT_FIXTURE, home.path());

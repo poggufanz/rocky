@@ -286,6 +286,7 @@ fn stale_reply_ignored() {
     diff.on_diff(
         20,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Context,
             text: "fn a() {}".to_string(),
         }],
@@ -307,6 +308,7 @@ fn stale_reply_ignored() {
     diff.on_diff(
         21,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "page 1 stale".to_string(),
         }],
@@ -321,6 +323,7 @@ fn stale_reply_ignored() {
     diff.on_diff(
         22,
         vec![DiffLine {
+            syntax_notes: Vec::new(),
             kind: DiffLineKind::Added,
             text: "page 2 fresh".to_string(),
         }],
@@ -332,6 +335,7 @@ fn stale_reply_ignored() {
         diff.state(),
         &DiffState::Page {
             lines: vec![DiffLine {
+                syntax_notes: Vec::new(),
                 kind: DiffLineKind::Added,
                 text: "page 2 fresh".to_string(),
             }],
@@ -659,7 +663,7 @@ fn timeline_steps_with_subs_and_facts() {
         Step {
             ok: true,
             kind: FlowKind::Cmd,
-            command_edit: false,
+            edited_files: 0,
             title: "cargo test -p rocky-desk".to_string(),
             dur: "8s".to_string(),
             exit: None,
@@ -672,7 +676,7 @@ fn timeline_steps_with_subs_and_facts() {
         Step {
             ok: false,
             kind: FlowKind::Edit,
-            command_edit: false,
+            edited_files: 0,
             title: "src/auth.rs \u{203a} login".to_string(),
             dur: "1m 5s".to_string(),
             exit: None,
@@ -917,7 +921,7 @@ fn coverage_and_outside_lines() {
     };
     assert_eq!(
         partial_id.coverage,
-        "Sebagian \u{00b7} daemon sempat mati, rekaman terlambat"
+        "Sebagian \u{00b7} daemon sempat mati, rekaman tidak lengkap"
     );
     assert_eq!(
         partial_id.outside.as_deref(),
@@ -931,7 +935,7 @@ fn coverage_and_outside_lines() {
     };
     assert_eq!(
         partial_en.coverage,
-        "Partial \u{00b7} daemon was down, capture late"
+        "Partial \u{00b7} daemon was down, capture incomplete"
     );
     assert_eq!(
         partial_en.outside.as_deref(),
@@ -960,6 +964,7 @@ fn diff_pages_navigate_and_missing() {
     assert!(model.go(1, 2).is_none());
 
     let page0 = vec![DiffLine {
+        syntax_notes: Vec::new(),
         kind: DiffLineKind::Context,
         text: "line 0".to_string(),
     }];
@@ -990,6 +995,7 @@ fn diff_pages_navigate_and_missing() {
     assert_eq!(model.state(), &DiffState::Loading);
 
     let page1 = vec![DiffLine {
+        syntax_notes: Vec::new(),
         kind: DiffLineKind::Added,
         text: "line 1".to_string(),
     }];

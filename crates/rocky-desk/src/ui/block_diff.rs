@@ -2,21 +2,23 @@
 
 use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, px, rgb};
-use rocky_proto::pipe::{DiffLine, DiffLineKind};
+use rocky_facts::SyntaxConceptId;
+use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 
 use crate::card_detail_model::{BlockView, DetailModel, DetailState, DiffModel, DiffState};
-use crate::i18n::{CardMsg, UiLang, card_text};
+use crate::cards_model::TooltipLine;
+use crate::i18n::{CardMsg, UiLang, card_text, syntax_note_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{
     DiffLineTone, back_button, card_container, card_header, code_block_container, diff_code_line,
-    path_symbol_text,
+    path_symbol_text, tooltip_view,
 };
 
 /// Renders the paged unified diff view inside a change card shell.
 pub fn block_diff_view<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
@@ -78,7 +80,7 @@ pub fn block_diff_view<T: 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn diff_card<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
     lines: &[DiffLine],
@@ -102,8 +104,15 @@ fn diff_card<T: 'static>(
     if block.is_some() {
         code = code.border_t_1().border_color(rgb(theme.border_subtle));
     }
-    for line in lines {
+    for (row, line) in lines.iter().enumerate() {
         code = code.child(diff_line_view(theme, line));
+        if let Some(model) = diff
+            && !model.syntax_notes(row).is_empty()
+        {
+            code = code.child(syntax_note_row(
+                theme, lang, row, line, model, cx, on_action,
+            ));
+        }
     }
     card = card.child(code);
 
@@ -227,4 +236,130 @@ fn diff_line_view(theme: &ThemePalette, line: &DiffLine) -> Div {
         DiffLineKind::Context => DiffLineTone::Context,
     };
     diff_code_line(theme, tone, line.text.clone())
+}
+
+fn syntax_note_row<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    row: usize,
+    line: &DiffLine,
+    model: &DiffModel,
+    cx: &mut Context<T>,
+    on_action: OnCardAction<T>,
+) -> Div {
+    let mut chips = div().flex().flex_wrap().gap_1();
+    let mut expanded = None;
+    for (index, note) in model.syntax_notes(row).iter().enumerate() {
+        let Some(concept) = SyntaxConceptId::from_wire_id(note.concept) else {
+            continue;
+        };
+        let copy = syntax_note_text(lang, concept);
+        let open = model.open_syntax_note() == Some((row, index));
+        let label = syntax_chip_label(lang, &line.text, note, copy.title);
+        chips = chips.child(
+            div()
+                .id(SharedString::from(format!("syntax-note:{row}:{index}")))
+                .tab_index(0)
+                .px_2()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(theme.border_subtle))
+                .bg(rgb(if open {
+                    theme.bg_selected
+                } else {
+                    theme.bg_surface
+                }))
+                .text_color(rgb(theme.text_secondary))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+                .focus(|style| style.border_color(rgb(theme.accent)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
+                }))
+                .tooltip(move |window, cx| {
+                    tooltip_view(theme, vec![TooltipLine::text(copy.title)], window, cx)
+                })
+                .child(label),
+        );
+        if open {
+            expanded = Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .bg(rgb(theme.bg_elevated))
+                    .text_color(rgb(theme.text_primary))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text_secondary))
+                            .child(card_text(lang, &CardMsg::SyntaxNoteOffline)),
+                    )
+                    .child(div().child(copy.summary))
+                    .child(
+                        div()
+                            .text_color(rgb(theme.text_secondary))
+                            .child(copy.best_practice),
+                    ),
+            );
+        }
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .child(chips)
+        .children(expanded)
+}
+
+fn syntax_chip_label(lang: UiLang, text: &str, note: &DiffSyntaxNote, title: &str) -> String {
+    let [start, end] = note.span;
+    let Some(token) = text.get(start as usize..end as usize) else {
+        return title.to_string();
+    };
+    if token.chars().take(33).count() > 32 {
+        return title.to_string();
+    }
+    if note.concept == SyntaxConceptId::OptionalProperty.wire_id()
+        && let Some(symbol) = note
+            .symbol
+            .and_then(|[start, end]| text.get(start as usize..end as usize))
+        && !symbol.is_empty()
+        && symbol.chars().take(33).count() <= 32
+    {
+        return format!(
+            "{symbol}{token}: {}",
+            card_text(lang, &CardMsg::SyntaxOptional)
+        );
+    }
+    token.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syntax_chip_preserves_source_symbol_and_localizes_optional_label() {
+        let note = DiffSyntaxNote {
+            concept: SyntaxConceptId::OptionalProperty.wire_id(),
+            span: [5, 6],
+            symbol: Some([0, 5]),
+        };
+        assert_eq!(
+            syntax_chip_label(UiLang::En, "café?: unknown;", &note, ""),
+            "café?: optional"
+        );
+        assert_eq!(
+            syntax_chip_label(UiLang::Id, "café?: unknown;", &note, ""),
+            "café?: opsional"
+        );
+    }
 }

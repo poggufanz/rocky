@@ -482,6 +482,24 @@ fn full_form_omits_zero_parts() {
 }
 
 #[test]
+fn command_edit_labels_match_the_file_and_timeline_copy() {
+    assert_eq!(card_text(UiLang::En, &CardMsg::ViaCmd), "via cmd");
+    assert_eq!(card_text(UiLang::Id, &CardMsg::ViaCmd), "lewat cmd");
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::CommandEditedFiles { n: 1 }),
+        "cmd · 1 file edited"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::CommandEditedFiles { n: 2 }),
+        "cmd · 2 files edited"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::CommandEditedFiles { n: 2 }),
+        "cmd · 2 file diedit"
+    );
+}
+
+#[test]
 fn card_copy_matches_brief_details() {
     use rocky_proto::cards::CoverageReason;
 
@@ -650,6 +668,8 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::OutsideFiles { .. }
         | CardMsg::ViewFullDiff
         | CardMsg::DiffNotStored
+        | CardMsg::SyntaxNoteOffline
+        | CardMsg::SyntaxOptional
         | CardMsg::DiffPage { .. }
         | CardMsg::CardNotFound
         | CardMsg::CodeFold { .. }
@@ -660,7 +680,8 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::OtherRepo
         | CardMsg::FormatCollapse { .. }
         | CardMsg::ViaBash
-        | CardMsg::CommandLinkedEdit
+        | CardMsg::ViaCmd
+        | CardMsg::CommandEditedFiles { .. }
         | CardMsg::BashGroupBefore { .. }
         | CardMsg::BashGroupAfter
         | CardMsg::BashUncertain
@@ -698,7 +719,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    65
+    68
 }
 
 #[test]
@@ -741,8 +762,8 @@ fn card_samples_covers_every_variant_and_label_full_details() {
         ),
         (
             CoverageReason::CaptureLate,
-            "rekaman terlambat",
-            "capture late",
+            "rekaman tidak lengkap",
+            "capture incomplete",
         ),
         (CoverageReason::CaptureOff, "rekaman mati", "capture off"),
         (

@@ -51,7 +51,16 @@ fn parse_exit_code_line(line: &str, vendor: bool) -> Option<i32> {
 pub fn is_command_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "Bash" | "PowerShell" | "exec_command" | "functions.exec_command" | "shell_command"
+        "Bash"
+            | "PowerShell"
+            | "exec_command"
+            | "functions.exec_command"
+            | "shell_command"
+            | "run_shell_command"
+            | "Execute"
+            | "shell"
+            | "terminal"
+            | "run_command"
     )
 }
 
@@ -348,25 +357,22 @@ mod tests {
     }
     #[test]
     fn command_tools_only() {
-        assert!(is_command_tool("Bash") && is_command_tool("PowerShell"));
-        assert!(!is_command_tool("Edit") && !is_command_tool("read_file"));
         for tool in [
+            "Bash",
+            "PowerShell",
+            "exec_command",
+            "functions.exec_command",
+            "shell_command",
             "run_shell_command",
-            "shell",
-            "execute",
             "Execute",
-            "bash",
+            "shell",
             "terminal",
             "run_command",
         ] {
-            assert!(!is_command_tool(tool), "{tool}");
-        }
-    }
-
-    #[test]
-    fn codex_command_tools_are_recognized() {
-        for tool in ["exec_command", "functions.exec_command", "shell_command"] {
             assert!(is_command_tool(tool), "{tool}");
+        }
+        for tool in ["Edit", "read_file", "apply_patch", "execute", "bash"] {
+            assert!(!is_command_tool(tool), "{tool}");
         }
     }
 

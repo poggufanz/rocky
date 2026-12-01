@@ -18,6 +18,8 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::cards::store::{ObjectRead, read_object};
 
+mod syntax;
+
 /// Maximum number of cards returned in a single `Cards` page reply.
 pub const MAX_CARD_LIST_LIMIT: usize = 20;
 
@@ -526,11 +528,20 @@ where
 }
 
 /// Builds a paged `ServerMsg::BlockDiff` reply reading Listening objects from `home`.
-pub fn build_block_diff(id: u64, card: &Card, seq: u32, page: u32, home: &Path) -> ServerMsg {
+pub fn build_block_diff(
+    id: u64,
+    card: &Card,
+    seq: u32,
+    page: u32,
+    home: &Path,
+    syntax_notes: bool,
+) -> ServerMsg {
     let store_dir = card_store_dir(card, home);
-    build_block_diff_with(id, card, seq, page, |sha| match store_dir.as_deref() {
-        Some(dir) => read_object(dir, sha),
-        None => ObjectRead::Missing,
+    build_block_diff_with(id, card, seq, page, syntax_notes, |sha| {
+        match store_dir.as_deref() {
+            Some(dir) => read_object(dir, sha),
+            None => ObjectRead::Missing,
+        }
     })
 }
 
@@ -540,6 +551,7 @@ pub fn build_block_diff_with<F>(
     card: &Card,
     seq: u32,
     page: u32,
+    syntax_notes: bool,
     mut read_obj: F,
 ) -> ServerMsg
 where
@@ -571,6 +583,11 @@ where
     let after_norm = after_text.replace("\r\n", "\n");
     let diff = TextDiff::from_lines(&before_norm, &after_norm);
 
+    let mut annotated = if syntax_notes {
+        syntax::annotated_rows(&block.path, &before_norm, &after_norm, &diff)
+    } else {
+        HashMap::new()
+    };
     let mut all_lines = Vec::new();
     for change in diff.iter_all_changes() {
         let kind = match change.tag() {
@@ -580,7 +597,15 @@ where
         };
         let raw = change.as_str().unwrap_or_default();
         let line_text = raw.strip_suffix('\n').unwrap_or(raw);
-        push_chunked_diff_lines(&mut all_lines, kind, line_text);
+        if kind == DiffLineKind::Added
+            && let Some(chunks) = change
+                .new_index()
+                .and_then(|index| annotated.remove(&index))
+        {
+            all_lines.extend(chunks);
+        } else {
+            push_chunked_diff_lines(&mut all_lines, kind, line_text);
+        }
     }
 
     let pages_vec = paginate_diff_lines(all_lines);
@@ -832,6 +857,7 @@ fn push_chunked_diff_lines_with_limit(
     let est_total = wrapper + text.chars().map(json_escaped_char_len).sum::<usize>();
     if est_total <= max_elem_bytes {
         let candidate = DiffLine {
+            syntax_notes: Vec::new(),
             kind,
             text: text.to_string(),
         };
@@ -862,6 +888,7 @@ fn push_chunked_diff_lines_with_limit(
         let mut end = split_at;
         loop {
             let candidate = DiffLine {
+                syntax_notes: Vec::new(),
                 kind,
                 text: text[..end].to_string(),
             };
@@ -938,6 +965,891 @@ mod tests {
     use rocky_proto::pipe::{LINE_CAP, ServerMsg, encode};
 
     use super::*;
+
+    fn syntax_review_lines(before: &str, after: &str) -> Vec<DiffLine> {
+        let card = test_card(
+            "syntax-review",
+            vec![test_block(
+                1,
+                "case.ts",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let page = |index| {
+            build_block_diff_with(1, &card, 1, index, true, |sha| {
+                ObjectRead::Text(if sha == "old" { before } else { after }.into())
+            })
+        };
+        let ServerMsg::BlockDiff { pages, .. } = page(0) else {
+            panic!("expected diff")
+        };
+        (0..pages)
+            .flat_map(|index| {
+                let wire = encode(&page(index));
+                let ServerMsg::BlockDiff { lines, .. } = rocky_proto::pipe::decode(&wire).unwrap()
+                else {
+                    panic!("expected diff")
+                };
+                assert!(serde_json::to_vec(&lines).unwrap().len() <= DIFF_PAGE_BYTES);
+                assert!(
+                    lines.iter().all(
+                        |line| serde_json::to_vec(line).unwrap().len() <= MAX_SINGLE_LINE_BYTES
+                    )
+                );
+                lines
+            })
+            .collect()
+    }
+
+    fn syntax_review_notes(lines: &[DiffLine]) -> Vec<(&str, rocky_facts::SyntaxConceptId, &str)> {
+        lines
+            .iter()
+            .flat_map(|row| {
+                row.syntax_notes.iter().map(|note| {
+                    let [start, end] = note.span;
+                    assert_eq!(row.kind, DiffLineKind::Added);
+                    (
+                        row.text.as_str(),
+                        rocky_facts::SyntaxConceptId::from_wire_id(note.concept).unwrap(),
+                        &row.text[start as usize..end as usize],
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn stored_syntax_rows(before: &str, after: &str) -> Vec<DiffLine> {
+        let home = tempfile::tempdir().unwrap();
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let card = test_card(
+            "syntax-review",
+            vec![test_block(1, "case.ts", None, Some(&old), Some(&new), true)],
+        );
+        let objects = card_store_dir(&card, home.path()).unwrap().join("objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join(old), before).unwrap();
+        std::fs::write(objects.join(new), after).unwrap();
+        let page = build_block_diff(1, &card, 1, 0, home.path(), true);
+        let ServerMsg::BlockDiff {
+            lines,
+            missing: false,
+            pages: 1,
+            ..
+        } = rocky_proto::pipe::decode(&encode(&page)).unwrap()
+        else {
+            panic!("expected the stored diff");
+        };
+        lines
+    }
+
+    #[test]
+    fn syntax_followup_unterminated_move_leaves_the_note_on_the_introduction() {
+        let middle = "const a = 1;\nconst b = 2;\nconst c = 3;\n";
+        let before = format!("{middle}const x = inp?.foo;");
+        let after = format!("const x = inp?.foo;\nconst ý = other?.foo;\n{middle}");
+        assert_optional_chain(
+            &stored_syntax_rows(&before, &after),
+            "const ý = other?.foo;",
+            [16, 18],
+        );
+        let before = format!("const x = inp?.foo;\n{middle}");
+        let after = format!("{middle}const ý = other?.foo;\nconst x = inp?.foo;");
+        assert_optional_chain(
+            &stored_syntax_rows(&before, &after),
+            "const ý = other?.foo;",
+            [16, 18],
+        );
+    }
+
+    #[test]
+    fn syntax_followup_moves_compare_parsed_comment_and_literal_context() {
+        use rocky_facts::SyntaxConceptId::{NullishCoalescing, OptionalChaining};
+        let row = "const x = inp?.foo;";
+        let moved = "const moved = old?.foo;";
+        let middle = "const a = 1;\nconst kept = same?.value;\nconst c = 3;\n";
+        for (open, close) in [("/*", "*/"), ("const message = `", "`;")] {
+            let before = format!("{open}\n{row}\n{close}\n{moved}\n{middle}");
+            let after = format!(
+                "{open}\nplaceholder\n{close}\n{middle}{moved}\n{row}\nconst z = val ?? fallback;\n"
+            );
+            let diff = stored_syntax_rows(&before, &after);
+            assert_eq!(
+                syntax_review_notes(&diff),
+                [
+                    (row, OptionalChaining, "?."),
+                    ("const z = val ?? fallback;", NullishCoalescing, "??")
+                ]
+            );
+            let x = diff
+                .iter()
+                .find(|line| line.text == row && line.kind == DiffLineKind::Added)
+                .unwrap();
+            assert_eq!(x.syntax_notes[0].span, [13, 15]);
+
+            let before = format!("{row}\n{middle}{open}\nplaceholder\n{close}\n");
+            let after = format!("const y = other?.foo;\n{middle}{open}\n{row}\n{close}\n");
+            assert_optional_chain(
+                &stored_syntax_rows(&before, &after),
+                "const y = other?.foo;",
+                [15, 17],
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_final_review_moved_row_does_not_spend_the_hunk_budget() {
+        let before = "const x = input?.value;\nconst a = 1;\nconst b = 2;\nconst c = 3;\n";
+        let moved = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst x = input?.value;\n";
+        assert!(syntax_review_notes(&syntax_review_lines(before, moved)).is_empty());
+        let after = format!("{moved}const y = other?.value;\n");
+        assert_optional_chain(
+            &syntax_review_lines(before, &after),
+            "const y = other?.value;",
+            [15, 17],
+        );
+        let replacement = format!("const z = added?.value;\n{moved}");
+        assert_optional_chain(
+            &syntax_review_lines(before, &replacement),
+            "const z = added?.value;",
+            [15, 17],
+        );
+        let middle: String = (0..12).map(|i| format!("const a{i} = {i};\n")).collect();
+        assert_optional_chain(
+            &syntax_review_lines(
+                &format!("const x = input?.value;\n{middle}"),
+                &format!("{middle}const x = input?.value;\n"),
+            ),
+            "const x = input?.value;",
+            [15, 17],
+        );
+    }
+
+    #[test]
+    fn syntax_review_round5_reordered_calls_keep_the_third_callee_edit() {
+        let before = "first(a);\nsecond(b);\napi.emit(c);\n";
+        let after = "second(\n  b\n);\nfirst(\n  a\n);\napi?.emit(\n  c\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "api?.emit(", [3, 5]);
+    }
+
+    #[test]
+    fn syntax_review_round5_reordered_exact_pairs_stay_reserved() {
+        use rocky_facts::SyntaxConceptId::{NullishCoalescing, OptionalChaining};
+        let before = "api?.emit(a);\nsecond(b?.leaf);\napi.emit(c);\n";
+        let layout = "second(\n  b?.leaf\n);\napi?.emit(\n  a\n);\napi.emit(\n  c\n);\n";
+        assert!(syntax_review_notes(&syntax_review_lines(before, layout)).is_empty());
+
+        let after =
+            "second(\n  b?.leaf ?? fallback\n);\napi?.emit(\n  a\n);\napi.emit?.(\n  c\n);\n";
+        let rows = syntax_review_lines(before, after);
+        assert_eq!(
+            syntax_review_notes(&rows),
+            [
+                ("  b?.leaf ?? fallback", NullishCoalescing, "??"),
+                ("api.emit?.(", OptionalChaining, "?."),
+            ]
+        );
+        let callee = rows.iter().find(|row| row.text == "api.emit?.(").unwrap();
+        assert_eq!(callee.syntax_notes[0].span, [8, 10]);
+    }
+
+    #[test]
+    fn syntax_review_round5_reordered_calls_leave_duplicate_targets_unpaired() {
+        let before = "first(a);\nsecond(b);\napi.emit(c);\n";
+        let after = "second(\n  b\n);\nfirst(\n  a\n);\napi?.emit(\n  c\n);\n";
+        let duplicate_before = format!("{before}api.emit(d);\n");
+        let duplicate_after = format!("{after}api.emit?.(\n  d\n);\n");
+        for (before, after) in [
+            (duplicate_before.as_str(), after),
+            (before, duplicate_after.as_str()),
+        ] {
+            assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
+        }
+    }
+
+    #[test]
+    fn syntax_review_round5_ordered_gaps_match_targets_independently() {
+        let before = "api.emit(a?.x);\nmiddle(m);\napi.emit(b);\n";
+        let after = "api?.emit(\n  a?.x\n);\nmiddle(\n  m\n);\napi.emit?.(\n  b\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "api?.emit(", [3, 5]);
+    }
+
+    #[test]
+    fn syntax_review_round4_retained_selector_does_not_take_the_note() {
+        let single = "api.channel?.emit(value)\n";
+        let split = "api.channel?.emit(\n  value\n)\n";
+        for (before, after, row) in [
+            (
+                single,
+                "api?.channel?.emit(\n  value\n)\n",
+                "api?.channel?.emit(",
+            ),
+            (
+                split,
+                "api?.channel?.emit(value)\n",
+                "api?.channel?.emit(value)",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_optional_chain(&rows, row, [3, 5]);
+        }
+        for (before, after) in [(single, split), (split, single)] {
+            assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
+        }
+    }
+
+    #[test]
+    fn syntax_review_round4_exact_callees_pair_before_fallback() {
+        let before = "api.emit(a);\napi?.emit(b);\n";
+        let layout = "api.emit(\n  a\n);\napi?.emit(\n  b\n);\n";
+        for (before, after) in [(before, layout), (layout, before)] {
+            assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
+        }
+        let after = "api.emit(\n  a?.x\n);\napi?.emit(\n  b\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "  a?.x", [3, 5]);
+
+        let before = "api.emit?.(a);\napi.emit(b);\n";
+        let after = "api.emit?.(\n  a\n);\napi.emit(\n  b?.x\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "  b?.x", [3, 5]);
+
+        let before = "api.emit(a);\napi?.emit(b);\n";
+        let after = "api.emit?.(\n  a\n);\napi?.emit(\n  b\n);\n";
+        assert_optional_chain(&syntax_review_lines(before, after), "api.emit?.(", [8, 10]);
+    }
+
+    #[test]
+    fn syntax_review_round4_computed_key_uses_parsed_statement_boundaries() {
+        let before = "const v = { [(() => { return 'key' })()]: a?.b };\n";
+        let after = "const v = { [(() => { return\n'key' })()]: a?.b };\n";
+        assert_optional_chain(
+            &syntax_review_lines(before, after),
+            "'key' })()]: a?.b };",
+            [14, 16],
+        );
+
+        let layout =
+            "const v = { [(() => { /* comment */\n return /* comment */ 'key' })()]: a?.b };\n";
+        for (before, after) in [(before, layout), (layout, before)] {
+            assert!(syntax_review_notes(&syntax_review_lines(before, after)).is_empty());
+        }
+    }
+
+    fn assert_optional_chain(rows: &[DiffLine], text: &str, span: [u32; 2]) {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        assert_eq!(syntax_review_notes(rows), [(text, OptionalChaining, "?.")]);
+        let row = rows
+            .iter()
+            .find(|row| !row.syntax_notes.is_empty())
+            .unwrap();
+        assert_eq!(row.syntax_notes[0].span, span, "{text}");
+    }
+
+    #[test]
+    fn syntax_review_round3_shared_suffix_reserves_the_retained_expression() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        let before = "const value = getValue()?.bar;\n";
+        for (after, new_chain) in [
+            (
+                "const value = cond ? getValue()?.bar : other()?.bar;",
+                "other()?.bar",
+            ),
+            (
+                "const value = cond ? other()?.bar : getValue()?.bar;",
+                "other()?.bar",
+            ),
+            (
+                "const value = cond ? getValue()?.bar : getValue()?.bar;",
+                "getValue()?.bar",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, &format!("{after}\n"));
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(after, OptionalChaining, "?.")]
+            );
+            let row = rows
+                .iter()
+                .find(|row| !row.syntax_notes.is_empty())
+                .unwrap();
+            let expected = after.find(new_chain).unwrap() + new_chain.find("?.").unwrap();
+            assert_eq!(
+                row.syntax_notes[0].span,
+                [expected as u32, expected as u32 + 2],
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_round3_optional_callee_pairs_across_layouts() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        for (before, after, changed) in [
+            (
+                "api.emit(value)\n",
+                "api?.emit(\n  value\n)\n",
+                "api?.emit(",
+            ),
+            (
+                "api.emit(\n  value\n)\n",
+                "api?.emit(value)\n",
+                "api?.emit(value)",
+            ),
+            (
+                "api.nested.emit(value)\n",
+                "api?.nested.emit(\n  value\n)\n",
+                "api?.nested.emit(",
+            ),
+            (
+                "api['emit'](value)\n",
+                "api?.['emit'](\n  value\n)\n",
+                "api?.['emit'](",
+            ),
+            (
+                "api.getEmitter().emit(value)\n",
+                "api?.getEmitter().emit(\n  value\n)\n",
+                "api?.getEmitter().emit(",
+            ),
+            (
+                "api.emit(value?.leaf)\n",
+                "api?.emit(\n  value?.leaf\n)\n",
+                "api?.emit(",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(changed, OptionalChaining, "?.")]
+            );
+            let row = rows
+                .iter()
+                .find(|row| !row.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, [3, 5]);
+        }
+
+        for (before, after) in [
+            ("api?.emit(\n  value\n)\n", "api.emit(value)\n"),
+            ("api.emit(value)\n", "other?.emit(\n  value\n)\n"),
+            ("api['emit'](value)\n", "api?.emit(\n  value\n)\n"),
+            (
+                "api.emit(first);\napi.emit(second);\n",
+                "api?.emit(\n  first\n);\napi?.emit(\n  second\n);\n",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert!(
+                syntax_review_notes(&rows).is_empty(),
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_round3_computed_key_layout_preserves_its_owner() {
+        use rocky_facts::SyntaxConceptId::{OptionalChaining, OptionalProperty};
+        let before = "const v = { [key]: a?.b };\n";
+        for after in [
+            "const v = { [ key ]: a?.b };\n",
+            "const v = { [ /* layout */ key ]: a?.b };\n",
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert!(syntax_review_notes(&rows).is_empty(), "{after}");
+        }
+        for (before, after) in [
+            (before, "const v = { [other]: a?.b };"),
+            (before, "const v = { \"[key]\": a?.b };"),
+            (
+                "const v = { ['a b']: a?.b };\n",
+                "const v = { ['ab']: a?.b };",
+            ),
+        ] {
+            let rows = syntax_review_lines(before, &format!("{after}\n"));
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(after, OptionalChaining, "?.")]
+            );
+            let row = rows
+                .iter()
+                .find(|row| !row.syntax_notes.is_empty())
+                .unwrap();
+            let pos = after.find("?.").unwrap() as u32;
+            assert_eq!(row.syntax_notes[0].span, [pos, pos + 2]);
+        }
+
+        let rows = syntax_review_lines(
+            "class C { [key]: string; }\n",
+            "class C { [ key ]?: string; }\n",
+        );
+        assert_eq!(
+            syntax_review_notes(&rows),
+            [("class C { [ key ]?: string; }", OptionalProperty, "?")]
+        );
+        let row = rows
+            .iter()
+            .find(|row| !row.syntax_notes.is_empty())
+            .unwrap();
+        let [start, end] = row.syntax_notes[0].symbol.unwrap();
+        assert_eq!(&row.text[start as usize..end as usize], "[ key ]");
+
+        let rows = syntax_review_lines(
+            "class C { [key]?: string; }\n",
+            "class C { #key?: string; }\n",
+        );
+        assert_eq!(
+            syntax_review_notes(&rows),
+            [("class C { #key?: string; }", OptionalProperty, "?")]
+        );
+    }
+
+    #[test]
+    fn syntax_review_round2_call_split_and_join_keep_existing_tokens_quiet() {
+        let single = "emit(value?.bar)\n";
+        let split = "emit(\n    value?.bar\n)\n";
+        let split_rows = syntax_review_lines(single, split);
+        let joined_rows = syntax_review_lines(split, single);
+        assert_eq!(
+            [
+                syntax_review_notes(&split_rows),
+                syntax_review_notes(&joined_rows)
+            ],
+            [vec![], vec![]]
+        );
+    }
+
+    #[test]
+    fn syntax_review_round2_mixed_call_reflow_shows_only_the_new_operator() {
+        use rocky_facts::SyntaxConceptId::NullishCoalescing;
+        let single = "emit(value?.bar)\n";
+        let split_added = "emit(\n    value?.bar ?? fallback\n)\n";
+        let split = "emit(\n    value?.bar\n)\n";
+        let single_added = "emit(value?.bar ?? fallback)\n";
+        for (before, after, text, span) in [
+            (single, split_added, "    value?.bar ?? fallback", [15, 17]),
+            (
+                split,
+                single_added,
+                "emit(value?.bar ?? fallback)",
+                [16, 18],
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(
+                syntax_review_notes(&rows),
+                [(text, NullishCoalescing, "??")]
+            );
+            let row = rows
+                .iter()
+                .find(|line| !line.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, span);
+        }
+    }
+
+    #[test]
+    fn syntax_review_round2_retains_the_chain_on_a_call_result() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        let before = "const value = getValue()?.bar;\n";
+        for (after, text, span) in [
+            (
+                "const value = combine(\n    other?.field,\n    getValue()?.bar,\n    fallback,\n);\n",
+                "    other?.field,",
+                [9, 11],
+            ),
+            (
+                "const value = combine(\n    other?.field, getValue( )?.bar,\n    fallback,\n);\n",
+                "    other?.field, getValue( )?.bar,",
+                [9, 11],
+            ),
+            (
+                "const value = combine(other?.field, getValue()?.bar, fallback);\n",
+                "const value = combine(other?.field, getValue()?.bar, fallback);",
+                [27, 29],
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(syntax_review_notes(&rows), [(text, OptionalChaining, "?.")]);
+            let row = rows
+                .iter()
+                .find(|line| !line.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, span);
+        }
+    }
+
+    #[test]
+    fn syntax_review_round2_distinct_object_properties_cannot_cancel_notes() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        for (before, after, text, span) in [
+            (
+                "const value = {\n    first: a?.b,\n    second: c.d,\n};\n",
+                "const value = {\n    first: a.b,\n    second: c?.d,\n};\n",
+                "    second: c?.d,",
+                [13, 15],
+            ),
+            (
+                "const value = {\n    second: c.d,\n    first: a?.b,\n};\n",
+                "const value = {\n    second: c?.d,\n    first: a.b,\n};\n",
+                "    second: c?.d,",
+                [13, 15],
+            ),
+            (
+                "const value = { first: { prop: a?.b }, second: { prop: a.b } };\n",
+                "const value = { first: { prop: a.b }, second: { prop: a?.b } };\n",
+                "const value = { first: { prop: a.b }, second: { prop: a?.b } };",
+                [55, 57],
+            ),
+        ] {
+            let rows = syntax_review_lines(before, after);
+            assert_eq!(syntax_review_notes(&rows), [(text, OptionalChaining, "?.")]);
+            let row = rows
+                .iter()
+                .find(|line| !line.syntax_notes.is_empty())
+                .unwrap();
+            assert_eq!(row.syntax_notes[0].span, span);
+        }
+    }
+
+    #[test]
+    fn syntax_review_split_and_join_do_not_reannounce_retained_tokens() {
+        let joined = "const foo = value?.bar;\n";
+        let split = "const foo =\n    value?.bar;\n";
+        let continuation = "const foo =\n    value?.bar ?? fallback;\n";
+        let split_continuation = "const foo =\n    value?.bar\n    ?? fallback;\n";
+        for (old, new) in [
+            (joined, split),
+            (split, joined),
+            (continuation, split_continuation),
+            (split_continuation, continuation),
+            (
+                "function get() {\n    return value?.bar;\n}\n",
+                "function get() {\n    return (\n        value?.bar\n    );\n}\n",
+            ),
+        ] {
+            let lines = syntax_review_lines(old, new);
+            assert_eq!(syntax_review_notes(&lines), []);
+        }
+    }
+
+    #[test]
+    fn syntax_review_split_and_join_preserve_genuinely_new_occurrences() {
+        use rocky_facts::SyntaxConceptId::*;
+        let joined = "const foo = value?.bar;\n";
+        let split = "const foo =\n    value?.bar;\n";
+        let after_split = "const foo =\n    value?.bar ?? fallback;\nconst added = other?.field;\n";
+        let after_join = "const foo = value?.bar ?? fallback;\nconst added = other?.field;\n";
+        for (old, new, modified) in [
+            (joined, after_split, "    value?.bar ?? fallback;"),
+            (split, after_join, "const foo = value?.bar ?? fallback;"),
+        ] {
+            let lines = syntax_review_lines(old, new);
+            assert_eq!(
+                syntax_review_notes(&lines),
+                [
+                    (modified, NullishCoalescing, "??"),
+                    ("const added = other?.field;", OptionalChaining, "?."),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_reflow_preserves_a_new_occurrence_of_the_same_concept() {
+        use rocky_facts::SyntaxConceptId::OptionalChaining;
+        let before = "const foo = value?.bar;\n";
+        let after = "const foo = combine(\n    other?.field,\n    value?.bar,\n    fallback,\n);\n";
+        let lines = syntax_review_lines(before, after);
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [("    other?.field,", OptionalChaining, "?.")]
+        );
+    }
+
+    #[test]
+    fn syntax_review_pairs_named_members_across_modifiers_and_quoted_keys() {
+        use rocky_facts::SyntaxConceptId::*;
+        let before = "type Config = {\n    a: string;\n    b: number;\n};\n";
+        for (a, b) in [("a", "b"), ("\"a\"", "'b'")] {
+            let after = format!(
+                "type Config = {{\n    readonly {a}?: unknown;\n    readonly {b}?: any;\n}};\n"
+            );
+            let lines = syntax_review_lines(before, &after);
+            let first = format!("    readonly {a}?: unknown;");
+            let second = format!("    readonly {b}?: any;");
+            assert_eq!(
+                syntax_review_notes(&lines),
+                [
+                    (first.as_str(), Readonly, "readonly"),
+                    (first.as_str(), OptionalProperty, "?"),
+                    (first.as_str(), UnknownType, "unknown"),
+                    (second.as_str(), AnyType, "any"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_review_projects_multiline_import_to_the_type_keyword() {
+        use rocky_facts::SyntaxConceptId::ImportType;
+        let before = "import\n  { Widget } from './widget';\n";
+        let after = "import\n  type { Widget } from './widget';\n";
+        let lines = syntax_review_lines(before, after);
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [("  type { Widget } from './widget';", ImportType, "type")]
+        );
+
+        let lines = syntax_review_lines(before, "import type { Widget } from './widget';\n");
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [(
+                "import type { Widget } from './widget';",
+                ImportType,
+                "import type"
+            )]
+        );
+
+        let lines = syntax_review_lines("import type { Widget } from './widget';\n", after);
+        assert!(syntax_review_notes(&lines).is_empty());
+
+        let before = "const text = `import\n  { Widget } from './widget';`;\n";
+        let after = "const text = `import\n  type { Widget } from './widget';`;\n";
+        let lines = syntax_review_lines(before, after);
+        assert!(syntax_review_notes(&lines).is_empty());
+    }
+
+    #[test]
+    fn syntax_review_wrapped_out_note_does_not_spend_the_hunk_budget() {
+        use rocky_facts::SyntaxConceptId::AsConst;
+        let limit = MAX_SINGLE_LINE_BYTES
+            - syntax::WIRE_HEADROOM
+            - diff_line_wrapper_bytes(DiffLineKind::Added);
+        let padding = "x".repeat(limit - r#"const x = "" as"#.len() - 2);
+        let after = format!("const x = \"{padding}\" as const;\nconst y = 1 as const;\n");
+        let lines = syntax_review_lines("", &after);
+        assert!(lines[0].text.ends_with(" as"));
+        assert_eq!(
+            syntax_review_notes(&lines),
+            [("const y = 1 as const;", AsConst, "as const")]
+        );
+    }
+
+    #[test]
+    fn diff_syntax_pairs_replacements_and_uses_snapshot_context_for_both_origins() {
+        let common = "type Kept = Record<string, string>;\n".repeat(8);
+        let before = format!(
+            "type CodexHookArrays = {{\n    matcher: Record<string, string>;\n    retired: any;\n}};\n/*\n{common}    fake: string;\n*/\nconst ok = value;\n"
+        );
+        let after = format!(
+            "type CodexHookArrays = {{\n    first: number;\n    matcher?: Record<string, unknown>;\n}};\n/*\n{common}    fake?: unknown;\n*/\nconst ok = value?.prop;\n"
+        );
+        for via in [BlockVia::Edit, BlockVia::Bash] {
+            let mut block = test_block(1, "hooks.ts", None, Some("old"), Some("new"), true);
+            block.via = via;
+            let card = test_card("syntax", vec![block]);
+            let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+                ObjectRead::Text(if sha == "old" {
+                    before.clone()
+                } else {
+                    after.clone()
+                })
+            });
+            let ServerMsg::BlockDiff { lines, .. } =
+                rocky_proto::pipe::decode::<ServerMsg>(&encode(&msg)).unwrap()
+            else {
+                panic!("expected diff");
+            };
+            let notes: Vec<_> = lines
+                .iter()
+                .flat_map(|line| {
+                    line.syntax_notes.iter().map(|note| {
+                        assert_eq!(line.kind, DiffLineKind::Added);
+                        (
+                            line.text.as_str(),
+                            &line.text[note.span[0] as usize..note.span[1] as usize],
+                            note.symbol
+                                .map(|[start, end]| &line.text[start as usize..end as usize]),
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                notes,
+                [
+                    (
+                        "    matcher?: Record<string, unknown>;",
+                        "?",
+                        Some("matcher")
+                    ),
+                    ("    matcher?: Record<string, unknown>;", "unknown", None),
+                    ("const ok = value?.prop;", "?.", None),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn diff_syntax_uses_typescript_type_and_expression_context() {
+        let before = "type Variant =\n    A\n    | B;\nconst value =\n    a\n    | b;\n";
+        let after =
+            "type Variant =\n    A\n    | B\n    | C;\nconst value =\n    a\n    | b\n    | c;\n";
+        let card = test_card(
+            "syntax",
+            vec![test_block(
+                1,
+                "src/types.ts",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+            ObjectRead::Text(if sha == "old" { before } else { after }.into())
+        });
+        let ServerMsg::BlockDiff { lines, .. } = msg else {
+            panic!("expected diff")
+        };
+        let annotated: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.syntax_notes.is_empty())
+            .collect();
+        assert_eq!(annotated.len(), 1);
+        assert_eq!(annotated[0].text, "    | C;");
+        assert_eq!(
+            annotated[0].syntax_notes[0].concept,
+            rocky_facts::SyntaxConceptId::UnionType.wire_id()
+        );
+    }
+
+    #[test]
+    fn diff_syntax_ignores_rust_raw_strings_and_preserves_utf8_positions() {
+        let before = concat!(
+            "const TEXT: &str = r#\"\n",
+            "/// unchanged\n",
+            "/// unchanged\n",
+            "/// unchanged\n",
+            "/// unchanged\n",
+            "    let ghost: i32 = old;\n",
+            "\"#;\n",
+            "fn open() -> Result<(), Error> {\n    let café = read();\n    Ok(())\n}\n",
+        );
+        let after = before
+            .replace("let ghost: i32 = old;", "let ghost: Option<i32> = old?;")
+            .replace("let café = read();", "let café = read()?;");
+        let card = test_card(
+            "syntax",
+            vec![test_block(
+                1,
+                "src/lib.rs",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let msg = build_block_diff_with(1, &card, 1, 0, true, |sha| {
+            ObjectRead::Text(if sha == "old" { before } else { &after }.into())
+        });
+        let ServerMsg::BlockDiff { lines, .. } = msg else {
+            panic!("expected diff")
+        };
+        let annotated: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.syntax_notes.is_empty())
+            .collect();
+        assert_eq!(annotated.len(), 1);
+        assert_eq!(annotated[0].text, "    let café = read()?;");
+        let note = &annotated[0].syntax_notes[0];
+        assert_eq!(
+            note.concept,
+            rocky_facts::SyntaxConceptId::TryOperator.wire_id()
+        );
+        let [start, end] = note.span;
+        assert_eq!(&annotated[0].text[start as usize..end as usize], "?");
+    }
+
+    #[test]
+    fn diff_syntax_caps_follow_real_hunks_across_escape_heavy_pages() {
+        use rocky_facts::SyntaxConceptId::*;
+
+        let context: String = (0..7).map(|i| format!("const kept{i} = {i};\n")).collect();
+        let padding = "\\u0001".repeat(13_000);
+        let after = format!(
+            "type A = {{ readonly a?: Record<string, unknown> }};\nconst pad = \"{padding}\" as const;\ntype U = unknown;\ntype U2 = unknown;\ntype B = Pick<Partial<A>, 'a'>;\ntype Overflow = Required<A>;\n{context}type U3 = unknown;\n"
+        );
+        let card = test_card(
+            "syntax",
+            vec![test_block(
+                1,
+                "src/types.ts",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let page = |index, enabled| {
+            build_block_diff_with(1, &card, 1, index, enabled, |sha| {
+                ObjectRead::Text(if sha == "old" {
+                    context.clone()
+                } else {
+                    after.clone()
+                })
+            })
+        };
+        let ServerMsg::BlockDiff { pages, .. } = page(0, true) else {
+            panic!("expected diff")
+        };
+        assert!(pages >= 2);
+        let mut by_page = Vec::new();
+        for index in 0..pages {
+            let wire = encode(&page(index, true));
+            assert!(wire.len() <= LINE_CAP);
+            let ServerMsg::BlockDiff { lines, .. } =
+                rocky_proto::pipe::decode::<ServerMsg>(&wire).unwrap()
+            else {
+                panic!("expected diff")
+            };
+            assert!(serde_json::to_vec(&lines).unwrap().len() <= DIFF_PAGE_BYTES);
+            let mut notes = Vec::new();
+            for line in lines {
+                assert!(serde_json::to_vec(&line).unwrap().len() <= MAX_SINGLE_LINE_BYTES);
+                assert!(line.syntax_notes.len() <= 3);
+                for note in line.syntax_notes {
+                    if note.concept == AsConst.wire_id() {
+                        let [start, end] = note.span;
+                        assert_eq!(&line.text[start as usize..end as usize], "as const");
+                    }
+                    notes.push(note.concept);
+                }
+            }
+            by_page.push(notes);
+        }
+        assert_eq!(
+            by_page[0],
+            [Readonly, OptionalProperty, RecordType].map(|id| id.wire_id())
+        );
+        assert_eq!(
+            by_page.into_iter().flatten().collect::<Vec<_>>(),
+            [
+                Readonly,
+                OptionalProperty,
+                RecordType,
+                AsConst,
+                UnknownType,
+                PickType,
+                UnknownType
+            ]
+            .map(|id| id.wire_id())
+        );
+        let ServerMsg::BlockDiff { lines, .. } = page(0, false) else {
+            panic!("expected diff")
+        };
+        assert!(lines.iter().all(|line| line.syntax_notes.is_empty()));
+    }
 
     fn test_block(
         seq: u32,
@@ -1284,7 +2196,7 @@ mod tests {
             _ => ObjectRead::Missing,
         };
 
-        let first = build_block_diff_with(31, &card, 1, 0, read);
+        let first = build_block_diff_with(31, &card, 1, 0, true, read);
         let ServerMsg::BlockDiff {
             lines,
             page,
@@ -1302,7 +2214,7 @@ mod tests {
 
         let mut total_lines = 0usize;
         for p in 0..*pages {
-            let reply = build_block_diff_with(31, &card, 1, p, read);
+            let reply = build_block_diff_with(31, &card, 1, p, true, read);
             assert!(encode(&reply).len() <= LINE_CAP);
             let ServerMsg::BlockDiff {
                 lines,
@@ -1345,7 +2257,7 @@ mod tests {
             ],
         );
 
-        let reply_missing_obj = build_block_diff_with(41, &card, 1, 0, |sha| match sha {
+        let reply_missing_obj = build_block_diff_with(41, &card, 1, 0, true, |sha| match sha {
             "sha-after" => ObjectRead::Text("hello\n".to_string()),
             _ => ObjectRead::Missing,
         });
@@ -1360,7 +2272,7 @@ mod tests {
             }
         );
 
-        let reply_unrecorded = build_block_diff_with(42, &card, 2, 0, |_| {
+        let reply_unrecorded = build_block_diff_with(42, &card, 2, 0, true, |_| {
             ObjectRead::Text("should not matter".to_string())
         });
         assert_eq!(
@@ -1374,7 +2286,8 @@ mod tests {
             }
         );
 
-        let reply_unknown_seq = build_block_diff_with(43, &card, 99, 0, |_| ObjectRead::Missing);
+        let reply_unknown_seq =
+            build_block_diff_with(43, &card, 99, 0, true, |_| ObjectRead::Missing);
         assert_eq!(
             reply_unknown_seq,
             ServerMsg::BlockDiff {
@@ -1428,7 +2341,7 @@ mod tests {
             _ => ObjectRead::Missing,
         };
 
-        let first = build_block_diff_with(51, &card, 1, 0, read);
+        let first = build_block_diff_with(51, &card, 1, 0, true, read);
         let ServerMsg::BlockDiff { pages, missing, .. } = first else {
             panic!("expected BlockDiff");
         };
@@ -1437,7 +2350,7 @@ mod tests {
 
         let mut reassembled = String::new();
         for p in 0..pages {
-            let reply = build_block_diff_with(51, &card, 1, p, read);
+            let reply = build_block_diff_with(51, &card, 1, p, true, read);
             let wire = encode(&reply);
             assert!(
                 wire.len() <= LINE_CAP,

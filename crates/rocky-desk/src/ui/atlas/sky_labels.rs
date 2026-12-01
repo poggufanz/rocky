@@ -288,6 +288,7 @@ mod tests {
             row: RowKind::Cmd,
             radius: 2.5,
             kind,
+            edited_files: 0,
             label: label.map(str::to_string),
         });
         b.stars.len() - 1

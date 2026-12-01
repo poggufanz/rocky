@@ -2,12 +2,14 @@
 
 use super::constellation::step_label;
 use super::time_scale::TimeScale;
-use super::{ProjectId, SkyWindow, StepRef, project_id};
+use super::{ProjectId, SkyWindow, StepRef, command_edit_counts, project_id};
 use crate::cards_model::{CardsModel, prompt_title};
 use crate::i18n::UiLang;
 use crate::now_model::{session_title, tool_label};
 use crate::view::{Model, action_target, short8};
+use rocky_proto::failure::is_command_tool;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Outcome, Status, TimelineEntry, TimelineKind};
+use std::collections::HashMap;
 
 /// Radius of the one star that is still in flight.
 pub const LIVE_RADIUS: f32 = 4.5;
@@ -25,6 +27,9 @@ pub enum RowKind {
 }
 
 pub fn row_of(tool_name: Option<&str>) -> RowKind {
+    if tool_name.is_some_and(is_command_tool) {
+        return RowKind::Cmd;
+    }
     match tool_name.map(tool_label).as_deref() {
         Some("edit") => RowKind::Edit,
         Some("cmd") => RowKind::Cmd,
@@ -54,6 +59,7 @@ pub struct Star {
     pub row: RowKind,
     pub radius: f32,
     pub kind: StarKind,
+    pub edited_files: usize,
     /// Tool and target, set only for failed, running, and waiting stars.
     pub label: Option<String>,
 }
@@ -248,11 +254,10 @@ fn turn_stars(
     key: &AgentKey,
     row_override: Option<RowKind>,
     live_status: Option<Status>,
-    now_ms: u64,
-    window: SkyWindow,
+    start: u64,
     root: Option<&str>,
+    edits: &HashMap<u64, usize>,
 ) -> Vec<Star> {
-    let start = now_ms.saturating_sub(window.secs() * 1000);
     let in_window: Vec<&TimelineEntry> = steps.iter().copied().filter(|e| e.ms >= start).collect();
     let live_idx = live_status.and_then(|_| in_window.iter().rposition(|e| is_pending(e)));
     in_window
@@ -274,6 +279,7 @@ fn turn_stars(
                     magnitude(entry.dur_ms)
                 },
                 kind,
+                edited_files: edits.get(&entry.ms).copied().unwrap_or(0),
                 label: (kind != StarKind::Plain).then(|| star_label(entry, root)),
             }
         })
@@ -291,6 +297,7 @@ struct BandInput<'a> {
 fn primary_turns(
     input: &BandInput<'_>,
     slices: &[TurnSlice<'_>],
+    edits: &HashMap<u64, usize>,
     stars: &mut Vec<Star>,
 ) -> Vec<Turn> {
     let agent = input.agent;
@@ -308,9 +315,9 @@ fn primary_turns(
             &agent.key,
             None,
             is_live.then_some(agent.status),
-            input.now_ms,
-            input.window,
+            start,
             agent.repo.root.as_deref(),
+            edits,
         );
         let first = stars.len();
         stars.extend(built);
@@ -357,6 +364,7 @@ fn sub_lanes(
         return Vec::new();
     }
     let mut lanes = Vec::new();
+    let start = input.now_ms.saturating_sub(input.window.secs() * 1000);
     for child in model.agents().values().filter(|a| {
         a.key.session_id == parent.key.session_id
             && !a.key.agent_id.is_empty()
@@ -373,9 +381,9 @@ fn sub_lanes(
             &child.key,
             Some(RowKind::Sub(lane_idx)),
             is_live_status(child.status).then_some(child.status),
-            input.now_ms,
-            input.window,
+            start,
             parent.repo.root.as_deref(),
+            &command_edit_counts(child, input.cards, entries),
         );
         if built.is_empty() {
             continue;
@@ -422,7 +430,8 @@ fn build_band(model: &Model, input: &BandInput<'_>) -> SkyBand {
     let entries = model.timeline(&agent.key).unwrap_or(&[]);
     let slices = split_turns(entries);
     let mut stars = Vec::new();
-    let turns = primary_turns(input, &slices, &mut stars);
+    let edits = command_edit_counts(agent, input.cards, entries);
+    let turns = primary_turns(input, &slices, &edits, &mut stars);
     let subs = sub_lanes(model, agent, input, &mut stars);
     let start = input.now_ms.saturating_sub(input.window.secs() * 1000);
     SkyBand {

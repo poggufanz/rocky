@@ -261,3 +261,20 @@ fn translate_quotes_defaults_false_and_validates() {
         Err("invalid value")
     );
 }
+
+#[test]
+fn syntax_notes_setting_defaults_on_and_persists_off() {
+    let tmp = home();
+    let path = settings_path(tmp.path());
+    write(&path, br#"{"v":1,"history":false}"#);
+    let legacy = load(&path);
+    assert!(legacy.settings.syntax_notes_in_diff);
+    let off = apply_set(&legacy.settings, "syntax_notes_in_diff", &json!(false)).unwrap();
+    save(&path, &off).unwrap();
+    assert_eq!(load(&path).settings, off);
+    assert!(!load(&path).settings.syntax_notes_in_diff);
+    assert_eq!(
+        apply_set(&off, "syntax_notes_in_diff", &json!("false")),
+        Err("invalid value")
+    );
+}

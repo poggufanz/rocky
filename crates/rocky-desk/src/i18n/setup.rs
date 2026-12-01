@@ -134,6 +134,7 @@ pub enum SetupMsg {
     SettingsNotifications,
     SettingsLanguage,
     SettingsLanguageNote,
+    SettingsSyntaxNotesInDiff,
     SettingsAutostartNote,
     SettingsHistoryNote,
     SettingsToolTextNote,
@@ -322,6 +323,7 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::SettingsNotifications,
         SetupMsg::SettingsLanguage,
         SetupMsg::SettingsLanguageNote,
+        SetupMsg::SettingsSyntaxNotesInDiff,
         SetupMsg::SettingsAutostartNote,
         SetupMsg::SettingsHistoryNote,
         SetupMsg::SettingsToolTextNote,
@@ -498,6 +500,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::SettingsNotifications => "Notifications".to_string(),
         SetupMsg::SettingsLanguage => "Language".to_string(),
         SetupMsg::SettingsLanguageNote => "Auto follows your system language.".to_string(),
+        SetupMsg::SettingsSyntaxNotesInDiff => "Syntax explanations in diff".to_string(),
         SetupMsg::SettingsAutostartNote => {
             "Starts in the tray, without opening a window.".to_string()
         }
@@ -708,6 +711,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::SettingsNotifications => "Notifikasi".to_string(),
         SetupMsg::SettingsLanguage => "Bahasa".to_string(),
         SetupMsg::SettingsLanguageNote => "Auto mengikuti bahasa sistem.".to_string(),
+        SetupMsg::SettingsSyntaxNotesInDiff => "Penjelasan sintaks pada diff".to_string(),
         SetupMsg::SettingsAutostartNote => "Mulai di tray, tanpa membuka jendela.".to_string(),
         SetupMsg::SettingsHistoryNote => {
             "Event agent 24 jam terakhir disimpan di disk, jadi timeline tetap ada setelah restart."

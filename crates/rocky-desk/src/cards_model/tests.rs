@@ -1297,13 +1297,36 @@ fn final_review_activity_chip_carries_recorded_command_attribution() {
         rows[0]
             .files
             .iter()
-            .map(|chip| (chip.name.as_str(), chip.command_edit))
+            .map(|chip| (chip.name.as_str(), chip.via_cmd))
             .collect::<Vec<_>>(),
         [
             ("mixed.rs", true),
             ("direct.rs", false),
             ("unrecorded.rs", false)
         ]
+    );
+}
+
+#[test]
+fn command_edit_only_card_keeps_its_file_chips() {
+    let mut card = sample_card("command-only", 1_000, Some(2_000));
+    card.blocks = [(1, "src/a.rs"), (2, "src/a.rs"), (3, "src/b.rs")]
+        .into_iter()
+        .map(|(seq, path)| Block {
+            via: BlockVia::Bash,
+            ..sample_block(seq, path, vec![])
+        })
+        .collect();
+    let mut model = CardsModel::new();
+    model.on_push(card);
+    let rows = model.rows(UiLang::En);
+    assert_eq!(
+        rows[0]
+            .files
+            .iter()
+            .map(|chip| (chip.name.as_str(), chip.edits, chip.via_cmd))
+            .collect::<Vec<_>>(),
+        [("a.rs", 2, true), ("b.rs", 1, true)]
     );
 }
 
