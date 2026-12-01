@@ -52,11 +52,14 @@ pub(crate) fn live_syntax_note<T: 'static>(
     let seen_id = note_id.clone();
     let seen_key = note.key.clone();
     let revision = frames.revision();
+    let mut drawn = Vec::new();
     let mut concept_rows = div().flex().flex_col().gap_1();
     for concept in concepts {
         let Some((title, summary, best_practice)) = glossary.text(*concept, lang) else {
             continue;
         };
+        // The ack charges what this frame draws, not what the note could have explained.
+        drawn.push(*concept);
         concept_rows = concept_rows.child(concept_row(
             theme,
             *concept,
@@ -138,11 +141,12 @@ pub(crate) fn live_syntax_note<T: 'static>(
             let slot = frames.clone();
             let note_id = seen_id.clone();
             let key = seen_key.clone();
+            let drawn = drawn.clone();
             window.on_next_frame(move |window, _cx| {
                 if !crate::app::window_visible(window) {
                     return;
                 }
-                slot.record(revision, &note_id, &key, crate::clock::now_ms());
+                slot.record(revision, &note_id, &key, &drawn, crate::clock::now_ms());
             });
         })
         .child(panel)

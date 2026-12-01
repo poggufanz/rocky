@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use gpui::{Context, Window};
 use rocky_proto::cards::CardStatus;
 use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp, SyntaxGlossary};
+use rocky_proto::settings::Settings;
+use rocky_proto::syntax::SyntaxNote;
 
 use super::{DeskView, WindowSurface, now_ms, window_visible};
 use crate::card_detail_model::DiffModel;
@@ -83,6 +85,45 @@ pub(crate) fn snapshot_keeps(agents: &[AgentStatus], key: &AgentKey) -> bool {
         .any(|agent| &agent.key == key && is_active_status(agent.status))
 }
 
+/// Whether Desk's authoritative settings let the live note channel run.
+///
+/// Before the first snapshot there is no setting to obey; the daemon serves that snapshot
+/// before it can emit a note.
+pub(crate) fn live_notes_enabled(settings: Option<&Settings>) -> bool {
+    settings.is_none_or(|settings| settings.syntax_notes_live)
+}
+
+/// Drops the shown candidate when a snapshot or settings update turns the channel off.
+///
+/// The daemon stops emitting on the same setting, but a note it sent before the update can
+/// still be on screen; Desk obeys the setting too, including in Activity. Caps and Close mutes
+/// belong to live turns and survive an off/on cycle. Returns whether the panel must repaint.
+pub(crate) fn apply_live_setting(
+    model: &mut SyntaxNoteModel,
+    msg: &ServerMsg,
+    enabled: bool,
+    now_ms: u64,
+) -> bool {
+    let settings_msg = matches!(msg, ServerMsg::Snapshot { .. } | ServerMsg::Settings { .. });
+    if enabled || !settings_msg {
+        return false;
+    }
+    model.drop_shown(now_ms)
+}
+
+/// Admits one received note only while Desk's authoritative settings allow the channel.
+pub(crate) fn admit_live_note(
+    model: &mut SyntaxNoteModel,
+    note: &SyntaxNote,
+    live: &BTreeSet<AgentKey>,
+    window_visible: bool,
+    glossary: &SyntaxGlossaryModel,
+    enabled: bool,
+    now_ms: u64,
+) -> bool {
+    enabled && model.on_note(note.clone(), live, window_visible, glossary, now_ms)
+}
+
 /// Ends the shown note's turn before the rest of a batch can start a new one on that key.
 ///
 /// A snapshot is the whole live state, so a key missing from it (or no longer active) has
@@ -104,15 +145,24 @@ pub(crate) fn end_shown_turn(model: &mut SyntaxNoteModel, msg: &ServerMsg, now_m
 
 impl DeskView {
     /// Replaces the installed dictionary from a snapshot or an incremental message.
+    ///
+    /// The shown note is re-filtered only when a dictionary actually arrived, not on every
+    /// inbox message.
     pub(super) fn on_glossary_msg(&mut self, msg: &ServerMsg) {
-        apply_glossary_msg(&mut self.syntax_glossary, self.block_diff.as_mut(), msg);
-        self.syntax_notes
-            .prune_glossary(&self.syntax_glossary, now_ms());
+        if apply_glossary_msg(&mut self.syntax_glossary, self.block_diff.as_mut(), msg) {
+            self.syntax_notes
+                .prune_glossary(&self.syntax_glossary, now_ms());
+        }
     }
 
     /// Routes the messages the note channel reads: notes to admit, cards that finish a turn.
+    ///
+    /// The live setting is authoritative on Desk too: a settings update or snapshot that turns
+    /// it off prunes the shown candidate, and no note is admitted until it comes back on.
     pub(super) fn on_syntax_msg(&mut self, msg: &ServerMsg, surface: WindowSurface, now: u64) {
         end_shown_turn(&mut self.syntax_notes, msg, now);
+        let enabled = live_notes_enabled(self.ctl.model.settings());
+        apply_live_setting(&mut self.syntax_notes, msg, enabled, now);
         match msg {
             ServerMsg::Card { item } if item.status != CardStatus::Open => {
                 self.syntax_notes.mark_card_known(&item.card_id, now);
@@ -124,11 +174,13 @@ impl DeskView {
             }
             ServerMsg::SyntaxNote { note } => {
                 let live = self.live_activity_keys(now, surface.width);
-                self.syntax_notes.on_note(
-                    note.clone(),
+                admit_live_note(
+                    &mut self.syntax_notes,
+                    note,
                     &live,
                     surface.visible,
                     &self.syntax_glossary,
+                    enabled,
                     now,
                 );
             }
@@ -168,7 +220,7 @@ impl DeskView {
         {
             self.send_card_msg(msg);
         }
-        if let Some(msg) = self.syntax_notes.close_if(note_id, now) {
+        if let Some(msg) = self.syntax_notes.close_if(note_id, now, &live) {
             self.send_card_msg(msg);
             cx.notify();
         }
@@ -203,10 +255,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo, ServerMsg, Status, StatusOp};
+    use rocky_proto::settings::Settings;
     use rocky_proto::syntax::SyntaxNote;
 
     use super::{
-        activity_is_drawn, apply_glossary_msg, end_shown_turn, ended_turn, snapshot_keeps,
+        activity_is_drawn, admit_live_note, apply_glossary_msg, apply_live_setting, end_shown_turn,
+        ended_turn, live_notes_enabled, snapshot_keeps,
     };
     use crate::card_detail_model::DiffModel;
     use crate::cards_model::InspectorPlacement;
@@ -317,7 +371,7 @@ mod tests {
         // Status::Done arrives first: the candidate and its pending frame end here.
         assert!(end_shown_turn(&mut model, &status_msg(Status::Done), 1_010));
         assert!(
-            !slot.record(scheduled, "n1", &key(), 1_015),
+            !slot.record(scheduled, "n1", &key(), &[20], 1_015),
             "a frame painted before the finish is revoked"
         );
 
@@ -410,6 +464,190 @@ mod tests {
             translate: Default::default(),
             syntax,
         }
+    }
+
+    fn settings(live: bool) -> Settings {
+        Settings {
+            syntax_notes_live: live,
+            ..Default::default()
+        }
+    }
+
+    fn settings_msg(live: bool) -> ServerMsg {
+        ServerMsg::Settings {
+            settings: settings(live),
+        }
+    }
+
+    fn snapshot_with_settings(live: bool) -> ServerMsg {
+        ServerMsg::Snapshot {
+            agents: Vec::new(),
+            aggregate: Status::Idle,
+            health: Default::default(),
+            settings: settings(live),
+            repo_pending: Vec::new(),
+            translate: Default::default(),
+            syntax: Default::default(),
+        }
+    }
+
+    fn confirm(model: &mut SyntaxNoteModel, id: &str, live: &BTreeSet<AgentKey>, at_ms: u64) {
+        let slot = model.frames();
+        assert!(slot.record(slot.revision(), id, &key(), model.known_concepts(), at_ms));
+        assert!(model.confirm_frame(live, true).is_some());
+    }
+
+    #[test]
+    fn a_disabled_settings_update_prunes_the_note_and_keeps_the_turns_cap() {
+        let mut model = SyntaxNoteModel::new();
+        let live = BTreeSet::from([key()]);
+        let glossary = served_model(20);
+
+        for (id, at) in [("n1", 1_000), ("n2", 62_000)] {
+            assert!(admit_live_note(
+                &mut model,
+                &note(id, "c1", at),
+                &live,
+                true,
+                &glossary,
+                true,
+                at + 5
+            ));
+            confirm(&mut model, id, &live, at + 10);
+        }
+
+        // The setting turns off while a newer candidate is on screen.
+        assert!(admit_live_note(
+            &mut model,
+            &note("n3", "c2", 123_000),
+            &live,
+            true,
+            &glossary,
+            true,
+            123_005
+        ));
+        assert!(!live_notes_enabled(Some(&settings(false))));
+        assert!(apply_live_setting(
+            &mut model,
+            &settings_msg(false),
+            false,
+            123_010
+        ));
+        assert!(
+            !model.is_showing(),
+            "a disabled update prunes the candidate"
+        );
+        assert!(model.confirm_frame(&live, true).is_none());
+
+        // Nothing is admitted while the setting is off, whatever the daemon sent.
+        assert!(!admit_live_note(
+            &mut model,
+            &note("n4", "c2", 124_000),
+            &live,
+            true,
+            &glossary,
+            false,
+            124_005
+        ));
+        assert!(!model.is_showing());
+
+        // Back on: the first turn's confirmed charges still cap it, and a new turn shows.
+        assert!(live_notes_enabled(Some(&settings(true))));
+        assert!(!apply_live_setting(
+            &mut model,
+            &settings_msg(true),
+            true,
+            124_010
+        ));
+        assert!(
+            !admit_live_note(
+                &mut model,
+                &note("n5", "c1", 194_000),
+                &live,
+                true,
+                &glossary,
+                true,
+                194_005
+            ),
+            "the confirmed cap survived the off/on cycle"
+        );
+        assert!(admit_live_note(
+            &mut model,
+            &note("n6", "c2", 194_010),
+            &live,
+            true,
+            &glossary,
+            true,
+            194_015
+        ));
+    }
+
+    #[test]
+    fn a_disabled_settings_update_keeps_a_close_mute() {
+        let mut model = SyntaxNoteModel::new();
+        let live = BTreeSet::from([key()]);
+        let glossary = served_model(20);
+        assert!(admit_live_note(
+            &mut model,
+            &note("n1", "c1", 1_000),
+            &live,
+            true,
+            &glossary,
+            true,
+            1_005
+        ));
+        confirm(&mut model, "n1", &live, 1_010);
+        assert!(model.close(1_100, &live).is_some());
+
+        // A snapshot turns the channel off while another turn's note is on screen.
+        assert!(admit_live_note(
+            &mut model,
+            &note("n2", "c2", 62_000),
+            &live,
+            true,
+            &glossary,
+            true,
+            62_005
+        ));
+        confirm(&mut model, "n2", &live, 62_010);
+        assert!(apply_live_setting(
+            &mut model,
+            &snapshot_with_settings(false),
+            false,
+            123_000
+        ));
+        assert!(
+            !model.is_showing(),
+            "a disabled snapshot prunes the candidate"
+        );
+        assert!(!apply_live_setting(
+            &mut model,
+            &snapshot_with_settings(true),
+            true,
+            124_000
+        ));
+
+        assert!(
+            !admit_live_note(
+                &mut model,
+                &note("n3", "c1", 184_000),
+                &live,
+                true,
+                &glossary,
+                true,
+                184_005
+            ),
+            "the Close mute survived the off/on cycle"
+        );
+        assert!(admit_live_note(
+            &mut model,
+            &note("n4", "c2", 184_010),
+            &live,
+            true,
+            &glossary,
+            true,
+            184_015
+        ));
     }
 
     #[test]

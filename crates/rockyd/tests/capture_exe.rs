@@ -473,6 +473,35 @@ fn live_setting_off_never_emits_a_note_for_the_same_eligible_edit() {
         "the card must carry the version the live note would have pointed at: {card:?}"
     );
 
+    // The diff fallback is independent of the live setting: the same block still carries the
+    // two concepts as chips after the turn.
+    let block = card
+        .blocks
+        .iter()
+        .find(|block| block.path == "src/a.ts")
+        .expect("the card carries the edited block");
+    client.send(&ClientMsg::BlockDiff {
+        id: 9,
+        card_id: card.card_id.clone(),
+        seq: block.seq,
+        page: 0,
+    });
+    let msg = read_until_no_note(&mut client, "the block diff reply", |msg| {
+        matches!(msg, ServerMsg::BlockDiff { id: 9, .. })
+    });
+    let ServerMsg::BlockDiff { lines, .. } = msg else {
+        unreachable!()
+    };
+    let concepts: Vec<u8> = lines
+        .iter()
+        .flat_map(|line| line.syntax_notes.iter().map(|note| note.concept))
+        .collect();
+    assert_eq!(
+        concepts,
+        vec![0, 1],
+        "the card diff keeps the two concept chips while the live channel is off"
+    );
+
     // One more synchronous request drains everything already queued; a note here would fail.
     client.send(&ClientMsg::Set {
         id: 8,

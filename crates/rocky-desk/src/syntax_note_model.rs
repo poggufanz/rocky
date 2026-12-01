@@ -34,15 +34,20 @@ const HOUR_MS: u64 = 3_600_000;
 const MEMORY_CAP: usize = 256;
 /// Memory older than this cannot belong to a live turn any more.
 const MEMORY_TTL_MS: u64 = 10 * 60_000;
-/// Turn caps and mutes kept at once. A live turn is the newest entry, so eviction only forgets
-/// turns that are long over.
+/// Turn caps and mutes kept at once. Eviction only forgets turns whose agent is no longer live,
+/// so a running turn keeps the cap and Close mute it earned for its whole turn.
 const TURN_MEMORY_CAP: usize = 64;
 
-/// One presented panel frame: which note it showed and when the presentation was confirmed.
+/// One presented panel frame: which note it showed, which concepts it drew, and when the
+/// presentation was confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameSeen {
     pub note_id: String,
     pub key: AgentKey,
+    /// Concepts whose glossary text the panel actually drew, in note order. The ack charges
+    /// exactly these, so a dictionary change between paint and confirmation cannot bill a
+    /// concept that frame never showed.
+    pub concepts: Vec<u8>,
     /// Confirmation time of the presented frame, in Unix milliseconds. It is stamped after the
     /// present, never at prepaint, so a measurement can only come out slower than the display.
     pub at_ms: u64,
@@ -66,9 +71,17 @@ impl FrameSlot {
         self.0.revision.get()
     }
 
-    /// Records the frame that presented the note, keeping the first one. Returns whether it was
-    /// recorded; a callback from before a drop, close, or replacement is ignored.
-    pub fn record(&self, revision: u64, note_id: &str, key: &AgentKey, at_ms: u64) -> bool {
+    /// Records the frame that presented the note, keeping the first one. `concepts` are the ones
+    /// the panel drew in that frame. Returns whether it was recorded; a callback from before a
+    /// drop, close, replacement, or dictionary change is ignored.
+    pub fn record(
+        &self,
+        revision: u64,
+        note_id: &str,
+        key: &AgentKey,
+        concepts: &[u8],
+        at_ms: u64,
+    ) -> bool {
         if self.0.revision.get() != revision {
             return false;
         }
@@ -79,6 +92,7 @@ impl FrameSlot {
         *frame = Some(FrameSeen {
             note_id: note_id.to_string(),
             key: key.clone(),
+            concepts: concepts.to_vec(),
             at_ms,
         });
         true
@@ -234,7 +248,8 @@ impl SyntaxNoteModel {
     ///
     /// The presentation caps gate receipt but are charged only by [`Self::confirm_frame`]:
     /// dropped notes spend no budget, and a later eligible note may replace the one panel once
-    /// the gap has passed without Close in between.
+    /// the gap has passed without Close in between. Receipt never registers a turn, so a
+    /// candidate that is never painted leaves no cap or mute behind.
     pub fn on_note(
         &mut self,
         note: SyntaxNote,
@@ -299,7 +314,6 @@ impl SyntaxNoteModel {
         }
         self.frames.clear();
         self.open_concept = None;
-        self.register_turn(&note.key, &note.card_id);
         self.shown = Some(ShownNote {
             note,
             concepts,
@@ -310,7 +324,8 @@ impl SyntaxNoteModel {
 
     /// Sends the one `Rendered` ack for the frame the panel reported, after rechecking that the
     /// same note is still shown for a live row in a visible window. The confirmed frame is what
-    /// charges the presentation caps and the concepts the panel actually explained.
+    /// charges the presentation caps and the concepts that frame actually drew; a frame whose
+    /// evidence no longer matches the admitted note is refused rather than charged.
     pub fn confirm_frame(
         &mut self,
         live_keys: &BTreeSet<AgentKey>,
@@ -327,6 +342,11 @@ impl SyntaxNoteModel {
                 || shown.note.key != frame.key
                 || !live_keys.contains(&shown.note.key)
                 || self.cards.contains(&shown.note.card_id)
+                || frame.concepts.is_empty()
+                || frame
+                    .concepts
+                    .iter()
+                    .any(|concept| !shown.concepts.contains(concept))
             {
                 return None;
             }
@@ -335,13 +355,13 @@ impl SyntaxNoteModel {
                 shown.note.note_id.clone(),
                 shown.note.key.clone(),
                 shown.note.card_id.clone(),
-                shown.concepts.clone(),
+                frame.concepts,
             )
         };
         self.charges.push_back(frame.at_ms);
         self.charges
             .retain(|at| frame.at_ms.saturating_sub(*at) < HOUR_MS);
-        self.register_turn(&key, &card_id).shown += 1;
+        self.register_turn(&key, &card_id, live_keys).shown += 1;
         Some(ClientMsg::SyntaxNoteAck {
             note_id,
             event: NoteEvent::Rendered,
@@ -371,37 +391,52 @@ impl SyntaxNoteModel {
     }
 
     /// Re-filters the shown note against a replaced dictionary, so a row cannot outlive the
-    /// text that explains it. Returns whether the panel must be redrawn; a note with no
-    /// remaining concept is dropped without an ack.
+    /// text that explains it. Only concepts the admitted note already explained survive: a
+    /// replacement may remove a row, never add one the note was admitted without. A pending
+    /// frame is revoked because its painted evidence may name a removed concept. Returns
+    /// whether the panel must be redrawn; a note with no remaining concept is dropped without
+    /// an ack.
     pub fn prune_glossary(&mut self, glossary: &SyntaxGlossaryModel, now_ms: u64) -> bool {
         let Some(shown) = self.shown.as_ref() else {
             return false;
         };
-        let concepts = served_concepts(&shown.note, glossary);
+        let served = served_concepts(&shown.note, glossary);
+        let concepts: Vec<u8> = shown
+            .concepts
+            .iter()
+            .copied()
+            .filter(|concept| served.contains(concept))
+            .collect();
         if concepts.is_empty() {
             return self.drop_shown(now_ms);
         }
         if concepts == shown.concepts {
             return false;
         }
+        let pending = shown.rendered_ack_ms.is_none();
         let open = self
             .open_concept
             .filter(|concept| concepts.contains(concept));
         let shown = self.shown.as_mut().expect("checked above");
         shown.concepts = concepts;
         self.open_concept = open;
+        if pending {
+            // The frame drawn before the replacement could charge a concept this note no
+            // longer explains, so it must not be confirmed. The panel paints again.
+            self.frames.clear();
+        }
         true
     }
 
     /// Closes the shown note: a `Closed` ack for the user's Close, and the panel paints nothing.
     /// A note that was never on screen has no Close, so this ack only follows a live panel. The
     /// closed note's turn stays muted, so automatic notes do not return before that turn ends.
-    pub fn close(&mut self, now_ms: u64) -> Option<ClientMsg> {
+    pub fn close(&mut self, now_ms: u64, live_keys: &BTreeSet<AgentKey>) -> Option<ClientMsg> {
         let shown = self.shown.take()?;
         self.frames.clear();
         self.open_concept = None;
         self.notes.remember(&shown.note.note_id, now_ms);
-        self.register_turn(&shown.note.key, &shown.note.card_id)
+        self.register_turn(&shown.note.key, &shown.note.card_id, live_keys)
             .muted = true;
         Some(ClientMsg::SyntaxNoteAck {
             note_id: shown.note.note_id,
@@ -413,11 +448,16 @@ impl SyntaxNoteModel {
     }
 
     /// Closes the note the user clicked, which may already have been replaced by a newer one.
-    pub fn close_if(&mut self, note_id: &str, now_ms: u64) -> Option<ClientMsg> {
+    pub fn close_if(
+        &mut self,
+        note_id: &str,
+        now_ms: u64,
+        live_keys: &BTreeSet<AgentKey>,
+    ) -> Option<ClientMsg> {
         if self.shown_id() != Some(note_id) {
             return None;
         }
-        self.close(now_ms)
+        self.close(now_ms, live_keys)
     }
 
     /// Drops the shown note without an ack: the pipe restarted, so it cannot reappear later.
@@ -448,9 +488,17 @@ impl SyntaxNoteModel {
 
     /// The mutable presentation state of `(key, card_id)`, registering a new turn on first use.
     ///
-    /// A different card on the same key is a new turn: its caps and mute cannot apply to the
-    /// new one. The queue is capped, so a long desk session never grows without bound.
-    fn register_turn(&mut self, key: &AgentKey, card_id: &str) -> &mut TurnUse {
+    /// A different card on the same key is a new turn with its own caps and mute; the previous
+    /// card's state is kept until `mark_card_known` finishes it, so admitting an interleaved
+    /// candidate never erases a turn that is still running. The queue is bounded, but only
+    /// entries for agents the caller no longer reports live are evicted; a running turn keeps
+    /// its state even when that means a few more entries than the cap.
+    fn register_turn(
+        &mut self,
+        key: &AgentKey,
+        card_id: &str,
+        live_keys: &BTreeSet<AgentKey>,
+    ) -> &mut TurnUse {
         if let Some(index) = self
             .turns
             .iter()
@@ -458,10 +506,15 @@ impl SyntaxNoteModel {
         {
             return &mut self.turns[index];
         }
-        self.turns
-            .retain(|turn| !(&turn.key == key && turn.card_id != card_id));
-        if self.turns.len() >= TURN_MEMORY_CAP {
-            self.turns.pop_front();
+        while self.turns.len() >= TURN_MEMORY_CAP {
+            let Some(index) = self
+                .turns
+                .iter()
+                .position(|turn| !live_keys.contains(&turn.key))
+            else {
+                break;
+            };
+            self.turns.remove(index);
         }
         self.turns.push_back(TurnUse {
             key: key.clone(),
@@ -598,11 +651,24 @@ mod tests {
         }
     }
 
+    /// Records the first presented frame with the concepts the panel would have drawn.
     fn frame(model: &SyntaxNoteModel, note_id: &str, key: &AgentKey, at_ms: u64) {
+        let drawn = model.known_concepts();
+        frame_drawing(model, note_id, key, drawn, at_ms);
+    }
+
+    /// Records one presented frame with the exact concepts the panel drew in it.
+    fn frame_drawing(
+        model: &SyntaxNoteModel,
+        note_id: &str,
+        key: &AgentKey,
+        concepts: &[u8],
+        at_ms: u64,
+    ) {
         let slot = model.frames();
         let revision = slot.revision();
         assert!(
-            slot.record(revision, note_id, key, at_ms),
+            slot.record(revision, note_id, key, concepts, at_ms),
             "the first presented frame is recorded"
         );
     }
@@ -700,7 +766,7 @@ mod tests {
         assert_eq!(rendered(ack).0, "n2");
 
         // Once the newest is closed, the replay of the superseded one stays gone.
-        assert!(model.close(1_060).is_some());
+        assert!(model.close(1_060, &live(&[&k])).is_some());
         assert!(!model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_070));
         assert_eq!(model.visible_for(&k), None);
     }
@@ -714,13 +780,16 @@ mod tests {
         frame(&model, "n1", &k, 1_030);
         assert!(model.confirm_frame(&live(&[&k]), true).is_some());
 
-        let ack = model.close(1_100).expect("closed ack");
+        let ack = model.close(1_100, &live(&[&k])).expect("closed ack");
         assert_eq!(
             rendered(ack),
             ("n1".to_string(), NoteEvent::Closed, 1_100, true)
         );
         assert_eq!(model.visible_for(&k), None);
-        assert!(model.close(1_200).is_none(), "one close per note");
+        assert!(
+            model.close(1_200, &live(&[&k])).is_none(),
+            "one close per note"
+        );
         assert!(
             model.confirm_frame(&live(&[&k]), true).is_none(),
             "a closed note never acks rendered"
@@ -788,7 +857,7 @@ mod tests {
             "hiding drops the candidate"
         );
         assert_eq!(model.visible_for(&k), None);
-        assert!(!slot.record(scheduled, "n1", &k, 1_040));
+        assert!(!slot.record(scheduled, "n1", &k, &[KNOWN], 1_040));
         assert!(model.confirm_frame(&live(&[&k]), true).is_none());
 
         // A replayed id cannot reappear; the next edit's note can.
@@ -810,7 +879,7 @@ mod tests {
         let scheduled = slot.revision();
         assert!(model.prune(&BTreeSet::new(), true, 1_020));
         assert_eq!(model.visible_for(&k), None);
-        assert!(!slot.record(scheduled, "n1", &k, 1_040));
+        assert!(!slot.record(scheduled, "n1", &k, &[KNOWN], 1_040));
         assert!(model.confirm_frame(&live(&[&k]), true).is_none());
     }
 
@@ -823,7 +892,10 @@ mod tests {
 
         assert!(model.clear(1_030));
         assert_eq!(model.visible_for(&k), None);
-        assert!(model.close(1_040).is_none(), "a restart is not a close");
+        assert!(
+            model.close(1_040, &live(&[&k])).is_none(),
+            "a restart is not a close"
+        );
         assert!(model.confirm_frame(&live(&[&k]), true).is_none());
         assert!(!model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_050));
     }
@@ -837,7 +909,7 @@ mod tests {
         frame(&model, "n1", &k, 1_040);
         let slot = model.frames();
         assert!(
-            !slot.record(slot.revision(), "n1", &k, 1_140),
+            !slot.record(slot.revision(), "n1", &k, &[KNOWN], 1_140),
             "a later frame must not overwrite the first sample"
         );
         let ack = model.confirm_frame(&live(&[&k]), true).expect("rendered");
@@ -854,7 +926,7 @@ mod tests {
         let scheduled = slot.revision();
         assert!(model.prune(&live(&[&k]), false, 1_010));
         assert!(
-            !slot.record(scheduled, "n1", &k, 1_040),
+            !slot.record(scheduled, "n1", &k, &[KNOWN], 1_040),
             "a frame painted before the hide cannot outlive it"
         );
         assert!(model.confirm_frame(&live(&[&k]), true).is_none());
@@ -870,7 +942,7 @@ mod tests {
 
         // The turn finishes: the shown note and its pending frame end together.
         assert!(model.drop_shown(1_010));
-        assert!(!slot.record(scheduled, "n1", &k, 1_020));
+        assert!(!slot.record(scheduled, "n1", &k, &[KNOWN], 1_020));
 
         // The same key starts a new turn: the old note stays gone, the new one shows.
         assert!(!model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_030));
@@ -887,14 +959,14 @@ mod tests {
         assert!(model.admit(note("n2", &k, "c1", 1_010), &live(&[&k]), true, 1_015));
 
         assert!(
-            model.close_if("n1", 1_020).is_none(),
+            model.close_if("n1", 1_020, &live(&[&k])).is_none(),
             "the button belonged to the replaced note"
         );
         assert_eq!(
             model.visible_for(&k).map(|note| note.note_id.as_str()),
             Some("n2")
         );
-        let ack = model.close_if("n2", 1_030).expect("closed");
+        let ack = model.close_if("n2", 1_030, &live(&[&k])).expect("closed");
         assert_eq!(rendered(ack).0, "n2");
     }
 
@@ -959,7 +1031,7 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_005));
         frame(&model, "n1", &k, 1_020);
         assert!(model.confirm_frame(&live(&[&k]), true).is_some());
-        assert!(model.close(1_100).is_some());
+        assert!(model.close(1_100, &live(&[&k])).is_some());
 
         assert!(
             !model.admit(note("n2", &k, "c1", 62_000), &live(&[&k]), true, 62_005),
@@ -980,7 +1052,7 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_005));
         frame(&model, "n1", &k, 1_020);
         assert!(model.confirm_frame(&live(&[&k]), true).is_some());
-        assert!(model.close(1_100).is_some());
+        assert!(model.close(1_100, &live(&[&k])).is_some());
         assert_eq!(model.turns.len(), 1);
 
         model.mark_card_known("c1", 1_200);
@@ -1081,7 +1153,315 @@ mod tests {
         assert!(model.admit(note("n1", &k, "c1", 1_000), &live(&[&k]), true, 1_005));
         assert!(model.prune_glossary(&SyntaxGlossaryModel::new(), 1_100));
         assert_eq!(model.visible_for(&k), None);
-        assert!(model.close(1_200).is_none(), "a pruned note is not a close");
+        assert!(
+            model.close(1_200, &live(&[&k])).is_none(),
+            "a pruned note is not a close"
+        );
+    }
+
+    /// A note that names `concepts`, in order, for a dictionary to explain.
+    fn multi_note(
+        id: &str,
+        key: &AgentKey,
+        card_id: &str,
+        emitted_ms: u64,
+        concepts: &[u8],
+    ) -> SyntaxNote {
+        let mut note = note(id, key, card_id, emitted_ms);
+        note.notes = concepts
+            .iter()
+            .enumerate()
+            .map(|(index, concept)| {
+                let start = u32::try_from(index).expect("small fixture") * 4;
+                DiffSyntaxNote {
+                    concept: *concept,
+                    span: [start, start + 1],
+                    symbol: None,
+                }
+            })
+            .collect();
+        note
+    }
+
+    fn rust_and_ts() -> SyntaxGlossaryModel {
+        glossary(&[(20, "rust@1.0.0"), (21, "typescript@1.0.0")])
+    }
+
+    #[test]
+    fn a_frame_ack_lists_only_the_concepts_the_panel_drew() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let served = rust_and_ts();
+        let note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
+        assert!(model.on_note(note, &live(&[&k]), true, &served, 1_005));
+        assert_eq!(model.known_concepts(), &[20, 21]);
+
+        // The panel drew only the first row: the ack must not charge the other one.
+        frame_drawing(&model, "n1", &k, &[20], 1_040);
+        let ack = model.confirm_frame(&live(&[&k]), true).expect("rendered");
+        assert_eq!(acked_concepts(&ack), Some(vec![20]));
+        assert!(model.confirm_frame(&live(&[&k]), true).is_none());
+    }
+
+    #[test]
+    fn a_frame_with_a_concept_the_note_never_explained_is_not_charged() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let served = rust_and_ts();
+        let note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
+        assert!(model.on_note(note, &live(&[&k]), true, &served, 1_005));
+
+        frame_drawing(&model, "n1", &k, &[22], 1_040);
+        assert!(
+            model.confirm_frame(&live(&[&k]), true).is_none(),
+            "a concept the panel cannot explain spends nothing"
+        );
+
+        // The repaint's evidence is what the ack charges.
+        frame_drawing(&model, "n1", &k, &[20, 21], 1_050);
+        let ack = model.confirm_frame(&live(&[&k]), true).expect("rendered");
+        assert_eq!(acked_concepts(&ack), Some(vec![20, 21]));
+    }
+
+    #[test]
+    fn dictionary_shrink_before_the_frame_confirms_revokes_it() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
+        assert!(model.on_note(note, &live(&[&k]), true, &rust_and_ts(), 1_005));
+        assert!(model.toggle_concept(21));
+        frame_drawing(&model, "n1", &k, &[20, 21], 1_040);
+
+        // The dictionary loses the expanded concept before the frame is confirmed.
+        assert!(model.prune_glossary(&glossary(&[(20, "rust@1.0.0")]), 1_050));
+        assert_eq!(model.known_concepts(), &[20]);
+        assert_eq!(model.open_concept(), None, "the removed row is collapsed");
+        assert!(
+            model.confirm_frame(&live(&[&k]), true).is_none(),
+            "a frame painted before the shrink cannot charge the removed concept"
+        );
+
+        frame_drawing(&model, "n1", &k, &[20], 1_060);
+        let ack = model.confirm_frame(&live(&[&k]), true).expect("rendered");
+        assert_eq!(acked_concepts(&ack), Some(vec![20]));
+    }
+
+    #[test]
+    fn dictionary_expansion_never_adds_a_concept_to_an_admitted_note() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
+        let only_rust = glossary(&[(20, "rust@1.0.0")]);
+        assert!(model.on_note(note, &live(&[&k]), true, &only_rust, 1_005));
+        assert_eq!(model.known_concepts(), &[20]);
+
+        // A later dictionary explains the other concept too; the admitted note stays as it was.
+        assert!(!model.prune_glossary(&rust_and_ts(), 1_050));
+        assert_eq!(model.known_concepts(), &[20]);
+
+        frame_drawing(&model, "n1", &k, &[20], 1_060);
+        let ack = model.confirm_frame(&live(&[&k]), true).expect("rendered");
+        assert_eq!(acked_concepts(&ack), Some(vec![20]));
+        assert!(model.confirm_frame(&live(&[&k]), true).is_none());
+
+        // A later, wider dictionary cannot add rows to the acked note either.
+        let wider = glossary(&[
+            (20, "rust@1.0.0"),
+            (21, "typescript@1.0.0"),
+            (22, "rust@2.0.0"),
+        ]);
+        assert!(!model.prune_glossary(&wider, 1_070));
+        assert_eq!(model.known_concepts(), &[20]);
+    }
+
+    #[test]
+    fn dictionary_shrink_after_the_ack_keeps_the_rendered_evidence() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
+        assert!(model.on_note(note, &live(&[&k]), true, &rust_and_ts(), 1_005));
+        frame_drawing(&model, "n1", &k, &[20, 21], 1_040);
+        let ack = model.confirm_frame(&live(&[&k]), true).expect("rendered");
+        assert_eq!(acked_concepts(&ack), Some(vec![20, 21]));
+
+        assert!(model.prune_glossary(&glossary(&[(20, "rust@1.0.0")]), 1_050));
+        assert_eq!(model.known_concepts(), &[20], "the panel drops the row");
+        assert!(
+            model.confirm_frame(&live(&[&k]), true).is_none(),
+            "the note was already acked once"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_candidates_leave_no_turn_state() {
+        let mut model = SyntaxNoteModel::new();
+        for index in 0..70u32 {
+            let k = key(&format!("s{index}"), "");
+            assert!(model.admit(
+                note(
+                    &format!("n{index}"),
+                    &k,
+                    &format!("c{index}"),
+                    1_000 + u64::from(index)
+                ),
+                &live(&[&k]),
+                true,
+                1_005 + u64::from(index),
+            ));
+        }
+        assert!(
+            model.turns.is_empty(),
+            "a candidate that is never painted registers nothing"
+        );
+    }
+
+    #[test]
+    fn interleaved_turns_keep_their_own_caps() {
+        let mut model = SyntaxNoteModel::new();
+        let first = key("s1", "");
+        let second = key("s2", "");
+        let confirm = |model: &mut SyntaxNoteModel, id: &str, k: &AgentKey, at: u64| {
+            let live = live(&[k]);
+            assert!(
+                model.admit(note(id, k, "c1", at), &live, true, at + 5),
+                "{id} is admitted for its own turn"
+            );
+            frame(model, id, k, at + 10);
+            assert!(model.confirm_frame(&live, true).is_some(), "{id} is acked");
+        };
+
+        confirm(&mut model, "n1", &first, 1_000);
+        confirm(&mut model, "m1", &second, 62_000);
+        confirm(&mut model, "n2", &first, 123_000);
+        assert!(
+            !model.admit(
+                note("n3", &first, "c1", 184_000),
+                &live(&[&first]),
+                true,
+                184_005
+            ),
+            "the first turn is at its cap"
+        );
+
+        confirm(&mut model, "m2", &second, 245_000);
+        assert!(
+            !model.admit(
+                note("m3", &second, "c1", 306_000),
+                &live(&[&second]),
+                true,
+                306_005
+            ),
+            "the second turn reached its own cap"
+        );
+    }
+
+    #[test]
+    fn a_second_card_admitted_before_completion_keeps_the_first_turns_cap() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        for (id, at) in [("n1", 1_000), ("n2", 62_000)] {
+            let live = live(&[&k]);
+            assert!(model.admit(note(id, &k, "c1", at), &live, true, at + 5));
+            frame(&model, id, &k, at + 10);
+            assert!(model.confirm_frame(&live, true).is_some());
+        }
+
+        // The next card on the same key is admitted before the first card is known.
+        let live = live(&[&k]);
+        assert!(model.admit(note("n3", &k, "c2", 123_000), &live, true, 123_005));
+        frame(&model, "n3", &k, 123_010);
+        assert!(model.confirm_frame(&live, true).is_some());
+
+        assert!(
+            !model.admit(note("n4", &k, "c1", 184_000), &live, true, 184_005),
+            "the first card's cap survived the interleaved candidate"
+        );
+    }
+
+    #[test]
+    fn a_second_card_admitted_before_completion_keeps_the_first_turns_mute() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let live = live(&[&k]);
+        assert!(model.admit(note("n1", &k, "c1", 1_000), &live, true, 1_005));
+        frame(&model, "n1", &k, 1_020);
+        assert!(model.confirm_frame(&live, true).is_some());
+        assert!(model.close(1_100, &live).is_some());
+
+        assert!(model.admit(note("n2", &k, "c2", 62_000), &live, true, 62_005));
+        frame(&model, "n2", &k, 62_010);
+        assert!(model.confirm_frame(&live, true).is_some());
+
+        assert!(
+            !model.admit(note("n3", &k, "c1", 123_000), &live, true, 123_005),
+            "the first card's Close mute survived the interleaved candidate"
+        );
+        assert!(
+            model.admit(note("n4", &k, "c2", 184_000), &live, true, 184_005),
+            "the second card was never muted"
+        );
+    }
+
+    #[test]
+    fn many_confirmed_other_turns_never_evict_a_live_turns_caps_and_mute() {
+        let mut model = SyntaxNoteModel::new();
+        let live_key = key("live", "");
+        let live_set = live(&[&live_key]);
+        for (id, at) in [("n1", 1_000), ("n2", 62_000)] {
+            assert!(model.admit(note(id, &live_key, "c1", at), &live_set, true, at + 5));
+            frame(&model, id, &live_key, at + 10);
+            assert!(model.confirm_frame(&live_set, true).is_some());
+        }
+        assert!(model.close(123_000, &live_set).is_some());
+        assert!(
+            !model.admit(
+                note("n3", &live_key, "c1", 184_000),
+                &live_set,
+                true,
+                184_005
+            ),
+            "the turn is capped and muted"
+        );
+
+        // Every other turn shows a note and finishes, while the first turn stays live. The
+        // sequence starts after the first charges aged out, and just over 450 s between notes
+        // keeps the eight-per-hour budget from dropping any of them.
+        let step = HOUR_MS / MAX_PER_HOUR as u64 + 1_000;
+        let mut at = 4_000_000;
+        for index in 0..70u64 {
+            let other = key(&format!("other{index}"), "");
+            let keeping_it_live = live(&[&other, &live_key]);
+            assert!(model.admit(
+                note(&format!("o{index}"), &other, "c1", at),
+                &keeping_it_live,
+                true,
+                at + 5,
+            ));
+            frame(&model, &format!("o{index}"), &other, at + 10);
+            assert!(model.confirm_frame(&keeping_it_live, true).is_some());
+            at += step;
+        }
+
+        assert!(
+            model.turns.len() <= TURN_MEMORY_CAP,
+            "old finished turns are evicted instead of the live one"
+        );
+        let turn = model
+            .turn_use(&live_key, "c1")
+            .expect("the first turn is still remembered");
+        assert_eq!(turn.shown, MAX_AUTO_PER_TURN, "the live turn keeps its cap");
+        assert!(turn.muted, "the live turn keeps its Close mute");
+
+        let later = at + HOUR_MS;
+        assert!(
+            !model.admit(
+                note("n4", &live_key, "c1", later),
+                &live_set,
+                true,
+                later + 5
+            ),
+            "the live turn still refuses automatic notes"
+        );
     }
 
     fn row(
