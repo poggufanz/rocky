@@ -85,6 +85,7 @@ fn snapshot_msg() -> ServerMsg {
         settings: Settings::default(),
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
+        syntax: Default::default(),
     }
 }
 
