@@ -42,7 +42,7 @@ use crate::spool::IngestOutput;
 
 const CAPTURE_WAIT_MS: u64 = 4_000;
 const STORE_RETRY_DELAY_MS: u64 = 1_000;
-const WINDOW_CAP_MS: u64 = 30_000;
+pub(crate) const WINDOW_CAP_MS: u64 = 30_000;
 const MAX_CACHED_VERSIONS: usize = 20_000;
 const MAX_CACHED_RESULTS_PER_ROOT: usize = 256;
 

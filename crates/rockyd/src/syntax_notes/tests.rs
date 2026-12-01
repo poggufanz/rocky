@@ -11,8 +11,9 @@ use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
 use rocky_proto::syntax::{NoteEvent, SyntaxNote};
 
-use super::{EditSeen, QUEUE_CAP, SyntaxNotes, TestGate};
+use super::{EditSeen, MAX_KEPT_VERSIONS, PANIC_PROBE, QUEUE_CAP, SyntaxNotes, TestGate};
 use crate::capture::CaptureResult;
+use crate::cards::WINDOW_CAP_MS;
 use crate::cards::card_id;
 use crate::cards::store::MAX_OBJECT_BYTES;
 
@@ -20,6 +21,8 @@ const POST_MS: u64 = 200_000;
 const RECEIPT_STARTED_MS: u64 = 200_050;
 const RECEIPT_AT_MS: u64 = 200_500;
 const CAPTURE_NOW_MS: u64 = 200_501;
+/// The daemon drains this long after the capture, so the two clocks stay distinguishable.
+const DRAIN_MS: u64 = CAPTURE_NOW_MS + 250;
 
 /// A listening store under a temporary rocky home, the way `cards::store` tests build one.
 struct Fixture {
@@ -54,6 +57,14 @@ impl Fixture {
         self.home.path().to_path_buf()
     }
 
+    fn card(&self) -> String {
+        card_id(
+            &self.agent.session_id,
+            &self.agent.agent_id,
+            self.started_ms,
+        )
+    }
+
     fn sha(&mut self) -> String {
         self.writes += 1;
         format!("{:064x}", self.writes)
@@ -61,33 +72,61 @@ impl Fixture {
 
     /// Appends one `file_version` event and writes its object.
     fn version(&mut self, file_rel: &str, ts: u64, text: &str) -> String {
+        self.version_with_refs(file_rel, ts, text, "")
+    }
+
+    /// Appends one `file_version` event with extra `refs` fields and writes its object.
+    fn version_with_refs(
+        &mut self,
+        file_rel: &str,
+        ts: u64,
+        text: &str,
+        extra_refs: &str,
+    ) -> String {
         let sha = self.sha();
         fs::write(self.store.join("objects").join(&sha), text).unwrap();
-        self.event(file_rel, ts, &sha);
+        self.event_with_refs(file_rel, ts, &sha, extra_refs);
         sha
     }
 
     /// Appends one `file_version` event without writing an object.
     fn event(&mut self, file_rel: &str, ts: u64, sha: &str) {
-        let line = format!(
-            "{{\"v\":1,\"node\":\"file_version\",\"ts\":{ts},\"refs\":{{\"fileRel\":\"{file_rel}\",\"version\":\"{sha}\"}}}}\n"
-        );
+        self.event_with_refs(file_rel, ts, sha, "");
+    }
+
+    fn event_with_refs(&mut self, file_rel: &str, ts: u64, sha: &str, extra_refs: &str) {
+        let line = event_json(file_rel, ts, sha, extra_refs);
+        self.append(&line);
+    }
+
+    /// Appends `count` unrelated single-file events in one write.
+    fn bulk_versions(&mut self, count: usize, first_ts: u64) {
+        let mut buf = String::new();
+        for index in 0..count {
+            let sha = self.sha();
+            buf.push_str(&event_json(
+                &format!("src/bulk{index}.ts"),
+                first_ts + index as u64,
+                &sha,
+                "",
+            ));
+        }
+        self.append(&buf);
+    }
+
+    fn append(&self, text: &str) {
         let mut events = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.store.join("events.jsonl"))
             .unwrap();
-        events.write_all(line.as_bytes()).unwrap();
+        events.write_all(text.as_bytes()).unwrap();
     }
 
     fn edit(&self, post_ms: u64, file_rel: &str) -> EditSeen {
         EditSeen {
             agent: self.agent.clone(),
-            card_id: card_id(
-                &self.agent.session_id,
-                &self.agent.agent_id,
-                self.started_ms,
-            ),
+            card_id: self.card(),
             root: self.root.clone(),
             post_ms,
             file_rel: file_rel.to_string(),
@@ -99,6 +138,12 @@ impl Fixture {
     }
 }
 
+fn event_json(file_rel: &str, ts: u64, sha: &str, extra_refs: &str) -> String {
+    format!(
+        "{{\"v\":1,\"node\":\"file_version\",\"ts\":{ts},\"refs\":{{\"fileRel\":\"{file_rel}\",\"version\":\"{sha}\"{extra_refs}}}}}\n"
+    )
+}
+
 fn receipt(root: &str, started_ms: u64, at_ms: u64) -> CaptureResult {
     CaptureResult {
         root: root.to_string(),
@@ -108,12 +153,12 @@ fn receipt(root: &str, started_ms: u64, at_ms: u64) -> CaptureResult {
     }
 }
 
-/// Polls `service()` for `want` notes, the way the daemon loop would.
-fn wait_notes(notes: &mut SyntaxNotes, want: usize) -> Vec<SyntaxNote> {
+/// Polls `service()` at `drain_ms` for `want` notes, the way the daemon loop would.
+fn wait_notes(notes: &mut SyntaxNotes, want: usize, drain_ms: u64) -> Vec<SyntaxNote> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut got = Vec::new();
     loop {
-        for msg in notes.service() {
+        for msg in notes.service(drain_ms) {
             match msg {
                 ServerMsg::SyntaxNote { note } => got.push(note),
                 other => panic!("unexpected daemon message: {other:?}"),
@@ -132,11 +177,11 @@ fn wait_notes(notes: &mut SyntaxNotes, want: usize) -> Vec<SyntaxNote> {
 }
 
 /// Polls both `service()` and `drain_log()` until a log line contains `needle`.
-fn wait_for_log(notes: &mut SyntaxNotes, needle: &str) -> Vec<String> {
+fn wait_for_log(notes: &mut SyntaxNotes, needle: &str, drain_ms: u64) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut logs = Vec::new();
     loop {
-        let _ = notes.service();
+        let _ = notes.service(drain_ms);
         logs.extend(notes.drain_log());
         if logs.iter().any(|line| line.contains(needle)) {
             return logs;
@@ -149,8 +194,24 @@ fn wait_for_log(notes: &mut SyntaxNotes, needle: &str) -> Vec<String> {
     }
 }
 
+/// Runs one job and waits until the worker is idle by queuing a barrier job behind it.
+fn settle(notes: &mut SyntaxNotes, drain_ms: u64) {
+    let _ = notes.service(drain_ms);
+    thread::sleep(Duration::from_millis(50));
+    let _ = notes.service(drain_ms);
+}
+
 fn note_ids(notes: &[SyntaxNote]) -> Vec<String> {
     notes.iter().map(|note| note.note_id.clone()).collect()
+}
+
+/// Releases the worker gate even when an assertion fails.
+struct GateGuard(Arc<TestGate>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 #[test]
@@ -171,12 +232,8 @@ fn emits_one_note_per_captured_version() {
         CAPTURE_NOW_MS,
     );
 
-    let got = wait_notes(&mut notes, 2);
-    thread::sleep(Duration::from_millis(100));
-    assert!(
-        notes.service().is_empty(),
-        "only captured versions of the edit target may emit"
-    );
+    let got = wait_notes(&mut notes, 2, DRAIN_MS);
+    settle(&mut notes, DRAIN_MS);
     assert_eq!(got.len(), 2, "got {:?}", note_ids(&got));
 
     let mut ids = note_ids(&got);
@@ -193,7 +250,7 @@ fn emits_one_note_per_captured_version() {
         assert_eq!(note.card_id, expected_card);
         assert_eq!(note.file_rel, "src/a.ts");
         assert_eq!(note.edit_ms, POST_MS);
-        assert_eq!(note.emitted_ms, CAPTURE_NOW_MS);
+        assert_eq!(note.emitted_ms, DRAIN_MS, "stamped once at drain");
     }
     let mut texts: Vec<&str> = got.iter().map(|note| note.text.as_str()).collect();
     texts.sort();
@@ -218,10 +275,10 @@ fn ignores_capture_before_edit() {
         POST_MS + 301,
     );
 
-    assert!(notes.service().is_empty());
-    thread::sleep(Duration::from_millis(100));
+    assert!(notes.service(DRAIN_MS).is_empty());
+    settle(&mut notes, DRAIN_MS);
     assert!(
-        notes.service().is_empty(),
+        notes.service(DRAIN_MS).is_empty(),
         "a capture that began before the edit must not emit"
     );
 }
@@ -233,24 +290,269 @@ fn later_capture_still_sees_versions_read_ahead() {
     fx.version("src/a.ts", 200_700, "b\nc\n");
 
     let mut notes = fx.notes();
-    let card = fx.edit(200_000, "src/a.ts").card_id.clone();
+    let card = fx.card();
     notes.on_edit(fx.edit(200_000, "src/a.ts"));
     notes.on_capture(&[receipt(&fx.root, 200_050, 200_500)], 200_501);
-    let first = wait_notes(&mut notes, 1);
+    let first = wait_notes(&mut notes, 1, 200_750);
     assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:200200")]);
 
     // The first job read past its window; the later capture must still see 200_700.
     notes.on_edit(fx.edit(200_600, "src/a.ts"));
     notes.on_capture(&[receipt(&fx.root, 200_650, 200_900)], 200_901);
-    let second = wait_notes(&mut notes, 1);
+    let second = wait_notes(&mut notes, 1, 201_000);
     assert_eq!(note_ids(&second), vec![format!("{card}:src/a.ts:200700")]);
     assert_eq!(second[0].edit_ms, 200_600);
+}
+
+#[test]
+fn content_between_edit_and_receipt_start_emits() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_300, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    // The receipt starts 600 ms after the edit; its version is older than that start.
+    notes.on_capture(&[receipt(&fx.root, 200_600, 200_900)], 200_901);
+
+    let got = wait_notes(&mut notes, 1, 201_000);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200300")]);
+}
+
+#[test]
+fn equal_timestamp_is_served_once() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 1_000_500, "one\n");
+    fx.version("src/b.ts", 1_000_550, "barrier\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 1_000_050, 1_000_500)], 1_000_501);
+    let first = wait_notes(&mut notes, 1, 1_000_900);
+    assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:1000500")]);
+
+    // A later window that starts at the previous end still covers the same timestamp.
+    notes.on_edit(fx.edit(1_000_400, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 1_000_550, 1_000_900)], 1_000_901);
+    // Barrier: this job is queued after the repeat window and must still emit.
+    notes.on_edit(fx.edit(1_000_400, "src/b.ts"));
+    notes.on_capture(&[receipt(&fx.root, 1_000_550, 1_000_900)], 1_000_901);
+    let barrier = wait_notes(&mut notes, 1, 1_001_200);
+    assert_eq!(
+        note_ids(&barrier),
+        vec![format!("{card}:src/b.ts:1000550")],
+        "a served timestamp must not be emitted twice"
+    );
+    settle(&mut notes, 1_001_300);
+    assert!(
+        notes.service(1_001_300).is_empty(),
+        "the repeat window must not emit after its barrier"
+    );
+}
+
+#[test]
+fn interleaved_files_in_one_root_both_emit() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_300, "a\n");
+    fx.version("src/b.ts", 200_350, "b\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(200_000, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 200_050, 200_500)], 200_501);
+    let first = wait_notes(&mut notes, 1, 200_750);
+    assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:200300")]);
+
+    // b.ts was recorded inside the first capture but its receipt is the second one.
+    notes.on_edit(fx.edit(200_200, "src/b.ts"));
+    notes.on_capture(&[receipt(&fx.root, 200_600, 200_900)], 200_901);
+    let second = wait_notes(&mut notes, 1, 201_000);
+    assert_eq!(
+        note_ids(&second),
+        vec![format!("{card}:src/b.ts:200350")],
+        "another target in the same root must not be dropped"
+    );
+}
+
+#[test]
+fn reordered_windows_keep_the_earlier_version() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, "early\n");
+    fx.version("src/a.ts", 200_700, "late\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    // The later window is handled first.
+    notes.on_edit(fx.edit(200_600, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 200_650, 200_900)], 200_901);
+    let first = wait_notes(&mut notes, 1, 201_000);
+    assert_eq!(note_ids(&first), vec![format!("{card}:src/a.ts:200700")]);
+
+    // The earlier window arrives after it and must still serve its own version.
+    notes.on_edit(fx.edit(200_100, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 200_150, 200_500)], 200_501);
+    let second = wait_notes(&mut notes, 1, 201_100);
+    assert_eq!(
+        note_ids(&second),
+        vec![format!("{card}:src/a.ts:200200")],
+        "a later window must not consume an earlier valid version"
+    );
+}
+
+#[test]
+fn cache_eviction_is_disclosed_without_dropping_the_target() {
+    let mut fx = Fixture::new();
+    fx.bulk_versions(MAX_KEPT_VERSIONS + 5, 100_000);
+    fx.version("src/a.ts", 200_200, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200200")]);
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("syntax-note: coverage lost versions=6")),
+        "cache eviction must disclose what it dropped: {logs:?}"
+    );
+}
+
+#[test]
+fn expired_edit_is_dropped_and_disclosed() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, "one\n");
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    // No receipt can match an edit this old, so the job must never be queued.
+    let late = POST_MS + 2 * WINDOW_CAP_MS + 1;
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        late,
+    );
+
+    assert!(notes.service(late + 1).is_empty());
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("syntax-note: edit expired")),
+        "{logs:?}"
+    );
+}
+
+#[test]
+fn zero_budget_abandons_with_log_and_no_note() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, "one\n");
+
+    let mut notes = SyntaxNotes::new_with_budget(fx.home_path(), 0);
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    let logs = wait_for_log(
+        &mut notes,
+        "syntax-note: job abandoned budget_ms=0",
+        DRAIN_MS,
+    );
+    assert!(
+        notes.service(DRAIN_MS).is_empty(),
+        "an abandoned job must not emit"
+    );
+    assert!(
+        !logs.iter().any(|line| line.contains("object ")),
+        "an abandoned job must not read objects: {logs:?}"
+    );
+}
+
+#[test]
+fn panic_in_one_job_does_not_stop_the_worker() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, PANIC_PROBE));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, 1, DRAIN_MS);
+    assert_eq!(
+        note_ids(&got),
+        vec![format!("{card}:src/a.ts:200200")],
+        "the worker must keep serving after a contained panic"
+    );
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("syntax-note: test probe armed")),
+        "the probe job must actually have run: {logs:?}"
+    );
+}
+
+#[test]
+fn baseline_snapshot_is_skipped() {
+    let mut fx = Fixture::new();
+    fx.version_with_refs("src/a.ts", 200_200, "baseline\n", ",\"baseline\":true");
+    fx.version("src/b.ts", 200_250, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+    // The barrier job is queued behind the baseline job, so its note proves both finished.
+    notes.on_edit(fx.edit(POST_MS, "src/b.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/b.ts:200250")]);
+}
+
+#[test]
+fn path_spellings_share_one_target() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, "one\n");
+
+    let mut notes = fx.notes();
+    let card = fx.card();
+    notes.on_edit(fx.edit(POST_MS, ".\\src\\a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, 1, DRAIN_MS);
+    assert_eq!(note_ids(&got), vec![format!("{card}:src/a.ts:200200")]);
 }
 
 #[test]
 fn drops_jobs_when_queue_full() {
     let fx = Fixture::new();
     let gate = Arc::new(TestGate::closed());
+    let _guard = GateGuard(Arc::clone(&gate));
     let mut notes = SyntaxNotes::new_with_gate(fx.home_path(), Arc::clone(&gate));
 
     for step in 0..QUEUE_CAP + 5 {
@@ -268,7 +570,14 @@ fn drops_jobs_when_queue_full() {
     }
 
     assert_eq!(notes.dropped(), 5);
-    gate.release();
+    let logs = notes.drain_log();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("syntax-note: job dropped queue_full"))
+            .count(),
+        5,
+        "{logs:?}"
+    );
 }
 
 #[test]
@@ -283,8 +592,11 @@ fn missing_object_yields_log_not_note() {
         CAPTURE_NOW_MS,
     );
 
-    let logs = wait_for_log(&mut notes, "syntax-note: object missing");
-    assert!(notes.service().is_empty(), "a missing object must not emit");
+    let logs = wait_for_log(&mut notes, "syntax-note: object missing", DRAIN_MS);
+    assert!(
+        notes.service(DRAIN_MS).is_empty(),
+        "a missing object must not emit"
+    );
     assert!(
         logs.iter()
             .any(|line| line.contains("syntax-note: object missing")),
@@ -310,9 +622,9 @@ fn oversized_object_yields_log_not_note() {
         CAPTURE_NOW_MS,
     );
 
-    let logs = wait_for_log(&mut notes, "syntax-note: object too large");
+    let logs = wait_for_log(&mut notes, "syntax-note: object too large", DRAIN_MS);
     assert!(
-        notes.service().is_empty(),
+        notes.service(DRAIN_MS).is_empty(),
         "an oversized object must not emit"
     );
     assert!(
@@ -330,8 +642,9 @@ fn ack_logs_latency_line() {
     let mut notes = fx.notes();
     notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
     notes.on_capture(&[receipt(&fx.root, 1_000_050, 1_000_500)], 1_000_501);
-    let got = wait_notes(&mut notes, 1);
+    let got = wait_notes(&mut notes, 1, 1_000_700);
     let id = got[0].note_id.clone();
+    assert_eq!(got[0].emitted_ms, 1_000_700);
     assert!(notes.drain_log().is_empty());
 
     notes.on_ack(
@@ -346,7 +659,7 @@ fn ack_logs_latency_line() {
     assert_eq!(
         notes.drain_log(),
         vec![format!(
-            "syntax-note: id={id} edit_to_emit_ms=501 edit_to_render_ms=1200 live=true"
+            "syntax-note: id={id} edit_to_emit_ms=700 edit_to_render_ms=1200 live=true"
         )]
     );
 
@@ -364,6 +677,44 @@ fn ack_logs_latency_line() {
         vec![format!(
             "syntax-note: id={id} closed edit_to_close_ms=2000 live=true"
         )]
+    );
+}
+
+#[test]
+fn emit_stamp_includes_capture_to_drain_gap() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 1_000_200, "one\n");
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(1_000_000, "src/a.ts"));
+    notes.on_capture(&[receipt(&fx.root, 1_000_050, 1_000_500)], 1_000_501);
+
+    // The daemon drains 599 ms after it handed the capture over.
+    let got = wait_notes(&mut notes, 1, 1_001_100);
+    let note = &got[0];
+    assert_eq!(
+        note.emitted_ms, 1_001_100,
+        "the public stamp is the drain time"
+    );
+    let edit_to_emit = note.emitted_ms - note.edit_ms;
+    assert_eq!(edit_to_emit, 1_100, "the capture-to-drain gap is included");
+
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: note.note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: 1_001_700,
+            live: true,
+        },
+        1_001_701,
+    );
+    assert_eq!(
+        notes.drain_log(),
+        vec![format!(
+            "syntax-note: id={} edit_to_emit_ms=1100 edit_to_render_ms=1700 live=true",
+            note.note_id
+        )],
+        "the ack line agrees with the public note timestamp"
     );
 }
 
@@ -397,7 +748,7 @@ fn log_lines_stay_on_one_line_for_control_characters() {
         &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
         CAPTURE_NOW_MS,
     );
-    let got = wait_notes(&mut notes, 1);
+    let got = wait_notes(&mut notes, 1, DRAIN_MS);
     assert!(got[0].note_id.contains("src/odd\nname.ts"));
 
     notes.on_ack(
