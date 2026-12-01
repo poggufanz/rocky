@@ -6,7 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-rocky-facts = { path = "../rocky-facts" }
 rocky-proto = { path = "../rocky-proto" }
 gpui = "=0.2.2"
 gpui-tray = "=0.3.0"

@@ -561,6 +561,7 @@ impl DeskView {
                 lang,
                 self.card_detail.as_ref(),
                 self.block_diff.as_ref(),
+                &self.syntax_glossary,
                 cx,
                 Self::on_card_action,
             )

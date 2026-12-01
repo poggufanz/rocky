@@ -9,7 +9,7 @@ use super::DeskView;
 use crate::consent_view::{autostart_banner_hidden, show_install_row};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::requests::RequestKind;
-use crate::settings_view::{SettingId, View, show_autostart_banner};
+use crate::settings_view::{SettingId, View, show_autostart_banner, syntax_packs_note};
 use crate::translate_model::{
     StatusLine, TranslateAction, TranslateError, quote_lang, status_line,
 };
@@ -220,6 +220,13 @@ impl DeskView {
             .into_any_element(),
             self.translate_settings_row(lang, editable, settings.translate_quotes, cx),
             switch(SettingId::SyntaxNotesInDiff, None, cx),
+            kit::row(
+                theme,
+                setup(SetupMsg::SettingsSyntaxPacks),
+                Some(syntax_packs_note(&self.syntax_glossary, lang)),
+                None,
+            )
+            .into_any_element(),
             kit::toggle_row(
                 theme,
                 SharedString::from("setting:autostart"),

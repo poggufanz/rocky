@@ -31,6 +31,7 @@ use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
 use crate::settings_view::View;
 use crate::setup_settings::SetupSettings;
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
@@ -272,6 +273,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 cards: Default::default(),
                 linger: Default::default(),
                 syntax_notes: SyntaxNoteModel::new(),
+                syntax_glossary: SyntaxGlossaryModel::new(),
                 card_detail: None,
                 live_detail: None,
                 block_diff: None,

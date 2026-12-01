@@ -3,7 +3,6 @@
 //! Each language has its own exhaustive match, so adding a variant fails the
 //! build until both English and Indonesian copy exist.
 
-use rocky_facts::{SyntaxConceptId, SyntaxGlossaryEntry, syntax_glossary};
 use rocky_proto::cards::{CoverageReason, Label, SymbolKind};
 use rocky_proto::pipe::AttemptOutcome;
 use rocky_proto::translate::QuoteLang;
@@ -44,10 +43,12 @@ pub enum CardMsg {
     },
     ViewFullDiff,
     DiffNotStored,
-    SyntaxNoteOffline,
+    /// Heading over an expanded diff syntax note.
+    SyntaxNotePack {
+        pack: String,
+    },
     /// Heading of the live note panel on a running activity row.
     SyntaxNoteLive,
-    SyntaxOptional,
     DiffPage {
         page: u32,
         total: u32,
@@ -173,9 +174,10 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::OutsideFiles { n: 2 },
         CardMsg::ViewFullDiff,
         CardMsg::DiffNotStored,
-        CardMsg::SyntaxNoteOffline,
+        CardMsg::SyntaxNotePack {
+            pack: "rust@1.0.0".into(),
+        },
         CardMsg::SyntaxNoteLive,
-        CardMsg::SyntaxOptional,
         CardMsg::DiffPage { page: 1, total: 3 },
         CardMsg::CardNotFound,
         CardMsg::CodeFold { n: 12 },
@@ -304,9 +306,10 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::OutsideFiles { n } => format!("{n} files changed outside the agent"),
         CardMsg::ViewFullDiff => "View changes".to_string(),
         CardMsg::DiffNotStored => "The code for this edit is no longer stored".to_string(),
-        CardMsg::SyntaxNoteOffline => "Syntax note · offline".to_string(),
+        CardMsg::SyntaxNotePack { pack } => {
+            format!("Syntax note · local · pack {pack}")
+        }
         CardMsg::SyntaxNoteLive => "Syntax note · local · probe".to_string(),
-        CardMsg::SyntaxOptional => "optional".to_string(),
         CardMsg::DiffPage { page, total } => format!("Page {page} of {total}"),
         CardMsg::CardNotFound => "This card no longer exists".to_string(),
         CardMsg::CodeFold { n } => format!("\u{2026} {n} lines"),
@@ -435,9 +438,10 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::OutsideFiles { n } => format!("{n} file berubah di luar agent"),
         CardMsg::ViewFullDiff => "Lihat perubahan".to_string(),
         CardMsg::DiffNotStored => "Kode edit ini sudah tidak tersimpan".to_string(),
-        CardMsg::SyntaxNoteOffline => "Catatan sintaks · luring".to_string(),
+        CardMsg::SyntaxNotePack { pack } => {
+            format!("Catatan sintaks · lokal · paket {pack}")
+        }
         CardMsg::SyntaxNoteLive => "Catatan sintaks · lokal · probe".to_string(),
-        CardMsg::SyntaxOptional => "opsional".to_string(),
         CardMsg::DiffPage { page, total } => format!("Halaman {page}/{total}"),
         CardMsg::CardNotFound => "Kartu ini sudah tidak ada".to_string(),
         CardMsg::CodeFold { n } => format!("\u{2026} {n} baris"),
@@ -878,228 +882,5 @@ fn dep_added_full(name: &str, version: &str) -> String {
         name.to_string()
     } else {
         format!("{name} {version}")
-    }
-}
-
-/// Returns the syntax glossary copy for the selected Desk language.
-pub fn syntax_note_text(lang: UiLang, concept: SyntaxConceptId) -> SyntaxGlossaryEntry {
-    if lang == UiLang::En {
-        return syntax_glossary(concept);
-    }
-
-    use SyntaxConceptId::*;
-    let (title, summary, best_practice) = match concept {
-        OptionalProperty => (
-            "Properti opsional",
-            "Properti yang ditandai dengan ? boleh tidak ada pada objek.",
-            "Tangani nilai yang tidak tersedia sebelum memakai properti.",
-        ),
-        UnknownType => (
-            "Tipe unknown",
-            "Tipe unknown menerima nilai apa pun dan perlu dipersempit sebelum operasi khusus tipe.",
-            "Periksa tipe nilai atau validasi dengan skema sebelum menggunakannya.",
-        ),
-        AnyType => (
-            "Tipe any",
-            "Tipe any mengizinkan operasi tanpa memeriksa apakah nilai mendukungnya.",
-            "Pakai tipe konkret atau unknown untuk nilai yang masih perlu divalidasi.",
-        ),
-        Readonly => (
-            "Hanya baca",
-            "Readonly mencegah penulisan melalui tipe properti, array, atau tuple TypeScript.",
-            "Pakai readonly untuk data yang hanya dibaca. Bekukan nilai bila perlu perlindungan saat runtime.",
-        ),
-        PickType => (
-            "Tipe Pick",
-            "Pick<T, K> membentuk tipe yang hanya berisi properti T yang disebutkan.",
-            "Pakai Pick jika API hanya membutuhkan sebagian kecil properti yang jelas dari tipe yang sudah ada.",
-        ),
-        OmitType => (
-            "Tipe Omit",
-            "Omit<T, K> membentuk tipe T tanpa properti yang disebutkan.",
-            "Pakai Omit agar properti yang tersisa mengikuti perubahan tipe asal.",
-        ),
-        RecordType => (
-            "Tipe Record",
-            "Record<K, V> mendeskripsikan objek dengan kunci bertipe K dan nilai bertipe V.",
-            "Gunakan union kunci yang eksplisit untuk himpunan kunci wajib yang tetap.",
-        ),
-        PartialType => (
-            "Tipe Partial",
-            "Partial<T> membuat semua properti tingkat teratas T menjadi opsional.",
-            "Pakai Partial untuk masukan pembaruan sebagian dan validasi properti bertingkat secara terpisah.",
-        ),
-        RequiredType => (
-            "Tipe Required",
-            "Required<T> membuat semua properti tingkat teratas T menjadi wajib.",
-            "Pakai Required setelah memvalidasi atau mengisi properti yang belum ada.",
-        ),
-        AsConst => (
-            "Asersi const",
-            "Asersi const mempertahankan tipe literal, menjadikan properti objek hanya baca, dan mengubah literal array menjadi tuple hanya baca.",
-            "Pakai as const ketika pemeriksa tipe membutuhkan nilai literal yang persis.",
-        ),
-        NonNullAssertion => (
-            "Asersi non-null",
-            "Tanda ! setelah ekspresi meminta TypeScript mengecualikan null dan undefined dari tipe ekspresi itu.",
-            "Periksa nilai saat runtime jika nilainya bisa tidak tersedia.",
-        ),
-        NullishCoalescing => (
-            "Nilai pengganti nullish",
-            "Operator ?? mengevaluasi sisi kanan hanya jika sisi kiri bernilai null atau undefined.",
-            "Pakai ?? untuk nilai bawaan yang tetap mempertahankan 0, false, dan string kosong.",
-        ),
-        OptionalChaining => (
-            "Rantai opsional",
-            "Operator ?. menghentikan akses atau pemanggilan dan menghasilkan undefined jika penerimanya null atau undefined.",
-            "Pakai ?. jika penerima boleh tidak ada dan tangani undefined bila nilai dibutuhkan.",
-        ),
-        ExportType => (
-            "Ekspor khusus tipe",
-            "Ekspor khusus tipe menyediakan nama bagi TypeScript tanpa mengekspor nilai JavaScript.",
-            "Pakai ekspor khusus tipe untuk deklarasi yang hanya dibutuhkan saat pemeriksaan tipe.",
-        ),
-        ImportType => (
-            "Impor khusus tipe",
-            "Impor khusus tipe membawa nama ke sistem tipe TypeScript dan dihapus dari JavaScript yang dihasilkan.",
-            "Pakai impor khusus tipe ketika nama itu hanya digunakan dalam tipe.",
-        ),
-        UnionType => (
-            "Tipe union",
-            "Tipe union mendeskripsikan nilai yang dapat cocok dengan salah satu tipe anggotanya.",
-            "Pakai penanda varian atau pemeriksaan tipe sebelum mengakses properti khusus suatu anggota.",
-        ),
-        IntersectionType => (
-            "Tipe irisan",
-            "Tipe irisan mengharuskan nilai memenuhi semua tipe anggotanya.",
-            "Periksa apakah properti yang sama memiliki tipe yang bertentangan saat menggabungkan tipe objek.",
-        ),
-        Extends => (
-            "Extends",
-            "Extends menyatakan pewarisan, batas parameter tipe, atau uji kecocokan tipe dalam tipe kondisional.",
-            "Gunakan tipe dasar atau batas yang menyatakan syarat minimum yang diperlukan.",
-        ),
-        Async => (
-            "Fungsi async",
-            "Fungsi async biasa menghasilkan promise, sedangkan fungsi generator async menghasilkan objek generator async.",
-            "Tangani penolakan saat menunggu promise atau melakukan iterasi pada generator.",
-        ),
-        Await => (
-            "Ekspresi await",
-            "Await menjeda eksekusi hingga promise selesai, lalu menghasilkan nilainya atau melempar penolakannya.",
-            "Mulai pekerjaan independen bersama-sama jika pekerjaan itu bisa berjalan serentak.",
-        ),
-        TryOperator => (
-            "Operator try",
-            "Operator ? mengambil nilai sukses dan keluar lebih awal dari konteks sekitar saat terjadi galat atau nilai tidak ada.",
-            "Pakai ? jika pemanggil dapat menangani galat atau ketiadaan nilai.",
-        ),
-        OptionType => (
-            "Tipe Option",
-            "Option<T> menyatakan adanya nilai sebagai Some(T) atau ketiadaannya sebagai None.",
-            "Pakai Option jika nilai boleh tidak ada dan tangani kedua varian saat perbedaannya penting.",
-        ),
-        ResultType => (
-            "Tipe Result",
-            "Result<T, E> menyatakan keberhasilan sebagai Ok(T) atau kegagalan sebagai Err(E).",
-            "Pilih tipe galat yang memberi pemanggil cukup informasi untuk menanganinya.",
-        ),
-        SerdeDefault => (
-            "Nilai bawaan Serde",
-            "Atribut default Serde memasok nilai saat deserialisasi jika masukan untuk kolom itu tidak ada.",
-            "Pilih nilai bawaan yang valid untuk masukan versi lama atau yang belum lengkap.",
-        ),
-        SerdeFlatten => (
-            "Perataan struktur Serde",
-            "Atribut flatten Serde menempatkan entri peta atau kolom struct pada tingkat yang sama dengan objek pembungkus.",
-            "Periksa apakah ada nama kunci yang sama pada kolom yang diratakan dan kolom biasa.",
-        ),
-        SerdeSkipSerializingIf => (
-            "Serialisasi kondisional Serde",
-            "Atribut skip_serializing_if Serde menghilangkan kolom dari keluaran ketika predikatnya bernilai true.",
-            "Periksa cara kolom yang dihilangkan dibaca kembali jika data perlu dipulihkan.",
-        ),
-        Arc => (
-            "Pointer dengan hitungan referensi atomik",
-            "Arc<T> memungkinkan beberapa pemilik berbagi akses ke T dengan hitungan referensi yang atomik.",
-            "Pakai Arc jika kepemilikan melintasi thread. Lindungi data bersama yang dapat berubah secara terpisah.",
-        ),
-        Mutex => (
-            "Mutex",
-            "Mutex mengizinkan satu pemegang pada satu waktu mengakses nilai yang dilindungi melalui penjaga kunci.",
-            "Perpendek masa pegang kunci dan pakai kunci yang mendukung async jika harus ditahan melewati await.",
-        ),
-        Cow => (
-            "Salin saat ditulis",
-            "Cow menyimpan data pinjaman atau milik sendiri dan bisa menyalin data pinjaman saat akses tulis diminta.",
-            "Pakai Cow jika pemanggil biasanya meminjam data, tetapi sesekali memerlukan salinan miliknya sendiri.",
-        ),
-        ImplTrait => (
-            "Impl Trait",
-            "Impl Trait menyatakan batas trait tanpa menyebut tipe konkret pada parameter atau tipe hasil fungsi.",
-            "Pakai parameter generik bernama jika tipe yang sama perlu dirujuk pada beberapa posisi.",
-        ),
-        Unwrap => (
-            "Unwrap",
-            "Unwrap mengambil nilai dari Some atau Ok dan memicu panic jika mendapat None atau Err.",
-            "Tangani ketiadaan nilai atau galat jika kondisi itu bisa terjadi dalam penggunaan biasa.",
-        ),
-        Expect => (
-            "Expect",
-            "Expect mengambil nilai dari Some atau Ok dan memicu panic dengan pesan yang diberikan jika mendapat None atau Err.",
-            "Pakai expect untuk asumsi yang harus selalu berlaku dan jelaskan asumsi itu di pesannya.",
-        ),
-        IfLet => (
-            "If let",
-            "If let menjalankan cabang saat nilai cocok dengan pola dan menyediakan hasil ikatan pola di cabang tersebut.",
-            "Pakai match jika beberapa hasil perlu ditangani secara terpisah.",
-        ),
-        LetElse => (
-            "Let else",
-            "Let else mengikat pola yang cocok di lingkup sekitar dan mengharuskan cabang else mengalihkan alur eksekusi.",
-            "Pakai let else untuk menangani pola yang gagal cocok lebih awal jika alur utama membutuhkan hasil ikatannya.",
-        ),
-        Lifetime => (
-            "Masa hidup referensi",
-            "Lifetime bernama menyatakan berapa lama referensi dapat digunakan relatif terhadap referensi lain.",
-            "Biarkan Rust menyimpulkan lifetime jika bisa, dan beri nama saat hubungan antarreferensi perlu dinyatakan.",
-        ),
-    };
-    SyntaxGlossaryEntry {
-        title,
-        summary,
-        best_practice,
-    }
-}
-
-#[cfg(test)]
-mod syntax_tests {
-    use super::*;
-
-    #[test]
-    fn syntax_glossary_has_indonesian_copy_for_every_wire_id() {
-        let mut titles = std::collections::HashSet::new();
-        for &concept in SyntaxConceptId::ALL {
-            assert_eq!(
-                SyntaxConceptId::from_wire_id(concept.wire_id()),
-                Some(concept)
-            );
-            let en = syntax_note_text(UiLang::En, concept);
-            let id = syntax_note_text(UiLang::Id, concept);
-            assert_eq!(en, syntax_glossary(concept));
-            assert!(titles.insert(id.title));
-            assert_ne!(id.summary, en.summary);
-            assert_ne!(id.best_practice, en.best_practice);
-            assert!((1..=160).contains(&id.summary.chars().count()));
-            assert!((1..=160).contains(&id.best_practice.chars().count()));
-        }
-        assert_eq!(
-            card_text(UiLang::En, &CardMsg::SyntaxNoteOffline),
-            "Syntax note · offline"
-        );
-        assert_eq!(
-            card_text(UiLang::Id, &CardMsg::SyntaxNoteOffline),
-            "Catatan sintaks · luring"
-        );
     }
 }

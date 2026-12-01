@@ -1,9 +1,9 @@
 //! Paged unified diff of one change card block.
 
-use rocky_facts::SyntaxConceptId;
 use rocky_proto::pipe::{ClientMsg, DiffLine, DiffLineKind, DiffSyntaxNote};
 
 use super::handle_ack;
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 
 /// Load state of an opened paged block diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,9 +126,7 @@ impl DiffModel {
             }
             line.syntax_notes.retain(|note| {
                 let [start, end] = note.span;
-                start < end
-                    && line.text.get(start as usize..end as usize).is_some()
-                    && SyntaxConceptId::from_wire_id(note.concept).is_some()
+                start < end && line.text.get(start as usize..end as usize).is_some()
             });
             line.syntax_notes.truncate(3);
         }
@@ -151,6 +149,33 @@ impl DiffModel {
             return &line.syntax_notes;
         }
         &[]
+    }
+
+    /// Notes on `row` whose concepts have served text, keeping their raw note indices.
+    pub fn visible_syntax_notes(
+        &self,
+        row: usize,
+        glossary: &SyntaxGlossaryModel,
+    ) -> Vec<(usize, &DiffSyntaxNote)> {
+        self.syntax_notes(row)
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| glossary.entry(note.concept).is_some())
+            .collect()
+    }
+
+    /// Clears an open note whose concept no longer has served text.
+    pub fn prune_syntax_notes_selection(&mut self, glossary: &SyntaxGlossaryModel) {
+        let Some((row, note)) = self.open_syntax_note else {
+            return;
+        };
+        let known = self
+            .syntax_notes(row)
+            .get(note)
+            .is_some_and(|note| glossary.entry(note.concept).is_some());
+        if !known {
+            self.open_syntax_note = None;
+        }
     }
 
     pub fn open_syntax_note(&self) -> Option<(usize, usize)> {
@@ -208,6 +233,37 @@ impl DiffModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocky_proto::pipe::{GlossaryEntry, LocalizedText, SyntaxGlossary};
+
+    use crate::syntax_glossary_model::SyntaxGlossaryModel;
+
+    fn served_glossary(concepts: &[u8]) -> SyntaxGlossaryModel {
+        let mut model = SyntaxGlossaryModel::new();
+        model.replace(SyntaxGlossary {
+            packs: Vec::new(),
+            entries: concepts
+                .iter()
+                .map(|&concept| GlossaryEntry {
+                    concept,
+                    pack: "rust@1.0.0".to_string(),
+                    title: LocalizedText {
+                        en: "Title".to_string(),
+                        id: "Judul".to_string(),
+                    },
+                    summary: LocalizedText {
+                        en: "Summary".to_string(),
+                        id: "Ringkasan".to_string(),
+                    },
+                    best_practice: LocalizedText {
+                        en: "Practice".to_string(),
+                        id: "Praktik".to_string(),
+                    },
+                    link: "https://example.com/docs".to_string(),
+                })
+                .collect(),
+        });
+        model
+    }
 
     #[test]
     fn syntax_notes_follow_setting_and_expansion_resets_on_navigation() {
@@ -242,7 +298,7 @@ mod tests {
                         ..note.clone()
                     },
                     DiffSyntaxNote {
-                        concept: 255,
+                        concept: 99,
                         span: [2, 3],
                         ..note.clone()
                     },
@@ -253,7 +309,7 @@ mod tests {
         assert_eq!(model.syntax_notes(0), &[note]);
         assert!(model.syntax_notes(1).is_empty());
         assert!(model.syntax_notes(2).is_empty());
-        assert!(model.syntax_notes(3).is_empty());
+        assert_eq!(model.syntax_notes(3).len(), 1);
         model.toggle_syntax_note(0, 0);
         assert_eq!(model.open_syntax_note(), Some((0, 0)));
         model.toggle_syntax_note(0, 0);
@@ -270,5 +326,74 @@ mod tests {
         model.toggle_syntax_note(0, 0);
         model.reopen(3);
         assert_eq!(model.open_syntax_note(), None);
+    }
+
+    #[test]
+    fn unknown_concepts_produce_no_visible_notes() {
+        let glossary = served_glossary(&[0]);
+        let (mut model, _) = DiffModel::open("card".into(), 1, 1);
+        model.on_diff(
+            1,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "matcher?: unknown;".into(),
+                syntax_notes: vec![
+                    DiffSyntaxNote {
+                        concept: 99,
+                        span: [7, 8],
+                        symbol: Some([0, 7]),
+                    },
+                    DiffSyntaxNote {
+                        concept: 0,
+                        span: [10, 17],
+                        symbol: None,
+                    },
+                ],
+            }],
+            0,
+            1,
+            false,
+        );
+
+        let visible: Vec<_> = model
+            .visible_syntax_notes(0, &glossary)
+            .into_iter()
+            .map(|(index, note)| (index, note.concept))
+            .collect();
+        assert_eq!(visible, vec![(1, 0)], "the raw note index is preserved");
+    }
+
+    #[test]
+    fn glossary_change_clears_a_selection_whose_concept_is_gone() {
+        let glossary = served_glossary(&[0]);
+        let (mut model, _) = DiffModel::open("card".into(), 1, 1);
+        model.on_diff(
+            1,
+            vec![DiffLine {
+                kind: DiffLineKind::Added,
+                text: "matcher?: unknown;".into(),
+                syntax_notes: vec![DiffSyntaxNote {
+                    concept: 0,
+                    span: [7, 8],
+                    symbol: Some([0, 7]),
+                }],
+            }],
+            0,
+            1,
+            false,
+        );
+        model.toggle_syntax_note(0, 0);
+        assert_eq!(model.open_syntax_note(), Some((0, 0)));
+
+        model.prune_syntax_notes_selection(&glossary);
+        assert_eq!(model.open_syntax_note(), Some((0, 0)));
+
+        model.prune_syntax_notes_selection(&served_glossary(&[]));
+        assert_eq!(model.open_syntax_note(), None);
+        assert!(
+            model
+                .visible_syntax_notes(0, &served_glossary(&[]))
+                .is_empty()
+        );
     }
 }

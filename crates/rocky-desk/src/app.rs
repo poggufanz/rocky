@@ -36,6 +36,7 @@ use crate::search_input::{Debounce, SearchInput};
 use crate::settings_view::{SettingId, View, set_bool, set_lang};
 use crate::setup_settings::SetupSettings;
 use crate::spawn::daemon_exe_name;
+use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
@@ -253,6 +254,8 @@ struct DeskView {
     linger: SessionLinger,
     /// The one live syntax note shown in Activity, and its frame acks.
     syntax_notes: SyntaxNoteModel,
+    /// Installed syntax dictionary as last served by the daemon.
+    syntax_glossary: SyntaxGlossaryModel,
     /// Open change card detail view-model, when viewing a card.
     card_detail: Option<DetailModel>,
     live_detail: Option<LiveSelection>,
