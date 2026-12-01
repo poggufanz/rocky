@@ -6,14 +6,14 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, Pixels, SharedString, Stateful, div, point, px,
-    rgb,
+    AnyElement, Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, div,
+    point, px, rgb,
 };
 use rocky_proto::syntax::SyntaxNote;
 
 use crate::cards_nav::CardAction;
 use crate::i18n::{CardMsg, UiLang, card_text};
-use crate::syntax_note_model::{FrameSeen, FrameSlot};
+use crate::syntax_note_model::FrameSlot;
 use crate::ui::cards_view::OnCardAction;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::mono_font;
@@ -38,6 +38,7 @@ pub(crate) fn live_syntax_note<T: 'static>(
     let note_id = note.note_id.clone();
     let seen_id = note_id.clone();
     let seen_key = note.key.clone();
+    let revision = frames.revision();
     let panel = div()
         .id(SharedString::from(format!("syntax-note:{note_id}")))
         .flex()
@@ -93,11 +94,17 @@ pub(crate) fn live_syntax_note<T: 'static>(
             if !panel_on_screen(panel, mask) {
                 return;
             }
-            // The inbox tick rechecks identity and window state before it acks this frame.
-            frames.borrow_mut().replace(FrameSeen {
-                note_id: seen_id.clone(),
-                key: seen_key.clone(),
-                at_ms: crate::clock::now_ms(),
+            // Prepaint alone proves nothing: this callback runs after the frame is presented.
+            // The revision revokes the evidence if the note is dropped or replaced first, and
+            // the slot keeps the first presented frame.
+            let slot = frames.clone();
+            let note_id = seen_id.clone();
+            let key = seen_key.clone();
+            window.on_next_frame(move |window, _cx| {
+                if !crate::app::window_visible(window) {
+                    return;
+                }
+                slot.record(revision, &note_id, &key, crate::clock::now_ms());
             });
         })
         .child(panel)
@@ -111,6 +118,7 @@ fn close_button<T: 'static>(
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> Stateful<Div> {
+    let clicked_id = note_id.clone();
     div()
         .id(SharedString::from(format!("syntax-note-close:{note_id}")))
         .flex_none()
@@ -125,10 +133,20 @@ fn close_button<T: 'static>(
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             // The row behind this button opens the live activity.
             cx.stop_propagation();
-            on_action(this, CardAction::CloseSyntaxNote, window, cx);
+            on_action(
+                this,
+                CardAction::CloseSyntaxNote(clicked_id.clone()),
+                window,
+                cx,
+            );
         }))
         .child(card_text(lang, &CardMsg::CloseCard))
 }

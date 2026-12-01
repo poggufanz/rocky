@@ -86,13 +86,7 @@ impl Render for DeskView {
                 .into_any_element(),
                 None,
             ),
-            _ => self.workspace(
-                width,
-                placement == Some(InspectorPlacement::Side),
-                now,
-                window,
-                cx,
-            ),
+            _ => self.workspace(width, placement, now, window, cx),
         };
         let page = div()
             .id("desk-page")
@@ -208,7 +202,7 @@ impl DeskView {
     fn workspace(
         &mut self,
         width: f32,
-        side_inspector: bool,
+        placement: Option<InspectorPlacement>,
         now: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -218,6 +212,7 @@ impl DeskView {
         let tab = self.active_tab();
         let settings = tab == Tab::Settings;
         let compact = width < COMPACT_BELOW;
+        let side_inspector = placement == Some(InspectorPlacement::Side);
         let content_width = workspace_content_width(width, compact, side_inspector);
         let projects = workspace_projects(
             self.cards.history.items(),
@@ -302,6 +297,7 @@ impl DeskView {
                         search: &self.search,
                         search_focus: &self.search_focus,
                         syntax_note: &self.syntax_notes,
+                        notes_hidden: placement == Some(InspectorPlacement::Overlay),
                         loading: list.loading(),
                         empty: list.empty_msg_for(scope.as_ref()),
                         has_more: list.has_more(),

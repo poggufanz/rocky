@@ -15,7 +15,7 @@ use gpui_tray::Tray;
 use rocky_proto::paths::desk_dir;
 use rocky_proto::pipe::{ClientMsg, CmdName, Status};
 
-use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, daemon_exe};
+use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurface, daemon_exe};
 use crate::autostart::RunOptions;
 use crate::conn::{ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
@@ -74,14 +74,13 @@ pub(crate) fn window_visible(window: &Window) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
-/// gpui 0.2.2 exposes no hidden or minimized state off Windows, and the desk hides there by
-/// minimizing, which stops the window's frames. A painted frame is therefore the only evidence
-/// available, so this reports visible and the panel's frame stays the gate. Windows, where the
-/// probe runs, checks the real window state above.
+/// gpui 0.2.2 cannot tell a hidden window from a minimized one off Windows. Only the active
+/// window is proven on screen, so the fallback is conservative: an unfocused or minimized desk
+/// neither admits, keeps, nor acks a note. Windows, where the probe runs, checks the real
+/// window state above.
 #[cfg(not(windows))]
 pub(crate) fn window_visible(window: &Window) -> bool {
-    let _ = window;
-    true
+    window.is_window_active()
 }
 
 /// Hide or show the desk window. gpui 0.2.2 has no hide on Windows, so close
@@ -156,9 +155,15 @@ fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, 
                         if v.read(cx).user_shown {
                             return false;
                         }
-                        window
+                        let minimized = window
                             .update(cx, |_, window, _| window.minimize_window())
-                            .is_ok()
+                            .is_ok();
+                        if minimized {
+                            // A minimized window is hidden: a note behind it must not return
+                            // on restore or ack a frame nobody saw.
+                            v.update(cx, |desk, _| desk.syntax_notes.clear(super::now_ms()));
+                        }
+                        minimized
                     })
                     .unwrap_or(false);
                 if !again {
@@ -449,16 +454,21 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 let handle = v.read(cx).window;
                                 let active = handle.and_then(|h| h.is_active(cx)).unwrap_or(false);
                                 // Also read outside the lease: the window's root view is
-                                // this entity. Shown means the OS paints the surface now.
-                                let shown = handle
+                                // this entity. Shown means the OS paints the surface now;
+                                // width picks the inspector's side or overlay policy.
+                                let surface = handle
                                     .and_then(|h| {
-                                        h.update(cx, |_, window, _| window_visible(window)).ok()
+                                        h.update(cx, |_, window, _| WindowSurface {
+                                            visible: window_visible(window),
+                                            width: f32::from(window.viewport_size().width),
+                                        })
+                                        .ok()
                                     })
-                                    .unwrap_or(false);
+                                    .unwrap_or_default();
                                 let mut menu_stale = false;
                                 let mut show = false;
                                 v.update(cx, |v, cx| {
-                                    v.on_inbox(cx, active, shown);
+                                    v.on_inbox(cx, active, surface);
                                     v.poll_timelines();
                                     v.poll_search_debounce(cx);
                                     v.on_clicks();

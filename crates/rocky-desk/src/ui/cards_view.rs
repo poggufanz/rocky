@@ -38,6 +38,8 @@ pub(crate) struct Activity<'a> {
     pub search_focus: &'a FocusHandle,
     /// Live syntax notes: at most one is drawn, inside its live row.
     pub syntax_note: &'a SyntaxNoteModel,
+    /// A modal overlay covers the list, so no note may be drawn (or paint a frame).
+    pub notes_hidden: bool,
     pub loading: bool,
     pub empty: CardMsg,
     pub has_more: bool,
@@ -390,7 +392,11 @@ fn activity_card<T: 'static>(
         );
     }
     card = card.child(tags);
-    if let ActivityId::Live(_, key) = &row.id
+    // A grace row (`Just finished`/`Stopped`/`Offline`) is no live turn, and a modal overlay
+    // covers the list entirely; neither may show or ack a note.
+    if !data.notes_hidden
+        && row.grace.is_none()
+        && let ActivityId::Live(_, key) = &row.id
         && let Some(note) = data.syntax_note.visible_for(key)
     {
         card = card.child(live_syntax_note(

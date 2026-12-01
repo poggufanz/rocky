@@ -66,6 +66,15 @@ pub(crate) use window::window_visible;
 
 gpui::actions!(rocky, [OpenRocky, StopRecording, QuitDesk]);
 
+/// What the pump knows about the desk window's surface on this tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WindowSurface {
+    /// The OS currently shows the surface. A hidden or minimized window is not shown.
+    pub visible: bool,
+    /// Viewport width in pixels, for the inspector's side/overlay policy.
+    pub width: f32,
+}
+
 fn now_ms() -> u64 {
     crate::clock::now_ms()
 }
