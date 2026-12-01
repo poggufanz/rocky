@@ -444,6 +444,7 @@ pub struct Engine {
     received_captures: Vec<CaptureResult>,
     latest_valid_capture: HashMap<String, u64>,
     prompt_slots: Vec<std::sync::Weak<Mutex<Option<PromptIn>>>>,
+    deferred_publications: Vec<BuildDone>,
     pool: WorkerPool,
 }
 
@@ -503,6 +504,7 @@ impl Engine {
             received_captures: Vec::new(),
             latest_valid_capture: HashMap::new(),
             prompt_slots: Vec::new(),
+            deferred_publications: Vec::new(),
             pool: WorkerPool::new(workers, hook, publish_hook),
         }
     }
@@ -544,13 +546,22 @@ impl Engine {
             .filter(|slot| lock_slot(slot).is_some())
             .count();
         let queued = self.pool.queued_prompts.load(Ordering::Acquire);
-        tracked + slots + queued
+        let deferred = self
+            .deferred_publications
+            .iter()
+            .filter(|done| {
+                done.card
+                    .as_ref()
+                    .is_some_and(|card| !card.prompt.is_empty())
+            })
+            .count();
+        tracked + slots + queued + deferred
     }
 
     /// Counts builds submitted whose result has not been collected (test seam).
     #[doc(hidden)]
     pub fn outstanding_builds(&self) -> usize {
-        self.pool.outstanding
+        self.pool.outstanding + self.deferred_publications.len()
     }
 
     /// Counts old-generation results that carried a card into the result channel (test seam).
@@ -781,7 +792,8 @@ impl Engine {
             self.record_capture(receipt, &owned, now_ms);
         }
         let mut ready_cards = Vec::new();
-        while let Some(done) = self.pool.try_recv() {
+        let mut deferred = std::mem::take(&mut self.deferred_publications).into_iter();
+        while let Some(mut done) = deferred.next().or_else(|| self.pool.try_recv()) {
             if done.generation != self.pool.generation.load(Ordering::Acquire) {
                 continue;
             }
@@ -800,7 +812,7 @@ impl Engine {
                 if !self.removed
                     && ctx.cards
                     && !state.dirty
-                    && let Some(mut card) = done.card
+                    && let Some(mut card) = done.card.take()
                 {
                     let next_rev = card.rev;
                     let unchanged = state.published.as_ref().is_some_and(|prior| {
@@ -809,12 +821,22 @@ impl Engine {
                     });
                     if !unchanged {
                         card.rev = next_rev;
-                        let outcome = publish(&card, state.published.as_ref());
-                        if outcome != Publication::Rejected {
-                            if outcome == Publication::Appended {
+                        match publish(&card, state.published.as_ref()) {
+                            Publication::Appended => {
                                 ready_cards.push(card.clone());
+                                state.published = Some(card);
                             }
-                            state.published = Some(card);
+                            Publication::Current(rev) => {
+                                card.rev = rev;
+                                state.published = Some(card);
+                            }
+                            Publication::Pending => {
+                                state.in_flight = true;
+                                done.card = Some(card);
+                                self.deferred_publications.push(done);
+                                continue;
+                            }
+                            Publication::Rejected => {}
                         }
                     }
                 }
@@ -901,6 +923,7 @@ impl Engine {
         // no turn (and so no prompt) stays tracked across an off switch.
         self.pool.generation.fetch_add(1, Ordering::AcqRel);
         self.turn_states.clear();
+        self.deferred_publications.clear();
         for slot in self.prompt_slots.drain(..).filter_map(|w| w.upgrade()) {
             lock_slot(&slot).take();
         }

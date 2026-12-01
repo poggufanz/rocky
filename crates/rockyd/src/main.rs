@@ -637,16 +637,11 @@ fn service_cards(
     let mut errs = 0u64;
     let appended = cards.poll_with_publish(now_ms(), &ctx, |card, previous| {
         let mut s = shared.lock().unwrap();
-        match s.cards.publish(card, previous) {
+        match s.cards.poll_publish(card, previous, |_| errs += 1) {
             Ok(outcome) => outcome,
             Err(_) => {
                 errs += 1;
-                // Rotation can fail after the new line was appended.
-                if s.cards.get(&card.card_id).as_ref() == Some(card) {
-                    Publication::Appended
-                } else {
-                    Publication::Rejected
-                }
+                Publication::Rejected
             }
         }
     });
@@ -1219,6 +1214,15 @@ mod tests {
 
     #[test]
     fn round3_partial_restart_replay_cannot_publish_over_recorded_edits() {
+        check_restart_replay(1);
+    }
+
+    #[test]
+    fn round4_complete_replay_resumes_persisted_revision_two() {
+        check_restart_replay(2);
+    }
+
+    fn check_restart_replay(revision: u32) {
         use rocky_proto::hook::{Capture, parse_hook_payload_for};
         use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
         use rockyd::cards::detail::build_block_diff;
@@ -1329,21 +1333,47 @@ mod tests {
         );
         assert_eq!(full.flow[0].seqs, [1]);
         assert_eq!(full.flow[1].seqs, [2]);
+        let ingest_read = |engine: &mut Engine, key: &str, file: &str, at| {
+            let mut read = event(key, "PreToolUse", None);
+            read.tool_name = Some("Read".into());
+            read.tool_use_id = Some(file.into());
+            read.target_path = Some(format!("{root}/src/{file}.ts"));
+            engine.on_ingest(
+                &IngestOutput {
+                    events: vec![(read, at)],
+                    ..Default::default()
+                },
+                &mut |_| repo.clone(),
+                now_ms(),
+            );
+        };
+        let second;
+        let full = if revision == 2 {
+            ingest_read(&mut original, "replayed", "first-read", start + 40);
+            second = service(&mut original);
+            let [ServerMsg::Card { item }] = second.as_slice() else {
+                panic!("expected original revision 2")
+            };
+            assert_eq!(item.rev, 2);
+            assert_eq!(item.reads, ["src/first-read.ts"]);
+            item
+        } else {
+            full
+        };
         drop(original);
         let mut full_replay = Engine::new(home.clone(), 1);
         ingest_turn(&mut full_replay, "replayed", &["one", "two"], start);
         assert!(
             service(&mut full_replay).is_empty(),
-            "an identical replay needs no broadcast"
+            "the initial replay needs no broadcast"
         );
-
-        let read = |at| {
-            let mut read = event("replayed", "PreToolUse", None);
-            read.tool_name = Some("Read".into());
-            read.tool_use_id = Some("later-read".into());
-            read.target_path = Some(format!("{root}/src/notes.ts"));
-            (read, at)
-        };
+        if revision == 2 {
+            ingest_read(&mut full_replay, "replayed", "first-read", start + 40);
+            assert!(
+                service(&mut full_replay).is_empty(),
+                "an identical replay needs no broadcast"
+            );
+        }
         for shifted in [1_000, 0] {
             let at = start + shifted;
             let mut replay = Engine::new(home.clone(), 1);
@@ -1359,14 +1389,7 @@ mod tests {
                     .map(|block| block.path.as_str())
                     .collect::<Vec<_>>()
             );
-            replay.on_ingest(
-                &IngestOutput {
-                    events: vec![read(at + 40)],
-                    ..Default::default()
-                },
-                &mut |_| repo.clone(),
-                now_ms(),
-            );
+            ingest_read(&mut replay, "replayed", "first-read", at + 40);
             let rebuild = service(&mut replay);
             assert!(
                 first_attempt.is_empty(),
@@ -1386,25 +1409,23 @@ mod tests {
                     if lines.iter().any(|line| line.text.contains("export const one"))
             ));
         }
-        full_replay.on_ingest(
-            &IngestOutput {
-                events: vec![read(start + 40)],
-                ..Default::default()
-            },
-            &mut |_| repo.clone(),
-            now_ms(),
-        );
+        ingest_read(&mut full_replay, "replayed", "notes", start + 50);
         let messages = service(&mut full_replay);
         let [ServerMsg::Card { item: revised }] = messages.as_slice() else {
             panic!("expected an update from the matching persisted revision")
         };
         assert_eq!(revised.card_id, full.card_id);
-        assert_eq!(revised.rev, 2);
+        assert_eq!(revised.rev, revision + 1);
         assert_eq!(revised.blocks, full.blocks);
-        assert_eq!(revised.reads, ["src/notes.ts"]);
+        assert_eq!(revised.flow, full.flow);
+        let mut reads = full.reads.clone();
+        reads.push("src/notes.ts".into());
+        assert_eq!(revised.reads, reads);
+        let mut reopened = CardStore::new(home.clone());
+        assert_eq!(reopened.get(&full.card_id).unwrap(), *revised);
         assert_eq!(
-            CardStore::new(home.clone()).get(&full.card_id).unwrap().rev,
-            2
+            reopened.page(None, None, 10).0,
+            std::slice::from_ref(revised)
         );
 
         let mut retraction = Engine::new(home.clone(), 1);
@@ -1456,6 +1477,16 @@ mod tests {
             panic!("expected Bash card")
         };
         assert_eq!(recorded.flow[0].seqs, [1]);
+        if revision == 2 {
+            ingest_read(&mut retraction, "retraction", "bash-read", at + 55);
+            let messages = service(&mut retraction);
+            let [ServerMsg::Card { item }] = messages.as_slice() else {
+                panic!("expected revision 2 before the retraction")
+            };
+            assert_eq!(item.rev, 2);
+            assert_eq!(item.blocks, recorded.blocks);
+            assert_eq!(item.flow, recorded.flow);
+        }
         std::fs::write(events_file, "").unwrap();
         retraction.on_capture(&[capture(30, 45)]);
         let messages = service(&mut retraction);
@@ -1463,7 +1494,7 @@ mod tests {
             panic!("expected genuine retraction")
         };
         assert_eq!(withdrawn.card_id, recorded.card_id);
-        assert_eq!(withdrawn.rev, 2);
+        assert_eq!(withdrawn.rev, revision + 1);
         assert!(withdrawn.blocks.is_empty());
         assert!(withdrawn.flow[0].seqs.is_empty());
         assert_eq!(

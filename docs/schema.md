@@ -705,7 +705,12 @@ card files, and temporary files.
 `rockyd` is the only writer. Updates to a turn append a full `Card` object
 with the same `card_id` and a higher `rev`. Readers keep the latest revision
 per `card_id` (highest `rev`; equal `rev` prefers the later line in a file,
-and across logs keeps the later log read). CLI and MCP readers inspect up to
+and across logs keeps the later log in the reader's traversal). Desk traverses
+logs in filename order. CLI and MCP read the target repo's log first (or
+`_none.jsonl` outside a repository), then the remaining logs in filename order.
+These tie rules apply to existing rows. The daemon rejects new conflicting
+revisions and can resume a turn from an identical replay of its stored card.
+CLI and MCP readers inspect up to
 the trailing `16 MiB` of a card file (advancing to the next line boundary when a
 cut lands mid-line) and skip lines larger than `1 MiB`. When querying one target
 file, readers inspect the target repo's log (and sibling worktree/repo logs
