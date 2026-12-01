@@ -297,6 +297,7 @@ impl DeskView {
                         search: &self.search,
                         search_focus: &self.search_focus,
                         syntax_note: &self.syntax_notes,
+                        syntax_glossary: &self.syntax_glossary,
                         notes_hidden: placement == Some(InspectorPlacement::Overlay),
                         loading: list.loading(),
                         empty: list.empty_msg_for(scope.as_ref()),

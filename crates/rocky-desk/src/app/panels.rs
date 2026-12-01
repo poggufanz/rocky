@@ -220,6 +220,7 @@ impl DeskView {
             .into_any_element(),
             self.translate_settings_row(lang, editable, settings.translate_quotes, cx),
             switch(SettingId::SyntaxNotesInDiff, None, cx),
+            switch(SettingId::SyntaxNotesLive, None, cx),
             kit::row(
                 theme,
                 setup(SetupMsg::SettingsSyntaxPacks),

@@ -1,4 +1,4 @@
-//! Pipe protocol v6 between rockyd and rocky-desk: one JSON object per line.
+//! Pipe protocol v7 between rockyd and rocky-desk: one JSON object per line.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use crate::settings::Settings;
 use crate::syntax::{NoteEvent, SyntaxNote};
 use crate::translate::{QuoteLang, QuoteTranslation, TranslatePair, TranslateStatus};
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const LINE_CAP: usize = 64 * 1024;
 pub const CLIENT_QUEUE_CAP: usize = 1024;
 /// Limit for [`TargetHealth::fights_10m`].
@@ -377,6 +377,10 @@ pub enum ClientMsg {
         event: NoteEvent,
         at_ms: u64,
         live: bool,
+        /// Concepts the desk actually drew, when it could explain only part of the note.
+        /// Omitted by a desk that reports the whole note.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concepts: Option<Vec<u8>>,
     },
 }
 
@@ -691,9 +695,9 @@ mod tests {
     }
 
     #[test]
-    fn encode_uses_v6() {
+    fn encode_uses_v7() {
         let s = encode(&ClientMsg::Subscribe);
-        assert_eq!(s, "{\"v\":6,\"type\":\"subscribe\"}\n");
+        assert_eq!(s, "{\"v\":7,\"type\":\"subscribe\"}\n");
     }
     #[test]
     fn v1_line_is_a_version_error() {
@@ -705,14 +709,14 @@ mod tests {
     #[test]
     fn decode_rejects_other_major_before_body() {
         assert!(matches!(
-            decode::<ClientMsg>(r#"{"v":7,"type":"brand_new"}"#),
-            Err(WireError::Version(7))
+            decode::<ClientMsg>(r#"{"v":8,"type":"brand_new"}"#),
+            Err(WireError::Version(8))
         ));
     }
     #[test]
     fn decode_rejects_long_line() {
         let line = format!(
-            r#"{{"v":6,"type":"hello","client":"{}","version":"x"}}"#,
+            r#"{{"v":7,"type":"hello","client":"{}","version":"x"}}"#,
             "a".repeat(LINE_CAP)
         );
         assert!(matches!(
@@ -722,7 +726,7 @@ mod tests {
     }
     #[test]
     fn show_wire_shape() {
-        assert_eq!(encode(&ServerMsg::Show), "{\"v\":6,\"type\":\"show\"}\n");
+        assert_eq!(encode(&ServerMsg::Show), "{\"v\":7,\"type\":\"show\"}\n");
     }
     #[test]
     fn every_client_msg_roundtrips() {
@@ -921,7 +925,7 @@ mod tests {
             assert_eq!(decode::<ServerMsg>(encode(&m).trim_end()).unwrap(), m);
         }
         let legacy: ServerMsg =
-            decode(r#"{"v":6,"type":"ack","id":8,"ok":true,"error":null}"#).unwrap();
+            decode(r#"{"v":7,"type":"ack","id":8,"ok":true,"error":null}"#).unwrap();
         assert_eq!(
             legacy,
             ServerMsg::Ack {
@@ -945,16 +949,16 @@ mod tests {
         );
     }
     #[test]
-    fn quit_messages_round_trip_at_protocol_6() {
+    fn quit_messages_round_trip_at_protocol_7() {
         assert_eq!(
             encode(&ClientMsg::Cmd {
                 name: CmdName::Quit,
                 id: 7,
             }),
-            "{\"v\":6,\"type\":\"cmd\",\"name\":\"quit\",\"id\":7}\n"
+            "{\"v\":7,\"type\":\"cmd\",\"name\":\"quit\",\"id\":7}\n"
         );
         assert_eq!(
-            decode::<ServerMsg>(r#"{"v":6,"type":"quit"}"#).unwrap(),
+            decode::<ServerMsg>(r#"{"v":7,"type":"quit"}"#).unwrap(),
             ServerMsg::Quit
         );
     }
@@ -973,6 +977,22 @@ mod tests {
             decode::<ClientMsg>(r#"{"v":4,"type":"subscribe"}"#),
             Err(WireError::Version(4))
         ));
+        assert!(matches!(
+            decode::<ClientMsg>(r#"{"v":6,"type":"subscribe"}"#),
+            Err(WireError::Version(6))
+        ));
+    }
+
+    #[test]
+    fn protocol_six_syntax_note_is_a_version_error_before_shape() {
+        // v7 replaced the note's `text` with `line_no`, `line`, and `notes`. An
+        // old daemon's frame must stop at the version check; reaching the body
+        // decoder would instead look malformed and drop the desk connection.
+        let old = r#"{"v":6,"type":"syntax_note","note":{"note_id":"n1","key":{"session_id":"s1","agent_id":""},"card_id":"c1","file_rel":"src/main.rs","edit_ms":1,"emitted_ms":2,"text":"let x = 1;"}}"#;
+        assert!(matches!(
+            decode::<ServerMsg>(old),
+            Err(WireError::Version(6))
+        ));
     }
 
     #[test]
@@ -984,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_messages_round_trip_at_protocol_6() {
+    fn setup_messages_round_trip_at_protocol_7() {
         let setup = ClientMsg::Setup {
             id: 4,
             action: SetupAction::HarnessOn {
@@ -993,7 +1013,7 @@ mod tests {
         };
         assert_eq!(
             encode(&setup),
-            "{\"v\":6,\"type\":\"setup\",\"id\":4,\"action\":{\"name\":\"harness_on\",\"harness\":\"codex\"}}\n"
+            "{\"v\":7,\"type\":\"setup\",\"id\":4,\"action\":{\"name\":\"harness_on\",\"harness\":\"codex\"}}\n"
         );
         let client = [
             setup,
@@ -1078,7 +1098,7 @@ mod tests {
         );
 
         // Old snapshots without syntax decode as no packs, no entries.
-        let old = r#"{"v":6,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        let old = r#"{"v":7,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
         let ServerMsg::Snapshot { syntax, .. } = decode::<ServerMsg>(old).unwrap() else {
             panic!("expected Snapshot");
         };
@@ -1087,7 +1107,7 @@ mod tests {
 
     #[test]
     fn consent_plan_without_new_fields_decodes() {
-        let old = r#"{"v":6,"type":"consent_plan","id":1,"consent":"approved","targets":[]}"#;
+        let old = r#"{"v":7,"type":"consent_plan","id":1,"consent":"approved","targets":[]}"#;
         let ServerMsg::ConsentPlan {
             harness_off,
             shell_hook,
@@ -1137,13 +1157,13 @@ mod tests {
 
     #[test]
     fn health_without_setup_decodes_to_default() {
-        let bare = r#"{"v":6,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false}}"#;
+        let bare = r#"{"v":7,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(bare).unwrap() else {
             panic!("expected a health frame");
         };
         assert_eq!(health.setup, SetupHealth::default());
 
-        let with_target = r#"{"v":6,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"setup":{"targets":[{"harness":"codex","kind":"mcp","path":"p","state":"foreign"}]}}}"#;
+        let with_target = r#"{"v":7,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"setup":{"targets":[{"harness":"codex","kind":"mcp","path":"p","state":"foreign"}]}}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(with_target).unwrap() else {
             panic!("expected a health frame");
         };
@@ -1155,8 +1175,8 @@ mod tests {
 
     #[test]
     fn health_without_capture_decodes_to_empty() {
-        let v6 = r#"{"v":6,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"settings_unreadable":false,"setup":{}}}"#;
-        let ServerMsg::Health { health } = decode::<ServerMsg>(v6).unwrap() else {
+        let wire = r#"{"v":7,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"settings_unreadable":false,"setup":{}}}"#;
+        let ServerMsg::Health { health } = decode::<ServerMsg>(wire).unwrap() else {
             panic!("expected a health frame");
         };
         assert!(health.capture.is_empty());
@@ -1302,7 +1322,7 @@ mod tests {
         ];
         for msg in &client_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":6,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":7,"), "bad wire: {wire}");
             let back: ClientMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
@@ -1378,7 +1398,7 @@ mod tests {
         ];
         for msg in &server_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":6,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":7,"), "bad wire: {wire}");
             let back: ServerMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
@@ -1431,7 +1451,7 @@ mod tests {
             ],
         };
         let line = encode(&msg);
-        assert!(line.starts_with("{\"v\":6,\"type\":\"related_attempts\""));
+        assert!(line.starts_with("{\"v\":7,\"type\":\"related_attempts\""));
         assert!(!line.contains("\"files\":[]"));
         assert!(!line.contains("\"more\":0"));
         assert_eq!(decode::<ServerMsg>(line.trim_end()).unwrap(), msg);
@@ -1463,7 +1483,7 @@ mod tests {
     fn agent_status_prompt_round_trips_and_omits_when_none() {
         use crate::pipe::PromptText;
 
-        let legacy = r#"{"v":6,"type":"status","op":"upsert","agent":{"key":{"session_id":"s1","agent_id":""},"agent_type":null,"status":"working","action":null,"summary":null,"failures":0,"last_event_ms":10,"quiet_10m":false,"repo":{"root":null,"name":"rocky","branch":null}}}"#;
+        let legacy = r#"{"v":7,"type":"status","op":"upsert","agent":{"key":{"session_id":"s1","agent_id":""},"agent_type":null,"status":"working","action":null,"summary":null,"failures":0,"last_event_ms":10,"quiet_10m":false,"repo":{"root":null,"name":"rocky","branch":null}}}"#;
         let ServerMsg::Status { agent: decoded, .. } = decode::<ServerMsg>(legacy).unwrap() else {
             panic!("expected status frame");
         };
@@ -1496,7 +1516,7 @@ mod tests {
 
     #[test]
     fn timeline_entry_dur_ms_round_trips_and_omits_when_none() {
-        let legacy = r#"{"v":6,"type":"timeline","id":1,"key":{"session_id":"s1","agent_id":""},"entries":[{"ms":100,"kind":"tool","tool_name":"Read","text":"a.rs","outcome":"ok"}]}"#;
+        let legacy = r#"{"v":7,"type":"timeline","id":1,"key":{"session_id":"s1","agent_id":""},"entries":[{"ms":100,"kind":"tool","tool_name":"Read","text":"a.rs","outcome":"ok"}]}"#;
         let ServerMsg::Timeline { entries, .. } = decode::<ServerMsg>(legacy).unwrap() else {
             panic!("expected timeline frame");
         };
@@ -1568,7 +1588,7 @@ mod tests {
         };
 
         // Old ClientMsg::Cards without translate_to parses with None.
-        let old_cards_req = r#"{"v":6,"type":"cards","id":5,"limit":20}"#;
+        let old_cards_req = r#"{"v":7,"type":"cards","id":5,"limit":20}"#;
         assert_eq!(
             decode::<ClientMsg>(old_cards_req).unwrap(),
             ClientMsg::Cards {
@@ -1593,7 +1613,7 @@ mod tests {
         );
 
         // Old ClientMsg::CardDetail without translate_to parses with None.
-        let old_req = r#"{"v":6,"type":"card_detail","id":1,"card_id":"c1"}"#;
+        let old_req = r#"{"v":7,"type":"card_detail","id":1,"card_id":"c1"}"#;
         assert_eq!(
             decode::<ClientMsg>(old_req).unwrap(),
             ClientMsg::CardDetail {
@@ -1640,7 +1660,7 @@ mod tests {
         }
 
         // Old ServerMsg::Cards without translations parses with empty Vec.
-        let old_cards = r#"{"v":6,"type":"cards","id":10,"items":[]}"#;
+        let old_cards = r#"{"v":7,"type":"cards","id":10,"items":[]}"#;
         assert_eq!(
             decode::<ServerMsg>(old_cards).unwrap(),
             ServerMsg::Cards {
@@ -1665,7 +1685,7 @@ mod tests {
         // Old ServerMsg::CardDetail without translations or pending parses with empty Vecs.
         let card_json = serde_json::to_string(&sample_card).unwrap();
         let old_detail =
-            format!(r#"{{"v":6,"type":"card_detail","id":12,"card":{card_json},"snippets":[]}}"#);
+            format!(r#"{{"v":7,"type":"card_detail","id":12,"card":{card_json},"snippets":[]}}"#);
         assert_eq!(
             decode::<ServerMsg>(&old_detail).unwrap(),
             ServerMsg::CardDetail {
@@ -1690,7 +1710,7 @@ mod tests {
         );
 
         // Old ServerMsg::Snapshot without translate or syntax parses with defaults.
-        let old_snap = r#"{"v":6,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        let old_snap = r#"{"v":7,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
         let ServerMsg::Snapshot {
             translate, syntax, ..
         } = decode::<ServerMsg>(old_snap).unwrap()
@@ -1759,7 +1779,7 @@ mod tests {
         // QuoteSettled requires `to` (no serde default).
         assert!(matches!(
             decode::<ServerMsg>(
-                r#"{"v":6,"type":"quote_settled","card_id":"c1","quote_key":"cafebabe"}"#
+                r#"{"v":7,"type":"quote_settled","card_id":"c1","quote_key":"cafebabe"}"#
             ),
             Err(WireError::Malformed)
         ));

@@ -10,7 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rocky_proto::paths::{
-    listening_dir, listening_store_dir, log_path, repo_consents_path, repo_id, spool_dir,
+    listening_dir, listening_store_dir, log_path, repo_consents_path, repo_id, settings_path,
+    spool_dir,
 };
 use rocky_proto::pipe::{CaptureHealth, CaptureState, ClientMsg, CmdName, Health, ServerMsg};
 use rocky_proto::syntax::NoteEvent;
@@ -123,22 +124,36 @@ fn consent_repo(layout: &Layout) {
     );
 }
 
+/// Copies the bundled pinned TypeScript pack into the temp Rocky home, the way `rocky pack add`
+/// would leave it.
+fn install_typescript_pack(layout: &Layout) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/typescript/1.0.0");
+    let dst = layout.home.join("packs").join("typescript").join("1.0.0");
+    fs::create_dir_all(&dst).expect("create pack dir");
+    for name in ["manifest.json", "concepts.json"] {
+        fs::copy(src.join(name), dst.join(name)).expect("copy pack file");
+    }
+    write_json(
+        &layout.home.join("packs").join("installed.json"),
+        &json!({
+            "schema": 1,
+            "packs": {"typescript": {"version": "1.0.0", "pinned": true}},
+        }),
+    );
+}
+
+/// Writes the live setting off into the desk settings file before the daemon starts.
+fn settings_off(layout: &Layout) {
+    write_json(
+        &settings_path(&layout.home),
+        &json!({"v": 1, "syntax_notes_live": false}),
+    );
+}
+
 /// Starts the daemon for `layout`. The user home is the temp one and no Claude config dir is
 /// inherited, so nothing outside the temp dir is read or written.
 fn spawn_daemon(layout: &Layout) -> KillOnDrop {
     spawn_daemon_with(layout, |command| command)
-}
-
-/// Like [`spawn_daemon`], with the probe explicitly on or off regardless of the test process
-/// environment.
-fn spawn_daemon_probe(layout: &Layout, probe: bool) -> KillOnDrop {
-    spawn_daemon_with(layout, |command| {
-        if probe {
-            command.env("ROCKY_SYNTAX_NOTE_PROBE", "1")
-        } else {
-            command.env_remove("ROCKY_SYNTAX_NOTE_PROBE")
-        }
-    })
 }
 
 fn spawn_daemon_with(
@@ -369,27 +384,37 @@ fn wait_capture_ready(layout: &Layout) {
 }
 
 #[test]
-fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
+fn covered_edit_emits_a_concept_note_and_logs_its_ack() {
     let layout = git_layout();
     seed(&layout, "echo");
     consent_repo(&layout);
-    let mut daemon = spawn_daemon_probe(&layout, true);
+    install_typescript_pack(&layout);
+    let mut daemon = spawn_daemon(&layout);
     let mut client = subscribe(&layout.home);
     wait_capture_ready(&layout);
 
-    let (post_ms, _file) = seed_probe_edit(&layout);
-    let msg = read_until(&mut client, "the probe syntax note", |msg| {
+    let (post_ms, _file) = seed_note_edit(&layout);
+    let msg = read_until(&mut client, "the live syntax note", |msg| {
         matches!(msg, ServerMsg::SyntaxNote { .. })
     });
     let ServerMsg::SyntaxNote { note } = msg else {
         unreachable!();
     };
-    assert_eq!(note.key.session_id, "probe-e2e");
+    assert_eq!(note.key.session_id, "note-e2e");
     assert_eq!(note.key.agent_id, "");
     assert_eq!(note.file_rel, "src/a.ts");
     assert_eq!(note.edit_ms, post_ms);
     assert!(note.emitted_ms >= post_ms, "{note:?}");
-    assert_eq!(note.text, "src/a.ts: 2 lines after edit");
+    assert_eq!(note.line_no, 2);
+    assert_eq!(note.line, "matcher?: unknown;");
+    assert_eq!(
+        note.notes
+            .iter()
+            .map(|note| note.concept)
+            .collect::<Vec<_>>(),
+        vec![0, 1],
+        "the note carries optional-property and unknown-type"
+    );
     assert_eq!(
         note.note_id,
         format!("{}:src/a.ts:{post_ms}", note.card_id),
@@ -397,11 +422,11 @@ fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
     );
 
     // The note is a live candidate: it must reach the desk before the turn closes.
-    seed_probe_stop(&layout, post_ms + 1);
+    seed_note_stop(&layout, post_ms + 1);
 
     // The note names the same card the desk sees for this turn.
-    let card = probe_card(&mut client, false);
-    assert_eq!(card.session_id, "probe-e2e");
+    let card = note_card(&mut client, false);
+    assert_eq!(card.session_id, "note-e2e");
     assert_eq!(card.card_id, note.card_id);
 
     // The desk ack is persisted by the daemon's rotating log, not just held in memory.
@@ -410,6 +435,7 @@ fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
         event: NoteEvent::Rendered,
         at_ms: now_ms(),
         live: true,
+        concepts: None,
     });
     let wanted = format!("syntax-note: id={} edit_to_emit_ms=", note.note_id);
     wait_until("the ack line in the daemon log", || {
@@ -422,27 +448,58 @@ fn probe_emits_a_note_for_a_captured_edit_and_logs_its_ack() {
 }
 
 #[test]
-fn probe_unset_never_emits_a_note_for_the_same_eligible_edit() {
+fn live_setting_off_never_emits_a_note_for_the_same_eligible_edit() {
     let layout = git_layout();
     seed(&layout, "echo");
     consent_repo(&layout);
-    let mut daemon = spawn_daemon_probe(&layout, false);
+    install_typescript_pack(&layout);
+    settings_off(&layout);
+    let mut daemon = spawn_daemon(&layout);
     let mut client = subscribe(&layout.home);
     wait_capture_ready(&layout);
 
-    let (post_ms, _file) = seed_probe_edit(&layout);
-    seed_probe_stop(&layout, post_ms + 1);
+    let (post_ms, _file) = seed_note_edit(&layout);
+    seed_note_stop(&layout, post_ms + 1);
 
-    // The same eligible data the probe-on case turns into a note also produced a published card
+    // The same eligible data the enabled case turns into a note also produced a published card
     // whose block carries the seeded version, so the edit's capture receipt was really processed.
-    let card = probe_card(&mut client, true);
-    assert_eq!(card.session_id, "probe-e2e");
+    let card = note_card(&mut client, true);
+    assert_eq!(card.session_id, "note-e2e");
     let after = "a".repeat(64);
     assert!(
         card.blocks
             .iter()
             .any(|block| block.path == "src/a.ts" && block.after.as_deref() == Some(after.as_str())),
-        "the card must carry the version the probe would have noted: {card:?}"
+        "the card must carry the version the live note would have pointed at: {card:?}"
+    );
+
+    // The diff fallback is independent of the live setting: the same block still carries the
+    // two concepts as chips after the turn.
+    let block = card
+        .blocks
+        .iter()
+        .find(|block| block.path == "src/a.ts")
+        .expect("the card carries the edited block");
+    client.send(&ClientMsg::BlockDiff {
+        id: 9,
+        card_id: card.card_id.clone(),
+        seq: block.seq,
+        page: 0,
+    });
+    let msg = read_until_no_note(&mut client, "the block diff reply", |msg| {
+        matches!(msg, ServerMsg::BlockDiff { id: 9, .. })
+    });
+    let ServerMsg::BlockDiff { lines, .. } = msg else {
+        unreachable!()
+    };
+    let concepts: Vec<u8> = lines
+        .iter()
+        .flat_map(|line| line.syntax_notes.iter().map(|note| note.concept))
+        .collect();
+    assert_eq!(
+        concepts,
+        vec![0, 1],
+        "the card diff keeps the two concept chips while the live channel is off"
     );
 
     // One more synchronous request drains everything already queued; a note here would fail.
@@ -456,7 +513,7 @@ fn probe_unset_never_emits_a_note_for_the_same_eligible_edit() {
         let msg = client.recv();
         assert!(
             !matches!(msg, ServerMsg::SyntaxNote { .. }),
-            "the probe is off, so no note may reach the desk: {msg:?}"
+            "the live setting is off, so no note may reach the desk: {msg:?}"
         );
         if matches!(&msg, ServerMsg::Ack { id: 8, .. }) {
             break;
@@ -467,23 +524,39 @@ fn probe_unset_never_emits_a_note_for_the_same_eligible_edit() {
     let log = fs::read_to_string(log_path(&layout.home)).unwrap_or_default();
     assert!(
         !log.contains("syntax-note:"),
-        "the probe is off, so nothing may log a syntax note: {log:?}"
+        "the live setting is off, so nothing may log a syntax note: {log:?}"
     );
 }
 
-/// Replays one edit turn whose store version sits in the capture window; returns
-/// `(post_ms, target_path)`.
-fn seed_probe_edit(layout: &Layout) -> (u64, String) {
+/// Replays one edit turn whose store version sits in the capture window, with a known before
+/// object so the worker can diff it. Returns `(post_ms, target_path)`.
+fn seed_note_edit(layout: &Layout) -> (u64, String) {
     let root = root_text(layout);
     let file = format!("{root}/src/a.ts");
     let t0 = now_ms();
     let post_ms = t0 + 2;
-    seed_version(layout, "src/a.ts", post_ms, &"a".repeat(64), "one\ntwo\n");
+    let before = "b".repeat(64);
+    seed_version(
+        layout,
+        "src/a.ts",
+        t0.saturating_sub(1_000),
+        &before,
+        "type Hooks = {\n};\n",
+        json!({"created": true}),
+    );
+    seed_version(
+        layout,
+        "src/a.ts",
+        post_ms,
+        &"a".repeat(64),
+        "type Hooks = {\n    matcher?: unknown;\n};\n",
+        json!({"prev": before}),
+    );
     let shared = |name: &str, recv_ms: u64, extra: Value| {
         let mut event = json!({
             "hook_event_name": name,
-            "session_id": "probe-e2e",
-            "turn_id": "probe-turn",
+            "session_id": "note-e2e",
+            "turn_id": "note-turn",
             "cwd": root,
         });
         if let Value::Object(fields) = extra {
@@ -507,8 +580,8 @@ fn seed_probe_edit(layout: &Layout) -> (u64, String) {
     (post_ms, file)
 }
 
-/// Closes the probe test's turn after its live window has been exercised.
-fn seed_probe_stop(layout: &Layout, recv_ms: u64) {
+/// Closes the note test's turn after its live window has been exercised.
+fn seed_note_stop(layout: &Layout, recv_ms: u64) {
     let root = root_text(layout);
     let at = now_ms().max(recv_ms);
     write_spool_event(
@@ -517,8 +590,8 @@ fn seed_probe_stop(layout: &Layout, recv_ms: u64) {
         3,
         json!({
             "hook_event_name": "Stop",
-            "session_id": "probe-e2e",
-            "turn_id": "probe-turn",
+            "session_id": "note-e2e",
+            "turn_id": "note-turn",
             "cwd": root,
         }),
     );
@@ -565,7 +638,7 @@ fn git_layout() -> Layout {
 }
 
 /// Appends one version and its object to the repo's Listening store.
-fn seed_version(layout: &Layout, file_rel: &str, ts: u64, sha: &str, text: &str) {
+fn seed_version(layout: &Layout, file_rel: &str, ts: u64, sha: &str, text: &str, refs: Value) {
     let store = listening_store_dir(&layout.home, &repo_id(&root_text(layout), cfg!(windows)));
     fs::create_dir_all(store.join("objects")).expect("create store objects");
     fs::write(store.join("objects").join(sha), text).expect("write object");
@@ -574,15 +647,16 @@ fn seed_version(layout: &Layout, file_rel: &str, ts: u64, sha: &str, text: &str)
         .append(true)
         .open(store.join("events.jsonl"))
         .expect("open store events");
+    let mut version = json!({"fileRel": file_rel, "version": sha});
+    if let Value::Object(fields) = refs {
+        for (key, value) in fields {
+            version[key] = value;
+        }
+    }
     writeln!(
         events,
         "{}",
-        json!({
-            "v": 1,
-            "node": "file_version",
-            "ts": ts,
-            "refs": {"fileRel": file_rel, "version": sha, "created": true},
-        })
+        json!({"v": 1, "node": "file_version", "ts": ts, "refs": version})
     )
     .expect("append store event");
 }
@@ -605,8 +679,8 @@ fn write_spool_event(home: &Path, recv_ms: u64, seq: u64, event: Value) {
     .expect("write spool event");
 }
 
-/// The published card for the probe test's turn, polled until it appears.
-fn probe_card(client: &mut transport::Client, reject_notes: bool) -> rocky_proto::cards::Card {
+/// The published card for the note test's turn, polled until it appears.
+fn note_card(client: &mut transport::Client, reject_notes: bool) -> rocky_proto::cards::Card {
     let start = Instant::now();
     loop {
         client.send(&ClientMsg::Cards {
@@ -623,13 +697,11 @@ fn probe_card(client: &mut transport::Client, reject_notes: bool) -> rocky_proto
             read_until(client, "a cards reply", want)
         };
         if let ServerMsg::Cards { items, .. } = msg
-            && let Some(card) = items
-                .into_iter()
-                .find(|card| card.session_id == "probe-e2e")
+            && let Some(card) = items.into_iter().find(|card| card.session_id == "note-e2e")
         {
             return card;
         }
-        assert!(start.elapsed() < GUARD, "the probe card never appeared");
+        assert!(start.elapsed() < GUARD, "the note card never appeared");
         std::thread::sleep(Duration::from_millis(25));
     }
 }

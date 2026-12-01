@@ -151,6 +151,11 @@ impl DeskView {
                     cx.notify();
                 }
             }
+            CardAction::ToggleSyntaxConcept { note_id, concept } => {
+                if self.syntax_notes.toggle_concept(&note_id, concept) {
+                    cx.notify();
+                }
+            }
             CardAction::CloseSyntaxNote(note_id) => self.close_syntax_note(&note_id, window, cx),
             CardAction::ToggleOriginal(quote_key) => {
                 if let Some(detail) = self.card_detail.as_mut() {

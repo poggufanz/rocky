@@ -4,6 +4,8 @@ Notable changes per release. Dates are the release date.
 
 ## Unreleased
 
+- Rocky Desk shows one live syntax note on the running activity row while an agent edits: the added line with its file and line number, and one row per concept the installed pack explains, with the best practice revealed on click. Close hides the note and keeps automatic notes quiet for the rest of that turn. Notes appear only while the Desk window is visible, never take focus, stop after 2 per turn, wait at least 60 s between automatic notes, and stop after 8 in a rolling hour; a concept is sent at most once per UTC day. A new **Syntax notes while agents edit** switch in Desk Settings turns them off.
+
 - `rocky pack add <id>`, `rocky pack list`, and `rocky pack remove <id>` install and manage the bundled syntax dictionary packs for Rust and TypeScript under `ROCKY_HOME/packs`. Pinned versions verify both JSON files against `packs/packs.lock.json` before an installed version changes, stage the replacement beside the active version, and write the schema-1 `installed.json` marker through a temp file and rename; `rockyd` repeats the pin check at load. `--from <dir>` installs a local `manifest.json` and `concepts.json` as an unpinned `dev` pack and keeps the source manifest. Installs read only the copy inside the npm package and reach no network.
 - `rocky wrap [--harness <name>] -- <cmd> [args...]` launches any CLI agent with its terminal streams and exit status preserved. It gives the child a Rocky session ID for `rocky run` attribution and sends best-effort session start and stop events when the Desk hook binary is available. Tool activity and rationale require a supported capture integration or explicit reporting.
 - Managed JSON hooks broaden Desk capture to Gemini CLI, Cursor, Copilot CLI, and Antigravity. Copilot CLI and VS Code Local share repository-hook handling. Gemini CLI 0.49.0 has a live hook fixture captured with offline model replay. The other new JSON hook adapters rely on fixture-based tests and available read-only probes.
@@ -12,6 +14,8 @@ Notable changes per release. Dates are the release date.
 - Rocky Desk captures Codex activity through managed `hooks.json` hooks. After setup, open `/hooks` in Codex to review and trust them.
 
 Desk change card detail adds an **Earlier attempts** section: after the card opens, the daemon runs `rocky attempts --card <id> --json` in the background (2 s limit) and shows up to five rows with date, outcome, and observed files, ending with `Rocky records order, not cause.` The detail never waits for it; a slow or failed lookup leaves the section hidden. Results are cached per card revision. The new message bumps the desk pipe protocol to 6 (older desks see a version mismatch, so the desk and daemon must be updated together).
+
+The desk pipe protocol is now 7. A desk and a daemon from different versions refuse each other, so update them together.
 
 - `rocky stats --attempts [--json]` adds a read-only report on the prior-attempts note study, with outcome numbers hidden until the study stops.
 

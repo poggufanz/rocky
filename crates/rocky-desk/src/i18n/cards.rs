@@ -48,7 +48,9 @@ pub enum CardMsg {
         pack: String,
     },
     /// Heading of the live note panel on a running activity row.
-    SyntaxNoteLive,
+    SyntaxNoteLive {
+        pack: String,
+    },
     DiffPage {
         page: u32,
         total: u32,
@@ -177,7 +179,9 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::SyntaxNotePack {
             pack: "rust@1.0.0".into(),
         },
-        CardMsg::SyntaxNoteLive,
+        CardMsg::SyntaxNoteLive {
+            pack: "rust@1.0.0".into(),
+        },
         CardMsg::DiffPage { page: 1, total: 3 },
         CardMsg::CardNotFound,
         CardMsg::CodeFold { n: 12 },
@@ -309,7 +313,9 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::SyntaxNotePack { pack } => {
             format!("Syntax note · local · pack {pack}")
         }
-        CardMsg::SyntaxNoteLive => "Syntax note · local · probe".to_string(),
+        CardMsg::SyntaxNoteLive { pack } => {
+            format!("Syntax note · local · pack {pack}")
+        }
         CardMsg::DiffPage { page, total } => format!("Page {page} of {total}"),
         CardMsg::CardNotFound => "This card no longer exists".to_string(),
         CardMsg::CodeFold { n } => format!("\u{2026} {n} lines"),
@@ -441,7 +447,9 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::SyntaxNotePack { pack } => {
             format!("Catatan sintaks · lokal · paket {pack}")
         }
-        CardMsg::SyntaxNoteLive => "Catatan sintaks · lokal · probe".to_string(),
+        CardMsg::SyntaxNoteLive { pack } => {
+            format!("Catatan syntax · lokal · pack {pack}")
+        }
         CardMsg::DiffPage { page, total } => format!("Halaman {page}/{total}"),
         CardMsg::CardNotFound => "Kartu ini sudah tidak ada".to_string(),
         CardMsg::CodeFold { n } => format!("\u{2026} {n} baris"),

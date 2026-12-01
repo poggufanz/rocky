@@ -515,4 +515,15 @@ mod tests {
         assert_eq!(cursor.position() as usize, hello.len());
         check_hello_line(&text).unwrap();
     }
+
+    #[test]
+    fn protocol_six_daemon_hello_is_a_version_mismatch() {
+        // A daemon from before the note-shape change answers with v6: the desk
+        // must report the update mismatch, not treat the reply as bad data.
+        let old = r#"{"v":6,"type":"hello","daemon_version":"0.1.0","pid":1}"#;
+        assert!(matches!(
+            check_hello_line(old),
+            Err(ConnectError::VersionMismatch)
+        ));
+    }
 }

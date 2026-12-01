@@ -1972,7 +1972,9 @@ mod tests {
             file_rel: "src/a.ts".to_string(),
             edit_ms: 1_100,
             emitted_ms: 1_200,
-            text: "src/a.ts: 2 lines after edit".to_string(),
+            line_no: 2,
+            line: "two".to_string(),
+            notes: Vec::new(),
         };
         let first = note(&harness_card_id("s", "", "turn-1"));
         assert!(engine.note_is_current(&first));

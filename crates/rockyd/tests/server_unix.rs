@@ -215,6 +215,7 @@ fn syntax_note_ack_reaches_control_without_a_reply() {
         event: NoteEvent::Rendered,
         at_ms: 1_700_000_000_900,
         live: true,
+        concepts: None,
     };
     client.send(&encode(&ack));
     let Control::SyntaxNoteAck { ack: relayed } = next_control(&control_rx) else {

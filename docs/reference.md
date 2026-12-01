@@ -529,6 +529,8 @@ Installed packs live under `ROCKY_HOME/packs/<id>/<version>/` (the default is `~
 
 No pack installed for a file's language means no syntax notes for that language. Rocky never downloads a pack automatically.
 
+While an agent edits, Desk can show one live note on the running activity row: the added line with its file and line number, and one row for each concept the installed pack explains. Click a row to read that concept's best practice; Close hides the note and keeps automatic notes quiet for the rest of that turn. Notes appear only while the Desk window is visible and never take focus. Desk shows at most two notes per turn, at least 60 seconds apart, and at most eight in a rolling hour; a concept the desk already drew is not sent again until the next UTC day. **Syntax notes while agents edit** in Desk Settings turns the live notes off. Concepts the desk cannot explain from its installed dictionary are omitted, and a note with none is not shown or acknowledged.
+
 ## Project structure
 
 ```
