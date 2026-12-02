@@ -74,6 +74,7 @@ pub fn tooltip_view(
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
+    let theme = theme.inverse();
     cx.new(|_| CardTooltip { theme, lines }).into()
 }
 

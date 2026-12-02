@@ -31,15 +31,19 @@ impl ThemeMode {
 pub struct StatusColors {
     pub bg: u32,
     pub fg: u32,
+    pub dot: u32,
 }
 
 pub struct ThemePalette {
+    pub bg_shell: u32,
     pub bg_canvas: u32,
     pub bg_sidebar: u32,
     pub bg_surface: u32,
     pub bg_surface_hover: u32,
     pub bg_selected: u32,
     pub bg_elevated: u32,
+    /// Translucent RGBA surface (`gpui::rgba`). Use only behind short text.
+    pub bg_frost: u32,
     pub border_subtle: u32,
     pub border_strong: u32,
     /// Non-text border for outlined controls and inputs (WCAG 1.4.11 >= 3:1).
@@ -51,6 +55,10 @@ pub struct ThemePalette {
     /// Disabled controls and decorative marks. Use secondary for readable small text.
     pub text_muted: u32,
     pub accent: u32,
+    /// Non-text brand mark color (active rail bar, dither, shared-hotspot border, syntax-note book icon).
+    pub brand: u32,
+    pub cta_bg: u32,
+    pub cta_fg: u32,
     pub status_running: StatusColors,
     pub status_attention: StatusColors,
     pub status_done: StatusColors,
@@ -64,79 +72,139 @@ pub struct ThemePalette {
 impl ThemePalette {
     pub const fn dark() -> Self {
         Self {
-            bg_canvas: 0x0B0C0F,
-            bg_sidebar: 0x101216,
-            bg_surface: 0x151820,
-            bg_surface_hover: 0x1C202B,
-            bg_selected: 0x1F2433,
-            bg_elevated: 0x191D27,
-            border_subtle: 0x222632,
-            border_strong: 0x2E3444,
-            border_control: 0x626B7E,
-            border_danger: 0xC65B6B,
-            text_primary: 0xF3F4F6,
-            text_secondary: 0xA1A8B8,
-            text_muted: 0x6B7280,
-            accent: 0x93AEFF,
+            bg_shell: 0x090A0D,
+            bg_canvas: 0x0F1218,
+            bg_sidebar: 0x0D0F14,
+            bg_surface: 0x141821,
+            bg_surface_hover: 0x1A1F2A,
+            bg_selected: 0x212836,
+            bg_elevated: 0x11141C,
+            bg_frost: 0x11141CE6,
+            border_subtle: 0x22252A,
+            border_strong: 0x2C3341,
+            border_control: 0x606F85,
+            border_danger: 0xF55A75,
+            text_primary: 0xF4F7FB,
+            text_secondary: 0x8E9EB2,
+            text_muted: 0x647489,
+            accent: 0xF4F7FB,
+            brand: 0xC55524,
+            cta_bg: 0xB84B1D,
+            cta_fg: 0xFFFFFF,
             status_running: StatusColors {
-                bg: 0x222C4A,
-                fg: 0xA5BBFF,
+                bg: 0x1A1F2A,
+                fg: 0xFDBA8C,
+                dot: 0xF08A42,
             },
             status_attention: StatusColors {
-                bg: 0x38291D,
-                fg: 0xF7BC7D,
+                bg: 0x1A1F2A,
+                fg: 0xF5D06B,
+                dot: 0xF5D06B,
             },
             status_done: StatusColors {
-                bg: 0x193429,
-                fg: 0x82E0AF,
+                bg: 0x1A1F2A,
+                fg: 0x6EE7A8,
+                dot: 0x2DD475,
             },
             status_failed: StatusColors {
-                bg: 0x3C232B,
-                fg: 0xFF9DA6,
+                bg: 0x1A1F2A,
+                fg: 0xFDA4B4,
+                dot: 0xF55A75,
             },
-            diff_add_bg: 0x142D22,
-            diff_add_fg: 0x94E2B4,
-            diff_del_bg: 0x331E25,
-            diff_del_fg: 0xFFA8AC,
+            diff_add_bg: 0x172F2B,
+            diff_add_fg: 0x6EE7A8,
+            diff_del_bg: 0x31212C,
+            diff_del_fg: 0xFDA4B4,
         }
     }
 
     pub const fn light() -> Self {
         Self {
-            bg_canvas: 0xF5F6F8,
-            bg_sidebar: 0xEDEFF3,
-            bg_surface: 0xFCFDFE,
-            bg_surface_hover: 0xF2F4F8,
-            bg_selected: 0xE6EDFC,
-            bg_elevated: 0xFFFFFF,
-            border_subtle: 0xE0E4EC,
-            border_strong: 0xCCD2DE,
-            border_control: 0x7A8396,
-            border_danger: 0xC94656,
-            text_primary: 0x202532,
-            text_secondary: 0x515A6C,
-            text_muted: 0x747D8E,
-            accent: 0x224FC0,
+            bg_shell: 0xF4F7FB,
+            bg_canvas: 0xFFFFFF,
+            bg_sidebar: 0xFFFFFF,
+            bg_surface: 0xF8FAFD,
+            bg_surface_hover: 0xF1F5FA,
+            bg_selected: 0xEEF3F9,
+            bg_elevated: 0xF8FAFD,
+            bg_frost: 0xF8FAFDD6,
+            border_subtle: 0xE2EBF4,
+            border_strong: 0xCBD5E1,
+            border_control: 0x76869A,
+            border_danger: 0xC01537,
+            text_primary: 0x0A2540,
+            text_secondary: 0x52657A,
+            text_muted: 0x7F8B9B,
+            accent: 0x0A2540,
+            brand: 0xC55524,
+            cta_bg: 0x0A2540,
+            cta_fg: 0xFFFFFF,
             status_running: StatusColors {
-                bg: 0xE5EDFF,
-                fg: 0x2246A2,
+                bg: 0xF1F5FA,
+                fg: 0xA64B0C,
+                dot: 0xD96A1C,
             },
             status_attention: StatusColors {
-                bg: 0xFCECD9,
-                fg: 0x8E3B12,
+                bg: 0xF1F5FA,
+                fg: 0x8A6100,
+                dot: 0x8A6100,
             },
             status_done: StatusColors {
-                bg: 0xE4F3EA,
-                fg: 0x166534,
+                bg: 0xF1F5FA,
+                fg: 0x0E7A35,
+                dot: 0x15BE53,
             },
             status_failed: StatusColors {
-                bg: 0xFCE8EC,
-                fg: 0xA52335,
+                bg: 0xF1F5FA,
+                fg: 0xC01537,
+                dot: 0xDF1B41,
             },
-            diff_add_bg: 0xE8F6EC,
-            diff_add_fg: 0x166534,
-            diff_del_bg: 0xFDECEC,
-            diff_del_fg: 0xB42318,
+            diff_add_bg: 0xE8F8EE,
+            diff_add_fg: 0x0E7A35,
+            diff_del_bg: 0xFCEAEE,
+            diff_del_fg: 0xC01537,
+        }
+    }
+
+    fn is_dark(&self) -> bool {
+        self.bg_canvas == ThemeMode::Dark.palette().bg_canvas
+    }
+
+    pub fn inverse(&self) -> &'static ThemePalette {
+        if self.is_dark() {
+            ThemeMode::Light.palette()
+        } else {
+            ThemeMode::Dark.palette()
+        }
+    }
+
+    pub fn float_shadow(&self) -> gpui::BoxShadow {
+        if self.is_dark() {
+            gpui::BoxShadow {
+                color: gpui::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.28,
+                }
+                .into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(2.0)),
+                blur_radius: gpui::px(10.0),
+                spread_radius: gpui::px(0.0),
+            }
+        } else {
+            gpui::BoxShadow {
+                color: gpui::Rgba {
+                    r: 50.0 / 255.0,
+                    g: 50.0 / 255.0,
+                    b: 93.0 / 255.0,
+                    a: 0.05,
+                }
+                .into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(2.0)),
+                blur_radius: gpui::px(6.0),
+                spread_radius: gpui::px(0.0),
+            }
         }
     }
 
@@ -149,6 +217,7 @@ impl ThemePalette {
             Status::Idle | Status::Ended => StatusColors {
                 bg: self.bg_surface_hover,
                 fg: self.text_secondary,
+                dot: self.text_secondary,
             },
         }
     }
@@ -204,6 +273,7 @@ mod tests {
             let neutral = StatusColors {
                 bg: theme.bg_surface_hover,
                 fg: theme.text_secondary,
+                dot: theme.text_secondary,
             };
             for (status, expected) in [
                 (Status::Idle, neutral),
@@ -215,8 +285,8 @@ mod tests {
             ] {
                 let actual = theme.status_colors(status);
                 assert_eq!(
-                    (actual.bg, actual.fg),
-                    (expected.bg, expected.fg),
+                    (actual.bg, actual.fg, actual.dot),
+                    (expected.bg, expected.fg, expected.dot),
                     "{mode:?} {status:?}"
                 );
             }
@@ -244,6 +314,7 @@ mod tests {
     fn content_text_has_aa_contrast_in_both_palettes() {
         for theme in [ThemePalette::dark(), ThemePalette::light()] {
             for bg in [
+                theme.bg_shell,
                 theme.bg_canvas,
                 theme.bg_sidebar,
                 theme.bg_surface,
@@ -294,14 +365,35 @@ mod tests {
     }
 
     #[test]
-    fn canvas_sidebar_and_surface_have_distinct_nonzero_colors() {
-        for theme in [ThemePalette::dark(), ThemePalette::light()] {
-            assert_ne!(theme.bg_canvas, 0);
-            assert_ne!(theme.bg_sidebar, 0);
-            assert_ne!(theme.bg_surface, 0);
-            assert_ne!(theme.bg_canvas, theme.bg_sidebar);
-            assert_ne!(theme.bg_canvas, theme.bg_surface);
-            assert_ne!(theme.bg_sidebar, theme.bg_surface);
+    fn inverse_swaps_the_palettes() {
+        assert!(std::ptr::eq(
+            ThemeMode::Dark.palette().inverse(),
+            ThemeMode::Light.palette()
+        ));
+        assert!(std::ptr::eq(
+            ThemeMode::Light.palette().inverse(),
+            ThemeMode::Dark.palette()
+        ));
+    }
+
+    #[test]
+    fn cta_label_and_brand_mark_meet_contrast() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = mode.palette();
+            assert_contrast(t.cta_fg, t.cta_bg, 4.5);
+            for bg in [t.bg_shell, t.bg_canvas, t.bg_surface] {
+                assert_contrast(t.brand, bg, 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn shell_canvas_and_surface_are_distinct_layers() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = mode.palette();
+            assert_ne!(t.bg_shell, t.bg_canvas);
+            assert_ne!(t.bg_canvas, t.bg_surface);
+            assert_ne!(t.bg_shell, t.bg_sidebar);
         }
     }
 

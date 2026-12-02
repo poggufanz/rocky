@@ -73,7 +73,7 @@ fn outcome_text(lang: UiLang, outcome: &StepOutcome, now_ms: u64) -> String {
 }
 
 fn outcome_chip(theme: &ThemePalette, lang: UiLang, outcome: &StepOutcome, now_ms: u64) -> Div {
-    let StatusColors { bg, fg } = match outcome {
+    let StatusColors { bg, fg, .. } = match outcome {
         StepOutcome::Failed { .. } => theme.status_failed,
         StepOutcome::Running { .. } => theme.status_running,
         StepOutcome::Waiting { .. } => theme.status_attention,

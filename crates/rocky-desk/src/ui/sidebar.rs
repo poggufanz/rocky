@@ -13,7 +13,7 @@ use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::notices::setup_status_chip;
-use crate::ui::theme::{ThemeMode, ThemePalette};
+use crate::ui::theme::{StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::{Tab, brand, theme_toggle};
 use crate::ui::tooltip::tooltip_view;
 use crate::workspace_model::project_harness_preview;
@@ -195,13 +195,21 @@ pub(crate) fn filter_label(lang: UiLang, filter: StatusFilter) -> &'static str {
     }
 }
 
-pub(crate) fn group_color(theme: &ThemePalette, filter: StatusFilter) -> u32 {
+pub(crate) fn group_colors(theme: &ThemePalette, filter: StatusFilter) -> StatusColors {
     match filter {
-        StatusFilter::All => theme.text_secondary,
-        StatusFilter::Running => theme.status_running.fg,
-        StatusFilter::NeedsYou => theme.status_attention.fg,
-        StatusFilter::Done => theme.status_done.fg,
+        StatusFilter::All => StatusColors {
+            bg: theme.bg_surface_hover,
+            fg: theme.text_secondary,
+            dot: theme.text_secondary,
+        },
+        StatusFilter::Running => theme.status_running,
+        StatusFilter::NeedsYou => theme.status_attention,
+        StatusFilter::Done => theme.status_done,
     }
+}
+
+pub(crate) fn group_color(theme: &ThemePalette, filter: StatusFilter) -> u32 {
+    group_colors(theme, filter).fg
 }
 
 pub(crate) fn status_filters<T: 'static>(

@@ -152,7 +152,7 @@ pub fn session_badge_with_theme(
         .justify_center()
         .child(harness_icon_with_theme(theme, kind, size))
         .child(
-            dot_el(theme.status_colors(status).fg)
+            dot_el(theme.status_colors(status).dot)
                 .absolute()
                 .bottom_0()
                 .right_0()

@@ -20,7 +20,7 @@ use crate::syntax_note_model::SyntaxNoteModel;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{
-    OnWorkspaceAction, count_badge, filter_label, group_color, status_filters,
+    OnWorkspaceAction, count_badge, filter_label, group_colors, status_filters,
 };
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
@@ -118,7 +118,7 @@ pub(crate) fn cards_section<T: 'static>(
 
     let mut navigation = ActivityNavigation::default();
     for (group, rows) in data.groups.visible(data.filter) {
-        let color = group_color(theme, group);
+        let colors = group_colors(theme, group);
         let first_row = navigation.rows.len();
         let row_bounds = Rc::clone(&navigation.bounds);
         let mut group_rows = div()
@@ -144,14 +144,14 @@ pub(crate) fn cards_section<T: 'static>(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(dot_el(color))
+                    .child(dot_el(colors.dot))
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(filter_label(lang, group)),
                     )
-                    .child(count_badge(theme, color, rows.len())),
+                    .child(count_badge(theme, colors.fg, rows.len())),
             );
         for row in rows {
             let row_id = format!("{:?}", row.id);

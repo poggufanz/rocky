@@ -141,7 +141,7 @@ pub fn needs_you_bar<T: 'static>(
         .bg(rgb(theme.bg_surface))
         .border_1()
         .border_color(rgb(theme.status_attention.fg))
-        .child(dot_el(theme.status_attention.fg))
+        .child(dot_el(theme.status_attention.dot))
         .child(harness_icon_with_theme(theme, &kind, px(BAR_ICON)))
         .child(text)
         .child(open)
