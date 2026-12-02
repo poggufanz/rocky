@@ -1,0 +1,1437 @@
+//! Relation engine tests.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use rocky_proto::syntax::{ItemKind, RelatedItem, RelationOutcome, SyntaxRelation};
+
+use crate::relation::SourceReader;
+
+use crate::relation::index::build_index;
+use crate::relation::parse::{
+    ParseOutcome, parse_rust, relation_parse_count, reset_relation_parses,
+};
+use crate::relation::rust::{collect_occurrences, partial_for_occurrences, rust_relations};
+
+struct MapReader {
+    files: HashMap<String, String>,
+    reads: u32,
+    exhausted: bool,
+}
+
+impl MapReader {
+    fn empty() -> Self {
+        Self {
+            files: HashMap::new(),
+            reads: 0,
+            exhausted: false,
+        }
+    }
+
+    fn with_reads(reads: u32) -> Self {
+        Self {
+            files: HashMap::new(),
+            reads,
+            exhausted: false,
+        }
+    }
+
+    fn with_exhausted() -> Self {
+        Self {
+            files: HashMap::new(),
+            reads: 0,
+            exhausted: true,
+        }
+    }
+}
+
+impl SourceReader for MapReader {
+    fn read(&mut self, rel: &str) -> Option<String> {
+        if self.exhausted {
+            return None;
+        }
+        self.reads += 1;
+        self.files.get(rel).cloned()
+    }
+
+    fn files_read(&self) -> u32 {
+        self.reads
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+fn offset(source: &str, needle: &str) -> usize {
+    source
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle:?}"))
+}
+
+fn target(source: &str, needle: &str) -> Range<usize> {
+    let start = offset(source, needle);
+    start..start + needle.len()
+}
+
+fn resolved(rel: &SyntaxRelation) -> (&RelatedItem, Option<&str>, Option<&RelatedItem>, bool) {
+    match &rel.outcome {
+        RelationOutcome::Resolved {
+            target,
+            item_name,
+            item,
+            possible,
+        } => (target, item_name.as_deref(), item.as_ref(), *possible),
+        other => panic!("expected resolved, got {other:?}"),
+    }
+}
+
+#[test]
+fn same_file_type_and_associated_fn_with_doc() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    /// Builds the dark palette. Used by tests.\n    fn dark() -> Self {\n        Self\n    }\n}\nfn main() {\n    let p = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let p = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette::dark");
+    assert_eq!(rels[0].span, [8, 21]);
+
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(target.owner, None);
+    assert_eq!(target.file_rel, "src/theme.rs");
+    assert_eq!(target.line, 1);
+    assert_eq!(target.doc, None);
+    assert!(!target.working_tree);
+    assert_eq!(target.content_sha256.as_deref().map(str::len), Some(64));
+
+    assert_eq!(item_name, Some("dark"));
+    let item = item.expect("associated function");
+    assert_eq!(item.name, "dark");
+    assert_eq!(item.kind, ItemKind::Function);
+    assert_eq!(item.owner.as_deref(), Some("impl Palette"));
+    assert_eq!(item.file_rel, "src/theme.rs");
+    assert_eq!(item.line, 4);
+    assert_eq!(item.doc.as_deref(), Some("Builds the dark palette."));
+    assert!(!item.working_tree);
+    assert_eq!(item.content_sha256, target.content_sha256);
+    assert!(!possible);
+}
+
+#[test]
+fn self_path_uses_enclosing_impl_type() {
+    const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() -> Self {\n        Self { id: 1 }\n    }\n    fn dup() -> Self {\n        Self::new()\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::new()");
+    let rels = rust_relations(
+        "src/card.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::new")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Self::new");
+    assert_eq!(rels[0].span, [0, 9]);
+
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Card");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(target.line, 1);
+    assert_eq!(item_name, Some("new"));
+    let item = item.expect("associated function");
+    assert_eq!(item.name, "new");
+    assert_eq!(item.owner.as_deref(), Some("impl Card"));
+    assert_eq!(item.line, 3);
+    assert!(!possible);
+}
+
+#[test]
+fn enum_variant_in_same_file() {
+    const SOURCE: &str = "enum Status {\n    /// Finished.\n    Done,\n    Pending,\n}\nfn run() {\n    let s = Status::Done;\n}\n";
+    let line_start = offset(SOURCE, "let s = Status::Done;");
+    let rels = rust_relations(
+        "src/status.rs",
+        SOURCE,
+        &[target(SOURCE, "Status::Done")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Status::Done");
+
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Status");
+    assert_eq!(target.kind, ItemKind::Enum);
+    assert_eq!(target.line, 1);
+    assert_eq!(item_name, Some("Done"));
+    let item = item.expect("enum variant");
+    assert_eq!(item.name, "Done");
+    assert_eq!(item.kind, ItemKind::Variant);
+    assert_eq!(item.owner, None);
+    assert_eq!(item.line, 3);
+    assert_eq!(item.doc.as_deref(), Some("Finished."));
+    assert!(!possible);
+}
+
+#[test]
+fn missing_doc_comment_is_none() {
+    const SOURCE: &str = "/// Orphan doc.\n\nstruct Bare;\nimpl Bare {\n    fn make() -> Self {\n        Self\n    }\n}\nfn main() {\n    let _ = Bare::make();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Bare::make();");
+    let rels = rust_relations(
+        "src/bare.rs",
+        SOURCE,
+        &[target(SOURCE, "Bare::make")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+
+    let (target, _, item, _) = resolved(&rels[0]);
+    assert_eq!(target.line, 3);
+    assert_eq!(target.doc, None);
+    let item = item.expect("associated function");
+    assert_eq!(item.line, 5);
+    assert_eq!(item.doc, None);
+}
+
+#[test]
+fn doc_comment_above_attribute_is_kept() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    /// Builds the dark palette. Used by tests.\n    #[inline]\n    fn dark() -> Self {\n        Self\n    }\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (_, _, item, _) = resolved(&rels[0]);
+    let item = item.expect("associated function");
+    assert_eq!(item.doc.as_deref(), Some("Builds the dark palette."));
+}
+
+#[test]
+fn std_prelude_and_std_paths_are_external() {
+    const SOURCE: &str = "fn main() {\n    let (a, b, c) = (Vec::new(), String::from(\"x\"), std::mem::take(&mut v));\n}\n";
+    let line_start = offset(SOURCE, "let (a, b, c)");
+    let targets = [
+        target(SOURCE, "Vec::new"),
+        target(SOURCE, "String::from"),
+        target(SOURCE, "std::mem::take"),
+    ];
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &targets,
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 3);
+    for (rel, path) in rels
+        .iter()
+        .zip(["Vec::new", "String::from", "std::mem::take"])
+    {
+        assert_eq!(rel.path, path);
+        assert_eq!(
+            rel.outcome,
+            RelationOutcome::External {
+                crate_name: "std".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn unknown_path_not_found_counts_files() {
+    const SOURCE: &str = "fn main() {\n    Nope::x();\n}\n";
+    let line_start = offset(SOURCE, "Nope::x();");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "Nope::x")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Nope::x");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn past_deadline_yields_partial() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() -> Self {\n        Self\n    }\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        deadline,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette::dark");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 0 }
+    );
+}
+
+#[test]
+fn at_most_three_relations_in_source_order() {
+    const SOURCE: &str = "struct A;\nstruct B;\nstruct C;\nstruct D;\nimpl A { fn a() {} }\nimpl B { fn b() {} }\nimpl C { fn c() {} }\nimpl D { fn d() {} }\nfn main() {\n    A::a(); B::b(); C::c(); D::d();\n}\n";
+    let line_start = offset(SOURCE, "A::a(); B::b(); C::c(); D::d();");
+    let targets = vec![
+        target(SOURCE, "D::d"),
+        target(SOURCE, "B::b"),
+        target(SOURCE, "A::a"),
+        target(SOURCE, "C::c"),
+    ];
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &targets,
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    let paths: Vec<&str> = rels.iter().map(|rel| rel.path.as_str()).collect();
+    assert_eq!(paths, ["A::a", "B::b", "C::c"]);
+    assert!(
+        rels.windows(2)
+            .all(|pair| pair[0].span[0] < pair[1].span[0])
+    );
+    for (rel, item_name) in rels.iter().zip(["a", "b", "c"]) {
+        let (target, name, item, _) = resolved(rel);
+        assert_eq!(target.name, item_name.to_uppercase());
+        assert_eq!(name, Some(item_name));
+        let item = item.expect("associated function");
+        let expected_owner = format!("impl {}", item_name.to_uppercase());
+        assert_eq!(item.owner.as_deref(), Some(expected_owner.as_str()));
+    }
+}
+
+#[test]
+fn missing_associated_item_keeps_target() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() -> Self {\n        Self\n    }\n}\nfn main() {\n    let _ = Palette::missing();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::missing();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::missing")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(item_name, Some("missing"));
+    assert_eq!(item, None);
+    assert!(!possible);
+}
+
+#[test]
+fn ambiguous_associated_items_are_candidates() {
+    const SOURCE: &str = "struct Once;\ntrait A { fn go(&self); }\ntrait B { fn go(&self); }\nimpl A for Once { fn go(&self) {} }\nimpl B for Once { fn go(&self) {} }\nfn main() {\n    Once::go();\n}\n";
+    let line_start = offset(SOURCE, "Once::go();");
+    let rels = rust_relations(
+        "src/once.rs",
+        SOURCE,
+        &[target(SOURCE, "Once::go")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let items = match &rels[0].outcome {
+        RelationOutcome::Candidates { items } => items,
+        other => panic!("expected candidates, got {other:?}"),
+    };
+    let owners: Vec<Option<&str>> = items.iter().map(|item| item.owner.as_deref()).collect();
+    assert_eq!(owners, [Some("impl A for Once"), Some("impl B for Once")]);
+    assert!(items.iter().all(|item| item.kind == ItemKind::Function));
+    assert!(items.windows(2).all(|pair| pair[0].line < pair[1].line));
+}
+
+#[test]
+fn use_alias_resolves_same_file_type() {
+    const SOURCE: &str = "struct Palette;\nuse Palette as P;\nfn main() {\n    let _ = P;\n}\n";
+    let line_start = offset(SOURCE, "use Palette as P;");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette as P")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette");
+    assert_eq!(rels[0].span, [4, 11]);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(item_name, None);
+    assert_eq!(item, None);
+}
+
+#[test]
+fn use_group_paths_stay_inside_the_note_span() {
+    const SOURCE: &str = "struct Alpha;\nstruct Beta;\nuse {Alpha, Beta};\nfn main() {}\n";
+    let line_start = offset(SOURCE, "use {Alpha, Beta};");
+    let note = target(SOURCE, "{Alpha, Beta}");
+    let rels = rust_relations(
+        "src/lib.rs",
+        SOURCE,
+        std::slice::from_ref(&note),
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 2);
+    let paths: Vec<&str> = rels.iter().map(|rel| rel.path.as_str()).collect();
+    assert_eq!(paths, ["Alpha", "Beta"]);
+    assert!(
+        rels.windows(2)
+            .all(|pair| pair[0].span[0] < pair[1].span[0])
+    );
+    let note_start = note.start - line_start;
+    let note_end = note.end - line_start;
+    assert!(
+        rels.iter()
+            .all(|rel| { rel.span[0] as usize >= note_start && rel.span[1] as usize <= note_end })
+    );
+    for rel in &rels {
+        let (target, _, _, _) = resolved(rel);
+        assert_eq!(target.kind, ItemKind::Struct);
+    }
+}
+
+#[test]
+fn same_file_module_path_resolves() {
+    const SOURCE: &str = "mod inner {\n    pub fn helper() {}\n}\nuse inner::helper;\nfn main() {\n    helper();\n}\n";
+    let line_start = offset(SOURCE, "use inner::helper;");
+    let rels = rust_relations(
+        "src/lib.rs",
+        SOURCE,
+        &[target(SOURCE, "inner::helper")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "inner::helper");
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "helper");
+    assert_eq!(target.kind, ItemKind::Function);
+    assert_eq!(target.line, 2);
+    assert_eq!(item_name, None);
+    assert_eq!(item, None);
+}
+
+#[test]
+fn path_outside_the_shown_line_is_skipped() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "fn main() {");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert!(rels.is_empty(), "{rels:?}");
+}
+
+#[test]
+fn enum_associated_fn_and_const_resolve() {
+    const SOURCE: &str = "enum Status {\n    Done,\n}\nimpl Status {\n    const CODE: u8 = 1;\n    fn parse() -> Self {\n        Self::Done\n    }\n}\nfn main() {\n    let _ = (Status::parse(), Status::CODE);\n}\n";
+    let line_start = offset(SOURCE, "let _ = (Status::parse");
+    let rels = rust_relations(
+        "src/status.rs",
+        SOURCE,
+        &[
+            target(SOURCE, "Status::parse"),
+            target(SOURCE, "Status::CODE"),
+        ],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 2);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Status");
+    assert_eq!(target.kind, ItemKind::Enum);
+    assert_eq!(item_name, Some("parse"));
+    let parse = item.expect("enum associated function");
+    assert_eq!(parse.kind, ItemKind::Function);
+    assert_eq!(parse.owner.as_deref(), Some("impl Status"));
+    assert_eq!(parse.line, 6);
+    assert!(!possible);
+
+    let (_, item_name, item, _) = resolved(&rels[1]);
+    assert_eq!(item_name, Some("CODE"));
+    let code = item.expect("enum associated const");
+    assert_eq!(code.kind, ItemKind::Const);
+    assert_eq!(code.owner.as_deref(), Some("impl Status"));
+    assert_eq!(code.line, 5);
+}
+
+#[test]
+fn self_in_enum_impl_resolves_variant_and_fn() {
+    const SOURCE: &str = "enum Status {\n    Done,\n}\nimpl Status {\n    fn done() -> Self {\n        Status::Done\n    }\n    fn parse() -> Self {\n        let _ = (Self::Done, Self::done());\n        Self\n    }\n}\n";
+    let line_start = offset(SOURCE, "let _ = (Self::Done, Self::done());");
+    let rels = rust_relations(
+        "src/status.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::Done"), target(SOURCE, "Self::done")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 2);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Status");
+    assert_eq!(target.kind, ItemKind::Enum);
+    assert_eq!(item_name, Some("Done"));
+    assert_eq!(item.expect("variant").kind, ItemKind::Variant);
+
+    let (target, item_name, item, _) = resolved(&rels[1]);
+    assert_eq!(target.name, "Status");
+    assert_eq!(item_name, Some("done"));
+    let done = item.expect("enum associated function");
+    assert_eq!(done.kind, ItemKind::Function);
+    assert_eq!(done.owner.as_deref(), Some("impl Status"));
+}
+
+#[test]
+fn turbofish_uses_parsed_type_and_keeps_written_path() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() -> Self {\n        Self\n    }\n}\nfn main() {\n    let _ = Palette::<u8>::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::<u8>::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::<u8>::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette::<u8>::dark");
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(item_name, Some("dark"));
+    let dark = item.expect("turbofish associated function");
+    assert_eq!(dark.kind, ItemKind::Function);
+    assert_eq!(dark.owner.as_deref(), Some("impl Palette"));
+    assert!(!possible);
+}
+
+#[test]
+fn qualified_type_path_is_not_same_file() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn fmt(&self) {}\n}\nfn main() {\n    let _ = <Palette as Display>::fmt;\n}\n";
+    let line_start = offset(SOURCE, "let _ = <Palette as Display>::fmt;");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "<Palette as Display>::fmt")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "<Palette as Display>::fmt");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn absolute_path_is_not_same_file() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = ::Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = ::Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "::Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "::Palette::dark");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn absolute_std_path_is_external() {
+    const SOURCE: &str = "fn main() {\n    let _ = ::std::mem::take(&mut v);\n}\n";
+    let line_start = offset(SOURCE, "let _ = ::std::mem::take");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "::std::mem::take")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "::std::mem::take");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::External {
+            crate_name: "std".into()
+        }
+    );
+}
+
+#[test]
+fn reference_impl_items_are_not_attributed_to_bare_type() {
+    const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn go(&self);\n}\nimpl Marker for &MyList {\n    fn go(&self) {}\n}\nfn main() {\n    let _ = MyList::go();\n}\n";
+    let line_start = offset(SOURCE, "let _ = MyList::go();");
+    let rels = rust_relations(
+        "src/list.rs",
+        SOURCE,
+        &[target(SOURCE, "MyList::go")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "MyList");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(item_name, Some("go"));
+    assert_eq!(item, None);
+    assert!(!possible);
+}
+
+#[test]
+fn value_impl_wins_over_reference_impl() {
+    const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn go(&self);\n}\nimpl Marker for MyList {\n    fn go(&self) {}\n}\nimpl Marker for &MyList {\n    fn go(&self) {}\n}\nfn main() {\n    let _ = MyList::go();\n}\n";
+    let line_start = offset(SOURCE, "let _ = MyList::go();");
+    let rels = rust_relations(
+        "src/list.rs",
+        SOURCE,
+        &[target(SOURCE, "MyList::go")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (_, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(item_name, Some("go"));
+    let go = item.expect("value impl item");
+    assert_eq!(go.owner.as_deref(), Some("impl Marker for MyList"));
+    assert!(!possible);
+}
+
+#[test]
+fn pointer_impl_items_are_not_attributed_to_bare_type() {
+    const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn p(&self);\n}\nimpl Marker for *const MyList {\n    fn p(&self) {}\n}\nfn main() {\n    let _ = MyList::p();\n}\n";
+    let line_start = offset(SOURCE, "let _ = MyList::p();");
+    let rels = rust_relations(
+        "src/list.rs",
+        SOURCE,
+        &[target(SOURCE, "MyList::p")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (_, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(item_name, Some("p"));
+    assert_eq!(item, None);
+}
+
+#[test]
+fn blanket_impl_type_parameter_is_not_attributed() {
+    const SOURCE: &str = "struct State;\ntrait Marker {\n    fn go(&self);\n}\nimpl<State> Marker for State {\n    fn go(&self) {}\n}\nfn main() {\n    let _ = State::go();\n}\n";
+    let line_start = offset(SOURCE, "let _ = State::go();");
+    let rels = rust_relations(
+        "src/state.rs",
+        SOURCE,
+        &[target(SOURCE, "State::go")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "State");
+    assert_eq!(item_name, Some("go"));
+    assert_eq!(item, None);
+}
+
+#[test]
+fn self_in_reference_impl_is_not_bare_type() {
+    const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn go(&self);\n}\nimpl Marker for &MyList {\n    fn go(&self) {\n        Self::go(&self);\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::go(&self);");
+    let rels = rust_relations(
+        "src/list.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::go")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn self_in_blanket_impl_is_not_type_parameter() {
+    const SOURCE: &str = "struct State;\ntrait Marker {\n    fn go(&self);\n}\nimpl<State> Marker for State {\n    fn go(&self) {\n        Self::go(&self);\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::go(&self);");
+    let rels = rust_relations(
+        "src/state.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::go")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn empty_targets_do_no_ast_work() {
+    reset_relation_parses();
+    const SOURCE: &str = "struct Palette;\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert!(rels.is_empty());
+    assert_eq!(relation_parse_count(), 0);
+}
+
+#[test]
+fn expired_deadline_does_no_ast_work_and_reports_partial() {
+    reset_relation_parses();
+    const SOURCE: &str = "fn main() {\n    let _ = std::mem::take(&mut v);\n}\n";
+    let line_start = offset(SOURCE, "let _ = std::mem::take");
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "std::mem::take")],
+        line_start,
+        &mut MapReader::empty(),
+        deadline,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "std::mem::take");
+    assert_eq!(rels[0].span, [8, 22]);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 0 }
+    );
+    assert_eq!(relation_parse_count(), 0);
+}
+
+#[test]
+fn expired_partial_keeps_three_source_ordered_targets() {
+    const SOURCE: &str = "fn main() {\n    A::a(); B::b(); C::c(); D::d();\n}\n";
+    let line_start = offset(SOURCE, "A::a(); B::b(); C::c(); D::d();");
+    let targets = vec![
+        target(SOURCE, "D::d"),
+        target(SOURCE, "B::b"),
+        target(SOURCE, "A::a"),
+        target(SOURCE, "C::c"),
+    ];
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &targets,
+        line_start,
+        &mut MapReader::empty(),
+        deadline,
+    );
+    let paths: Vec<&str> = rels.iter().map(|rel| rel.path.as_str()).collect();
+    assert_eq!(paths, ["A::a", "B::b", "C::c"]);
+    assert!(
+        rels.windows(2)
+            .all(|pair| pair[0].span[0] < pair[1].span[0])
+    );
+    assert!(
+        rels.iter()
+            .all(|rel| rel.outcome == RelationOutcome::Partial { files_checked: 0 })
+    );
+}
+
+#[test]
+fn partial_reports_reader_files_checked() {
+    reset_relation_parses();
+    const SOURCE: &str = "fn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::with_reads(2),
+        deadline,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 2 }
+    );
+    assert_eq!(relation_parse_count(), 0);
+}
+
+#[test]
+fn out_of_line_target_is_not_a_valid_partial_range() {
+    reset_relation_parses();
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "fn main() {");
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        deadline,
+    );
+    assert!(rels.is_empty());
+    assert_eq!(relation_parse_count(), 0);
+}
+
+#[test]
+fn function_local_type_shadows_outer() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    struct Palette;\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn function_local_use_shadows_outer() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    use other::Palette;\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn block_local_type_shadows_outer() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    {\n        struct Palette;\n        let _ = Palette::dark();\n    }\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn sibling_block_local_type_does_not_shadow() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    {\n        struct Palette;\n    }\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, _, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(item.expect("outer impl item").kind, ItemKind::Function);
+}
+
+#[test]
+fn function_generic_shadows_outer_type() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn use_it<Palette>() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn function_generic_shadows_prelude() {
+    const SOURCE: &str = "fn use_it<Result>() {\n    let _ = Result::ok();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Result::ok();");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "Result::ok")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert!(!matches!(rels[0].outcome, RelationOutcome::External { .. }));
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn local_type_shadows_prelude() {
+    const SOURCE: &str = "fn main() {\n    struct Result;\n    let _ = Result::ok();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Result::ok();");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "Result::ok")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn unrelated_local_use_does_not_shadow() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    use other::Other;\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, _, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(item.expect("outer impl item").kind, ItemKind::Function);
+}
+
+#[test]
+fn self_in_nested_fn_is_not_outer_impl() {
+    const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() {}\n    fn outer() {\n        fn inner() {\n            Self::new();\n        }\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::new();");
+    let rels = rust_relations(
+        "src/card.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::new")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn self_in_closure_still_resolves() {
+    const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() {}\n    fn outer() {\n        let f = || {\n            Self::new();\n        };\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::new();");
+    let rels = rust_relations(
+        "src/card.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::new")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Card");
+    assert_eq!(item_name, Some("new"));
+    assert_eq!(item.expect("impl item").kind, ItemKind::Function);
+}
+
+#[test]
+fn self_in_trait_default_is_not_resolved() {
+    const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() {}\n}\ntrait Maker {\n    fn make() -> Self {\n        Self::new()\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::new()");
+    let rels = rust_relations(
+        "src/card.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::new")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn self_in_local_impl_is_not_outer_type() {
+    const SOURCE: &str = "struct Card;\nfn main() {\n    struct Card;\n    impl Card {\n        fn new() {}\n        fn use_it() {\n            Self::new();\n        }\n    }\n}\n";
+    let line_start = offset(SOURCE, "Self::new();");
+    let rels = rust_relations(
+        "src/card.rs",
+        SOURCE,
+        &[target(SOURCE, "Self::new")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn nested_module_type_associated_fn_resolves() {
+    const SOURCE: &str = "mod theme {\n    pub struct Palette;\n    impl Palette {\n        pub fn dark() {}\n    }\n}\nfn main() {\n    theme::Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "theme::Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "theme::Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(target.line, 2);
+    assert_eq!(item_name, Some("dark"));
+    let dark = item.expect("nested associated function");
+    assert_eq!(dark.owner.as_deref(), Some("impl Palette"));
+    assert!(!possible);
+}
+
+#[test]
+fn same_file_core_module_wins_over_external() {
+    const SOURCE: &str = "mod core {\n    pub struct Engine;\n    impl Engine {\n        pub fn new() -> Self {\n            Self\n        }\n    }\n}\nfn main() {\n    let _ = core::Engine::new();\n}\n";
+    let line_start = offset(SOURCE, "let _ = core::Engine::new();");
+    let rels = rust_relations(
+        "src/engine.rs",
+        SOURCE,
+        &[target(SOURCE, "core::Engine::new")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Engine");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(target.line, 2);
+    assert_eq!(item_name, Some("new"));
+    let new = item.expect("local core associated function");
+    assert_eq!(new.owner.as_deref(), Some("impl Engine"));
+    assert!(!possible);
+}
+
+#[test]
+fn same_file_std_module_without_match_is_not_external() {
+    const SOURCE: &str =
+        "mod std {\n    pub struct Engine;\n}\nfn main() {\n    std::mem::take(&mut v);\n}\n";
+    let line_start = offset(SOURCE, "std::mem::take");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "std::mem::take")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert!(!matches!(rels[0].outcome, RelationOutcome::External { .. }));
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn same_file_alloc_module_wins_over_external() {
+    const SOURCE: &str =
+        "mod alloc {\n    pub fn helper() {}\n}\nfn main() {\n    alloc::helper();\n}\n";
+    let line_start = offset(SOURCE, "alloc::helper();");
+    let rels = rust_relations(
+        "src/lib.rs",
+        SOURCE,
+        &[target(SOURCE, "alloc::helper")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "helper");
+    assert_eq!(target.kind, ItemKind::Function);
+    assert_eq!(target.line, 2);
+    assert_eq!(item_name, None);
+    assert_eq!(item, None);
+}
+
+#[test]
+fn block_use_resolves_its_own_target() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    use Palette;\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "use Palette;");
+    let start = line_start + "use ".len();
+    let note = start..start + "Palette".len();
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        std::slice::from_ref(&note),
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(item_name, None);
+    assert_eq!(item, None);
+}
+
+#[test]
+fn complex_qualified_path_keeps_written_spacing() {
+    const SOURCE: &str =
+        "fn main() {\n    let _ = (<Vec<u8> as Display>::fmt, <() as Default>::default);\n}\n";
+    let line_start = offset(SOURCE, "let _ = (<Vec<u8> as Display>::fmt");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[
+            target(SOURCE, "<Vec<u8> as Display>::fmt"),
+            target(SOURCE, "<() as Default>::default"),
+        ],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 2);
+    assert_eq!(rels[0].path, "<Vec<u8> as Display>::fmt");
+    assert_eq!(rels[1].path, "<() as Default>::default");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn complex_turbofish_keeps_written_spacing() {
+    const SOURCE: &str = "fn main() {\n    let _ = Palette::<for<'a> fn(&'a str)>::dark;\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::<for<'a> fn");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::<for<'a> fn(&'a str)>::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette::<for<'a> fn(&'a str)>::dark");
+}
+
+#[test]
+fn complex_function_type_keeps_arrow_spacing() {
+    const SOURCE: &str = "fn main() {\n    let _ = Palette::<fn() -> u8>::dark;\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::<fn() -> u8>::dark");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::<fn() -> u8>::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette::<fn() -> u8>::dark");
+}
+
+#[test]
+fn simple_path_uses_canonical_join() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette :: dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette :: dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette :: dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "Palette::dark");
+}
+
+#[test]
+fn expired_partial_quotes_trimmed_raw_target() {
+    const SOURCE: &str = "fn main() {\n    let _ = <Vec<u8> as Display>::fmt;\n}\n";
+    let line_start = offset(SOURCE, "let _ = <Vec<u8> as Display>::fmt");
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "<Vec<u8> as Display>::fmt")],
+        line_start,
+        &mut MapReader::empty(),
+        deadline,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].path, "<Vec<u8> as Display>::fmt");
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 0 }
+    );
+}
+
+#[test]
+fn exhausted_reader_makes_modal_paths_partial() {
+    const SOURCE: &str = "fn main() {\n    crate::Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "crate::Palette::dark();");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "crate::Palette::dark")],
+        line_start,
+        &mut MapReader::with_exhausted(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 1 }
+    );
+}
+
+#[test]
+fn exhausted_reader_makes_absolute_other_paths_partial() {
+    const SOURCE: &str = "fn main() {\n    ::other::Foo::new();\n}\n";
+    let line_start = offset(SOURCE, "::other::Foo::new();");
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        &[target(SOURCE, "::other::Foo::new")],
+        line_start,
+        &mut MapReader::with_exhausted(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 1 }
+    );
+}
+
+#[test]
+fn exhausted_reader_still_resolves_same_file() {
+    const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let line_start = offset(SOURCE, "let _ = Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::with_exhausted(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(item_name, Some("dark"));
+    assert_eq!(item.expect("same-file item").kind, ItemKind::Function);
+}
+
+#[test]
+fn function_local_module_does_not_reuse_top_level_container() {
+    const SOURCE: &str = "mod inner {\n    pub struct Palette;\n    impl Palette {\n        pub fn dark() {}\n    }\n}\nfn main() {\n    mod inner {\n        fn use_it() {\n            Palette::dark();\n        }\n    }\n}\n";
+    let line_start = offset(SOURCE, "Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn module_scope_module_still_resolves_inside() {
+    const SOURCE: &str = "mod inner {\n    pub struct Palette;\n    impl Palette {\n        pub fn dark() {}\n    }\n    pub fn use_it() {\n        Palette::dark();\n    }\n}\n";
+    let line_start = offset(SOURCE, "Palette::dark();");
+    let rels = rust_relations(
+        "src/theme.rs",
+        SOURCE,
+        &[target(SOURCE, "Palette::dark")],
+        line_start,
+        &mut MapReader::empty(),
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, ItemKind::Struct);
+    assert_eq!(item_name, Some("dark"));
+    assert_eq!(item.expect("module item").kind, ItemKind::Function);
+}
+
+#[test]
+fn mid_stage_partial_keeps_expanded_occurrences() {
+    const SOURCE: &str = "struct Alpha;\nstruct Beta;\nuse {Alpha, Beta};\nfn main() {}\n";
+    let line_start = offset(SOURCE, "use {Alpha, Beta};");
+    let line_end = SOURCE[line_start..]
+        .find('\n')
+        .map_or(SOURCE.len(), |newline| line_start + newline);
+    let note = target(SOURCE, "{Alpha, Beta}");
+    let tree = match parse_rust(SOURCE, soon()) {
+        ParseOutcome::Parsed(tree) => tree,
+        _ => panic!("expected a parsed tree"),
+    };
+    let occurrences = collect_occurrences(
+        tree.root_node(),
+        SOURCE,
+        std::slice::from_ref(&note),
+        line_start,
+        line_end,
+    );
+    assert_eq!(occurrences.len(), 2);
+    let rels = partial_for_occurrences(occurrences, line_start, 1);
+    assert_eq!(rels.len(), 2);
+    let paths: Vec<&str> = rels.iter().map(|rel| rel.path.as_str()).collect();
+    assert_eq!(paths, ["Alpha", "Beta"]);
+    assert!(
+        rels.windows(2)
+            .all(|pair| pair[0].span[0] < pair[1].span[0])
+    );
+    assert!(rels.iter().all(|rel| {
+        rel.span[0] as usize >= note.start - line_start
+            && rel.span[1] as usize <= note.end - line_start
+            && rel.outcome == RelationOutcome::Partial { files_checked: 1 }
+    }));
+}
+
+#[test]
+fn parser_with_expired_deadline_cancels_before_parse() {
+    assert!(matches!(
+        parse_rust("struct A;", Instant::now() - Duration::from_millis(1)),
+        ParseOutcome::Canceled
+    ));
+    assert!(matches!(
+        parse_rust("struct A;", soon()),
+        ParseOutcome::Parsed(_)
+    ));
+}
+
+#[test]
+fn index_walk_cancels_when_deadline_is_gone() {
+    const SOURCE: &str = "mod inner {\n    pub struct Palette;\n}\n";
+    let tree = match parse_rust(SOURCE, soon()) {
+        ParseOutcome::Parsed(tree) => tree,
+        _ => panic!("expected a parsed tree"),
+    };
+    assert!(
+        build_index(
+            tree.root_node(),
+            SOURCE,
+            Instant::now() - Duration::from_millis(1)
+        )
+        .is_none()
+    );
+    assert!(build_index(tree.root_node(), SOURCE, soon()).is_some());
+}
