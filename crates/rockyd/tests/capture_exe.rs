@@ -14,7 +14,7 @@ use rocky_proto::paths::{
     spool_dir,
 };
 use rocky_proto::pipe::{CaptureHealth, CaptureState, ClientMsg, CmdName, Health, ServerMsg};
-use rocky_proto::syntax::NoteEvent;
+use rocky_proto::syntax::{NoteEvent, NoteMode};
 use rockyd::capture::RESTARTS;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -436,6 +436,7 @@ fn covered_edit_emits_a_concept_note_and_logs_its_ack() {
         at_ms: now_ms(),
         live: true,
         concepts: None,
+        mode: NoteMode::Explain,
     });
     let wanted = format!("syntax-note: id={} edit_to_emit_ms=", note.note_id);
     wait_until("the ack line in the daemon log", || {

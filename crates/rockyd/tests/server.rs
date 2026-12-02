@@ -1092,7 +1092,7 @@ fn server_relays_translate_messages() {
 
 #[test]
 fn syntax_note_ack_reaches_control_without_a_reply() {
-    use rocky_proto::syntax::NoteEvent;
+    use rocky_proto::syntax::{NoteEvent, NoteMode};
 
     let home = home();
     let hub = Arc::new(Hub::new());
@@ -1115,6 +1115,7 @@ fn syntax_note_ack_reaches_control_without_a_reply() {
         at_ms: 1_700_000_000_900,
         live: true,
         concepts: None,
+        mode: NoteMode::Explain,
     };
     client.send(&encode(&ack));
     let Control::SyntaxNoteAck { ack: relayed } = next_control(&control_rx) else {

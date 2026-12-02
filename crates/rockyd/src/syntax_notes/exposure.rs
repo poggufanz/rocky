@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 /// Most bytes read from the end of the log at startup.
 pub const EXPOSURE_TAIL_BYTES: u64 = 1_048_576;
 
-/// The only log schema this build accepts when reading.
-const EXPOSURE_VERSION: u32 = 1;
+/// The only log schema this build accepts when reading, and the one it writes.
+pub(crate) const EXPOSURE_VERSION: u32 = 1;
 
 /// What the desk did with one note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

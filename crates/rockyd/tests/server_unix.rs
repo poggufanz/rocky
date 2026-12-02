@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use rocky_proto::paths::{desk_dir, socket_path};
 use rocky_proto::pipe::{AgentKey, ClientMsg, Health, ServerMsg, Status, decode, encode};
 use rocky_proto::settings::Settings;
-use rocky_proto::syntax::NoteEvent;
+use rocky_proto::syntax::{NoteEvent, NoteMode};
 use rockyd::server::{BindError, Control, Hub, serve};
 use tempfile::TempDir;
 
@@ -216,6 +216,7 @@ fn syntax_note_ack_reaches_control_without_a_reply() {
         at_ms: 1_700_000_000_900,
         live: true,
         concepts: None,
+        mode: NoteMode::Explain,
     };
     client.send(&encode(&ack));
     let Control::SyntaxNoteAck { ack: relayed } = next_control(&control_rx) else {

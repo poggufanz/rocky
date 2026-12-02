@@ -615,6 +615,7 @@ mod tests {
             line_no: 3,
             line: "let _ = ThemePalette::dark();".into(),
             notes,
+            recall: None,
             relations,
         }
     }

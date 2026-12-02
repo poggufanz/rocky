@@ -23,6 +23,9 @@ pub struct SyntaxNote {
     pub line: String,
     /// Concept notes on `line`, spans relative to the trimmed line.
     pub notes: Vec<DiffSyntaxNote>,
+    /// Concept whose recall question the note asks; `None` means explain mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall: Option<u8>,
     /// What the paths on `line` point at in the repo, in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<SyntaxRelation>,
@@ -135,6 +138,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[serde(rename_all = "snake_case")]
 pub enum NoteEvent {
     Rendered,
+    AnswerRevealed,
     Closed,
 }
 
@@ -153,7 +157,7 @@ pub enum NoteMode {
 mod tests {
     use crate::pipe::{AgentKey, ClientMsg, DiffSyntaxNote, ServerMsg, decode, encode};
     use crate::syntax::{
-        ItemKind, NoteEvent, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation,
+        ItemKind, NoteEvent, NoteMode, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation,
     };
 
     fn item(name: &str, kind: ItemKind, line: u32) -> RelatedItem {
@@ -208,9 +212,23 @@ mod tests {
     fn note_without_relations_omits_field() {
         let json = serde_json::to_string(&note()).unwrap();
         assert!(!json.contains(r#""relations""#), "{json}");
+        assert!(!json.contains(r#""recall""#), "{json}");
         let legacy = r#"{"note_id":"n1","key":{"session_id":"s1","agent_id":""},"card_id":"c1","file_rel":"src/main.rs","edit_ms":1,"emitted_ms":2,"line_no":3,"line":"x","notes":[]}"#;
         let back: SyntaxNote = serde_json::from_str(legacy).unwrap();
         assert!(back.relations.is_empty());
+        assert_eq!(back.recall, None);
+    }
+
+    #[test]
+    fn recall_note_round_trips() {
+        let note = SyntaxNote {
+            recall: Some(20),
+            ..note()
+        };
+        let json = serde_json::to_string(&note).unwrap();
+        assert!(json.contains(r#""recall":20"#), "{json}");
+        let back: SyntaxNote = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, note);
     }
 
     fn key() -> AgentKey {
@@ -235,6 +253,7 @@ mod tests {
                 span: [7, 8],
                 symbol: None,
             }],
+            recall: None,
             relations: Vec::new(),
         }
     }
@@ -278,18 +297,37 @@ mod tests {
             at_ms: 1_700_000_000_200,
             live: true,
             concepts: Some(vec![0]),
+            mode: NoteMode::Explain,
         };
         let line = encode(&msg);
         assert!(line.contains(r#""type":"syntax_note_ack""#), "{line}");
         assert!(line.contains(r#""event":"rendered""#), "{line}");
         assert!(line.contains(r#""concepts":[0]"#), "{line}");
+        assert!(line.contains(r#""mode":"explain""#), "{line}");
         let back: ClientMsg = decode(&line).unwrap();
         assert_eq!(back, msg);
     }
 
     #[test]
-    fn ack_without_concepts_decodes_as_the_legacy_whole_note() {
-        let line = r#"{"v":7,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
+    fn answer_revealed_round_trips() {
+        let msg = ClientMsg::SyntaxNoteAck {
+            note_id: "n1".into(),
+            event: NoteEvent::AnswerRevealed,
+            at_ms: 1_700_000_000_300,
+            live: true,
+            concepts: Some(vec![20]),
+            mode: NoteMode::Recall,
+        };
+        let line = encode(&msg);
+        assert!(line.contains(r#""event":"answer_revealed""#), "{line}");
+        assert!(line.contains(r#""mode":"recall""#), "{line}");
+        let back: ClientMsg = decode(&line).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn ack_mode_defaults_to_explain() {
+        let line = r#"{"v":8,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
         let back: ClientMsg = decode(line).unwrap();
         assert_eq!(
             back,
@@ -299,6 +337,24 @@ mod tests {
                 at_ms: 1,
                 live: true,
                 concepts: None,
+                mode: NoteMode::Explain,
+            }
+        );
+    }
+
+    #[test]
+    fn ack_without_concepts_decodes_as_the_legacy_whole_note() {
+        let line = r#"{"v":8,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
+        let back: ClientMsg = decode(line).unwrap();
+        assert_eq!(
+            back,
+            ClientMsg::SyntaxNoteAck {
+                note_id: "n1".into(),
+                event: NoteEvent::Rendered,
+                at_ms: 1,
+                live: true,
+                concepts: None,
+                mode: NoteMode::Explain,
             }
         );
     }

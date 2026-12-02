@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use rocky_proto::pipe::{AgentKey, ClientMsg};
-use rocky_proto::syntax::{NoteEvent, SyntaxNote};
+use rocky_proto::syntax::{NoteEvent, NoteMode, SyntaxNote};
 
 use crate::cards_model::{ActivityGroups, ActivityId, StatusFilter};
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
@@ -368,6 +368,7 @@ impl SyntaxNoteModel {
             at_ms: frame.at_ms,
             live: true,
             concepts: Some(concepts),
+            mode: NoteMode::Explain,
         })
     }
 
@@ -444,6 +445,7 @@ impl SyntaxNoteModel {
             at_ms: now_ms,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         })
     }
 
@@ -603,6 +605,7 @@ mod tests {
                 span: [4, 9],
                 symbol: None,
             }],
+            recall: None,
             relations: Vec::new(),
         }
     }

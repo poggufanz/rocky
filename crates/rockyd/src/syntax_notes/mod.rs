@@ -7,7 +7,8 @@
 //! [`SyntaxNotes::service`]. A Rust line with a path concept also gets its paths resolved inside
 //! a separate budget, so the note carries what they point at. The worker reads only the store's
 //! `events.jsonl` and `objects/` plus the working-tree files a declared Rust module names: no
-//! transcripts, no model calls, no network, no file writes.
+//! transcripts, no model calls, no network, no file writes. The daemon's handle appends the
+//! local exposure log when a desk reports what it drew.
 //!
 //! A job is bounded twice. The daemon may queue at most [`QUEUE_CAP`] jobs before the newest
 //! ones are dropped and counted, and one job may spend at most [`JOB_BUDGET_MS`] reading before
@@ -24,6 +25,9 @@
 //! The daily cap lives here: a concept a Desk rendered is not sent again for the rest of that
 //! UTC day, and a Rust path concept is capped per written path, so one rendered path never hides
 //! a different one. Desk acks are the only evidence, so a note that is not shown costs nothing.
+//! The append-only exposure log rebuilds the non-path cap entries at startup and remembers when
+//! each concept was last shown, so a concept that returns after [`RECALL_AFTER_MS`] is asked as a
+//! recall question first.
 //!
 //! Replay safety does not depend on ordering. A note is emitted for a version in its job's
 //! window (`pre_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
@@ -45,13 +49,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rocky_facts::relation::rust_relations;
 use rocky_facts::{Lang, is_path_concept, lang_for_path};
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, DiffSyntaxNote, ServerMsg};
-use rocky_proto::syntax::{NoteEvent, SyntaxNote, SyntaxRelation};
+use rocky_proto::syntax::{NoteEvent, NoteMode, SyntaxNote, SyntaxRelation};
 
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
@@ -63,10 +67,14 @@ use crate::syntax_pack::PackCoverage;
 mod exposure;
 mod repo_reader;
 
+use exposure::{ExposureKind, ExposureLine, ExposureLog};
 use repo_reader::RepoReader;
 
 /// One UTC day in Unix milliseconds.
 const DAY_MS: u64 = 86_400_000;
+
+/// A concept shown at least this long ago asks its recall question first.
+pub const RECALL_AFTER_MS: u64 = 86_400_000;
 
 /// Jobs the daemon may queue before the newest ones are dropped.
 pub const QUEUE_CAP: usize = 32;
@@ -131,6 +139,36 @@ fn occurrence_text(line: &str, span: [u32; 2]) -> &str {
 /// The daily-cap key for one note emitted on `line`.
 fn note_day_key(note: &DiffSyntaxNote, line: &str) -> DayKey {
     day_key(note.concept, occurrence_text(line, note.span))
+}
+
+/// The daily-cap entries the exposure log can prove for `now_ms`'s UTC day.
+///
+/// Path concepts are skipped: their cap key carries the written path, which the log does not
+/// hold. Every other concept the log says was drawn today is charged so a restart cannot repeat
+/// it.
+fn seed_days(exposure: &ExposureLog, now_ms: u64) -> HashMap<DayKey, u64> {
+    let today = now_ms / DAY_MS;
+    let mut days = HashMap::new();
+    for concept in 0..=u8::MAX {
+        if is_path_concept(concept) {
+            continue;
+        }
+        if exposure
+            .last_shown(concept)
+            .is_some_and(|shown| shown / DAY_MS == today)
+        {
+            days.insert((concept, None), today);
+        }
+    }
+    days
+}
+
+/// Current wall time in Unix milliseconds.
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Test-only marker: an edit target that makes one job panic inside the worker. Its source
@@ -379,6 +417,12 @@ struct Remembered {
     times: NoteTimes,
     /// Concept keys on the emitted note, charged to the day a Rendered ack arrives.
     concepts: Vec<DayKey>,
+    /// Concept whose recall question the emitted note asks, if any.
+    recall: Option<u8>,
+    /// Wire ids the desk actually drew, in note order. A Rendered ack narrows this.
+    drawn: Vec<u8>,
+    /// Whether the desk already reported opening this note's answer.
+    revealed: bool,
 }
 
 /// Daemon-owned handle on the syntax-note worker.
@@ -390,8 +434,10 @@ pub struct SyntaxNotes {
     log: VecDeque<String>,
     remembered: VecDeque<Remembered>,
     /// Concept key -> UTC day it was last rendered, so that occurrence is sent once per day.
-    // ponytail: UTC day, in-memory; exposure log persists this later
+    // ponytail: path-concept keys stay in memory; the exposure log holds no path text
     days: HashMap<DayKey, u64>,
+    /// Append-only record of what the desk actually drew, and the latest `shown` per concept.
+    exposure: ExposureLog,
     /// Monotonic invalidation of the live setting. Every disable advances it, and a result
     /// dispatched under an older epoch is never surfaced after re-enable, whatever the clock
     /// says.
@@ -403,23 +449,51 @@ pub struct SyntaxNotes {
 
 impl SyntaxNotes {
     /// Spawns the one worker thread for `rocky_home`.
+    ///
+    /// The exposure log's bounded tail is read here, so a concept the desk drew earlier today is
+    /// already charged to the daily cap and a concept shown a day or more ago can ask its recall
+    /// question. Path concepts are never seeded: their cap key carries the written path, which
+    /// the log deliberately does not hold.
     pub fn new(rocky_home: PathBuf) -> Self {
-        Self::start(rocky_home, None, JOB_BUDGET_MS, RELATION_BUDGET_MS)
+        Self::start(
+            rocky_home,
+            None,
+            JOB_BUDGET_MS,
+            RELATION_BUDGET_MS,
+            unix_ms(),
+        )
+    }
+
+    #[cfg(test)]
+    fn new_at(rocky_home: PathBuf, now_ms: u64) -> Self {
+        Self::start(rocky_home, None, JOB_BUDGET_MS, RELATION_BUDGET_MS, now_ms)
     }
 
     #[cfg(test)]
     fn new_with_gate(rocky_home: PathBuf, gate: Arc<TestGate>) -> Self {
-        Self::start(rocky_home, Some(gate), JOB_BUDGET_MS, RELATION_BUDGET_MS)
+        Self::start(
+            rocky_home,
+            Some(gate),
+            JOB_BUDGET_MS,
+            RELATION_BUDGET_MS,
+            unix_ms(),
+        )
     }
 
     #[cfg(test)]
     fn new_with_budget(rocky_home: PathBuf, budget_ms: u64) -> Self {
-        Self::start(rocky_home, None, budget_ms, RELATION_BUDGET_MS)
+        Self::start(rocky_home, None, budget_ms, RELATION_BUDGET_MS, unix_ms())
     }
 
     #[cfg(test)]
     fn new_with_relation_budget(rocky_home: PathBuf, relation_budget_ms: u64) -> Self {
-        Self::start(rocky_home, None, JOB_BUDGET_MS, relation_budget_ms)
+        Self::start(
+            rocky_home,
+            None,
+            JOB_BUDGET_MS,
+            relation_budget_ms,
+            unix_ms(),
+        )
     }
 
     fn start(
@@ -427,10 +501,13 @@ impl SyntaxNotes {
         gate: Option<Arc<TestGate>>,
         budget_ms: u64,
         relation_budget_ms: u64,
+        seed_now_ms: u64,
     ) -> Self {
         let (job_tx, job_rx) = mpsc::sync_channel(QUEUE_CAP);
         let (result_tx, result_rx) = mpsc::channel();
-        let mut log = VecDeque::new();
+        let (exposure, exposure_logs) = ExposureLog::open(&rocky_home);
+        let mut log: VecDeque<String> = exposure_logs.into();
+        let days = seed_days(&exposure, seed_now_ms);
         let spawned = thread::Builder::new()
             .name(WORKER_THREAD_NAME.to_string())
             .spawn(move || {
@@ -455,7 +532,8 @@ impl SyntaxNotes {
             pending: VecDeque::new(),
             log,
             remembered: VecDeque::new(),
-            days: HashMap::new(),
+            days,
+            exposure,
             live_epoch: 0,
             dropped: 0,
             dispatched: 0,
@@ -618,6 +696,7 @@ impl SyntaxNotes {
             if queued.note.notes.is_empty() {
                 continue;
             }
+            queued.note.recall = self.recall_concept(&queued.note, covered, now_ms);
             queued.note.emitted_ms = now_ms;
             self.remember(&queued.note);
             out.push(ServerMsg::SyntaxNote { note: queued.note });
@@ -700,18 +779,22 @@ impl SyntaxNotes {
         edits + notes
     }
 
-    /// Logs the round trip the desk reported for a note this worker emitted, and charges a
-    /// rendered note's concepts to the current UTC day.
+    /// Logs the round trip the desk reported for a note this worker emitted, and records what the
+    /// desk actually drew in the exposure log.
     ///
-    /// A rendered ack keeps the latency line; a closed ack is logged under its own wording and
-    /// charges nothing. Acks for notes this worker never emitted are ignored.
-    pub fn on_ack(&mut self, ack: &ClientMsg, now_ms: u64) {
+    /// A rendered ack keeps the latency line and appends a `shown` line for the concepts the desk
+    /// reports, narrowed to the concepts this worker emitted. A reveal is accepted only for a
+    /// remembered note whose recall question was asked, and only once. A closed ack appends a
+    /// `closed` line for the same drawn set the render reported. Acks for notes this worker never
+    /// emitted are ignored.
+    pub fn on_ack(&mut self, ack: &ClientMsg, pack_of: &dyn Fn(u8) -> Option<String>, now_ms: u64) {
         let ClientMsg::SyntaxNoteAck {
             note_id,
             event,
             at_ms,
             live,
             concepts,
+            mode,
         } = ack
         else {
             return;
@@ -719,42 +802,122 @@ impl SyntaxNotes {
         self.remembered.retain(|remembered| {
             now_ms.saturating_sub(remembered.times.emitted_ms) <= ACK_MEMORY_MS
         });
-        let Some(remembered) = self
+        let Some(index) = self
             .remembered
             .iter()
-            .find(|remembered| &remembered.note_id == note_id)
+            .position(|remembered| &remembered.note_id == note_id)
         else {
             return;
         };
-        let times = remembered.times;
+        let times = self.remembered[index].times;
         let id = one_line(note_id);
-        let line = match event {
+        match event {
             NoteEvent::Rendered => {
                 let today = now_ms / DAY_MS;
                 // A desk that explains only part of the note reports the concepts it drew;
                 // charge those and nothing else. An older desk omits the field and keeps the
                 // whole-note behavior.
-                for key in &remembered.concepts {
-                    if concepts
-                        .as_ref()
-                        .is_some_and(|drawn| !drawn.contains(&key.0))
-                    {
-                        continue;
-                    }
+                let drawn_keys: Vec<DayKey> = self.remembered[index]
+                    .concepts
+                    .iter()
+                    .filter(|key| concepts.as_ref().is_none_or(|drawn| drawn.contains(&key.0)))
+                    .cloned()
+                    .collect();
+                for key in &drawn_keys {
                     self.days.insert(key.clone(), today);
                 }
-                format!(
+                let mut drawn: Vec<u8> = Vec::with_capacity(drawn_keys.len());
+                for key in &drawn_keys {
+                    if !drawn.contains(&key.0) {
+                        drawn.push(key.0);
+                    }
+                }
+                self.remembered[index].drawn = drawn.clone();
+                if *mode == NoteMode::Explain {
+                    // The desk fell back to the explanation, so this presentation has no hidden
+                    // answer to reveal. A later reveal ack must not record one.
+                    self.remembered[index].recall = None;
+                }
+                self.record_exposure(ExposureKind::Shown, *at_ms, *mode, &drawn, pack_of);
+                self.push_log(format!(
                     "syntax-note: id={id} edit_to_emit_ms={} edit_to_render_ms={} live={live}",
                     times.emitted_ms.saturating_sub(times.edit_ms),
                     at_ms.saturating_sub(times.edit_ms)
-                )
+                ));
             }
-            NoteEvent::Closed => format!(
-                "syntax-note: id={id} closed edit_to_close_ms={} live={live}",
-                at_ms.saturating_sub(times.edit_ms)
-            ),
+            NoteEvent::AnswerRevealed => {
+                let Some(recall) = self.remembered[index].recall else {
+                    return;
+                };
+                if self.remembered[index].revealed {
+                    return;
+                }
+                self.remembered[index].revealed = true;
+                self.record_exposure(
+                    ExposureKind::Revealed,
+                    *at_ms,
+                    NoteMode::Recall,
+                    &[recall],
+                    pack_of,
+                );
+            }
+            NoteEvent::Closed => {
+                let drawn = self.remembered[index].drawn.clone();
+                self.record_exposure(ExposureKind::Closed, *at_ms, *mode, &drawn, pack_of);
+                self.push_log(format!(
+                    "syntax-note: id={id} closed edit_to_close_ms={} live={live}",
+                    at_ms.saturating_sub(times.edit_ms)
+                ));
+            }
+        }
+    }
+
+    /// Appends one exposure line, or discloses why it could not be written.
+    ///
+    /// A line's pack is the served label of its first concept; when that is unknown the line is
+    /// skipped rather than guessed. A write error is fail-open: notes keep flowing.
+    fn record_exposure(
+        &mut self,
+        kind: ExposureKind,
+        ts: u64,
+        mode: NoteMode,
+        concepts: &[u8],
+        pack_of: &dyn Fn(u8) -> Option<String>,
+    ) {
+        let Some(first) = concepts.first() else {
+            self.push_log("syntax-exposure: line skipped concepts_empty".to_string());
+            return;
         };
-        self.push_log(line);
+        let Some(pack) = pack_of(*first) else {
+            self.push_log(format!(
+                "syntax-exposure: line skipped pack_unknown concept={first}"
+            ));
+            return;
+        };
+        let line = ExposureLine {
+            v: exposure::EXPOSURE_VERSION,
+            ts,
+            kind,
+            mode,
+            pack,
+            concepts: concepts.to_vec(),
+        };
+        if let Err(error) = self.exposure.record(&line) {
+            self.push_log(format!("syntax-exposure: {error}"));
+        }
+    }
+
+    /// The first concept whose recall question should be asked, in note order.
+    ///
+    /// The installed pack must carry the question, and the concept's latest `shown` line must be
+    /// old enough and never in the future.
+    fn recall_concept(&self, note: &SyntaxNote, covered: PackCoverage, now_ms: u64) -> Option<u8> {
+        note.notes.iter().map(|note| note.concept).find(|&concept| {
+            covered.has_recall(concept)
+                && self.exposure.last_shown(concept).is_some_and(|shown| {
+                    shown <= now_ms && now_ms.saturating_sub(shown) >= RECALL_AFTER_MS
+                })
+        })
     }
 
     /// Drains the lines this worker wants logged.
@@ -799,17 +962,22 @@ impl SyntaxNotes {
         if self.remembered.len() >= MAX_REMEMBERED {
             self.remembered.pop_front();
         }
+        let concepts: Vec<DayKey> = emitted
+            .notes
+            .iter()
+            .map(|note| note_day_key(note, &emitted.line))
+            .collect();
+        let drawn: Vec<u8> = emitted.notes.iter().map(|note| note.concept).collect();
         self.remembered.push_back(Remembered {
             note_id: emitted.note_id.clone(),
             times: NoteTimes {
                 edit_ms: emitted.edit_ms,
                 emitted_ms: emitted.emitted_ms,
             },
-            concepts: emitted
-                .notes
-                .iter()
-                .map(|note| note_day_key(note, &emitted.line))
-                .collect(),
+            concepts,
+            recall: emitted.recall,
+            drawn,
+            revealed: false,
         });
     }
 
@@ -1023,6 +1191,8 @@ fn run_job(
                 line_no: live.line_no,
                 line: live.text,
                 notes: live.notes,
+                // Set by `service` when the daemon drains it, from the installed pack and log.
+                recall: None,
                 relations,
             },
         });

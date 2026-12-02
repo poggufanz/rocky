@@ -338,7 +338,7 @@ fn main() {
         // Drain every pending control request so shutdown stays prompt and a
         // burst of sets/timelines never waits for the next rescan.
         while let Ok(ctrl) = control_rx.try_recv() {
-            if route_syntax_note_ack(&ctrl, &mut syntax, now_ms()) {
+            if route_syntax_note_ack(&ctrl, &mut syntax, &shared, now_ms()) {
                 continue;
             }
             let owned_roots = captures.owned_roots();
@@ -762,11 +762,27 @@ fn service_syntax_notes(
 ///
 /// Acks reach the loop even with the live setting off; without an emitted note there is nothing
 /// to log and no reply is owed. Everything else falls through to `handle_control`.
-fn route_syntax_note_ack(ctrl: &Control, notes: &mut SyntaxNotes, now_ms: u64) -> bool {
+fn route_syntax_note_ack(
+    ctrl: &Control,
+    notes: &mut SyntaxNotes,
+    shared: &Arc<Mutex<Shared>>,
+    now_ms: u64,
+) -> bool {
     let Control::SyntaxNoteAck { ack } = ctrl else {
         return false;
     };
-    notes.on_ack(ack, now_ms);
+    // Snapshot the served pack label per concept, then drop the shared lock before the exposure
+    // log touches the disk.
+    let packs: HashMap<u8, String> = shared
+        .lock()
+        .unwrap()
+        .packs
+        .glossary()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.concept, entry.pack))
+        .collect();
+    notes.on_ack(ack, &|concept| packs.get(&concept).cloned(), now_ms);
     true
 }
 
@@ -3236,7 +3252,7 @@ mod tests {
     #[test]
     fn note_edit_reaches_the_desk_and_its_ack_is_logged() {
         use rocky_proto::pipe::ClientMsg;
-        use rocky_proto::syntax::NoteEvent;
+        use rocky_proto::syntax::{NoteEvent, NoteMode};
 
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().to_path_buf();
@@ -3358,9 +3374,15 @@ mod tests {
             at_ms: drain + 5,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         };
         assert!(
-            route_syntax_note_ack(&Control::SyntaxNoteAck { ack }, &mut syntax, drain + 6),
+            route_syntax_note_ack(
+                &Control::SyntaxNoteAck { ack },
+                &mut syntax,
+                &shared,
+                drain + 6
+            ),
             "the ack is a syntax-note control message"
         );
         let logs = syntax.drain_log();
