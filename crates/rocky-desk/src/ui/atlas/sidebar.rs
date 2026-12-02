@@ -152,21 +152,21 @@ fn name_line(theme: &ThemePalette, lang: UiLang, name: &str, state: ProjectState
         .child(state_el)
 }
 
-fn session_badge_id(project: &ProjectId, idx: usize, chip: &SessionChip) -> String {
+fn session_badge_id(project: &ProjectId, chip: &SessionChip) -> String {
     format!(
-        "atlas-project-session:{}:{idx}:{}:{}",
+        "atlas-project-session:{}:{}:{}",
         project.0, chip.key.session_id, chip.key.agent_id
     )
 }
 
 fn badge_line(theme: &ThemePalette, lang: UiLang, row: &ProjectRow) -> Div {
     let mut line = div().flex().flex_wrap().items_center().gap(px(4.0));
-    for (idx, chip) in row.sessions.iter().enumerate() {
+    for chip in &row.sessions {
         let kind = HarnessKind::from_id(chip.harness.as_deref());
         line = line.child(session_badge_with_tooltip(
             theme,
             lang,
-            session_badge_id(&row.id, idx, chip),
+            session_badge_id(&row.id, chip),
             &kind,
             chip.status,
             px(BADGE_ICON),
@@ -273,15 +273,23 @@ mod tests {
         let p1 = ProjectId("/repo-a".into());
         let p2 = ProjectId("/repo-b".into());
         let ids = [
-            session_badge_id(&p1, 0, &chip_a),
-            session_badge_id(&p1, 1, &chip_sub),
-            session_badge_id(&p1, 2, &chip_b),
-            session_badge_id(&p2, 0, &chip_a),
+            session_badge_id(&p1, &chip_a),
+            session_badge_id(&p1, &chip_sub),
+            session_badge_id(&p1, &chip_b),
+            session_badge_id(&p2, &chip_a),
         ];
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
 
+        // Same session keeps a stable badge owner ID across status changes.
+        let mut chip_needs_you = chip_a.clone();
+        chip_needs_you.status = Status::NeedsYou;
+        assert_eq!(
+            session_badge_id(&p1, &chip_a),
+            session_badge_id(&p1, &chip_needs_you)
+        );
+
         let multi = ProjectRow {
-            sessions: vec![chip_a.clone(), chip_sub, chip_b],
+            sessions: vec![chip_a, chip_sub, chip_b],
             ..row()
         };
         for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
@@ -289,24 +297,5 @@ mod tests {
                 let _ = badge_line(theme, lang, &multi);
             }
         }
-
-        // Changing status for the same session resets its tooltip ID.
-        let kind = crate::ui::harness::HarnessKind::from_id(chip_a.harness.as_deref());
-        let base = session_badge_id(&p1, 0, &chip_a);
-        let tip_working = crate::ui::harness::session_badge_tooltip_id(
-            &base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &kind,
-            Status::Working,
-        );
-        let tip_needs_you = crate::ui::harness::session_badge_tooltip_id(
-            &base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &kind,
-            Status::NeedsYou,
-        );
-        assert_ne!(tip_working, tip_needs_you);
     }
 }

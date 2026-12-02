@@ -278,14 +278,13 @@ fn label_column(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, height: f3
         .bands
         .iter()
         .zip(tops)
-        .enumerate()
-        .map(|(idx, (band, top))| band_label(theme, lang, idx, band, top));
+        .map(|(band, top)| band_label(theme, lang, band, top));
     div().relative().h(px(height)).children(bands)
 }
 
-fn band_badge_id(idx: usize, band: &SkyBand) -> String {
+fn band_badge_id(band: &SkyBand) -> String {
     format!(
-        "atlas-sky-session:{idx}:{}:{}",
+        "atlas-sky-session:{}:{}",
         band.key.session_id, band.key.agent_id
     )
 }
@@ -304,7 +303,7 @@ fn row_name(lang: UiLang, band: &SkyBand, row: RowKind) -> String {
 }
 
 /// One band's left cell: harness icon with status dot, branch, row names.
-fn band_label(theme: &ThemePalette, lang: UiLang, idx: usize, band: &SkyBand, top: f32) -> Div {
+fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> Div {
     let kind = HarnessKind::from_id(band.harness.as_deref());
     let mut cell = div()
         .absolute()
@@ -320,7 +319,7 @@ fn band_label(theme: &ThemePalette, lang: UiLang, idx: usize, band: &SkyBand, to
                 .child(session_badge_with_tooltip(
                     theme,
                     lang,
-                    band_badge_id(idx, band),
+                    band_badge_id(band),
                     &kind,
                     band.status,
                     px(BADGE_ICON),
@@ -750,39 +749,21 @@ mod tests {
         b2.key.session_id = "s2".into();
         b2.status = Status::Failed;
 
-        let ids = [
-            band_badge_id(0, &b0),
-            band_badge_id(1, &b1),
-            band_badge_id(2, &b2),
-        ];
+        let ids = [band_badge_id(&b0), band_badge_id(&b1), band_badge_id(&b2)];
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+
+        // Same band keeps a stable badge owner ID across status changes and reordering.
+        let mut b0_needs_you = b0.clone();
+        b0_needs_you.status = Status::NeedsYou;
+        assert_eq!(band_badge_id(&b0), band_badge_id(&b0_needs_you));
 
         for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
             for lang in [UiLang::En, UiLang::Id] {
-                let mut cell = band_label(theme, lang, 0, &b0, 12.0);
+                let mut cell = band_label(theme, lang, &b0, 12.0);
                 let style = cell.style();
                 assert_eq!(style.size.width, Some(px(BAND_LABEL_W - 2.0).into()));
                 assert_eq!(style.size.height, Some(px(band_height(&b0)).into()));
             }
         }
-
-        // Changing status for the same band resets its badge tooltip ID.
-        let kind = crate::ui::harness::HarnessKind::from_id(b0.harness.as_deref());
-        let base = band_badge_id(0, &b0);
-        let tip_working = crate::ui::harness::session_badge_tooltip_id(
-            &base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &kind,
-            Status::Working,
-        );
-        let tip_needs_you = crate::ui::harness::session_badge_tooltip_id(
-            &base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &kind,
-            Status::NeedsYou,
-        );
-        assert_ne!(tip_working, tip_needs_you);
     }
 }

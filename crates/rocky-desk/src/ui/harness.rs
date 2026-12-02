@@ -1,14 +1,14 @@
 //! Harness identity: which agent tool a session runs in, and its icon.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, FontWeight, Pixels, SharedString, Stateful, div, img, px, rgb, svg};
+use gpui::{AnyElement, Div, FontWeight, Pixels, SharedString, div, img, px, rgb, svg};
 use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::ui::status::dot_el;
 use crate::ui::theme::{ThemeMode, ThemePalette};
-use crate::ui::tooltip::tooltip_view;
+use crate::ui::tooltip::live_tooltip;
 
 const CLAUDE_COLOR: u32 = 0xD97757;
 const BADGE_BOX: f32 = 22.0;
@@ -181,42 +181,26 @@ pub(crate) fn session_badge_tooltip(
     ))
 }
 
-/// Dynamic element ID for a standalone badge tooltip so GPUI drops any cached
-/// open tooltip whenever status, language, theme mode, or harness changes.
-pub(crate) fn session_badge_tooltip_id(
-    id: &str,
-    mode: ThemeMode,
-    lang: UiLang,
-    kind: &HarnessKind,
-    status: Status,
-) -> SharedString {
-    SharedString::from(format!(
-        "{id}:{mode:?}:{lang:?}:{status:?}:{}",
-        kind.display_name()
-    ))
+/// Stable state key for a standalone badge's live [`CardTooltip`].
+pub(crate) fn session_badge_tooltip_key(id: &str) -> SharedString {
+    SharedString::from(format!("{id}:tooltip"))
 }
 
-/// A 22 px session badge with its own theme-aware status tooltip for standalone callers.
+/// A 22 px session badge with its own live, theme-aware status tooltip for standalone callers.
 pub(crate) fn session_badge_with_tooltip(
     theme: &ThemePalette,
     lang: UiLang,
-    id: impl AsRef<str>,
+    id: impl Into<SharedString>,
     kind: &HarnessKind,
     status: Status,
     size: Pixels,
-) -> Stateful<Div> {
-    let mode = theme.mode();
-    let tooltip_theme = mode.palette();
+) -> impl IntoElement {
+    let id: SharedString = id.into();
+    let tooltip_theme = theme.mode().palette();
     let line = session_badge_tooltip(lang, kind, status);
-    session_badge_with_theme(theme, kind, status, size)
-        .id(session_badge_tooltip_id(
-            id.as_ref(),
-            mode,
-            lang,
-            kind,
-            status,
-        ))
-        .tooltip(move |window, cx| tooltip_view(tooltip_theme, vec![line.clone()], window, cx))
+    let key = session_badge_tooltip_key(&id);
+    let target = session_badge_with_theme(theme, kind, status, size).id(id);
+    live_tooltip(key, tooltip_theme, vec![line], target)
 }
 
 #[cfg(test)]
@@ -354,7 +338,12 @@ mod tests {
     #[test]
     fn session_badge_with_tooltip_preserves_compact_badge_geometry() {
         for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
-            let mut badge = session_badge_with_tooltip(
+            let mut badge =
+                session_badge_with_theme(theme, &HarnessKind::Codex, Status::Working, px(14.0));
+            let style = badge.style();
+            assert_eq!(style.size.width, Some(px(BADGE_BOX).into()));
+            assert_eq!(style.size.height, Some(px(BADGE_BOX).into()));
+            let _ = session_badge_with_tooltip(
                 theme,
                 UiLang::En,
                 "badge-test-1",
@@ -362,62 +351,42 @@ mod tests {
                 Status::Working,
                 px(14.0),
             );
-            let style = badge.style();
-            assert_eq!(style.size.width, Some(px(BADGE_BOX).into()));
-            assert_eq!(style.size.height, Some(px(BADGE_BOX).into()));
         }
     }
 
     #[test]
-    fn session_badge_tooltip_id_resets_when_status_or_presentation_changes() {
-        let base = "badge-session-1";
-        let working = session_badge_tooltip_id(
-            base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &HarnessKind::ClaudeCode,
-            Status::Working,
-        );
-        let working_again = session_badge_tooltip_id(
-            base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &HarnessKind::ClaudeCode,
-            Status::Working,
-        );
-        assert_eq!(working, working_again);
+    fn session_badge_keeps_stable_owner_and_syncs_across_status_transitions() {
+        use crate::ui::tooltip::CardTooltip;
 
-        let needs_you = session_badge_tooltip_id(
-            base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &HarnessKind::ClaudeCode,
-            Status::NeedsYou,
+        let owner_id = "badge-session-1";
+        let state_key = session_badge_tooltip_key(owner_id);
+        assert_eq!(state_key, SharedString::from("badge-session-1:tooltip"));
+
+        let dark = ThemeMode::Dark.palette();
+        let mut tip = CardTooltip::new(
+            dark,
+            vec![session_badge_tooltip(
+                UiLang::En,
+                &HarnessKind::ClaudeCode,
+                Status::Working,
+            )],
         );
-        let indonesian = session_badge_tooltip_id(
-            base,
-            ThemeMode::Dark,
-            UiLang::Id,
-            &HarnessKind::ClaudeCode,
-            Status::Working,
-        );
-        let light = session_badge_tooltip_id(
-            base,
-            ThemeMode::Light,
-            UiLang::En,
-            &HarnessKind::ClaudeCode,
-            Status::Working,
-        );
-        let codex = session_badge_tooltip_id(
-            base,
-            ThemeMode::Dark,
-            UiLang::En,
-            &HarnessKind::Codex,
-            Status::Working,
-        );
-        assert_ne!(working, needs_you);
-        assert_ne!(working, indonesian);
-        assert_ne!(working, light);
-        assert_ne!(working, codex);
+        for (lang, status) in [
+            (UiLang::En, Status::NeedsYou),
+            (UiLang::En, Status::Done),
+            (UiLang::En, Status::Failed),
+            (UiLang::En, Status::Working),
+            (UiLang::Id, Status::Working),
+            (UiLang::Id, Status::NeedsYou),
+        ] {
+            let lines = vec![session_badge_tooltip(
+                lang,
+                &HarnessKind::ClaudeCode,
+                status,
+            )];
+            assert_eq!(session_badge_tooltip_key(owner_id), state_key);
+            assert!(tip.sync(dark, &lines));
+            assert!(!tip.sync(dark, &lines));
+        }
     }
 }
