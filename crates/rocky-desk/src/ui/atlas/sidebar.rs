@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
 
         let multi = ProjectRow {
-            sessions: vec![chip_a, chip_sub, chip_b],
+            sessions: vec![chip_a.clone(), chip_sub, chip_b],
             ..row()
         };
         for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
@@ -289,5 +289,24 @@ mod tests {
                 let _ = badge_line(theme, lang, &multi);
             }
         }
+
+        // Changing status for the same session resets its tooltip ID.
+        let kind = crate::ui::harness::HarnessKind::from_id(chip_a.harness.as_deref());
+        let base = session_badge_id(&p1, 0, &chip_a);
+        let tip_working = crate::ui::harness::session_badge_tooltip_id(
+            &base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &kind,
+            Status::Working,
+        );
+        let tip_needs_you = crate::ui::harness::session_badge_tooltip_id(
+            &base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &kind,
+            Status::NeedsYou,
+        );
+        assert_ne!(tip_working, tip_needs_you);
     }
 }

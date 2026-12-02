@@ -25,7 +25,7 @@ use crate::ui::harness::{HarnessKind, session_badge_tooltip, session_badge_with_
 use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction, control, count_badge};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::tooltip::{mono_font, tooltip_view};
 
 pub(crate) fn timeline_tabs<T: 'static>(
@@ -89,6 +89,21 @@ pub(crate) fn timeline_tabs<T: 'static>(
     strip
 }
 
+fn session_tab_button_id(session_id: &str) -> SharedString {
+    SharedString::from(format!("flow-session:{session_id}"))
+}
+
+fn session_tab_tooltip_id(mode: ThemeMode, lang: UiLang, session: &SessionTab) -> SharedString {
+    let kind = HarnessKind::from_id(session.harness.as_deref());
+    SharedString::from(format!(
+        "flow-session-tip:{}:{mode:?}:{lang:?}:{:?}:{}:{}",
+        session.id,
+        session.status,
+        kind.display_name(),
+        session.title,
+    ))
+}
+
 fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
     let kind = HarnessKind::from_id(session.harness.as_deref());
     vec![
@@ -109,22 +124,37 @@ fn session_tab<T: 'static>(
     let project = project.clone();
     let id = session.id.clone();
     let lines = session_tab_tooltip(lang, session);
-    control(theme, format!("flow-session:{id}"), selected == Some(&id))
+    // Keep the focusable tab button's ID fixed so keyboard focus survives status
+    // updates, while keying the inner full-interior tooltip wrapper by status and
+    // presentation so GPUI drops any stale open tooltip on repaint.
+    control(theme, session_tab_button_id(&id), selected == Some(&id))
         .max_w_full()
-        .child(session_badge_with_theme(
-            theme,
-            &HarnessKind::from_id(session.harness.as_deref()),
-            session.status,
-            px(15.0),
-        ))
+        .p_0()
         .child(
             div()
-                .max_w(px(160.0))
+                .id(session_tab_tooltip_id(theme.mode(), lang, session))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
                 .min_w_0()
-                .truncate()
-                .child(session.title.clone()),
+                .max_w_full()
+                .px_2()
+                .py_1()
+                .child(session_badge_with_theme(
+                    theme,
+                    &HarnessKind::from_id(session.harness.as_deref()),
+                    session.status,
+                    px(15.0),
+                ))
+                .child(
+                    div()
+                        .max_w(px(160.0))
+                        .min_w_0()
+                        .truncate()
+                        .child(session.title.clone()),
+                )
+                .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx)),
         )
-        .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
                 this,
@@ -850,5 +880,60 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn session_tab_status_change_resets_tooltip_id_while_keeping_button_id() {
+        use rocky_proto::pipe::Status;
+
+        let working = SessionTab {
+            id: "s1".into(),
+            harness: Some("claude-code".into()),
+            title: "Fix auth retry loop".into(),
+            status: Status::Working,
+            last_ms: 100,
+            last_step_ms: Some(100),
+        };
+        let needs_you = SessionTab {
+            status: Status::NeedsYou,
+            ..working.clone()
+        };
+        let retitled = SessionTab {
+            title: "Updated prompt".into(),
+            ..working.clone()
+        };
+
+        // Focusable tab button identity stays constant across status/title updates.
+        assert_eq!(
+            session_tab_button_id(&working.id),
+            session_tab_button_id(&needs_you.id)
+        );
+        assert_eq!(
+            session_tab_button_id(&working.id),
+            SharedString::from("flow-session:s1")
+        );
+
+        // Tooltip identity is stable when unchanged, and changes on status/lang/theme/title.
+        let tip_working = session_tab_tooltip_id(ThemeMode::Dark, UiLang::En, &working);
+        assert_eq!(
+            tip_working,
+            session_tab_tooltip_id(ThemeMode::Dark, UiLang::En, &working)
+        );
+        assert_ne!(
+            tip_working,
+            session_tab_tooltip_id(ThemeMode::Dark, UiLang::En, &needs_you)
+        );
+        assert_ne!(
+            tip_working,
+            session_tab_tooltip_id(ThemeMode::Light, UiLang::En, &working)
+        );
+        assert_ne!(
+            tip_working,
+            session_tab_tooltip_id(ThemeMode::Dark, UiLang::Id, &working)
+        );
+        assert_ne!(
+            tip_working,
+            session_tab_tooltip_id(ThemeMode::Dark, UiLang::En, &retitled)
+        );
     }
 }

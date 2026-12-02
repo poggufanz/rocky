@@ -181,19 +181,41 @@ pub(crate) fn session_badge_tooltip(
     ))
 }
 
+/// Dynamic element ID for a standalone badge tooltip so GPUI drops any cached
+/// open tooltip whenever status, language, theme mode, or harness changes.
+pub(crate) fn session_badge_tooltip_id(
+    id: &str,
+    mode: ThemeMode,
+    lang: UiLang,
+    kind: &HarnessKind,
+    status: Status,
+) -> SharedString {
+    SharedString::from(format!(
+        "{id}:{mode:?}:{lang:?}:{status:?}:{}",
+        kind.display_name()
+    ))
+}
+
 /// A 22 px session badge with its own theme-aware status tooltip for standalone callers.
 pub(crate) fn session_badge_with_tooltip(
     theme: &ThemePalette,
     lang: UiLang,
-    id: impl Into<SharedString>,
+    id: impl AsRef<str>,
     kind: &HarnessKind,
     status: Status,
     size: Pixels,
 ) -> Stateful<Div> {
-    let tooltip_theme = theme.mode().palette();
+    let mode = theme.mode();
+    let tooltip_theme = mode.palette();
     let line = session_badge_tooltip(lang, kind, status);
     session_badge_with_theme(theme, kind, status, size)
-        .id(id.into())
+        .id(session_badge_tooltip_id(
+            id.as_ref(),
+            mode,
+            lang,
+            kind,
+            status,
+        ))
         .tooltip(move |window, cx| tooltip_view(tooltip_theme, vec![line.clone()], window, cx))
 }
 
@@ -344,5 +366,58 @@ mod tests {
             assert_eq!(style.size.width, Some(px(BADGE_BOX).into()));
             assert_eq!(style.size.height, Some(px(BADGE_BOX).into()));
         }
+    }
+
+    #[test]
+    fn session_badge_tooltip_id_resets_when_status_or_presentation_changes() {
+        let base = "badge-session-1";
+        let working = session_badge_tooltip_id(
+            base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &HarnessKind::ClaudeCode,
+            Status::Working,
+        );
+        let working_again = session_badge_tooltip_id(
+            base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &HarnessKind::ClaudeCode,
+            Status::Working,
+        );
+        assert_eq!(working, working_again);
+
+        let needs_you = session_badge_tooltip_id(
+            base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &HarnessKind::ClaudeCode,
+            Status::NeedsYou,
+        );
+        let indonesian = session_badge_tooltip_id(
+            base,
+            ThemeMode::Dark,
+            UiLang::Id,
+            &HarnessKind::ClaudeCode,
+            Status::Working,
+        );
+        let light = session_badge_tooltip_id(
+            base,
+            ThemeMode::Light,
+            UiLang::En,
+            &HarnessKind::ClaudeCode,
+            Status::Working,
+        );
+        let codex = session_badge_tooltip_id(
+            base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &HarnessKind::Codex,
+            Status::Working,
+        );
+        assert_ne!(working, needs_you);
+        assert_ne!(working, indonesian);
+        assert_ne!(working, light);
+        assert_ne!(working, codex);
     }
 }

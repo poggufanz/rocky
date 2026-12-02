@@ -765,5 +765,24 @@ mod tests {
                 assert_eq!(style.size.height, Some(px(band_height(&b0)).into()));
             }
         }
+
+        // Changing status for the same band resets its badge tooltip ID.
+        let kind = crate::ui::harness::HarnessKind::from_id(b0.harness.as_deref());
+        let base = band_badge_id(0, &b0);
+        let tip_working = crate::ui::harness::session_badge_tooltip_id(
+            &base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &kind,
+            Status::Working,
+        );
+        let tip_needs_you = crate::ui::harness::session_badge_tooltip_id(
+            &base,
+            ThemeMode::Dark,
+            UiLang::En,
+            &kind,
+            Status::NeedsYou,
+        );
+        assert_ne!(tip_working, tip_needs_you);
     }
 }
