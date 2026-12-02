@@ -356,8 +356,8 @@
         "id": "Gunakan tipe dasar atau batas yang menyatakan syarat minimum yang diperlukan."
       },
       "recall": {
-        "en": "Where can extends appear in a type declaration?",
-        "id": "Di mana extends dapat muncul pada deklarasi tipe?"
+        "en": "What can extends mean in TypeScript?",
+        "id": "Apa saja makna extends dalam TypeScript?"
       },
       "link": "https://www.typescriptlang.org/docs/handbook/2/generics.html#generic-constraints"
     },
