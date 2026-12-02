@@ -397,8 +397,12 @@ fn properties(
                         .text_color(rgb(theme.text_secondary))
                         .child(label),
                 )
-                .child(div().flex_1().min_w_0().child(value))
+                .child(summary_value_cell(value))
         }))
+}
+
+fn summary_value_cell(value: AnyElement) -> Div {
+    div().flex().items_start().flex_1().min_w_0().child(value)
 }
 
 pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'static str {
@@ -512,9 +516,20 @@ fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::live_files_notice;
+    use gpui::prelude::*;
+    use gpui::{AlignItems, Display, Styled, div};
+
+    use super::{live_files_notice, summary_value_cell};
     use crate::i18n::UiLang;
     use crate::now_model::GraceState;
+
+    #[test]
+    fn summary_value_cell_lets_a_pill_hug_its_text() {
+        let mut el = summary_value_cell(div().into_any_element());
+        let s = el.style();
+        assert_eq!(s.display, Some(Display::Flex));
+        assert_eq!(s.align_items, Some(AlignItems::FlexStart));
+    }
 
     #[test]
     fn live_files_notice_does_not_claim_no_edits_recorded_while_turn_is_live() {

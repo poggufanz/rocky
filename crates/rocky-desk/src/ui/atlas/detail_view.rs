@@ -11,6 +11,7 @@ use crate::cards_model::TooltipLine;
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
+use crate::ui::settings_kit::one_line;
 use crate::ui::status::status_pill;
 use crate::ui::theme::{StatusColors, ThemePalette};
 use crate::ui::tooltip::{mono_font, tooltip_view};
@@ -208,7 +209,7 @@ fn step_column<T: 'static>(
             theme,
             atlas_text(lang, &AtlasMsg::SelectedStep { n: d.n, of: d.of }),
         ))
-        .child(
+        .child(one_line(
             div()
                 .min_w_0()
                 .truncate()
@@ -217,7 +218,7 @@ fn step_column<T: 'static>(
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(theme.text_primary))
                 .child(d.text.clone()),
-        )
+        ))
         .child(
             div()
                 .flex()
@@ -262,12 +263,14 @@ fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
 }
 
 fn mono_value(theme: &ThemePalette, text: String) -> Div {
-    div()
-        .truncate()
-        .font_family(mono_font())
-        .text_size(px(12.5))
-        .text_color(rgb(theme.text_primary))
-        .child(text)
+    one_line(
+        div()
+            .truncate()
+            .font_family(mono_font())
+            .text_size(px(12.5))
+            .text_color(rgb(theme.text_primary))
+            .child(text),
+    )
 }
 
 fn when_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail) -> Div {
@@ -289,7 +292,7 @@ fn turn_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail, now_ms: u64) 
         .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .child(mono_value(theme, local_hhmm(d.turn_start_ms)))
+        .child(mono_value(theme, local_hhmm(d.turn_start_ms)).w_auto())
         .child(status_pill(theme, lang, d.status));
     if matches!(d.status, Status::Working | Status::NeedsYou) {
         let secs = age_secs(now_ms, d.turn_start_ms);

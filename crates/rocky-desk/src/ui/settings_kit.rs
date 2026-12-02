@@ -123,11 +123,14 @@ pub fn note_line(theme: &ThemePalette, text: String) -> Div {
         .child(text)
 }
 
-/// A path or other machine text under a row label, cut to one line. The
-/// text sits in a flex row: gpui measures a truncated child to its full
-/// width there and then shrinks it, where a column would measure it at zero.
+/// Give truncated text a flex row so gpui measures it at its natural width before shrinking it.
+pub fn one_line(text: Div) -> Div {
+    div().flex().w_full().min_w_0().child(text)
+}
+
+/// A path or other machine text under a row label, cut to one line.
 pub fn mono_line(theme: &ThemePalette, text: String) -> Div {
-    div().flex().w_full().min_w_0().child(
+    one_line(
         div()
             .min_w_0()
             .truncate()
@@ -337,4 +340,19 @@ pub fn segments(theme: &ThemePalette, children: Vec<AnyElement>) -> Div {
         .rounded(px(7.0))
         .bg(rgb(theme.bg_surface_hover))
         .children(children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Display, Styled, relative};
+
+    #[test]
+    fn one_line_gives_truncated_text_a_row_parent() {
+        let mut el = one_line(div().truncate().child("x"));
+        let s = el.style();
+        assert_eq!(s.display, Some(Display::Flex));
+        assert_eq!(s.size.width, Some(relative(1.0).into()));
+        assert_eq!(s.min_size.width, Some(px(0.0).into()));
+    }
 }

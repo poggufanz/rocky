@@ -286,13 +286,10 @@ fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
         .justify_between()
         .gap(px(8.0))
         .px(px(2.0))
-        .child(
-            div()
-                .min_w_0()
-                .text_size(px(12.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(card_text(lang, &CardMsg::FlowCaption { turns })),
-        )
+        .child(flow_caption(
+            theme,
+            card_text(lang, &CardMsg::FlowCaption { turns }),
+        ))
         .child(
             div()
                 .flex()
@@ -314,6 +311,15 @@ fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
                     card_text(lang, &CardMsg::FlowLegendWorking),
                 )),
         )
+}
+
+fn flow_caption(theme: &ThemePalette, text: String) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .text_size(px(12.5))
+        .text_color(rgb(theme.text_secondary))
+        .child(text)
 }
 
 fn legend_item(swatch: Div, label: String) -> Div {
@@ -700,6 +706,14 @@ fn paint_strands(bounds: Bounds<Pixels>, strands: &[StrandSpec], window: &mut Wi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_caption_takes_the_free_width() {
+        let mut el = flow_caption(&ThemePalette::dark(), "What each turn touched".into());
+        let s = el.style();
+        assert_eq!(s.flex_grow, Some(1.0));
+        assert_eq!(s.min_size.width, Some(px(0.0).into()));
+    }
 
     #[test]
     fn rows_center_the_shorter_column() {

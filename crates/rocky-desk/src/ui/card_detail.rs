@@ -10,6 +10,7 @@ use crate::card_detail_model::{
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
+use crate::ui::settings_kit::one_line;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{
     DiffLineTone, card_container, card_header, chip_badge, code_block_container,
@@ -601,7 +602,7 @@ fn timeline_step_row(
     );
 
     if let Some(error) = &step.error {
-        content = content.child(
+        content = content.child(one_line(
             div()
                 .min_w_0()
                 .truncate()
@@ -610,7 +611,7 @@ fn timeline_step_row(
                 .font_family(mono_font())
                 .text_color(rgb(theme.text_secondary))
                 .child(error.clone()),
-        );
+        ));
     }
 
     for (sub_label, fact) in &step.subs {
