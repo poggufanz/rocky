@@ -13,6 +13,7 @@ use super::{AtlasAction, OnAtlasAction};
 use crate::atlas_model::StepRef;
 use crate::atlas_model::constellation::{CStar, CSub, ConstellationView, STEP_SPACING};
 use crate::atlas_model::sky::{RowKind, StarKind};
+use crate::cards_model::cut_to_limit;
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
@@ -40,7 +41,7 @@ const FIRST_STEP_GAP: f32 = 16.0;
 /// Ticks closer than this to a placed one are dropped.
 const TICK_MIN_GAP: f32 = 70.0;
 const TICK_W: f32 = 56.0;
-const LABEL_MAX_W: f32 = STEP_SPACING * 2.0 - 8.0;
+const LABEL_MAX_CHARS: usize = 13;
 const LABEL_GAP: f32 = 3.0;
 const HEADER_ICON: f32 = 18.0;
 const LIVE_LINE_W: f32 = 1.5;
@@ -305,17 +306,27 @@ fn header_meta<T: 'static>(
         .child(harness_icon_with_theme(theme, &kind, px(HEADER_ICON)))
         .child(
             div()
+                .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
-        .child(mono_text(11.0, theme.text_secondary).child(session_text(view)))
+        .child(
+            mono_text(11.0, theme.text_secondary)
+                .flex_none()
+                .child(session_text(view)),
+        )
         .child(status_pill(theme, lang, view.status))
-        .child(mono_text(11.5, theme.timer_color(view.status)).child(age))
+        .child(
+            mono_text(11.5, theme.timer_color(view.status))
+                .flex_none()
+                .child(age),
+        )
         .child(
             div()
+                .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(12.0))
                 .text_color(rgb(theme.text_secondary))
@@ -549,7 +560,11 @@ fn add_star<T: 'static>(
     ))
 }
 
-/// Number beside the star, target beyond it; one line, truncated.
+fn label_text(label: &str) -> String {
+    cut_to_limit(label, LABEL_MAX_CHARS)
+}
+
+/// Number and shortened target on a plate that follows their text width.
 fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
     let failed = star.kind == StarKind::Failed;
     let (number_color, target_color) = if failed {
@@ -561,7 +576,9 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
         .absolute()
         .left(px(x + star.radius + LABEL_GAP))
         .top(px(label_top(y, star.radius, star.above)))
-        .max_w(px(LABEL_MAX_W))
+        .bg(rgb(theme.bg_surface))
+        .px(px(2.0))
+        .rounded(px(3.0))
         .flex()
         .gap(px(4.0))
         .child(
@@ -572,9 +589,8 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
         )
         .child(
             mono_text(10.5, target_color)
-                .min_w(px(0.0))
-                .truncate()
-                .child(star.label.clone()),
+                .flex_none()
+                .child(label_text(&star.label)),
         )
 }
 
@@ -634,9 +650,9 @@ mod tests {
     use rocky_proto::pipe::{AgentKey, Status};
 
     use super::{
-        CONSTELLATION_MIN_W, constellation_segments, empty_line, empty_text, is_live, label_top,
-        next_button_disabled, plot_height, plot_width, polyline_color, row_y_at, spawn_point,
-        step_x, sub_star_x, tick_steps,
+        CONSTELLATION_MIN_W, LABEL_MAX_CHARS, constellation_segments, empty_line, empty_text,
+        is_live, label_text, label_top, next_button_disabled, plot_height, plot_width,
+        polyline_color, row_y_at, spawn_point, step_x, sub_star_x, tick_steps,
     };
     use crate::atlas_model::StepRef;
     use crate::atlas_model::constellation::{CStar, CSub, ConstellationView};
@@ -798,6 +814,15 @@ mod tests {
     fn labels_sit_above_or_below_the_star() {
         assert!(label_top(100.0, 4.0, true) < 100.0 - 4.0);
         assert!(label_top(100.0, 4.0, false) > 100.0 + 4.0);
+    }
+
+    #[test]
+    fn step_labels_end_in_an_ellipsis_when_cut() {
+        let long = "C:/SharredData/project/rocky-cli/rocky/crates/rocky-desk/src/ui/flow_view.rs";
+        let out = label_text(long);
+        assert!(out.ends_with('\u{2026}'));
+        assert_eq!(out.chars().count(), LABEL_MAX_CHARS);
+        assert_eq!(label_text("cargo test"), "cargo test");
     }
 
     #[test]
