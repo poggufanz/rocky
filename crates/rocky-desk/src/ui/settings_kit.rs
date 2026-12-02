@@ -47,7 +47,7 @@ pub fn group(theme: &ThemePalette, rows: Vec<AnyElement>) -> Div {
 
 /// The card that holds Remove: same shape, red border.
 pub fn danger_group(theme: &ThemePalette, rows: Vec<AnyElement>) -> Div {
-    group_with_border(theme, rows, theme.status_failed.bg)
+    group_with_border(theme, rows, theme.border_danger)
 }
 
 fn group_with_border(theme: &ThemePalette, rows: Vec<AnyElement>, border: u32) -> Div {
@@ -187,9 +187,16 @@ pub fn toggle_row(
         note,
         Some(switch(theme, on, enabled).into_any_element()),
     )
-    .id(id);
+    .id(id)
+    .border_1()
+    .border_color(gpui::transparent_black())
+    .focus(|s| {
+        s.border_color(rgb(theme.accent))
+            .bg(rgb(theme.bg_surface_hover))
+    });
     if enabled {
         out = out
+            .tab_index(0)
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
             .on_click(handler);
@@ -238,10 +245,10 @@ pub fn button(
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let (fg, border) = match weight {
-        Weight::Normal => (theme.text_primary, Some(theme.border_subtle)),
+        Weight::Normal => (theme.text_primary, Some(theme.border_control)),
         Weight::Quiet => (theme.text_secondary, None),
         Weight::QuietDanger => (theme.status_failed.fg, None),
-        Weight::Danger => (theme.status_failed.fg, Some(theme.status_failed.bg)),
+        Weight::Danger => (theme.status_failed.fg, Some(theme.border_danger)),
     };
     let mut b = div()
         .id(id)
@@ -254,13 +261,17 @@ pub fn button(
         .text_size(px(12.5))
         .whitespace_nowrap()
         .text_color(rgb(fg))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .child(label);
     if let Some(border) = border {
         b = b.bg(rgb(theme.bg_surface)).border_color(rgb(border));
     }
     if enabled {
         b = b
+            .tab_index(0)
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
             .on_click(handler);
@@ -287,17 +298,32 @@ pub fn segment(
         .border_1()
         .text_size(px(12.5))
         .whitespace_nowrap()
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .child(label);
     s = if selected {
         s.bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_subtle))
+            .border_color(rgb(theme.border_control))
             .text_color(rgb(theme.text_primary))
     } else {
         s.border_color(gpui::transparent_black())
             .text_color(rgb(theme.text_secondary))
     };
-    if enabled && !selected {
-        s = s.cursor_pointer().on_click(handler);
+    if enabled {
+        s = s.tab_index(0);
+        if !selected {
+            s = s
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(rgb(theme.bg_surface))
+                        .text_color(rgb(theme.text_primary))
+                })
+                .on_click(handler);
+        }
+    } else {
+        s = s.opacity(0.5);
     }
     s
 }

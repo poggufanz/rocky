@@ -244,8 +244,11 @@ fn search_box<T: 'static>(
         .rounded(px(6.0))
         .bg(rgb(theme.bg_surface))
         .border_1()
-        .border_color(rgb(theme.border_subtle))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .border_color(rgb(theme.border_control))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .text_size(px(12.5))
         .cursor_text()
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -317,16 +320,23 @@ fn activity_card<T: 'static>(
         .gap(px(8.0))
         .p_3()
         .rounded(px(10.0))
-        .bg(rgb(theme.bg_surface))
+        .bg(rgb(if selected {
+            theme.bg_selected
+        } else {
+            theme.bg_surface
+        }))
         .border_1()
         .border_color(rgb(if selected {
-            theme.accent
+            theme.border_control
         } else {
             theme.border_subtle
         }))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(
             cx.listener(move |this, _, window, cx| on_action(this, action.clone(), window, cx)),
         )

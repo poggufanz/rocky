@@ -91,18 +91,23 @@ fn field_label(theme: &ThemePalette, text: String) -> Div {
 fn small_button(theme: &ThemePalette, id: &'static str, label: String) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
+        .tab_index(0)
         .flex_shrink_0()
         .whitespace_nowrap()
         .py(px(3.0))
         .px(px(9.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgb(theme.border_strong))
+        .border_color(rgb(theme.border_control))
         .bg(rgb(theme.bg_surface))
         .cursor_pointer()
         .text_size(px(12.0))
         .text_color(rgb(theme.text_primary))
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .child(label)
 }
 

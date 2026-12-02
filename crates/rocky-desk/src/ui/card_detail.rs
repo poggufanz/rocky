@@ -239,11 +239,16 @@ pub(super) fn quote_label_row<T: 'static>(
                 div()
                     .id(SharedString::from(format!("quote-toggle:{idx}")))
                     .tab_index(0)
+                    .px_1()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme.accent))
                     .cursor_pointer()
                     .hover(|s| s.underline())
+                    .focus(|s| s.border_color(rgb(theme.accent)).underline())
                     .child(card_text(lang, link_msg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_action(this, CardAction::ToggleOriginal(key.clone()), window, cx);
@@ -317,11 +322,17 @@ fn block_view<T: 'static>(
             div().flex().justify_end().child(
                 div()
                     .id(SharedString::from(format!("diff-link:{seq}")))
+                    .tab_index(0)
+                    .px_1()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme.accent))
                     .cursor_pointer()
                     .hover(|s| s.underline())
+                    .focus(|s| s.border_color(rgb(theme.accent)).underline())
                     .child(card_text(lang, &CardMsg::ViewFullDiff))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_action(this, CardAction::OpenDiff(seq), window, cx);

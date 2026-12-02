@@ -42,6 +42,10 @@ pub struct ThemePalette {
     pub bg_elevated: u32,
     pub border_subtle: u32,
     pub border_strong: u32,
+    /// Non-text border for outlined controls and inputs (WCAG 1.4.11 >= 3:1).
+    pub border_control: u32,
+    /// Non-text border for danger controls and cards (WCAG 1.4.11 >= 3:1).
+    pub border_danger: u32,
     pub text_primary: u32,
     pub text_secondary: u32,
     /// Disabled controls and decorative marks. Use secondary for readable small text.
@@ -68,6 +72,8 @@ impl ThemePalette {
             bg_elevated: 0x191D27,
             border_subtle: 0x222632,
             border_strong: 0x2E3444,
+            border_control: 0x626B7E,
+            border_danger: 0xC65B6B,
             text_primary: 0xF3F4F6,
             text_secondary: 0xA1A8B8,
             text_muted: 0x6B7280,
@@ -105,6 +111,8 @@ impl ThemePalette {
             bg_elevated: 0xFFFFFF,
             border_subtle: 0xE0E4EC,
             border_strong: 0xCCD2DE,
+            border_control: 0x7A8396,
+            border_danger: 0xC94656,
             text_primary: 0x202532,
             text_secondary: 0x515A6C,
             text_muted: 0x747D8E,
@@ -149,6 +157,16 @@ impl ThemePalette {
         match status {
             Status::NeedsYou | Status::Working => self.status_colors(status).fg,
             Status::Done | Status::Failed | Status::Idle | Status::Ended => self.text_secondary,
+        }
+    }
+
+    /// Crisp outer focus ring that stays visible on both selected and unselected items.
+    pub(crate) fn focus_ring(&self) -> gpui::BoxShadow {
+        gpui::BoxShadow {
+            color: gpui::rgb(self.accent).into(),
+            offset: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            blur_radius: gpui::px(0.0),
+            spread_radius: gpui::px(1.5),
         }
     }
 }
@@ -262,6 +280,16 @@ mod tests {
             }
             assert_contrast(theme.diff_add_fg, theme.diff_add_bg, 4.5);
             assert_contrast(theme.diff_del_fg, theme.diff_del_bg, 4.5);
+        }
+    }
+
+    #[test]
+    fn control_and_danger_borders_have_non_text_contrast() {
+        for theme in [ThemePalette::dark(), ThemePalette::light()] {
+            for bg in [theme.bg_surface, theme.bg_canvas] {
+                assert_contrast(theme.border_control, bg, 3.0);
+                assert_contrast(theme.border_danger, bg, 3.0);
+            }
         }
     }
 

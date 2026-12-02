@@ -23,15 +23,27 @@ fn button(
         .px_3()
         .py_1()
         .rounded_sm()
+        .border_1()
+        .border_color(rgb(theme.border_control))
         .text_sm()
         .bg(rgb(if enabled {
             theme.bg_selected
         } else {
             theme.bg_surface_hover
         }))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .child(label);
     if enabled {
-        b = b.cursor_pointer().on_click(handler);
+        b = b
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .on_click(handler);
+    } else {
+        b = b.opacity(0.5);
     }
     b
 }

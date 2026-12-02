@@ -456,7 +456,7 @@ pub(crate) fn control(
         .rounded(px(6.0))
         .border_1()
         .border_color(rgb(if selected {
-            theme.accent
+            theme.border_control
         } else {
             theme.border_subtle
         }))
@@ -465,8 +465,12 @@ pub(crate) fn control(
         } else {
             theme.bg_sidebar
         }))
+        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
         .text_size(px(12.0))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
 }

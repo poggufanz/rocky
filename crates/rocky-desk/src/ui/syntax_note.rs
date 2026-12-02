@@ -510,13 +510,17 @@ fn concept_row<T: 'static>(
         .id(SharedString::from(format!(
             "syntax-concept:{note_id}:{concept}"
         )))
+        .tab_index(0)
         .flex()
         .flex_col()
         .px_1()
         .py_1()
         .rounded(px(6.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        .focus(|style| style.border_color(rgb(theme.accent)))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
@@ -594,18 +598,24 @@ fn close_button<T: 'static>(
     let clicked_id = note_id.clone();
     div()
         .id(SharedString::from(format!("syntax-note-close:{note_id}")))
+        .tab_index(0)
         .flex_none()
         .px_2()
         .py_1()
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_color(rgb(theme.border_control))
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        .focus(|style| {
+            style
+                .border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();

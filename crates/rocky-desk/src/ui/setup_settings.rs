@@ -473,12 +473,20 @@ pub fn removed_screen<T: 'static>(
     out.child(
         div()
             .id(SharedString::from("removed-close"))
+            .tab_index(0)
             .px_3()
             .py_1()
             .rounded_sm()
+            .border_1()
+            .border_color(rgb(theme.border_control))
             .text_sm()
             .bg(rgb(theme.bg_selected))
             .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .focus(|s| {
+                s.border_color(rgb(theme.accent))
+                    .shadow(vec![theme.focus_ring()])
+            })
             .child(text(lang, SetupMsg::RemovedClose))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_close(this, cx))),
     )

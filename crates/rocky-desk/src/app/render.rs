@@ -128,6 +128,43 @@ impl Render for DeskView {
 }
 
 impl DeskView {
+    fn is_modal_open(&self, window: &Window) -> bool {
+        let view = self.ctl.view;
+        let width = f32::from(window.viewport_size().width);
+        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let inspector_overlay = self.workspace_state.inspector_placement(width, view)
+            == Some(InspectorPlacement::Overlay);
+        harness_open || inspector_overlay
+    }
+
+    fn step_modal_focus(&self, backwards: bool, window: &mut Window, cx: &Context<Self>) {
+        let step = |window: &mut Window| {
+            if backwards {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+        };
+        let in_modal = |window: &Window| {
+            self.modal_focus.contains_focused(window, cx) && !self.modal_focus.is_focused(window)
+        };
+        step(window);
+        if in_modal(window) {
+            return;
+        }
+        let first_outside = window.focused(cx);
+        for _ in 0..512 {
+            step(window);
+            if in_modal(window) {
+                return;
+            }
+            if window.focused(cx) == first_outside {
+                break;
+            }
+        }
+        self.modal_focus.focus(window);
+    }
+
     fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
@@ -138,11 +175,14 @@ impl DeskView {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
         if key == "tab" {
-            if m.shift {
+            if self.is_modal_open(window) {
+                self.step_modal_focus(m.shift, window, cx);
+            } else if m.shift {
                 window.focus_prev();
             } else {
                 window.focus_next();
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }

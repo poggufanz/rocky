@@ -212,6 +212,8 @@ fn page_arrow<T: 'static>(
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(if enabled {
@@ -219,9 +221,11 @@ fn page_arrow<T: 'static>(
         } else {
             theme.text_muted
         }))
+        .focus(|s| s.border_color(rgb(theme.accent)))
         .child(symbol);
     if enabled {
         btn = btn
+            .tab_index(0)
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
             .on_click(cx.listener(move |this, _, window, cx| {

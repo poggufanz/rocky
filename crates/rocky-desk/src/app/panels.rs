@@ -143,11 +143,20 @@ impl DeskView {
             buttons = buttons.child(
                 div()
                     .id(SharedString::from(id))
+                    .tab_index(0)
                     .px_2()
+                    .py(px(2.0))
                     .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_control))
                     .bg(rgb(theme.bg_surface))
                     .text_sm()
                     .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+                    .focus(|s| {
+                        s.border_color(rgb(theme.accent))
+                            .shadow(vec![theme.focus_ring()])
+                    })
                     .child(tr(lang, &label))
                     .on_click(cx.listener(move |this, _, _, cx| this.answer_autostart(yes, cx))),
             );

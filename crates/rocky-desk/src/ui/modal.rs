@@ -55,7 +55,10 @@ pub fn card_modal<T: 'static>(
             s.bg(rgb(theme.bg_surface_hover))
                 .text_color(rgb(theme.text_primary))
         })
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(cx.listener(move |this, _, window, cx| on_close(this, window, cx)))
         .child(card_text(lang, &CardMsg::CloseCard));
 

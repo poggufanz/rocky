@@ -357,9 +357,14 @@ fn turn_button<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Stateful<Div> {
     button_chrome(theme, div().id(id))
+        .tab_index(0)
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             let (key, start) = target.clone();
             on(this, AtlasAction::ShowTurn(key, start), window, cx);
@@ -595,8 +600,12 @@ fn star_button<T: 'static>(
     .left(px(x - side / 2.0))
     .top(px(y - side / 2.0))
     .id(id)
+    .tab_index(0)
+    .border_1()
+    .border_color(gpui::transparent_black())
     .cursor_pointer()
     .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+    .focus(|s| s.border_color(rgb(theme.accent)))
     .on_click(cx.listener(move |this, _, window, cx| {
         on(this, AtlasAction::SelectStep(step.clone()), window, cx);
     }));
