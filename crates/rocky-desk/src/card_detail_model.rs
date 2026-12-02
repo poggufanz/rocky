@@ -337,6 +337,7 @@ pub struct DetailView {
     pub groups: Vec<QuoteGroup>,
     omitted_edits: u32,
     pub sequence_line: Option<String>,
+    pub sequence_command: Option<String>,
     pub timeline: Vec<Step>,
     pub timeline_more: Option<String>,
     pub coverage: String,
@@ -481,7 +482,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
     });
 
     let (prompt, prompt_is_notice) = prompt_display(&card.prompt, lang);
-    let sequence_line = build_sequence_line(card, &block_by_seq, lang);
+    let (sequence_line, sequence_command) = build_sequence_line(card, &block_by_seq, lang).unzip();
 
     DetailView {
         summary: ActivitySummary::card(card, prompt_title(&card.prompt, lang)),
@@ -491,6 +492,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
         groups,
         omitted_edits: card.more_count,
         sequence_line,
+        sequence_command,
         timeline,
         timeline_more,
         coverage,
@@ -515,7 +517,7 @@ fn build_sequence_line(
     card: &Card,
     block_by_seq: &HashMap<u32, &Block>,
     lang: UiLang,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let seq = card.sequence.as_ref()?;
     match seq {
         Sequence::FixAfterFail {
@@ -583,17 +585,39 @@ fn build_sequence_line(
                 .as_deref()
                 .map(|s| sanitize_single_line(s).trim().to_string())
                 .filter(|s| !s.is_empty());
-            Some(card_text(
+            let line = card_text(
                 lang,
                 &CardMsg::SequenceFixAfterFail {
-                    command: cmd,
+                    command: cmd.clone(),
                     exit_code: *exit_code,
                     edits,
                     error_names,
                 },
-            ))
+            );
+            Some((line, cmd))
         }
     }
+}
+
+/// Removes the wrapping backticks from exact command tokens and returns their display byte ranges.
+pub fn sequence_runs(line: &str, command: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    if command.is_empty() {
+        return (line.to_string(), vec![]);
+    }
+
+    let token = format!("`{command}`");
+    let mut text = String::with_capacity(line.len());
+    let mut ranges = Vec::new();
+    let mut copied = 0;
+    for (index, _) in line.match_indices(&token) {
+        text.push_str(&line[copied..index]);
+        let start = text.len();
+        text.push_str(command);
+        ranges.push(start..text.len());
+        copied = index + token.len();
+    }
+    text.push_str(&line[copied..]);
+    (text, ranges)
 }
 
 fn normalize_and_cut_command(command: &str) -> String {

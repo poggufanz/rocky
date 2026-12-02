@@ -3,7 +3,9 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, FontWeight, SharedString, Stateful, Window, div, px, rgb,
+    AnyElement, App, Bounds, ClickEvent, Div, Element, ElementId, FontWeight, GlobalElementId,
+    InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, Stateful, Style, Window, div,
+    px, rgb, size,
 };
 
 use crate::setup_settings::Tone;
@@ -123,18 +125,129 @@ pub fn note_line(theme: &ThemePalette, text: String) -> Div {
         .child(text)
 }
 
-/// A path or other machine text under a row label, cut to one line. The
-/// text sits in a flex row: gpui measures a truncated child to its full
-/// width there and then shrinks it, where a column would measure it at zero.
+/// Lay out at the natural text width, then fit the painted line to the resolved width.
+pub fn one_line(text: impl Into<SharedString>, style: Div) -> Div {
+    let mut text = text.into();
+    if text.contains(['\r', '\n']) {
+        text = text.replace("\r\n", " ").replace(['\r', '\n'], " ").into();
+    }
+    div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .child(style.min_w_0().overflow_hidden().child(OneLine(text)))
+}
+
+struct OneLine(SharedString);
+
+impl IntoElement for OneLine {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for OneLine {
+    type RequestLayoutState = ShapedLine;
+    type PrepaintState = Option<ShapedLine>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, ShapedLine) {
+        let line = Self::shape(self.0.clone(), window);
+        // Snap the intrinsic width to device pixels so rounding both edges keeps short text intact.
+        let scale = window.scale_factor();
+        let natural_width = (line.width * scale).ceil() / scale;
+        let natural_size = size(natural_width, Self::line_height(window));
+        let id = window.request_measured_layout(Style::default(), move |_, _, _, _| natural_size);
+        (id, line)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        line: &mut ShapedLine,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Option<ShapedLine> {
+        // GPUI 0.2.2 can cache its nowrap text before the flex width is known.
+        let width = bounds.size.width;
+        if line.width <= width {
+            return Some(line.clone());
+        }
+        let ellipsis = Self::shape("…".into(), window);
+        if ellipsis.width > width {
+            return None;
+        }
+        let end = line.index_for_x(width - ellipsis.width).unwrap_or_default();
+        let mut prefix = &self.0[..self.0.floor_char_boundary(end)];
+        while let Some((last, _)) = prefix.char_indices().next_back() {
+            let candidate = Self::shape(format!("{prefix}…").into(), window);
+            if candidate.width <= width {
+                return Some(candidate);
+            }
+            prefix = &prefix[..last];
+        }
+        Some(ellipsis)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut ShapedLine,
+        line: &mut Option<ShapedLine>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(line) = line {
+            #[cfg(all(test, target_os = "windows"))]
+            tests::record_line(&line.text, bounds.size.width, line.width);
+            let _ = line.paint(bounds.origin, Self::line_height(window), window, cx);
+        }
+    }
+}
+
+impl OneLine {
+    fn shape(text: SharedString, window: &Window) -> ShapedLine {
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let run = style.to_run(text.len());
+        window.text_system().shape_line(text, size, &[run], None)
+    }
+
+    fn line_height(window: &Window) -> Pixels {
+        let style = window.text_style();
+        style
+            .line_height
+            .to_pixels(style.font_size, window.rem_size())
+    }
+}
+
+/// A path or other machine text under a row label, cut to one line.
 pub fn mono_line(theme: &ThemePalette, text: String) -> Div {
-    div().flex().w_full().min_w_0().child(
+    one_line(
+        text,
         div()
-            .min_w_0()
-            .truncate()
             .font_family(mono_font())
             .text_size(px(11.5))
-            .text_color(rgb(theme.text_secondary))
-            .child(text),
+            .text_color(rgb(theme.text_secondary)),
     )
 }
 
@@ -337,4 +450,160 @@ pub fn segments(theme: &ThemePalette, children: Vec<AnyElement>) -> Div {
         .rounded(px(7.0))
         .bg(rgb(theme.bg_surface_hover))
         .children(children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Display, Styled, relative};
+
+    #[cfg(target_os = "windows")]
+    thread_local! {
+        static PAINTED_LINES: std::cell::RefCell<Option<Vec<(String, Pixels, Pixels)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn record_line(text: &str, width: Pixels, shaped: Pixels) {
+        PAINTED_LINES.with_borrow_mut(|capture| {
+            if let Some(lines) = capture {
+                lines.push((text.into(), width, shaped));
+            }
+        });
+    }
+
+    #[test]
+    fn one_line_gives_truncated_text_a_row_parent() {
+        let mut el = one_line("x", div());
+        let s = el.style();
+        assert_eq!(s.display, Some(Display::Flex));
+        assert_eq!(s.size.width, Some(relative(1.0).into()));
+        assert_eq!(s.min_size.width, Some(px(0.0).into()));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a Windows desktop and native fonts"]
+    fn native_one_line_fits_resolved_width() {
+        use crate::{i18n::UiLang, ui::status::status_pill};
+        use gpui::{AppContext, Application, Context, Render, WindowOptions};
+        use rocky_proto::pipe::Status;
+        use std::{cell::RefCell, rc::Rc};
+
+        type Rows = Rc<RefCell<Vec<Vec<Bounds<Pixels>>>>>;
+        struct Probe(Rows);
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .flex_col()
+                    .children([480.0, 800.0].map(|width| {
+                        let rows = self.0.clone();
+                        let clock =
+                            probe_line("14:24".into(), 12.5, FontWeight::NORMAL, 0.0).w_auto();
+                        // An odd starting inset puts the left edge between pixels at 150% DPI.
+                        let pane = div()
+                            .flex()
+                            .flex_col()
+                            .w(px(width))
+                            .pl(px(25.0))
+                            .pr(px(23.0));
+                        pane.children([
+                            probe_line(
+                                format!("git{}", "-git-show".repeat(33)),
+                                13.0,
+                                FontWeight::BOLD,
+                                0.0,
+                            ),
+                            probe_line("C:/東京/".repeat(50), 13.0, FontWeight::BOLD, 0.0),
+                            probe_line("ENOENT".repeat(50), 11.0, FontWeight::NORMAL, 8.0),
+                            probe_line("ls -la".into(), 13.0, FontWeight::BOLD, 0.0),
+                            probe_line("14:24:05".into(), 12.5, FontWeight::NORMAL, 0.0),
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(clock)
+                                .child(status_pill(
+                                    &ThemePalette::dark(),
+                                    UiLang::En,
+                                    Status::Working,
+                                ))
+                                .on_children_prepainted(move |bounds, _, _| {
+                                    rows.borrow_mut().push(bounds)
+                                }),
+                        ])
+                    }))
+            }
+        }
+
+        fn probe_line(text: String, size: f32, weight: FontWeight, inset: f32) -> Div {
+            one_line(
+                text,
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(size))
+                    .font_weight(weight)
+                    .pl(px(inset)),
+            )
+        }
+
+        PAINTED_LINES.with_borrow_mut(|capture| *capture = Some(Vec::new()));
+        let rows = Rows::default();
+        let capture = rows.clone();
+        Application::new().run(move |cx| {
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                eprintln!("native scale: {}", window.scale_factor());
+                cx.new(|_| Probe(capture))
+            })
+            .unwrap();
+            cx.quit();
+        });
+
+        let samples = PAINTED_LINES.with_borrow_mut(|capture| capture.take().unwrap());
+        let prefixes = ["git-git-show", "C:/東京/", "ENOENT"];
+        for (text, bounds, drawn_width) in samples.iter() {
+            let preview: String = text.chars().take(24).collect();
+            eprintln!(
+                "{bounds:?} resolved: {preview:?}, final {:?}, {} chars, {drawn_width:?} shaped",
+                text.chars().last(),
+                text.chars().count()
+            );
+        }
+        assert!(samples.len() >= 12);
+        for (index, (text, bounds, drawn_width)) in samples.iter().take(12).enumerate() {
+            let case = index % 6;
+            let viewport_width = if index < 6 { 480.0 } else { 800.0 };
+            let inset = if case == 2 { 8.0 } else { 0.0 };
+            if case < 3 {
+                assert_eq!(*bounds, px(viewport_width - 48.0 - inset));
+                assert!(text.starts_with(prefixes[case]) && text.ends_with('…'));
+            } else {
+                assert_eq!(text, ["ls -la", "14:24:05", "14:24"][case - 3]);
+                assert!((*bounds - drawn_width.ceil()).abs() <= px(1.0));
+            }
+            assert!(drawn_width <= bounds);
+        }
+        for (narrow, wide) in samples[0..3].iter().zip(&samples[6..9]) {
+            assert!(narrow.0.len() < wide.0.len());
+        }
+        let rows = rows.borrow();
+        assert!(rows.len() >= 2);
+        for bounds in rows.iter().take(2) {
+            let [clock, status] = bounds.as_slice() else {
+                panic!("expected timestamp and status")
+            };
+            eprintln!("Turn row: timestamp {clock:?}, status {status:?}");
+            assert_eq!(clock.size.width, samples[5].1);
+            assert!((status.left() - clock.right() - px(8.0)).abs() <= px(1.0));
+            assert!((clock.center().y - status.center().y).abs() <= px(1.0));
+        }
+    }
 }

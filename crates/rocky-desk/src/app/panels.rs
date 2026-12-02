@@ -14,7 +14,7 @@ use crate::translate_model::{
     StatusLine, TranslateAction, TranslateError, quote_lang, status_line,
 };
 use crate::ui::consent::install_row;
-use crate::ui::harness_modal::{HarnessModal, HarnessPanel, harness_modal};
+use crate::ui::harness_modal::{HarnessModal, HarnessPanel, harness_modal, harness_modal_leading};
 use crate::ui::modal::card_modal;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
@@ -79,19 +79,39 @@ impl DeskView {
         )
     }
 
-    pub(super) fn harness_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn harness_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let rows = self.setup.connection_rows(&self.ctl.model.health().setup);
+        let detail = match &self.harness_modal {
+            HarnessModal::Detail(id) => rows.iter().find(|row| &row.harness == id),
+            _ => None,
+        };
+        if detail.is_none() && matches!(self.harness_modal, HarnessModal::Detail(_)) {
+            // A removed row can take the focused detail control with it.
+            self.harness_modal = HarnessModal::Picker;
+            self.modal_focus.focus(window);
+        }
         let notices = crate::setup_settings::unassigned_connection_notices(
             &rows,
             &self.ctl.model.warnings(&crate::clock::local_hhmm),
+        );
+        let leading = harness_modal_leading(
+            theme,
+            lang,
+            &self.harness_modal,
+            cx,
+            Self::show_harness_modal,
         );
         let body = harness_modal(
             theme,
             HarnessPanel {
                 lang,
-                selected: &self.harness_modal,
+                detail,
                 model: &self.setup,
                 requests: &self.requests,
                 rows: &rows,
@@ -111,6 +131,7 @@ impl DeskView {
             theme,
             lang,
             &key,
+            leading,
             body,
             &self.modal_focus,
             cx,

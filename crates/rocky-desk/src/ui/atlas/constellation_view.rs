@@ -3,7 +3,10 @@
 //! row below for each subagent the turn spawned.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, canvas, div, px, rgb};
+use gpui::{
+    App, Context, Div, FontWeight, Pixels, SharedString, Stateful, TextStyle, Window, canvas, div,
+    px, rgb,
+};
 use rocky_proto::pipe::{AgentKey, Status};
 
 use super::sky_paint::{Seg, dashed, faint, line, paint_segs};
@@ -13,12 +16,13 @@ use super::{AtlasAction, OnAtlasAction};
 use crate::atlas_model::StepRef;
 use crate::atlas_model::constellation::{CStar, CSub, ConstellationView, STEP_SPACING};
 use crate::atlas_model::sky::{RowKind, StarKind};
+use crate::cards_model::cut_to_limit;
 use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::{failures_chip, status_pill};
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::command_edit_tooltip;
+use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 use crate::view::{age_secs, short8};
 
 /// Narrowest the constellation plot gets, so a short turn still has room.
@@ -34,14 +38,18 @@ const FOOT_H: f32 = 36.0;
 /// Height of the time tick strip above the plot.
 const TICK_STRIP_H: f32 = 20.0;
 const PRIMARY_ROWS: usize = 3;
-/// Space right of the last star.
-const RIGHT_PAD: f32 = 80.0;
 const FIRST_STEP_GAP: f32 = 16.0;
 /// Ticks closer than this to a placed one are dropped.
 const TICK_MIN_GAP: f32 = 70.0;
 const TICK_W: f32 = 56.0;
+/// Outer width cap leaves a gap between labels two step columns apart.
 const LABEL_MAX_W: f32 = STEP_SPACING * 2.0 - 8.0;
+const LABEL_MAX_CHARS: usize = 13;
 const LABEL_GAP: f32 = 3.0;
+const LABEL_PAD: f32 = 2.0;
+const LABEL_TEXT_GAP: f32 = 4.0;
+const LABEL_NUMBER_SIZE: f32 = 11.5;
+const LABEL_TARGET_SIZE: f32 = 10.5;
 const HEADER_ICON: f32 = 18.0;
 const LIVE_LINE_W: f32 = 1.5;
 const LINE_W: f32 = 1.0;
@@ -94,13 +102,18 @@ fn sub_points(sub: &CSub, sub_idx: usize) -> Vec<(f32, f32)> {
 }
 
 fn plot_width(view: &ConstellationView) -> f32 {
-    let main = view.stars.iter().map(|s| step_x(s.n));
-    let subs = view
-        .subs
+    let main = view
+        .stars
         .iter()
-        .flat_map(|s| (1..=s.stars.len()).map(|j| sub_star_x(s.after_n, j)));
-    let right = main.chain(subs).fold(0.0_f32, f32::max);
-    (right + RIGHT_PAD).max(CONSTELLATION_MIN_W)
+        .map(|star| label_left(step_x(star.n), star.radius));
+    let subs = view.subs.iter().flat_map(|sub| {
+        sub.stars
+            .iter()
+            .enumerate()
+            .map(move |(i, star)| label_left(sub_star_x(sub.after_n, i + 1), star.radius))
+    });
+    let last_label_left = main.chain(subs).fold(0.0_f32, f32::max);
+    (last_label_left + LABEL_MAX_W).max(CONSTELLATION_MIN_W)
 }
 
 /// Steps that get a time tick: x and time, first, failed, and last, minus
@@ -163,6 +176,10 @@ fn label_top(y: f32, radius: f32, above: bool) -> f32 {
     } else {
         y + radius + 5.0
     }
+}
+
+fn label_left(x: f32, radius: f32) -> f32 {
+    x + radius + LABEL_GAP
 }
 
 /// Step guides, row guides, the turn's line, subagent lines, and spawn links.
@@ -305,17 +322,27 @@ fn header_meta<T: 'static>(
         .child(harness_icon_with_theme(theme, &kind, px(HEADER_ICON)))
         .child(
             div()
+                .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
-        .child(mono_text(11.0, theme.text_secondary).child(session_text(view)))
+        .child(
+            mono_text(11.0, theme.text_secondary)
+                .flex_none()
+                .child(session_text(view)),
+        )
         .child(status_pill(theme, lang, view.status))
-        .child(mono_text(11.5, theme.timer_color(view.status)).child(age))
+        .child(
+            mono_text(11.5, theme.timer_color(view.status))
+                .flex_none()
+                .child(age),
+        )
         .child(
             div()
+                .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(12.0))
                 .text_color(rgb(theme.text_secondary))
@@ -549,7 +576,70 @@ fn add_star<T: 'static>(
     ))
 }
 
-/// Number beside the star, target beyond it; one line, truncated.
+fn label_text(label: &str) -> String {
+    cut_to_limit(label, LABEL_MAX_CHARS)
+}
+
+fn label_width(window: &Window, text: &str, size: f32, style: &TextStyle) -> Pixels {
+    text.split('\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            window
+                .text_system()
+                .layout_line(line, px(size), &[style.to_run(line.len())], None)
+                .width
+        })
+        .fold(px(0.0), Pixels::max)
+        .ceil()
+}
+
+fn fit_label_text(
+    text: String,
+    number_width: Pixels,
+    mut width: impl FnMut(&str) -> Pixels,
+) -> String {
+    let available = px(LABEL_MAX_W - 2.0 * LABEL_PAD - LABEL_TEXT_GAP) - number_width;
+    if width(&text) <= available {
+        return text;
+    }
+    let prefix = text.strip_suffix('…').unwrap_or(&text);
+    for (end, _) in prefix.char_indices().rev() {
+        let candidate = format!("{}…", &prefix[..end]);
+        if width(&candidate) <= available {
+            return candidate;
+        }
+    }
+    String::new()
+}
+
+#[derive(gpui::IntoElement)]
+struct LabelTarget {
+    text: String,
+    number: SharedString,
+    color: u32,
+}
+
+impl LabelTarget {
+    fn text_for_display(self, window: &Window) -> String {
+        let mut target_style = window.text_style();
+        target_style.font_family = mono_font().into();
+        let mut number_style = target_style.clone();
+        number_style.font_weight = FontWeight::BOLD;
+        let number_width = label_width(window, &self.number, LABEL_NUMBER_SIZE, &number_style);
+        fit_label_text(self.text, number_width, |text| {
+            label_width(window, text, LABEL_TARGET_SIZE, &target_style)
+        })
+    }
+}
+
+impl RenderOnce for LabelTarget {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // GPUI 0.2.2 can reuse nowrap text shaped before flex assigns its width.
+        mono_text(LABEL_TARGET_SIZE, self.color).child(self.text_for_display(window))
+    }
+}
+
+/// Number and shortened target on a plate above the plotted lines.
 fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
     let failed = star.kind == StarKind::Failed;
     let (number_color, target_color) = if failed {
@@ -557,25 +647,28 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
     } else {
         (theme.text_primary, theme.text_secondary)
     };
+    let number = SharedString::from(star.n.to_string());
     div()
         .absolute()
-        .left(px(x + star.radius + LABEL_GAP))
+        .left(px(label_left(x, star.radius)))
         .top(px(label_top(y, star.radius, star.above)))
         .max_w(px(LABEL_MAX_W))
+        .bg(rgb(theme.bg_surface))
+        .px(px(LABEL_PAD))
+        .rounded(px(3.0))
         .flex()
-        .gap(px(4.0))
+        .gap(px(LABEL_TEXT_GAP))
         .child(
-            mono_text(11.5, number_color)
+            mono_text(LABEL_NUMBER_SIZE, number_color)
                 .flex_none()
                 .font_weight(FontWeight::BOLD)
-                .child(star.n.to_string()),
+                .child(number.clone()),
         )
-        .child(
-            mono_text(10.5, target_color)
-                .min_w(px(0.0))
-                .truncate()
-                .child(star.label.clone()),
-        )
+        .child(LabelTarget {
+            text: label_text(&star.label),
+            number,
+            color: target_color,
+        })
 }
 
 fn star_button<T: 'static>(
@@ -630,13 +723,14 @@ fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{CursorStyle, Hsla, Styled, rgb};
+    use gpui::{CursorStyle, Hsla, Styled, px, rgb};
     use rocky_proto::pipe::{AgentKey, Status};
 
     use super::{
-        CONSTELLATION_MIN_W, constellation_segments, empty_line, empty_text, is_live, label_top,
-        next_button_disabled, plot_height, plot_width, polyline_color, row_y_at, spawn_point,
-        step_x, sub_star_x, tick_steps,
+        CONSTELLATION_MIN_W, LABEL_MAX_CHARS, constellation_segments, empty_line, empty_text,
+        fit_label_text, is_live, label_text, label_top, main_point, next_button_disabled,
+        plot_height, plot_width, polyline_color, row_y_at, spawn_point, star_label, step_x,
+        sub_star_x, tick_steps,
     };
     use crate::atlas_model::StepRef;
     use crate::atlas_model::constellation::{CStar, CSub, ConstellationView};
@@ -645,6 +739,7 @@ mod tests {
     use crate::ui::theme::ThemePalette;
 
     const THEME: &ThemePalette = &ThemePalette::dark();
+    const PLATE_WIDTH: f32 = 104.0;
 
     fn key() -> AgentKey {
         AgentKey {
@@ -740,23 +835,29 @@ mod tests {
     }
 
     #[test]
-    fn plot_is_at_least_min_wide_and_grows_with_steps() {
+    fn plot_is_at_least_min_wide_and_fits_the_last_main_label() {
         let one = view(&[StarKind::Plain], Status::Idle);
         assert_eq!(plot_width(&one), CONSTELLATION_MIN_W);
-        let many = view(&[StarKind::Plain; 20], Status::Idle);
-        assert_eq!(plot_width(&many), step_x(20) + 80.0);
+        let mut many = view(&[StarKind::Plain; 20], Status::Idle);
+        let last = many.stars.last_mut().unwrap();
+        last.radius = 6.0;
+        let right_edge = step_x(last.n) + last.radius + 3.0 + PLATE_WIDTH;
+        assert_eq!(plot_width(&many), right_edge);
     }
 
     #[test]
-    fn plot_grows_for_a_subagent_star_past_the_last_step() {
+    fn plot_fits_the_rightmost_subagent_label_past_the_last_main_step() {
         let mut v = view(&[StarKind::Plain; 2], Status::Idle);
+        let mut last = cstar(3, StarKind::Plain);
+        last.radius = 2.5;
+        let right_edge = sub_star_x(20, 3) + last.radius + 3.0 + PLATE_WIDTH;
         v.subs.push(CSub {
             key: key(),
             label: "sub".into(),
             after_n: 20,
-            stars: vec![cstar(1, StarKind::Plain)],
+            stars: vec![cstar(1, StarKind::Plain), cstar(2, StarKind::Plain), last],
         });
-        assert_eq!(plot_width(&v), sub_star_x(20, 1) + 80.0);
+        assert_eq!(plot_width(&v), right_edge);
     }
 
     #[test]
@@ -798,6 +899,109 @@ mod tests {
     fn labels_sit_above_or_below_the_star() {
         assert!(label_top(100.0, 4.0, true) < 100.0 - 4.0);
         assert!(label_top(100.0, 4.0, false) > 100.0 + 4.0);
+    }
+
+    #[test]
+    fn step_labels_end_in_an_ellipsis_when_cut() {
+        let long = "C:/SharredData/project/rocky-cli/rocky/crates/rocky-desk/src/ui/flow_view.rs";
+        let out = label_text(long);
+        assert!(out.ends_with('\u{2026}'));
+        assert_eq!(out.chars().count(), LABEL_MAX_CHARS);
+        assert_eq!(label_text("cargo test"), "cargo test");
+    }
+
+    #[test]
+    fn step_label_plate_bounds_wide_text_and_multi_digit_steps() {
+        let mut star = cstar(101, StarKind::Plain);
+        star.radius = 6.0;
+        star.label = "東京駅新大阪名古屋札幌路線図".into();
+        let mut next = cstar(103, StarKind::Plain);
+        next.radius = 2.5;
+
+        let mut plate = star_label(THEME, &star, main_point(&star));
+        let style = plate.style();
+        assert_eq!(style.max_size.width, Some(px(PLATE_WIDTH).into()));
+        assert_eq!(style.padding.left, Some(px(2.0).into()));
+        assert_eq!(style.padding.right, Some(px(2.0).into()));
+        assert_eq!(style.background, Some(rgb(THEME.bg_surface).into()));
+        let left = step_x(star.n) + star.radius + 3.0;
+        let next_left = step_x(next.n) + next.radius + 3.0;
+        assert_eq!(style.inset.left, Some(px(left).into()));
+        assert_eq!(
+            star_label(THEME, &next, main_point(&next))
+                .style()
+                .inset
+                .left,
+            Some(px(next_left).into())
+        );
+        assert!(left + PLATE_WIDTH < next_left);
+    }
+
+    #[test]
+    fn step_label_target_fits_after_reserving_number_width() {
+        let text = "abcdefghijklm";
+        let width = |s: &str| px(s.chars().count() as f32 * 6.0);
+        assert_eq!(fit_label_text(text.into(), px(7.0), width), text);
+        let drawn = fit_label_text(text.into(), px(21.0), width);
+        assert_eq!(drawn, "abcdefghijk…");
+        assert!(px(21.0 + 4.0 + 4.0) + width(&drawn) <= px(PLATE_WIDTH));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a Windows desktop and native fonts"]
+    fn step_label_uses_native_fallback_width() {
+        use gpui::{
+            AppContext, Application, Context, FontWeight, IntoElement, Render, Window,
+            WindowOptions, div,
+        };
+
+        struct Probe;
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        Application::new().run(|cx| {
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let mut style = window.text_style();
+                style.font_family = crate::ui::tooltip::mono_font().into();
+                let mut number_style = style.clone();
+                number_style.font_weight = FontWeight::BOLD;
+                let system = window.text_system();
+                let raw = label_text("東京駅新大阪名古屋札幌路線図");
+                let before = system.layout_line(&raw, px(10.5), &[style.to_run(raw.len())], None);
+                let number = system.layout_line("101", px(11.5), &[number_style.to_run(3)], None);
+                let target = super::LabelTarget {
+                    text: raw.clone(),
+                    number: "101".into(),
+                    color: THEME.text_secondary,
+                };
+                let drawn = target.text_for_display(window);
+                let after =
+                    system.layout_line(&drawn, px(10.5), &[style.to_run(drawn.len())], None);
+                let budget = px(PLATE_WIDTH - 2.0 * 2.0 - 4.0) - number.width.ceil();
+                eprintln!(
+                    "step 101 target {raw:?} ({:?}) → {drawn:?} ({:?}), budget {budget:?}",
+                    before.width, after.width
+                );
+                let mono = system.resolve_font(&style.font());
+                assert!(before.runs.iter().any(|run| run.font_id != mono));
+                assert!(before.width.ceil() > budget);
+                assert!(drawn.chars().count() < raw.chars().count());
+                assert!(drawn.ends_with('…'));
+                assert!(after.width.ceil() <= budget);
+                cx.new(|_| Probe)
+            })
+            .unwrap();
+            cx.quit();
+        });
     }
 
     #[test]

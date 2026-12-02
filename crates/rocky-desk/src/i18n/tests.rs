@@ -500,6 +500,18 @@ fn command_edit_labels_match_the_file_and_timeline_copy() {
 }
 
 #[test]
+fn card_modal_title_reads_in_both_languages() {
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::CardModalTitle),
+        "Change card"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::CardModalTitle),
+        "Kartu perubahan"
+    );
+}
+
+#[test]
 fn card_copy_matches_brief_details() {
     use rocky_proto::cards::CoverageReason;
 
@@ -730,6 +742,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::FlowReadBy { .. }
         | CardMsg::FlowChangedBy { .. }
         | CardMsg::FlowOpenLatest
+        | CardMsg::CardModalTitle
         | CardMsg::CloseCard
         | CardMsg::TranslatedFrom { .. }
         | CardMsg::ShowOriginal
@@ -737,7 +750,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    83
+    84
 }
 
 #[test]

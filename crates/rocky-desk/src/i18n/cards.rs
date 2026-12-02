@@ -188,6 +188,7 @@ pub enum CardMsg {
         n: u32,
     },
     FlowOpenLatest,
+    CardModalTitle,
     CloseCard,
     TranslatedFrom {
         from: QuoteLang,
@@ -360,6 +361,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::FlowChangedBy { n: 1 },
         CardMsg::FlowChangedBy { n: 3 },
         CardMsg::FlowOpenLatest,
+        CardMsg::CardModalTitle,
         CardMsg::CloseCard,
         CardMsg::TranslatedFrom {
             from: QuoteLang::Id,
@@ -561,6 +563,7 @@ fn card_en(msg: &CardMsg) -> String {
             format!("changed by {n} {}", plural(u64::from(*n), "agent", "agents"))
         }
         CardMsg::FlowOpenLatest => "Opens the latest card".to_string(),
+        CardMsg::CardModalTitle => "Change card".to_string(),
         CardMsg::CloseCard => "Close".to_string(),
         CardMsg::TranslatedFrom { from } => match from {
             QuoteLang::Id => "translated from Indonesian".to_string(),
@@ -715,6 +718,7 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::FlowReadBy { n } => format!("dibaca {n} agen"),
         CardMsg::FlowChangedBy { n } => format!("diubah {n} agen"),
         CardMsg::FlowOpenLatest => "Buka kartu terakhir".to_string(),
+        CardMsg::CardModalTitle => "Kartu perubahan".to_string(),
         CardMsg::CloseCard => "Tutup".to_string(),
         CardMsg::TranslatedFrom { from } => match from {
             QuoteLang::Id => "diterjemahkan dari bahasa Indonesia".to_string(),

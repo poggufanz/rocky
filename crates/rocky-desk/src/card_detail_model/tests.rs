@@ -1272,6 +1272,50 @@ fn old_flow_step_renders_unchanged() {
 }
 
 #[test]
+fn sequence_runs_strip_the_backticks_around_the_command() {
+    let (text, ranges) = sequence_runs(
+        "`npm test` failed (exit 1). Edited src/auth.ts. `npm test` passed.",
+        "npm test",
+    );
+    assert_eq!(
+        text,
+        "npm test failed (exit 1). Edited src/auth.ts. npm test passed."
+    );
+    assert_eq!(ranges, vec![0..8, 46..54]);
+}
+
+#[test]
+fn sequence_runs_keep_backticks_inside_the_command() {
+    let (text, ranges) = sequence_runs("`echo `date`` failed (exit 1).", "echo `date`");
+    assert_eq!(text, "echo `date` failed (exit 1).");
+    assert_eq!(ranges, vec![0..11]);
+}
+
+#[test]
+fn sequence_runs_match_exact_tokens_and_return_utf8_byte_ranges() {
+    let command = "cek café";
+    let line = "Édit cek café. `cek café lain`. `cek café` gagal. `cek café` lulus.";
+    let (text, ranges) = sequence_runs(line, command);
+    let prefix = "Édit cek café. `cek café lain`. ";
+    assert_eq!(text, format!("{prefix}{command} gagal. {command} lulus."));
+    let first = prefix.len();
+    let second = first + "cek café gagal. ".len();
+    assert_eq!(ranges, vec![first..first + 9, second..second + 9]);
+    for range in ranges {
+        assert_eq!(&text[range], command);
+    }
+}
+
+#[test]
+fn sequence_runs_accept_empty_input() {
+    assert_eq!(
+        sequence_runs("keep `` intact", ""),
+        ("keep `` intact".into(), vec![])
+    );
+    assert_eq!(sequence_runs("", "npm test"), (String::new(), vec![]));
+}
+
+#[test]
 fn sequence_sentence_en_and_id_for_fail_edit_pass() {
     let mut card = sample_card("c-seq", 1_000, Some(5_000));
     card.blocks = vec![sample_block(1, "src/auth.ts", Vec::new())];
@@ -1298,6 +1342,7 @@ fn sequence_sentence_en_and_id_for_fail_edit_pass() {
         en_view.sequence_line.as_deref(),
         Some("`npm test` failed (exit 1). Edited src/auth.ts. `npm test` passed.")
     );
+    assert_eq!(en_view.sequence_command.as_deref(), Some("npm test"));
 
     let (mut id_model, _) = DetailModel::open("c-seq".to_string(), 1, None);
     id_model.on_detail(
@@ -1315,6 +1360,7 @@ fn sequence_sentence_en_and_id_for_fail_edit_pass() {
         id_view.sequence_line.as_deref(),
         Some("`npm test` gagal (exit 1). src/auth.ts diedit. `npm test` lulus.")
     );
+    assert_eq!(id_view.sequence_command.as_deref(), Some("npm test"));
 
     card.sequence = Some(Sequence::FixAfterFail {
         command: "npm test".to_string(),
@@ -1417,6 +1463,10 @@ fn sequence_sentence_cuts_long_command_and_sanitizes_control_chars() {
     let expected_cmd = format!("{}\u{2026}", "x".repeat(79));
     assert_eq!(expected_cmd.chars().count(), 80);
     assert_eq!(
+        long_view.sequence_command.as_deref(),
+        Some(expected_cmd.as_str())
+    );
+    assert_eq!(
         long_view.sequence_line.as_deref(),
         Some(
             format!(
@@ -1446,6 +1496,10 @@ fn sequence_sentence_cuts_long_command_and_sanitizes_control_chars() {
         .expect("sequence_line should be Some");
     assert!(!line.chars().any(|c| c.is_control()), "got {line:?}");
     assert_eq!(
+        ctrl_view.sequence_command.as_deref(),
+        Some("npm test --watch")
+    );
+    assert_eq!(
         line,
         "`npm test --watch` failed (exit 1). Edited src/auth.ts. `npm test --watch` passed."
     );
@@ -1460,6 +1514,7 @@ fn card_without_sequence_has_no_sequence_line() {
         panic!("expected Ready state");
     };
     assert_eq!(view.sequence_line, None);
+    assert_eq!(view.sequence_command, None);
 }
 
 #[test]
@@ -1533,6 +1588,7 @@ fn sequence_sentence_is_none_when_no_edit_seq_resolves_to_block() {
         panic!("expected Ready state");
     };
     assert_eq!(view.sequence_line, None);
+    assert_eq!(view.sequence_command, None);
 }
 
 #[test]

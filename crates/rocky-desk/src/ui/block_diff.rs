@@ -12,7 +12,7 @@ use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{
-    DiffLineTone, back_button, card_container, card_header, code_block_container, diff_code_line,
+    DiffLineTone, card_container, card_header, code_block_container, diff_code_line,
     path_symbol_text, tooltip_view,
 };
 
@@ -30,14 +30,6 @@ pub fn block_diff_view<T: 'static>(
         .map(|d| (d.card_id(), d.seq(), d.page()))
         .unwrap_or(("none", 0, 0));
     let mut out = div().flex().flex_col().gap_2();
-
-    out = out.child(back_button(
-        theme,
-        "diff-back",
-        card_text(lang, &CardMsg::BackDone),
-        move |this, window, cx| on_action(this, CardAction::BackFromDiff, window, cx),
-        cx,
-    ));
 
     match diff.map(DiffModel::state) {
         None | Some(DiffState::Loading) => {

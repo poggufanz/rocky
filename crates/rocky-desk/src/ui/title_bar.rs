@@ -4,8 +4,8 @@ use std::sync::{Arc, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, FontWeight, Image, ImageFormat, SharedString, Stateful, Window,
-    WindowControlArea, div, img, px, rgb,
+    App, ClickEvent, Div, FontWeight, Image, ImageFormat, RenderOnce, SharedString, Stateful,
+    Window, WindowControlArea, div, img, px, rgb, svg,
 };
 
 use crate::cards_model::TooltipLine;
@@ -90,31 +90,74 @@ pub(crate) fn brand(theme: &ThemePalette) -> Div {
         )
 }
 
+fn theme_toggle_icon(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Dark => "icons/sun.svg",
+        ThemeMode::Light => "icons/moon.svg",
+    }
+}
+
+fn theme_toggle_id(mode: ThemeMode) -> SharedString {
+    SharedString::from(match mode {
+        ThemeMode::Dark => "theme-toggle-dark",
+        ThemeMode::Light => "theme-toggle-light",
+    })
+}
+
 pub(crate) fn theme_toggle(
     lang: UiLang,
     mode: ThemeMode,
     on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let theme = mode.palette();
-    let (glyph, label) = match mode {
-        ThemeMode::Dark => ("\u{2600}\u{fe0e}", Msg::UseLightTheme),
-        ThemeMode::Light => ("\u{263e}", Msg::UseDarkTheme),
-    };
-    let label = TooltipLine::text(format!("{} (t)", tr(lang, &label)));
-    kit::button(
-        theme,
-        SharedString::from("theme-toggle"),
-        glyph.to_string(),
-        kit::Weight::Quiet,
-        true,
+) -> impl IntoElement {
+    ThemeToggle {
+        lang,
+        mode,
         on_theme_toggle,
-    )
-    .tab_index(0)
-    .w(px(28.0))
-    .mx_1()
-    .px_0()
-    .text_center()
-    .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx))
+    }
+}
+
+#[derive(gpui::IntoElement)]
+struct ThemeToggle<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
+    lang: UiLang,
+    mode: ThemeMode,
+    on_theme_toggle: F,
+}
+
+impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeToggle<F> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = self.mode.palette();
+        let label = match self.mode {
+            ThemeMode::Dark => Msg::UseLightTheme,
+            ThemeMode::Light => Msg::UseDarkTheme,
+        };
+        let label = TooltipLine::text(format!("{} (t)", tr(self.lang, &label)));
+        // Keep keyboard focus when the mode-specific id resets the tooltip state.
+        let focus = window.use_state(cx, |_, cx| cx.focus_handle().tab_index(0).tab_stop(true));
+        kit::button(
+            theme,
+            theme_toggle_id(self.mode),
+            String::new(),
+            kit::Weight::Quiet,
+            true,
+            self.on_theme_toggle,
+        )
+        .tab_index(0)
+        .track_focus(focus.read(cx))
+        .w(px(28.0))
+        .min_h(px(24.0))
+        .mx_1()
+        .px_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            svg()
+                .path(theme_toggle_icon(self.mode))
+                .size(px(14.0))
+                .text_color(rgb(theme.text_secondary)),
+        )
+        .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx))
+    }
 }
 
 /// Marks a bar segment as the window's drag handle. Only segments without
@@ -188,5 +231,24 @@ fn caption_button(
         button.hover(|s| s.bg(rgb(CLOSE_HOVER_BG)).text_color(gpui::white()))
     } else {
         button.hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_toggle_icon_is_an_svg_per_mode() {
+        assert_eq!(theme_toggle_icon(ThemeMode::Dark), "icons/sun.svg");
+        assert_eq!(theme_toggle_icon(ThemeMode::Light), "icons/moon.svg");
+    }
+
+    #[test]
+    fn theme_toggle_id_differs_per_mode() {
+        assert_ne!(
+            theme_toggle_id(ThemeMode::Dark),
+            theme_toggle_id(ThemeMode::Light)
+        );
     }
 }

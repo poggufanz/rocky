@@ -8,7 +8,7 @@ use crate::cards_model::{ActivitySummary, TooltipLine, last_path_segment};
 use crate::clock::{local_hhmmss, relative_time};
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::{GraceState, LiveDetail};
-use crate::ui::card_detail::{quote_label_row, related_section, timeline_section};
+use crate::ui::card_detail::{SectionInset, quote_label_row, related_section, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction, activity_status};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
@@ -258,8 +258,11 @@ pub(crate) fn inspector<T: 'static>(
             files
         });
         content = content.child(asked).child(quotes).child(files);
-        if view.timeline.is_empty() && view.sequence_line.is_none() && view.timeline_more.is_none()
-        {
+        let sequence = view
+            .sequence_line
+            .as_deref()
+            .zip(view.sequence_command.as_deref());
+        if view.timeline.is_empty() && sequence.is_none() && view.timeline_more.is_none() {
             content = content.child(empty_section(
                 theme,
                 lang,
@@ -273,16 +276,17 @@ pub(crate) fn inspector<T: 'static>(
                 theme,
                 lang,
                 model.card_id(),
-                view.sequence_line.as_deref(),
+                sequence,
                 &view.timeline,
                 view.timeline_more.as_deref(),
+                SectionInset::Panel,
             ));
         }
         let earlier = model.related_rows(lang);
         content = content.child(if earlier.is_empty() {
             empty_attempts(theme, lang)
         } else {
-            related_section(theme, lang, model.card_id(), &earlier)
+            related_section(theme, lang, model.card_id(), &earlier, SectionInset::Panel)
         });
         content = content.child(kit::note_line(theme, view.coverage.clone()));
         if let Some(outside) = &view.outside {
@@ -397,8 +401,12 @@ fn properties(
                         .text_color(rgb(theme.text_secondary))
                         .child(label),
                 )
-                .child(div().flex_1().min_w_0().child(value))
+                .child(summary_value_cell(value))
         }))
+}
+
+fn summary_value_cell(value: AnyElement) -> Div {
+    div().flex().items_start().flex_1().min_w_0().child(value)
 }
 
 pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'static str {
@@ -512,9 +520,20 @@ fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::live_files_notice;
+    use gpui::prelude::*;
+    use gpui::{AlignItems, Display, Styled, div};
+
+    use super::{live_files_notice, summary_value_cell};
     use crate::i18n::UiLang;
     use crate::now_model::GraceState;
+
+    #[test]
+    fn summary_value_cell_lets_a_pill_hug_its_text() {
+        let mut el = summary_value_cell(div().into_any_element());
+        let s = el.style();
+        assert_eq!(s.display, Some(Display::Flex));
+        assert_eq!(s.align_items, Some(AlignItems::FlexStart));
+    }
 
     #[test]
     fn live_files_notice_does_not_claim_no_edits_recorded_while_turn_is_live() {

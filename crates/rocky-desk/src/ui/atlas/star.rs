@@ -2,7 +2,7 @@
 //! legend swatches that explain it.
 
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, div, px, rgb};
+use gpui::{Div, FontWeight, PathBuilder, canvas, div, point, px, rgb};
 
 use crate::atlas_model::sky::StarKind;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
@@ -55,21 +55,14 @@ pub(crate) fn failed_disc(theme: &ThemePalette, side: f32, radius: f32) -> Div {
         .border_color(rgb(theme.status_failed.fg))
 }
 
-/// A thin bar of the failed star's cross, centered in the `side` box.
-fn cross_bar(theme: &ThemePalette, side: f32, radius: f32, horizontal: bool) -> Div {
-    let length = radius;
-    let (w, h) = if horizontal {
-        (length, CROSS_BAR_H)
-    } else {
-        (CROSS_BAR_H, length)
-    };
-    div()
-        .absolute()
-        .left(px((side - w) / 2.0))
-        .top(px((side - h) / 2.0))
-        .w(px(w))
-        .h(px(h))
-        .bg(rgb(theme.status_failed.fg))
+/// The failed star's two diagonals in box coordinates.
+fn failed_cross(side: f32, radius: f32) -> [((f32, f32), (f32, f32)); 2] {
+    let center = side / 2.0;
+    let half = radius * 0.5;
+    let offset = half * std::f32::consts::FRAC_1_SQRT_2;
+    let near = center - offset;
+    let far = center + offset;
+    [((near, near), (far, far)), ((near, far), (far, near))]
 }
 
 /// The dashed ring that marks the selected star.
@@ -98,10 +91,29 @@ pub(crate) fn star(theme: &ThemePalette, kind: StarKind, radius: f32, selected: 
     let mut el = div().relative().flex_none().size(px(side));
     el = match kind {
         StarKind::Plain => el.child(centered(side, 2.0 * radius).bg(rgb(theme.text_primary))),
-        StarKind::Failed => el
-            .child(failed_disc(theme, side, radius))
-            .child(cross_bar(theme, side, radius, true))
-            .child(cross_bar(theme, side, radius, false)),
+        StarKind::Failed => {
+            let color = rgb(theme.status_failed.fg);
+            el.child(failed_disc(theme, side, radius)).child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let at = |(x, y)| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                        for (a, b) in failed_cross(side, radius) {
+                            let mut path = PathBuilder::stroke(px(CROSS_BAR_H));
+                            path.move_to(at(a));
+                            path.line_to(at(b));
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(side)),
+            )
+        }
         StarKind::Running => live(el, side, radius, theme.status_running.fg),
         StarKind::Waiting => live(el, side, radius, theme.status_attention.fg),
     };
@@ -196,11 +208,41 @@ pub(crate) fn star_caption(text: String, color: u32) -> Div {
 mod tests {
     use gpui::{BorderStyle, Fill, Hsla, Styled, rgb};
 
-    use super::{failed_disc, hit_side, selection_ring, star, star_box};
+    use super::{CROSS_BAR_H, failed_cross, failed_disc, hit_side, selection_ring, star, star_box};
     use crate::atlas_model::sky::StarKind;
     use crate::ui::theme::ThemePalette;
 
     const THEME: &ThemePalette = &ThemePalette::dark();
+
+    #[test]
+    fn failed_cross_is_two_diagonals() {
+        let diagonals = failed_cross(star_box(4.5), 4.5);
+        for ((ax, ay), (bx, by)) in diagonals {
+            assert!((bx - ax).abs() > 0.0 && (by - ay).abs() > 0.0);
+            assert!(
+                ((bx - ax).abs() - (by - ay).abs()).abs() < 1e-4,
+                "45 degrees"
+            );
+        }
+        let [first, second] = diagonals.map(|((ax, ay), (bx, by))| (bx - ax) * (by - ay));
+        assert!(first * second < 0.0, "opposite slopes");
+    }
+
+    #[test]
+    fn failed_cross_stays_inside_the_disc() {
+        for radius in [2.5_f32, 4.5, 6.0] {
+            let side = star_box(radius);
+            let c = side / 2.0;
+            for (a, b) in failed_cross(side, radius) {
+                assert_eq!(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), (c, c));
+                for (x, y) in [a, b] {
+                    let arm = (x - c).hypot(y - c);
+                    assert!((arm - radius * 0.5).abs() < 1e-4, "arm half-length");
+                    assert!(arm.hypot(CROSS_BAR_H / 2.0) < radius);
+                }
+            }
+        }
+    }
 
     #[test]
     fn failed_star_has_red_ring() {
