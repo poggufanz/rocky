@@ -138,6 +138,17 @@ pub enum NoteEvent {
     Closed,
 }
 
+/// The mode a desk drew one syntax note in: the explanation, or a recall question.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteMode {
+    /// The note shows the explanation directly.
+    #[default]
+    Explain,
+    /// The note asks the recall question first.
+    Recall,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::pipe::{AgentKey, ClientMsg, DiffSyntaxNote, ServerMsg, decode, encode};

@@ -60,6 +60,7 @@ use crate::cards::detail::syntax::{LiveLine, first_live_line};
 use crate::cards::store::{Before, ObjectRead, StoreReader, Version, read_object};
 use crate::syntax_pack::PackCoverage;
 
+mod exposure;
 mod repo_reader;
 
 use repo_reader::RepoReader;
