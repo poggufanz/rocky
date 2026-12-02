@@ -20,6 +20,52 @@ const PULSE_MS: u64 = 1_200;
 const PULSE_MIN_OPACITY: f32 = 0.45;
 const PULSE_MAX_OPACITY: f32 = 1.0;
 
+/// Checks the OS reduced-motion preference (`SPI_GETCLIENTAREAANIMATION` on Windows),
+/// falling back safely to `false` on other platforms or if the OS query fails.
+pub(crate) fn prefers_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled: i32 = 1;
+        // SAFETY: `enabled` is a valid stack `BOOL` out-pointer for `SPI_GETCLIENTAREAANIMATION`.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn enter_frame(delta: f32, reduced: bool) -> (f32, f32) {
+    if reduced {
+        (1.0, 0.0)
+    } else {
+        (delta, ENTER_OFFSET_PX * (1.0 - delta))
+    }
+}
+
+fn slide_frame(delta: f32, reduced: bool) -> (f32, f32) {
+    if reduced {
+        (1.0, 0.0)
+    } else {
+        (delta, SLIDE_RIGHT_OFFSET_PX * (1.0 - delta))
+    }
+}
+
+fn pulse_opacity(delta: f32, reduced: bool) -> f32 {
+    if reduced { 1.0 } else { delta }
+}
+
 /// Maps a staggered animation's progress (`0.0..=1.0`) to one item's progress (`0.0..=1.0`).
 ///
 /// The combined animation spans `run_ms + min(index, 8) * step_ms`.
@@ -69,6 +115,13 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
     run_ms: u32,
     delay_ms: u32,
 ) -> AnimationElement<E> {
+    let reduced = prefers_reduced_motion();
+    if reduced {
+        return el.with_animation(id, Animation::new(Duration::ZERO), move |el, delta| {
+            let (opacity, offset) = enter_frame(delta, true);
+            el.opacity(opacity).relative().top(px(offset))
+        });
+    }
     let active_ms =
         run_ms.saturating_add((index.min(MAX_STAGGER_INDEX) as u32).saturating_mul(step_ms));
     let total_ms = delay_ms.saturating_add(active_ms);
@@ -85,9 +138,8 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
             ease(stagger(shifted, index, step_ms, run_ms))
         }),
         |el, delta| {
-            el.opacity(delta)
-                .relative()
-                .top(px(ENTER_OFFSET_PX * (1.0 - delta)))
+            let (opacity, offset) = enter_frame(delta, false);
+            el.opacity(opacity).relative().top(px(offset))
         },
     )
 }
@@ -97,13 +149,18 @@ pub(crate) fn slide_from_right<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
 ) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(Duration::ZERO), |el, delta| {
+            let (opacity, offset) = slide_frame(delta, true);
+            el.opacity(opacity).relative().left(px(offset))
+        });
+    }
     el.with_animation(
         id,
         Animation::new(Duration::from_millis(SLIDE_RIGHT_RUN_MS)).with_easing(ease_out_quint()),
         |el, delta| {
-            el.opacity(delta)
-                .relative()
-                .left(px(SLIDE_RIGHT_OFFSET_PX * (1.0 - delta)))
+            let (opacity, offset) = slide_frame(delta, false);
+            el.opacity(opacity).relative().left(px(offset))
         },
     )
 }
@@ -113,18 +170,35 @@ pub(crate) fn pulse<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
 ) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(Duration::ZERO), |el, delta| {
+            el.opacity(pulse_opacity(delta, true))
+        });
+    }
     el.with_animation(
         id,
         Animation::new(Duration::from_millis(PULSE_MS))
             .repeat()
             .with_easing(pulsating_between(PULSE_MIN_OPACITY, PULSE_MAX_OPACITY)),
-        |el, delta| el.opacity(delta),
+        |el, delta| el.opacity(pulse_opacity(delta, false)),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stagger;
+    use super::{enter_frame, pulse_opacity, slide_frame, stagger};
+
+    #[test]
+    fn reduced_motion_skips_offsets_fades_and_pulse() {
+        for delta in [0.0, 0.25, 0.5, 1.0] {
+            assert_eq!(enter_frame(delta, true), (1.0, 0.0));
+            assert_eq!(slide_frame(delta, true), (1.0, 0.0));
+            assert_eq!(pulse_opacity(delta, true), 1.0);
+        }
+        assert_eq!(enter_frame(0.0, false), (0.0, 6.0));
+        assert_eq!(slide_frame(0.0, false), (0.0, 12.0));
+        assert_eq!(pulse_opacity(0.45, false), 0.45);
+    }
 
     #[test]
     fn stagger_starts_at_zero_and_ends_at_one_for_first_item() {

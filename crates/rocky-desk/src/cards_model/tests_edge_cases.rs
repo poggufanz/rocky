@@ -426,6 +426,46 @@ fn not_yet_requested_renders_loading_until_page_reply() {
 }
 
 #[test]
+fn inactive_connection_never_sticks_on_loading_empty_msg() {
+    use crate::view::Conn;
+
+    let inactive = [
+        Conn::Disconnected,
+        Conn::KeepsCrashing,
+        Conn::Unresponsive,
+        Conn::VersionMismatch,
+        Conn::ServerUnverified,
+    ];
+    let fresh = CardsModel::new();
+    for conn in inactive {
+        assert_eq!(fresh.empty_msg_with_conn(conn), CardMsg::Empty, "{conn:?}");
+        assert_eq!(
+            fresh.empty_msg_for_conn(None, conn),
+            CardMsg::Empty,
+            "{conn:?}"
+        );
+    }
+    assert_eq!(
+        fresh.empty_msg_with_conn(Conn::Connecting),
+        CardMsg::Loading
+    );
+    assert_eq!(fresh.empty_msg_with_conn(Conn::Connected), CardMsg::Loading);
+    assert_eq!(fresh.empty_msg_with_conn(Conn::TiedToJob), CardMsg::Loading);
+
+    // Even when a request was mid-flight when the pipe dropped, inactive conn leaves Loading.
+    let mut mid_load = CardsModel::new();
+    let _ = mid_load.request_first_page(1);
+    assert!(mid_load.loading());
+    for conn in inactive {
+        assert_eq!(
+            mid_load.empty_msg_with_conn(conn),
+            CardMsg::Empty,
+            "{conn:?}"
+        );
+    }
+}
+
+#[test]
 fn failed_ack_ends_first_page_loading_and_preserves_items() {
     let mut model = CardsModel::new();
     let _ = model.request_first_page(1);

@@ -55,17 +55,24 @@ pub fn needs_you_bar<T: 'static>(
     let project = bar.project.clone();
     let open = div()
         .id(SharedString::from(format!("atlas-open-{}", project.0)))
+        .tab_index(0)
         .flex_shrink_0()
         .whitespace_nowrap()
         .py(px(4.0))
         .px(px(10.0))
         .rounded(px(6.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .cursor_pointer()
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .bg(rgb(theme.status_attention.bg))
         .text_color(rgb(theme.status_attention.fg))
         .hover(|s| s.opacity(0.85))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
                 this,
@@ -194,6 +201,7 @@ fn layout_segment<T: 'static>(
 ) -> Stateful<Div> {
     let mut seg = div()
         .id(SharedString::from(format!("atlas-layout-{key}")))
+        .tab_index(0)
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -204,6 +212,10 @@ fn layout_segment<T: 'static>(
         .whitespace_nowrap()
         .cursor_pointer()
         .text_size(px(12.5))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SetLayout(target), window, cx);
         }));

@@ -85,7 +85,7 @@ impl WorkspaceState {
 
     pub(crate) fn inspector_placement(&self, width: f32, view: View) -> Option<InspectorPlacement> {
         match view {
-            View::Consent | View::Removed => None,
+            View::Consent | View::Removed | View::Settings => None,
             View::BlockDiff => Some(InspectorPlacement::Overlay),
             _ => self
                 .inspector_open

@@ -85,7 +85,12 @@ fn project_button<T: 'static>(
     let id = row.id.clone();
     let mut button = row_body(theme, lang, row, selected)
         .id(SharedString::from(format!("atlas-project-{idx}")))
+        .tab_index(0)
         .cursor_pointer()
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectProject(id.clone()), window, cx);
         }));

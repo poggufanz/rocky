@@ -143,11 +143,25 @@ impl DeskView {
             buttons = buttons.child(
                 div()
                     .id(SharedString::from(id))
-                    .px_2()
+                    .tab_index(0)
+                    .min_w(px(24.0))
+                    .min_h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_3()
+                    .py(px(2.0))
                     .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(theme.border_control))
                     .bg(rgb(theme.bg_surface))
                     .text_sm()
                     .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+                    .focus(|s| {
+                        s.border_color(rgb(theme.accent))
+                            .shadow(vec![theme.focus_ring()])
+                    })
                     .child(tr(lang, &label))
                     .on_click(cx.listener(move |this, _, _, cx| this.answer_autostart(yes, cx))),
             );
@@ -366,6 +380,7 @@ impl DeskView {
         let install_busy = self.requests.pending(&RequestKind::TranslateInstall(pair));
         let remove_busy = self.requests.pending(&RequestKind::TranslateRemove);
         let asked = self.translate.asking();
+        let asking_remove = self.translate.asking_remove();
 
         let mut buttons: Vec<AnyElement> = Vec::new();
         let install = match sl {
@@ -393,7 +408,7 @@ impl DeskView {
                 cx,
             ));
         }
-        if can_remove {
+        if can_remove && !asking_remove {
             buttons.push(translate_button(
                 theme,
                 lang,
@@ -420,6 +435,9 @@ impl DeskView {
         if let Some(asked) = asked {
             let confirm_busy = self.requests.pending(&RequestKind::TranslateInstall(asked));
             extras.push(translate_ask(theme, lang, editable, confirm_busy, cx));
+        }
+        if asking_remove {
+            extras.push(translate_remove_ask(theme, lang, editable, remove_busy, cx));
         }
         if let Some(err) = self.translate.error() {
             extras
@@ -495,6 +513,44 @@ fn translate_button(
         }),
     )
     .into_any_element()
+}
+
+/// The inline remove confirmation with Remove and Cancel.
+fn translate_remove_ask(
+    theme: &ThemePalette,
+    lang: UiLang,
+    editable: bool,
+    remove_busy: bool,
+    cx: &mut Context<DeskView>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(kit::note_line(
+            theme,
+            setup_text(lang, SetupMsg::TranslateRemoveAsk),
+        ))
+        .child(translate_button(
+            theme,
+            lang,
+            "translate:remove-confirm",
+            busy_label(remove_busy, SetupMsg::RemoveConfirm),
+            (kit::Weight::Danger, editable && !remove_busy),
+            TranslateAction::ConfirmRemove,
+            cx,
+        ))
+        .child(translate_button(
+            theme,
+            lang,
+            "translate:remove-cancel",
+            SetupMsg::TranslateCancel,
+            (kit::Weight::Quiet, editable && !remove_busy),
+            TranslateAction::CancelRemove,
+            cx,
+        ))
+        .into_any_element()
 }
 
 /// The inline download question with Download and Cancel.

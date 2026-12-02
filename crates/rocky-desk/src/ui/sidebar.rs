@@ -13,7 +13,6 @@ use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::notices::setup_status_chip;
-use crate::ui::status::dot_el;
 use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::title_bar::{Tab, brand, theme_toggle};
 use crate::ui::tooltip::tooltip_view;
@@ -50,6 +49,8 @@ pub(crate) struct Sidebar<'a> {
     pub compact: bool,
     pub show_projects: bool,
     pub connections: String,
+    pub notices: usize,
+    pub conn_error: bool,
     pub now_ms: u64,
 }
 
@@ -176,6 +177,8 @@ pub(crate) fn sidebar<T: 'static>(
                     theme,
                     data.lang,
                     data.connections,
+                    data.notices,
+                    data.conn_error,
                     cx.listener(move |this, _, window, cx| {
                         on(this, WorkspaceAction::Connections, window, cx);
                     }),
@@ -265,6 +268,17 @@ fn project_card<T: 'static>(
         .flat_map(char::to_uppercase)
         .collect();
     let id = project.id.clone();
+    let status_label = TooltipLine::text(tr(data.lang, &Msg::Status(project.status)));
+    let status_badge = div()
+        .id(SharedString::from(format!("project-status:{}", id.0)))
+        .flex_none()
+        .w(px(12.0))
+        .text_center()
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme.status_colors(project.status).fg))
+        .tooltip(move |window, cx| tooltip_view(theme, vec![status_label.clone()], window, cx))
+        .child(status_symbol(project.status));
     let header = control(
         theme,
         format!("project:{}", id.0),
@@ -295,7 +309,7 @@ fn project_card<T: 'static>(
                     .items_center()
                     .gap_1()
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(dot_el(theme.status_colors(project.status).fg)),
+                    .child(status_badge),
             )
             .child(quiet_time(theme, data.lang, data.now_ms, project.last_ms)),
     )
@@ -370,6 +384,16 @@ fn project_card<T: 'static>(
     card
 }
 
+fn status_symbol(status: Status) -> &'static str {
+    match status {
+        Status::Working => "●",
+        Status::NeedsYou => "!",
+        Status::Failed => "×",
+        Status::Done => "✓",
+        Status::Idle | Status::Ended => "○",
+    }
+}
+
 fn agent_row<T: 'static>(
     data: &Sidebar<'_>,
     project: &WorkspaceProject,
@@ -381,13 +405,7 @@ fn agent_row<T: 'static>(
     let active = data.active != Tab::Settings
         && data.project == Some(&project.id)
         && data.session == Some(&session.id);
-    let icon = match session.status {
-        Status::Working => "●",
-        Status::NeedsYou => "!",
-        Status::Failed => "×",
-        Status::Done => "✓",
-        Status::Idle | Status::Ended => "○",
-    };
+    let icon = status_symbol(session.status);
     let project = project.id.clone();
     let id = session.id.clone();
     control(theme, format!("project-session:{}:{id}", project.0), active)
@@ -456,7 +474,7 @@ pub(crate) fn control(
         .rounded(px(6.0))
         .border_1()
         .border_color(rgb(if selected {
-            theme.accent
+            theme.border_control
         } else {
             theme.border_subtle
         }))
@@ -465,8 +483,12 @@ pub(crate) fn control(
         } else {
             theme.bg_sidebar
         }))
+        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
         .text_size(px(12.0))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
 }

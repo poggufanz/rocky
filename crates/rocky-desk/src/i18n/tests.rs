@@ -551,9 +551,12 @@ fn card_copy_matches_brief_details() {
 
     assert_eq!(
         card_text(UiLang::Id, &CardMsg::BackDone),
-        "\u{2039} Selesai"
+        "\u{2039} Kembali ke kartu"
     );
-    assert_eq!(card_text(UiLang::En, &CardMsg::BackDone), "\u{2039} Done");
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::BackDone),
+        "\u{2039} Back to card"
+    );
     assert_eq!(card_text(UiLang::Id, &CardMsg::Loading), "Memuat\u{2026}");
     assert_eq!(card_text(UiLang::En, &CardMsg::Loading), "Loading\u{2026}");
     assert_eq!(
@@ -584,7 +587,7 @@ fn card_copy_matches_brief_details() {
     assert_eq!(card_text(UiLang::En, &CardMsg::BashGroupAfter), "ran");
     assert_eq!(
         card_text(UiLang::Id, &CardMsg::BashUncertain),
-        "\u{00b7} agent tidak pasti"
+        "\u{00b7} agen tidak pasti"
     );
     assert_eq!(
         card_text(UiLang::En, &CardMsg::BashUncertain),

@@ -146,6 +146,7 @@ fn window_segment<T: 'static>(
 ) -> Stateful<Div> {
     let seg = div()
         .id(SharedString::from(format!("atlas-window-{key}")))
+        .tab_index(0)
         .py(px(3.0))
         .px(px(9.0))
         .rounded(px(6.0))
@@ -153,6 +154,10 @@ fn window_segment<T: 'static>(
         .whitespace_nowrap()
         .cursor_pointer()
         .text_size(px(12.0))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SetWindow(target), window, cx);
         }));
@@ -564,8 +569,12 @@ fn star_button<T: 'static>(
         .id(SharedString::from(format!(
             "atlas-star-{band_idx}-{star_idx}"
         )))
+        .tab_index(0)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| s.border_color(rgb(theme.accent)))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectStep(step.clone()), window, cx);
         }));

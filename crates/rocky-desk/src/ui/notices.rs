@@ -15,10 +15,12 @@ pub fn setup_status_chip(
     theme: &'static ThemePalette,
     lang: UiLang,
     summary: String,
+    notices: usize,
+    conn_error: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let label = TooltipLine::text(tr(lang, &Msg::Setup(SetupMsg::Connections)));
-    kit::button(
+    let mut chip = kit::button(
         theme,
         SharedString::from("setup-status"),
         summary,
@@ -26,9 +28,21 @@ pub fn setup_status_chip(
         true,
         on_click,
     )
-    .text_color(rgb(theme.text_secondary))
-    .tab_index(0)
-    .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx))
+    .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx));
+    if conn_error {
+        chip = chip
+            .bg(rgb(theme.status_failed.bg))
+            .border_color(rgb(theme.border_danger))
+            .text_color(rgb(theme.status_failed.fg));
+    } else if notices > 0 {
+        chip = chip
+            .bg(rgb(theme.status_attention.bg))
+            .border_color(rgb(theme.status_attention.fg))
+            .text_color(rgb(theme.status_attention.fg));
+    } else {
+        chip = chip.text_color(rgb(theme.text_secondary));
+    }
+    chip
 }
 
 /// Renders the diagnostic messages with their paths in Settings.

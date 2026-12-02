@@ -527,7 +527,7 @@ fn card_en(msg: &CardMsg) -> String {
         }
         .to_string(),
         CardMsg::RelatedMoreFiles { n } => format!("+{n} more"),
-        CardMsg::BackDone => "\u{2039} Done".to_string(),
+        CardMsg::BackDone => "\u{2039} Back to card".to_string(),
         CardMsg::SettingCards => "Change cards".to_string(),
         CardMsg::NoticeConsent => {
             "Change cards keep your prompts and the agent's words on this machine. You can turn them off in Settings."
@@ -584,8 +584,8 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::MetaImportant { n } => format!("{n} penting"),
         CardMsg::MoreEdits { n } => format!("+{n} edit lagi"),
         CardMsg::YouAsked => "Kamu minta".to_string(),
-        CardMsg::AgentSaid => "Kata agent".to_string(),
-        CardMsg::NoAgentWords => "Kata agent tidak tercatat di edit ini".to_string(),
+        CardMsg::AgentSaid => "Kata agen".to_string(),
+        CardMsg::NoAgentWords => "Kata agen tidak tercatat di edit ini".to_string(),
         CardMsg::MainAgent => "utama".to_string(),
         CardMsg::Duration { secs } => {
             if *secs < 60 {
@@ -598,7 +598,7 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::CoveragePartial { reasons } => {
             coverage_partial("Sebagian", reasons, UiLang::Id)
         }
-        CardMsg::OutsideFiles { n } => format!("{n} file berubah di luar agent"),
+        CardMsg::OutsideFiles { n } => format!("{n} file berubah di luar agen"),
         CardMsg::ViewFullDiff => "Lihat perubahan".to_string(),
         CardMsg::DiffNotStored => "Kode edit ini sudah tidak tersimpan".to_string(),
         CardMsg::SyntaxNotePack { pack } => {
@@ -654,7 +654,7 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::CommandEditedFiles { n } => format!("cmd · {n} file diedit"),
         CardMsg::BashGroupBefore { n } => format!("{n} file berubah saat"),
         CardMsg::BashGroupAfter => "berjalan".to_string(),
-        CardMsg::BashUncertain => "\u{00b7} agent tidak pasti".to_string(),
+        CardMsg::BashUncertain => "\u{00b7} agen tidak pasti".to_string(),
         CardMsg::ExportedTooltip => "publik (menurut kode)".to_string(),
         CardMsg::TimelineHeading => "Urutan".to_string(),
         CardMsg::SequenceEditsMore { first, more } => {
@@ -690,10 +690,10 @@ fn card_id(msg: &CardMsg) -> String {
         }
         .to_string(),
         CardMsg::RelatedMoreFiles { n } => format!("+{n} lagi"),
-        CardMsg::BackDone => "\u{2039} Selesai".to_string(),
+        CardMsg::BackDone => "\u{2039} Kembali ke kartu".to_string(),
         CardMsg::SettingCards => "Kartu perubahan".to_string(),
         CardMsg::NoticeConsent => {
-            "Kartu perubahan menyimpan prompt dan kata agent di mesin ini. Bisa dimatikan di Settings."
+            "Kartu perubahan menyimpan prompt dan kata agen di mesin ini. Bisa dimatikan di Pengaturan."
                 .to_string()
         }
         CardMsg::TaskNoticePrompt => "Notifikasi task latar".to_string(),
@@ -701,19 +701,19 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::AgentSession => "Sesi agen".to_string(),
         CardMsg::FailuresChip { n } => format!("{n} gagal"),
         CardMsg::FlowCaption { turns } => {
-            format!("Yang dibaca dan diubah tiap agent di {turns} turn terakhir")
+            format!("Yang dibaca dan diubah tiap agen di {turns} turn terakhir")
         }
         CardMsg::FlowLegendRead => "dibaca".to_string(),
         CardMsg::FlowLegendChanged => "diubah".to_string(),
         CardMsg::FlowLegendWorking => "sedang bekerja".to_string(),
         CardMsg::FlowEmpty => {
-            "Belum ada file yang dibaca atau diubah. File muncul di sini setelah agent membaca atau mengubahnya."
+            "Belum ada file yang dibaca atau diubah. File muncul di sini setelah agen membaca atau mengubahnya."
                 .to_string()
         }
-        CardMsg::FlowMoreAgents { n } => format!("+{n} agent lama"),
+        CardMsg::FlowMoreAgents { n } => format!("+{n} agen lama"),
         CardMsg::FlowMoreFiles { n } => format!("+{n} file lagi"),
-        CardMsg::FlowReadBy { n } => format!("dibaca {n} agent"),
-        CardMsg::FlowChangedBy { n } => format!("diubah {n} agent"),
+        CardMsg::FlowReadBy { n } => format!("dibaca {n} agen"),
+        CardMsg::FlowChangedBy { n } => format!("diubah {n} agen"),
         CardMsg::FlowOpenLatest => "Buka kartu terakhir".to_string(),
         CardMsg::CloseCard => "Tutup".to_string(),
         CardMsg::TranslatedFrom { from } => match from {

@@ -7,13 +7,16 @@ use gpui::{
 };
 use rocky_proto::pipe::Health;
 
-use crate::i18n::{Msg, SetupMsg, UiLang, tr};
+use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::requests::Requests;
 use crate::setup_settings::{
     Control, RemoveFlow, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, home_short, repo_rows,
 };
 use crate::ui::settings_kit::{self as kit, Weight};
 use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::mono_font;
+
+const REMOVED_MAX_W: f32 = 640.0;
 
 /// What a Settings control asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,7 +80,7 @@ pub(crate) fn action_button<T: 'static>(
     )
 }
 
-fn weighted_button<T: 'static>(
+pub(crate) fn weighted_button<T: 'static>(
     theme: &ThemePalette,
     id: String,
     label: String,
@@ -106,12 +109,12 @@ struct Ctx<'a, T: 'static> {
     requests: &'a Requests,
     model: &'a SetupSettings,
     on_action: OnAction<T>,
-    home: Option<String>,
+    home: Option<&'a str>,
 }
 
 impl<T: 'static> Ctx<'_, T> {
     fn short(&self, path: &str) -> String {
-        home_short(path, self.home.as_deref())
+        home_short(path, self.home)
     }
 }
 
@@ -391,11 +394,13 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
 /// Everything the setup part of Settings shows, from agent tools down to
 /// Remove Rocky. Switches and repos wait for the first answers; Remove does
 /// not, because removal must work in every state.
+#[allow(clippy::too_many_arguments)]
 pub fn setup_sections<T: 'static>(
     theme: &'static ThemePalette,
     model: &SetupSettings,
     requests: &Requests,
     health: &Health,
+    home: Option<&str>,
     lang: UiLang,
     on_action: OnAction<T>,
     cx: &mut Context<T>,
@@ -406,7 +411,7 @@ pub fn setup_sections<T: 'static>(
         requests,
         model,
         on_action,
-        home: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
+        home,
     };
     let mut out = div().flex().flex_col().gap_2();
     let repos = repo_rows(model.repos(), model.pending(), &health.capture);
@@ -444,44 +449,103 @@ pub fn removed_lines(lang: UiLang, home: &str, cleanup_errors: u32) -> Vec<Strin
 
 /// The final screen after Remove Rocky: where the data stays and how to
 /// remove the command line. Its button quits the desk.
+#[allow(clippy::too_many_arguments)]
 pub fn removed_screen<T: 'static>(
     theme: &ThemePalette,
     lang: UiLang,
     home: &str,
     cleanup_errors: u32,
     notes: &[String],
+    copied: bool,
+    on_copy: fn(&mut T, &mut Context<T>),
     on_close: fn(&mut T, &mut Context<T>),
     cx: &mut Context<T>,
 ) -> impl IntoElement {
-    let mut out = div()
-        .id(SharedString::from("removed"))
+    let mut content = div()
+        .w_full()
+        .max_w(px(REMOVED_MAX_W))
         .flex()
         .flex_col()
         .gap_2()
-        .p_3()
+        .child(heading(lang, SetupMsg::RemovedHeading));
+    for line in removed_lines(lang, home, cleanup_errors) {
+        if line == UNINSTALL_COMMAND {
+            let copy_label = if copied {
+                workspace_text(lang, "Copied", "Tersalin")
+            } else {
+                workspace_text(lang, "Copy", "Salin")
+            };
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font())
+                            .text_sm()
+                            .text_color(rgb(theme.text_primary))
+                            .child(UNINSTALL_COMMAND),
+                    )
+                    .child(kit::button(
+                        theme,
+                        SharedString::from("removed-copy-uninstall"),
+                        copy_label.to_string(),
+                        Weight::Normal,
+                        true,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| on_copy(this, cx)),
+                    )),
+            );
+        } else {
+            content = content.child(div().text_sm().child(line));
+        }
+    }
+    for note in notes {
+        content = content.child(div().text_sm().child(note.clone()));
+    }
+    content = content.child(
+        div().flex().pt_2().child(
+            div()
+                .id(SharedString::from("removed-close"))
+                .tab_index(0)
+                .px_3()
+                .py_1()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(theme.border_control))
+                .text_sm()
+                .bg(rgb(theme.bg_selected))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+                .focus(|s| {
+                    s.border_color(rgb(theme.accent))
+                        .shadow(vec![theme.focus_ring()])
+                })
+                .child(text(lang, SetupMsg::RemovedClose))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_close(this, cx))),
+        ),
+    );
+    div()
+        .id(SharedString::from("removed"))
+        .flex()
+        .flex_col()
+        .items_center()
+        .p_4()
         .size_full()
         .overflow_y_scroll()
         .bg(rgb(theme.bg_canvas))
         .text_color(rgb(theme.text_primary))
-        .child(heading(lang, SetupMsg::RemovedHeading));
-    for line in removed_lines(lang, home, cleanup_errors) {
-        out = out.child(div().text_sm().child(line));
-    }
-    for note in notes {
-        out = out.child(div().text_sm().child(note.clone()));
-    }
-    out.child(
-        div()
-            .id(SharedString::from("removed-close"))
-            .px_3()
-            .py_1()
-            .rounded_sm()
-            .text_sm()
-            .bg(rgb(theme.bg_selected))
-            .cursor_pointer()
-            .child(text(lang, SetupMsg::RemovedClose))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_close(this, cx))),
-    )
+        .child(content)
 }
 
 #[cfg(test)]

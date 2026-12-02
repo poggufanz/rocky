@@ -3,6 +3,7 @@
 use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, SharedString, Window, div, px, rgb};
 
+use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::requests::{RequestKind, Requests};
 use crate::setup_settings::{
@@ -11,9 +12,12 @@ use crate::setup_settings::{
 };
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
-use crate::ui::setup_settings::{OnAction, SettingsAction, action_button, error_line};
+use crate::ui::setup_settings::{
+    OnAction, SettingsAction, action_button, error_line, weighted_button,
+};
 use crate::ui::sidebar::control;
 use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::tooltip_view;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum HarnessModal {
@@ -241,12 +245,13 @@ fn harness_detail<T: 'static>(
             workspace_text(lang, "Unavailable", "Tidak tersedia").into(),
         ));
     }
-    for path in &row.paths {
+    for (idx, path) in row.paths.iter().enumerate() {
+        let short = home_short(path, data.home);
+        let tip = TooltipLine::text(&short);
         detail = detail.child(
-            div()
-                .text_sm()
-                .font_family(crate::ui::tooltip::mono_font())
-                .child(home_short(path, data.home)),
+            kit::mono_line(theme, short)
+                .id(SharedString::from(format!("harness-path:{id}:{idx}")))
+                .tooltip(move |window, cx| tooltip_view(theme, vec![tip.clone()], window, cx)),
         );
     }
     if let Some(version) = row.version_notice(lang) {
@@ -300,11 +305,11 @@ fn harness_detail<T: 'static>(
         on_action,
     ));
     if row.on {
-        buttons = buttons.child(action_button(
+        buttons = buttons.child(weighted_button(
             theme,
             format!("manage-harness-remove:{id}"),
             workspace_text(lang, "Remove", "Hapus").into(),
-            editable,
+            (kit::Weight::QuietDanger, editable),
             set(false),
             cx,
             on_action,
@@ -327,7 +332,7 @@ fn harness_detail<T: 'static>(
     {
         let mut lines = div().flex().flex_col().gap_1().child(kit::section(
             theme,
-            tr(lang, &Msg::Setup(SetupMsg::Connections)),
+            workspace_text(lang, "Diagnostics", "Diagnostik").into(),
             None,
         ));
         for note in &row.diagnostics {

@@ -2,7 +2,7 @@
 //! routes their answers, and runs Remove Rocky through to the final screen.
 //! Decisions live in `setup_settings`; drawing lives in `ui/setup_settings.rs`.
 
-use gpui::{Context, Div};
+use gpui::{ClipboardItem, Context, Div};
 use rocky_proto::pipe::{ClientMsg, CmdName};
 
 use super::{DeskView, now_ms};
@@ -11,7 +11,7 @@ use crate::i18n::{Msg, SetupMsg, tr};
 use crate::repo_banner::{BannerPlace, banner_places};
 use crate::requests::{Outcome as RequestOutcome, RequestKind};
 use crate::settings_view::View;
-use crate::setup_settings::{CloseAction, Control, SetupSettings, close_action};
+use crate::setup_settings::{CloseAction, Control, SetupSettings, UNINSTALL_COMMAND, close_action};
 use crate::ui::repo_banner::repo_banner;
 use crate::ui::setup_settings::{SettingsAction, setup_sections};
 use crate::view::RepoGroup;
@@ -112,6 +112,13 @@ impl DeskView {
         }
     }
 
+    /// Copy the uninstall command from the final removed screen.
+    pub(super) fn copy_uninstall_command(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(UNINSTALL_COMMAND.to_string()));
+        self.removed_copied_until = Some(now_ms().saturating_add(1_500));
+        cx.notify();
+    }
+
     /// The final screen's button, and closing the window on it: ask the daemon
     /// to quit, and exit. When the daemon does not answer in time the pump
     /// exits the desk anyway.
@@ -188,6 +195,7 @@ impl DeskView {
             &self.setup,
             &self.requests,
             self.ctl.model.health(),
+            self.home_dir.as_deref(),
             self.ctl.ui_lang,
             Self::handle_setup_action,
             cx,

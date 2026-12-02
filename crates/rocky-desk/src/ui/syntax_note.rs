@@ -18,13 +18,14 @@ use rocky_proto::syntax::{
     ItemKind, NoteMode, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation,
 };
 
+use crate::cards_model::TooltipLine;
 use crate::cards_nav::CardAction;
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::{FrameSlot, note_pack};
 use crate::ui::cards_view::OnCardAction;
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::mono_font;
+use crate::ui::tooltip::{mono_font, tooltip_view};
 
 /// Wire ids of the Rust path and import concepts (`rocky-facts` `SyntaxConceptId` 35 to 37).
 ///
@@ -241,8 +242,33 @@ fn drawn_relations<'a>(note: &'a SyntaxNote, drawn: &[u8]) -> Vec<&'a SyntaxRela
 }
 
 /// One relation line: a label column in secondary text, a mono head, then the detail.
-fn relation_row(theme: &ThemePalette, row: &RelationRow) -> Div {
-    let mut line = div().flex().items_center().gap_2().min_w_0().px_1();
+fn relation_row(
+    theme: &'static ThemePalette,
+    note_id: &str,
+    idx: usize,
+    row: &RelationRow,
+) -> Stateful<Div> {
+    let mut tip_parts = Vec::new();
+    if !row.label.is_empty() {
+        tip_parts.push(row.label.as_str());
+    }
+    if !row.head.is_empty() {
+        tip_parts.push(row.head.as_str());
+    }
+    if !row.detail.is_empty() {
+        tip_parts.push(row.detail.as_str());
+    }
+    let tip = TooltipLine::text(tip_parts.join(" · "));
+    let mut line = div()
+        .id(SharedString::from(format!(
+            "syntax-relation:{note_id}:{idx}"
+        )))
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .px_1()
+        .tooltip(move |window, cx| tooltip_view(theme, vec![tip.clone()], window, cx));
     // The label cell stays even when empty so a doc row lines up under the rows above it.
     line = line.child(
         div()
@@ -350,7 +376,8 @@ pub(crate) fn live_syntax_note<T: 'static>(
         for relation in drawn_relations(note, &drawn) {
             for row in relation_rows(relation, lang) {
                 relations += 1;
-                relation_blocks = relation_blocks.child(relation_row(theme, &row));
+                relation_blocks =
+                    relation_blocks.child(relation_row(theme, &note_id, relations, &row));
             }
         }
     }
@@ -510,13 +537,17 @@ fn concept_row<T: 'static>(
         .id(SharedString::from(format!(
             "syntax-concept:{note_id}:{concept}"
         )))
+        .tab_index(0)
         .flex()
         .flex_col()
         .px_1()
         .py_1()
         .rounded(px(6.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        .focus(|style| style.border_color(rgb(theme.accent)))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
@@ -594,18 +625,24 @@ fn close_button<T: 'static>(
     let clicked_id = note_id.clone();
     div()
         .id(SharedString::from(format!("syntax-note-close:{note_id}")))
+        .tab_index(0)
         .flex_none()
         .px_2()
         .py_1()
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_color(rgb(theme.border_control))
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        .focus(|style| {
+            style
+                .border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();

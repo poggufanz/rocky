@@ -9,6 +9,7 @@ use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
 
 use crate::atlas_model::ProjectId;
 use crate::i18n::{CardMsg, UiLang};
+use crate::view::Conn;
 pub(crate) use rows::{
     block_kind, block_status, cut_to_limit, format_symbol, last_path_segment, prompt_display,
     prompt_title, repo_name, sanitize_single_line, status_chip,
@@ -229,10 +230,29 @@ impl CardsModel {
         }
     }
 
+    /// Copy shown when the list has no visible rows, never sticking on "Loading…" while inactive.
+    pub fn empty_msg_with_conn(&self, conn: Conn) -> CardMsg {
+        if conn.is_inactive() {
+            CardMsg::Empty
+        } else {
+            self.empty_msg()
+        }
+    }
+
     /// Copy for an empty list shown for one project: when other projects have
     /// cards, say this project has none instead of "No cards yet".
     pub fn empty_msg_for(&self, project: Option<&ProjectId>) -> CardMsg {
         match self.empty_msg() {
+            CardMsg::Empty if project.is_some() && !self.items.is_empty() => {
+                CardMsg::EmptyForProject
+            }
+            other => other,
+        }
+    }
+
+    /// Project-scoped empty message that avoids showing "Loading…" while disconnected.
+    pub fn empty_msg_for_conn(&self, project: Option<&ProjectId>, conn: Conn) -> CardMsg {
+        match self.empty_msg_with_conn(conn) {
             CardMsg::Empty if project.is_some() && !self.items.is_empty() => {
                 CardMsg::EmptyForProject
             }

@@ -193,6 +193,7 @@ pub enum SetupMsg {
     TranslateDownload,
     TranslateRetry,
     TranslateRemove,
+    TranslateRemoveAsk,
     TranslateCancel,
     TranslateConsentAsk,
     TranslateBusy,
@@ -389,6 +390,7 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::TranslateDownload,
         SetupMsg::TranslateRetry,
         SetupMsg::TranslateRemove,
+        SetupMsg::TranslateRemoveAsk,
         SetupMsg::TranslateCancel,
         SetupMsg::TranslateConsentAsk,
         SetupMsg::TranslateBusy,
@@ -593,6 +595,9 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::TranslateDownload => "Download".to_string(),
         SetupMsg::TranslateRetry => "Retry".to_string(),
         SetupMsg::TranslateRemove => "Remove downloaded files".to_string(),
+        SetupMsg::TranslateRemoveAsk => {
+            "Remove the downloaded translation files (\u{2248}20 MB)?".to_string()
+        }
         SetupMsg::TranslateCancel => "Cancel".to_string(),
         SetupMsg::TranslateConsentAsk => {
             "Download about 20 MB from registry.npmjs.org and storage.googleapis.com? Your text never leaves this machine."
@@ -807,6 +812,9 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::TranslateDownload => "Unduh".to_string(),
         SetupMsg::TranslateRetry => "Coba lagi".to_string(),
         SetupMsg::TranslateRemove => "Hapus file unduhan".to_string(),
+        SetupMsg::TranslateRemoveAsk => {
+            "Hapus file terjemahan yang diunduh (\u{2248}20 MB)?".to_string()
+        }
         SetupMsg::TranslateCancel => "Batal".to_string(),
         SetupMsg::TranslateConsentAsk => {
             "Unduh sekitar 20 MB dari registry.npmjs.org dan storage.googleapis.com? Teksmu tidak pernah keluar dari mesin ini."

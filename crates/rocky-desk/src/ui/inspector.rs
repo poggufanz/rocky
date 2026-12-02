@@ -144,23 +144,23 @@ pub(crate) fn inspector<T: 'static>(
                 )
                 .child(close_button(theme, lang, cx, on)),
         )
-        .child(
-            div().flex().child(
-                kit::button(
-                    theme,
-                    SharedString::from("inspector-open-diff"),
-                    card_text(lang, &CardMsg::ViewFullDiff),
-                    kit::Weight::Normal,
-                    diff.is_some(),
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(seq) = diff {
-                            on(this, CardAction::OpenDiff(seq), window, cx);
-                        }
-                    }),
-                )
-                .when(diff.is_some(), |button| button.tab_index(0)),
-            ),
-        );
+        .child(div().flex().child({
+            let diff_tip =
+                TooltipLine::text(format!("{} (d)", card_text(lang, &CardMsg::ViewFullDiff)));
+            kit::button(
+                theme,
+                SharedString::from("inspector-open-diff"),
+                card_text(lang, &CardMsg::ViewFullDiff),
+                kit::Weight::Normal,
+                diff.is_some(),
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(seq) = diff {
+                        on(this, CardAction::OpenDiff(seq), window, cx);
+                    }
+                }),
+            )
+            .tooltip(move |window, cx| tooltip_view(theme, vec![diff_tip.clone()], window, cx))
+        }));
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
     if let Some(summary) = summary {
         let files = ready.map(|(_, view)| view.file_count_text(lang));
@@ -401,6 +401,24 @@ fn properties(
         }))
 }
 
+pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'static str {
+    match grace {
+        None => workspace_text(
+            lang,
+            "File changes appear once the turn finishes.",
+            "Perubahan file muncul setelah giliran selesai.",
+        ),
+        Some(GraceState::JustFinished) => {
+            workspace_text(lang, "Recording file changes…", "Mencatat perubahan file…")
+        }
+        Some(GraceState::Stopped | GraceState::Offline) => workspace_text(
+            lang,
+            "File changes are recorded when a turn completes.",
+            "Perubahan file tercatat saat giliran selesai.",
+        ),
+    }
+}
+
 pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -> Div {
     let asked = section(
         theme,
@@ -440,14 +458,13 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
         .gap_3()
         .child(asked)
         .children(note)
-        .child(empty_section(
-            theme,
-            lang,
-            "Files changed",
-            "File yang diubah",
-            "No file edits recorded",
-            "Perubahan file tidak tercatat",
-        ))
+        .child(
+            section(
+                theme,
+                workspace_text(lang, "Files changed", "File yang diubah"),
+            )
+            .child(empty_text(theme, live_files_notice(lang, live.grace))),
+        )
         .child(timeline)
         .child(empty_attempts(theme, lang))
 }
@@ -491,4 +508,28 @@ fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
         .text_xs()
         .text_color(rgb(theme.text_secondary))
         .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::live_files_notice;
+    use crate::i18n::UiLang;
+    use crate::now_model::GraceState;
+
+    #[test]
+    fn live_files_notice_does_not_claim_no_edits_recorded_while_turn_is_live() {
+        for lang in [UiLang::En, UiLang::Id] {
+            for grace in [
+                None,
+                Some(GraceState::JustFinished),
+                Some(GraceState::Stopped),
+                Some(GraceState::Offline),
+            ] {
+                let text = live_files_notice(lang, grace);
+                assert!(!text.is_empty());
+                assert_ne!(text, "No file edits recorded");
+                assert_ne!(text, "Perubahan file tidak tercatat");
+            }
+        }
+    }
 }

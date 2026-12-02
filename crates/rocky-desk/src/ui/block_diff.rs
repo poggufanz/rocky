@@ -6,7 +6,7 @@ use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 
 use crate::card_detail_model::{BlockView, DetailModel, DetailState, DiffModel, DiffState};
 use crate::cards_model::TooltipLine;
-use crate::i18n::{CardMsg, UiLang, card_text};
+use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
@@ -73,10 +73,7 @@ pub fn block_diff_view<T: 'static>(
         }
     }
 
-    motion::slide_from_right(
-        out,
-        SharedString::from(format!("diff:{card_id}:{seq}:{page}")),
-    )
+    motion::slide_from_right(out, SharedString::from(format!("diff:{card_id}:{seq}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -146,7 +143,7 @@ fn find_block<'a>(
 }
 
 fn pager<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     page: u32,
     pages: u32,
     lang: UiLang,
@@ -167,6 +164,7 @@ fn pager<T: 'static>(
         theme,
         "diff-prev",
         "\u{2039}",
+        workspace_text(lang, "Previous page", "Halaman sebelumnya"),
         can_prev,
         page.saturating_sub(1),
         cx,
@@ -176,6 +174,7 @@ fn pager<T: 'static>(
         theme,
         "diff-next",
         "\u{203a}",
+        workspace_text(lang, "Next page", "Halaman berikutnya"),
         can_next,
         page.saturating_add(1),
         cx,
@@ -198,20 +197,30 @@ fn pager<T: 'static>(
         .child(next)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn page_arrow<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     id: &'static str,
     symbol: &'static str,
+    tip: &'static str,
     enabled: bool,
     target_page: u32,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> Stateful<Div> {
+    let tip_line = TooltipLine::text(tip);
     let mut btn = div()
         .id(SharedString::from(id))
+        .min_w(px(24.0))
+        .min_h(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(if enabled {
@@ -219,9 +228,12 @@ fn page_arrow<T: 'static>(
         } else {
             theme.text_muted
         }))
+        .focus(|s| s.border_color(rgb(theme.accent)))
+        .tooltip(move |window, cx| tooltip_view(theme, vec![tip_line.clone()], window, cx))
         .child(symbol);
     if enabled {
         btn = btn
+            .tab_index(0)
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
             .on_click(cx.listener(move |this, _, window, cx| {

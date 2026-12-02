@@ -111,8 +111,8 @@ pub(crate) fn star(theme: &ThemePalette, kind: StarKind, radius: f32, selected: 
     el
 }
 
-/// Smallest clickable side of a star.
-const HIT_MIN: f32 = 14.0;
+/// Smallest clickable side of a star (minimum 24x24px hit target).
+const HIT_MIN: f32 = 24.0;
 
 /// Side of a star's clickable box: at least [`HIT_MIN`].
 pub(crate) fn hit_side(radius: f32) -> f32 {
@@ -196,7 +196,7 @@ pub(crate) fn star_caption(text: String, color: u32) -> Div {
 mod tests {
     use gpui::{BorderStyle, Fill, Hsla, Styled, rgb};
 
-    use super::{failed_disc, selection_ring, star, star_box};
+    use super::{failed_disc, hit_side, selection_ring, star, star_box};
     use crate::atlas_model::sky::StarKind;
     use crate::ui::theme::ThemePalette;
 
@@ -239,5 +239,12 @@ mod tests {
             let size = el.style().size.clone();
             assert_eq!(size.width, size.height, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn star_hit_target_is_at_least_24px() {
+        assert!(hit_side(2.5) >= 24.0);
+        assert!(hit_side(3.7) >= 24.0);
+        assert!(hit_side(6.0) >= 24.0);
     }
 }

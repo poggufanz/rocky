@@ -816,7 +816,20 @@ fn translate_confirm_turns_on_and_installs_the_pair() {
 
     // A second remove while the first is in flight sends nothing and shows no error.
     ctl.translate_act(&mut flow, &mut requests, TranslateAction::Remove, "offline");
+    assert!(flow.asking_remove());
+    ctl.translate_act(
+        &mut flow,
+        &mut requests,
+        TranslateAction::ConfirmRemove,
+        "offline",
+    );
     ctl.translate_act(&mut flow, &mut requests, TranslateAction::Remove, "offline");
+    ctl.translate_act(
+        &mut flow,
+        &mut requests,
+        TranslateAction::ConfirmRemove,
+        "offline",
+    );
     let removes = drain(&rx)
         .into_iter()
         .filter(|m| matches!(m, ClientMsg::TranslateRemove { .. }))
@@ -833,6 +846,12 @@ fn translate_request_while_disconnected_shows_the_reason() {
     let mut requests = Requests::default();
 
     ctl.translate_act(&mut flow, &mut requests, TranslateAction::Remove, "offline");
+    ctl.translate_act(
+        &mut flow,
+        &mut requests,
+        TranslateAction::ConfirmRemove,
+        "offline",
+    );
     assert_eq!(
         flow.error(),
         Some(&crate::translate_model::TranslateError::Other(

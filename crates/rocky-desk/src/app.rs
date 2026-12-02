@@ -292,6 +292,10 @@ struct DeskView {
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
     atlas: AtlasState,
+    /// Expiry timestamp (ms) for temporary "Copied" feedback on atlas step copy.
+    atlas_copied_until: Option<u64>,
+    /// Expiry timestamp (ms) for temporary "Copied" feedback on removed screen uninstall copy.
+    removed_copied_until: Option<u64>,
     /// Focus inside the card modal, so Escape reaches it.
     modal_focus: FocusHandle,
     /// Focus on the window root, so Tab and Escape reach the desk's key
@@ -300,6 +304,15 @@ struct DeskView {
 }
 
 impl DeskView {
+    /// Start one background connect+spawn when there is no live connection and none in flight.
+    pub(super) fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.ctl.outbox.is_none() && !self.ctl.state.is_connecting() {
+            let action = self.ctl.state.on_user_open();
+            self.ctl.act(action);
+            cx.notify();
+        }
+    }
+
     fn next_id(&mut self) -> u64 {
         self.ctl.next_id()
     }

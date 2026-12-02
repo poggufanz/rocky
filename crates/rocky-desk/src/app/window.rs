@@ -15,10 +15,10 @@ use gpui_tray::Tray;
 use rocky_proto::paths::desk_dir;
 use rocky_proto::pipe::{ClientMsg, CmdName, Status};
 
-use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurface, daemon_exe};
+use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurface};
 use crate::autostart::RunOptions;
-use crate::conn::{ConnState, ConnectOutcome};
-use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
+use crate::conn::ConnState;
+use crate::connect::ConnectDone;
 use crate::consent_view::ConsentModel;
 use crate::desklog::LogOnce;
 use crate::i18n::{Msg, detect_ui_lang, tr};
@@ -36,7 +36,7 @@ use crate::syntax_note_model::SyntaxNoteModel;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
-use crate::view::{Conn, Model};
+use crate::view::Model;
 
 /// Restore and focus the desk window. Call it outside any `view.update`: the
 /// window's root view is `view`, so updating the window inside that lease
@@ -184,10 +184,6 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
     Application::new()
         .with_assets(crate::assets::DeskAssets)
         .run(move |cx: &mut App| {
-            // Blocking startup attempt (the GPUI loop is not running yet).
-            let exe = daemon_exe();
-            let done = connect_attempt(&rocky_home, exe.as_deref(), CONNECT_BUDGET);
-            let (outcome, tied, live) = (done.outcome, done.tied_to_job, done.live);
             let log_path = desk_dir(&rocky_home).join("rocky-desk.log");
             #[cfg(windows)]
             let log = {
@@ -204,7 +200,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             let (worker_tx, worker_rx) = mpsc::channel::<ConnectDone>();
             let state = ConnState::new(3, 300_000);
             let detected = detect_ui_lang();
-            let mut ctl = Controller {
+            let ctl = Controller {
                 model: Model::new(),
                 timeline_fetch: TimelineFetch::new(),
                 notifier: Notifier::default(),
@@ -230,20 +226,6 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 autostart_on: None,
                 autostart_failed: false,
             };
-            let action = ctl.state.on_connect_result(outcome);
-            if let Some((outbox, inbox)) = live {
-                ctl.outbox = Some(outbox);
-                ctl.inbox = Some(inbox);
-            }
-            if tied {
-                ctl.state.set_tied();
-                ctl.set_conn(Conn::TiedToJob);
-            } else {
-                ctl.act(action);
-                if outcome == ConnectOutcome::Connected {
-                    ctl.set_conn(Conn::Connected);
-                }
-            }
             let notified_path = desk_dir(&ctl.rocky_home).join("notified.json");
             let (notified, notified_unreadable) = NotifiedStore::load(&notified_path);
             let mut log = log;
@@ -292,7 +274,9 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 theme_mode: Default::default(),
                 flow_hover: None,
                 atlas: Default::default(),
-                modal_focus: cx.focus_handle(),
+                atlas_copied_until: None,
+                removed_copied_until: None,
+                modal_focus: cx.focus_handle().tab_stop(false),
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
@@ -324,13 +308,16 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                             size(px(1120.), px(720.)),
                             cx,
                         ))),
+                        window_min_size: Some(size(px(480.0), px(420.0))),
                         ..Default::default()
                     },
                     |_, _| view.clone(),
                 )
                 .expect("open window");
-            view.update(cx, |v, _| {
+            view.update(cx, |v, cx| {
                 v.window = Some(window);
+                // Open immediately in Conn::Connecting and run the initial connect in the background.
+                v.reconnect(cx);
             });
             // A `--tray` launch stays out of the way: Windows opened it hidden
             // above; elsewhere the window had to be opened first, so minimize it.
@@ -401,15 +388,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             cx.on_action({
                 let view = view.clone();
                 move |_: &OpenRocky, cx: &mut App| {
-                    view.update(cx, |v, cx| {
-                        // User-initiated: one background connect+spawn when there
-                        // is no live connection and none in flight. No slot used.
-                        if v.ctl.outbox.is_none() && !v.ctl.state.is_connecting() {
-                            let action = v.ctl.state.on_user_open();
-                            v.ctl.act(action);
-                            cx.notify();
-                        }
-                    });
+                    view.update(cx, |v, cx| v.reconnect(cx));
                     show_window(&view, cx);
                 }
             });

@@ -69,6 +69,7 @@ impl Render for DeskView {
                     cx.listener(|this, _, _, cx| this.agree_consent(cx)),
                     cx.listener(|this, _, _, cx| this.later_consent(cx)),
                     cx.listener(|this, _, _, cx| this.toggle_view(cx)),
+                    cx.listener(|this, _, _, cx| this.retry_consent_plan(cx)),
                 )
                 .into_any_element(),
                 None,
@@ -80,6 +81,8 @@ impl Render for DeskView {
                     &self.ctl.rocky_home.display().to_string(),
                     self.setup.removed_cleanup_errors(),
                     self.setup.notes(),
+                    self.removed_copied_until.is_some_and(|until| now < until),
+                    Self::copy_uninstall_command,
                     Self::finish_removed,
                     cx,
                 )
@@ -128,6 +131,43 @@ impl Render for DeskView {
 }
 
 impl DeskView {
+    fn is_modal_open(&self, window: &Window) -> bool {
+        let view = self.ctl.view;
+        let width = f32::from(window.viewport_size().width);
+        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let inspector_overlay = self.workspace_state.inspector_placement(width, view)
+            == Some(InspectorPlacement::Overlay);
+        harness_open || inspector_overlay
+    }
+
+    fn step_modal_focus(&self, backwards: bool, window: &mut Window, cx: &Context<Self>) {
+        let step = |window: &mut Window| {
+            if backwards {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+        };
+        let in_modal = |window: &Window| {
+            self.modal_focus.contains_focused(window, cx) && !self.modal_focus.is_focused(window)
+        };
+        step(window);
+        if in_modal(window) {
+            return;
+        }
+        let first_outside = window.focused(cx);
+        for _ in 0..512 {
+            step(window);
+            if in_modal(window) {
+                return;
+            }
+            if window.focused(cx) == first_outside {
+                break;
+            }
+        }
+        self.modal_focus.focus(window);
+    }
+
     fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
@@ -138,11 +178,14 @@ impl DeskView {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
         if key == "tab" {
-            if m.shift {
+            if self.is_modal_open(window) {
+                self.step_modal_focus(m.shift, window, cx);
+            } else if m.shift {
                 window.focus_prev();
             } else {
                 window.focus_next();
             }
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -265,8 +308,12 @@ impl DeskView {
             warnings.len(),
         );
 
+        let conn = self.ctl.model.conn();
         let mut activity = None;
         let mut page = div().flex().flex_col().gap_3().w_full();
+        if let Some(conn_banner) = self.conn_banner(cx) {
+            page = page.child(conn_banner);
+        }
         if let Some(banner) = self.banner(cx) {
             page = page.child(banner);
         }
@@ -299,8 +346,8 @@ impl DeskView {
                         syntax_note: &self.syntax_notes,
                         syntax_glossary: &self.syntax_glossary,
                         notes_hidden: placement == Some(InspectorPlacement::Overlay),
-                        loading: list.loading(),
-                        empty: list.empty_msg_for(scope.as_ref()),
+                        loading: list.loading() && !conn.is_inactive(),
+                        empty: list.empty_msg_for_conn(scope.as_ref(), conn),
                         has_more: list.has_more(),
                         now_ms: now,
                     },
@@ -361,6 +408,8 @@ impl DeskView {
                 compact,
                 show_projects: self.compact_projects_open,
                 connections,
+                notices: warnings.len(),
+                conn_error: conn.is_inactive(),
                 now_ms: now,
             },
             cx,
@@ -385,6 +434,58 @@ impl DeskView {
         (shell.into_any_element(), activity)
     }
 
+    fn conn_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        let conn = self.ctl.model.conn();
+        let (msg, retryable) = conn.banner_msg()?;
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let (bg, border, fg) = if conn.is_inactive() {
+            (
+                theme.status_failed.bg,
+                theme.border_danger,
+                theme.status_failed.fg,
+            )
+        } else {
+            (
+                theme.status_attention.bg,
+                theme.status_attention.fg,
+                theme.status_attention.fg,
+            )
+        };
+        let mut banner = div()
+            .id("conn-banner")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgb(border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(rgb(fg))
+                    .child(tr(lang, &msg)),
+            );
+        if retryable {
+            banner = banner.child(kit::button(
+                theme,
+                SharedString::from("conn-reconnect"),
+                workspace_text(lang, "Reconnect", "Hubungkan ulang").to_string(),
+                kit::Weight::Normal,
+                !self.ctl.state.is_connecting(),
+                cx.listener(|this, _, _, cx| this.reconnect(cx)),
+            ));
+        }
+        Some(banner)
+    }
+
     fn workspace_header(&self, title: String, tab: Tab, cx: &mut Context<Self>) -> Div {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
@@ -407,20 +508,20 @@ impl DeskView {
                 );
             }
             actions = actions.child(tabs);
+            let inspector_open = self.workspace_state.inspector_open;
+            actions = actions.child(
+                control(theme, "workspace-inspector", inspector_open)
+                    .flex_none()
+                    .child(if inspector_open {
+                        workspace_text(lang, "Hide inspector", "Tutup rincian")
+                    } else {
+                        workspace_text(lang, "Show inspector", "Buka rincian")
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_workspace_action(WorkspaceAction::ToggleInspector, window, cx);
+                    })),
+            );
         }
-        let inspector_open = self.workspace_state.inspector_open;
-        actions = actions.child(
-            control(theme, "workspace-inspector", inspector_open)
-                .flex_none()
-                .child(if inspector_open {
-                    workspace_text(lang, "Hide inspector", "Tutup rincian")
-                } else {
-                    workspace_text(lang, "Show inspector", "Buka rincian")
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.on_workspace_action(WorkspaceAction::ToggleInspector, window, cx);
-                })),
-        );
         div()
             .w_full()
             .min_w_0()
