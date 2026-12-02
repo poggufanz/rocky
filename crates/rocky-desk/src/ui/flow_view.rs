@@ -287,10 +287,13 @@ fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
         .justify_between()
         .gap(px(8.0))
         .px(px(2.0))
-        .child(flow_caption(
-            theme,
-            card_text(lang, &CardMsg::FlowCaption { turns }),
-        ))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(12.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(card_text(lang, &CardMsg::FlowCaption { turns })),
+        )
         .child(
             div()
                 .flex()
@@ -312,15 +315,6 @@ fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
                     card_text(lang, &CardMsg::FlowLegendWorking),
                 )),
         )
-}
-
-fn flow_caption(theme: &ThemePalette, text: String) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .text_size(px(12.5))
-        .text_color(rgb(theme.text_secondary))
-        .child(text)
 }
 
 fn legend_item(swatch: Div, label: String) -> Div {
@@ -708,12 +702,90 @@ fn paint_strands(bounds: Bounds<Pixels>, strands: &[StrandSpec], window: &mut Wi
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
     #[test]
-    fn flow_caption_takes_the_free_width() {
-        let mut el = flow_caption(&ThemePalette::dark(), "What each turn touched".into());
-        let s = el.style();
-        assert_eq!(s.flex_grow, Some(1.0));
-        assert_eq!(s.min_size.width, Some(px(0.0).into()));
+    #[ignore = "requires a Windows desktop and native fonts"]
+    fn native_flow_header_keeps_caption_on_one_line() {
+        use gpui::{AppContext, Application, Render, WindowOptions};
+        use std::{cell::RefCell, rc::Rc};
+
+        type Samples = Rc<RefCell<Vec<(UiLang, f32, Vec<Bounds<Pixels>>, Pixels, Pixels)>>>;
+        struct Probe(Samples);
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let turns = 20;
+                div()
+                    .flex()
+                    .flex_col()
+                    .children([UiLang::En, UiLang::Id].into_iter().flat_map(|lang| {
+                        // 640 with sidebar (also 1020 with inspector), 480 compact, and roomy.
+                        [376.0, 456.0, 720.0].map(|width| {
+                            let capture = self.0.clone();
+                            div().flex().flex_col().w(px(width)).child(
+                                header(&ThemePalette::dark(), lang, turns).on_children_prepainted(
+                                    move |bounds, window, _| {
+                                        let mut style = window.text_style();
+                                        style.font_size = px(12.5).into();
+                                        let caption =
+                                            card_text(lang, &CardMsg::FlowCaption { turns });
+                                        let unwrapped = window
+                                            .text_system()
+                                            .layout_line(
+                                                &caption,
+                                                px(12.5),
+                                                &[style.to_run(caption.len())],
+                                                None,
+                                            )
+                                            .width;
+                                        let row_height = style
+                                            .line_height
+                                            .to_pixels(px(12.5).into(), window.rem_size());
+                                        capture
+                                            .borrow_mut()
+                                            .push((lang, width, bounds, unwrapped, row_height));
+                                    },
+                                ),
+                            )
+                        })
+                    }))
+            }
+        }
+
+        let samples = Samples::default();
+        let capture = samples.clone();
+        Application::new().run(move |cx| {
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            cx.open_window(options, |_, cx| cx.new(|_| Probe(capture)))
+                .unwrap();
+            cx.quit();
+        });
+
+        let samples = samples.borrow();
+        for (lang, width, bounds, unwrapped, row_height) in samples.iter() {
+            eprintln!(
+                "{lang:?} at {width}px: caption {:?}, legend {:?}, caption needs {unwrapped:?} × {row_height:?}",
+                bounds[0], bounds[1]
+            );
+        }
+        assert!(samples.len() >= 6);
+        for (_, width, bounds, unwrapped, row_height) in samples.iter() {
+            let [caption, legend] = bounds.as_slice() else {
+                panic!("expected caption and legend")
+            };
+            assert!(caption.size.width >= *unwrapped);
+            assert!((caption.size.height - *row_height).abs() <= px(1.0));
+            if *width <= 456.0 {
+                assert!(legend.top() >= caption.bottom() + px(7.0));
+            } else {
+                assert!(legend.left() >= caption.right() + px(7.0));
+                assert!((legend.center().y - caption.center().y).abs() <= px(1.0));
+            }
+        }
     }
 
     #[test]

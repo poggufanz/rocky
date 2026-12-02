@@ -648,14 +648,12 @@ fn timeline_step_row(
 
     if let Some(error) = &step.error {
         content = content.child(one_line(
+            error.clone(),
             div()
-                .min_w_0()
-                .truncate()
                 .pl(px(8.0))
                 .text_size(px(11.0))
                 .font_family(mono_font())
-                .text_color(rgb(theme.text_secondary))
-                .child(error.clone()),
+                .text_color(rgb(theme.text_secondary)),
         ));
     }
 

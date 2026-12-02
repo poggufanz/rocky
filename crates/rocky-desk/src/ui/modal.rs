@@ -22,13 +22,11 @@ pub type OnClose<T> = fn(&mut T, &mut Window, &mut Context<T>);
 
 pub fn modal_title(theme: &ThemePalette, text: String) -> Div {
     one_line(
+        text,
         div()
-            .min_w_0()
-            .truncate()
             .text_size(px(15.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme.text_primary))
-            .child(text),
+            .text_color(rgb(theme.text_primary)),
     )
 }
 

@@ -210,14 +210,12 @@ fn step_column<T: 'static>(
             atlas_text(lang, &AtlasMsg::SelectedStep { n: d.n, of: d.of }),
         ))
         .child(one_line(
+            d.text.clone(),
             div()
-                .min_w_0()
-                .truncate()
                 .font_family(mono_font())
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text_primary))
-                .child(d.text.clone()),
+                .text_color(rgb(theme.text_primary)),
         ))
         .child(
             div()
@@ -264,12 +262,11 @@ fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
 
 fn mono_value(theme: &ThemePalette, text: String) -> Div {
     one_line(
+        text,
         div()
-            .truncate()
             .font_family(mono_font())
             .text_size(px(12.5))
-            .text_color(rgb(theme.text_primary))
-            .child(text),
+            .text_color(rgb(theme.text_primary)),
     )
 }
 

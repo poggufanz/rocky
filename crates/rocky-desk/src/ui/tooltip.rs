@@ -101,6 +101,7 @@ pub(crate) fn back_button<T: 'static>(
         .tab_index(0)
         .flex()
         .items_center()
+        .min_h(px(24.0))
         .min_w_0()
         .max_w_full()
         .px_1()
@@ -115,6 +116,7 @@ pub(crate) fn back_button<T: 'static>(
         .focus(|s| {
             s.border_color(rgb(theme.accent))
                 .text_color(rgb(theme.text_primary))
+                .shadow(vec![theme.focus_ring()])
         })
         .cursor_pointer()
         .child(label)
