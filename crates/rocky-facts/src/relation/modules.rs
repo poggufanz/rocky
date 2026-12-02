@@ -97,6 +97,21 @@ pub(super) enum Target {
     Partial,
 }
 
+/// A resolution result with the re-export budget remaining along the chosen path.
+pub(super) struct Step {
+    pub(super) target: Target,
+    pub(super) reexports_left: u8,
+}
+
+impl Step {
+    fn new(target: Target, reexports_left: u8) -> Self {
+        Self {
+            target,
+            reexports_left,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CrateState {
     Unknown,
@@ -381,15 +396,12 @@ impl<'a> Tree<'a> {
         if let Some(membership) = self.edited_membership {
             return membership;
         }
-        let mut budget = 0u8;
-        let membership =
-            match self.walk_from_module(self.root_module(root), &file_module, &mut budget, false) {
-                Target::Module { module, .. } if module.file == FileId::Captured => {
-                    Membership::Valid
-                }
-                Target::Partial => Membership::Partial,
-                _ => Membership::Invalid,
-            };
+        let step = self.walk_from_module(self.root_module(root), &file_module, 0, false, true);
+        let membership = match step.target {
+            Target::Module { module, .. } if module.file == FileId::Captured => Membership::Valid,
+            Target::Partial => Membership::Partial,
+            _ => Membership::Invalid,
+        };
         self.edited_membership = Some(membership);
         membership
     }
@@ -410,49 +422,56 @@ impl<'a> Tree<'a> {
         module: ModuleRef,
         segments: &[String],
         absolute: bool,
-        reexports_left: &mut u8,
+        reexports_left: u8,
         allow_dep: bool,
-    ) -> Target {
+        reexports_at_start: bool,
+    ) -> Step {
         if self.expired() {
-            return Target::Partial;
+            return Step::new(Target::Partial, reexports_left);
         }
         let Some(first) = segments.first() else {
-            return Target::Missing;
+            return Step::new(Target::Missing, reexports_left);
         };
         if absolute {
             if matches!(first.as_str(), "std" | "core" | "alloc") {
-                return Target::External(first.clone());
+                return Step::new(Target::External(first.clone()), reexports_left);
             }
             return self
                 .dependency_path(module.root, first, &segments[1..], reexports_left)
-                .unwrap_or(Target::Missing);
+                .unwrap_or_else(|| Step::new(Target::Missing, reexports_left));
         }
         match first.as_str() {
             "crate" => {
                 if module.root == FileId::Captured && self.crate_state != CrateState::Found {
-                    return Target::Missing;
+                    return Step::new(Target::Missing, reexports_left);
                 }
                 let root = self.root_module(module.root);
                 if segments.len() == 1 {
-                    return Target::Module {
-                        file: root.file,
-                        decl: None,
-                        possible: false,
-                        module: root,
-                    };
+                    return Step::new(
+                        Target::Module {
+                            file: root.file,
+                            decl: None,
+                            possible: false,
+                            module: root,
+                        },
+                        reexports_left,
+                    );
                 }
-                self.walk_from_module(root, &segments[1..], reexports_left, false)
+                self.walk_from_module(root, &segments[1..], reexports_left, false, true)
             }
             "self" => {
                 if segments.len() == 1 {
-                    return Target::Module {
-                        module: module.clone(),
-                        file: module.file,
-                        decl: None,
-                        possible: false,
-                    };
+                    return Step::new(
+                        Target::Module {
+                            module: module.clone(),
+                            file: module.file,
+                            decl: None,
+                            possible: false,
+                        },
+                        reexports_left,
+                    );
                 }
-                self.walk_from_module(module, &segments[1..], reexports_left, false)
+                self.walk_from_module(module, &segments[1..], reexports_left, false, true)
             }
             "super" => {
                 let levels = segments
@@ -462,19 +481,34 @@ impl<'a> Tree<'a> {
                 match self.ancestor(&module, levels) {
                     Ok(parent) => {
                         if segments.len() == levels {
-                            return Target::Module {
-                                file: parent.file,
-                                decl: None,
-                                possible: false,
-                                module: parent,
-                            };
+                            return Step::new(
+                                Target::Module {
+                                    file: parent.file,
+                                    decl: None,
+                                    possible: false,
+                                    module: parent,
+                                },
+                                reexports_left,
+                            );
                         }
-                        self.walk_from_module(parent, &segments[levels..], reexports_left, false)
+                        self.walk_from_module(
+                            parent,
+                            &segments[levels..],
+                            reexports_left,
+                            false,
+                            true,
+                        )
                     }
-                    Err(failure) => failure.into_target(),
+                    Err(failure) => Step::new(failure.into_target(), reexports_left),
                 }
             }
-            _ => self.walk_from_module(module, segments, reexports_left, allow_dep),
+            _ => self.walk_from_module(
+                module,
+                segments,
+                reexports_left,
+                allow_dep,
+                reexports_at_start,
+            ),
         }
     }
 
@@ -482,14 +516,15 @@ impl<'a> Tree<'a> {
         &mut self,
         module: ModuleRef,
         segments: &[String],
-        reexports_left: &mut u8,
+        reexports_left: u8,
         allow_dep: bool,
-    ) -> Target {
+        reexports_at_start: bool,
+    ) -> Step {
         if segments.is_empty() {
-            return Target::Missing;
+            return Step::new(Target::Missing, reexports_left);
         }
         if self.expired() {
-            return Target::Partial;
+            return Step::new(Target::Partial, reexports_left);
         }
         let first = segments[0].as_str();
         let rest = &segments[1..];
@@ -504,62 +539,78 @@ impl<'a> Tree<'a> {
                 if meta.kind == ItemKind::Module {
                     let child = match self.child_module(&module, idx) {
                         Ok(child) => child,
-                        Err(failure) => return failure.into_target(),
+                        Err(failure) => {
+                            return Step::new(failure.into_target(), reexports_left);
+                        }
                     };
                     if rest.is_empty() {
-                        return Target::Module {
-                            file: module.file,
-                            decl: Some(idx),
-                            possible: false,
-                            module: child,
-                        };
+                        return Step::new(
+                            Target::Module {
+                                file: module.file,
+                                decl: Some(idx),
+                                possible: false,
+                                module: child,
+                            },
+                            reexports_left,
+                        );
                     }
-                    return self.walk_from_module(child, rest, reexports_left, false);
+                    return self.walk_from_module(child, rest, reexports_left, false, true);
                 }
                 return match rest.len() {
-                    0 => Target::Item {
-                        file: module.file,
-                        decl: idx,
-                        item_name: None,
-                        possible: false,
-                    },
-                    1 if is_type_like(meta.kind) => Target::Item {
-                        file: module.file,
-                        decl: idx,
-                        item_name: Some(rest[0].clone()),
-                        possible: false,
-                    },
-                    _ => Target::Missing,
+                    0 => Step::new(
+                        Target::Item {
+                            file: module.file,
+                            decl: idx,
+                            item_name: None,
+                            possible: false,
+                        },
+                        reexports_left,
+                    ),
+                    1 if is_type_like(meta.kind) => Step::new(
+                        Target::Item {
+                            file: module.file,
+                            decl: idx,
+                            item_name: Some(rest[0].clone()),
+                            possible: false,
+                        },
+                        reexports_left,
+                    ),
+                    _ => Step::new(Target::Missing, reexports_left),
                 };
             }
             _ => {
-                return Target::Ambiguous(
-                    matches
-                        .into_iter()
-                        .map(|decl| Site {
-                            file: module.file,
-                            decl,
-                        })
-                        .collect(),
+                return Step::new(
+                    Target::Ambiguous(
+                        matches
+                            .into_iter()
+                            .map(|decl| Site {
+                                file: module.file,
+                                decl,
+                            })
+                            .collect(),
+                    ),
+                    reexports_left,
                 );
             }
         }
 
-        if let Some(target) = self.reexport_target(
-            &module,
-            first,
-            rest,
-            reexports_left,
-            self.module_allows_dep(&module),
-        ) {
-            return target;
+        if reexports_at_start
+            && let Some(step) = self.reexport_target(
+                &module,
+                first,
+                rest,
+                reexports_left,
+                self.module_allows_dep(&module),
+            )
+        {
+            return step;
         }
         if allow_dep
-            && let Some(target) = self.dependency_path(module.root, first, rest, reexports_left)
+            && let Some(step) = self.dependency_path(module.root, first, rest, reexports_left)
         {
-            return target;
+            return step;
         }
-        Target::Missing
+        Step::new(Target::Missing, reexports_left)
     }
 
     fn decl_matches(&self, module: &ModuleRef, name: &str) -> Vec<usize> {
@@ -591,14 +642,15 @@ impl<'a> Tree<'a> {
                 .is_some_and(|deps| deps.names.contains_key(first))
     }
 
+    /// Resolves a name inside an already-resolved module.
     pub(super) fn find_in_module(
         &mut self,
         module: &ModuleRef,
         name: &str,
-        reexports_left: &mut u8,
-    ) -> Target {
+        reexports_left: u8,
+    ) -> Step {
         if self.expired() {
-            return Target::Partial;
+            return Step::new(Target::Partial, reexports_left);
         }
         let mut matches = self.decl_matches(module, name);
         matches.sort_by_key(|&idx| self.view(module.file).index.decls[idx].order);
@@ -608,42 +660,57 @@ impl<'a> Tree<'a> {
                 let meta = self.decl_meta(module.file, idx);
                 if meta.kind == ItemKind::Module {
                     match self.child_module(module, idx) {
-                        Ok(child) => Target::Module {
-                            file: module.file,
-                            decl: Some(idx),
-                            possible: false,
-                            module: child,
-                        },
-                        Err(failure) => failure.into_target(),
+                        Ok(child) => Step::new(
+                            Target::Module {
+                                file: module.file,
+                                decl: Some(idx),
+                                possible: false,
+                                module: child,
+                            },
+                            reexports_left,
+                        ),
+                        Err(failure) => Step::new(failure.into_target(), reexports_left),
                     }
                 } else {
-                    Target::Item {
-                        file: module.file,
-                        decl: idx,
-                        item_name: None,
-                        possible: false,
-                    }
+                    Step::new(
+                        Target::Item {
+                            file: module.file,
+                            decl: idx,
+                            item_name: None,
+                            possible: false,
+                        },
+                        reexports_left,
+                    )
                 }
             }
-            _ if matches.len() > 1 => Target::Ambiguous(
-                matches
-                    .into_iter()
-                    .map(|decl| Site {
-                        file: module.file,
-                        decl,
-                    })
-                    .collect(),
+            _ if matches.len() > 1 => Step::new(
+                Target::Ambiguous(
+                    matches
+                        .into_iter()
+                        .map(|decl| Site {
+                            file: module.file,
+                            decl,
+                        })
+                        .collect(),
+                ),
+                reexports_left,
             ),
             _ => {
                 let allow_dep = self.crate_root == Some(module.root);
-                if let Some(target) =
+                if let Some(step) =
                     self.reexport_target(module, name, &[], reexports_left, allow_dep)
                 {
-                    return target;
+                    return step;
                 }
-                Target::Missing
+                Step::new(Target::Missing, reexports_left)
             }
         }
+    }
+
+    /// True when a module belongs to the edited crate, so a fresh public-use target may name
+    /// a dependency at its leading segment.
+    fn module_allows_dep(&self, module: &ModuleRef) -> bool {
+        self.crate_state == CrateState::Found && self.crate_root == Some(module.root)
     }
 
     fn decl_meta(&self, file: FileId, idx: usize) -> DeclMeta {
@@ -729,30 +796,29 @@ impl<'a> Tree<'a> {
             let container = target_path[module.file_module.len()..].join("::");
             return Ok(module.same_file(container, target_path.to_vec()));
         }
-        let mut budget = 0u8;
-        match self.walk_from_module(
-            self.root_module(module.root),
-            target_path,
-            &mut budget,
-            false,
-        ) {
+        match self
+            .walk_from_module(self.root_module(module.root), target_path, 0, false, true)
+            .target
+        {
             Target::Module { module, .. } => Ok(module),
             Target::Partial => Err(StepFailure::Partial),
             _ => Err(StepFailure::Missing),
         }
     }
 
+    /// Follows one public re-export, sharing the hop budget with the chosen continuation.
+    ///
+    /// A mismatch returns `None` without consuming a hop, so an unrelated `pub use` glob
+    /// cannot starve a later dependency lookup.
     fn reexport_target(
         &mut self,
         module: &ModuleRef,
         name: &str,
         rest: &[String],
-        reexports_left: &mut u8,
+        reexports_left: u8,
         allow_dep: bool,
-    ) -> Option<Target> {
-        if *reexports_left == 0 {
-            return None;
-        }
+    ) -> Option<Step> {
+        let inner_hops = reexports_left.checked_sub(1)?;
         let (explicit, globs) = {
             let view = self.view(module.file);
             let matching: Vec<UseEntry> = view
@@ -775,156 +841,158 @@ impl<'a> Tree<'a> {
             )
         };
         if !explicit.is_empty() {
-            *reexports_left -= 1;
             let mut targets = Vec::new();
             for entry in explicit {
                 let mut combined = entry.segments.clone();
                 combined.extend_from_slice(rest);
-                targets.push(self.resolve_written_path(
+                let step = self.resolve_written_path(
                     module.clone(),
                     &combined,
                     entry.absolute,
-                    reexports_left,
+                    inner_hops,
                     allow_dep,
-                ));
+                    true,
+                );
+                targets.push(step.target);
             }
-            return Some(aggregate_targets(targets));
+            return Some(Step::new(aggregate_targets(targets), inner_hops));
         }
         if globs.is_empty() {
             return None;
         }
 
-        *reexports_left -= 1;
-        let mut found = Vec::new();
-        let mut external = Vec::new();
-        let mut partial = false;
-        let mut unexamined = false;
+        let mut targets = Vec::new();
+        let mut known_failure = false;
         for glob in globs {
+            // The glob re-export itself is the one hop; its base gets the remaining budget.
             let base = self.resolve_written_path(
                 module.clone(),
                 &glob.segments,
                 glob.absolute,
-                reexports_left,
+                inner_hops,
                 allow_dep,
+                true,
             );
-            let Target::Module { module: base, .. } = base else {
-                match base {
-                    Target::Partial => partial = true,
-                    Target::External(name) => external.push(name),
-                    Target::Missing => unexamined = true,
-                    _ => unexamined = true,
+            let base_hops = base.reexports_left;
+            let Target::Module { module: base, .. } = base.target else {
+                if matches!(base.target, Target::Partial) {
+                    targets.push(Target::Partial);
                 }
                 continue;
             };
-            match self.find_in_module(&base, name, reexports_left) {
-                Target::Item {
-                    file,
-                    decl,
-                    item_name: None,
-                    ..
-                } => found.push(Target::Item {
-                    file,
-                    decl,
-                    item_name: None,
-                    possible: true,
-                }),
-                Target::Module {
-                    module, file, decl, ..
-                } => found.push(Target::Module {
-                    module,
-                    file,
-                    decl,
-                    possible: true,
-                }),
-                Target::Ambiguous(sites) => {
-                    found.push(Target::Ambiguous(sites));
-                }
-                Target::Partial => partial = true,
-                Target::External(name) => external.push(name),
-                _ => {}
-            }
-        }
-        if partial {
-            return Some(Target::Partial);
-        }
-        if !found.is_empty() {
-            if unexamined || !external.is_empty() {
-                return Some(Target::Partial);
-            }
-            if found.len() > 1 {
-                let sites: Vec<Site> = found.iter().filter_map(target_site).collect();
-                let mut unique = sites.clone();
-                unique.sort_by_key(|site| site_key(*site));
-                unique.dedup();
-                if unique.len() > 1 {
-                    return Some(Target::Ambiguous(unique));
-                }
-                let target = found
-                    .into_iter()
-                    .find(|target| target_site(target) == unique.first().copied())
-                    .unwrap_or(Target::Missing);
-                return Some(self.apply_rest(target, rest, reexports_left));
-            }
-            return Some(self.apply_rest(found.remove(0), rest, reexports_left));
-        }
-        if unexamined {
-            return Some(Target::Partial);
-        }
-        external.sort();
-        external.dedup();
-        match external.as_slice() {
-            [name] => Some(Target::External(name.clone())),
-            [] => None,
-            _ => Some(Target::Missing),
-        }
-    }
-
-    /// Applies any item suffix to a target found through a glob re-export.
-    fn apply_rest(&mut self, target: Target, rest: &[String], reexports_left: &mut u8) -> Target {
-        match target {
-            Target::Item {
-                file,
-                decl,
-                possible: _,
-                ..
-            } => {
-                if rest.is_empty() {
-                    return Target::Item {
+            match self.find_in_module(&base, name, base_hops) {
+                Step {
+                    target: Target::Item { file, decl, .. },
+                    reexports_left,
+                } => {
+                    let kind = self.view(file).index.decls[decl].kind;
+                    if !rest.is_empty() && !is_type_like(kind) {
+                        continue;
+                    }
+                    let found = Target::Item {
                         file,
                         decl,
                         item_name: None,
-                        possible: true,
+                        possible: false,
                     };
+                    let applied = self.apply_rest(found, rest, reexports_left);
+                    match applied.target {
+                        Target::Missing => known_failure = true,
+                        other => targets.push(other),
+                    }
+                }
+                Step {
+                    target:
+                        Target::Module {
+                            module, file, decl, ..
+                        },
+                    reexports_left,
+                } => {
+                    let found = Target::Module {
+                        module,
+                        file,
+                        decl,
+                        possible: false,
+                    };
+                    let applied = self.apply_rest(found, rest, reexports_left);
+                    match applied.target {
+                        Target::Missing => known_failure = true,
+                        other => targets.push(other),
+                    }
+                }
+                Step {
+                    target: Target::Ambiguous(sites),
+                    ..
+                } => targets.push(Target::Ambiguous(sites)),
+                Step {
+                    target: Target::External(name),
+                    ..
+                } => targets.push(Target::External(name)),
+                Step {
+                    target: Target::Partial,
+                    ..
+                } => targets.push(Target::Partial),
+                _ => {}
+            }
+        }
+        if targets.is_empty() {
+            if known_failure {
+                return Some(Step::new(Target::Missing, inner_hops));
+            }
+            return None;
+        }
+        Some(Step::new(aggregate_targets(targets), inner_hops))
+    }
+
+    /// Applies any item suffix to a target found through a glob re-export.
+    ///
+    /// The suffix continues inside a module, so a dependency can never start there.
+    fn apply_rest(&mut self, target: Target, rest: &[String], reexports_left: u8) -> Step {
+        match target {
+            Target::Item { file, decl, .. } => {
+                if rest.is_empty() {
+                    return Step::new(
+                        Target::Item {
+                            file,
+                            decl,
+                            item_name: None,
+                            possible: true,
+                        },
+                        reexports_left,
+                    );
                 }
                 if rest.len() == 1 {
                     let kind = self.view(file).index.decls[decl].kind;
                     if is_type_like(kind) {
-                        return Target::Item {
-                            file,
-                            decl,
-                            item_name: Some(rest[0].clone()),
-                            possible: true,
-                        };
+                        return Step::new(
+                            Target::Item {
+                                file,
+                                decl,
+                                item_name: Some(rest[0].clone()),
+                                possible: true,
+                            },
+                            reexports_left,
+                        );
                     }
                 }
-                Target::Missing
+                Step::new(Target::Missing, reexports_left)
             }
             Target::Module {
-                module,
-                file,
-                decl,
-                possible: _,
+                module, file, decl, ..
             } => {
                 if rest.is_empty() {
-                    return Target::Module {
-                        module,
-                        file,
-                        decl,
-                        possible: true,
-                    };
+                    return Step::new(
+                        Target::Module {
+                            module,
+                            file,
+                            decl,
+                            possible: true,
+                        },
+                        reexports_left,
+                    );
                 }
-                let allow_dep = self.crate_root == Some(module.root);
-                match self.walk_from_module(module, rest, reexports_left, allow_dep) {
+                let step = self.walk_from_module(module, rest, reexports_left, false, true);
+                let possible = match step.target {
                     Target::Item {
                         file,
                         decl,
@@ -945,10 +1013,11 @@ impl<'a> Tree<'a> {
                         possible: true,
                     },
                     other => other,
-                }
+                };
+                Step::new(possible, step.reexports_left)
             }
-            Target::Ambiguous(sites) => Target::Ambiguous(sites),
-            other => other,
+            Target::Ambiguous(sites) => Step::new(Target::Ambiguous(sites), reexports_left),
+            other => Step::new(other, reexports_left),
         }
     }
 
@@ -957,55 +1026,51 @@ impl<'a> Tree<'a> {
         root: FileId,
         first: &str,
         rest: &[String],
-        reexports_left: &mut u8,
-    ) -> Option<Target> {
+        reexports_left: u8,
+    ) -> Option<Step> {
         if self.crate_state != CrateState::Found || Some(root) != self.crate_root {
             return None;
         }
         let deps = self.deps.as_ref()?;
         match deps.names.get(first) {
-            Some(Dep::External | Dep::Outside) => Some(Target::External(first.to_string())),
+            Some(Dep::External | Dep::Outside) => Some(Step::new(
+                Target::External(first.to_string()),
+                reexports_left,
+            )),
             Some(Dep::InRepo { root: dep_root }) => {
                 let dep_root = dep_root.clone();
                 match self.load(&dep_root) {
                     Load::Loaded(file) => {
                         let dep_module = self.root_module(file);
                         if rest.is_empty() {
-                            Some(Target::Module {
-                                module: dep_module,
-                                file,
-                                decl: None,
-                                possible: false,
-                            })
+                            Some(Step::new(
+                                Target::Module {
+                                    module: dep_module,
+                                    file,
+                                    decl: None,
+                                    possible: false,
+                                },
+                                reexports_left,
+                            ))
                         } else {
-                            Some(self.walk_from_module(dep_module, rest, reexports_left, false))
+                            Some(self.walk_from_module(
+                                dep_module,
+                                rest,
+                                reexports_left,
+                                false,
+                                true,
+                            ))
                         }
                     }
-                    Load::Missing => Some(Target::Missing),
-                    Load::Partial => Some(Target::Partial),
+                    Load::Missing => Some(Step::new(Target::Missing, reexports_left)),
+                    Load::Partial => Some(Step::new(Target::Partial, reexports_left)),
                 }
             }
             None => None,
         }
     }
 
-    /// True when a module belongs to the edited crate, so its paths may name dependencies.
-    pub(super) fn module_allows_dep(&self, module: &ModuleRef) -> bool {
-        self.crate_state == CrateState::Found && self.crate_root == Some(module.root)
-    }
-
-    /// Walks exported segments from an already-resolved module.
-    pub(super) fn walk_exported(
-        &mut self,
-        module: ModuleRef,
-        segments: &[String],
-        reexports_left: &mut u8,
-        allow_dep: bool,
-    ) -> Target {
-        self.walk_from_module(module, segments, reexports_left, allow_dep)
-    }
-
-    /// Resolves module-scope imports that can gate an edited-file `impl` association.
+    /// Resolves explicit module-scope imports that can gate an edited-file `impl` association.
     pub(super) fn edited_import_target(&mut self, container: &str, name: &str) -> Vec<Target> {
         let module = match self.current_module(container) {
             Ok(module) => module,
@@ -1017,39 +1082,35 @@ impl<'a> Tree<'a> {
             view.index
                 .uses
                 .iter()
-                .filter(|entry| entry.container == container && (entry.glob || entry.name == name))
+                .filter(|entry| entry.container == container && !entry.glob && entry.name == name)
                 .cloned()
                 .collect()
         };
         entries
             .into_iter()
             .map(|entry| {
-                let mut budget = 1u8;
-                if entry.glob {
-                    let base = self.resolve_written_path(
-                        module.clone(),
-                        &entry.segments,
-                        entry.absolute,
-                        &mut budget,
-                        true,
-                    );
-                    match base {
-                        Target::Module { module, .. } => {
-                            self.find_in_module(&module, name, &mut budget)
-                        }
-                        other => other,
-                    }
-                } else {
-                    self.resolve_written_path(
-                        module.clone(),
-                        &entry.segments,
-                        entry.absolute,
-                        &mut budget,
-                        true,
-                    )
-                }
+                self.resolve_written_path(
+                    module.clone(),
+                    &entry.segments,
+                    entry.absolute,
+                    1,
+                    true,
+                    true,
+                )
+                .target
             })
             .collect()
+    }
+
+    /// Walks exported segments from an already-resolved module.
+    pub(super) fn walk_exported(
+        &mut self,
+        module: ModuleRef,
+        segments: &[String],
+        reexports_left: u8,
+        allow_dep: bool,
+    ) -> Step {
+        self.walk_from_module(module, segments, reexports_left, allow_dep, true)
     }
 }
 
@@ -1079,37 +1140,79 @@ pub(super) fn site_key(site: Site) -> (u8, usize, usize) {
     (file.0, file.1, site.decl)
 }
 
-fn aggregate_targets(targets: Vec<Target>) -> Target {
+/// One aggregation rule for targets from globs, re-exports, and duplicate bindings.
+///
+/// Nested candidate lists are flattened into their actual sites. A competing unrepresentable
+/// target (module root or external crate) refuses the result instead of selecting the first
+/// proven hit. `Partial` wins because it means real coverage was stopped.
+pub(super) fn aggregate_targets(targets: impl IntoIterator<Item = Target>) -> Target {
     let mut partial = false;
-    let mut known = Vec::new();
-    let mut external = Vec::new();
+    let mut sites = Vec::new();
+    let mut externals = Vec::new();
+    let mut singles = Vec::new();
+    let mut roots = 0usize;
     for target in targets {
-        match target {
+        match &target {
             Target::Partial => partial = true,
-            Target::External(name) => external.push(name),
             Target::Missing => {}
-            other => known.push(other),
+            Target::Ambiguous(list) => sites.extend_from_slice(list),
+            Target::Item { file, decl, .. } => sites.push(Site {
+                file: *file,
+                decl: *decl,
+            }),
+            Target::Module {
+                file,
+                decl: Some(decl),
+                ..
+            } => sites.push(Site {
+                file: *file,
+                decl: *decl,
+            }),
+            Target::Module { decl: None, .. } => roots += 1,
+            Target::External(name) => externals.push(name.clone()),
+        }
+        if !matches!(
+            target,
+            Target::Partial | Target::Missing | Target::Ambiguous(_) | Target::External(_)
+        ) {
+            singles.push(target);
         }
     }
     if partial {
         return Target::Partial;
     }
-    let mut sites: Vec<Site> = known.iter().filter_map(target_site).collect();
     sites.sort_by_key(|site| site_key(*site));
     sites.dedup();
+    externals.sort();
+    externals.dedup();
     if sites.len() > 1 {
+        if roots > 0 || !externals.is_empty() {
+            return Target::Missing;
+        }
         return Target::Ambiguous(sites);
     }
-    if !known.is_empty() {
-        if !external.is_empty() {
-            return Target::Partial;
+    if sites.len() == 1 {
+        if roots > 0 || !externals.is_empty() {
+            return Target::Missing;
         }
-        return known.remove(0);
+        let site = sites[0];
+        return singles
+            .into_iter()
+            .find(|target| target_site(target) == Some(site))
+            .unwrap_or(Target::Missing);
     }
-    external.sort();
-    external.dedup();
-    match external.as_slice() {
-        [name] => Target::External(name.clone()),
+    if roots > 0 {
+        if roots == 1 && externals.is_empty() {
+            return singles
+                .into_iter()
+                .find(|target| matches!(target, Target::Module { decl: None, .. }))
+                .unwrap_or(Target::Missing);
+        }
+        return Target::Missing;
+    }
+    match externals.len() {
+        0 => Target::Missing,
+        1 => Target::External(externals.remove(0)),
         _ => Target::Missing,
     }
 }

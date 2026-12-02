@@ -293,14 +293,16 @@ fn is_path_attribute_text(text: &str) -> bool {
     })
 }
 
+pub(super) fn is_public_use(node: Node<'_>, src: &str) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).any(|child| {
+        child.kind() == "visibility_modifier"
+            && node_text(child, src).trim_start().starts_with("pub")
+    })
+}
+
 fn index_use(index: &mut Index, node: Node<'_>, src: &str) {
-    let public = {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor).any(|child| {
-            child.kind() == "visibility_modifier"
-                && node_text(child, src).trim_start().starts_with("pub")
-        })
-    };
+    let public = is_public_use(node, src);
     let container = module_container(node, src);
     for binding in use_bindings(node, src) {
         index.uses.push(UseEntry {

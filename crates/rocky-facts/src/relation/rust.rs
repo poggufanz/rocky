@@ -9,9 +9,10 @@ use tree_sitter::Node;
 
 use super::index::{
     Assoc, Decl, Index, Scope, binds_type_name, build_index, containing_use, enclosing_impl,
-    in_local_module, is_type_like, item_kind, module_container, scope_of, type_parameters_include,
+    in_local_module, is_public_use, is_type_like, item_kind, module_container, scope_of,
+    type_parameters_include,
 };
-use super::modules::{Captured, FileId, Site, StepFailure, Target, Tree, site_key, target_site};
+use super::modules::{Captured, FileId, Site, StepFailure, Target, Tree, aggregate_targets};
 use super::parse::{ParseOutcome, parse_rust};
 use super::use_tree::{UseBinding, WrittenPath, node_for_range, paths_in_target, use_bindings};
 use super::{MAX_CANDIDATES, MAX_RELATIONS, SourceReader};
@@ -246,7 +247,7 @@ impl Resolver<'_> {
         }
 
         // Block-local items and explicit imports shadow outer names. Glob imports are handled
-        // after concrete repository and prelude bindings, so they cannot override them.
+        // once, after concrete repository and explicit bindings.
         match self.explicit_lexical(occurrence, &container, &written.segments) {
             Lexical::Shadow => return self.not_found(),
             Lexical::Outcome(outcome) => return *outcome,
@@ -259,25 +260,14 @@ impl Resolver<'_> {
             return outcome;
         }
 
-        // Repository glob hits are repository bindings and come before the prelude. External
-        // glob candidates are only a fallback after the prelude, and never override it.
-        let globs = self.glob_phase(occurrence, &container, &written.segments);
-        if globs.as_ref().is_some_and(|phase| phase.partial) {
-            return self.partial();
-        }
-        if globs.as_ref().is_some_and(|phase| !phase.hits.is_empty()) {
-            let phase = globs.expect("checked above");
-            if phase.unexamined || !phase.external.is_empty() {
-                return self.partial();
-            }
-            let sites = unique_sites(&phase.hits);
-            if sites.len() > 1 {
-                return RelationOutcome::Candidates {
-                    items: self.candidate_sites(&sites),
-                };
-            }
-            return self
-                .outcome_from_target(phase.hits.into_iter().next().expect("non-empty hits"));
+        // Repository glob hits are repository bindings and come before the prelude. An
+        // unexamined external glob base is not evidence for `External`.
+        if let Some(target) = self.glob_target(occurrence, &container, &written.segments) {
+            return match target {
+                Target::Partial => self.partial(),
+                Target::Missing => self.miss(),
+                other => self.outcome_from_target(other),
+            };
         }
 
         // A same-file declaration of std/core/alloc or a prelude name wins over the external
@@ -298,17 +288,6 @@ impl Resolver<'_> {
                 crate_name: "std".to_string(),
             };
         }
-
-        if let Some(phase) = globs {
-            if phase.unexamined {
-                return self.miss();
-            }
-            if let [name] = phase.external.as_slice() {
-                return RelationOutcome::External {
-                    crate_name: name.clone(),
-                };
-            }
-        }
         self.miss()
     }
 
@@ -321,11 +300,10 @@ impl Resolver<'_> {
         }
         match self.tree.crate_anchor() {
             Ok(root) => {
-                let mut budget = 1u8;
-                let target =
-                    self.tree
-                        .resolve_written_path(root, segments, true, &mut budget, false);
-                self.outcome_from_target(target)
+                let step = self
+                    .tree
+                    .resolve_written_path(root, segments, true, 1, false, true);
+                self.outcome_from_target(step.target)
             }
             Err(StepFailure::Partial) => self.partial(),
             Err(StepFailure::Missing) => self.miss(),
@@ -335,11 +313,10 @@ impl Resolver<'_> {
     fn modal_outcome(&mut self, segments: &[String], container: &str) -> RelationOutcome {
         match self.tree.current_module(container) {
             Ok(module) => {
-                let mut budget = 1u8;
-                let target =
-                    self.tree
-                        .resolve_written_path(module, segments, false, &mut budget, false);
-                self.outcome_from_target(target)
+                let step = self
+                    .tree
+                    .resolve_written_path(module, segments, false, 1, false, true);
+                self.outcome_from_target(step.target)
             }
             Err(StepFailure::Partial) => self.partial(),
             Err(StepFailure::Missing) => self.miss(),
@@ -357,11 +334,10 @@ impl Resolver<'_> {
             Err(StepFailure::Missing) => return None,
         };
         let first = segments[0].as_str();
-        let mut budget = 1u8;
-        let target =
-            self.tree
-                .resolve_written_path(module.clone(), segments, false, &mut budget, true);
-        match target {
+        let step = self
+            .tree
+            .resolve_written_path(module.clone(), segments, false, 1, true, false);
+        match step.target {
             Target::Missing => {
                 if self.tree.first_segment_bound(&module, first, true) {
                     Some(self.miss())
@@ -422,9 +398,9 @@ impl Resolver<'_> {
         };
         let mut segments = binding.segments.clone();
         segments.extend_from_slice(rest);
-        let mut budget = 1u8;
         self.tree
-            .resolve_written_path(module, &segments, binding.absolute, &mut budget, true)
+            .resolve_written_path(module, &segments, binding.absolute, 1, true, true)
+            .target
     }
 
     fn explicit_multi_outcome(
@@ -433,43 +409,14 @@ impl Resolver<'_> {
         bindings: &[UseBinding],
         rest: &[String],
     ) -> RelationOutcome {
-        let mut known = Vec::new();
-        let mut external = Vec::new();
-        let mut partial = false;
-        for binding in bindings {
-            match self.binding_target(container, binding, rest) {
-                Target::Partial => partial = true,
-                Target::External(name) => external.push(name),
-                Target::Missing => {}
-                other => known.push(other),
-            }
-        }
-        if partial {
-            return self.partial();
-        }
-        let sites = unique_sites(&known);
-        if sites.len() > 1 {
-            return RelationOutcome::Candidates {
-                items: self.candidate_sites(&sites),
-            };
-        }
-        if !known.is_empty() {
-            if !external.is_empty() {
-                return self.partial();
-            }
-            return self.outcome_from_target(known.remove(0));
-        }
-        external.sort();
-        external.dedup();
-        match external.as_slice() {
-            [name] => RelationOutcome::External {
-                crate_name: name.clone(),
-            },
-            _ => self.miss(),
-        }
+        let targets = bindings
+            .iter()
+            .map(|binding| self.binding_target(container, binding, rest))
+            .collect::<Vec<_>>();
+        self.outcome_from_target(aggregate_targets(targets))
     }
 
-    fn visible_globs(&self, occurrence: Node<'_>) -> Vec<UseBinding> {
+    fn visible_globs(&self, occurrence: Node<'_>) -> Vec<GlobSource> {
         let own_use = containing_use(occurrence);
         let mut globs = Vec::new();
         for frame in lexical_frames(occurrence) {
@@ -478,9 +425,10 @@ impl Resolver<'_> {
                 if child.kind() != "use_declaration" || own_use == Some(child.start_byte()) {
                     continue;
                 }
+                let public = is_public_use(child, self.src);
                 for binding in use_bindings(child, self.src) {
                     if binding.glob {
-                        globs.push(binding);
+                        globs.push(GlobSource { binding, public });
                     }
                 }
             }
@@ -488,96 +436,97 @@ impl Resolver<'_> {
         globs
     }
 
-    /// Collects every visible glob source's contribution for one written path.
-    fn glob_phase(
+    /// Resolves every visible glob source for `name` with one shared aggregation rule.
+    fn glob_target(
         &mut self,
         occurrence: Node<'_>,
         container: &str,
         segments: &[String],
-    ) -> Option<GlobPhase> {
+    ) -> Option<Target> {
         let globs = self.visible_globs(occurrence);
         if globs.is_empty() {
             return None;
         }
         let module = match self.tree.current_module(container) {
             Ok(module) => module,
-            Err(StepFailure::Partial) => {
-                return Some(GlobPhase {
-                    hits: Vec::new(),
-                    external: Vec::new(),
-                    partial: true,
-                    unexamined: false,
-                });
-            }
+            Err(StepFailure::Partial) => return Some(Target::Partial),
             Err(StepFailure::Missing) => return None,
         };
         let name = &segments[0];
         let rest = &segments[1..];
-        let mut hits = Vec::new();
-        let mut external = Vec::new();
-        let mut partial = false;
-        let mut unexamined = false;
-        for glob in globs {
-            let mut budget = 1u8;
-            let base = self.tree.resolve_written_path(
+        let mut targets = Vec::new();
+        let mut known_failure = false;
+        for source in globs {
+            // A public glob is a re-export and consumes the one hop; a private glob is an
+            // import and leaves the hop for its base or the target module.
+            let base_hops = if source.public { 0 } else { 1 };
+            let step = self.tree.resolve_written_path(
                 module.clone(),
-                &glob.segments,
-                glob.absolute,
-                &mut budget,
+                &source.binding.segments,
+                source.binding.absolute,
+                base_hops,
+                true,
                 true,
             );
-            let base = match base {
+            let base = match step.target {
                 Target::Module { module, .. } => module,
                 Target::Partial => {
-                    partial = true;
+                    targets.push(Target::Partial);
                     continue;
                 }
-                Target::External(name) => {
-                    external.push(name);
-                    continue;
-                }
-                _ => {
-                    unexamined = true;
-                    continue;
-                }
+                // An unexamined external or item base is never evidence for a target.
+                _ => continue,
             };
-            let found = self.tree.find_in_module(&base, name, &mut budget);
-            match found {
-                Target::Item { .. } | Target::Module { .. } => {
-                    match self.apply_glob_rest(found, rest, &mut budget) {
-                        Target::Missing => {}
-                        Target::Partial => partial = true,
-                        Target::External(name) => external.push(name),
-                        other => hits.push(other),
+            let found = self.tree.find_in_module(&base, name, step.reexports_left);
+            match found.target {
+                Target::Item { file, decl, .. } => {
+                    let kind = self.tree.view(file).index.decls[decl].kind;
+                    if !rest.is_empty() && !is_type_like(kind) {
+                        // A value-namespace binding cannot provide a type path suffix.
+                        continue;
+                    }
+                    let applied = self.apply_glob_rest(
+                        Target::Item {
+                            file,
+                            decl,
+                            item_name: None,
+                            possible: false,
+                        },
+                        rest,
+                        found.reexports_left,
+                    );
+                    match applied {
+                        Target::Missing => known_failure = true,
+                        Target::Partial => targets.push(Target::Partial),
+                        other => targets.push(other),
                     }
                 }
-                Target::Ambiguous(sites) => {
-                    if rest.len() <= 1 {
-                        hits.push(Target::Ambiguous(sites));
+                Target::Module { .. } => {
+                    let applied = self.apply_glob_rest(found.target, rest, found.reexports_left);
+                    match applied {
+                        Target::Missing => known_failure = true,
+                        Target::Partial => targets.push(Target::Partial),
+                        other => targets.push(other),
                     }
                 }
-                Target::External(name) => external.push(name),
-                Target::Partial => partial = true,
-                Target::Missing => {}
+                Target::Ambiguous(sites) => targets.push(Target::Ambiguous(sites)),
+                // A named external re-export inside an examined repository module is proven.
+                Target::External(name) => targets.push(Target::External(name)),
+                Target::Partial => targets.push(Target::Partial),
+                _ => {}
             }
         }
-        external.sort();
-        external.dedup();
-        Some(GlobPhase {
-            hits,
-            external,
-            partial,
-            unexamined,
-        })
+        if targets.is_empty() {
+            if known_failure {
+                return Some(Target::Missing);
+            }
+            return None;
+        }
+        Some(aggregate_targets(targets))
     }
 
     /// Applies an item suffix to a glob target and keeps it `possible`.
-    fn apply_glob_rest(
-        &mut self,
-        target: Target,
-        rest: &[String],
-        reexports_left: &mut u8,
-    ) -> Target {
+    fn apply_glob_rest(&mut self, target: Target, rest: &[String], reexports_left: u8) -> Target {
         match target {
             Target::Item { file, decl, .. } => {
                 if rest.is_empty() {
@@ -612,10 +561,11 @@ impl Resolver<'_> {
                         possible: true,
                     };
                 }
-                let allow_dep = self.tree.module_allows_dep(&module);
+                // A suffix continues inside a module; no dependency lookup may start there.
                 match self
                     .tree
-                    .walk_exported(module, rest, reexports_left, allow_dep)
+                    .walk_exported(module, rest, reexports_left, false)
+                    .target
                 {
                     Target::Item {
                         file,
@@ -788,7 +738,7 @@ impl Resolver<'_> {
             };
             match gate {
                 Gate::Match => {}
-                Gate::NoMatch | Gate::Ambiguous => continue,
+                Gate::NoMatch => continue,
                 Gate::Partial => return Association::Partial,
             }
             let implementation = &self.index.impls[impl_idx];
@@ -808,30 +758,38 @@ impl Resolver<'_> {
         Association::Items(out)
     }
 
-    /// Requires exactly one import binding in `container` to resolve to the target site.
+    /// Requires exactly one explicit import, without an item suffix, to name the target. A
+    /// local definition or a second binding of the same name fails closed.
     fn edited_import_gate(&mut self, container: &str, name: &str, target: Site) -> Gate {
+        if self.local_type_in_container(container, name) {
+            return Gate::NoMatch;
+        }
         let targets = self.tree.edited_import_target(container, name);
-        let mut matches = 0usize;
-        for candidate in targets {
-            match candidate {
-                Target::Partial => return Gate::Partial,
-                Target::Ambiguous(_) => return Gate::Ambiguous,
-                Target::Item { file, decl, .. }
-                | Target::Module {
-                    file,
-                    decl: Some(decl),
-                    ..
-                } if file == target.file && decl == target.decl => {
-                    matches += 1;
-                }
-                _ => {}
-            }
+        if targets
+            .iter()
+            .any(|candidate| matches!(candidate, Target::Partial))
+        {
+            return Gate::Partial;
         }
-        match matches {
-            0 => Gate::NoMatch,
-            1 => Gate::Match,
-            _ => Gate::Ambiguous,
+        if targets.len() != 1 {
+            return Gate::NoMatch;
         }
+        match &targets[0] {
+            Target::Item {
+                file,
+                decl,
+                item_name: None,
+                ..
+            } if *file == target.file && *decl == target.decl => Gate::Match,
+            _ => Gate::NoMatch,
+        }
+    }
+
+    fn local_type_in_container(&self, container: &str, name: &str) -> bool {
+        self.index
+            .decls
+            .iter()
+            .any(|decl| decl.container == container && decl.name == name && is_type_like(decl.kind))
     }
 
     fn candidate_sites(&mut self, sites: &[Site]) -> Vec<RelatedItem> {
@@ -1150,19 +1108,16 @@ enum Association {
     Partial,
 }
 
-struct GlobPhase {
-    hits: Vec<Target>,
-    external: Vec<String>,
-    partial: bool,
-    unexamined: bool,
-}
-
 #[derive(Clone, Copy)]
 enum Gate {
     Match,
     NoMatch,
-    Ambiguous,
     Partial,
+}
+
+struct GlobSource {
+    binding: UseBinding,
+    public: bool,
 }
 
 fn lexical_frames(occurrence: Node<'_>) -> Vec<Node<'_>> {
@@ -1188,13 +1143,6 @@ fn lexical_frames(occurrence: Node<'_>) -> Vec<Node<'_>> {
         current = parent.parent();
     }
     frames
-}
-
-fn unique_sites(targets: &[Target]) -> Vec<Site> {
-    let mut sites: Vec<Site> = targets.iter().filter_map(target_site).collect();
-    sites.sort_by_key(|site| site_key(*site));
-    sites.dedup();
-    sites
 }
 
 fn related_assoc(
