@@ -23,6 +23,111 @@ pub struct SyntaxNote {
     pub line: String,
     /// Concept notes on `line`, spans relative to the trimmed line.
     pub notes: Vec<DiffSyntaxNote>,
+    /// What the paths on `line` point at in the repo, in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<SyntaxRelation>,
+}
+
+/// One path written on a live syntax note line and what it resolved to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SyntaxRelation {
+    /// Simple identifier paths use canonical `::` joining; complex syntax keeps the trimmed
+    /// written source. Before AST discovery, a `Partial` may quote the trimmed target range.
+    pub path: String,
+    /// Byte span of the written occurrence in the note's shown line. A grouped `use` leaf
+    /// carries its own leaf span while `path` is the reconstructed imported name.
+    pub span: [u32; 2],
+    pub outcome: RelationOutcome,
+}
+
+/// The result of resolving one written path.
+///
+/// `RelatedItem` stays inline to keep the planned wire shape; a note builds at most a few
+/// of these, so the largest variant's size is not worth an extra indirection.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RelationOutcome {
+    /// `target` is the type, trait, or free item the path names.
+    /// `item_name` is the associated item or variant segment, when the path has one;
+    /// `item` is its definition when found in the files checked.
+    Resolved {
+        target: RelatedItem,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<RelatedItem>,
+        possible: bool,
+    },
+    /// Two or more definitions matched; at most `MAX_CANDIDATES`, in file order.
+    Candidates {
+        items: Vec<RelatedItem>,
+    },
+    /// The path leaves the repo: `std`/`core`/`alloc`, the std prelude, or a non-path dependency.
+    External {
+        crate_name: String,
+    },
+    NotFound {
+        files_checked: u32,
+    },
+    Partial {
+        files_checked: u32,
+    },
+}
+
+/// One definition in the repo that a written path names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RelatedItem {
+    pub name: String,
+    pub kind: ItemKind,
+    /// `impl` header text up to `{`, whitespace collapsed, at most 80 chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub file_rel: String,
+    /// 1-based line of the item's name.
+    pub line: u32,
+    /// First sentence of the `///` lines directly above the item (attributes skipped),
+    /// verbatim, at most `DOC_CHARS` chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    /// True when read from the working tree rather than the captured edit.
+    pub working_tree: bool,
+    /// Lowercase hex SHA-256 of the source bytes the item was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+}
+
+/// The kind of definition a written path or associated segment names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    Struct,
+    Enum,
+    Union,
+    Trait,
+    TypeAlias,
+    Function,
+    Const,
+    Static,
+    Module,
+    Macro,
+    Variant,
+}
+
+/// Returns the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// What the desk did with one syntax note.
@@ -36,7 +141,66 @@ pub enum NoteEvent {
 #[cfg(test)]
 mod tests {
     use crate::pipe::{AgentKey, ClientMsg, DiffSyntaxNote, ServerMsg, decode, encode};
-    use crate::syntax::{NoteEvent, SyntaxNote};
+    use crate::syntax::{
+        ItemKind, NoteEvent, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation,
+    };
+
+    fn item(name: &str, kind: ItemKind, line: u32) -> RelatedItem {
+        RelatedItem {
+            name: name.into(),
+            kind,
+            owner: None,
+            file_rel: "src/theme.rs".into(),
+            line,
+            doc: None,
+            working_tree: false,
+            content_sha256: Some("a".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn relation_round_trips() {
+        let relation = SyntaxRelation {
+            path: "ThemePalette::dark".into(),
+            span: [10, 27],
+            outcome: RelationOutcome::Resolved {
+                target: item("ThemePalette", ItemKind::Struct, 1),
+                item_name: Some("dark".into()),
+                item: Some(RelatedItem {
+                    owner: Some("impl ThemePalette".into()),
+                    doc: Some("Builds the dark palette.".into()),
+                    ..item("dark", ItemKind::Function, 4)
+                }),
+                possible: false,
+            },
+        };
+        let json = serde_json::to_string(&relation).unwrap();
+        assert!(json.contains(r#""outcome":"resolved""#), "{json}");
+        assert!(json.contains(r#""kind":"struct""#), "{json}");
+        assert!(json.contains(r#""item_name":"dark""#), "{json}");
+        assert!(json.contains(r#""working_tree":false"#), "{json}");
+        assert!(json.contains(r#""content_sha256":"aaaa"#), "{json}");
+        let back: SyntaxRelation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, relation);
+    }
+
+    #[test]
+    fn related_item_without_optional_fields_decodes() {
+        let json = r#"{"name":"ThemePalette","kind":"struct","file_rel":"src/theme.rs","line":1,"working_tree":false}"#;
+        let item: RelatedItem = serde_json::from_str(json).unwrap();
+        assert_eq!(item.owner, None);
+        assert_eq!(item.doc, None);
+        assert_eq!(item.content_sha256, None);
+    }
+
+    #[test]
+    fn note_without_relations_omits_field() {
+        let json = serde_json::to_string(&note()).unwrap();
+        assert!(!json.contains(r#""relations""#), "{json}");
+        let legacy = r#"{"note_id":"n1","key":{"session_id":"s1","agent_id":""},"card_id":"c1","file_rel":"src/main.rs","edit_ms":1,"emitted_ms":2,"line_no":3,"line":"x","notes":[]}"#;
+        let back: SyntaxNote = serde_json::from_str(legacy).unwrap();
+        assert!(back.relations.is_empty());
+    }
 
     fn key() -> AgentKey {
         AgentKey {
@@ -60,6 +224,7 @@ mod tests {
                 span: [7, 8],
                 symbol: None,
             }],
+            relations: Vec::new(),
         }
     }
 

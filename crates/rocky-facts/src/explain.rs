@@ -8,10 +8,10 @@ use tree_sitter::{Node, Tree};
 
 use crate::model::MAX_BYTES;
 use crate::syntax::{
-    TokenIndex, first_non_comment_named_child, is_comment_kind, node_text, parse_tree,
-    single_non_comment_named_child, walk_leaves,
+    TokenIndex, first_non_comment_named_child, is_comment_kind, node_text, normalized_code_text,
+    parse_tree, single_non_comment_named_child, walk_leaves,
 };
-use crate::{Lang, SyntaxConceptId};
+use crate::{Lang, SyntaxConceptId, is_path_concept};
 
 /// A detected concept attached to a half-open UTF-8 byte range in the new line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,6 +808,44 @@ fn rust_type<'tree>(node: Node<'tree>, src: &str) -> Option<(SyntaxConceptId, No
         .then_some((concept, name))
 }
 
+/// True when `kind` occurs anywhere inside `node`, including nested use lists.
+fn tree_contains(node: Node<'_>, kind: &str) -> bool {
+    let mut cursor = node.walk();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if current.kind() == kind {
+            return true;
+        }
+        cursor.reset(current);
+        stack.extend(current.named_children(&mut cursor));
+    }
+    false
+}
+
+/// A complete Rust path worth explaining, excluding nested prefixes, use trees,
+/// macro names, and attribute paths. A single segment has no `path` field.
+fn is_rust_path_occurrence(node: Node<'_>) -> bool {
+    if node.child_by_field_name("path").is_none() {
+        return false;
+    }
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "scoped_identifier"
+                | "scoped_type_identifier"
+                | "use_declaration"
+                | "macro_invocation"
+                | "macro_definition"
+                | "attribute"
+        ) {
+            return false;
+        }
+        current = parent.parent();
+    }
+    true
+}
+
 fn classify_rust(
     node: Node<'_>,
     src: &str,
@@ -816,6 +854,11 @@ fn classify_rust(
     use SyntaxConceptId::*;
 
     let mut mark = |concept, node: Node<'_>| emit(concept, node.byte_range(), None);
+    if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
+        && is_rust_path_occurrence(node)
+    {
+        mark(TypePath, node);
+    }
     match node.kind() {
         "try_expression" => {
             if let Some(question) = token(node, "?") {
@@ -880,6 +923,16 @@ fn classify_rust(
         "let_declaration" => {
             if let Some(keyword) = token(node, "else") {
                 mark(LetElse, keyword);
+            }
+        }
+        "use_declaration" => {
+            if let Some(argument) = node.child_by_field_name("argument") {
+                let concept = if tree_contains(argument, "use_as_clause") {
+                    UseAlias
+                } else {
+                    UseImport
+                };
+                mark(concept, argument);
             }
         }
         "lifetime" => emit(Lifetime, node.byte_range(), Some(node.byte_range())),
@@ -1083,7 +1136,9 @@ fn collect_nodes<'a>(
                     })
                 })
                 .or(owner);
-            let emit = |concept, span: Range<usize>, detail: Option<Range<usize>>| {
+            let emit = |concept: SyntaxConceptId,
+                        span: Range<usize>,
+                        detail: Option<Range<usize>>| {
                 if span.start < prefix || span.is_empty() {
                     return;
                 }
@@ -1096,6 +1151,11 @@ fn collect_nodes<'a>(
                         span,
                         identity: if symbol.is_some() {
                             owner.clone()
+                        } else if is_path_concept(concept.wire_id()) {
+                            let path = node.child_by_field_name("argument").unwrap_or(node);
+                            Some(SyntaxIdentity::Text(Rc::from(normalized_code_text(
+                                path, src,
+                            ))))
                         } else {
                             detail.map(|text| SyntaxIdentity::Text(Rc::from(text)))
                         },
@@ -1476,7 +1536,7 @@ mod tests {
             ),
             (
                 "    field: std::sync::Arc<Mutex<Cow<'a, str>>>,",
-                &[(Arc, "Arc"), (Mutex, "Mutex"), (Cow, "Cow")],
+                &[(TypePath, "std::sync::Arc"), (Arc, "Arc"), (Mutex, "Mutex")][..],
             ),
             (
                 "    #[serde(default, flatten, skip_serializing_if = \"Option::is_none\")]",
@@ -1507,7 +1567,7 @@ mod tests {
             ("    let Some(value) = input else {", &[(LetElse, "else")]),
             (
                 "    let m = Arc::new(Mutex::new(value));",
-                &[(Arc, "Arc"), (Mutex, "Mutex")],
+                &[(Arc, "Arc"), (TypePath, "Arc::new"), (Mutex, "Mutex")],
             ),
         ];
         for (line, expected) in cases {
@@ -1531,6 +1591,103 @@ mod tests {
             "    #[serde(skip_serializing_if = \"is_zero\")]",
             &[(SerdeSkipSerializingIf, "skip_serializing_if")],
         );
+    }
+
+    #[test]
+    fn type_path_detected_on_associated_call() {
+        assert_notes(
+            Rust,
+            None,
+            "let p = ThemePalette::dark();",
+            &[(TypePath, "ThemePalette::dark")],
+        );
+        assert_notes(
+            Rust,
+            None,
+            "let p = crate::ui::theme::ThemePalette::dark();",
+            &[(TypePath, "crate::ui::theme::ThemePalette::dark")],
+        );
+    }
+
+    #[test]
+    fn type_path_not_detected_in_use_or_macro() {
+        let concepts = |line: &str| -> Vec<SyntaxConceptId> {
+            explain_diff_change(Rust, None, line)
+                .into_iter()
+                .map(|note| note.concept)
+                .collect()
+        };
+        assert!(!concepts("use a::B;").contains(&TypePath));
+        assert!(!concepts("use a::{b::C, d as E};").contains(&TypePath));
+        assert!(!concepts("#[foo::bar]").contains(&TypePath));
+        assert!(!concepts("println!(\"{}\", x);").contains(&TypePath));
+        assert!(!concepts("std::println!(\"{}\", x);").contains(&TypePath));
+    }
+
+    #[test]
+    fn use_import_detected() {
+        assert_notes(
+            Rust,
+            None,
+            "use crate::ui::theme::ThemePalette;",
+            &[(UseImport, "crate::ui::theme::ThemePalette")],
+        );
+    }
+
+    #[test]
+    fn use_alias_detected_alone() {
+        assert_notes(
+            Rust,
+            None,
+            "use std::io::Result as IoResult;",
+            &[(UseAlias, "std::io::Result as IoResult")],
+        );
+    }
+
+    #[test]
+    fn rust_path_delta_uses_normalized_targets() {
+        let cases = [
+            (
+                "let p = ThemePalette::dark();",
+                "let p = ThemePalette::light();",
+                Some((TypePath, "ThemePalette::light")),
+            ),
+            (
+                "let x = Foo::a(Bar::b());",
+                "let x = Foo::a(Baz::c());",
+                Some((TypePath, "Baz::c")),
+            ),
+            ("use a::B;", "use a::C;", Some((UseImport, "a::C"))),
+            (
+                "use a::B as C;",
+                "use a::D as C;",
+                Some((UseAlias, "a::D as C")),
+            ),
+            (
+                "let p = ThemePalette::dark();",
+                "let q = ThemePalette /* retained */ :: dark();",
+                None,
+            ),
+            ("use a::{B as D, C};", "use a :: { B as D,  C };", None),
+        ];
+        let prefix = "fn example() {\n";
+        for (before, after, expected) in cases {
+            let expected = expected.as_slice();
+            assert_notes(Rust, Some(before), after, expected);
+            let before_file = format!("{prefix}{before}\n}}\n");
+            let after_file = format!("{prefix}{after}\n}}\n");
+            let old = DiffSyntax::new(Rust, &before_file).unwrap();
+            let new = DiffSyntax::new(Rust, &after_file).unwrap();
+            let notes = new.explain_region(
+                prefix.len()..prefix.len() + after.len(),
+                Some((&old, prefix.len()..prefix.len() + before.len())),
+            );
+            let observed: Vec<_> = notes
+                .iter()
+                .map(|note| (note.concept, &after[note.token_span.0..note.token_span.1]))
+                .collect();
+            assert_eq!(observed, expected, "{before:?} -> {after:?}");
+        }
     }
 
     #[test]
@@ -1985,7 +2142,7 @@ mod tests {
             Rust,
             None,
             "struct Arc; type Mutex = unrelated::Mutex; struct Cow<T>(T);",
-            &[],
+            &[(TypePath, "unrelated::Mutex")],
         );
     }
 

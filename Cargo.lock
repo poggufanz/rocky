@@ -4517,6 +4517,7 @@ dependencies = [
 name = "rocky-facts"
 version = "0.1.0"
 dependencies = [
+ "rocky-proto",
  "serde",
  "serde_json",
  "similar",

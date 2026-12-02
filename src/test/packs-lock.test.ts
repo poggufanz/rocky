@@ -30,7 +30,10 @@ interface PackFixture {
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const packsDir = join(packageRoot, "packs");
-const EXPECTED_ENTRIES: Record<string, number> = { rust: 15, typescript: 20 };
+const EXPECTED_ENTRIES: Record<string, Record<string, number>> = {
+  rust: { "1.0.0": 15, "1.1.0": 18 },
+  typescript: { "1.0.0": 20 },
+};
 const VERSION_FILES = ["concepts.json", "manifest.json"];
 const packLock = await import(pathToFileURL(join(packageRoot, "scripts", "pack-lock.mjs")).href) as {
   computeLock(packsDir: string): PackLock;
@@ -75,7 +78,7 @@ test("every manifest lists only allowed files", () => {
   assert.deepEqual(packIds, ["rust", "typescript"]);
   for (const id of packIds) {
     const versions = directories(join(packsDir, id));
-    assert.deepEqual(versions, ["1.0.0"], `${id} versions`);
+    assert.deepEqual(versions, Object.keys(EXPECTED_ENTRIES[id]).sort(), `${id} versions`);
     for (const version of versions) {
       const versionDir = join(packsDir, id, version);
       assert.deepEqual(readJson(join(versionDir, "manifest.json")), {
@@ -88,7 +91,7 @@ test("every manifest lists only allowed files", () => {
 
       const concepts = readJson(join(versionDir, "concepts.json")) as PackConcepts;
       assert.equal(concepts.schema, 1, `${id}@${version} schema`);
-      assert.equal(concepts.entries.length, EXPECTED_ENTRIES[id], `${id}@${version} entries`);
+      assert.equal(concepts.entries.length, EXPECTED_ENTRIES[id][version], `${id}@${version} entries`);
       const keys = concepts.entries.map((entry) => entry.key);
       assert.equal(new Set(keys).size, keys.length, `${id}@${version} duplicate keys`);
       assert.ok(keys.every((key) => key.startsWith(`${id}.`)), `${id}@${version} foreign keys`);
@@ -98,12 +101,14 @@ test("every manifest lists only allowed files", () => {
 
 test("pack files and the lock contain no CR bytes", () => {
   for (const id of ["rust", "typescript"]) {
-    for (const name of VERSION_FILES) {
-      assert.equal(
-        readFileSync(join(packsDir, id, "1.0.0", name)).includes(13),
-        false,
-        `${id}/1.0.0/${name} contains CR bytes`,
-      );
+    for (const version of directories(join(packsDir, id))) {
+      for (const name of VERSION_FILES) {
+        assert.equal(
+          readFileSync(join(packsDir, id, version, name)).includes(13),
+          false,
+          `${id}/${version}/${name} contains CR bytes`,
+        );
+      }
     }
   }
   assert.equal(readFileSync(join(packsDir, "packs.lock.json")).includes(13), false, "packs.lock.json contains CR bytes");

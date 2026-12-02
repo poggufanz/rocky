@@ -1975,6 +1975,7 @@ mod tests {
             line_no: 2,
             line: "two".to_string(),
             notes: Vec::new(),
+            relations: Vec::new(),
         };
         let first = note(&harness_card_id("s", "", "turn-1"));
         assert!(engine.note_is_current(&first));

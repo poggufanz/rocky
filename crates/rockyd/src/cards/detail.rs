@@ -594,7 +594,15 @@ where
 
     let mut annotated = if syntax_notes {
         let covered = |lang| coverage.covers(lang);
-        syntax::annotated_rows(&block.path, &before_norm, &after_norm, &diff, &covered)
+        let skip = |concept: u8, _text: &str| !coverage.covers_concept(concept);
+        syntax::annotated_rows(
+            &block.path,
+            &before_norm,
+            &after_norm,
+            &diff,
+            &covered,
+            &skip,
+        )
     } else {
         HashMap::new()
     };

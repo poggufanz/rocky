@@ -5,6 +5,7 @@
 
 use rocky_proto::cards::{CoverageReason, Label, SymbolKind};
 use rocky_proto::pipe::AttemptOutcome;
+use rocky_proto::syntax::{ItemKind, RelatedItem};
 use rocky_proto::translate::QuoteLang;
 
 use super::{UiLang, plural};
@@ -50,6 +51,46 @@ pub enum CardMsg {
     /// Heading of the live note panel on a running activity row.
     SyntaxNoteLive {
         pack: String,
+    },
+    /// Label of the live note row that names what a written path points at.
+    SyntaxRelationInRepo,
+    /// Label of the row that names an associated item a path calls.
+    SyntaxRelationItem,
+    /// Kind and location of a resolved definition.
+    SyntaxRelationTargetDetail {
+        kind: ItemKind,
+        file: String,
+        line: u32,
+    },
+    /// Appended to a row a glob import resolved only possibly.
+    SyntaxRelationPossible,
+    /// Appended to a row the daemon read from the working tree.
+    SyntaxRelationWorkingTree,
+    /// Owner and location of an associated item.
+    SyntaxRelationItemDetail {
+        owner: String,
+        file: String,
+        line: u32,
+    },
+    /// A doc comment, quoted, and labeled as quoted.
+    SyntaxRelationDoc {
+        doc: String,
+    },
+    SyntaxRelationNoDoc,
+    SyntaxRelationItemMissing {
+        name: String,
+    },
+    SyntaxRelationCandidates {
+        items: Vec<RelatedItem>,
+    },
+    SyntaxRelationExternal {
+        crate_name: String,
+    },
+    SyntaxRelationNotFound {
+        files: u32,
+    },
+    SyntaxRelationPartial {
+        files: u32,
     },
     DiffPage {
         page: u32,
@@ -150,6 +191,20 @@ pub enum CardMsg {
     Translating,
 }
 
+/// One definition a sample relation points at.
+fn sample_related(name: &str, kind: ItemKind, line: u32) -> RelatedItem {
+    RelatedItem {
+        name: name.to_string(),
+        kind,
+        owner: None,
+        file_rel: "crates/rocky-desk/src/ui/theme.rs".to_string(),
+        line,
+        doc: None,
+        working_tree: false,
+        content_sha256: None,
+    }
+}
+
 /// Every [`CardMsg`] variant with sample arguments for parity and text scans.
 pub fn card_samples() -> Vec<CardMsg> {
     vec![
@@ -182,6 +237,41 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::SyntaxNoteLive {
             pack: "rust@1.0.0".into(),
         },
+        CardMsg::SyntaxRelationInRepo,
+        CardMsg::SyntaxRelationItem,
+        CardMsg::SyntaxRelationTargetDetail {
+            kind: ItemKind::Struct,
+            file: "crates/rocky-desk/src/ui/theme.rs".into(),
+            line: 12,
+        },
+        CardMsg::SyntaxRelationPossible,
+        CardMsg::SyntaxRelationWorkingTree,
+        CardMsg::SyntaxRelationItemDetail {
+            owner: "impl ThemePalette".into(),
+            file: "crates/rocky-desk/src/ui/theme.rs".into(),
+            line: 48,
+        },
+        CardMsg::SyntaxRelationDoc {
+            doc: "Builds the dark palette.".into(),
+        },
+        CardMsg::SyntaxRelationNoDoc,
+        CardMsg::SyntaxRelationItemMissing {
+            name: "missing".into(),
+        },
+        CardMsg::SyntaxRelationCandidates {
+            items: vec![
+                sample_related("Palette", ItemKind::Struct, 1),
+                RelatedItem {
+                    file_rel: "src/b.rs".into(),
+                    ..sample_related("Palette", ItemKind::Struct, 2)
+                },
+            ],
+        },
+        CardMsg::SyntaxRelationExternal {
+            crate_name: "serde".into(),
+        },
+        CardMsg::SyntaxRelationNotFound { files: 4 },
+        CardMsg::SyntaxRelationPartial { files: 16 },
         CardMsg::DiffPage { page: 1, total: 3 },
         CardMsg::CardNotFound,
         CardMsg::CodeFold { n: 12 },
@@ -281,6 +371,32 @@ pub fn card_text(lang: UiLang, msg: &CardMsg) -> String {
     }
 }
 
+/// The Rust keyword that names a definition kind; both UI languages use it as written.
+fn item_kind_word(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Struct => "struct",
+        ItemKind::Enum => "enum",
+        ItemKind::Union => "union",
+        ItemKind::Trait => "trait",
+        ItemKind::TypeAlias => "type",
+        ItemKind::Function => "fn",
+        ItemKind::Const => "const",
+        ItemKind::Static => "static",
+        ItemKind::Module => "mod",
+        ItemKind::Macro => "macro_rules!",
+        ItemKind::Variant => "variant",
+    }
+}
+
+/// `name (file:line)` for every candidate, in the order the daemon listed them.
+fn candidate_list(items: &[RelatedItem]) -> String {
+    items
+        .iter()
+        .map(|item| format!("{} ({}:{})", item.name, item.file_rel, item.line))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn card_en(msg: &CardMsg) -> String {
     match msg {
         CardMsg::SectionDone => "Done".to_string(),
@@ -315,6 +431,33 @@ fn card_en(msg: &CardMsg) -> String {
         }
         CardMsg::SyntaxNoteLive { pack } => {
             format!("Syntax note · local · pack {pack}")
+        }
+        CardMsg::SyntaxRelationInRepo => "In repo".to_string(),
+        CardMsg::SyntaxRelationItem => "Item".to_string(),
+        CardMsg::SyntaxRelationTargetDetail { kind, file, line } => {
+            format!("{} \u{00b7} {file}:{line}", item_kind_word(*kind))
+        }
+        CardMsg::SyntaxRelationPossible => " \u{00b7} possible (glob import)".to_string(),
+        CardMsg::SyntaxRelationWorkingTree => " \u{00b7} read from working tree".to_string(),
+        CardMsg::SyntaxRelationItemDetail { owner, file, line } => {
+            format!("in {owner} \u{00b7} {file}:{line}")
+        }
+        CardMsg::SyntaxRelationDoc { doc } => format!("\"{doc}\"  (doc comment, quoted)"),
+        CardMsg::SyntaxRelationNoDoc => "No doc comment.".to_string(),
+        CardMsg::SyntaxRelationItemMissing { name } => {
+            format!("{name} not found in the files checked.")
+        }
+        CardMsg::SyntaxRelationCandidates { items } => {
+            format!("{} candidates: {}", items.len(), candidate_list(items))
+        }
+        CardMsg::SyntaxRelationExternal { crate_name } => {
+            format!("External crate {crate_name}; no pack entry.")
+        }
+        CardMsg::SyntaxRelationNotFound { files } => {
+            format!("Not found in the files checked ({files} files).")
+        }
+        CardMsg::SyntaxRelationPartial { files } => {
+            format!("Stopped at the check limit after {files} files.")
         }
         CardMsg::DiffPage { page, total } => format!("Page {page} of {total}"),
         CardMsg::CardNotFound => "This card no longer exists".to_string(),
@@ -449,6 +592,33 @@ fn card_id(msg: &CardMsg) -> String {
         }
         CardMsg::SyntaxNoteLive { pack } => {
             format!("Catatan syntax · lokal · pack {pack}")
+        }
+        CardMsg::SyntaxRelationInRepo => "Di repo".to_string(),
+        CardMsg::SyntaxRelationItem => "Item".to_string(),
+        CardMsg::SyntaxRelationTargetDetail { kind, file, line } => {
+            format!("{} \u{00b7} {file}:{line}", item_kind_word(*kind))
+        }
+        CardMsg::SyntaxRelationPossible => " \u{00b7} mungkin (impor glob)".to_string(),
+        CardMsg::SyntaxRelationWorkingTree => " \u{00b7} dibaca dari working tree".to_string(),
+        CardMsg::SyntaxRelationItemDetail { owner, file, line } => {
+            format!("di {owner} \u{00b7} {file}:{line}")
+        }
+        CardMsg::SyntaxRelationDoc { doc } => format!("\"{doc}\"  (komentar doc, dikutip)"),
+        CardMsg::SyntaxRelationNoDoc => "Tidak ada komentar doc.".to_string(),
+        CardMsg::SyntaxRelationItemMissing { name } => {
+            format!("{name} tidak ditemukan di file yang diperiksa.")
+        }
+        CardMsg::SyntaxRelationCandidates { items } => {
+            format!("{} kandidat: {}", items.len(), candidate_list(items))
+        }
+        CardMsg::SyntaxRelationExternal { crate_name } => {
+            format!("Crate eksternal {crate_name}; tidak ada entri pack.")
+        }
+        CardMsg::SyntaxRelationNotFound { files } => {
+            format!("Tidak ditemukan di file yang diperiksa ({files} file).")
+        }
+        CardMsg::SyntaxRelationPartial { files } => {
+            format!("Berhenti di batas pemeriksaan setelah {files} file.")
         }
         CardMsg::DiffPage { page, total } => format!("Halaman {page}/{total}"),
         CardMsg::CardNotFound => "Kartu ini sudah tidak ada".to_string(),

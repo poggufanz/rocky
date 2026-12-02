@@ -8,16 +8,17 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rocky_facts::SyntaxConceptId;
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
-use rocky_proto::syntax::{NoteEvent, SyntaxNote};
+use rocky_proto::syntax::{NoteEvent, RelationOutcome, SyntaxNote};
 
 use super::{EditSeen, MAX_KEPT_VERSIONS, PANIC_TARGET, QUEUE_CAP, SyntaxNotes, TestGate};
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::card_id;
 use crate::cards::store::MAX_OBJECT_BYTES;
-use crate::syntax_pack::PackCoverage;
+use crate::syntax_pack::{InstalledPacks, PackCoverage};
 
 /// One UTC day in Unix milliseconds.
 const DAY_MS: u64 = 86_400_000;
@@ -28,6 +29,32 @@ const CONCEPT_FILE: &str = "type Hooks = {\n    matcher?: unknown;\n};\n";
 /// The same file with one more concept-bearing line after it.
 const CONCEPT_FILE_GROWN: &str =
     "type Hooks = {\n    matcher?: unknown;\n    extra?: unknown;\n};\n";
+
+/// A Rust crate root that declares the modules the path fixtures resolve through.
+const RUST_LIB: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n}\n";
+
+/// The same crate root with one added path line.
+const RUST_LIB_PALETTE: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark();\n}\n";
+
+/// A later edit that repeats the rendered path and adds a second, different one.
+const RUST_LIB_PALETTE_AGAIN_AND_CARD: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark();\n    let _ = theme::Palette::dark();\n    let _ = card::Card::new();\n}\n";
+
+/// The next UTC day's edit: the same path again, which the cap no longer hides.
+const RUST_LIB_NEXT_DAY: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark();\n    let _ = theme::Palette::dark();\n    let _ = card::Card::new();\n    let _ = theme::Palette::dark();\n}\n";
+
+/// A path line with an `unwrap`, so one occurrence can be capped while the other survives.
+const RUST_LIB_PALETTE_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark().unwrap();\n}\n";
+
+/// The same crate root with a second path line whose own relation must survive the drain.
+const RUST_LIB_PALETTE_UNWRAP_AND_CARD_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark().unwrap();\n    let _ = card::Card::new().unwrap();\n}\n";
+
+/// An edit that adds an unsupported `use` line before a supported `unwrap` line.
+const RUST_LIB_USE_THEN_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    use std::fmt::Debug;\n    let _ = theme::Palette::dark().unwrap();\n}\n";
+
+const RUST_THEME: &str = "pub struct Palette;\n\nimpl Palette {\n    /// Builds the dark palette.\n    pub fn dark() -> Palette {\n        Palette\n    }\n}\n";
+
+const RUST_CARD: &str =
+    "pub struct Card;\n\nimpl Card {\n    pub fn new() -> Card {\n        Card\n    }\n}\n";
 
 const POST_MS: u64 = 200_000;
 const RECEIPT_STARTED_MS: u64 = 200_050;
@@ -168,6 +195,26 @@ impl Fixture {
         }
     }
 
+    /// Writes one working-tree file under the fixture repo root.
+    fn repo_file(&self, rel: &str, text: &str) {
+        let path = PathBuf::from(&self.root).join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    /// Writes the Rust crate the relation fixtures resolve against.
+    fn rust_repo(&self) {
+        self.repo_file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        );
+        self.repo_file("src/lib.rs", RUST_LIB);
+        self.repo_file("src/theme.rs", RUST_THEME);
+        self.repo_file("src/card.rs", RUST_CARD);
+    }
+
     fn notes(&self) -> SyntaxNotes {
         SyntaxNotes::new(self.home_path())
     }
@@ -267,6 +314,25 @@ fn note_ids(notes: &[SyntaxNote]) -> Vec<String> {
 
 fn concepts(note: &SyntaxNote) -> Vec<u8> {
     note.notes.iter().map(|note| note.concept).collect()
+}
+
+/// Copies the bundled `rust@1.0.0` pack into the fixture home and loads its coverage.
+fn rust_1_0_0_coverage(fx: &Fixture) -> PackCoverage {
+    let home = fx.home_path();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/rust/1.0.0");
+    let destination = home.join("packs").join("rust").join("1.0.0");
+    fs::create_dir_all(&destination).unwrap();
+    for name in ["manifest.json", "concepts.json"] {
+        fs::copy(source.join(name), destination.join(name)).unwrap();
+    }
+    fs::write(
+        home.join("packs").join("installed.json"),
+        r#"{"schema":1,"packs":{"rust":{"version":"1.0.0","pinned":true}}}"#,
+    )
+    .unwrap();
+    let (packs, logs) = InstalledPacks::load(&home);
+    assert!(logs.is_empty(), "{logs:?}");
+    packs.coverage()
 }
 
 /// Releases the worker gate even when an assertion fails.
@@ -475,12 +541,12 @@ fn rendered_ack_charges_only_the_concepts_the_desk_drew() {
     );
     let today = 1_001_201 / DAY_MS;
     assert_eq!(
-        notes.days.get(&0),
+        notes.days.get(&(0, None)),
         Some(&today),
         "the concept the panel drew is charged"
     );
     assert!(
-        !notes.days.contains_key(&1),
+        !notes.days.contains_key(&(1, None)),
         "a concept the panel could not explain is not charged"
     );
     notes.drain_log();
@@ -508,7 +574,314 @@ fn rendered_ack_charges_only_the_concepts_the_desk_drew() {
         },
         1_100_901,
     );
-    assert!(notes.days.contains_key(&1));
+    assert!(notes.days.contains_key(&(1, None)));
+}
+
+/// The wire id of the Rust path concept every relation fixture adds.
+fn path_concept() -> u8 {
+    SyntaxConceptId::TypePath.wire_id()
+}
+
+#[test]
+fn rust_path_edit_carries_relation() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    fx.version("src/lib.rs", 200_200, RUST_LIB);
+    fx.version("src/lib.rs", 200_300, RUST_LIB_PALETTE);
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, 200_050, 200_500)],
+        fx.coverage(),
+        200_501,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 200_700);
+    assert_eq!(got[0].line, "let _ = theme::Palette::dark();");
+    assert_eq!(concepts(&got[0]), vec![path_concept()]);
+    assert_eq!(got[0].relations.len(), 1, "{:?}", got[0].relations);
+    let relation = &got[0].relations[0];
+    assert_eq!(relation.path, "theme::Palette::dark");
+    assert_eq!(relation.span, [8, 28], "the span is relative to the line");
+    let RelationOutcome::Resolved {
+        target,
+        item_name,
+        item,
+        possible,
+    } = &relation.outcome
+    else {
+        panic!("expected resolved, got {:?}", relation.outcome);
+    };
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.kind, rocky_proto::syntax::ItemKind::Struct);
+    assert_eq!(target.file_rel, "src/theme.rs");
+    assert!(
+        target.working_tree,
+        "another file is read from the working tree"
+    );
+    assert_eq!(item_name.as_deref(), Some("dark"));
+    assert!(!possible);
+    let item = item.as_ref().expect("the impl item is found");
+    assert_eq!(item.name, "dark");
+    assert_eq!(
+        item.owner.as_deref(),
+        Some("impl Palette"),
+        "the item keeps its owner"
+    );
+    assert_eq!(item.file_rel, "src/theme.rs");
+    assert!(item.working_tree);
+}
+
+#[test]
+fn rust_1_0_0_skips_unsupported_use_line_for_unwrap_note() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    fx.version("src/lib.rs", 200_200, RUST_LIB);
+    fx.version("src/lib.rs", 200_300, RUST_LIB_USE_THEN_UNWRAP);
+    let covered = rust_1_0_0_coverage(&fx);
+    assert!(
+        covered.covers_concept(SyntaxConceptId::Unwrap.wire_id()),
+        "the 1.0.0 pack carries the unwrap concept"
+    );
+    assert!(
+        !covered.covers_concept(SyntaxConceptId::UseImport.wire_id()),
+        "the 1.0.0 pack predates the use concepts"
+    );
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(200_000, "src/lib.rs"));
+    notes.on_capture(&[receipt(&fx.root, 200_050, 200_500)], covered, 200_501);
+
+    let got = wait_notes(&mut notes, &fx.allowed(), covered, 1, 200_700);
+    assert_eq!(
+        got[0].line, "let _ = theme::Palette::dark().unwrap();",
+        "the unsupported use line must not crowd out the supported unwrap line"
+    );
+    assert_eq!(concepts(&got[0]), vec![SyntaxConceptId::Unwrap.wire_id()]);
+    assert!(
+        got[0].relations.is_empty(),
+        "no path relation survives when the path concept is unsupported: {:?}",
+        got[0].relations
+    );
+}
+
+#[test]
+fn drain_drops_concepts_missing_from_the_current_pack() {
+    let mut fx = Fixture::new();
+    fx.version("src/lib.rs", 200_200, RUST_LIB);
+    fx.version("src/lib.rs", 200_300, RUST_LIB_USE_THEN_UNWRAP);
+    let covered = rust_1_0_0_coverage(&fx);
+
+    // Dispatch under full coverage, so the note the worker builds is the unsupported use line.
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, 200_050, 200_500)],
+        PackCoverage::all(),
+        200_501,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while notes.pending_notes() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the dispatch produced no pending note"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let got = notes.service(&fx.allowed(), covered, true, 200_700);
+    assert!(
+        got.is_empty(),
+        "a concept the current pack lacks must not drain: {got:?}"
+    );
+}
+
+#[test]
+fn relation_phase_out_of_time_still_sends_note() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    fx.version("src/lib.rs", 200_200, RUST_LIB);
+    fx.version("src/lib.rs", 200_300, RUST_LIB_PALETTE);
+
+    let mut notes = SyntaxNotes::new_with_relation_budget(fx.home_path(), 0);
+    notes.on_edit(fx.edit(200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, 200_050, 200_500)],
+        fx.coverage(),
+        200_501,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, 200_700);
+    assert_eq!(
+        got[0].line, "let _ = theme::Palette::dark();",
+        "the note still arrives when the relation phase is out of time"
+    );
+    assert_eq!(got[0].relations.len(), 1);
+    assert_eq!(got[0].relations[0].path, "theme::Palette::dark");
+    assert!(
+        matches!(
+            got[0].relations[0].outcome,
+            RelationOutcome::Partial { files_checked: 0 }
+        ),
+        "{:?}",
+        got[0].relations[0].outcome
+    );
+}
+
+#[test]
+fn path_concept_capped_per_path_not_per_concept() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    let day = 4 * DAY_MS;
+
+    fx.version("src/lib.rs", day + 200_200, RUST_LIB_PALETTE);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(day + 200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, day + 200_050, day + 200_500)],
+        fx.coverage(),
+        day + 200_501,
+    );
+    let first = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, day + 200_700);
+    assert_eq!(first[0].line, "let _ = theme::Palette::dark();");
+
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: first[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: day + 200_800,
+            live: true,
+            concepts: Some(vec![path_concept()]),
+        },
+        day + 200_801,
+    );
+    assert_eq!(
+        notes
+            .days
+            .get(&(path_concept(), Some("theme::Palette::dark".to_string()))),
+        Some(&(day / DAY_MS)),
+        "the rendered path is charged by its written text"
+    );
+    notes.drain_log();
+
+    // Same UTC day: the rendered occurrence is skipped, but the other path is still sent.
+    fx.version("src/lib.rs", day + 201_200, RUST_LIB_PALETTE_AGAIN_AND_CARD);
+    notes.on_edit(fx.edit(day + 201_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, day + 201_050, day + 201_500)],
+        fx.coverage(),
+        day + 201_501,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, day + 201_700);
+    assert_eq!(
+        second[0].line, "let _ = card::Card::new();",
+        "a different path on the same concept is not crowded out"
+    );
+
+    // The next UTC day clears the path cap.
+    fx.version("src/lib.rs", day + DAY_MS + 1_200, RUST_LIB_NEXT_DAY);
+    notes.on_edit(fx.edit(day + DAY_MS + 1_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(
+            &fx.root,
+            day + DAY_MS + 1_050,
+            day + DAY_MS + 1_500,
+        )],
+        fx.coverage(),
+        day + DAY_MS + 1_501,
+    );
+    let third = wait_notes(
+        &mut notes,
+        &fx.allowed(),
+        fx.coverage(),
+        1,
+        day + DAY_MS + 1_700,
+    );
+    assert_eq!(third[0].line, "let _ = theme::Palette::dark();");
+    assert_eq!(third[0].relations.len(), 1);
+}
+
+#[test]
+fn drain_drops_relations_of_path_notes_capped_in_flight() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    let day = 5 * DAY_MS;
+
+    fx.version("src/lib.rs", day + 200_200, RUST_LIB);
+    fx.version("src/lib.rs", day + 200_300, RUST_LIB_PALETTE_UNWRAP);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(day + 200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, day + 200_050, day + 200_500)],
+        fx.coverage(),
+        day + 200_501,
+    );
+    // The worker builds the note while the path is still uncapped.
+    wait_pending(&mut notes, 1);
+    // A rendered ack for the same path arrives before the drain.
+    notes.days.insert(
+        (path_concept(), Some("theme::Palette::dark".to_string())),
+        day / DAY_MS,
+    );
+
+    let first = notes.service(&fx.allowed(), fx.coverage(), true, day + 200_700);
+    assert_eq!(first.len(), 1);
+    let ServerMsg::SyntaxNote { note } = &first[0] else {
+        panic!("expected a syntax note, got {:?}", first[0]);
+    };
+    assert_eq!(
+        concepts(note),
+        vec![SyntaxConceptId::Unwrap.wire_id()],
+        "the capped path note is dropped and its sibling concept survives"
+    );
+    assert!(
+        note.relations.is_empty(),
+        "no relation may outlive the path note it belonged to: {:?}",
+        note.relations
+    );
+
+    // A later path that is not capped keeps its own relation through the drain.
+    fx.version(
+        "src/lib.rs",
+        day + 201_300,
+        RUST_LIB_PALETTE_UNWRAP_AND_CARD_UNWRAP,
+    );
+    notes.on_edit(fx.edit(day + 201_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, day + 201_050, day + 201_500)],
+        fx.coverage(),
+        day + 201_501,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, day + 201_700);
+    assert_eq!(
+        concepts(&second[0]),
+        vec![path_concept(), SyntaxConceptId::Unwrap.wire_id()]
+    );
+    assert_eq!(second[0].relations.len(), 1);
+    assert_eq!(second[0].relations[0].path, "card::Card::new");
+}
+
+#[test]
+fn typescript_edit_has_no_relations() {
+    let mut fx = Fixture::new();
+    fx.version("src/a.ts", 200_200, CONCEPT_FILE);
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(POST_MS, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, RECEIPT_STARTED_MS, RECEIPT_AT_MS)],
+        fx.coverage(),
+        CAPTURE_NOW_MS,
+    );
+
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, DRAIN_MS);
+    assert_eq!(concepts(&got[0]), vec![0, 1]);
+    assert!(
+        got[0].relations.is_empty(),
+        "only a Rust path concept carries relations: {:?}",
+        got[0].relations
+    );
 }
 
 #[test]
