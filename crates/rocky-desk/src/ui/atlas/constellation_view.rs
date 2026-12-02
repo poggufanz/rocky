@@ -35,12 +35,12 @@ const FOOT_H: f32 = 36.0;
 /// Height of the time tick strip above the plot.
 const TICK_STRIP_H: f32 = 20.0;
 const PRIMARY_ROWS: usize = 3;
-/// Space right of the last star.
-const RIGHT_PAD: f32 = 80.0;
 const FIRST_STEP_GAP: f32 = 16.0;
 /// Ticks closer than this to a placed one are dropped.
 const TICK_MIN_GAP: f32 = 70.0;
 const TICK_W: f32 = 56.0;
+/// Outer width cap leaves a gap between labels two step columns apart.
+const LABEL_MAX_W: f32 = STEP_SPACING * 2.0 - 8.0;
 const LABEL_MAX_CHARS: usize = 13;
 const LABEL_GAP: f32 = 3.0;
 const HEADER_ICON: f32 = 18.0;
@@ -95,13 +95,18 @@ fn sub_points(sub: &CSub, sub_idx: usize) -> Vec<(f32, f32)> {
 }
 
 fn plot_width(view: &ConstellationView) -> f32 {
-    let main = view.stars.iter().map(|s| step_x(s.n));
-    let subs = view
-        .subs
+    let main = view
+        .stars
         .iter()
-        .flat_map(|s| (1..=s.stars.len()).map(|j| sub_star_x(s.after_n, j)));
-    let right = main.chain(subs).fold(0.0_f32, f32::max);
-    (right + RIGHT_PAD).max(CONSTELLATION_MIN_W)
+        .map(|star| label_left(step_x(star.n), star.radius));
+    let subs = view.subs.iter().flat_map(|sub| {
+        sub.stars
+            .iter()
+            .enumerate()
+            .map(move |(i, star)| label_left(sub_star_x(sub.after_n, i + 1), star.radius))
+    });
+    let last_label_left = main.chain(subs).fold(0.0_f32, f32::max);
+    (last_label_left + LABEL_MAX_W).max(CONSTELLATION_MIN_W)
 }
 
 /// Steps that get a time tick: x and time, first, failed, and last, minus
@@ -164,6 +169,10 @@ fn label_top(y: f32, radius: f32, above: bool) -> f32 {
     } else {
         y + radius + 5.0
     }
+}
+
+fn label_left(x: f32, radius: f32) -> f32 {
+    x + radius + LABEL_GAP
 }
 
 /// Step guides, row guides, the turn's line, subagent lines, and spawn links.
@@ -564,7 +573,14 @@ fn label_text(label: &str) -> String {
     cut_to_limit(label, LABEL_MAX_CHARS)
 }
 
-/// Number and shortened target on a plate that follows their text width.
+fn label_target(label: &str, color: u32) -> Div {
+    mono_text(10.5, color)
+        .min_w_0()
+        .truncate()
+        .child(label_text(label))
+}
+
+/// Number and shortened target on a plate above the plotted lines.
 fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
     let failed = star.kind == StarKind::Failed;
     let (number_color, target_color) = if failed {
@@ -574,8 +590,9 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
     };
     div()
         .absolute()
-        .left(px(x + star.radius + LABEL_GAP))
+        .left(px(label_left(x, star.radius)))
         .top(px(label_top(y, star.radius, star.above)))
+        .max_w(px(LABEL_MAX_W))
         .bg(rgb(theme.bg_surface))
         .px(px(2.0))
         .rounded(px(3.0))
@@ -587,11 +604,7 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
                 .font_weight(FontWeight::BOLD)
                 .child(star.n.to_string()),
         )
-        .child(
-            mono_text(10.5, target_color)
-                .flex_none()
-                .child(label_text(&star.label)),
-        )
+        .child(label_target(&star.label, target_color))
 }
 
 fn star_button<T: 'static>(
@@ -646,13 +659,14 @@ fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{CursorStyle, Hsla, Styled, rgb};
+    use gpui::{CursorStyle, Hsla, Overflow, Style, Styled, TextOverflow, WhiteSpace, px, rgb};
     use rocky_proto::pipe::{AgentKey, Status};
 
     use super::{
         CONSTELLATION_MIN_W, LABEL_MAX_CHARS, constellation_segments, empty_line, empty_text,
-        is_live, label_text, label_top, next_button_disabled, plot_height, plot_width,
-        polyline_color, row_y_at, spawn_point, step_x, sub_star_x, tick_steps,
+        is_live, label_target, label_text, label_top, main_point, next_button_disabled,
+        plot_height, plot_width, polyline_color, row_y_at, spawn_point, star_label, step_x,
+        sub_star_x, tick_steps,
     };
     use crate::atlas_model::StepRef;
     use crate::atlas_model::constellation::{CStar, CSub, ConstellationView};
@@ -661,6 +675,7 @@ mod tests {
     use crate::ui::theme::ThemePalette;
 
     const THEME: &ThemePalette = &ThemePalette::dark();
+    const PLATE_WIDTH: f32 = 104.0;
 
     fn key() -> AgentKey {
         AgentKey {
@@ -756,23 +771,29 @@ mod tests {
     }
 
     #[test]
-    fn plot_is_at_least_min_wide_and_grows_with_steps() {
+    fn plot_is_at_least_min_wide_and_fits_the_last_main_label() {
         let one = view(&[StarKind::Plain], Status::Idle);
         assert_eq!(plot_width(&one), CONSTELLATION_MIN_W);
-        let many = view(&[StarKind::Plain; 20], Status::Idle);
-        assert_eq!(plot_width(&many), step_x(20) + 80.0);
+        let mut many = view(&[StarKind::Plain; 20], Status::Idle);
+        let last = many.stars.last_mut().unwrap();
+        last.radius = 6.0;
+        let right_edge = step_x(last.n) + last.radius + 3.0 + PLATE_WIDTH;
+        assert_eq!(plot_width(&many), right_edge);
     }
 
     #[test]
-    fn plot_grows_for_a_subagent_star_past_the_last_step() {
+    fn plot_fits_the_rightmost_subagent_label_past_the_last_main_step() {
         let mut v = view(&[StarKind::Plain; 2], Status::Idle);
+        let mut last = cstar(3, StarKind::Plain);
+        last.radius = 2.5;
+        let right_edge = sub_star_x(20, 3) + last.radius + 3.0 + PLATE_WIDTH;
         v.subs.push(CSub {
             key: key(),
             label: "sub".into(),
             after_n: 20,
-            stars: vec![cstar(1, StarKind::Plain)],
+            stars: vec![cstar(1, StarKind::Plain), cstar(2, StarKind::Plain), last],
         });
-        assert_eq!(plot_width(&v), sub_star_x(20, 1) + 80.0);
+        assert_eq!(plot_width(&v), right_edge);
     }
 
     #[test]
@@ -823,6 +844,48 @@ mod tests {
         assert!(out.ends_with('\u{2026}'));
         assert_eq!(out.chars().count(), LABEL_MAX_CHARS);
         assert_eq!(label_text("cargo test"), "cargo test");
+    }
+
+    #[test]
+    fn step_label_plate_bounds_wide_text_and_multi_digit_steps() {
+        let mut star = cstar(101, StarKind::Plain);
+        star.radius = 6.0;
+        star.label = "東京駅新大阪名古屋札幌路線図".into();
+        let mut next = cstar(103, StarKind::Plain);
+        next.radius = 2.5;
+
+        let mut plate = star_label(THEME, &star, main_point(&star));
+        let style = plate.style();
+        assert_eq!(style.max_size.width, Some(px(PLATE_WIDTH).into()));
+        assert_eq!(style.padding.left, Some(px(2.0).into()));
+        assert_eq!(style.padding.right, Some(px(2.0).into()));
+        assert_eq!(style.background, Some(rgb(THEME.bg_surface).into()));
+        let left = step_x(star.n) + star.radius + 3.0;
+        let next_left = step_x(next.n) + next.radius + 3.0;
+        assert_eq!(style.inset.left, Some(px(left).into()));
+        assert_eq!(
+            star_label(THEME, &next, main_point(&next))
+                .style()
+                .inset
+                .left,
+            Some(px(next_left).into())
+        );
+        assert!(left + PLATE_WIDTH < next_left);
+    }
+
+    #[test]
+    fn step_label_target_shrinks_and_ellipsizes_wide_text() {
+        let mut target = label_target("東京駅新大阪名古屋札幌路線図", THEME.text_secondary);
+        let style = target.style();
+        assert_eq!(style.min_size.width, Some(px(0.0).into()));
+        assert_eq!(
+            style.flex_shrink.unwrap_or(Style::default().flex_shrink),
+            1.0
+        );
+        assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+        let text = style.text.as_ref().unwrap();
+        assert_eq!(text.white_space, Some(WhiteSpace::Nowrap));
+        assert_eq!(text.text_overflow, Some(TextOverflow::Truncate("…".into())));
     }
 
     #[test]
