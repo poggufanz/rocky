@@ -5,6 +5,7 @@ mod explain;
 mod glossary;
 pub mod lang;
 pub mod model;
+pub mod relation;
 pub mod snippet;
 mod syntax;
 mod text;

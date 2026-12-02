@@ -350,6 +350,7 @@ mod tests {
                 span: [4, 9],
                 symbol: None,
             }],
+            relations: Vec::new(),
         }
     }
 

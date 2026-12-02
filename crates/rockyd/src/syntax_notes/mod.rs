@@ -145,6 +145,10 @@ struct Job {
 }
 
 /// What the worker thread sends back to the daemon loop.
+///
+/// The note is the message; boxing it would add an allocation per edit without changing the
+/// wire or the daemon's ownership.
+#[allow(clippy::large_enum_variant)]
 enum WorkerMsg {
     Note {
         root: String,
@@ -919,6 +923,7 @@ fn run_job(
                 line_no,
                 line,
                 notes,
+                relations: Vec::new(),
             },
         });
     }

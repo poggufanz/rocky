@@ -1,9 +1,8 @@
 //! Quote translation wire types and stable quote hashing.
 
-use std::fmt::Write;
-
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+
+use crate::syntax::sha256_hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,12 +86,7 @@ pub struct TranslateStatus {
 
 /// Returns the lowercase hex SHA-256 digest of `text`.
 pub fn quote_key(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    sha256_hex(text.as_bytes())
 }
 
 #[cfg(test)]
