@@ -50,6 +50,8 @@ pub(crate) struct Sidebar<'a> {
     pub compact: bool,
     pub show_projects: bool,
     pub connections: String,
+    pub notices: usize,
+    pub conn_error: bool,
     pub now_ms: u64,
 }
 
@@ -176,6 +178,8 @@ pub(crate) fn sidebar<T: 'static>(
                     theme,
                     data.lang,
                     data.connections,
+                    data.notices,
+                    data.conn_error,
                     cx.listener(move |this, _, window, cx| {
                         on(this, WorkspaceAction::Connections, window, cx);
                     }),

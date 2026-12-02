@@ -197,6 +197,18 @@ impl ConsentModel {
         true
     }
 
+    /// Manual retry after a plan request timed out.
+    pub fn retry_plan(&mut self) -> bool {
+        if self.plan_failure != Some(PlanFailure::TimedOut) {
+            return false;
+        }
+        self.plan_failure = None;
+        if self.stage == Stage::Ready {
+            self.stage = Stage::Loading;
+        }
+        true
+    }
+
     pub fn on_plan(&mut self, targets: &[SetupTarget]) {
         self.rows = targets
             .iter()
@@ -487,6 +499,10 @@ mod tests {
         expired.route(RequestKind::Plan, Outcome::Expired, "late");
         assert_eq!(expired.plan_failure, Some(PlanFailure::TimedOut));
         assert!(expired.can_later() && !expired.can_agree());
+        assert!(expired.retry_plan());
+        assert_eq!(expired.plan_failure, None);
+        assert_eq!(expired.stage, Stage::Loading);
+        assert!(!expired.retry_plan());
     }
 
     fn applied_after_ok_approve() -> ConsentModel {

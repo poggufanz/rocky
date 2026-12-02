@@ -69,6 +69,7 @@ impl Render for DeskView {
                     cx.listener(|this, _, _, cx| this.agree_consent(cx)),
                     cx.listener(|this, _, _, cx| this.later_consent(cx)),
                     cx.listener(|this, _, _, cx| this.toggle_view(cx)),
+                    cx.listener(|this, _, _, cx| this.retry_consent_plan(cx)),
                 )
                 .into_any_element(),
                 None,
@@ -305,8 +306,12 @@ impl DeskView {
             warnings.len(),
         );
 
+        let conn = self.ctl.model.conn();
         let mut activity = None;
         let mut page = div().flex().flex_col().gap_3().w_full();
+        if let Some(conn_banner) = self.conn_banner(cx) {
+            page = page.child(conn_banner);
+        }
         if let Some(banner) = self.banner(cx) {
             page = page.child(banner);
         }
@@ -339,8 +344,8 @@ impl DeskView {
                         syntax_note: &self.syntax_notes,
                         syntax_glossary: &self.syntax_glossary,
                         notes_hidden: placement == Some(InspectorPlacement::Overlay),
-                        loading: list.loading(),
-                        empty: list.empty_msg_for(scope.as_ref()),
+                        loading: list.loading() && !conn.is_inactive(),
+                        empty: list.empty_msg_for_conn(scope.as_ref(), conn),
                         has_more: list.has_more(),
                         now_ms: now,
                     },
@@ -401,6 +406,8 @@ impl DeskView {
                 compact,
                 show_projects: self.compact_projects_open,
                 connections,
+                notices: warnings.len(),
+                conn_error: conn.is_inactive(),
                 now_ms: now,
             },
             cx,
@@ -423,6 +430,58 @@ impl DeskView {
             ));
         }
         (shell.into_any_element(), activity)
+    }
+
+    fn conn_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        let conn = self.ctl.model.conn();
+        let (msg, retryable) = conn.banner_msg()?;
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let (bg, border, fg) = if conn.is_inactive() {
+            (
+                theme.status_failed.bg,
+                theme.border_danger,
+                theme.status_failed.fg,
+            )
+        } else {
+            (
+                theme.status_attention.bg,
+                theme.status_attention.fg,
+                theme.status_attention.fg,
+            )
+        };
+        let mut banner = div()
+            .id("conn-banner")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(8.0))
+            .bg(rgb(bg))
+            .border_1()
+            .border_color(rgb(border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(rgb(fg))
+                    .child(tr(lang, &msg)),
+            );
+        if retryable {
+            banner = banner.child(kit::button(
+                theme,
+                SharedString::from("conn-reconnect"),
+                workspace_text(lang, "Reconnect", "Hubungkan ulang").to_string(),
+                kit::Weight::Normal,
+                !self.ctl.state.is_connecting(),
+                cx.listener(|this, _, _, cx| this.reconnect(cx)),
+            ));
+        }
+        Some(banner)
     }
 
     fn workspace_header(&self, title: String, tab: Tab, cx: &mut Context<Self>) -> Div {

@@ -3,7 +3,9 @@
 use gpui::prelude::*;
 use gpui::{App, ClickEvent, Div, IntoElement, SharedString, Stateful, Window, div, rgb};
 
-use crate::consent_view::{ConsentModel, PlanRow, Stage, consent_notes, plan_failure_msg};
+use crate::consent_view::{
+    ConsentModel, PlanFailure, PlanRow, Stage, consent_notes, plan_failure_msg,
+};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::ui::settings_kit::toggle_row;
 use crate::ui::theme::ThemePalette;
@@ -78,6 +80,7 @@ fn plan_row(theme: &ThemePalette, lang: UiLang, row: &PlanRow) -> Div {
 }
 
 /// The whole consent screen. It scrolls when the plan outgrows the window.
+#[allow(clippy::too_many_arguments)]
 pub fn consent_screen(
     theme: &ThemePalette,
     model: &ConsentModel,
@@ -86,6 +89,7 @@ pub fn consent_screen(
     agree: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     later: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     done: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let mut root = div()
         .id(SharedString::from("consent"))
@@ -103,12 +107,22 @@ pub fn consent_screen(
                 .child(text(lang, SetupMsg::ConsentHeading)),
         );
     if let Some(why) = model.plan_failure {
-        root = root.child(
+        let mut fail = div().flex().flex_wrap().items_center().gap_2().child(
             div()
                 .text_sm()
                 .text_color(rgb(theme.status_failed.fg))
                 .child(text(lang, plan_failure_msg(why))),
         );
+        if why == PlanFailure::TimedOut {
+            fail = fail.child(button(
+                theme,
+                "consent-retry",
+                text(lang, SetupMsg::RemoveRetry),
+                true,
+                retry,
+            ));
+        }
+        root = root.child(fail);
     }
     match &model.stage {
         Stage::Loading => {

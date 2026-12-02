@@ -106,12 +106,12 @@ struct Ctx<'a, T: 'static> {
     requests: &'a Requests,
     model: &'a SetupSettings,
     on_action: OnAction<T>,
-    home: Option<String>,
+    home: Option<&'a str>,
 }
 
 impl<T: 'static> Ctx<'_, T> {
     fn short(&self, path: &str) -> String {
-        home_short(path, self.home.as_deref())
+        home_short(path, self.home)
     }
 }
 
@@ -391,11 +391,13 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
 /// Everything the setup part of Settings shows, from agent tools down to
 /// Remove Rocky. Switches and repos wait for the first answers; Remove does
 /// not, because removal must work in every state.
+#[allow(clippy::too_many_arguments)]
 pub fn setup_sections<T: 'static>(
     theme: &'static ThemePalette,
     model: &SetupSettings,
     requests: &Requests,
     health: &Health,
+    home: Option<&str>,
     lang: UiLang,
     on_action: OnAction<T>,
     cx: &mut Context<T>,
@@ -406,7 +408,7 @@ pub fn setup_sections<T: 'static>(
         requests,
         model,
         on_action,
-        home: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
+        home,
     };
     let mut out = div().flex().flex_col().gap_2();
     let repos = repo_rows(model.repos(), model.pending(), &health.capture);

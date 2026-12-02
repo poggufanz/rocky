@@ -428,7 +428,7 @@ impl DeskView {
                             theme,
                             lang,
                             &graph,
-                            self.cards.history.loading(),
+                            self.cards.history.loading() && !self.ctl.model.conn().is_inactive(),
                             None,
                             self.flow_hover,
                             cx,
@@ -451,10 +451,10 @@ impl DeskView {
                 theme,
                 card_text(
                     lang,
-                    &self
-                        .cards
-                        .history
-                        .empty_msg_for(self.workspace_state.project.as_ref()),
+                    &self.cards.history.empty_msg_for_conn(
+                        self.workspace_state.project.as_ref(),
+                        self.ctl.model.conn(),
+                    ),
                 ),
             ));
         }

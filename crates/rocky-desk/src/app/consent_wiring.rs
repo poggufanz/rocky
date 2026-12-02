@@ -47,6 +47,14 @@ impl DeskView {
         }
     }
 
+    /// Manual retry after the setup plan request timed out.
+    pub(super) fn retry_consent_plan(&mut self, cx: &mut Context<Self>) {
+        if self.consent.retry_plan() {
+            self.request_plan();
+            cx.notify();
+        }
+    }
+
     /// Show the consent screen with a fresh plan.
     pub(super) fn open_consent(&mut self, cx: &mut Context<Self>) {
         self.consent.open();

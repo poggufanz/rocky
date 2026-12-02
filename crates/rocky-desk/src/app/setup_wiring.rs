@@ -188,6 +188,7 @@ impl DeskView {
             &self.setup,
             &self.requests,
             self.ctl.model.health(),
+            self.home_dir.as_deref(),
             self.ctl.ui_lang,
             Self::handle_setup_action,
             cx,

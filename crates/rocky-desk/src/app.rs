@@ -300,6 +300,15 @@ struct DeskView {
 }
 
 impl DeskView {
+    /// Start one background connect+spawn when there is no live connection and none in flight.
+    pub(super) fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.ctl.outbox.is_none() && !self.ctl.state.is_connecting() {
+            let action = self.ctl.state.on_user_open();
+            self.ctl.act(action);
+            cx.notify();
+        }
+    }
+
     fn next_id(&mut self) -> u64 {
         self.ctl.next_id()
     }

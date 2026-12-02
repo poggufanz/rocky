@@ -685,3 +685,24 @@ fn view_model_keeps_translate_status() {
     );
     assert_eq!(m.translate_status(), &s2);
 }
+
+#[test]
+fn conn_inactive_and_banner_retryable_match_recovery_rules() {
+    assert!(!Conn::Connecting.is_inactive());
+    assert!(!Conn::Connected.is_inactive());
+    assert!(!Conn::TiedToJob.is_inactive());
+    assert_eq!(Conn::Connecting.banner_msg(), None);
+    assert_eq!(Conn::Connected.banner_msg(), None);
+    assert_eq!(Conn::TiedToJob.banner_msg(), Some((Msg::ConnTiedToJob, false)));
+
+    for (conn, msg, retryable) in [
+        (Conn::Disconnected, Msg::ConnDisconnected, true),
+        (Conn::KeepsCrashing, Msg::ConnKeepsCrashing, true),
+        (Conn::Unresponsive, Msg::ConnUnresponsive, true),
+        (Conn::VersionMismatch, Msg::ConnVersionMismatch, false),
+        (Conn::ServerUnverified, Msg::ConnUnverified, false),
+    ] {
+        assert!(conn.is_inactive(), "{conn:?}");
+        assert_eq!(conn.banner_msg(), Some((msg, retryable)), "{conn:?}");
+    }
+}

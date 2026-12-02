@@ -25,6 +25,33 @@ pub enum Conn {
     Unresponsive,
 }
 
+impl Conn {
+    /// True when the daemon is not connected and not currently connecting.
+    pub const fn is_inactive(self) -> bool {
+        matches!(
+            self,
+            Self::Disconnected
+                | Self::VersionMismatch
+                | Self::ServerUnverified
+                | Self::KeepsCrashing
+                | Self::Unresponsive
+        )
+    }
+
+    /// Connection banner message and whether a manual reconnect can retry it.
+    pub fn banner_msg(self) -> Option<(Msg, bool)> {
+        match self {
+            Self::Connecting | Self::Connected => None,
+            Self::TiedToJob => Some((Msg::ConnTiedToJob, false)),
+            Self::VersionMismatch => Some((Msg::ConnVersionMismatch, false)),
+            Self::ServerUnverified => Some((Msg::ConnUnverified, false)),
+            Self::Disconnected => Some((Msg::ConnDisconnected, true)),
+            Self::KeepsCrashing => Some((Msg::ConnKeepsCrashing, true)),
+            Self::Unresponsive => Some((Msg::ConnUnresponsive, true)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoGroup {
     /// Repo name as recorded; empty when the daemon reported none.
@@ -193,6 +220,10 @@ impl Model {
 
     pub fn set_conn(&mut self, c: Conn) {
         self.conn = c;
+    }
+
+    pub fn conn(&self) -> Conn {
+        self.conn
     }
 
     /// The daemon's last health report.
