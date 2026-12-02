@@ -898,3 +898,80 @@ fn translate_target_change_refetches_cards_and_the_open_card_once() {
     assert_eq!(last, None);
     assert_eq!(drain(&rx).len(), 1);
 }
+
+#[test]
+fn theme_pref_persists_and_ignores_os_changes_once_explicit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("desk").join("theme");
+    let log_path = dir.path().join("desk").join("rocky-desk.log");
+    let mut log = LogOnce::new(log_path.clone());
+    let mut pref = ThemePreference::Auto;
+    let mut os = ThemeMode::Dark;
+    let mut mode = theme_pref::resolve(pref, os);
+
+    // Auto follows OS flips.
+    apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::Light);
+    assert_eq!((os, mode), (ThemeMode::Light, ThemeMode::Light));
+
+    // ToggleTheme turns the active Light into an explicit Dark choice and saves it.
+    let toggled = theme_pref::explicit(mode.toggle());
+    apply_theme_pref(&mut pref, os, &mut mode, toggled, &path, &mut log);
+    assert_eq!((pref, mode), (ThemePreference::Dark, ThemeMode::Dark));
+    assert_eq!(theme_pref::load(&path), ThemePreference::Dark);
+
+    // Explicit choice ignores further OS flips.
+    apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::VibrantLight);
+    assert_eq!((os, mode), (ThemeMode::Light, ThemeMode::Dark));
+
+    // Selecting Auto in Settings resumes following the current OS appearance.
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Auto,
+        &path,
+        &mut log,
+    );
+    assert_eq!((pref, mode), (ThemePreference::Auto, ThemeMode::Light));
+    assert_eq!(theme_pref::load(&path), ThemePreference::Auto);
+    assert!(!log_path.exists());
+}
+
+#[test]
+fn theme_pref_keeps_in_memory_choice_and_logs_once_when_save_fails() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let blocker = dir.path().join("file");
+    std::fs::write(&blocker, "").unwrap();
+    let unwritable = blocker.join("theme");
+    let log_path = dir.path().join("rocky-desk.log");
+    let mut log = LogOnce::new(log_path.clone());
+    let mut pref = ThemePreference::Auto;
+    let os = ThemeMode::Dark;
+    let mut mode = ThemeMode::Dark;
+
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Light,
+        &unwritable,
+        &mut log,
+    );
+    assert_eq!((pref, mode), (ThemePreference::Light, ThemeMode::Light));
+
+    // A second failed save still updates memory and does not duplicate the log line.
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Dark,
+        &unwritable,
+        &mut log,
+    );
+    assert_eq!((pref, mode), (ThemePreference::Dark, ThemeMode::Dark));
+
+    let log_text = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 1, "{log_text}");
+    assert!(lines[0].starts_with("theme_save: "), "{log_text}");
+}

@@ -11,6 +11,7 @@ use crate::cards_model::{ActivityGroups, StatusFilter, TooltipLine};
 use crate::clock::relative_time;
 use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
+use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::notices::setup_status_chip;
 use crate::ui::theme::{StatusColors, ThemeMode, ThemePalette};
@@ -31,6 +32,7 @@ pub(crate) enum WorkspaceAction {
     ToggleEarlier,
     ToggleInspector,
     ToggleTheme,
+    SetTheme(ThemePreference),
     Connections,
 }
 

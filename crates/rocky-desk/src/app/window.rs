@@ -33,9 +33,11 @@ use crate::settings_view::View;
 use crate::setup_settings::SetupSettings;
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
+use crate::theme_pref;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
+use crate::ui::theme::ThemeMode;
 use crate::view::Model;
 
 /// Restore and focus the desk window. Call it outside any `view.update`: the
@@ -228,6 +230,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             };
             let notified_path = desk_dir(&ctl.rocky_home).join("notified.json");
             let (notified, notified_unreadable) = NotifiedStore::load(&notified_path);
+            let theme_path = desk_dir(&ctl.rocky_home).join("theme");
+            let theme_pref = theme_pref::load(&theme_path);
+            let os_theme = ThemeMode::Dark;
+            let theme_mode = theme_pref::resolve(theme_pref, os_theme);
             let mut log = log;
             if notified_unreadable {
                 log.once(
@@ -271,7 +277,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 earlier_open: false,
                 harness_modal: Default::default(),
                 last_clock_minute: super::now_ms() / 60_000,
-                theme_mode: Default::default(),
+                theme_pref,
+                os_theme,
+                theme_mode,
+                theme_path,
                 flow_hover: None,
                 atlas: Default::default(),
                 atlas_copied_until: None,
@@ -319,6 +328,19 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 // Open immediately in Conn::Connecting and run the initial connect in the background.
                 v.reconnect(cx);
             });
+            if let Err(e) = window.update(cx, |v, window, cx| {
+                v.sync_os_theme(window.appearance());
+                cx.observe_window_appearance(window, |v, window, cx| {
+                    v.sync_os_theme(window.appearance());
+                    cx.notify();
+                })
+                .detach();
+                cx.notify();
+            }) {
+                view.update(cx, |v, _| {
+                    v.log.once("theme_sync", &e);
+                });
+            }
             // A `--tray` launch stays out of the way: Windows opened it hidden
             // above; elsewhere the window had to be opened first, so minimize it.
             #[cfg(not(windows))]

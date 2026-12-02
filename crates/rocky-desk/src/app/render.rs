@@ -17,6 +17,7 @@ use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::setup_settings::unassigned_connection_notices;
+use crate::theme_pref::ThemePreference;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
@@ -543,6 +544,70 @@ impl DeskView {
             .child(actions)
     }
 
+    fn appearance_section(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        let options: Vec<AnyElement> = [
+            (
+                ThemePreference::Auto,
+                workspace_text(lang, "Auto", "Otomatis"),
+            ),
+            (ThemePreference::Dark, workspace_text(lang, "Dark", "Gelap")),
+            (
+                ThemePreference::Light,
+                workspace_text(lang, "Light", "Terang"),
+            ),
+        ]
+        .into_iter()
+        .map(|(pref, label)| {
+            kit::segment(
+                theme,
+                SharedString::from(format!("theme:{pref:?}")),
+                label.to_string(),
+                self.theme_pref == pref,
+                true,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_workspace_action(WorkspaceAction::SetTheme(pref), window, cx);
+                }),
+            )
+            .min_w(px(24.0))
+            .min_h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .into_any_element()
+        })
+        .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(kit::section(
+                theme,
+                workspace_text(lang, "Appearance", "Tampilan").to_string(),
+                None,
+            ))
+            .child(kit::group(
+                theme,
+                vec![
+                    kit::row(
+                        theme,
+                        workspace_text(lang, "Theme", "Tema"),
+                        Some(
+                            workspace_text(
+                                lang,
+                                "Auto follows your system appearance.",
+                                "Otomatis mengikuti tampilan sistem Anda.",
+                            )
+                            .to_string(),
+                        ),
+                        Some(kit::segments(theme, options).into_any_element()),
+                    )
+                    .into_any_element(),
+                ],
+            ))
+    }
+
     fn settings_content(
         &mut self,
         warnings: &[Msg],
@@ -557,6 +622,7 @@ impl DeskView {
             .flex()
             .flex_col()
             .gap_3()
+            .child(self.appearance_section(cx))
             .child(self.connections_panel(summary, cx));
         if !other_warnings.is_empty() {
             page = page.child(setup_diagnostics(

@@ -32,6 +32,7 @@ pub mod setup_settings;
 pub mod spawn;
 pub mod syntax_glossary_model;
 pub mod syntax_note_model;
+pub mod theme_pref;
 pub mod toast;
 pub mod translate_model;
 pub mod ui;

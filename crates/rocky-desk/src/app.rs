@@ -8,10 +8,10 @@
 //! blocks, and its result comes back through a second channel the pump drains.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
-use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowHandle};
+use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowAppearance, WindowHandle};
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
 use rocky_proto::settings::Lang;
@@ -38,6 +38,7 @@ use crate::setup_settings::SetupSettings;
 use crate::spawn::daemon_exe_name;
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
+use crate::theme_pref::{self, ThemePreference};
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
 use crate::ui::flow_view::FlowHover;
@@ -287,7 +288,10 @@ struct DeskView {
     earlier_open: bool,
     harness_modal: HarnessModal,
     last_clock_minute: u64,
+    theme_pref: ThemePreference,
+    os_theme: ThemeMode,
     theme_mode: ThemeMode,
+    theme_path: PathBuf,
     /// Flow row under the pointer, whose strands are drawn forward.
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
@@ -433,7 +437,10 @@ impl DeskView {
             }
             WorkspaceAction::ToggleEarlier => self.earlier_open = !self.earlier_open,
             WorkspaceAction::ToggleInspector => self.workspace_state.toggle_inspector(),
-            WorkspaceAction::ToggleTheme => self.theme_mode = self.theme_mode.toggle(),
+            WorkspaceAction::ToggleTheme => {
+                self.set_theme_pref(theme_pref::explicit(self.theme_mode.toggle()));
+            }
+            WorkspaceAction::SetTheme(pref) => self.set_theme_pref(pref),
             WorkspaceAction::Connections => {
                 self.show_harness_modal(HarnessModal::Picker, window, cx)
             }
@@ -519,6 +526,26 @@ impl DeskView {
         self.ctl.translate_target()
     }
 
+    fn set_theme_pref(&mut self, pref: ThemePreference) {
+        apply_theme_pref(
+            &mut self.theme_pref,
+            self.os_theme,
+            &mut self.theme_mode,
+            pref,
+            &self.theme_path,
+            &mut self.log,
+        );
+    }
+
+    pub(super) fn sync_os_theme(&mut self, appearance: WindowAppearance) {
+        apply_os_appearance(
+            self.theme_pref,
+            &mut self.os_theme,
+            &mut self.theme_mode,
+            appearance,
+        );
+    }
+
     /// Re-requests open views if the active translation target language changed.
     fn sync_translate_target(&mut self) -> bool {
         let changed = self.ctl.sync_translate_target(
@@ -534,6 +561,31 @@ impl DeskView {
         }
         changed
     }
+}
+
+fn apply_theme_pref(
+    theme_pref: &mut ThemePreference,
+    os_theme: ThemeMode,
+    theme_mode: &mut ThemeMode,
+    pref: ThemePreference,
+    path: &Path,
+    log: &mut LogOnce,
+) {
+    *theme_pref = pref;
+    *theme_mode = theme_pref::resolve(*theme_pref, os_theme);
+    if let Err(e) = theme_pref::save(path, *theme_pref) {
+        log.once("theme_save", &e);
+    }
+}
+
+fn apply_os_appearance(
+    theme_pref: ThemePreference,
+    os_theme: &mut ThemeMode,
+    theme_mode: &mut ThemeMode,
+    appearance: WindowAppearance,
+) {
+    *os_theme = theme_pref::os_mode(appearance);
+    *theme_mode = theme_pref::resolve(theme_pref, *os_theme);
 }
 
 #[cfg(test)]
