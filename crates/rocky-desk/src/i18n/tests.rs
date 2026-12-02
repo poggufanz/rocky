@@ -670,6 +670,19 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::DiffNotStored
         | CardMsg::SyntaxNotePack { .. }
         | CardMsg::SyntaxNoteLive { .. }
+        | CardMsg::SyntaxRelationInRepo
+        | CardMsg::SyntaxRelationItem
+        | CardMsg::SyntaxRelationTargetDetail { .. }
+        | CardMsg::SyntaxRelationPossible
+        | CardMsg::SyntaxRelationWorkingTree
+        | CardMsg::SyntaxRelationItemDetail { .. }
+        | CardMsg::SyntaxRelationDoc { .. }
+        | CardMsg::SyntaxRelationNoDoc
+        | CardMsg::SyntaxRelationItemMissing { .. }
+        | CardMsg::SyntaxRelationCandidates { .. }
+        | CardMsg::SyntaxRelationExternal { .. }
+        | CardMsg::SyntaxRelationNotFound { .. }
+        | CardMsg::SyntaxRelationPartial { .. }
         | CardMsg::DiffPage { .. }
         | CardMsg::CardNotFound
         | CardMsg::CodeFold { .. }
@@ -719,7 +732,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    68
+    81
 }
 
 #[test]

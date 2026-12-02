@@ -531,6 +531,8 @@ No pack installed for a file's language means no syntax notes for that language.
 
 While an agent edits, Desk can show one live note on the running activity row: the added line with its file and line number, and one row for each concept the installed pack explains. Click a row to read that concept's best practice; Close hides the note and keeps automatic notes quiet for the rest of that turn. Notes appear only while the Desk window is visible and never take focus. Desk shows at most two notes per turn, at least 60 seconds apart, and at most eight in a rolling hour; a concept the desk already drew is not sent again until the next UTC day. **Syntax notes while agents edit** in Desk Settings turns the live notes off. Concepts the desk cannot explain from its installed dictionary are omitted, and a note with none is not shown or acknowledged.
 
+For Rust, the live note also says what a written path on that line points at in the repo: an **In repo** row gives the definition's kind and `path:line`, and an **Item** row gives the called item's `impl` owner, its location, and the first sentence of its `///` doc comment, quoted and labeled as quoted. A glob import marks each row possible, and a definition read from another file rather than the captured edit is labeled as read from the working tree. Two or more matches are listed as candidates, while a path outside the repo, not found in the files checked, or stopped at the read budget says so instead of guessing. Relation rows appear only when the installed pack explains the path concept they belong to.
+
 ## Project structure
 
 ```
