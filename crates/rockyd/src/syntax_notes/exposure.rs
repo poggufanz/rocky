@@ -109,12 +109,7 @@ impl ExposureLog {
         encoded.push(b'\n');
         file.write_all(&encoded)
             .map_err(|error| format!("write failed path={} error={error}", self.path.display()))?;
-        if line.kind == ExposureKind::Shown {
-            for &concept in &line.concepts {
-                let latest = self.last_shown.entry(concept).or_insert(line.ts);
-                *latest = (*latest).max(line.ts);
-            }
-        }
+        apply_shown(&mut self.last_shown, line);
         Ok(())
     }
 }

@@ -564,8 +564,8 @@ impl SyntaxNoteModel {
         lang: UiLang,
         now_ms: u64,
     ) -> Option<ClientMsg> {
+        let mode = self.shown_mode(glossary, lang);
         let shown = self.shown.take()?;
-        let mode = Self::shown_drawn_mode(&shown, glossary, lang);
         self.frames.clear();
         self.open_concept = None;
         self.notes.remember(&shown.note.note_id, now_ms);
@@ -2212,6 +2212,8 @@ mod tests {
             model.reveal("n1", 1_100).is_none(),
             "an explained note has no acknowledged question to reveal"
         );
+        let closed = model.close(&recalled, UiLang::En, 1_200).unwrap();
+        assert_eq!(acked_mode(&closed), NoteMode::Explain);
     }
 
     #[test]

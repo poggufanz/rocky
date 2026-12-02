@@ -385,10 +385,10 @@ fn recall_needs_both_languages_and_question_mark() {
             }),
         ),
     ];
-    for (label, recall) in cases {
+    for (case, recall) in cases {
         assert!(
             validate_concepts(PackLanguage::Typescript, label, &with_recall(recall)).is_err(),
-            "{label}"
+            "{case}"
         );
     }
 }

@@ -426,7 +426,7 @@ struct RenderedPresentation {
 struct Remembered {
     note_id: String,
     times: NoteTimes,
-    /// Concept keys on the emitted note, charged to the day a Rendered ack arrives.
+    /// Concept keys on the emitted note, charged to the frame's UTC day.
     concepts: Vec<DayKey>,
     /// Concept whose recall question the emitted note asks, if any.
     recall: Option<u8>,
