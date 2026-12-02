@@ -256,6 +256,24 @@ fn pack_of(concept: u8) -> Option<String> {
     }
 }
 
+/// One live ack for a note in these fixtures.
+fn ack(
+    note_id: &str,
+    event: NoteEvent,
+    at_ms: u64,
+    concepts: Option<Vec<u8>>,
+    mode: NoteMode,
+) -> ClientMsg {
+    ClientMsg::SyntaxNoteAck {
+        note_id: note_id.to_string(),
+        event,
+        at_ms,
+        live: true,
+        concepts,
+        mode,
+    }
+}
+
 fn exposure_path(fx: &Fixture) -> PathBuf {
     fx.home_path().join("syntax").join("exposure.jsonl")
 }
@@ -910,6 +928,410 @@ fn reveal_after_explain_render_writes_nothing() {
         shown[1].contains(&format!(r#""ts":{}"#, now + 10))
             && shown[1].contains(r#""mode":"explain""#),
         "the shown line records the mode the desk actually drew: {text}"
+    );
+}
+
+#[test]
+fn reveal_without_a_render_writes_nothing() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, Some(20), "the daemon intended a recall note");
+    notes.on_ack(
+        &ack(
+            &got[0].note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![20]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+    let text = exposure_text(&fx);
+    assert!(
+        !text.contains(r#""kind":"revealed""#),
+        "a reveal without a rendered presentation must not be recorded: {text}"
+    );
+}
+
+#[test]
+fn close_without_a_render_writes_nothing() {
+    let mut fx = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    notes.on_ack(
+        &ack(
+            &got[0].note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+    let text = exposure_text(&fx);
+    assert!(
+        !text.contains(r#""kind":"closed""#),
+        "a close without a rendered presentation must not be recorded: {text}"
+    );
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("closed edit_to_close_ms=")),
+        "the close diagnostic stays: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|line| line.contains("syntax-exposure:")),
+        "no exposure line is invented: {logs:?}"
+    );
+}
+
+#[test]
+fn empty_render_writes_nothing_and_follow_ups_stay_silent() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, now);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![20]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+
+    let text = exposure_text(&fx);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(r#""kind":"shown""#))
+            .count(),
+        1,
+        "only the seed line exists: {text}"
+    );
+    assert!(!text.contains(r#""kind":"revealed""#), "{text}");
+    assert!(!text.contains(r#""kind":"closed""#), "{text}");
+
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter().any(|line| line.contains("edit_to_render_ms=")),
+        "the render diagnostic stays: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("closed edit_to_close_ms=")),
+        "the close diagnostic stays: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|line| line.contains("syntax-exposure:")),
+        "an empty render must not log a spurious exposure skip: {logs:?}"
+    );
+}
+
+#[test]
+fn subset_render_missing_the_asked_concept_records_explain() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    // Concept 0 is old enough to ask, but the frame draws only concept 1.
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[0])]);
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    assert_eq!(got[0].recall, Some(0));
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![1]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![0]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+
+    let text = exposure_text(&fx);
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"shown""#))
+        .collect();
+    assert_eq!(shown.len(), 2, "the seed plus the ack: {text}");
+    assert_eq!(
+        shown[1],
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"shown","mode":"explain","pack":"typescript@1.1.0","concepts":[1]}}"#,
+            now + 10
+        ),
+        "a recall claim that did not draw the asked concept is an explain frame"
+    );
+    assert!(
+        !text.contains(r#""kind":"revealed""#),
+        "the undrawn asked concept must not be revealed: {text}"
+    );
+    let closed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"closed""#))
+        .collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(
+        closed[0].contains(r#""mode":"explain""#) && closed[0].contains(r#""concepts":[1]"#),
+        "the close follows the render evidence: {text}"
+    );
+}
+
+#[test]
+fn recall_claim_on_an_explain_note_records_explain() {
+    let mut fx = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    assert_eq!(got[0].recall, None);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![0, 1]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![0]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+
+    let text = exposure_text(&fx);
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"shown""#))
+        .collect();
+    assert_eq!(shown.len(), 1, "{text}");
+    assert_eq!(
+        shown[0],
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"shown","mode":"explain","pack":"typescript@1.1.0","concepts":[0,1]}}"#,
+            now + 10
+        ),
+        "an explain-only note cannot claim a recall presentation"
+    );
+    assert!(!text.contains(r#""kind":"revealed""#), "{text}");
+}
+
+#[test]
+fn closed_uses_the_remembered_render_mode() {
+    // A recall render with a contradictory explain close keeps the rendered mode.
+    let mut recall = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&recall, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = recall.coverage();
+    let (mut notes, got) = try_note_at(&mut recall, covered, now);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![20]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+    let text = exposure_text(&recall);
+    let closed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"closed""#))
+        .collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(
+        closed[0].contains(r#""mode":"recall""#) && closed[0].contains(r#""concepts":[20]"#),
+        "the close follows the rendered recall mode: {text}"
+    );
+
+    // An explain render with a contradictory recall close keeps the rendered mode.
+    let mut explain = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut explain, now);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![0, 1]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 31,
+    );
+    let text = exposure_text(&explain);
+    let closed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"closed""#))
+        .collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(
+        closed[0].contains(r#""mode":"explain""#) && closed[0].contains(r#""concepts":[0,1]"#),
+        "the close follows the rendered explain mode: {text}"
+    );
+}
+
+#[test]
+fn rendered_charge_and_restart_agree_across_midnight() {
+    let mut fx = Fixture::new();
+    let midnight = 12 * DAY_MS;
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, midnight - 1_000);
+    let note_id = got[0].note_id.clone();
+
+    // The frame happened before midnight; the daemon receives the ack after it.
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            midnight - 1,
+            Some(vec![20]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        midnight + 1,
+    );
+    assert_eq!(
+        notes.days.get(&(20, None)),
+        Some(&((midnight - 1) / DAY_MS)),
+        "the charge follows the frame day, not the receipt day"
+    );
+
+    // A later frame on the new day charges the new day.
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            midnight + 2,
+            Some(vec![20]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        midnight + 3,
+    );
+    assert_eq!(notes.days.get(&(20, None)), Some(&(midnight / DAY_MS)));
+
+    // An older late ack must not move the charge backwards.
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            midnight - 1,
+            Some(vec![20]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        midnight + 4,
+    );
+    assert_eq!(
+        notes.days.get(&(20, None)),
+        Some(&(midnight / DAY_MS)),
+        "an older observation cannot uncap today"
+    );
+
+    let text = exposure_text(&fx);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(r#""kind":"shown""#))
+            .count(),
+        3,
+        "three real rendered writes: {text}"
+    );
+
+    // Restart reads the same log: the latest shown is on the new day, so the concept is capped.
+    let restarted = SyntaxNotes::new_at(fx.home_path(), midnight + 5);
+    assert_eq!(
+        restarted.days.get(&(20, None)),
+        Some(&(midnight / DAY_MS)),
+        "restart agrees with the in-memory charge"
     );
 }
 

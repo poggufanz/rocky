@@ -411,6 +411,17 @@ struct QueuedNote {
     live_epoch: u64,
 }
 
+/// One presentation the desk confirmed with a `Rendered` ack.
+#[derive(Debug, Clone)]
+struct RenderedPresentation {
+    /// Wire ids the desk actually drew, in note order and without duplicates.
+    drawn: Vec<u8>,
+    /// The mode the frame actually presented: `Recall` only when it drew the asked concept.
+    mode: NoteMode,
+    /// The recall concept the frame asked about, when `mode` is `Recall`.
+    recall: Option<u8>,
+}
+
 /// One emitted note the daemon still accepts acks for.
 struct Remembered {
     note_id: String,
@@ -419,8 +430,8 @@ struct Remembered {
     concepts: Vec<DayKey>,
     /// Concept whose recall question the emitted note asks, if any.
     recall: Option<u8>,
-    /// Wire ids the desk actually drew, in note order. A Rendered ack narrows this.
-    drawn: Vec<u8>,
+    /// What the desk actually presented, once a `Rendered` ack drew something.
+    rendered: Option<RenderedPresentation>,
     /// Whether the desk already reported opening this note's answer.
     revealed: bool,
 }
@@ -784,9 +795,9 @@ impl SyntaxNotes {
     ///
     /// A rendered ack keeps the latency line and appends a `shown` line for the concepts the desk
     /// reports, narrowed to the concepts this worker emitted. A reveal is accepted only for a
-    /// remembered note whose recall question was asked, and only once. A closed ack appends a
-    /// `closed` line for the same drawn set the render reported. Acks for notes this worker never
-    /// emitted are ignored.
+    /// remembered note whose render actually drew the asked recall concept, and only once. A
+    /// closed ack appends a `closed` line from the remembered render evidence, or nothing when
+    /// the desk never rendered the note. Acks for notes this worker never emitted are ignored.
     pub fn on_ack(&mut self, ack: &ClientMsg, pack_of: &dyn Fn(u8) -> Option<String>, now_ms: u64) {
         let ClientMsg::SyntaxNoteAck {
             note_id,
@@ -813,7 +824,6 @@ impl SyntaxNotes {
         let id = one_line(note_id);
         match event {
             NoteEvent::Rendered => {
-                let today = now_ms / DAY_MS;
                 // A desk that explains only part of the note reports the concepts it drew;
                 // charge those and nothing else. An older desk omits the field and keeps the
                 // whole-note behavior.
@@ -823,8 +833,13 @@ impl SyntaxNotes {
                     .filter(|key| concepts.as_ref().is_none_or(|drawn| drawn.contains(&key.0)))
                     .cloned()
                     .collect();
+                // Charge the day the frame actually happened, the same timestamp the log
+                // stores. Receipt can land after midnight, and a late older observation must
+                // not move the charge backwards.
+                let day = *at_ms / DAY_MS;
                 for key in &drawn_keys {
-                    self.days.insert(key.clone(), today);
+                    let charged = self.days.entry(key.clone()).or_insert(day);
+                    *charged = (*charged).max(day);
                 }
                 let mut drawn: Vec<u8> = Vec::with_capacity(drawn_keys.len());
                 for key in &drawn_keys {
@@ -832,13 +847,36 @@ impl SyntaxNotes {
                         drawn.push(key.0);
                     }
                 }
-                self.remembered[index].drawn = drawn.clone();
-                if *mode == NoteMode::Explain {
-                    // The desk fell back to the explanation, so this presentation has no hidden
-                    // answer to reveal. A later reveal ack must not record one.
-                    self.remembered[index].recall = None;
+                // A recall presentation exists only when the frame drew the concept it asked
+                // about. A contradictory or partial claim is an explain frame, and the undrawn
+                // concept must not stay reveal-eligible.
+                let recall = self.remembered[index]
+                    .recall
+                    .filter(|concept| *mode == NoteMode::Recall && drawn.contains(concept));
+                let effective_mode = if recall.is_some() {
+                    NoteMode::Recall
+                } else {
+                    NoteMode::Explain
+                };
+                self.remembered[index].recall = recall;
+                if drawn.is_empty() {
+                    // No frame evidence: nothing was presented to record, and follow-ups must
+                    // not invent a presentation.
+                    self.remembered[index].rendered = None;
+                } else {
+                    self.record_exposure(
+                        ExposureKind::Shown,
+                        *at_ms,
+                        effective_mode,
+                        &drawn,
+                        pack_of,
+                    );
+                    self.remembered[index].rendered = Some(RenderedPresentation {
+                        drawn,
+                        mode: effective_mode,
+                        recall,
+                    });
                 }
-                self.record_exposure(ExposureKind::Shown, *at_ms, *mode, &drawn, pack_of);
                 self.push_log(format!(
                     "syntax-note: id={id} edit_to_emit_ms={} edit_to_render_ms={} live={live}",
                     times.emitted_ms.saturating_sub(times.edit_ms),
@@ -846,7 +884,12 @@ impl SyntaxNotes {
                 ));
             }
             NoteEvent::AnswerRevealed => {
-                let Some(recall) = self.remembered[index].recall else {
+                let Some(recall) = self.remembered[index]
+                    .rendered
+                    .as_ref()
+                    .filter(|rendered| rendered.mode == NoteMode::Recall)
+                    .and_then(|rendered| rendered.recall)
+                else {
                     return;
                 };
                 if self.remembered[index].revealed {
@@ -862,8 +905,15 @@ impl SyntaxNotes {
                 );
             }
             NoteEvent::Closed => {
-                let drawn = self.remembered[index].drawn.clone();
-                self.record_exposure(ExposureKind::Closed, *at_ms, *mode, &drawn, pack_of);
+                if let Some(rendered) = self.remembered[index].rendered.clone() {
+                    self.record_exposure(
+                        ExposureKind::Closed,
+                        *at_ms,
+                        rendered.mode,
+                        &rendered.drawn,
+                        pack_of,
+                    );
+                }
                 self.push_log(format!(
                     "syntax-note: id={id} closed edit_to_close_ms={} live={live}",
                     at_ms.saturating_sub(times.edit_ms)
@@ -967,7 +1017,6 @@ impl SyntaxNotes {
             .iter()
             .map(|note| note_day_key(note, &emitted.line))
             .collect();
-        let drawn: Vec<u8> = emitted.notes.iter().map(|note| note.concept).collect();
         self.remembered.push_back(Remembered {
             note_id: emitted.note_id.clone(),
             times: NoteTimes {
@@ -976,7 +1025,7 @@ impl SyntaxNotes {
             },
             concepts,
             recall: emitted.recall,
-            drawn,
+            rendered: None,
             revealed: false,
         });
     }
