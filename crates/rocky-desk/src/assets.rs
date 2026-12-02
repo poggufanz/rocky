@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn desk_assets_list_respects_prefix() {
         assert_eq!(
-            DeskAssets.list("icons/").unwrap(),
+            DeskAssets.list("icons//").unwrap(),
             DeskAssets.list("icons").unwrap()
         );
         assert_eq!(DeskAssets.list("").unwrap().len(), ICONS.len());
@@ -185,6 +185,7 @@ mod tests {
         for path in SHELL_OUTLINE_ICONS {
             let bytes = DeskAssets.load(path).unwrap().expect(path);
             let svg = std::str::from_utf8(&bytes).unwrap();
+            let (root, _) = svg.split_once('>').expect("SVG opening tag");
             for required in [
                 "xmlns=\"http://www.w3.org/2000/svg\"",
                 "viewBox=\"0 0 24 24\"",
@@ -193,10 +194,18 @@ mod tests {
                 "stroke-width=\"1.55\"",
                 "stroke-linecap=\"round\"",
                 "stroke-linejoin=\"round\"",
-                "</svg>",
             ] {
-                assert!(svg.contains(required), "{path} missing {required}");
+                assert!(root.contains(required), "{path} missing {required}");
             }
+            for (attr, allowed) in [("fill=", "\"none\""), ("stroke=", "\"currentColor\"")] {
+                assert!(
+                    svg.split(attr)
+                        .skip(1)
+                        .all(|value| value.starts_with(allowed)),
+                    "{path} overrides {attr}{allowed}"
+                );
+            }
+            assert!(svg.trim_end().ends_with("</svg>"));
         }
     }
 
@@ -207,94 +216,38 @@ mod tests {
         use std::{cell::RefCell, rc::Rc};
 
         use gpui::{
-            App, AppContext, Application, Bounds, Context, Element, ElementId, GlobalElementId,
-            InspectorElementId, IntoElement, LayoutId, Pixels, Render, TransformationMatrix,
-            Window, WindowOptions, px, size, white,
+            AppContext, Application, Context, IntoElement, Render, Styled, TransformationMatrix,
+            Window, WindowOptions, canvas, px, white,
         };
 
         type Results = Rc<RefCell<Vec<(&'static str, Result<(), String>)>>>;
-
-        struct PaintIcons(Results);
-
-        impl Element for PaintIcons {
-            type RequestLayoutState = ();
-            type PrepaintState = ();
-
-            fn id(&self) -> Option<ElementId> {
-                None
-            }
-
-            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-                None
-            }
-
-            fn request_layout(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                window: &mut Window,
-                cx: &mut App,
-            ) -> (LayoutId, ()) {
-                (window.request_layout(Default::default(), [], cx), ())
-            }
-
-            fn prepaint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                _: Bounds<Pixels>,
-                _: &mut (),
-                _: &mut Window,
-                _: &mut App,
-            ) {
-            }
-
-            fn paint(
-                &mut self,
-                _: Option<&GlobalElementId>,
-                _: Option<&InspectorElementId>,
-                _: Bounds<Pixels>,
-                _: &mut (),
-                _: &mut (),
-                window: &mut Window,
-                cx: &mut App,
-            ) {
-                let mut results = self.0.borrow_mut();
-                if !results.is_empty() {
-                    return;
-                }
-                let icon_bounds = Bounds {
-                    origin: Default::default(),
-                    size: size(px(16.0), px(16.0)),
-                };
-                for (path, _) in ICONS {
-                    let outcome = window
-                        .paint_svg(
-                            icon_bounds,
-                            SharedString::from(path),
-                            TransformationMatrix::unit(),
-                            white(),
-                            cx,
-                        )
-                        .map_err(|err| err.to_string());
-                    results.push((path, outcome));
-                }
-            }
-        }
-
-        impl IntoElement for PaintIcons {
-            type Element = Self;
-
-            fn into_element(self) -> Self::Element {
-                self
-            }
-        }
-
         struct Probe(Results);
 
         impl Render for Probe {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                PaintIcons(self.0.clone())
+                let results = self.0.clone();
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let mut results = results.borrow_mut();
+                        if !results.is_empty() {
+                            return;
+                        }
+                        for (path, _) in ICONS {
+                            let outcome = window
+                                .paint_svg(
+                                    bounds,
+                                    SharedString::from(path),
+                                    TransformationMatrix::unit(),
+                                    white(),
+                                    cx,
+                                )
+                                .map_err(|err| err.to_string());
+                            results.push((path, outcome));
+                        }
+                    },
+                )
+                .size(px(16.0))
             }
         }
 
