@@ -1,6 +1,6 @@
 //! Persisted theme preference (`auto`, `dark`, `light`) and OS appearance mapping.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gpui::WindowAppearance;
@@ -65,10 +65,12 @@ pub fn save(path: &Path, pref: ThemePreference) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, pref.as_str())?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let written = std::fs::File::create(&tmp)?.write_all(pref.as_str().as_bytes());
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 #[cfg(test)]
@@ -161,5 +163,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_write_removes_temp_and_preserves_previous_preference() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("theme");
+        let temp = dir.path().join("theme.tmp");
+        save(&path, ThemePreference::Light).unwrap();
+        // /dev/full opens successfully and fails on write with ENOSPC.
+        std::os::unix::fs::symlink("/dev/full", &temp).unwrap();
+
+        let error = save(&path, ThemePreference::Dark).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(!temp.try_exists().unwrap());
+        assert_eq!(load(&path), ThemePreference::Light);
+    }
+
+    #[test]
+    fn failed_rename_removes_temp_and_preserves_destination() {
+        let dir = TempDir::new().unwrap();
+        let destination = dir.path().join("theme");
+        std::fs::create_dir(&destination).unwrap();
+
+        assert!(save(&destination, ThemePreference::Dark).is_err());
+        assert!(destination.is_dir());
+        assert!(!dir.path().join("theme.tmp").try_exists().unwrap());
     }
 }

@@ -922,6 +922,16 @@ fn theme_pref_persists_and_ignores_os_changes_once_explicit() {
     // Explicit choice ignores further OS flips.
     apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::VibrantLight);
     assert_eq!((os, mode), (ThemeMode::Light, ThemeMode::Dark));
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Light,
+        &path,
+        &mut log,
+    );
+    apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::VibrantDark);
+    assert_eq!((os, mode), (ThemeMode::Dark, ThemeMode::Light));
 
     // Selecting Auto in Settings resumes following the current OS appearance.
     apply_theme_pref(
@@ -932,7 +942,7 @@ fn theme_pref_persists_and_ignores_os_changes_once_explicit() {
         &path,
         &mut log,
     );
-    assert_eq!((pref, mode), (ThemePreference::Auto, ThemeMode::Light));
+    assert_eq!((pref, mode), (ThemePreference::Auto, ThemeMode::Dark));
     assert_eq!(theme_pref::load(&path), ThemePreference::Auto);
     assert!(!log_path.exists());
 }
