@@ -332,7 +332,7 @@ fn harness_detail<T: 'static>(
     {
         let mut lines = div().flex().flex_col().gap_1().child(kit::section(
             theme,
-            tr(lang, &Msg::Setup(SetupMsg::Connections)),
+            workspace_text(lang, "Diagnostics", "Diagnostik").into(),
             None,
         ));
         for note in &row.diagnostics {

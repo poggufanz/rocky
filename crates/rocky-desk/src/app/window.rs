@@ -308,6 +308,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                             size(px(1120.), px(720.)),
                             cx,
                         ))),
+                        window_min_size: Some(size(px(480.0), px(420.0))),
                         ..Default::default()
                     },
                     |_, _| view.clone(),

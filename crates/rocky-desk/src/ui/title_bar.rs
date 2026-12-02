@@ -100,7 +100,7 @@ pub(crate) fn theme_toggle(
         ThemeMode::Dark => ("\u{2600}\u{fe0e}", Msg::UseLightTheme),
         ThemeMode::Light => ("\u{263e}", Msg::UseDarkTheme),
     };
-    let label = TooltipLine::text(tr(lang, &label));
+    let label = TooltipLine::text(format!("{} (t)", tr(lang, &label)));
     kit::button(
         theme,
         SharedString::from("theme-toggle"),

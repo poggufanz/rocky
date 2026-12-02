@@ -73,10 +73,7 @@ pub fn block_diff_view<T: 'static>(
         }
     }
 
-    motion::slide_from_right(
-        out,
-        SharedString::from(format!("diff:{card_id}:{seq}:{page}")),
-    )
+    motion::slide_from_right(out, SharedString::from(format!("diff:{card_id}:{seq}")))
 }
 
 #[allow(clippy::too_many_arguments)]

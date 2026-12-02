@@ -761,7 +761,7 @@ fn bash_group_row_and_uncertain_mark() {
             before: "1 file berubah saat".to_string(),
             cmd: "prettier --write .".to_string(),
             after: "berjalan".to_string(),
-            uncertain: Some("\u{00b7} agent tidak pasti".to_string()),
+            uncertain: Some("\u{00b7} agen tidak pasti".to_string()),
         })
     );
 

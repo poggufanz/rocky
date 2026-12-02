@@ -510,7 +510,7 @@ fn missing_quote_shows_dim_line() {
     let d0_id = model.quote_display(&id_view.groups[0], UiLang::Id);
     assert_eq!(
         (d0_id.text, d0_id.is_dim),
-        ("Kata agent tidak tercatat di edit ini".to_string(), true)
+        ("Kata agen tidak tercatat di edit ini".to_string(), true)
     );
     let d0_en = model.quote_display(&id_view.groups[0], UiLang::En);
     assert_eq!(
@@ -925,7 +925,7 @@ fn coverage_and_outside_lines() {
     );
     assert_eq!(
         partial_id.outside.as_deref(),
-        Some("3 file berubah di luar agent")
+        Some("3 file berubah di luar agen")
     );
 
     let (mut en_partial, _) = DetailModel::open("c2".to_string(), 4, None);
