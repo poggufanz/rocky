@@ -8,10 +8,10 @@ use tree_sitter::{Node, Tree};
 
 use crate::model::MAX_BYTES;
 use crate::syntax::{
-    TokenIndex, first_non_comment_named_child, is_comment_kind, node_text, parse_tree,
-    single_non_comment_named_child, walk_leaves,
+    TokenIndex, first_non_comment_named_child, is_comment_kind, node_text, normalized_code_text,
+    parse_tree, single_non_comment_named_child, walk_leaves,
 };
-use crate::{Lang, SyntaxConceptId};
+use crate::{Lang, SyntaxConceptId, is_path_concept};
 
 /// A detected concept attached to a half-open UTF-8 byte range in the new line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1136,7 +1136,9 @@ fn collect_nodes<'a>(
                     })
                 })
                 .or(owner);
-            let emit = |concept, span: Range<usize>, detail: Option<Range<usize>>| {
+            let emit = |concept: SyntaxConceptId,
+                        span: Range<usize>,
+                        detail: Option<Range<usize>>| {
                 if span.start < prefix || span.is_empty() {
                     return;
                 }
@@ -1149,6 +1151,11 @@ fn collect_nodes<'a>(
                         span,
                         identity: if symbol.is_some() {
                             owner.clone()
+                        } else if is_path_concept(concept.wire_id()) {
+                            let path = node.child_by_field_name("argument").unwrap_or(node);
+                            Some(SyntaxIdentity::Text(Rc::from(normalized_code_text(
+                                path, src,
+                            ))))
                         } else {
                             detail.map(|text| SyntaxIdentity::Text(Rc::from(text)))
                         },
@@ -1635,6 +1642,52 @@ mod tests {
             "use std::io::Result as IoResult;",
             &[(UseAlias, "std::io::Result as IoResult")],
         );
+    }
+
+    #[test]
+    fn rust_path_delta_uses_normalized_targets() {
+        let cases = [
+            (
+                "let p = ThemePalette::dark();",
+                "let p = ThemePalette::light();",
+                Some((TypePath, "ThemePalette::light")),
+            ),
+            (
+                "let x = Foo::a(Bar::b());",
+                "let x = Foo::a(Baz::c());",
+                Some((TypePath, "Baz::c")),
+            ),
+            ("use a::B;", "use a::C;", Some((UseImport, "a::C"))),
+            (
+                "use a::B as C;",
+                "use a::D as C;",
+                Some((UseAlias, "a::D as C")),
+            ),
+            (
+                "let p = ThemePalette::dark();",
+                "let q = ThemePalette /* retained */ :: dark();",
+                None,
+            ),
+            ("use a::{B as D, C};", "use a :: { B as D,  C };", None),
+        ];
+        let prefix = "fn example() {\n";
+        for (before, after, expected) in cases {
+            let expected = expected.as_slice();
+            assert_notes(Rust, Some(before), after, expected);
+            let before_file = format!("{prefix}{before}\n}}\n");
+            let after_file = format!("{prefix}{after}\n}}\n");
+            let old = DiffSyntax::new(Rust, &before_file).unwrap();
+            let new = DiffSyntax::new(Rust, &after_file).unwrap();
+            let notes = new.explain_region(
+                prefix.len()..prefix.len() + after.len(),
+                Some((&old, prefix.len()..prefix.len() + before.len())),
+            );
+            let observed: Vec<_> = notes
+                .iter()
+                .map(|note| (note.concept, &after[note.token_span.0..note.token_span.1]))
+                .collect();
+            assert_eq!(observed, expected, "{before:?} -> {after:?}");
+        }
     }
 
     #[test]
