@@ -19,7 +19,7 @@ use crate::cards_model::TooltipLine;
 use crate::clock::local_hhmmss;
 use crate::flow_model::{EdgeKind, FlowGraph, RecordedTurn, SessionTab, SessionTabs};
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
-use crate::ui::card_detail::timeline_section;
+use crate::ui::card_detail::{SectionInset, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::harness::{HarnessKind, session_badge_with_theme};
 use crate::ui::motion;
@@ -178,6 +178,7 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
                 None,
                 &turn.steps,
                 turn.more.as_deref(),
+                SectionInset::Card,
             ));
         }
         content = content.child(card);

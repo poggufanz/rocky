@@ -8,7 +8,7 @@ use crate::cards_model::{ActivitySummary, TooltipLine, last_path_segment};
 use crate::clock::{local_hhmmss, relative_time};
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::{GraceState, LiveDetail};
-use crate::ui::card_detail::{quote_label_row, related_section, timeline_section};
+use crate::ui::card_detail::{SectionInset, quote_label_row, related_section, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction, activity_status};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
@@ -258,8 +258,11 @@ pub(crate) fn inspector<T: 'static>(
             files
         });
         content = content.child(asked).child(quotes).child(files);
-        if view.timeline.is_empty() && view.sequence_line.is_none() && view.timeline_more.is_none()
-        {
+        let sequence = view
+            .sequence_line
+            .as_deref()
+            .zip(view.sequence_command.as_deref());
+        if view.timeline.is_empty() && sequence.is_none() && view.timeline_more.is_none() {
             content = content.child(empty_section(
                 theme,
                 lang,
@@ -273,16 +276,17 @@ pub(crate) fn inspector<T: 'static>(
                 theme,
                 lang,
                 model.card_id(),
-                view.sequence_line.as_deref(),
+                sequence,
                 &view.timeline,
                 view.timeline_more.as_deref(),
+                SectionInset::Panel,
             ));
         }
         let earlier = model.related_rows(lang);
         content = content.child(if earlier.is_empty() {
             empty_attempts(theme, lang)
         } else {
-            related_section(theme, lang, model.card_id(), &earlier)
+            related_section(theme, lang, model.card_id(), &earlier, SectionInset::Panel)
         });
         content = content.child(kit::note_line(theme, view.coverage.clone()));
         if let Some(outside) = &view.outside {

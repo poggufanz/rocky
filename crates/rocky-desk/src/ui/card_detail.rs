@@ -1,11 +1,13 @@
 //! Render tree for change card detail, including execution timeline and earlier attempts.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, div, px, relative, rgb};
+use gpui::{
+    Context, Div, FontWeight, HighlightStyle, SharedString, StyledText, div, px, relative, rgb,
+};
 
 use crate::card_detail_model::{
     BlockView, CodeLine, DetailModel, DetailState, DetailView, QuoteDisplay, QuoteGroup,
-    RelatedRow, Step,
+    RelatedRow, Step, sequence_runs,
 };
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
@@ -109,20 +111,31 @@ fn ready_card<T: 'static>(
         );
     }
 
-    if view.sequence_line.is_some() || !view.timeline.is_empty() || view.timeline_more.is_some() {
+    let sequence = view
+        .sequence_line
+        .as_deref()
+        .zip(view.sequence_command.as_deref());
+    if sequence.is_some() || !view.timeline.is_empty() || view.timeline_more.is_some() {
         card = card.child(timeline_section(
             theme,
             lang,
             card_id,
-            view.sequence_line.as_deref(),
+            sequence,
             &view.timeline,
             view.timeline_more.as_deref(),
+            SectionInset::Card,
         ));
     }
 
     let related = detail.related_rows(lang);
     if !related.is_empty() {
-        card = card.child(related_section(theme, lang, card_id, &related));
+        card = card.child(related_section(
+            theme,
+            lang,
+            card_id,
+            &related,
+            SectionInset::Card,
+        ));
     }
 
     let mut foot = div()
@@ -360,13 +373,33 @@ fn snippet_line_view(theme: &ThemePalette, line: &CodeLine) -> Div {
         .whitespace_nowrap()
 }
 
+pub(super) enum SectionInset {
+    Card,
+    Panel,
+}
+
+fn section_pad_x(inset: SectionInset) -> f32 {
+    match inset {
+        SectionInset::Card => 12.0,
+        SectionInset::Panel => 0.0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn panel_sections_add_no_side_padding() {
+    assert_eq!(section_pad_x(SectionInset::Panel), 0.0);
+    assert_eq!(section_pad_x(SectionInset::Card), 12.0);
+}
+
 pub(super) fn timeline_section(
     theme: &'static ThemePalette,
     lang: UiLang,
     card_id: &str,
-    sequence_line: Option<&str>,
+    sequence: Option<(&str, &str)>,
     steps: &[Step],
     more: Option<&str>,
+    inset: SectionInset,
 ) -> Div {
     let mut section = div()
         .flex()
@@ -374,7 +407,7 @@ pub(super) fn timeline_section(
         .border_t_1()
         .border_color(rgb(theme.border_subtle))
         .pt(px(8.0))
-        .px(px(12.0))
+        .px(px(section_pad_x(inset)))
         .pb(px(10.0));
 
     section = section.child(
@@ -386,7 +419,18 @@ pub(super) fn timeline_section(
             .child(workspace_text(lang, "Timeline", "Linimasa")),
     );
 
-    if let Some(line) = sequence_line {
+    if let Some((line, command)) = sequence {
+        let (text, ranges) = sequence_runs(line, command);
+        let highlights = ranges.into_iter().map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    background_color: Some(rgb(theme.bg_surface_hover).into()),
+                    color: Some(rgb(theme.text_primary).into()),
+                    ..Default::default()
+                },
+            )
+        });
         section = section.child(
             div()
                 .mb(px(6.0))
@@ -394,7 +438,7 @@ pub(super) fn timeline_section(
                 .text_size(px(12.0))
                 .font_family(mono_font())
                 .text_color(rgb(theme.text_primary))
-                .child(line.to_string()),
+                .child(StyledText::new(text).with_highlights(highlights)),
         );
     }
 
@@ -449,6 +493,7 @@ pub(super) fn related_section(
     lang: UiLang,
     card_id: &str,
     rows: &[RelatedRow],
+    inset: SectionInset,
 ) -> Div {
     let mut section = div()
         .flex()
@@ -457,7 +502,7 @@ pub(super) fn related_section(
         .border_t_1()
         .border_color(rgb(theme.border_subtle))
         .pt(px(8.0))
-        .px(px(12.0))
+        .px(px(section_pad_x(inset)))
         .pb(px(10.0))
         .child(
             div()
