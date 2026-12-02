@@ -42,6 +42,12 @@ const RUST_LIB_PALETTE_AGAIN_AND_CARD: &str = "mod card;\nmod theme;\n\npub fn b
 /// The next UTC day's edit: the same path again, which the cap no longer hides.
 const RUST_LIB_NEXT_DAY: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark();\n    let _ = theme::Palette::dark();\n    let _ = card::Card::new();\n    let _ = theme::Palette::dark();\n}\n";
 
+/// A path line with an `unwrap`, so one occurrence can be capped while the other survives.
+const RUST_LIB_PALETTE_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark().unwrap();\n}\n";
+
+/// The same crate root with a second path line whose own relation must survive the drain.
+const RUST_LIB_PALETTE_UNWRAP_AND_CARD_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark().unwrap();\n    let _ = card::Card::new().unwrap();\n}\n";
+
 const RUST_THEME: &str = "pub struct Palette;\n\nimpl Palette {\n    /// Builds the dark palette.\n    pub fn dark() -> Palette {\n        Palette\n    }\n}\n";
 
 const RUST_CARD: &str =
@@ -708,6 +714,66 @@ fn path_concept_capped_per_path_not_per_concept() {
     );
     assert_eq!(third[0].line, "let _ = theme::Palette::dark();");
     assert_eq!(third[0].relations.len(), 1);
+}
+
+#[test]
+fn drain_drops_relations_of_path_notes_capped_in_flight() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    let day = 5 * DAY_MS;
+
+    fx.version("src/lib.rs", day + 200_200, RUST_LIB);
+    fx.version("src/lib.rs", day + 200_300, RUST_LIB_PALETTE_UNWRAP);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(day + 200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, day + 200_050, day + 200_500)],
+        fx.coverage(),
+        day + 200_501,
+    );
+    // The worker builds the note while the path is still uncapped.
+    wait_pending(&mut notes, 1);
+    // A rendered ack for the same path arrives before the drain.
+    notes.days.insert(
+        (path_concept(), Some("theme::Palette::dark".to_string())),
+        day / DAY_MS,
+    );
+
+    let first = notes.service(&fx.allowed(), fx.coverage(), true, day + 200_700);
+    assert_eq!(first.len(), 1);
+    let ServerMsg::SyntaxNote { note } = &first[0] else {
+        panic!("expected a syntax note, got {:?}", first[0]);
+    };
+    assert_eq!(
+        concepts(note),
+        vec![SyntaxConceptId::Unwrap.wire_id()],
+        "the capped path note is dropped and its sibling concept survives"
+    );
+    assert!(
+        note.relations.is_empty(),
+        "no relation may outlive the path note it belonged to: {:?}",
+        note.relations
+    );
+
+    // A later path that is not capped keeps its own relation through the drain.
+    fx.version(
+        "src/lib.rs",
+        day + 201_300,
+        RUST_LIB_PALETTE_UNWRAP_AND_CARD_UNWRAP,
+    );
+    notes.on_edit(fx.edit(day + 201_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, day + 201_050, day + 201_500)],
+        fx.coverage(),
+        day + 201_501,
+    );
+    let second = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, day + 201_700);
+    assert_eq!(
+        concepts(&second[0]),
+        vec![path_concept(), SyntaxConceptId::Unwrap.wire_id()]
+    );
+    assert_eq!(second[0].relations.len(), 1);
+    assert_eq!(second[0].relations[0].path, "card::Card::new");
 }
 
 #[test]

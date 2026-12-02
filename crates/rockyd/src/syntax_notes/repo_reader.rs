@@ -44,8 +44,9 @@ impl RepoReader {
     ///
     /// Absolute paths, drive prefixes, `..` components, symlinks that leave the root, and
     /// non-files are refused before any byte is read. A refusal is not a read, so it spends no
-    /// budget; reaching either budget marks the reader exhausted so a caller can report that
-    /// coverage stopped instead of claiming the declaration is missing.
+    /// budget; a read that would pass either budget marks the reader exhausted, so a caller can
+    /// report that coverage stopped instead of claiming the declaration is missing. An exact
+    /// budget is not exhausted: a later refused or missing path still proves a miss.
     fn read_file(&mut self, rel: &str) -> Option<String> {
         if self.exhausted {
             return None;
@@ -84,9 +85,6 @@ impl RepoReader {
         let text = String::from_utf8(data).ok()?;
         self.files += 1;
         self.bytes += text.len();
-        if self.files >= RELATION_MAX_FILES || self.bytes >= RELATION_MAX_BYTES {
-            self.exhausted = true;
-        }
         Some(text)
     }
 }
@@ -207,6 +205,85 @@ mod tests {
             "a symlink escape is refused"
         );
         assert_eq!(reader.files_read(), 0);
+    }
+
+    #[test]
+    fn exact_file_budget_is_not_exhausted_until_the_next_read() {
+        let dir = repo();
+        for index in 0..RELATION_MAX_FILES + 1 {
+            fs::write(dir.path().join(format!("src{index}.rs")), "fn a() {}\n").unwrap();
+        }
+
+        let mut reader = RepoReader::new(dir.path()).expect("the root exists");
+        for index in 0..RELATION_MAX_FILES {
+            assert!(
+                reader.read(&format!("src{index}.rs")).is_some(),
+                "file {index} is inside the budget"
+            );
+        }
+        assert_eq!(reader.files_read(), RELATION_MAX_FILES);
+        assert!(
+            !reader.exhausted(),
+            "an exact file budget is not spent until a read passes it"
+        );
+
+        assert!(
+            reader.read("../outside.rs").is_none(),
+            "an outside path is still refused"
+        );
+        assert!(
+            !reader.exhausted(),
+            "a refused path at the boundary is not exhaustion"
+        );
+        assert!(
+            reader.read("missing.rs").is_none(),
+            "a missing path is still refused"
+        );
+        assert!(
+            !reader.exhausted(),
+            "a missing file at the boundary is not exhaustion"
+        );
+
+        assert!(
+            reader
+                .read(&format!("src{RELATION_MAX_FILES}.rs"))
+                .is_none(),
+            "the 17th valid read passes the file budget"
+        );
+        assert!(
+            reader.exhausted(),
+            "the budget is spent only when a read passes it"
+        );
+        assert_eq!(reader.files_read(), RELATION_MAX_FILES);
+    }
+
+    #[test]
+    fn exact_byte_budget_is_not_exhausted_until_the_next_read() {
+        // Two files of exactly MAX_BYTES fill RELATION_MAX_BYTES without passing it.
+        let dir = repo();
+        for name in ["a.rs", "b.rs"] {
+            fs::write(dir.path().join(name), vec![b'x'; MAX_BYTES]).unwrap();
+        }
+        fs::write(dir.path().join("c.rs"), "fn c() {}\n").unwrap();
+
+        let mut reader = RepoReader::new(dir.path()).expect("the root exists");
+
+        assert!(reader.read("a.rs").is_some());
+        assert!(reader.read("b.rs").is_some());
+        assert_eq!(reader.files_read(), 2);
+        assert!(
+            !reader.exhausted(),
+            "an exact byte budget is not spent until a read passes it"
+        );
+        assert!(
+            reader.read("c.rs").is_none(),
+            "the next valid read passes the byte budget"
+        );
+        assert!(
+            reader.exhausted(),
+            "the budget is spent only when a read passes it"
+        );
+        assert_eq!(reader.files_read(), 2);
     }
 
     #[test]

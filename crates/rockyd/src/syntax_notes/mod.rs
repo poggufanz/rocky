@@ -602,6 +602,16 @@ impl SyntaxNotes {
                     .copied()
                     != Some(today)
             });
+            // A relation belongs to the path note it was resolved for. A path occurrence capped
+            // after dispatch must take its relation with it, so a note never carries a row for a
+            // path the desk cannot see.
+            queued.note.relations.retain(|relation| {
+                queued.note.notes.iter().any(|note| {
+                    is_path_concept(note.concept)
+                        && relation.span[0] >= note.span[0]
+                        && relation.span[1] <= note.span[1]
+                })
+            });
             if queued.note.notes.is_empty() {
                 continue;
             }
