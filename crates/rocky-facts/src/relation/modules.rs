@@ -882,17 +882,23 @@ impl<'a> Tree<'a> {
             };
             match self.find_in_module(&base, name, base_hops) {
                 Step {
-                    target: Target::Item { file, decl, .. },
+                    target:
+                        Target::Item {
+                            file,
+                            decl,
+                            item_name,
+                            ..
+                        },
                     reexports_left,
                 } => {
                     let kind = self.view(file).index.decls[decl].kind;
-                    if !rest.is_empty() && !is_type_like(kind) {
+                    if !rest.is_empty() && item_name.is_none() && !is_type_like(kind) {
                         continue;
                     }
                     let found = Target::Item {
                         file,
                         decl,
-                        item_name: None,
+                        item_name,
                         possible: false,
                     };
                     let applied = self.apply_rest(found, rest, reexports_left);
@@ -949,17 +955,26 @@ impl<'a> Tree<'a> {
     /// The suffix continues inside a module, so a dependency can never start there.
     fn apply_rest(&mut self, target: Target, rest: &[String], reexports_left: u8) -> Step {
         match target {
-            Target::Item { file, decl, .. } => {
+            Target::Item {
+                file,
+                decl,
+                item_name,
+                ..
+            } => {
                 if rest.is_empty() {
                     return Step::new(
                         Target::Item {
                             file,
                             decl,
-                            item_name: None,
+                            item_name,
                             possible: true,
                         },
                         reexports_left,
                     );
+                }
+                // An already-selected variant or associated item cannot take a second suffix.
+                if item_name.is_some() {
+                    return Step::new(Target::Missing, reexports_left);
                 }
                 if rest.len() == 1 {
                     let kind = self.view(file).index.decls[decl].kind;
@@ -1095,7 +1110,7 @@ impl<'a> Tree<'a> {
                     entry.absolute,
                     1,
                     true,
-                    true,
+                    false,
                 )
                 .target
             })
@@ -1140,16 +1155,27 @@ pub(super) fn site_key(site: Site) -> (u8, usize, usize) {
     (file.0, file.1, site.decl)
 }
 
+/// Targets that share one definition site. Differing item suffixes refuse the result.
+struct SiteGroup {
+    site: Site,
+    item_name: Option<String>,
+    possible: bool,
+    target: Target,
+}
+
 /// One aggregation rule for targets from globs, re-exports, and duplicate bindings.
 ///
 /// Nested candidate lists are flattened into their actual sites. A competing unrepresentable
 /// target (module root or external crate) refuses the result instead of selecting the first
-/// proven hit. `Partial` wins because it means real coverage was stopped.
+/// proven hit. Same-site targets with different item suffixes also refuse. `possible` is the
+/// conjunction across the group, so an exact binding wins over a glob-re-exported one.
+/// `Partial` wins because it means real coverage was stopped.
 pub(super) fn aggregate_targets(targets: impl IntoIterator<Item = Target>) -> Target {
     let mut partial = false;
     let mut sites = Vec::new();
     let mut externals = Vec::new();
     let mut singles = Vec::new();
+    let mut root_targets = Vec::new();
     let mut roots = 0usize;
     for target in targets {
         match &target {
@@ -1171,10 +1197,11 @@ pub(super) fn aggregate_targets(targets: impl IntoIterator<Item = Target>) -> Ta
             Target::Module { decl: None, .. } => roots += 1,
             Target::External(name) => externals.push(name.clone()),
         }
-        if !matches!(
-            target,
-            Target::Partial | Target::Missing | Target::Ambiguous(_) | Target::External(_)
-        ) {
+        let is_root = matches!(&target, Target::Module { decl: None, .. });
+        let has_site = target_site(&target).is_some();
+        if is_root {
+            root_targets.push(target);
+        } else if has_site {
             singles.push(target);
         }
     }
@@ -1185,6 +1212,37 @@ pub(super) fn aggregate_targets(targets: impl IntoIterator<Item = Target>) -> Ta
     sites.dedup();
     externals.sort();
     externals.dedup();
+
+    let mut groups: Vec<SiteGroup> = Vec::new();
+    for target in singles {
+        let Some(site) = target_site(&target) else {
+            continue;
+        };
+        let (item_name, possible) = match &target {
+            Target::Item {
+                item_name,
+                possible,
+                ..
+            } => (item_name.clone(), *possible),
+            Target::Module { possible, .. } => (None, *possible),
+            _ => continue,
+        };
+        if let Some(group) = groups.iter_mut().find(|group| group.site == site) {
+            if group.item_name != item_name {
+                return Target::Missing;
+            }
+            group.possible &= possible;
+        } else {
+            groups.push(SiteGroup {
+                site,
+                item_name,
+                possible,
+                target,
+            });
+        }
+    }
+    groups.sort_by_key(|group| site_key(group.site));
+
     if sites.len() > 1 {
         if roots > 0 || !externals.is_empty() {
             return Target::Missing;
@@ -1195,18 +1253,30 @@ pub(super) fn aggregate_targets(targets: impl IntoIterator<Item = Target>) -> Ta
         if roots > 0 || !externals.is_empty() {
             return Target::Missing;
         }
-        let site = sites[0];
-        return singles
-            .into_iter()
-            .find(|target| target_site(target) == Some(site))
-            .unwrap_or(Target::Missing);
+        let Some(group) = groups.into_iter().next() else {
+            return Target::Missing;
+        };
+        return match group.target {
+            Target::Item { file, decl, .. } => Target::Item {
+                file,
+                decl,
+                item_name: group.item_name,
+                possible: group.possible,
+            },
+            Target::Module {
+                module, file, decl, ..
+            } => Target::Module {
+                module,
+                file,
+                decl,
+                possible: group.possible,
+            },
+            other => other,
+        };
     }
     if roots > 0 {
         if roots == 1 && externals.is_empty() {
-            return singles
-                .into_iter()
-                .find(|target| matches!(target, Target::Module { decl: None, .. }))
-                .unwrap_or(Target::Missing);
+            return root_targets.into_iter().next().unwrap_or(Target::Missing);
         }
         return Target::Missing;
     }

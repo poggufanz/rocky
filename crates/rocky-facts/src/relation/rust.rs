@@ -399,7 +399,7 @@ impl Resolver<'_> {
         let mut segments = binding.segments.clone();
         segments.extend_from_slice(rest);
         self.tree
-            .resolve_written_path(module, &segments, binding.absolute, 1, true, true)
+            .resolve_written_path(module, &segments, binding.absolute, 1, true, false)
             .target
     }
 
@@ -466,7 +466,7 @@ impl Resolver<'_> {
                 source.binding.absolute,
                 base_hops,
                 true,
-                true,
+                false,
             );
             let base = match step.target {
                 Target::Module { module, .. } => module,
@@ -479,9 +479,14 @@ impl Resolver<'_> {
             };
             let found = self.tree.find_in_module(&base, name, step.reexports_left);
             match found.target {
-                Target::Item { file, decl, .. } => {
+                Target::Item {
+                    file,
+                    decl,
+                    item_name,
+                    ..
+                } => {
                     let kind = self.tree.view(file).index.decls[decl].kind;
-                    if !rest.is_empty() && !is_type_like(kind) {
+                    if !rest.is_empty() && item_name.is_none() && !is_type_like(kind) {
                         // A value-namespace binding cannot provide a type path suffix.
                         continue;
                     }
@@ -489,7 +494,7 @@ impl Resolver<'_> {
                         Target::Item {
                             file,
                             decl,
-                            item_name: None,
+                            item_name,
                             possible: false,
                         },
                         rest,
@@ -528,14 +533,23 @@ impl Resolver<'_> {
     /// Applies an item suffix to a glob target and keeps it `possible`.
     fn apply_glob_rest(&mut self, target: Target, rest: &[String], reexports_left: u8) -> Target {
         match target {
-            Target::Item { file, decl, .. } => {
+            Target::Item {
+                file,
+                decl,
+                item_name,
+                ..
+            } => {
                 if rest.is_empty() {
                     return Target::Item {
                         file,
                         decl,
-                        item_name: None,
+                        item_name,
                         possible: true,
                     };
+                }
+                // An already-selected variant or associated item cannot take a second suffix.
+                if item_name.is_some() {
+                    return Target::Missing;
                 }
                 if rest.len() == 1 {
                     let kind = self.tree.view(file).index.decls[decl].kind;
@@ -779,6 +793,7 @@ impl Resolver<'_> {
                 file,
                 decl,
                 item_name: None,
+                possible: false,
                 ..
             } if *file == target.file && *decl == target.decl => Gate::Match,
             _ => Gate::NoMatch,

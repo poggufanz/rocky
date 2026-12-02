@@ -2781,8 +2781,7 @@ fn unmatched_public_glob_does_not_spend_dependency_hop() {
 
 #[test]
 fn two_hop_public_glob_chain_is_not_followed() {
-    const SOURCE: &str =
-        "mod a;\npub use crate::a::*;\nfn main() {\n    let _ = theme::Palette::dark();\n}\n";
+    const SOURCE: &str = "mod a;\nmod b;\npub use crate::a::*;\nfn main() {\n    let _ = theme::Palette::dark();\n}\n";
     let mut reader = MapReader::with_files(&[
         ("Cargo.toml", CARGO),
         ("src/a.rs", "pub use crate::b::*;\n"),
@@ -2961,4 +2960,184 @@ fn ambiguous_import_before_partial_still_partial() {
         rels[0].outcome,
         RelationOutcome::Partial { files_checked: 4 }
     );
+}
+
+#[test]
+fn glob_imported_variant_keeps_item_name() {
+    const SOURCE: &str =
+        "mod color;\nmod prelude;\nuse crate::prelude::*;\nfn main() {\n    let _ = Red;\n}\n";
+    const COLOR: &str = "pub enum Color {\n    Red,\n    Blue,\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/color.rs", COLOR),
+        ("src/prelude.rs", "pub use crate::color::Color::Red;\n"),
+    ]);
+    let rels = relations("src/main.rs", SOURCE, "let _ = Red;", "Red", &mut reader);
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Color");
+    assert_eq!(target.kind, ItemKind::Enum);
+    assert_eq!(target.file_rel, "src/color.rs");
+    assert_eq!(item_name, Some("Red"));
+    let item = item.expect("variant");
+    assert_eq!(item.name, "Red");
+    assert_eq!(item.kind, ItemKind::Variant);
+    assert!(possible);
+}
+
+#[test]
+fn glob_imported_variant_does_not_accept_second_suffix() {
+    const SOURCE: &str = "mod color;\nmod prelude;\nuse crate::prelude::*;\nfn main() {\n    let _ = Red::Blue;\n}\n";
+    const COLOR: &str = "pub enum Color {\n    Red,\n    Blue,\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/color.rs", COLOR),
+        ("src/prelude.rs", "pub use crate::color::Color::Red;\n"),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Red::Blue;",
+        "Red::Blue",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 4 }
+    );
+}
+
+#[test]
+fn same_site_conflicting_item_names_refuse() {
+    const COLOR: &str = "pub enum Color {\n    Red,\n    Blue,\n}\n";
+    const RED_BLUE: &str = "mod color;\n#[cfg(windows)]\nuse crate::color::Color::Red as Accent;\n#[cfg(unix)]\nuse crate::color::Color::Blue as Accent;\nfn main() {\n    let _ = Accent;\n}\n";
+    const COLOR_RED: &str = "mod color;\n#[cfg(windows)]\nuse crate::color::Color as Accent;\n#[cfg(unix)]\nuse crate::color::Color::Red as Accent;\nfn main() {\n    let _ = Accent;\n}\n";
+    for source in [RED_BLUE, COLOR_RED] {
+        let mut reader = MapReader::with_files(&[("Cargo.toml", CARGO), ("src/color.rs", COLOR)]);
+        let line_start = offset(source, "let _ = Accent;");
+        let start = line_start + "let _ = ".len();
+        let note = start..start + "Accent".len();
+        let rels = rust_relations(
+            "src/main.rs",
+            source,
+            std::slice::from_ref(&note),
+            line_start,
+            &mut reader,
+            soon(),
+        );
+        assert!(
+            matches!(rels[0].outcome, RelationOutcome::NotFound { .. }),
+            "{:?}",
+            rels[0].outcome
+        );
+    }
+}
+
+#[test]
+fn same_site_exact_and_possible_is_exact() {
+    const SOURCE: &str = "mod color;\nmod prelude;\nuse crate::prelude::Color;\nuse crate::color::Color;\nfn main() {\n    let _ = Color;\n}\n";
+    const COLOR: &str = "pub enum Color {\n    Red,\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/color.rs", COLOR),
+        ("src/prelude.rs", "pub use crate::color::*;\n"),
+    ]);
+    let line_start = offset(SOURCE, "let _ = Color;");
+    let start = line_start + "let _ = ".len();
+    let note = start..start + "Color".len();
+    let rels = rust_relations(
+        "src/main.rs",
+        SOURCE,
+        std::slice::from_ref(&note),
+        line_start,
+        &mut reader,
+        soon(),
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Color");
+    assert_eq!(target.file_rel, "src/color.rs");
+    assert_eq!(item_name, None);
+    assert_eq!(item, None);
+    assert!(!possible);
+}
+
+#[test]
+fn impl_import_through_glob_reexport_is_not_attached() {
+    const SOURCE: &str = "mod prelude;\nmod theme;\nuse crate::prelude::Palette;\nimpl Palette {\n    fn extra() {}\n}\nfn main() {\n    let _ = crate::theme::Palette::extra();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/theme.rs", "pub struct Palette;\n"),
+        ("src/prelude.rs", "pub use crate::theme::*;\n"),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = crate::theme::Palette::extra();",
+        "crate::theme::Palette::extra",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.file_rel, "src/theme.rs");
+    assert_eq!(item_name, Some("extra"));
+    assert_eq!(item, None);
+}
+
+#[test]
+fn unrelated_public_glob_does_not_preempt_dependency_import() {
+    const SOURCE: &str = "mod other;\npub use crate::other::*;\nuse core_types::model::Card;\nfn main() {\n    let _ = Card::new();\n}\n";
+    const MANIFEST: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore-types = { path = \"core-types\" }\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", MANIFEST),
+        ("src/other.rs", "pub struct Other;\n"),
+        ("core-types/src/lib.rs", "pub mod model;\n"),
+        (
+            "core-types/src/model.rs",
+            "pub struct Card;\nimpl Card {\n    pub fn new() -> Self {\n        Self\n    }\n}\n",
+        ),
+    ])
+    .exhausting_on("src/other.rs");
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Card::new();",
+        "Card::new",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Card");
+    assert_eq!(target.file_rel, "core-types/src/model.rs");
+    assert_eq!(item_name, Some("new"));
+    assert_eq!(
+        item.expect("dependency item").file_rel,
+        "core-types/src/model.rs"
+    );
+}
+
+#[test]
+fn two_hop_private_glob_chain_is_not_followed() {
+    const SOURCE: &str = "mod a;\nmod b;\nmod c;\nuse crate::a::*;\nfn main() {\n    let _ = theme::Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/a.rs", "pub use crate::b::*;\n"),
+        ("src/b.rs", "pub use crate::c::*;\n"),
+        ("src/c.rs", "pub mod theme;\n"),
+        ("src/c/theme.rs", THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = theme::Palette::dark();",
+        "theme::Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 4 }
+    );
+    assert!(!reader.requested("src/c.rs"));
+    assert!(!reader.requested("src/c/theme.rs"));
 }
