@@ -1,5 +1,6 @@
 //! Same-file resolution for Rust paths written on one live syntax note line.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
@@ -32,16 +33,51 @@ pub fn rust_relations(
     if line_start >= source.len() || !source.is_char_boundary(line_start) {
         return Vec::new();
     }
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |newline| line_start + newline);
+
+    let mut valid_targets: Vec<Range<usize>> = targets
+        .iter()
+        .filter(|target| valid_target(target, source, line_start, line_end))
+        .cloned()
+        .collect();
+    valid_targets.sort_by_key(|target| target.start);
+    valid_targets.dedup();
+    if valid_targets.is_empty() {
+        return Vec::new();
+    }
+
+    // An expired analysis reports the ranges it was given without parsing, indexing, or hashing.
+    if Instant::now() >= deadline {
+        return partial_for_targets(source, &valid_targets, line_start, reader.files_read());
+    }
+
     let Some(tree) = parse_rust(source) else {
         return Vec::new();
     };
     let root = tree.root_node();
+    let occurrences = collect_occurrences(root, source, &valid_targets, line_start, line_end);
+    if occurrences.is_empty() {
+        return Vec::new();
+    }
+    if Instant::now() >= deadline {
+        return partial_for_targets(source, &valid_targets, line_start, reader.files_read());
+    }
+
     let index = build_index(root, source);
+    if Instant::now() >= deadline {
+        // The edited file was indexed, so it counts as checked; no resolution or hash ran.
+        return partial_for_targets(
+            source,
+            &valid_targets,
+            line_start,
+            reader.files_read().saturating_add(1),
+        );
+    }
+
     let file_rel = file_rel.replace('\\', "/");
-    let content_sha256 = rocky_proto::syntax::sha256_hex(source.as_bytes());
-    let line_end = source[line_start..]
-        .find('\n')
-        .map_or(source.len(), |newline| line_start + newline);
+    let content_sha256 = OnceCell::new();
     let resolver = Resolver {
         index: &index,
         src: source,
@@ -50,26 +86,69 @@ pub fn rust_relations(
         deadline,
         reader,
     };
+    occurrences
+        .into_iter()
+        .map(|(written, node)| {
+            let span = [
+                (written.span.start - line_start) as u32,
+                (written.span.end - line_start) as u32,
+            ];
+            let outcome = resolver.resolve(&written, node);
+            SyntaxRelation {
+                path: written.text,
+                span,
+                outcome,
+            }
+        })
+        .collect()
+}
 
-    let mut sorted: Vec<Range<usize>> = targets.to_vec();
-    sorted.sort_by_key(|target| target.start);
+fn valid_target(target: &Range<usize>, source: &str, line_start: usize, line_end: usize) -> bool {
+    target.start < target.end
+        && target.start >= line_start
+        && target.end <= line_end
+        && target.end <= source.len()
+        && source.is_char_boundary(target.start)
+        && source.is_char_boundary(target.end)
+        && source[target.clone()].chars().any(|ch| !ch.is_whitespace())
+}
 
-    let mut relations = Vec::new();
+/// Reports each valid range as stopped by the budget, without inspecting the AST.
+fn partial_for_targets(
+    source: &str,
+    targets: &[Range<usize>],
+    line_start: usize,
+    files_checked: u32,
+) -> Vec<SyntaxRelation> {
+    targets
+        .iter()
+        .take(MAX_RELATIONS)
+        .map(|target| SyntaxRelation {
+            path: compact_written_text(&source[target.clone()]),
+            span: [
+                (target.start - line_start) as u32,
+                (target.end - line_start) as u32,
+            ],
+            outcome: RelationOutcome::Partial { files_checked },
+        })
+        .collect()
+}
+
+/// Collects at most `MAX_RELATIONS` written paths in source order, bounded by their note range.
+fn collect_occurrences<'a>(
+    root: Node<'a>,
+    source: &str,
+    targets: &[Range<usize>],
+    line_start: usize,
+    line_end: usize,
+) -> Vec<(WrittenPath, Node<'a>)> {
+    let mut occurrences = Vec::new();
     let mut seen: Vec<(usize, usize)> = Vec::new();
-    for target in sorted {
-        if relations.len() >= MAX_RELATIONS {
-            break;
-        }
-        if target.start >= target.end {
-            continue;
-        }
-        let Some(node) = node_for_range(root, &target) else {
+    for target in targets {
+        let Some(node) = node_for_range(root, target) else {
             continue;
         };
         for written in paths_in_target(node, source) {
-            if relations.len() >= MAX_RELATIONS {
-                break;
-            }
             if written.span.start < target.start || written.span.end > target.end {
                 continue;
             }
@@ -80,22 +159,17 @@ pub fn rust_relations(
                 continue;
             }
             seen.push((written.span.start, written.span.end));
-            let span = [
-                (written.span.start - line_start) as u32,
-                (written.span.end - line_start) as u32,
-            ];
-            let outcome = resolver.resolve(&written, node);
-            relations.push(SyntaxRelation {
-                path: written.text,
-                span,
-                outcome,
-            });
+            occurrences.push((written, node));
         }
     }
-    relations
+    occurrences.sort_by_key(|(written, _)| written.span.start);
+    occurrences.truncate(MAX_RELATIONS);
+    occurrences
 }
 
 fn parse_rust(source: &str) -> Option<tree_sitter::Tree> {
+    #[cfg(test)]
+    RELATION_PARSES.with(|count| count.set(count.get() + 1));
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -103,11 +177,38 @@ fn parse_rust(source: &str) -> Option<tree_sitter::Tree> {
     parser.parse(source, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    static RELATION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_relation_parses() {
+    RELATION_PARSES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn relation_parse_count() -> usize {
+    RELATION_PARSES.with(|count| count.get())
+}
+
 /// One path as written, with the absolute byte span of its written occurrence.
 struct WrittenPath {
     text: String,
     span: Range<usize>,
     segments: Vec<String>,
+    /// A leading `::` roots the path outside the current module.
+    absolute: bool,
+    /// A shape such as `<T as Trait>::item` this stage refuses to interpret.
+    unsupported: bool,
+}
+
+/// The parsed shape of a written path.
+#[derive(Default)]
+struct PathShape {
+    segments: Vec<String>,
+    absolute: bool,
+    unsupported: bool,
 }
 
 /// Returns the exact node covering `range`, or `None` when the note span is not a node boundary.
@@ -127,120 +228,192 @@ fn node_for_range<'a>(root: Node<'a>, range: &Range<usize>) -> Option<Node<'a>> 
 /// expanded to the imported paths, bounded by the argument span.
 fn paths_in_target(node: Node<'_>, src: &str) -> Vec<WrittenPath> {
     if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
-        let segments = path_segments(node, src);
-        if segments.is_empty() {
+        let shape = path_shape(node, src);
+        if shape.segments.is_empty() && !shape.unsupported {
             return Vec::new();
         }
         return vec![WrittenPath {
-            text: segments.join("::"),
+            text: compact_written_text(node_text(node, src)),
             span: node.byte_range(),
-            segments,
+            segments: shape.segments,
+            absolute: shape.absolute,
+            unsupported: shape.unsupported,
         }];
     }
     let mut out = Vec::new();
-    expand_use(node, src, &[], &mut out);
+    expand_use(node, src, &[], false, false, &mut out);
     out
 }
 
-fn path_segments(node: Node<'_>, src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_segments(node, src, &mut out);
-    out
+fn path_shape(node: Node<'_>, src: &str) -> PathShape {
+    let mut shape = PathShape::default();
+    collect_segments(node, src, &mut shape);
+    shape
 }
 
-fn collect_segments(node: Node<'_>, src: &str, out: &mut Vec<String>) {
+fn collect_segments(node: Node<'_>, src: &str, shape: &mut PathShape) {
     match node.kind() {
         "scoped_identifier" | "scoped_type_identifier" => {
-            if let Some(path) = node.child_by_field_name("path") {
-                collect_segments(path, src, out);
+            match node.child_by_field_name("path") {
+                Some(path) => collect_segments(path, src, shape),
+                // A scoped node without a path is the `::name` root form.
+                None => shape.absolute = true,
             }
-            if let Some(name) = node.child_by_field_name("name") {
-                out.push(node_text(name, src).to_string());
-            }
-        }
-        "generic_type" => {
-            if let Some(ty) = node.child_by_field_name("type") {
-                collect_segments(ty, src, out);
+            match node.child_by_field_name("name") {
+                Some(name) => shape.segments.push(node_text(name, src).to_string()),
+                None => shape.unsupported = true,
             }
         }
+        // A turbofish is a parsed type plus arguments: keep the type, ignore the arguments.
+        "generic_type" | "generic_type_with_turbofish" => match node.child_by_field_name("type") {
+            Some(ty) => collect_segments(ty, src, shape),
+            None => shape.unsupported = true,
+        },
         "generic_function" => {
             if let Some(function) = node.child_by_field_name("function") {
-                collect_segments(function, src, out);
+                collect_segments(function, src, shape);
+            } else {
+                shape.unsupported = true;
             }
         }
         "identifier" | "type_identifier" | "field_identifier" | "crate" | "super" | "self"
-        | "metavariable" => out.push(node_text(node, src).to_string()),
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if !is_comment_kind(child.kind()) {
-                    collect_segments(child, src, out);
-                }
-            }
+        | "metavariable" | "primitive_type" => {
+            shape.segments.push(node_text(node, src).to_string());
         }
+        // Bracketed and qualified type paths (`<T as Trait>::x`) are not simple paths. Never
+        // flatten their children into segments that could look like a same-file match.
+        _ => shape.unsupported = true,
     }
 }
 
-fn expand_use(node: Node<'_>, src: &str, prefix: &[String], out: &mut Vec<WrittenPath>) {
+fn expand_use(
+    node: Node<'_>,
+    src: &str,
+    prefix: &[String],
+    absolute: bool,
+    unsupported: bool,
+    out: &mut Vec<WrittenPath>,
+) {
     match node.kind() {
         "use_as_clause" => {
             if let Some(path) = node.child_by_field_name("path") {
-                expand_use(path, src, prefix, out);
+                expand_use(path, src, prefix, absolute, unsupported, out);
             }
         }
         "scoped_use_list" => {
             let Some(path) = node.child_by_field_name("path") else {
                 return;
             };
-            let segments = path_segments(path, src);
-            if segments.is_empty() {
+            let shape = path_shape(path, src);
+            if shape.segments.is_empty() && !shape.unsupported {
                 return;
             }
             let mut next = prefix.to_vec();
-            next.extend(segments);
+            next.extend(shape.segments);
             if let Some(list) = node.child_by_field_name("list") {
-                expand_use_list(list, src, &next, out);
+                expand_use_list(
+                    list,
+                    src,
+                    &next,
+                    absolute || shape.absolute,
+                    unsupported || shape.unsupported,
+                    out,
+                );
             }
         }
-        "use_list" => expand_use_list(node, src, prefix, out),
+        "use_list" => expand_use_list(node, src, prefix, absolute, unsupported, out),
         "use_wildcard" => {}
         "self" if !prefix.is_empty() => out.push(WrittenPath {
-            text: prefix.join("::"),
+            text: display_path(prefix, absolute),
             span: node.byte_range(),
             segments: prefix.to_vec(),
+            absolute,
+            unsupported,
         }),
         "identifier" | "type_identifier" | "crate" | "super" | "self" => {
             let mut segments = prefix.to_vec();
             segments.push(node_text(node, src).to_string());
             out.push(WrittenPath {
-                text: segments.join("::"),
+                text: display_path(&segments, absolute),
                 span: node.byte_range(),
                 segments,
+                absolute,
+                unsupported,
             });
         }
         "scoped_identifier" | "scoped_type_identifier" => {
+            let shape = path_shape(node, src);
             let mut segments = prefix.to_vec();
-            segments.extend(path_segments(node, src));
-            if !segments.is_empty() {
+            segments.extend(shape.segments);
+            if !segments.is_empty() || shape.unsupported {
+                let text = if prefix.is_empty() {
+                    compact_written_text(node_text(node, src))
+                } else {
+                    display_path(&segments, absolute || shape.absolute)
+                };
                 out.push(WrittenPath {
-                    text: segments.join("::"),
+                    text,
                     span: node.byte_range(),
                     segments,
+                    absolute: absolute || shape.absolute,
+                    unsupported: unsupported || shape.unsupported,
                 });
             }
         }
-        _ => {}
+        _ => {
+            let leaf = compact_written_text(node_text(node, src));
+            if !leaf.is_empty() {
+                let mut segments = prefix.to_vec();
+                segments.push(leaf);
+                out.push(WrittenPath {
+                    text: display_path(&segments, absolute),
+                    span: node.byte_range(),
+                    segments,
+                    absolute,
+                    unsupported: true,
+                });
+            }
+        }
     }
 }
 
-fn expand_use_list(list: Node<'_>, src: &str, prefix: &[String], out: &mut Vec<WrittenPath>) {
+fn expand_use_list(
+    list: Node<'_>,
+    src: &str,
+    prefix: &[String],
+    absolute: bool,
+    unsupported: bool,
+    out: &mut Vec<WrittenPath>,
+) {
     let mut cursor = list.walk();
     for child in list.named_children(&mut cursor) {
         if is_comment_kind(child.kind()) {
             continue;
         }
-        expand_use(child, src, prefix, out);
+        expand_use(child, src, prefix, absolute, unsupported, out);
     }
+}
+
+fn display_path(segments: &[String], absolute: bool) -> String {
+    let joined = segments.join("::");
+    if absolute {
+        format!("::{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Collapses whitespace and removes it beside path punctuation, keeping keyword spaces.
+fn compact_written_text(text: &str) -> String {
+    const TIGHT: &[char] = &[
+        ':', '<', '>', ',', '{', '}', '(', ')', '[', ']', ';', '&', '*', '+', '\'', '=', '!',
+    ];
+    let mut compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for ch in TIGHT {
+        compact = compact.replace(&format!(" {ch}"), &ch.to_string());
+        compact = compact.replace(&format!("{ch} "), &ch.to_string());
+    }
+    compact.trim().to_string()
 }
 
 /// Resolves one written path, stopping at the first conclusive step.
@@ -248,49 +421,70 @@ struct Resolver<'a> {
     index: &'a Index,
     src: &'a str,
     file_rel: &'a str,
-    content_sha256: &'a str,
+    content_sha256: &'a OnceCell<String>,
     deadline: Instant,
     reader: &'a dyn SourceReader,
 }
 
 impl Resolver<'_> {
     fn resolve(&self, written: &WrittenPath, occurrence: Node<'_>) -> RelationOutcome {
-        let Some(first) = written.segments.first() else {
-            return self.miss();
-        };
-        // The standard crates are conclusive without reading another file.
-        if matches!(first.as_str(), "std" | "core" | "alloc") {
-            return RelationOutcome::External {
-                crate_name: first.clone(),
-            };
-        }
-        // An expired analysis still reports the path, but never claims certainty.
+        // An expired analysis reports the path, but never claims certainty, std paths included.
         if Instant::now() >= self.deadline {
             return RelationOutcome::Partial {
                 files_checked: self.files_checked(),
             };
         }
+        let Some(first) = written.segments.first() else {
+            return self.not_found();
+        };
+        // A shape this stage cannot interpret is never a same-file match.
+        if written.unsupported {
+            return self.not_found();
+        }
+        // An absolute path is rooted outside the current module. Only the standard crates are
+        // conclusive; everything else needs the cross-file crate step this stage does not have.
+        if written.absolute {
+            if matches!(first.as_str(), "std" | "core" | "alloc") {
+                return RelationOutcome::External {
+                    crate_name: first.clone(),
+                };
+            }
+            return self.not_found();
+        }
 
         let container = module_container(occurrence, self.src);
         if first == "Self" {
-            if let Some(outcome) = self.resolve_self(&written.segments, occurrence, &container) {
-                return outcome;
-            }
-        } else if !is_modal(first)
-            && let Some(outcome) = self.resolve_in_file(&written.segments, &container)
-        {
+            return self
+                .resolve_self(&written.segments, occurrence)
+                .unwrap_or_else(|| self.not_found());
+        }
+        if is_modal(first) {
+            return self.not_found();
+        }
+        // A local item, local import, or generic binding shadows outer and prelude names.
+        if self.is_shadowed(occurrence, first) {
+            return self.not_found();
+        }
+        if let Some(outcome) = self.resolve_in_file(&written.segments, &container) {
             return outcome;
         }
 
+        // A same-file declaration of std/core/alloc or a prelude name wins over the external
+        // fallback even when this stage cannot resolve the rest of the path.
+        if matches!(first.as_str(), "std" | "core" | "alloc") {
+            if self.declares_anywhere(first) {
+                return self.miss();
+            }
+            return RelationOutcome::External {
+                crate_name: first.clone(),
+            };
+        }
         // Unqualified prelude names are std types unless the file declares the name itself.
         // Task 3 inserts explicit imports ahead of this fallback.
-        if PRELUDE.contains(&first.as_str())
-            && !self
-                .index
-                .decls
-                .iter()
-                .any(|decl| decl.name.as_str() == first.as_str())
-        {
+        if PRELUDE.contains(&first.as_str()) {
+            if self.declares_anywhere(first) {
+                return self.miss();
+            }
             return RelationOutcome::External {
                 crate_name: "std".to_string(),
             };
@@ -302,12 +496,7 @@ impl Resolver<'_> {
         // A path that names a module item declared in the edited file.
         let last = segments.last()?;
         let prefix = segments[..segments.len() - 1].join("::");
-        let target_container = match (container.is_empty(), prefix.is_empty()) {
-            (true, true) => String::new(),
-            (true, false) => prefix,
-            (false, true) => container.to_string(),
-            (false, false) => format!("{container}::{prefix}"),
-        };
+        let target_container = join_container(container, &prefix);
         let mut matches: Vec<&Decl> = self
             .index
             .decls
@@ -331,43 +520,51 @@ impl Resolver<'_> {
             });
         }
 
-        // `Type::item` where the type is declared in this file.
-        if segments.len() != 2 {
+        // `Module::Type::item` where every prefix segment names a module container in the file.
+        if segments.len() < 2 {
             return None;
         }
+        let item_name = segments.last()?;
+        let type_name = &segments[segments.len() - 2];
+        let type_prefix = segments[..segments.len() - 2].join("::");
+        let type_container = join_container(container, &type_prefix);
         let mut types: Vec<&Decl> = self
             .index
             .decls
             .iter()
             .filter(|decl| {
-                decl.name.as_str() == segments[0].as_str()
-                    && decl.container == container
+                decl.name.as_str() == type_name.as_str()
+                    && decl.container == type_container
                     && is_type_like(decl.kind)
             })
             .collect();
         types.sort_by_key(|decl| decl.order);
         match types.len() {
             0 => None,
-            1 => Some(self.resolved_type(types[0], &segments[1])),
+            1 => Some(self.resolved_type(types[0], item_name)),
             _ => Some(RelationOutcome::Candidates {
                 items: self.candidate_items(&types),
             }),
         }
     }
 
-    fn resolve_self(
-        &self,
-        segments: &[String],
-        occurrence: Node<'_>,
-        container: &str,
-    ) -> Option<RelationOutcome> {
-        let type_name = impl_type_name(enclosing_impl(occurrence)?, self.src)?;
+    fn resolve_self(&self, segments: &[String], occurrence: Node<'_>) -> Option<RelationOutcome> {
+        let impl_node = enclosing_impl(occurrence)?;
+        // Only a concrete impl declared at module scope is attributable. Local, reference,
+        // pointer, and blanket impls are deliberately absent from the index.
+        if !matches!(scope_of(impl_node), Scope::Module) {
+            return None;
+        }
+        let &impl_idx = self.index.impl_by_start.get(&impl_node.start_byte())?;
+        let implementation = &self.index.impls[impl_idx];
         let mut types: Vec<&Decl> = self
             .index
             .decls
             .iter()
             .filter(|decl| {
-                decl.name == type_name && decl.container == container && is_type_like(decl.kind)
+                decl.name.as_str() == implementation.type_name.as_str()
+                    && decl.container == implementation.container
+                    && is_type_like(decl.kind)
             })
             .collect();
         types.sort_by_key(|decl| decl.order);
@@ -414,32 +611,43 @@ impl Resolver<'_> {
     }
 
     fn associated(&self, target: &Decl, name: &str) -> Vec<RelatedItem> {
-        let mut out = Vec::new();
+        let mut matched: Vec<(usize, RelatedItem)> = Vec::new();
         match target.kind {
             ItemKind::Enum | ItemKind::Trait => {
                 for member in &target.members {
                     if member.name == name {
-                        out.push(self.assoc_item(member, None));
+                        matched.push((member.order, self.assoc_item(member, None)));
                     }
+                }
+                if target.kind == ItemKind::Enum {
+                    self.push_impl_items(target, name, &mut matched);
                 }
             }
             ItemKind::Struct | ItemKind::Union => {
-                for implementation in &self.index.impls {
-                    if implementation.type_name == target.name
-                        && implementation.container == target.container
-                    {
-                        for item in &implementation.items {
-                            if item.name == name {
-                                out.push(self.assoc_item(item, Some(&implementation.owner)));
-                            }
-                        }
-                    }
-                }
+                self.push_impl_items(target, name, &mut matched);
             }
             _ => {}
         }
-        out.truncate(MAX_CANDIDATES);
-        out
+        matched.sort_by_key(|(order, _)| *order);
+        matched.truncate(MAX_CANDIDATES);
+        matched.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn push_impl_items(&self, target: &Decl, name: &str, out: &mut Vec<(usize, RelatedItem)>) {
+        for implementation in &self.index.impls {
+            if implementation.type_name == target.name
+                && implementation.container == target.container
+            {
+                for item in &implementation.items {
+                    if item.name == name {
+                        out.push((
+                            item.order,
+                            self.assoc_item(item, Some(&implementation.owner)),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn decl_item(&self, decl: &Decl) -> RelatedItem {
@@ -451,7 +659,7 @@ impl Resolver<'_> {
             line: decl.line,
             doc: decl.doc.clone(),
             working_tree: false,
-            content_sha256: Some(self.content_sha256.to_string()),
+            content_sha256: Some(self.content_sha256().to_string()),
         }
     }
 
@@ -464,7 +672,7 @@ impl Resolver<'_> {
             line: item.line,
             doc: item.doc.clone(),
             working_tree: false,
-            content_sha256: Some(self.content_sha256.to_string()),
+            content_sha256: Some(self.content_sha256().to_string()),
         }
     }
 
@@ -474,6 +682,59 @@ impl Resolver<'_> {
             .take(MAX_CANDIDATES)
             .map(|decl| self.decl_item(decl))
             .collect()
+    }
+
+    fn content_sha256(&self) -> &str {
+        self.content_sha256
+            .get_or_init(|| rocky_proto::syntax::sha256_hex(self.src.as_bytes()))
+    }
+
+    fn declares_anywhere(&self, name: &str) -> bool {
+        self.index
+            .decls
+            .iter()
+            .any(|decl| decl.name.as_str() == name)
+    }
+
+    /// True when a local item, local import, or generic binding shadows `name` at this path.
+    fn is_shadowed(&self, occurrence: Node<'_>, name: &str) -> bool {
+        let own_use = containing_use(occurrence);
+        let mut current = occurrence.parent();
+        while let Some(parent) = current {
+            match parent.kind() {
+                "block" => {
+                    if declaration_list_binds(parent, name, self.src, own_use) {
+                        return true;
+                    }
+                }
+                "declaration_list" => {
+                    // A module declared inside a function is not indexed; its own items and
+                    // imports still shadow module-level and prelude names.
+                    if let Some(owner) = parent.parent()
+                        && owner.kind() == "mod_item"
+                        && !matches!(scope_of(owner), Scope::Module)
+                        && declaration_list_binds(parent, name, self.src, own_use)
+                    {
+                        return true;
+                    }
+                }
+                "function_item"
+                | "function_signature_item"
+                | "impl_item"
+                | "trait_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "type_item" => {
+                    if type_parameters_include(parent, name, self.src) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            current = parent.parent();
+        }
+        false
     }
 
     fn files_checked(&self) -> u32 {
@@ -489,6 +750,20 @@ impl Resolver<'_> {
             RelationOutcome::NotFound { files_checked }
         }
     }
+
+    fn not_found(&self) -> RelationOutcome {
+        RelationOutcome::NotFound {
+            files_checked: self.files_checked(),
+        }
+    }
+}
+
+fn join_container(container: &str, prefix: &str) -> String {
+    match (container.is_empty(), prefix.is_empty()) {
+        (true, _) => prefix.to_string(),
+        (false, true) => container.to_string(),
+        (false, false) => format!("{container}::{prefix}"),
+    }
 }
 
 fn is_modal(first: &str) -> bool {
@@ -500,6 +775,140 @@ fn is_type_like(kind: ItemKind) -> bool {
         kind,
         ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait | ItemKind::TypeAlias
     )
+}
+
+fn binds_type_name(kind: ItemKind) -> bool {
+    is_type_like(kind) || kind == ItemKind::Module
+}
+
+/// True when a block or declaration list directly declares or imports `name`.
+/// The use declaration containing the path is the path's own import, not a shadow.
+fn declaration_list_binds(
+    list: Node<'_>,
+    name: &str,
+    src: &str,
+    ignore_use: Option<usize>,
+) -> bool {
+    let mut cursor = list.walk();
+    for child in list.named_children(&mut cursor) {
+        if child.kind() == "use_declaration" {
+            if ignore_use == Some(child.start_byte()) {
+                continue;
+            }
+            let bound = bound_use_names(child, src);
+            if bound.glob || bound.names.iter().any(|bound| bound == name) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(kind) = item_kind(child.kind())
+            && binds_type_name(kind)
+            && child
+                .child_by_field_name("name")
+                .is_some_and(|node| node_text(node, src) == name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn containing_use(node: Node<'_>) -> Option<usize> {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "use_declaration" => return Some(parent.start_byte()),
+            "block" | "declaration_list" | "source_file" => return None,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    None
+}
+
+#[derive(Default)]
+struct BoundNames {
+    names: Vec<String>,
+    glob: bool,
+}
+
+fn bound_use_names(use_node: Node<'_>, src: &str) -> BoundNames {
+    let mut out = BoundNames::default();
+    if let Some(argument) = use_node.child_by_field_name("argument") {
+        collect_bound_names(argument, src, &[], &mut out);
+    }
+    out
+}
+
+fn collect_bound_names(node: Node<'_>, src: &str, prefix: &[String], out: &mut BoundNames) {
+    match node.kind() {
+        "use_as_clause" => {
+            if let Some(alias) = node.child_by_field_name("alias") {
+                out.names.push(node_text(alias, src).to_string());
+            }
+        }
+        "use_wildcard" => out.glob = true,
+        "scoped_use_list" => {
+            let mut next = prefix.to_vec();
+            if let Some(path) = node.child_by_field_name("path") {
+                next.extend(path_shape(path, src).segments);
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                let mut cursor = list.walk();
+                for child in list.named_children(&mut cursor) {
+                    if !is_comment_kind(child.kind()) {
+                        collect_bound_names(child, src, &next, out);
+                    }
+                }
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !is_comment_kind(child.kind()) {
+                    collect_bound_names(child, src, prefix, out);
+                }
+            }
+        }
+        "self" => {
+            if let Some(last) = prefix.last() {
+                out.names.push(last.clone());
+            }
+        }
+        "identifier" | "type_identifier" | "crate" | "super" => {
+            out.names.push(node_text(node, src).to_string());
+        }
+        "scoped_identifier" | "scoped_type_identifier" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                out.names.push(node_text(name, src).to_string());
+            }
+        }
+        _ => {
+            if let Some(name) = node.child_by_field_name("name") {
+                out.names.push(node_text(name, src).to_string());
+            }
+        }
+    }
+}
+
+/// True when one of an item's declared type parameters binds `name`.
+fn type_parameters_include(node: Node<'_>, name: &str, src: &str) -> bool {
+    let Some(params) = node.child_by_field_name("type_parameters") else {
+        return false;
+    };
+    let mut cursor = params.walk();
+    for child in params.named_children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "type_parameter" | "constrained_type_parameter" | "optional_type_parameter"
+        ) && child
+            .child_by_field_name("name")
+            .is_some_and(|node| node_text(node, src) == name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 struct Decl {
@@ -517,6 +926,7 @@ struct Assoc {
     name: String,
     kind: ItemKind,
     line: u32,
+    order: usize,
     doc: Option<String>,
 }
 
@@ -548,6 +958,7 @@ fn build_index(root: Node<'_>, src: &str) -> Index {
             "impl_item" => {
                 if matches!(scope_of(node), Scope::Module)
                     && let Some(type_name) = impl_type_name(node, src)
+                    && !type_parameters_include(node, &type_name, src)
                 {
                     let implementation = Impl {
                         type_name,
@@ -575,12 +986,13 @@ fn build_index(root: Node<'_>, src: &str) -> Index {
             "enum_variant" => {
                 if let Scope::Enum(start) = scope_of(node)
                     && let Some(&decl_idx) = index.enum_by_start.get(&start)
-                    && let Some((name, line, _, doc)) = decl_parts(node, src)
+                    && let Some((name, line, order, doc)) = decl_parts(node, src)
                 {
                     index.decls[decl_idx].members.push(Assoc {
                         name,
                         kind: ItemKind::Variant,
                         line,
+                        order,
                         doc,
                     });
                 }
@@ -636,6 +1048,7 @@ fn index_decl(index: &mut Index, node: Node<'_>, kind: &str, src: &str) {
                     name,
                     kind: item_kind,
                     line,
+                    order,
                     doc,
                 });
             }
@@ -646,6 +1059,7 @@ fn index_decl(index: &mut Index, node: Node<'_>, kind: &str, src: &str) {
                     name,
                     kind: item_kind,
                     line,
+                    order,
                     doc,
                 });
             }
@@ -722,22 +1136,45 @@ fn module_container(node: Node<'_>, src: &str) -> String {
 }
 
 fn enclosing_impl(node: Node<'_>) -> Option<Node<'_>> {
+    let mut functions = 0usize;
     let mut current = node.parent();
     while let Some(parent) = current {
-        if parent.kind() == "impl_item" {
-            return Some(parent);
+        match parent.kind() {
+            "impl_item" => return (functions <= 1).then_some(parent),
+            "trait_item" | "mod_item" => return None,
+            "function_item" | "function_signature_item" => {
+                functions += 1;
+                if functions > 1 {
+                    return None;
+                }
+            }
+            "struct_item" | "enum_item" | "union_item" | "type_item" | "const_item"
+            | "static_item" | "macro_definition" | "foreign_mod_item" => {
+                // Associated consts, statics, and types live directly in an impl and still see
+                // `Self`; the same items nested in a method body do not.
+                if !is_associated_item(parent) {
+                    return None;
+                }
+            }
+            _ => {}
         }
         current = parent.parent();
     }
     None
 }
 
+fn is_associated_item(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "declaration_list"
+            && parent
+                .parent()
+                .is_some_and(|owner| owner.kind() == "impl_item")
+    })
+}
+
 fn impl_type_name(node: Node<'_>, src: &str) -> Option<String> {
     let mut ty = node.child_by_field_name("type")?;
-    while matches!(
-        ty.kind(),
-        "generic_type" | "reference_type" | "pointer_type"
-    ) {
+    while ty.kind() == "generic_type" {
         ty = ty.child_by_field_name("type")?;
     }
     (ty.kind() == "type_identifier").then(|| node_text(ty, src).to_string())
@@ -831,7 +1268,7 @@ mod tests {
 
     use rocky_proto::syntax::{ItemKind, RelatedItem, RelationOutcome, SyntaxRelation};
 
-    use super::rust_relations;
+    use super::{relation_parse_count, reset_relation_parses, rust_relations};
     use crate::relation::SourceReader;
 
     struct MapReader {
@@ -845,6 +1282,14 @@ mod tests {
             Self {
                 files: HashMap::new(),
                 reads: 0,
+                exhausted: false,
+            }
+        }
+
+        fn with_reads(reads: u32) -> Self {
+            Self {
+                files: HashMap::new(),
+                reads,
                 exhausted: false,
             }
         }
@@ -1097,9 +1542,10 @@ mod tests {
             deadline,
         );
         assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "Palette::dark");
         assert_eq!(
             rels[0].outcome,
-            RelationOutcome::Partial { files_checked: 1 }
+            RelationOutcome::Partial { files_checked: 0 }
         );
     }
 
@@ -1270,5 +1716,718 @@ mod tests {
             soon(),
         );
         assert!(rels.is_empty(), "{rels:?}");
+    }
+
+    #[test]
+    fn enum_associated_fn_and_const_resolve() {
+        const SOURCE: &str = "enum Status {\n    Done,\n}\nimpl Status {\n    const CODE: u8 = 1;\n    fn parse() -> Self {\n        Self::Done\n    }\n}\nfn main() {\n    let _ = (Status::parse(), Status::CODE);\n}\n";
+        let line_start = offset(SOURCE, "let _ = (Status::parse");
+        let rels = rust_relations(
+            "src/status.rs",
+            SOURCE,
+            &[
+                target(SOURCE, "Status::parse"),
+                target(SOURCE, "Status::CODE"),
+            ],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 2);
+        let (target, item_name, item, possible) = resolved(&rels[0]);
+        assert_eq!(target.name, "Status");
+        assert_eq!(target.kind, ItemKind::Enum);
+        assert_eq!(item_name, Some("parse"));
+        let parse = item.expect("enum associated function");
+        assert_eq!(parse.kind, ItemKind::Function);
+        assert_eq!(parse.owner.as_deref(), Some("impl Status"));
+        assert_eq!(parse.line, 6);
+        assert!(!possible);
+
+        let (_, item_name, item, _) = resolved(&rels[1]);
+        assert_eq!(item_name, Some("CODE"));
+        let code = item.expect("enum associated const");
+        assert_eq!(code.kind, ItemKind::Const);
+        assert_eq!(code.owner.as_deref(), Some("impl Status"));
+        assert_eq!(code.line, 5);
+    }
+
+    #[test]
+    fn self_in_enum_impl_resolves_variant_and_fn() {
+        const SOURCE: &str = "enum Status {\n    Done,\n}\nimpl Status {\n    fn done() -> Self {\n        Status::Done\n    }\n    fn parse() -> Self {\n        let _ = (Self::Done, Self::done());\n        Self\n    }\n}\n";
+        let line_start = offset(SOURCE, "let _ = (Self::Done, Self::done());");
+        let rels = rust_relations(
+            "src/status.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::Done"), target(SOURCE, "Self::done")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 2);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Status");
+        assert_eq!(target.kind, ItemKind::Enum);
+        assert_eq!(item_name, Some("Done"));
+        assert_eq!(item.expect("variant").kind, ItemKind::Variant);
+
+        let (target, item_name, item, _) = resolved(&rels[1]);
+        assert_eq!(target.name, "Status");
+        assert_eq!(item_name, Some("done"));
+        let done = item.expect("enum associated function");
+        assert_eq!(done.kind, ItemKind::Function);
+        assert_eq!(done.owner.as_deref(), Some("impl Status"));
+    }
+
+    #[test]
+    fn turbofish_uses_parsed_type_and_keeps_written_path() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() -> Self {\n        Self\n    }\n}\nfn main() {\n    let _ = Palette::<u8>::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::<u8>::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::<u8>::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "Palette::<u8>::dark");
+        let (target, item_name, item, possible) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(target.kind, ItemKind::Struct);
+        assert_eq!(item_name, Some("dark"));
+        let dark = item.expect("turbofish associated function");
+        assert_eq!(dark.kind, ItemKind::Function);
+        assert_eq!(dark.owner.as_deref(), Some("impl Palette"));
+        assert!(!possible);
+    }
+
+    #[test]
+    fn qualified_type_path_is_not_same_file() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn fmt(&self) {}\n}\nfn main() {\n    let _ = <Palette as Display>::fmt;\n}\n";
+        let line_start = offset(SOURCE, "let _ = <Palette as Display>::fmt;");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "<Palette as Display>::fmt")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "<Palette as Display>::fmt");
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn absolute_path_is_not_same_file() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = ::Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = ::Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "::Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "::Palette::dark");
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn absolute_std_path_is_external() {
+        const SOURCE: &str = "fn main() {\n    let _ = ::std::mem::take(&mut v);\n}\n";
+        let line_start = offset(SOURCE, "let _ = ::std::mem::take");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "::std::mem::take")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "::std::mem::take");
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::External {
+                crate_name: "std".into()
+            }
+        );
+    }
+
+    #[test]
+    fn reference_impl_items_are_not_attributed_to_bare_type() {
+        const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn go(&self);\n}\nimpl Marker for &MyList {\n    fn go(&self) {}\n}\nfn main() {\n    let _ = MyList::go();\n}\n";
+        let line_start = offset(SOURCE, "let _ = MyList::go();");
+        let rels = rust_relations(
+            "src/list.rs",
+            SOURCE,
+            &[target(SOURCE, "MyList::go")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, possible) = resolved(&rels[0]);
+        assert_eq!(target.name, "MyList");
+        assert_eq!(target.kind, ItemKind::Struct);
+        assert_eq!(item_name, Some("go"));
+        assert_eq!(item, None);
+        assert!(!possible);
+    }
+
+    #[test]
+    fn value_impl_wins_over_reference_impl() {
+        const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn go(&self);\n}\nimpl Marker for MyList {\n    fn go(&self) {}\n}\nimpl Marker for &MyList {\n    fn go(&self) {}\n}\nfn main() {\n    let _ = MyList::go();\n}\n";
+        let line_start = offset(SOURCE, "let _ = MyList::go();");
+        let rels = rust_relations(
+            "src/list.rs",
+            SOURCE,
+            &[target(SOURCE, "MyList::go")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (_, item_name, item, possible) = resolved(&rels[0]);
+        assert_eq!(item_name, Some("go"));
+        let go = item.expect("value impl item");
+        assert_eq!(go.owner.as_deref(), Some("impl Marker for MyList"));
+        assert!(!possible);
+    }
+
+    #[test]
+    fn pointer_impl_items_are_not_attributed_to_bare_type() {
+        const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn p(&self);\n}\nimpl Marker for *const MyList {\n    fn p(&self) {}\n}\nfn main() {\n    let _ = MyList::p();\n}\n";
+        let line_start = offset(SOURCE, "let _ = MyList::p();");
+        let rels = rust_relations(
+            "src/list.rs",
+            SOURCE,
+            &[target(SOURCE, "MyList::p")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (_, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(item_name, Some("p"));
+        assert_eq!(item, None);
+    }
+
+    #[test]
+    fn blanket_impl_type_parameter_is_not_attributed() {
+        const SOURCE: &str = "struct State;\ntrait Marker {\n    fn go(&self);\n}\nimpl<State> Marker for State {\n    fn go(&self) {}\n}\nfn main() {\n    let _ = State::go();\n}\n";
+        let line_start = offset(SOURCE, "let _ = State::go();");
+        let rels = rust_relations(
+            "src/state.rs",
+            SOURCE,
+            &[target(SOURCE, "State::go")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "State");
+        assert_eq!(item_name, Some("go"));
+        assert_eq!(item, None);
+    }
+
+    #[test]
+    fn self_in_reference_impl_is_not_bare_type() {
+        const SOURCE: &str = "struct MyList;\ntrait Marker {\n    fn go(&self);\n}\nimpl Marker for &MyList {\n    fn go(&self) {\n        Self::go(&self);\n    }\n}\n";
+        let line_start = offset(SOURCE, "Self::go(&self);");
+        let rels = rust_relations(
+            "src/list.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::go")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn self_in_blanket_impl_is_not_type_parameter() {
+        const SOURCE: &str = "struct State;\ntrait Marker {\n    fn go(&self);\n}\nimpl<State> Marker for State {\n    fn go(&self) {\n        Self::go(&self);\n    }\n}\n";
+        let line_start = offset(SOURCE, "Self::go(&self);");
+        let rels = rust_relations(
+            "src/state.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::go")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn empty_targets_do_no_ast_work() {
+        reset_relation_parses();
+        const SOURCE: &str = "struct Palette;\nfn main() {\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert!(rels.is_empty());
+        assert_eq!(relation_parse_count(), 0);
+    }
+
+    #[test]
+    fn expired_deadline_does_no_ast_work_and_reports_partial() {
+        reset_relation_parses();
+        const SOURCE: &str = "fn main() {\n    let _ = std::mem::take(&mut v);\n}\n";
+        let line_start = offset(SOURCE, "let _ = std::mem::take");
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "std::mem::take")],
+            line_start,
+            &mut MapReader::empty(),
+            deadline,
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "std::mem::take");
+        assert_eq!(rels[0].span, [8, 22]);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::Partial { files_checked: 0 }
+        );
+        assert_eq!(relation_parse_count(), 0);
+    }
+
+    #[test]
+    fn expired_partial_keeps_three_source_ordered_targets() {
+        const SOURCE: &str = "fn main() {\n    A::a(); B::b(); C::c(); D::d();\n}\n";
+        let line_start = offset(SOURCE, "A::a(); B::b(); C::c(); D::d();");
+        let targets = vec![
+            target(SOURCE, "D::d"),
+            target(SOURCE, "B::b"),
+            target(SOURCE, "A::a"),
+            target(SOURCE, "C::c"),
+        ];
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &targets,
+            line_start,
+            &mut MapReader::empty(),
+            deadline,
+        );
+        let paths: Vec<&str> = rels.iter().map(|rel| rel.path.as_str()).collect();
+        assert_eq!(paths, ["A::a", "B::b", "C::c"]);
+        assert!(
+            rels.windows(2)
+                .all(|pair| pair[0].span[0] < pair[1].span[0])
+        );
+        assert!(
+            rels.iter()
+                .all(|rel| rel.outcome == RelationOutcome::Partial { files_checked: 0 })
+        );
+    }
+
+    #[test]
+    fn partial_reports_reader_files_checked() {
+        reset_relation_parses();
+        const SOURCE: &str = "fn main() {\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::with_reads(2),
+            deadline,
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::Partial { files_checked: 2 }
+        );
+        assert_eq!(relation_parse_count(), 0);
+    }
+
+    #[test]
+    fn out_of_line_target_is_not_a_valid_partial_range() {
+        reset_relation_parses();
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "fn main() {");
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            deadline,
+        );
+        assert!(rels.is_empty());
+        assert_eq!(relation_parse_count(), 0);
+    }
+
+    #[test]
+    fn function_local_type_shadows_outer() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    struct Palette;\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn function_local_use_shadows_outer() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    use other::Palette;\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn block_local_type_shadows_outer() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    {\n        struct Palette;\n        let _ = Palette::dark();\n    }\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn sibling_block_local_type_does_not_shadow() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    {\n        struct Palette;\n    }\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, _, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(item.expect("outer impl item").kind, ItemKind::Function);
+    }
+
+    #[test]
+    fn function_generic_shadows_outer_type() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn use_it<Palette>() {\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn function_generic_shadows_prelude() {
+        const SOURCE: &str = "fn use_it<Result>() {\n    let _ = Result::ok();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Result::ok();");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "Result::ok")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert!(!matches!(rels[0].outcome, RelationOutcome::External { .. }));
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn local_type_shadows_prelude() {
+        const SOURCE: &str = "fn main() {\n    struct Result;\n    let _ = Result::ok();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Result::ok();");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "Result::ok")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn unrelated_local_use_does_not_shadow() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    use other::Other;\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, _, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(item.expect("outer impl item").kind, ItemKind::Function);
+    }
+
+    #[test]
+    fn self_in_nested_fn_is_not_outer_impl() {
+        const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() {}\n    fn outer() {\n        fn inner() {\n            Self::new();\n        }\n    }\n}\n";
+        let line_start = offset(SOURCE, "Self::new();");
+        let rels = rust_relations(
+            "src/card.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::new")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn self_in_closure_still_resolves() {
+        const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() {}\n    fn outer() {\n        let f = || {\n            Self::new();\n        };\n    }\n}\n";
+        let line_start = offset(SOURCE, "Self::new();");
+        let rels = rust_relations(
+            "src/card.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::new")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Card");
+        assert_eq!(item_name, Some("new"));
+        assert_eq!(item.expect("impl item").kind, ItemKind::Function);
+    }
+
+    #[test]
+    fn self_in_trait_default_is_not_resolved() {
+        const SOURCE: &str = "struct Card;\nimpl Card {\n    fn new() {}\n}\ntrait Maker {\n    fn make() -> Self {\n        Self::new()\n    }\n}\n";
+        let line_start = offset(SOURCE, "Self::new()");
+        let rels = rust_relations(
+            "src/card.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::new")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn self_in_local_impl_is_not_outer_type() {
+        const SOURCE: &str = "struct Card;\nfn main() {\n    struct Card;\n    impl Card {\n        fn new() {}\n        fn use_it() {\n            Self::new();\n        }\n    }\n}\n";
+        let line_start = offset(SOURCE, "Self::new();");
+        let rels = rust_relations(
+            "src/card.rs",
+            SOURCE,
+            &[target(SOURCE, "Self::new")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn nested_module_type_associated_fn_resolves() {
+        const SOURCE: &str = "mod theme {\n    pub struct Palette;\n    impl Palette {\n        pub fn dark() {}\n    }\n}\nfn main() {\n    theme::Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "theme::Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "theme::Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, possible) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(target.kind, ItemKind::Struct);
+        assert_eq!(target.line, 2);
+        assert_eq!(item_name, Some("dark"));
+        let dark = item.expect("nested associated function");
+        assert_eq!(dark.owner.as_deref(), Some("impl Palette"));
+        assert!(!possible);
+    }
+
+    #[test]
+    fn same_file_core_module_wins_over_external() {
+        const SOURCE: &str = "mod core {\n    pub struct Engine;\n    impl Engine {\n        pub fn new() -> Self {\n            Self\n        }\n    }\n}\nfn main() {\n    let _ = core::Engine::new();\n}\n";
+        let line_start = offset(SOURCE, "let _ = core::Engine::new();");
+        let rels = rust_relations(
+            "src/engine.rs",
+            SOURCE,
+            &[target(SOURCE, "core::Engine::new")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, possible) = resolved(&rels[0]);
+        assert_eq!(target.name, "Engine");
+        assert_eq!(target.kind, ItemKind::Struct);
+        assert_eq!(target.line, 2);
+        assert_eq!(item_name, Some("new"));
+        let new = item.expect("local core associated function");
+        assert_eq!(new.owner.as_deref(), Some("impl Engine"));
+        assert!(!possible);
+    }
+
+    #[test]
+    fn same_file_std_module_without_match_is_not_external() {
+        const SOURCE: &str =
+            "mod std {\n    pub struct Engine;\n}\nfn main() {\n    std::mem::take(&mut v);\n}\n";
+        let line_start = offset(SOURCE, "std::mem::take");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "std::mem::take")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert!(!matches!(rels[0].outcome, RelationOutcome::External { .. }));
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn same_file_alloc_module_wins_over_external() {
+        const SOURCE: &str =
+            "mod alloc {\n    pub fn helper() {}\n}\nfn main() {\n    alloc::helper();\n}\n";
+        let line_start = offset(SOURCE, "alloc::helper();");
+        let rels = rust_relations(
+            "src/lib.rs",
+            SOURCE,
+            &[target(SOURCE, "alloc::helper")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "helper");
+        assert_eq!(target.kind, ItemKind::Function);
+        assert_eq!(target.line, 2);
+        assert_eq!(item_name, None);
+        assert_eq!(item, None);
+    }
+
+    #[test]
+    fn block_use_resolves_its_own_target() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    use Palette;\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "use Palette;");
+        let start = line_start + "use ".len();
+        let note = start..start + "Palette".len();
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            std::slice::from_ref(&note),
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(target.kind, ItemKind::Struct);
+        assert_eq!(item_name, None);
+        assert_eq!(item, None);
     }
 }
