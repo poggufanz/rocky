@@ -4,23 +4,26 @@
 //! finished captures ([`SyntaxNotes::on_capture`]). One background thread reads the Listening
 //! store for the edited root, diffs each captured version against the content it replaced, and
 //! returns the first added line that carries a concept from an installed syntax pack, through
-//! [`SyntaxNotes::service`]. The worker reads only the store's `events.jsonl` and `objects/`: no
+//! [`SyntaxNotes::service`]. A Rust line with a path concept also gets its paths resolved inside
+//! a separate budget, so the note carries what they point at. The worker reads only the store's
+//! `events.jsonl` and `objects/` plus the working-tree files a declared Rust module names: no
 //! transcripts, no model calls, no network, no file writes.
 //!
 //! A job is bounded twice. The daemon may queue at most [`QUEUE_CAP`] jobs before the newest
 //! ones are dropped and counted, and one job may spend at most [`JOB_BUDGET_MS`] reading before
-//! it is abandoned with a log line and no note. Every other buffer has a cap too: awaited
-//! edits, per-root read caches, root readers, dedupe memory, the in-memory log, pending notes,
-//! and noted acks.
+//! it is abandoned with a log line and no note. A line's relations get their own
+//! [`RELATION_BUDGET_MS`], which only stops the relation phase and never abandons the note.
+//! Every other buffer has a cap too: awaited edits, per-root read caches, root readers, dedupe
+//! memory, the in-memory log, pending notes, and noted acks.
 //!
 //! Nothing is sent for a language whose pack is not installed, for a file whose before-content
 //! is unknown, or while the live setting is off. Every broadcast goes through
 //! [`SyntaxNotes::service`], which re-checks the current consent set, pack coverage, and setting
 //! before it stamps or drains anything.
 //!
-//! The per-concept daily cap lives here: a concept a Desk rendered is not sent again for the
-//! rest of that UTC day. Desk acks are the only evidence, so a note that is not shown costs
-//! nothing.
+//! The daily cap lives here: a concept a Desk rendered is not sent again for the rest of that
+//! UTC day, and a Rust path concept is capped per written path, so one rendered path never hides
+//! a different one. Desk acks are the only evidence, so a note that is not shown costs nothing.
 //!
 //! Replay safety does not depend on ordering. A note is emitted for a version in its job's
 //! window (`pre_ms..=at_ms`) only when that `(root, file, timestamp)` has never been served
@@ -36,24 +39,30 @@
 //! ([`SyntaxNotes::service`]), so an ack's `edit_to_emit_ms` includes the capture-to-drain gap.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rocky_facts::lang_for_path;
+use rocky_facts::relation::rust_relations;
+use rocky_facts::{Lang, is_path_concept, lang_for_path};
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
-use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
-use rocky_proto::syntax::{NoteEvent, SyntaxNote};
+use rocky_proto::pipe::{AgentKey, ClientMsg, DiffSyntaxNote, ServerMsg};
+use rocky_proto::syntax::{NoteEvent, SyntaxNote, SyntaxRelation};
 
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::attribute::{matching_capture, normalize_rel_key};
-use crate::cards::detail::syntax::first_live_line;
+use crate::cards::detail::syntax::{LiveLine, first_live_line};
 use crate::cards::store::{Before, ObjectRead, StoreReader, Version, read_object};
 use crate::syntax_pack::PackCoverage;
+
+mod repo_reader;
+
+use repo_reader::RepoReader;
 
 /// One UTC day in Unix milliseconds.
 const DAY_MS: u64 = 86_400_000;
@@ -63,6 +72,9 @@ pub const QUEUE_CAP: usize = 32;
 
 /// Wall time one job may spend reading the store and its objects.
 pub const JOB_BUDGET_MS: u64 = 150;
+
+/// Wall time one note may spend resolving the paths on its line.
+pub const RELATION_BUDGET_MS: u64 = 100;
 
 /// Thread name shared with the daemon panic hook so one job's panic cannot abort `rockyd`.
 pub const WORKER_THREAD_NAME: &str = "rockyd-syntax-notes";
@@ -95,6 +107,30 @@ const SERVED_TTL_MS: u64 = 2 * WINDOW_CAP_MS;
 
 /// Longest value copied into a log field, so one event stays one bounded line.
 const MAX_LOG_FIELD_CHARS: usize = 200;
+
+/// One concept the daily cap tracks: its wire id and, for a path concept, the written path.
+type DayKey = (u8, Option<String>);
+
+/// The daily-cap key for one concept occurrence. A path concept is capped per written path, so
+/// one rendered path never hides a different one; every other concept is capped per id.
+fn day_key(concept: u8, text: &str) -> DayKey {
+    if is_path_concept(concept) {
+        let path: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        (concept, Some(path))
+    } else {
+        (concept, None)
+    }
+}
+
+/// The text a note's span covers on `line`, or `""` when the span is not on it.
+fn occurrence_text(line: &str, span: [u32; 2]) -> &str {
+    line.get(span[0] as usize..span[1] as usize).unwrap_or("")
+}
+
+/// The daily-cap key for one note emitted on `line`.
+fn note_day_key(note: &DiffSyntaxNote, line: &str) -> DayKey {
+    day_key(note.concept, occurrence_text(line, note.span))
+}
 
 /// Test-only marker: an edit target that makes one job panic inside the worker. Its source
 /// extension keeps it covered, so the job reaches the panic probe with no test branch.
@@ -140,8 +176,8 @@ struct Job {
     live_epoch: u64,
     /// Installed pack coverage when the daemon dispatched the job.
     covered: PackCoverage,
-    /// Concepts a Desk already rendered today when the daemon dispatched the job.
-    shown_today: BTreeSet<u8>,
+    /// Concept keys a Desk already rendered today when the daemon dispatched the job.
+    shown_today: BTreeSet<DayKey>,
 }
 
 /// What the worker thread sends back to the daemon loop.
@@ -340,8 +376,8 @@ struct QueuedNote {
 struct Remembered {
     note_id: String,
     times: NoteTimes,
-    /// Concepts on the emitted note, charged to the day a Rendered ack arrives.
-    concepts: Vec<u8>,
+    /// Concept keys on the emitted note, charged to the day a Rendered ack arrives.
+    concepts: Vec<DayKey>,
 }
 
 /// Daemon-owned handle on the syntax-note worker.
@@ -352,9 +388,9 @@ pub struct SyntaxNotes {
     pending: VecDeque<QueuedNote>,
     log: VecDeque<String>,
     remembered: VecDeque<Remembered>,
-    /// Concept wire id -> UTC day it was last rendered, so it is sent once per day.
+    /// Concept key -> UTC day it was last rendered, so that occurrence is sent once per day.
     // ponytail: UTC day, in-memory; exposure log persists this later
-    days: HashMap<u8, u64>,
+    days: HashMap<DayKey, u64>,
     /// Monotonic invalidation of the live setting. Every disable advances it, and a result
     /// dispatched under an older epoch is never surfaced after re-enable, whatever the clock
     /// says.
@@ -367,26 +403,45 @@ pub struct SyntaxNotes {
 impl SyntaxNotes {
     /// Spawns the one worker thread for `rocky_home`.
     pub fn new(rocky_home: PathBuf) -> Self {
-        Self::start(rocky_home, None, JOB_BUDGET_MS)
+        Self::start(rocky_home, None, JOB_BUDGET_MS, RELATION_BUDGET_MS)
     }
 
     #[cfg(test)]
     fn new_with_gate(rocky_home: PathBuf, gate: Arc<TestGate>) -> Self {
-        Self::start(rocky_home, Some(gate), JOB_BUDGET_MS)
+        Self::start(rocky_home, Some(gate), JOB_BUDGET_MS, RELATION_BUDGET_MS)
     }
 
     #[cfg(test)]
     fn new_with_budget(rocky_home: PathBuf, budget_ms: u64) -> Self {
-        Self::start(rocky_home, None, budget_ms)
+        Self::start(rocky_home, None, budget_ms, RELATION_BUDGET_MS)
     }
 
-    fn start(rocky_home: PathBuf, gate: Option<Arc<TestGate>>, budget_ms: u64) -> Self {
+    #[cfg(test)]
+    fn new_with_relation_budget(rocky_home: PathBuf, relation_budget_ms: u64) -> Self {
+        Self::start(rocky_home, None, JOB_BUDGET_MS, relation_budget_ms)
+    }
+
+    fn start(
+        rocky_home: PathBuf,
+        gate: Option<Arc<TestGate>>,
+        budget_ms: u64,
+        relation_budget_ms: u64,
+    ) -> Self {
         let (job_tx, job_rx) = mpsc::sync_channel(QUEUE_CAP);
         let (result_tx, result_rx) = mpsc::channel();
         let mut log = VecDeque::new();
         let spawned = thread::Builder::new()
             .name(WORKER_THREAD_NAME.to_string())
-            .spawn(move || worker_loop(rocky_home, job_rx, result_tx, gate, budget_ms));
+            .spawn(move || {
+                worker_loop(
+                    rocky_home,
+                    job_rx,
+                    result_tx,
+                    gate,
+                    budget_ms,
+                    relation_budget_ms,
+                );
+            });
         if spawned.is_err() {
             // Without a worker every job lands on a closed channel: report it once here and
             // let `on_capture` log each dropped job.
@@ -444,11 +499,11 @@ impl SyntaxNotes {
     pub fn on_capture(&mut self, results: &[CaptureResult], covered: PackCoverage, now_ms: u64) {
         self.expire_awaited(now_ms);
         let today = now_ms / DAY_MS;
-        let shown_today: BTreeSet<u8> = self
+        let shown_today: BTreeSet<DayKey> = self
             .days
             .iter()
             .filter(|(_, day)| **day == today)
-            .map(|(concept, _)| *concept)
+            .map(|(key, _)| key.clone())
             .collect();
         let mut jobs: Vec<Job> = Vec::new();
         let mut dead: Vec<String> = Vec::new();
@@ -541,10 +596,12 @@ impl SyntaxNotes {
                 uncovered += 1;
                 continue;
             }
-            queued
-                .note
-                .notes
-                .retain(|note| self.days.get(&note.concept).copied() != Some(today));
+            queued.note.notes.retain(|note| {
+                self.days
+                    .get(&note_day_key(note, &queued.note.line))
+                    .copied()
+                    != Some(today)
+            });
             if queued.note.notes.is_empty() {
                 continue;
             }
@@ -664,14 +721,14 @@ impl SyntaxNotes {
                 // A desk that explains only part of the note reports the concepts it drew;
                 // charge those and nothing else. An older desk omits the field and keeps the
                 // whole-note behavior.
-                for concept in &remembered.concepts {
+                for key in &remembered.concepts {
                     if concepts
                         .as_ref()
-                        .is_some_and(|drawn| !drawn.contains(concept))
+                        .is_some_and(|drawn| !drawn.contains(&key.0))
                     {
                         continue;
                     }
-                    self.days.insert(*concept, today);
+                    self.days.insert(key.clone(), today);
                 }
                 format!(
                     "syntax-note: id={id} edit_to_emit_ms={} edit_to_render_ms={} live={live}",
@@ -725,17 +782,21 @@ impl SyntaxNotes {
         }
     }
 
-    fn remember(&mut self, note: &SyntaxNote) {
+    fn remember(&mut self, emitted: &SyntaxNote) {
         if self.remembered.len() >= MAX_REMEMBERED {
             self.remembered.pop_front();
         }
         self.remembered.push_back(Remembered {
-            note_id: note.note_id.clone(),
+            note_id: emitted.note_id.clone(),
             times: NoteTimes {
-                edit_ms: note.edit_ms,
-                emitted_ms: note.emitted_ms,
+                edit_ms: emitted.edit_ms,
+                emitted_ms: emitted.emitted_ms,
             },
-            concepts: note.notes.iter().map(|note| note.concept).collect(),
+            concepts: emitted
+                .notes
+                .iter()
+                .map(|note| note_day_key(note, &emitted.line))
+                .collect(),
         });
     }
 
@@ -771,6 +832,7 @@ fn worker_loop(
     results: Sender<WorkerMsg>,
     gate: Option<Arc<TestGate>>,
     budget_ms: u64,
+    relation_budget_ms: u64,
 ) {
     let mut stores: HashMap<String, RootStore> = HashMap::new();
     let mut served = ServedMemory::default();
@@ -800,7 +862,14 @@ fn worker_loop(
             .or_insert_with(|| RootStore::new(store_dir));
         store.last_used = tick;
         let contained = panic::catch_unwind(AssertUnwindSafe(|| {
-            run_job(store, &job, &results, &mut served, budget_ms);
+            run_job(
+                store,
+                &job,
+                &results,
+                &mut served,
+                budget_ms,
+                relation_budget_ms,
+            );
         }));
         if contained.is_err() {
             // The daemon panic hook names this thread and logs the targeted line; containing
@@ -818,9 +887,13 @@ fn run_job(
     results: &Sender<WorkerMsg>,
     served: &mut ServedMemory,
     budget_ms: u64,
+    relation_budget_ms: u64,
 ) {
     let started = Instant::now();
     let budget = Duration::from_millis(budget_ms);
+    // The relation phase runs inside the job but must never abandon it. Only the concept phase
+    // is charged against `budget`; the relation time is subtracted back out at every checkpoint.
+    let mut relation_time = Duration::ZERO;
 
     // Check the dispatch-time coverage before opening the store. Service checks current
     // coverage again before sending the result.
@@ -876,16 +949,16 @@ fn run_job(
             ),
         );
     }
-    if started.elapsed() >= budget {
+    if started.elapsed().saturating_sub(relation_time) >= budget {
         send_log(results, &abandoned(job, budget_ms));
         return;
     }
 
     let mut pending = Vec::new();
     let covered = |lang| job.covered.covers(lang);
-    let skip = |concept: u8| job.shown_today.contains(&concept);
+    let skip = |concept: u8, text: &str| job.shown_today.contains(&day_key(concept, text));
     for version in candidates {
-        if started.elapsed() >= budget {
+        if started.elapsed().saturating_sub(relation_time) >= budget {
             send_log(results, &abandoned(job, budget_ms));
             return;
         }
@@ -900,15 +973,27 @@ fn run_job(
         let Some(before) = before_text(store, &version, results) else {
             continue;
         };
-        if started.elapsed() >= budget {
+        if started.elapsed().saturating_sub(relation_time) >= budget {
             send_log(results, &abandoned(job, budget_ms));
             return;
         }
-        let Some((line_no, line, notes)) =
-            first_live_line(&version.file_rel, &before, &after, &covered, &skip)
+        // The note's spans are relative to the CRLF-normalized after-file, so the relation
+        // phase reads exactly the text the concept phase indexed.
+        let after = after.replace("\r\n", "\n");
+        let Some(live) = first_live_line(&version.file_rel, &before, &after, &covered, &skip)
         else {
             continue;
         };
+        let relation_started = Instant::now();
+        let relations = line_relations(
+            job,
+            &version.file_rel,
+            &after,
+            &live,
+            results,
+            relation_budget_ms,
+        );
+        relation_time = relation_time.saturating_add(relation_started.elapsed());
         pending.push(PendingNote {
             file: target.clone(),
             ts: version.ts,
@@ -920,17 +1005,17 @@ fn run_job(
                 edit_ms: job.post_ms,
                 // Stamped by `service` when the daemon actually drains it.
                 emitted_ms: 0,
-                line_no,
-                line,
-                notes,
-                relations: Vec::new(),
+                line_no: live.line_no,
+                line: live.text,
+                notes: live.notes,
+                relations,
             },
         });
     }
 
     // A job that ran out of budget is abandoned whole: it logs, emits nothing, and consumes
     // nothing, so a later overlapping capture can still serve these versions.
-    if started.elapsed() >= budget {
+    if started.elapsed().saturating_sub(relation_time) >= budget {
         send_log(results, &abandoned(job, budget_ms));
         return;
     }
@@ -949,6 +1034,55 @@ fn run_job(
             &format!("syntax-note: dedupe trimmed entries={trimmed}"),
         );
     }
+}
+
+/// Resolves the paths the kept path concepts on one live line name.
+///
+/// The relation phase has its own deadline, so it never abandons the job: a stopped analysis
+/// still returns `Partial` relations and the note still goes out. Only a Rust line with at least
+/// one kept path concept is resolved; a reader that cannot be built leaves the note without
+/// relations and discloses it once.
+fn line_relations(
+    job: &Job,
+    file_rel: &str,
+    source: &str,
+    live: &LiveLine,
+    results: &Sender<WorkerMsg>,
+    relation_budget_ms: u64,
+) -> Vec<SyntaxRelation> {
+    if lang_for_path(file_rel) != Lang::Rust
+        || !live.notes.iter().any(|note| is_path_concept(note.concept))
+    {
+        return Vec::new();
+    }
+    let Some(mut reader) = RepoReader::new(Path::new(&job.root)) else {
+        send_log(
+            results,
+            &format!(
+                "syntax-note: relations skipped reader_unavailable root={}",
+                one_line(&job.root)
+            ),
+        );
+        return Vec::new();
+    };
+    let targets: Vec<Range<usize>> = live
+        .notes
+        .iter()
+        .filter(|note| is_path_concept(note.concept))
+        .map(|note| {
+            let start = live.source_range.start + note.span[0] as usize;
+            let end = live.source_range.start + note.span[1] as usize;
+            start..end
+        })
+        .collect();
+    rust_relations(
+        file_rel,
+        source,
+        &targets,
+        live.source_range.start,
+        &mut reader,
+        Instant::now() + Duration::from_millis(relation_budget_ms),
+    )
 }
 
 /// Reads the before-content for one version, logging why no note can be built.
