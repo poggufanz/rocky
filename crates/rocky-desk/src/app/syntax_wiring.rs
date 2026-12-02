@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 
 use gpui::{Context, Window};
 use rocky_proto::cards::CardStatus;
-use rocky_proto::pipe::{AgentKey, AgentStatus, ServerMsg, StatusOp, SyntaxGlossary};
+use rocky_proto::pipe::{AgentKey, AgentStatus, ClientMsg, ServerMsg, StatusOp, SyntaxGlossary};
 use rocky_proto::settings::Settings;
-use rocky_proto::syntax::SyntaxNote;
+use rocky_proto::syntax::{NoteMode, SyntaxNote};
 
 use super::{DeskView, WindowSurface, now_ms, window_visible};
 use crate::card_detail_model::DiffModel;
 use crate::cards_model::{ActivityGroups, InspectorPlacement};
+use crate::i18n::UiLang;
 use crate::settings_view::View;
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::{SyntaxNoteModel, live_keys};
@@ -143,6 +144,32 @@ pub(crate) fn end_shown_turn(model: &mut SyntaxNoteModel, msg: &ServerMsg, now_m
     false
 }
 
+/// Confirms the presented frame and reports whether the panel must repaint.
+///
+/// A refused frame leaves the note visible but un-acked: only a fresh paint can supply
+/// evidence that matches the current dictionary, so the caller must request one. A prune (an
+/// ended turn or a hidden window) also asks for a repaint. An already-acked note never asks for
+/// another paint just because a later presentation landed in the slot.
+pub(crate) fn settle_visible_note(
+    model: &mut SyntaxNoteModel,
+    live: &BTreeSet<AgentKey>,
+    window_visible: bool,
+    glossary: &SyntaxGlossaryModel,
+    lang: UiLang,
+    now_ms: u64,
+) -> (Option<ClientMsg>, bool) {
+    if !model.is_showing() {
+        return (None, false);
+    }
+    let had_frame = model.frame_pending();
+    let awaiting = model.awaiting_ack();
+    let ack = model.confirm_frame(live, window_visible, glossary, lang);
+    let refused =
+        had_frame && awaiting && window_visible && model.is_showing() && model.awaiting_ack();
+    let pruned = model.prune(live, window_visible, now_ms);
+    (ack, pruned || refused)
+}
+
 impl DeskView {
     /// Replaces the installed dictionary from a snapshot or an incremental message.
     ///
@@ -194,10 +221,18 @@ impl DeskView {
             return false;
         }
         let live = self.live_activity_keys(now, surface.width);
-        if let Some(msg) = self.syntax_notes.confirm_frame(&live, surface.visible) {
+        let (ack, repaint) = settle_visible_note(
+            &mut self.syntax_notes,
+            &live,
+            surface.visible,
+            &self.syntax_glossary,
+            self.ctl.ui_lang,
+            now,
+        );
+        if let Some(msg) = ack {
             self.send_card_msg(msg);
         }
-        self.syntax_notes.prune(&live, surface.visible, now)
+        repaint
     }
 
     /// Closes the note the user clicked: one ack for the frame it already showed, then the
@@ -214,16 +249,63 @@ impl DeskView {
         }
         let width = f32::from(window.viewport_size().width);
         let live = self.live_activity_keys(now, width);
-        if let Some(msg) = self
-            .syntax_notes
-            .confirm_frame(&live, window_visible(window))
-        {
+        if let Some(msg) = self.syntax_notes.confirm_frame(
+            &live,
+            window_visible(window),
+            &self.syntax_glossary,
+            self.ctl.ui_lang,
+        ) {
             self.send_card_msg(msg);
         }
-        if let Some(msg) = self.syntax_notes.close_if(note_id, now) {
+        if let Some(msg) =
+            self.syntax_notes
+                .close_if(note_id, &self.syntax_glossary, self.ctl.ui_lang, now)
+        {
             self.send_card_msg(msg);
             cx.notify();
         }
+    }
+
+    /// Reveals the answer to the visible recall note: the click flushes the frame the panel
+    /// already drew through the normal `Rendered` confirmation, then sends one reveal ack. The
+    /// daemon accepts a reveal only after the recall presentation it recorded, so a stale frame
+    /// or an explanation sends nothing and the panel repaints instead.
+    pub(super) fn reveal_syntax_answer(
+        &mut self,
+        note_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.syntax_notes.shown_id() != Some(note_id) {
+            return;
+        }
+        let now = now_ms();
+        let width = f32::from(window.viewport_size().width);
+        let live = self.live_activity_keys(now, width);
+        if let Some(msg) = self.syntax_notes.confirm_frame(
+            &live,
+            window_visible(window),
+            &self.syntax_glossary,
+            self.ctl.ui_lang,
+        ) {
+            self.send_card_msg(msg);
+        }
+        let revealed = if self
+            .syntax_notes
+            .shown_mode(&self.syntax_glossary, self.ctl.ui_lang)
+            == NoteMode::Recall
+        {
+            self.syntax_notes.reveal(note_id, now)
+        } else {
+            // The dictionary fell back, so the question is no longer on screen.
+            None
+        };
+        if let Some(msg) = revealed {
+            self.send_card_msg(msg);
+        }
+        // A refused reveal leaves the question on screen, and a frame refused above needs a
+        // fresh paint before it can be confirmed.
+        cx.notify();
     }
 
     /// Keys of the live activity rows the workspace draws right now.
@@ -254,13 +336,15 @@ impl DeskView {
 mod tests {
     use std::collections::BTreeSet;
 
-    use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo, ServerMsg, Status, StatusOp};
+    use rocky_proto::pipe::{
+        AgentKey, AgentStatus, ClientMsg, RepoInfo, ServerMsg, Status, StatusOp,
+    };
     use rocky_proto::settings::Settings;
-    use rocky_proto::syntax::SyntaxNote;
+    use rocky_proto::syntax::{NoteEvent, NoteMode, SyntaxNote};
 
     use super::{
         activity_is_drawn, admit_live_note, apply_glossary_msg, apply_live_setting, end_shown_turn,
-        ended_turn, live_notes_enabled, snapshot_keeps,
+        ended_turn, live_notes_enabled, settle_visible_note, snapshot_keeps,
     };
     use crate::card_detail_model::DiffModel;
     use crate::cards_model::InspectorPlacement;
@@ -350,6 +434,7 @@ mod tests {
                 span: [4, 9],
                 symbol: None,
             }],
+            recall: None,
             relations: Vec::new(),
         }
     }
@@ -358,6 +443,96 @@ mod tests {
         let mut model = SyntaxGlossaryModel::new();
         model.replace(served_glossary(Some(concept)));
         model
+    }
+
+    fn served_recall_model(concept: u8) -> SyntaxGlossaryModel {
+        let mut glossary = served_glossary(Some(concept));
+        for entry in &mut glossary.entries {
+            entry.recall = Some(localized("What is this?", "Apa ini?"));
+        }
+        let mut model = SyntaxGlossaryModel::new();
+        model.replace(glossary);
+        model
+    }
+
+    fn note_with_recall(id: &str, card_id: &str, emitted_ms: u64, concept: u8) -> SyntaxNote {
+        let mut note = note(id, card_id, emitted_ms);
+        note.recall = Some(concept);
+        note
+    }
+
+    #[test]
+    fn a_refused_frame_asks_for_a_repaint_and_the_fresh_frame_reveals_its_answer() {
+        let mut model = SyntaxNoteModel::new();
+        let live = BTreeSet::from([key()]);
+        let glossary = served_recall_model(20);
+        assert!(model.on_note(
+            note_with_recall("n1", "c1", 1_000, 20),
+            &live,
+            true,
+            &glossary,
+            1_005
+        ));
+
+        // A frame painted under the explanation, while the dictionary now draws recall: the
+        // stale mode cannot be confirmed.
+        let slot = model.frames();
+        assert!(slot.record(
+            slot.revision(),
+            "n1",
+            &key(),
+            &[20],
+            NoteMode::Explain,
+            1_040
+        ));
+        let (ack, repaint) = settle_visible_note(
+            &mut model,
+            &live,
+            true,
+            &glossary,
+            crate::i18n::UiLang::En,
+            1_050,
+        );
+        assert!(ack.is_none(), "the stale frame is refused");
+        assert!(repaint, "the refusal must request a fresh paint");
+        assert!(model.is_showing());
+        assert!(model.awaiting_ack());
+
+        // The fresh paint records the mode the dictionary actually draws, and its ack lets the
+        // reveal use the answer the question asked about.
+        let slot = model.frames();
+        assert!(slot.record(
+            slot.revision(),
+            "n1",
+            &key(),
+            &[20],
+            NoteMode::Recall,
+            1_060
+        ));
+        let (ack, repaint) = settle_visible_note(
+            &mut model,
+            &live,
+            true,
+            &glossary,
+            crate::i18n::UiLang::En,
+            1_070,
+        );
+        let ack = ack.expect("the fresh recall frame is acked");
+        match ack {
+            ClientMsg::SyntaxNoteAck {
+                event,
+                mode,
+                concepts,
+                ..
+            } => {
+                assert_eq!(event, NoteEvent::Rendered);
+                assert_eq!(mode, NoteMode::Recall);
+                assert_eq!(concepts, Some(vec![20]));
+            }
+            other => panic!("not a syntax-note ack: {other:?}"),
+        }
+        assert!(!repaint, "an acknowledged note needs no further paint");
+        assert!(model.reveal("n1", 1_080).is_some());
     }
 
     #[test]
@@ -372,7 +547,7 @@ mod tests {
         // Status::Done arrives first: the candidate and its pending frame end here.
         assert!(end_shown_turn(&mut model, &status_msg(Status::Done), 1_010));
         assert!(
-            !slot.record(scheduled, "n1", &key(), &[20], 1_015),
+            !slot.record(scheduled, "n1", &key(), &[20], NoteMode::Explain, 1_015),
             "a frame painted before the finish is revoked"
         );
 
@@ -450,6 +625,7 @@ mod tests {
                 title: localized("Option type", "Tipe Option"),
                 summary: localized("Summary", "Ringkasan"),
                 best_practice: localized("Practice", "Praktik"),
+                recall: None,
                 link: "https://example.com/docs".into(),
             }],
         }
@@ -494,8 +670,20 @@ mod tests {
 
     fn confirm(model: &mut SyntaxNoteModel, id: &str, live: &BTreeSet<AgentKey>, at_ms: u64) {
         let slot = model.frames();
-        assert!(slot.record(slot.revision(), id, &key(), model.known_concepts(), at_ms));
-        assert!(model.confirm_frame(live, true).is_some());
+        let glossary = served_model(20);
+        assert!(slot.record(
+            slot.revision(),
+            id,
+            &key(),
+            model.known_concepts(),
+            NoteMode::Explain,
+            at_ms
+        ));
+        assert!(
+            model
+                .confirm_frame(live, true, &glossary, crate::i18n::UiLang::En)
+                .is_some()
+        );
     }
 
     #[test]
@@ -538,7 +726,11 @@ mod tests {
             !model.is_showing(),
             "a disabled update prunes the candidate"
         );
-        assert!(model.confirm_frame(&live, true).is_none());
+        assert!(
+            model
+                .confirm_frame(&live, true, &glossary, crate::i18n::UiLang::En)
+                .is_none()
+        );
 
         // Nothing is admitted while the setting is off, whatever the daemon sent.
         assert!(!admit_live_note(
@@ -598,7 +790,11 @@ mod tests {
             1_005
         ));
         confirm(&mut model, "n1", &live, 1_010);
-        assert!(model.close(1_100).is_some());
+        assert!(
+            model
+                .close(&glossary, crate::i18n::UiLang::En, 1_100)
+                .is_some()
+        );
 
         // A snapshot turns the channel off while another turn's note is on screen.
         assert!(admit_live_note(

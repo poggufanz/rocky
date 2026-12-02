@@ -52,6 +52,12 @@ pub enum CardMsg {
     SyntaxNoteLive {
         pack: String,
     },
+    /// Heading of a live note that asks its recall question before the explanation.
+    SyntaxNoteRecall {
+        pack: String,
+    },
+    /// Button that reveals the answer to a live note's recall question.
+    SyntaxNoteShowAnswer,
     /// Label of the live note row that names what a written path points at.
     SyntaxRelationInRepo,
     /// Label of the row that names an associated item a path calls.
@@ -237,6 +243,10 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::SyntaxNoteLive {
             pack: "rust@1.0.0".into(),
         },
+        CardMsg::SyntaxNoteRecall {
+            pack: "rust@1.0.0".into(),
+        },
+        CardMsg::SyntaxNoteShowAnswer,
         CardMsg::SyntaxRelationInRepo,
         CardMsg::SyntaxRelationItem,
         CardMsg::SyntaxRelationTargetDetail {
@@ -432,6 +442,10 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::SyntaxNoteLive { pack } => {
             format!("Syntax note · local · pack {pack}")
         }
+        CardMsg::SyntaxNoteRecall { pack } => {
+            format!("Try to recall · local · pack {pack}")
+        }
+        CardMsg::SyntaxNoteShowAnswer => "Show answer".to_string(),
         CardMsg::SyntaxRelationInRepo => "In repo".to_string(),
         CardMsg::SyntaxRelationItem => "Item".to_string(),
         CardMsg::SyntaxRelationTargetDetail { kind, file, line } => {
@@ -593,6 +607,10 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::SyntaxNoteLive { pack } => {
             format!("Catatan syntax · lokal · pack {pack}")
         }
+        CardMsg::SyntaxNoteRecall { pack } => {
+            format!("Coba ingat · lokal · pack {pack}")
+        }
+        CardMsg::SyntaxNoteShowAnswer => "Tampilkan jawaban".to_string(),
         CardMsg::SyntaxRelationInRepo => "Di repo".to_string(),
         CardMsg::SyntaxRelationItem => "Item".to_string(),
         CardMsg::SyntaxRelationTargetDetail { kind, file, line } => {

@@ -408,6 +408,8 @@ fn activity_card<T: 'static>(
             note,
             data.syntax_note.known_concepts(),
             data.syntax_note.open_concept(),
+            data.syntax_note.shown_mode(data.syntax_glossary, lang),
+            data.syntax_note.answer_revealed(),
             data.syntax_glossary,
             data.syntax_note.frames(),
             cx,

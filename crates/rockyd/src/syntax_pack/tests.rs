@@ -9,7 +9,7 @@ use rocky_facts::{Lang, PackLanguage, SyntaxConceptId};
 use rocky_proto::cards::{
     Block, BlockVia, CARD_VERSION, Card, CardStatus, Coverage, CoverageState, Importance,
 };
-use rocky_proto::pipe::{PackInfo, ServerMsg};
+use rocky_proto::pipe::{LocalizedText, PackInfo, ServerMsg};
 use serde_json::{Value, json};
 
 use super::{InstalledPacks, MAX_PACK_JSON_BYTES, validate_concepts};
@@ -313,12 +313,153 @@ fn validate_concepts_rules() {
 }
 
 #[test]
+fn recall_needs_both_languages_and_question_mark() {
+    let label = "typescript@1.0.0";
+    let with_recall = |recall: Value| {
+        concepts(vec![{
+            let mut entry = entry("typescript.optional_property");
+            entry["recall"] = recall;
+            entry
+        }])
+    };
+
+    let valid = validate_concepts(
+        PackLanguage::Typescript,
+        label,
+        &with_recall(json!({
+            "en": "What does ? mean after a property name?",
+            "id": "Apa arti ? setelah nama properti?",
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        valid[0].recall,
+        Some(LocalizedText {
+            en: "What does ? mean after a property name?".to_string(),
+            id: "Apa arti ? setelah nama properti?".to_string(),
+        })
+    );
+
+    let cases = [
+        (
+            "missing id",
+            json!({"en": "What does ? mean after a property name?"}),
+        ),
+        (
+            "missing en",
+            json!({"id": "Apa arti ? setelah nama properti?"}),
+        ),
+        (
+            "en has no question mark",
+            json!({
+                "en": "What does ? mean after a property name",
+                "id": "Apa arti ? setelah nama properti?",
+            }),
+        ),
+        (
+            "id has no question mark",
+            json!({
+                "en": "What does ? mean after a property name?",
+                "id": "Apa arti ? setelah nama properti",
+            }),
+        ),
+        (
+            "blank id",
+            json!({
+                "en": "What does ? mean after a property name?",
+                "id": "   ",
+            }),
+        ),
+        (
+            "long en",
+            json!({
+                "en": format!("{}?", "x".repeat(164)),
+                "id": "Apa arti ? setelah nama properti?",
+            }),
+        ),
+        (
+            "causal wording",
+            json!({
+                "en": "What does ? do when the value is fixed by the caller?",
+                "id": "Apa fungsi ? saat nilai diperbaiki pemanggil?",
+            }),
+        ),
+    ];
+    for (case, recall) in cases {
+        assert!(
+            validate_concepts(PackLanguage::Typescript, label, &with_recall(recall)).is_err(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn pack_without_recall_still_loads() {
+    let home = tempfile::tempdir().unwrap();
+    install_release(home.path(), "rust", "1.0.0");
+    write_marker(home.path(), &pinned_marker("rust", "1.0.0"));
+
+    let (packs, logs) = InstalledPacks::load(home.path());
+    assert!(logs.is_empty(), "{logs:?}");
+    let glossary = packs.glossary();
+    assert_eq!(glossary.entries.len(), 15);
+    assert!(
+        glossary.entries.iter().all(|entry| entry.recall.is_none()),
+        "a pack without recall questions must load with none"
+    );
+    let coverage = packs.coverage();
+    for entry in &glossary.entries {
+        assert!(
+            !coverage.has_recall(entry.concept),
+            "concept {} has no recall question",
+            entry.concept
+        );
+    }
+}
+
+#[test]
+fn latest_packs_have_recall_for_every_entry() {
+    let cases = [
+        ("typescript", PackLanguage::Typescript, "1.1.0", 20),
+        ("rust", PackLanguage::Rust, "1.2.0", 18),
+    ];
+    for (id, _pack, version, expected) in cases {
+        let home = tempfile::tempdir().unwrap();
+        install_release(home.path(), id, version);
+        write_marker(home.path(), &pinned_marker(id, version));
+
+        let (packs, logs) = InstalledPacks::load(home.path());
+        assert!(logs.is_empty(), "{id}@{version}: {logs:?}");
+        let glossary = packs.glossary();
+        assert_eq!(glossary.entries.len(), expected, "{id}@{version}");
+        let coverage = packs.coverage();
+        for entry in &glossary.entries {
+            let recall = entry.recall.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{id}@{version} concept {} has no recall question",
+                    entry.concept
+                )
+            });
+            assert!(recall.en.ends_with('?'), "{id}@{version} en: {recall:?}");
+            assert!(recall.id.ends_with('?'), "{id}@{version} id: {recall:?}");
+            assert!(
+                coverage.has_recall(entry.concept),
+                "{id}@{version} concept {} is not covered for recall",
+                entry.concept
+            );
+        }
+    }
+}
+
+#[test]
 fn repo_packs_pass_validation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
     let cases = [
         ("typescript", PackLanguage::Typescript, "1.0.0", 20),
+        ("typescript", PackLanguage::Typescript, "1.1.0", 20),
         ("rust", PackLanguage::Rust, "1.0.0", 15),
         ("rust", PackLanguage::Rust, "1.1.0", 18),
+        ("rust", PackLanguage::Rust, "1.2.0", 18),
     ];
     for (id, pack, version, expected) in cases {
         let json = fs::read_to_string(root.join(id).join(version).join("concepts.json")).unwrap();

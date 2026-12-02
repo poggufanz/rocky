@@ -156,6 +156,9 @@ impl DeskView {
                     cx.notify();
                 }
             }
+            CardAction::RevealSyntaxAnswer { note_id } => {
+                self.reveal_syntax_answer(&note_id, window, cx);
+            }
             CardAction::CloseSyntaxNote(note_id) => self.close_syntax_note(&note_id, window, cx),
             CardAction::ToggleOriginal(quote_key) => {
                 if let Some(detail) = self.card_detail.as_mut() {

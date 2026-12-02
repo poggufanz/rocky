@@ -2,16 +2,21 @@
 //!
 //! The panel draws the note a daemon emitted for the row's running turn: the code line, one
 //! row per concept the served dictionary explains, and the relation rows that say what the
-//! line's Rust paths point at in the repo. Clicking a concept reveals its best practice. It
-//! never takes focus, never opens a window, and never scrolls. Its frame callback reports where
-//! the panel was actually painted, so the model only acks a note the window really showed.
+//! line's Rust paths point at in the repo. A note the daemon asks back as a recall question
+//! shows only the pack label, the line, and the question until **Show answer** reveals the
+//! existing concept and relation rows. Clicking a concept reveals its best practice. It never
+//! takes focus, never opens a window, and never scrolls. Its frame callback reports where the
+//! panel was actually painted and which mode it drew, so the model only acks a note the window
+//! really showed.
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, div,
     point, px, rgb,
 };
-use rocky_proto::syntax::{ItemKind, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation};
+use rocky_proto::syntax::{
+    ItemKind, NoteMode, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation,
+};
 
 use crate::cards_nav::CardAction;
 use crate::i18n::{CardMsg, UiLang, card_text};
@@ -272,7 +277,8 @@ fn relation_row(theme: &ThemePalette, row: &RelationRow) -> Div {
 }
 
 /// One note on its live row: the pack label, the file and line, the code line, the concepts,
-/// and Close.
+/// and Close. A recall note asks its question before the explanation and replaces the
+/// **Show answer** control with the concept and relation rows once the reader reveals it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn live_syntax_note<T: 'static>(
     theme: &'static ThemePalette,
@@ -280,6 +286,8 @@ pub(crate) fn live_syntax_note<T: 'static>(
     note: &SyntaxNote,
     concepts: &[u8],
     open: Option<u8>,
+    mode: NoteMode,
+    revealed: bool,
     glossary: &SyntaxGlossaryModel,
     frames: FrameSlot,
     cx: &mut Context<T>,
@@ -287,39 +295,63 @@ pub(crate) fn live_syntax_note<T: 'static>(
 ) -> AnyElement {
     // The model drops a note whose dictionary text is gone; this guard keeps a paint between
     // that message and the next redraw from inventing a label without a pack.
-    let Some(pack) = note_pack(concepts, glossary) else {
+    let recall = match mode {
+        NoteMode::Recall => note.recall,
+        NoteMode::Explain => None,
+    };
+    let pack = match recall {
+        Some(concept) => glossary.entry(concept).map(|entry| entry.pack.as_str()),
+        None => note_pack(concepts, glossary),
+    };
+    let Some(pack) = pack else {
         return div().into_any_element();
+    };
+    let label = match recall {
+        Some(_) => CardMsg::SyntaxNoteRecall {
+            pack: pack.to_string(),
+        },
+        None => CardMsg::SyntaxNoteLive {
+            pack: pack.to_string(),
+        },
     };
     let note_id = note.note_id.clone();
     let seen_id = note_id.clone();
     let seen_key = note.key.clone();
     let revision = frames.revision();
-    let mut drawn = Vec::new();
+    let explaining = recall.is_none() || revealed;
+    // A question-only frame draws the asked concept for its pack label and question. Once the
+    // explanation is visible, its rows are the evidence.
+    let mut drawn = match recall {
+        Some(concept) if !revealed => vec![concept],
+        _ => Vec::new(),
+    };
     let mut concept_rows = div().flex().flex_col().gap_1();
-    for concept in concepts {
-        let Some((title, summary, best_practice)) = glossary.text(*concept, lang) else {
-            continue;
-        };
-        // The ack charges what this frame draws, not what the note could have explained.
-        drawn.push(*concept);
-        concept_rows = concept_rows.child(concept_row(
-            theme,
-            &note_id,
-            *concept,
-            title,
-            summary,
-            best_practice,
-            open == Some(*concept),
-            cx,
-            on_action,
-        ));
-    }
     let mut relation_blocks = div().flex().flex_col().gap_1();
     let mut relations = 0usize;
-    for relation in drawn_relations(note, &drawn) {
-        for row in relation_rows(relation, lang) {
-            relations += 1;
-            relation_blocks = relation_blocks.child(relation_row(theme, &row));
+    if explaining {
+        for concept in concepts {
+            let Some((title, summary, best_practice)) = glossary.text(*concept, lang) else {
+                continue;
+            };
+            // The ack charges what this frame draws, not what the note could have explained.
+            drawn.push(*concept);
+            concept_rows = concept_rows.child(concept_row(
+                theme,
+                &note_id,
+                *concept,
+                title,
+                summary,
+                best_practice,
+                open == Some(*concept),
+                cx,
+                on_action,
+            ));
+        }
+        for relation in drawn_relations(note, &drawn) {
+            for row in relation_rows(relation, lang) {
+                relations += 1;
+                relation_blocks = relation_blocks.child(relation_row(theme, &row));
+            }
         }
     }
     let mut panel = div()
@@ -345,14 +377,9 @@ pub(crate) fn live_syntax_note<T: 'static>(
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.text_secondary))
-                        .child(card_text(
-                            lang,
-                            &CardMsg::SyntaxNoteLive {
-                                pack: pack.to_string(),
-                            },
-                        )),
+                        .child(card_text(lang, &label)),
                 )
-                .child(close_button(theme, lang, note_id, cx, on_action)),
+                .child(close_button(theme, lang, note_id.clone(), cx, on_action)),
         )
         .child(
             div().flex().w_full().min_w_0().child(
@@ -373,12 +400,36 @@ pub(crate) fn live_syntax_note<T: 'static>(
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_secondary))
                 .child(note.line.clone()),
-        )
-        .child(concept_rows);
-    // Relations sit under the concept rows they belong to; a note without a drawn path concept
-    // draws none of them.
-    if relations > 0 {
-        panel = panel.child(relation_blocks);
+        );
+    if let Some(concept) = recall {
+        panel = panel.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_primary))
+                .child(
+                    glossary
+                        .recall(concept, lang)
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+        );
+        if !revealed {
+            panel = panel.child(div().flex().items_center().child(show_answer_button(
+                theme,
+                lang,
+                note_id.clone(),
+                cx,
+                on_action,
+            )));
+        }
+    }
+    if explaining {
+        panel = panel.child(concept_rows);
+        // Relations sit under the concept rows they belong to; a note without a drawn path
+        // concept draws none of them.
+        if relations > 0 {
+            panel = panel.child(relation_blocks);
+        }
     }
 
     div()
@@ -402,7 +453,14 @@ pub(crate) fn live_syntax_note<T: 'static>(
                 if !crate::app::window_visible(window) {
                     return;
                 }
-                slot.record(revision, &note_id, &key, &drawn, crate::clock::now_ms());
+                slot.record(
+                    revision,
+                    &note_id,
+                    &key,
+                    &drawn,
+                    mode,
+                    crate::clock::now_ms(),
+                );
             });
         })
         .child(panel)
@@ -482,6 +540,48 @@ fn concept_row<T: 'static>(
         row = row.bg(rgb(theme.bg_selected));
     }
     row
+}
+
+fn show_answer_button<T: 'static>(
+    theme: &ThemePalette,
+    lang: UiLang,
+    note_id: String,
+    cx: &mut Context<T>,
+    on_action: OnCardAction<T>,
+) -> Stateful<Div> {
+    let clicked_id = note_id.clone();
+    div()
+        .id(SharedString::from(format!("syntax-note-reveal:{note_id}")))
+        .flex_none()
+        .px_2()
+        .py_1()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(theme.border_subtle))
+        .bg(rgb(theme.bg_surface))
+        .text_size(px(12.0))
+        .whitespace_nowrap()
+        .text_color(rgb(theme.text_primary))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // The row behind this button opens the live activity.
+            cx.stop_propagation();
+            on_action(
+                this,
+                CardAction::RevealSyntaxAnswer {
+                    note_id: clicked_id.clone(),
+                },
+                window,
+                cx,
+            );
+        }))
+        .child(card_text(lang, &CardMsg::SyntaxNoteShowAnswer))
 }
 
 fn close_button<T: 'static>(
@@ -615,6 +715,7 @@ mod tests {
             line_no: 3,
             line: "let _ = ThemePalette::dark();".into(),
             notes,
+            recall: None,
             relations,
         }
     }

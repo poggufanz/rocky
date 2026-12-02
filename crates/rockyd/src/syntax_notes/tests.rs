@@ -11,9 +11,12 @@ use std::time::{Duration, Instant};
 use rocky_facts::SyntaxConceptId;
 use rocky_proto::paths::{canonical_path, listening_store_dir, repo_id};
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg};
-use rocky_proto::syntax::{NoteEvent, RelationOutcome, SyntaxNote};
+use rocky_proto::syntax::{NoteEvent, NoteMode, RelationOutcome, SyntaxNote};
 
-use super::{EditSeen, MAX_KEPT_VERSIONS, PANIC_TARGET, QUEUE_CAP, SyntaxNotes, TestGate};
+use super::exposure::{ExposureKind, ExposureLine};
+use super::{
+    EditSeen, MAX_KEPT_VERSIONS, PANIC_TARGET, QUEUE_CAP, RECALL_AFTER_MS, SyntaxNotes, TestGate,
+};
 use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::card_id;
@@ -35,6 +38,9 @@ const RUST_LIB: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1
 
 /// The same crate root with one added path line.
 const RUST_LIB_PALETTE: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark();\n}\n";
+
+/// The same crate root with one added `?` line, whose concept id is 20.
+const RUST_LIB_TRY: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let value = input.parse()?;\n}\n";
 
 /// A later edit that repeats the rendered path and adds a second, different one.
 const RUST_LIB_PALETTE_AGAIN_AND_CARD: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark();\n    let _ = theme::Palette::dark();\n    let _ = card::Card::new();\n}\n";
@@ -239,6 +245,97 @@ fn event_json(file_rel: &str, ts: u64, sha: &str, extra_refs: &str) -> String {
     format!(
         "{{\"v\":1,\"node\":\"file_version\",\"ts\":{ts},\"refs\":{{\"fileRel\":\"{file_rel}\",\"version\":\"{sha}\"{extra_refs}}}}}\n"
     )
+}
+
+/// The served pack label for a concept in these fixtures.
+fn pack_of(concept: u8) -> Option<String> {
+    match concept {
+        0 | 1 => Some("typescript@1.1.0".to_string()),
+        20 | 30 | 35 => Some("rust@1.2.0".to_string()),
+        _ => None,
+    }
+}
+
+/// One live ack for a note in these fixtures.
+fn ack(
+    note_id: &str,
+    event: NoteEvent,
+    at_ms: u64,
+    concepts: Option<Vec<u8>>,
+    mode: NoteMode,
+) -> ClientMsg {
+    ClientMsg::SyntaxNoteAck {
+        note_id: note_id.to_string(),
+        event,
+        at_ms,
+        live: true,
+        concepts,
+        mode,
+    }
+}
+
+fn exposure_path(fx: &Fixture) -> PathBuf {
+    fx.home_path().join("syntax").join("exposure.jsonl")
+}
+
+fn shown_line(ts: u64, concepts: &[u8]) -> ExposureLine {
+    ExposureLine {
+        v: 1,
+        ts,
+        kind: ExposureKind::Shown,
+        mode: NoteMode::Explain,
+        pack: "rust@1.2.0".to_string(),
+        concepts: concepts.to_vec(),
+    }
+}
+
+fn write_exposure(fx: &Fixture, lines: &[ExposureLine]) {
+    let path = exposure_path(fx);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&serde_json::to_string(line).unwrap());
+        text.push('\n');
+    }
+    fs::write(path, text).unwrap();
+}
+
+fn exposure_text(fx: &Fixture) -> String {
+    fs::read_to_string(exposure_path(fx)).unwrap_or_default()
+}
+
+/// Emits one Rust `?` note (concept 20) at `now` under `covered`.
+fn try_note_at(
+    fx: &mut Fixture,
+    covered: PackCoverage,
+    now: u64,
+) -> (SyntaxNotes, Vec<SyntaxNote>) {
+    fx.version("src/lib.rs", now - 300, RUST_LIB);
+    fx.version("src/lib.rs", now - 200, RUST_LIB_TRY);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(now - 500, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, now - 450, now - 100)],
+        covered,
+        now - 90,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), covered, 1, now);
+    (notes, got)
+}
+
+/// Emits one TypeScript note (concepts 0 and 1) at `now`.
+fn concept_note_at(fx: &mut Fixture, now: u64) -> (SyntaxNotes, Vec<SyntaxNote>) {
+    let covered = fx.coverage();
+    fx.version("src/a.ts", now - 200, CONCEPT_FILE);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(now - 500, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, now - 450, now - 100)],
+        covered,
+        now - 90,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), covered, 1, now);
+    (notes, got)
 }
 
 fn receipt(root: &str, started_ms: u64, at_ms: u64) -> CaptureResult {
@@ -476,7 +573,9 @@ fn rendered_concept_skipped_same_utc_day_and_returns_next_day() {
             at_ms: boundary - 1_200,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         boundary - 1_200,
     );
     notes.drain_log();
@@ -536,7 +635,9 @@ fn rendered_ack_charges_only_the_concepts_the_desk_drew() {
             at_ms: 1_001_200,
             live: true,
             concepts: Some(vec![0]),
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         1_001_201,
     );
     let today = 1_001_201 / DAY_MS;
@@ -571,7 +672,9 @@ fn rendered_ack_charges_only_the_concepts_the_desk_drew() {
             at_ms: 1_100_900,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         1_100_901,
     );
     assert!(notes.days.contains_key(&(1, None)));
@@ -580,6 +683,793 @@ fn rendered_ack_charges_only_the_concepts_the_desk_drew() {
 /// The wire id of the Rust path concept every relation fixture adds.
 fn path_concept() -> u8 {
     SyntaxConceptId::TypePath.wire_id()
+}
+
+#[test]
+fn recall_after_a_day_with_question() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (_notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(concepts(&got[0]), vec![20]);
+    assert_eq!(got[0].recall, Some(20));
+}
+
+#[test]
+fn explain_within_a_day() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS + 1, &[20])]);
+    let covered = fx.coverage();
+    let (_notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, None);
+}
+
+#[test]
+fn explain_without_pack_question() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = rust_1_0_0_coverage(&fx);
+    assert!(
+        covered.covers_concept(20),
+        "the 1.0.0 pack carries the try-operator concept"
+    );
+    assert!(
+        !covered.has_recall(20),
+        "the 1.0.0 pack predates recall questions"
+    );
+    let (_notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, None);
+}
+
+#[test]
+fn future_timestamp_never_recalls() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now + 1, &[20])]);
+    let covered = fx.coverage();
+    let (_notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, None);
+}
+
+#[test]
+fn recall_asks_the_first_eligible_concept_in_note_order() {
+    // Concept 0 is fresh, concept 1 is a day old: the note asks about 1.
+    let mut fresh_first = Fixture::new();
+    let now = 13 * DAY_MS;
+    write_exposure(&fresh_first, &[shown_line(now - RECALL_AFTER_MS, &[1])]);
+    let (_notes, got) = concept_note_at(&mut fresh_first, now);
+    assert_eq!(concepts(&got[0]), vec![0, 1]);
+    assert_eq!(got[0].recall, Some(1));
+
+    // Both are a day old: note order picks 0.
+    let mut both_old = Fixture::new();
+    write_exposure(&both_old, &[shown_line(now - RECALL_AFTER_MS, &[0, 1])]);
+    let covered = both_old.coverage();
+    let (_notes, got) = concept_note_at(&mut both_old, now);
+    assert_eq!(got[0].recall, Some(0));
+    assert_eq!(
+        concepts(&got[0]),
+        vec![0, 1],
+        "the fixture must stay valid: {covered:?}"
+    );
+}
+
+#[test]
+fn rendered_ack_appends_shown_line() {
+    let mut fx = Fixture::new();
+    let now = 7 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: got[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: now + 50,
+            live: true,
+            concepts: Some(vec![0]),
+            mode: NoteMode::Explain,
+        },
+        &pack_of,
+        now + 51,
+    );
+    assert_eq!(
+        exposure_text(&fx).lines().last().unwrap(),
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"shown","mode":"explain","pack":"typescript@1.1.0","concepts":[0]}}"#,
+            now + 50
+        )
+    );
+}
+
+#[test]
+fn revealed_once_per_note() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, Some(20));
+    let note_id = got[0].note_id.clone();
+
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: now + 10,
+            live: true,
+            concepts: Some(vec![20]),
+            mode: NoteMode::Recall,
+        },
+        &pack_of,
+        now + 11,
+    );
+    for at_ms in [now + 20, now + 30] {
+        notes.on_ack(
+            &ClientMsg::SyntaxNoteAck {
+                note_id: note_id.clone(),
+                event: NoteEvent::AnswerRevealed,
+                at_ms,
+                live: true,
+                concepts: Some(vec![20]),
+                mode: NoteMode::Recall,
+            },
+            &pack_of,
+            at_ms + 1,
+        );
+    }
+
+    let text = exposure_text(&fx);
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"shown""#))
+        .collect();
+    assert_eq!(shown.len(), 2, "the seed plus the ack: {text}");
+    assert_eq!(
+        *shown.last().unwrap(),
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"shown","mode":"recall","pack":"rust@1.2.0","concepts":[20]}}"#,
+            now + 10
+        ),
+        "the shown line records the mode the desk drew"
+    );
+    let revealed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"revealed""#))
+        .collect();
+    assert_eq!(revealed.len(), 1, "{text}");
+    assert_eq!(
+        revealed[0],
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"revealed","mode":"recall","pack":"rust@1.2.0","concepts":[20]}}"#,
+            now + 20
+        )
+    );
+}
+
+#[test]
+fn reveal_without_recall_presentation_writes_nothing() {
+    let mut fx = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    assert_eq!(got[0].recall, None);
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: got[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: now + 10,
+            live: true,
+            concepts: None,
+            mode: NoteMode::Explain,
+        },
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: got[0].note_id.clone(),
+            event: NoteEvent::AnswerRevealed,
+            at_ms: now + 20,
+            live: true,
+            concepts: None,
+            mode: NoteMode::Recall,
+        },
+        &pack_of,
+        now + 21,
+    );
+    let text = exposure_text(&fx);
+    assert!(!text.contains(r#""kind":"revealed""#), "{text}");
+}
+
+#[test]
+fn reveal_after_explain_render_writes_nothing() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, Some(20), "the daemon intended a recall note");
+    let note_id = got[0].note_id.clone();
+
+    // The desk's glossary no longer carries the question, so the frame explained instead.
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: now + 10,
+            live: true,
+            concepts: Some(vec![20]),
+            mode: NoteMode::Explain,
+        },
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id,
+            event: NoteEvent::AnswerRevealed,
+            at_ms: now + 20,
+            live: true,
+            concepts: Some(vec![20]),
+            mode: NoteMode::Recall,
+        },
+        &pack_of,
+        now + 21,
+    );
+    let text = exposure_text(&fx);
+    assert!(!text.contains(r#""kind":"revealed""#), "{text}");
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"shown""#))
+        .collect();
+    assert_eq!(shown.len(), 2, "the seed plus the ack: {text}");
+    assert!(
+        shown[1].contains(&format!(r#""ts":{}"#, now + 10))
+            && shown[1].contains(r#""mode":"explain""#),
+        "the shown line records the mode the desk actually drew: {text}"
+    );
+}
+
+#[test]
+fn reveal_without_a_render_writes_nothing() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, now);
+    assert_eq!(got[0].recall, Some(20), "the daemon intended a recall note");
+    notes.on_ack(
+        &ack(
+            &got[0].note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![20]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+    let text = exposure_text(&fx);
+    assert!(
+        !text.contains(r#""kind":"revealed""#),
+        "a reveal without a rendered presentation must not be recorded: {text}"
+    );
+}
+
+#[test]
+fn close_without_a_render_writes_nothing() {
+    let mut fx = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    notes.on_ack(
+        &ack(
+            &got[0].note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+    let text = exposure_text(&fx);
+    assert!(
+        !text.contains(r#""kind":"closed""#),
+        "a close without a rendered presentation must not be recorded: {text}"
+    );
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("closed edit_to_close_ms=")),
+        "the close diagnostic stays: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|line| line.contains("syntax-exposure:")),
+        "no exposure line is invented: {logs:?}"
+    );
+}
+
+#[test]
+fn empty_render_writes_nothing_and_follow_ups_stay_silent() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, now);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![20]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+
+    let text = exposure_text(&fx);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(r#""kind":"shown""#))
+            .count(),
+        1,
+        "only the seed line exists: {text}"
+    );
+    assert!(!text.contains(r#""kind":"revealed""#), "{text}");
+    assert!(!text.contains(r#""kind":"closed""#), "{text}");
+
+    let logs = notes.drain_log();
+    assert!(
+        logs.iter().any(|line| line.contains("edit_to_render_ms=")),
+        "the render diagnostic stays: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("closed edit_to_close_ms=")),
+        "the close diagnostic stays: {logs:?}"
+    );
+    assert!(
+        !logs.iter().any(|line| line.contains("syntax-exposure:")),
+        "an empty render must not log a spurious exposure skip: {logs:?}"
+    );
+}
+
+#[test]
+fn subset_render_missing_the_asked_concept_records_explain() {
+    let mut fx = Fixture::new();
+    let now = 12 * DAY_MS;
+    // Concept 0 is old enough to ask, but the frame draws only concept 1.
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[0])]);
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    assert_eq!(got[0].recall, Some(0));
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![1]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![0]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+
+    let text = exposure_text(&fx);
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"shown""#))
+        .collect();
+    assert_eq!(shown.len(), 2, "the seed plus the ack: {text}");
+    assert_eq!(
+        shown[1],
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"shown","mode":"explain","pack":"typescript@1.1.0","concepts":[1]}}"#,
+            now + 10
+        ),
+        "a recall claim that did not draw the asked concept is an explain frame"
+    );
+    assert!(
+        !text.contains(r#""kind":"revealed""#),
+        "the undrawn asked concept must not be revealed: {text}"
+    );
+    let closed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"closed""#))
+        .collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(
+        closed[0].contains(r#""mode":"explain""#) && closed[0].contains(r#""concepts":[1]"#),
+        "the close follows the render evidence: {text}"
+    );
+}
+
+#[test]
+fn recall_claim_on_an_explain_note_records_explain() {
+    let mut fx = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut fx, now);
+    assert_eq!(got[0].recall, None);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![0, 1]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::AnswerRevealed,
+            now + 20,
+            Some(vec![0]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 21,
+    );
+
+    let text = exposure_text(&fx);
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"shown""#))
+        .collect();
+    assert_eq!(shown.len(), 1, "{text}");
+    assert_eq!(
+        shown[0],
+        format!(
+            r#"{{"v":1,"ts":{},"kind":"shown","mode":"explain","pack":"typescript@1.1.0","concepts":[0,1]}}"#,
+            now + 10
+        ),
+        "an explain-only note cannot claim a recall presentation"
+    );
+    assert!(!text.contains(r#""kind":"revealed""#), "{text}");
+}
+
+#[test]
+fn closed_uses_the_remembered_render_mode() {
+    // A recall render with a contradictory explain close keeps the rendered mode.
+    let mut recall = Fixture::new();
+    let now = 12 * DAY_MS;
+    write_exposure(&recall, &[shown_line(now - RECALL_AFTER_MS, &[20])]);
+    let covered = recall.coverage();
+    let (mut notes, got) = try_note_at(&mut recall, covered, now);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![20]),
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 31,
+    );
+    let text = exposure_text(&recall);
+    let closed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"closed""#))
+        .collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(
+        closed[0].contains(r#""mode":"recall""#) && closed[0].contains(r#""concepts":[20]"#),
+        "the close follows the rendered recall mode: {text}"
+    );
+
+    // An explain render with a contradictory recall close keeps the rendered mode.
+    let mut explain = Fixture::new();
+    let now = 8 * DAY_MS;
+    let (mut notes, got) = concept_note_at(&mut explain, now);
+    let note_id = got[0].note_id.clone();
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            now + 10,
+            Some(vec![0, 1]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        now + 11,
+    );
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Closed,
+            now + 30,
+            None,
+            NoteMode::Recall,
+        ),
+        &pack_of,
+        now + 31,
+    );
+    let text = exposure_text(&explain);
+    let closed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""kind":"closed""#))
+        .collect();
+    assert_eq!(closed.len(), 1, "{text}");
+    assert!(
+        closed[0].contains(r#""mode":"explain""#) && closed[0].contains(r#""concepts":[0,1]"#),
+        "the close follows the rendered explain mode: {text}"
+    );
+}
+
+#[test]
+fn rendered_charge_and_restart_agree_across_midnight() {
+    let mut fx = Fixture::new();
+    let midnight = 12 * DAY_MS;
+    let covered = fx.coverage();
+    let (mut notes, got) = try_note_at(&mut fx, covered, midnight - 1_000);
+    let note_id = got[0].note_id.clone();
+
+    // The frame happened before midnight; the daemon receives the ack after it.
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            midnight - 1,
+            Some(vec![20]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        midnight + 1,
+    );
+    assert_eq!(
+        notes.days.get(&(20, None)),
+        Some(&((midnight - 1) / DAY_MS)),
+        "the charge follows the frame day, not the receipt day"
+    );
+
+    // A later frame on the new day charges the new day.
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            midnight + 2,
+            Some(vec![20]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        midnight + 3,
+    );
+    assert_eq!(notes.days.get(&(20, None)), Some(&(midnight / DAY_MS)));
+
+    // An older late ack must not move the charge backwards.
+    notes.on_ack(
+        &ack(
+            &note_id,
+            NoteEvent::Rendered,
+            midnight - 1,
+            Some(vec![20]),
+            NoteMode::Explain,
+        ),
+        &pack_of,
+        midnight + 4,
+    );
+    assert_eq!(
+        notes.days.get(&(20, None)),
+        Some(&(midnight / DAY_MS)),
+        "an older observation cannot uncap today"
+    );
+
+    let text = exposure_text(&fx);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(r#""kind":"shown""#))
+            .count(),
+        3,
+        "three real rendered writes: {text}"
+    );
+
+    // Restart reads the same log: the latest shown is on the new day, so the concept is capped.
+    let restarted = SyntaxNotes::new_at(fx.home_path(), midnight + 5);
+    assert_eq!(
+        restarted.days.get(&(20, None)),
+        Some(&(midnight / DAY_MS)),
+        "restart agrees with the in-memory charge"
+    );
+}
+
+#[test]
+fn daily_cap_survives_restart() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    let now = 20 * DAY_MS + 1_234;
+    write_exposure(
+        &fx,
+        &[shown_line(now, &[30]), shown_line(now, &[path_concept()])],
+    );
+    let mut notes = SyntaxNotes::new_at(fx.home_path(), now);
+    assert_eq!(
+        notes.days.get(&(30, None)),
+        Some(&(now / DAY_MS)),
+        "a non-path concept shown today is charged at startup"
+    );
+    assert!(
+        !notes.days.contains_key(&(path_concept(), None)),
+        "path concepts are never seeded"
+    );
+
+    fx.version("src/lib.rs", now - 400, RUST_LIB);
+    fx.version("src/lib.rs", now - 200, RUST_LIB_PALETTE_UNWRAP);
+    notes.on_edit(fx.edit(now - 500, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, now - 450, now - 100)],
+        fx.coverage(),
+        now - 90,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, now);
+    assert_eq!(
+        concepts(&got[0]),
+        vec![path_concept()],
+        "the seeded concept stays capped; the path concept still goes out"
+    );
+    assert_eq!(got[0].relations.len(), 1);
+}
+
+#[test]
+fn log_holds_no_code_or_paths() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    let now = 15 * DAY_MS;
+    write_exposure(&fx, &[shown_line(now - RECALL_AFTER_MS, &[path_concept()])]);
+    let covered = fx.coverage();
+    fx.version("src/lib.rs", now - 300, RUST_LIB);
+    fx.version("src/lib.rs", now - 200, RUST_LIB_PALETTE);
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(now - 500, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, now - 450, now - 100)],
+        covered,
+        now - 90,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), covered, 1, now);
+    let note = &got[0];
+    assert_eq!(note.recall, Some(path_concept()));
+    assert_eq!(note.relations.len(), 1, "{:?}", note.relations);
+
+    for (event, at_ms) in [
+        (NoteEvent::Rendered, now + 10),
+        (NoteEvent::AnswerRevealed, now + 20),
+        (NoteEvent::Closed, now + 30),
+    ] {
+        notes.on_ack(
+            &ClientMsg::SyntaxNoteAck {
+                note_id: note.note_id.clone(),
+                event,
+                at_ms,
+                live: true,
+                concepts: Some(vec![path_concept()]),
+                mode: NoteMode::Recall,
+            },
+            &pack_of,
+            at_ms + 1,
+        );
+    }
+
+    let text = exposure_text(&fx);
+    for needle in [
+        &note.file_rel,
+        &note.line,
+        &note.relations[0].path,
+        &note.card_id,
+        &note.note_id,
+    ] {
+        assert!(!text.contains(needle), "{needle} leaked into {text}");
+    }
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(r#""kind":"revealed""#))
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn unwritable_log_still_serves_notes() {
+    let mut fx = Fixture::new();
+    let now = 9 * DAY_MS;
+    // A file where the log directory belongs makes every append fail.
+    fs::write(fx.home_path().join("syntax"), b"not a directory").unwrap();
+    let mut notes = SyntaxNotes::new_at(fx.home_path(), now);
+    notes.drain_log();
+
+    fx.version("src/a.ts", now - 200, CONCEPT_FILE);
+    notes.on_edit(fx.edit(now - 500, "src/a.ts"));
+    notes.on_capture(
+        &[receipt(&fx.root, now - 450, now - 100)],
+        fx.coverage(),
+        now - 90,
+    );
+    let got = wait_notes(&mut notes, &fx.allowed(), fx.coverage(), 1, now);
+    assert_eq!(got.len(), 1, "a broken log must not stop notes");
+
+    notes.on_ack(
+        &ClientMsg::SyntaxNoteAck {
+            note_id: got[0].note_id.clone(),
+            event: NoteEvent::Rendered,
+            at_ms: now + 10,
+            live: true,
+            concepts: None,
+            mode: NoteMode::Explain,
+        },
+        &pack_of,
+        now + 11,
+    );
+    let logs = notes.drain_log();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("syntax-exposure:"))
+            .count(),
+        1,
+        "one bounded line reports the write failure: {logs:?}"
+    );
 }
 
 #[test]
@@ -753,7 +1643,9 @@ fn path_concept_capped_per_path_not_per_concept() {
             at_ms: day + 200_800,
             live: true,
             concepts: Some(vec![path_concept()]),
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         day + 200_801,
     );
     assert_eq!(
@@ -1685,7 +2577,9 @@ fn ack_logs_latency_line() {
             at_ms: 1_001_200,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         1_001_201,
     );
     assert_eq!(
@@ -1702,7 +2596,9 @@ fn ack_logs_latency_line() {
             at_ms: 1_002_000,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         1_002_001,
     );
     assert_eq!(
@@ -1743,7 +2639,9 @@ fn emit_stamp_includes_capture_to_drain_gap() {
             at_ms: 1_001_700,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         1_001_701,
     );
     assert_eq!(
@@ -1767,7 +2665,9 @@ fn unknown_ack_logs_nothing() {
             at_ms: 10,
             live: false,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         11,
     );
     assert!(notes.drain_log().is_empty());
@@ -1887,7 +2787,9 @@ fn log_lines_stay_on_one_line_for_control_characters() {
             at_ms: POST_MS + 400,
             live: true,
             concepts: None,
+            mode: NoteMode::Explain,
         },
+        &pack_of,
         POST_MS + 401,
     );
     let log = notes.drain_log();

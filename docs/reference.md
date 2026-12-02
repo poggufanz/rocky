@@ -529,9 +529,21 @@ Installed packs live under `ROCKY_HOME/packs/<id>/<version>/` (the default is `~
 
 No pack installed for a file's language means no syntax notes for that language. Rocky never downloads a pack automatically.
 
-While an agent edits, Desk can show one live note on the running activity row: the added line with its file and line number, and one row for each concept the installed pack explains. Click a row to read that concept's best practice; Close hides the note and keeps automatic notes quiet for the rest of that turn. Notes appear only while the Desk window is visible and never take focus. Desk shows at most two notes per turn, at least 60 seconds apart, and at most eight in a rolling hour; a concept the desk already drew is not sent again until the next UTC day. **Syntax notes while agents edit** in Desk Settings turns the live notes off. Concepts the desk cannot explain from its installed dictionary are omitted, and a note with none is not shown or acknowledged.
+While an agent edits, Desk can show one live note on the running activity row: the added line with its file and line number, and one row for each concept the installed pack explains. Click a row to read that concept's best practice; Close hides the note and keeps automatic notes quiet for the rest of that turn. Notes appear only while the Desk window is visible and never take focus. Desk shows at most two notes per turn, at least 60 seconds apart, and at most eight in a rolling hour; a concept the desk already drew is not sent again until the next UTC day. **Syntax notes while agents edit** in Desk Settings turns the live notes off. Concepts the desk cannot explain from its installed dictionary are omitted, and a note with none is not shown or acknowledged. A returning concept whose pack carries a recall question asks it first; see [Syntax exposure log and recall](#syntax-exposure-log-and-recall).
 
 For Rust, the live note also says what a written path on that line points at in the repo: an **In repo** row gives the definition's kind and `path:line`, and an **Item** row gives the called item's `impl` owner, its location, and the first sentence of its `///` doc comment, quoted and labeled as quoted. A glob import marks each row possible, and a definition read from another file rather than the captured edit is labeled as read from the working tree. Two or more matches are listed as candidates, while a path outside the repo, not found in the files checked, or stopped at the read budget says so instead of guessing. Relation rows appear only when the installed pack explains the path concept they belong to.
+
+### Syntax exposure log and recall
+
+Desk records each live syntax note it actually presented in `<ROCKY_HOME>/syntax/exposure.jsonl` (default `~/.rocky/syntax/exposure.jsonl`), a local append-only file separate from `memory.jsonl`. One JSON object per line carries every field:
+
+```json
+{"v":1,"ts":1764660000000,"kind":"shown","mode":"recall","pack":"rust@1.2.0","concepts":[35]}
+```
+
+`kind` is `shown` for a rendered note, `revealed` for a **Show answer** click, or `closed` for Close. `mode` is `explain` or `recall`, and `concepts` holds the wire ids of the concepts that frame actually showed. The log never holds code text, file paths, path or symbol names, card ids, or note ids, and it never leaves the machine. Startup reads at most the newest 1 MiB, skips the first partial line and any malformed line, and a write failure only adds one log line without stopping notes.
+
+A note asks a recall question when one of its concepts was shown before, that concept's most recent `shown` line is at least 24 hours old, and the installed pack carries a question for it. The first such concept in note order is the one asked, and a click is never treated as mastery. The daily cap is rebuilt from the log at startup; path-concept keys stay in memory because the log holds no path text.
 
 ## Project structure
 

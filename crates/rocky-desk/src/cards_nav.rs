@@ -29,6 +29,10 @@ pub enum CardAction {
         note_id: String,
         concept: u8,
     },
+    /// Reveals the answer to the live note's recall question, by the id it painted.
+    RevealSyntaxAnswer {
+        note_id: String,
+    },
     ToggleOriginal(String),
     /// Closes the live syntax note shown on the running activity row, by the id it painted.
     CloseSyntaxNote(String),

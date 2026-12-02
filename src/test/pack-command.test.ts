@@ -22,7 +22,7 @@ const bundledPacks = join(packageRoot, "packs");
 const PROCESS_TIMEOUT_MS = 30_000;
 const DATA_FILES = ["manifest.json", "concepts.json"] as const;
 /** The bundled latest version of each pack, asserted where an install picks it. */
-const LATEST_VERSIONS: Record<string, string> = { rust: "1.1.0", typescript: "1.0.0" };
+const LATEST_VERSIONS: Record<string, string> = { rust: "1.2.0", typescript: "1.1.0" };
 
 interface CliResult {
   status: number | null;
@@ -203,19 +203,19 @@ test("add installs the latest pinned version", () => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, "");
-  assert.equal(result.stderr, "rocky: Installed rust 1.1.0.\n");
+  assert.equal(result.stderr, "rocky: Installed rust 1.2.0.\n");
   assert.deepEqual(readMarker(home), {
     schema: 1,
-    packs: { rust: { version: "1.1.0", pinned: true } },
+    packs: { rust: { version: "1.2.0", pinned: true } },
   });
-  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.1.0"]);
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.2.0"]);
   assertBundledBytes(home, "rust");
 });
 
 test("add rejects a bundled file whose hash differs from the lock", () => {
   const home = temporaryDirectory("rocky-pack-home-");
   const source = copyBundledPacks();
-  const concepts = join(source, "rust", "1.1.0", "concepts.json");
+  const concepts = join(source, "rust", "1.2.0", "concepts.json");
   const bytes = readFileSync(concepts);
   bytes[0] = bytes[0] ^ 0xff;
   writeFileSync(concepts, bytes);
@@ -227,7 +227,7 @@ test("add rejects a bundled file whose hash differs from the lock", () => {
 
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /^rocky: Pack source failed verification\. Nothing changed\.$/mu);
-  assert.match(result.stderr, /^rust@1\.1\.0\/concepts\.json$/mu);
+  assert.match(result.stderr, /^rust@1\.2\.0\/concepts\.json$/mu);
   assert.equal(existsSync(markerPath(home)), false);
   assert.equal(existsSync(join(home, "packs", "rust")), false);
 });
@@ -240,11 +240,11 @@ test("add rewrites a malformed installed.json", () => {
   const result = runPack(home, ["add", "rust"]);
 
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /^rocky: Installed rust 1\.1\.0\.$/mu);
+  assert.match(result.stderr, /^rocky: Installed rust 1\.2\.0\.$/mu);
   assert.match(result.stderr, /installed\.json was unreadable and was rebuilt/u);
   assert.deepEqual(readMarker(home), {
     schema: 1,
-    packs: { rust: { version: "1.1.0", pinned: true } },
+    packs: { rust: { version: "1.2.0", pinned: true } },
   });
 });
 
@@ -283,7 +283,7 @@ test("remove deletes files and the installed entry", () => {
   assert.equal(existsSync(join(home, "packs", "typescript")), true);
   assert.deepEqual(readMarker(home), {
     schema: 1,
-    packs: { typescript: { version: "1.0.0", pinned: true } },
+    packs: { typescript: { version: "1.1.0", pinned: true } },
   });
 
   const again = runPack(home, ["remove", "rust"]);
@@ -303,9 +303,9 @@ test("unknown pack id lists available packs", () => {
 test("a tampered bundled copy leaves the installed pack untouched", () => {
   const home = temporaryDirectory("rocky-pack-home-");
   assert.equal(runPack(home, ["add", "rust"]).status, 0);
-  const installedConcepts = readFileSync(join(versionDirectory(home, "rust", "1.1.0"), "concepts.json"));
+  const installedConcepts = readFileSync(join(versionDirectory(home, "rust", "1.2.0"), "concepts.json"));
   const source = copyBundledPacks();
-  const concepts = join(source, "rust", "1.1.0", "concepts.json");
+  const concepts = join(source, "rust", "1.2.0", "concepts.json");
   const bytes = readFileSync(concepts);
   bytes[bytes.length - 1] = bytes[bytes.length - 1] ^ 0x01;
   writeFileSync(concepts, bytes);
@@ -318,19 +318,19 @@ test("a tampered bundled copy leaves the installed pack untouched", () => {
   assert.equal(result.status, 1, result.stderr);
   assert.deepEqual(readMarker(home), {
     schema: 1,
-    packs: { rust: { version: "1.1.0", pinned: true } },
+    packs: { rust: { version: "1.2.0", pinned: true } },
   });
   assert.deepEqual(
-    readFileSync(join(versionDirectory(home, "rust", "1.1.0"), "concepts.json")),
+    readFileSync(join(versionDirectory(home, "rust", "1.2.0"), "concepts.json")),
     installedConcepts,
   );
-  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.1.0"]);
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.2.0"]);
 });
 
 test("a same-version re-install repairs changed bytes", () => {
   const home = temporaryDirectory("rocky-pack-home-");
   assert.equal(runPack(home, ["add", "rust"]).status, 0);
-  const installed = join(versionDirectory(home, "rust", "1.1.0"), "concepts.json");
+  const installed = join(versionDirectory(home, "rust", "1.2.0"), "concepts.json");
   const bytes = readFileSync(installed);
   bytes[0] = bytes[0] ^ 0x01;
   writeFileSync(installed, bytes);
@@ -339,12 +339,12 @@ test("a same-version re-install repairs changed bytes", () => {
 
   assert.equal(result.status, 0, result.stderr);
   assertBundledBytes(home, "rust");
-  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.1.0"]);
+  assert.deepEqual(sortedEntries(join(home, "packs", "rust")), ["1.2.0"]);
 });
 
 test("add replaces a version directory with a tampered layout", () => {
   const home = temporaryDirectory("rocky-pack-home-");
-  const destination = seedBundledVersion(home, "rust", "1.1.0");
+  const destination = seedBundledVersion(home, "rust", "1.2.0");
   rmSync(join(destination, "manifest.json"));
   mkdirSync(join(destination, "manifest.json"));
   writeFileSync(join(destination, "unexpected.txt"), "left over\n", "utf8");
@@ -392,7 +392,7 @@ test("overlapping add and remove serialize and leave a coherent state", async ()
   if (installed === undefined) {
     assert.equal(existsSync(join(home, "packs", "rust")), false, "no entry must leave no pack files");
   } else {
-    assert.deepEqual(installed, { version: "1.1.0", pinned: true });
+    assert.deepEqual(installed, { version: "1.2.0", pinned: true });
     assertBundledBytes(home, "rust");
   }
 
@@ -400,7 +400,7 @@ test("overlapping add and remove serialize and leave a coherent state", async ()
   assert.equal(retry.status, 0, retry.stderr);
   assert.deepEqual(readMarker(home), {
     schema: 1,
-    packs: { rust: { version: "1.1.0", pinned: true } },
+    packs: { rust: { version: "1.2.0", pinned: true } },
   });
 });
 
@@ -517,8 +517,8 @@ test("two commands contending after an exited owner keep both marker entries", a
   assert.deepEqual(readMarker(home), {
     schema: 1,
     packs: {
-      rust: { version: "1.1.0", pinned: true },
-      typescript: { version: "1.0.0", pinned: true },
+      rust: { version: "1.2.0", pinned: true },
+      typescript: { version: "1.1.0", pinned: true },
     },
   });
   assert.deepEqual(sortedEntries(join(home, "packs")), ["installed.json", "rust", "typescript"]);
@@ -581,8 +581,8 @@ test("pack list prints one detail line per installed pack", () => {
   assert.equal(listed.status, 0, listed.stderr);
   assert.equal(listed.stdout, "");
   assert.match(listed.stderr, /^rocky: Installed syntax packs: 2\.$/mu);
-  assert.match(listed.stderr, /^rust 1\.1\.0 \(pinned\)$/mu);
-  assert.match(listed.stderr, /^typescript 1\.0\.0 \(pinned\)$/mu);
+  assert.match(listed.stderr, /^rust 1\.2\.0 \(pinned\)$/mu);
+  assert.match(listed.stderr, /^typescript 1\.1\.0 \(pinned\)$/mu);
 });
 
 test("dynamic pack text cannot insert terminal control characters", () => {
