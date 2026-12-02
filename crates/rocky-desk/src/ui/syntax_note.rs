@@ -58,14 +58,24 @@ pub(crate) fn relation_rows(rel: &SyntaxRelation, lang: UiLang) -> Vec<RelationR
             if items.is_empty() {
                 return Vec::new();
             }
-            vec![text_row(
+            let mut row = text_row(
                 lang,
                 &CardMsg::SyntaxRelationInRepo,
                 &rel.path,
                 &CardMsg::SyntaxRelationCandidates {
                     items: items.clone(),
                 },
-            )]
+            );
+            // One row lists every candidate, so any definition read from the working tree
+            // discloses the mixed read for the whole list. An ambiguous list is never a glob
+            // `possible`.
+            push_resolution(
+                &mut row.detail,
+                false,
+                items.iter().any(|item| item.working_tree),
+                lang,
+            );
+            vec![row]
         }
         RelationOutcome::External { crate_name } => vec![text_row(
             lang,
@@ -566,6 +576,11 @@ mod tests {
     }
 
     fn candidates() -> SyntaxRelation {
+        candidates_with_working_tree(false, false)
+    }
+
+    /// Two `Palette` definitions, each optionally read from the working tree.
+    fn candidates_with_working_tree(first: bool, second: bool) -> SyntaxRelation {
         SyntaxRelation {
             path: "Palette".into(),
             span: [0, 7],
@@ -573,10 +588,12 @@ mod tests {
                 items: vec![
                     RelatedItem {
                         file_rel: "src/a.rs".into(),
+                        working_tree: first,
                         ..related("Palette", ItemKind::Struct, 1)
                     },
                     RelatedItem {
                         file_rel: "src/b.rs".into(),
+                        working_tree: second,
                         ..related("Palette", ItemKind::Struct, 2)
                     },
                 ],
@@ -735,6 +752,28 @@ mod tests {
             UiLang::En,
         );
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn candidates_disclose_a_working_tree_read() {
+        // One candidate read from the working tree marks the whole list: the row cannot say
+        // which entry came from where, so it discloses the mixed read.
+        let mixed = relation_rows(&candidates_with_working_tree(true, false), UiLang::En);
+        assert_eq!(
+            mixed[0].detail,
+            "2 candidates: Palette (src/a.rs:1), Palette (src/b.rs:2) \u{00b7} read from working tree"
+        );
+        assert_eq!(
+            relation_rows(&candidates_with_working_tree(false, true), UiLang::Id)[0].detail,
+            "2 kandidat: Palette (src/a.rs:1), Palette (src/b.rs:2) \u{00b7} dibaca dari working tree"
+        );
+
+        // Every candidate came from the captured edit: nothing to disclose.
+        let captured = relation_rows(&candidates(), UiLang::En);
+        assert!(!captured[0].detail.contains("working tree"));
+
+        // A candidate list is one row, and an ambiguous list is never a glob `possible`.
+        assert!(!mixed[0].detail.contains("possible"));
     }
 
     #[test]
