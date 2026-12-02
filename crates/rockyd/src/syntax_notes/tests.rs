@@ -18,7 +18,7 @@ use crate::capture::CaptureResult;
 use crate::cards::WINDOW_CAP_MS;
 use crate::cards::card_id;
 use crate::cards::store::MAX_OBJECT_BYTES;
-use crate::syntax_pack::PackCoverage;
+use crate::syntax_pack::{InstalledPacks, PackCoverage};
 
 /// One UTC day in Unix milliseconds.
 const DAY_MS: u64 = 86_400_000;
@@ -47,6 +47,9 @@ const RUST_LIB_PALETTE_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {
 
 /// The same crate root with a second path line whose own relation must survive the drain.
 const RUST_LIB_PALETTE_UNWRAP_AND_CARD_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    let _ = theme::Palette::dark().unwrap();\n    let _ = card::Card::new().unwrap();\n}\n";
+
+/// An edit that adds an unsupported `use` line before a supported `unwrap` line.
+const RUST_LIB_USE_THEN_UNWRAP: &str = "mod card;\nmod theme;\n\npub fn build() {\n    let _ = 1;\n    use std::fmt::Debug;\n    let _ = theme::Palette::dark().unwrap();\n}\n";
 
 const RUST_THEME: &str = "pub struct Palette;\n\nimpl Palette {\n    /// Builds the dark palette.\n    pub fn dark() -> Palette {\n        Palette\n    }\n}\n";
 
@@ -311,6 +314,25 @@ fn note_ids(notes: &[SyntaxNote]) -> Vec<String> {
 
 fn concepts(note: &SyntaxNote) -> Vec<u8> {
     note.notes.iter().map(|note| note.concept).collect()
+}
+
+/// Copies the bundled `rust@1.0.0` pack into the fixture home and loads its coverage.
+fn rust_1_0_0_coverage(fx: &Fixture) -> PackCoverage {
+    let home = fx.home_path();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packs/rust/1.0.0");
+    let destination = home.join("packs").join("rust").join("1.0.0");
+    fs::create_dir_all(&destination).unwrap();
+    for name in ["manifest.json", "concepts.json"] {
+        fs::copy(source.join(name), destination.join(name)).unwrap();
+    }
+    fs::write(
+        home.join("packs").join("installed.json"),
+        r#"{"schema":1,"packs":{"rust":{"version":"1.0.0","pinned":true}}}"#,
+    )
+    .unwrap();
+    let (packs, logs) = InstalledPacks::load(&home);
+    assert!(logs.is_empty(), "{logs:?}");
+    packs.coverage()
 }
 
 /// Releases the worker gate even when an assertion fails.
@@ -609,6 +631,70 @@ fn rust_path_edit_carries_relation() {
     );
     assert_eq!(item.file_rel, "src/theme.rs");
     assert!(item.working_tree);
+}
+
+#[test]
+fn rust_1_0_0_skips_unsupported_use_line_for_unwrap_note() {
+    let mut fx = Fixture::new();
+    fx.rust_repo();
+    fx.version("src/lib.rs", 200_200, RUST_LIB);
+    fx.version("src/lib.rs", 200_300, RUST_LIB_USE_THEN_UNWRAP);
+    let covered = rust_1_0_0_coverage(&fx);
+    assert!(
+        covered.covers_concept(SyntaxConceptId::Unwrap.wire_id()),
+        "the 1.0.0 pack carries the unwrap concept"
+    );
+    assert!(
+        !covered.covers_concept(SyntaxConceptId::UseImport.wire_id()),
+        "the 1.0.0 pack predates the use concepts"
+    );
+
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(200_000, "src/lib.rs"));
+    notes.on_capture(&[receipt(&fx.root, 200_050, 200_500)], covered, 200_501);
+
+    let got = wait_notes(&mut notes, &fx.allowed(), covered, 1, 200_700);
+    assert_eq!(
+        got[0].line, "let _ = theme::Palette::dark().unwrap();",
+        "the unsupported use line must not crowd out the supported unwrap line"
+    );
+    assert_eq!(concepts(&got[0]), vec![SyntaxConceptId::Unwrap.wire_id()]);
+    assert!(
+        got[0].relations.is_empty(),
+        "no path relation survives when the path concept is unsupported: {:?}",
+        got[0].relations
+    );
+}
+
+#[test]
+fn drain_drops_concepts_missing_from_the_current_pack() {
+    let mut fx = Fixture::new();
+    fx.version("src/lib.rs", 200_200, RUST_LIB);
+    fx.version("src/lib.rs", 200_300, RUST_LIB_USE_THEN_UNWRAP);
+    let covered = rust_1_0_0_coverage(&fx);
+
+    // Dispatch under full coverage, so the note the worker builds is the unsupported use line.
+    let mut notes = fx.notes();
+    notes.on_edit(fx.edit(200_000, "src/lib.rs"));
+    notes.on_capture(
+        &[receipt(&fx.root, 200_050, 200_500)],
+        PackCoverage::all(),
+        200_501,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while notes.pending_notes() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the dispatch produced no pending note"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let got = notes.service(&fx.allowed(), covered, true, 200_700);
+    assert!(
+        got.is_empty(),
+        "a concept the current pack lacks must not drain: {got:?}"
+    );
 }
 
 #[test]

@@ -27,8 +27,9 @@ pub(super) fn annotated_rows(
     after: &str,
     diff: &TextDiff<'_, '_, str>,
     covered: &dyn Fn(Lang) -> bool,
+    skip: &dyn Fn(u8, &str) -> bool,
 ) -> HashMap<usize, Vec<DiffLine>> {
-    annotated_rows_with_skip(path, before, after, diff, covered, &|_, _| false, None)
+    annotated_rows_with_skip(path, before, after, diff, covered, skip, None)
 }
 
 /// The first added line a live note can point at.
@@ -549,7 +550,7 @@ mod tests {
         let before = "type Hooks = {\n};\n";
         let after = "type Hooks = {\n    matcher?: unknown;\n};\n";
         let diff = TextDiff::from_lines(before, after);
-        annotated_rows("hooks.ts", before, after, &diff, covered)
+        annotated_rows("hooks.ts", before, after, &diff, covered, &|_, _| false)
             .into_values()
             .flatten()
             .flat_map(|line| line.syntax_notes.into_iter().map(|note| note.concept))
@@ -669,7 +670,7 @@ mod tests {
         let after = format!("type T = {{\n    {filler}zz?: unknown;\n    y?: unknown;\n}};\n");
 
         let diff = TextDiff::from_lines(before, &after);
-        let annotated = annotated_rows("t.ts", before, &after, &diff, &|_| true);
+        let annotated = annotated_rows("t.ts", before, &after, &diff, &|_| true, &|_, _| false);
         assert!(
             annotated.contains_key(&1),
             "the long row must carry concepts or this test proves nothing"

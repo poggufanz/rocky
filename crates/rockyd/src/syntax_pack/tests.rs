@@ -638,6 +638,38 @@ fn typescript_only_installed_coverage_annotates_ts_and_skips_rust() {
     assert!(notes.is_empty(), "{notes:?}");
 }
 
+#[test]
+fn rust_1_0_0_installed_coverage_skips_concepts_the_release_lacks() {
+    let home = tempfile::tempdir().unwrap();
+    install_release(home.path(), "rust", "1.0.0");
+    write_marker(home.path(), &pinned_marker("rust", "1.0.0"));
+    let (packs, logs) = InstalledPacks::load(home.path());
+    assert!(logs.is_empty(), "{logs:?}");
+    let coverage = packs.coverage();
+
+    let before = "fn build() {\n    let _ = 1;\n}\n";
+    let after =
+        "fn build() {\n    use std::fmt::Debug;\n    let _ = theme::Palette::dark().unwrap();\n}\n";
+    let card = card("src/lib.rs");
+    let msg = build_block_diff_with(1, &card, 1, 0, true, coverage, |sha| {
+        ObjectRead::Text(if sha == "old" { before } else { after }.to_string())
+    });
+
+    let notes = notes_in(msg);
+    assert!(
+        !notes.contains(&SyntaxConceptId::UseImport.wire_id()),
+        "the 1.0.0 pack cannot explain a use line: {notes:?}"
+    );
+    assert!(
+        !notes.contains(&SyntaxConceptId::TypePath.wire_id()),
+        "the 1.0.0 pack cannot explain a type path: {notes:?}"
+    );
+    assert!(
+        notes.contains(&SyntaxConceptId::Unwrap.wire_id()),
+        "the supported concept still gets its chip: {notes:?}"
+    );
+}
+
 fn notes_in(msg: ServerMsg) -> Vec<u8> {
     let ServerMsg::BlockDiff { lines, .. } = msg else {
         panic!("expected a block diff, got {msg:?}");

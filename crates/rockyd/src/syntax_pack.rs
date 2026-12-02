@@ -37,6 +37,9 @@ const CAUSAL_WORDS: [&str; 3] = ["fixed by", "caused", "because"];
 pub struct PackCoverage {
     typescript: bool,
     rust: bool,
+    /// Bit per supported syntax concept wire id, so a pack release that predates a concept
+    /// never selects a line or note that release cannot explain.
+    concepts: u128,
 }
 
 impl PackCoverage {
@@ -45,6 +48,7 @@ impl PackCoverage {
         Self {
             typescript: true,
             rust: true,
+            concepts: u128::MAX,
         }
     }
 
@@ -57,6 +61,11 @@ impl PackCoverage {
         }
     }
 
+    /// Whether an installed pack carries the concept with this wire id.
+    pub fn covers_concept(self, wire: u8) -> bool {
+        u32::from(wire) < u128::BITS && (self.concepts & (1u128 << wire)) != 0
+    }
+
     fn with(self, pack: PackLanguage) -> Self {
         match pack {
             PackLanguage::Typescript => Self {
@@ -65,6 +74,17 @@ impl PackCoverage {
             },
             PackLanguage::Rust => Self { rust: true, ..self },
         }
+    }
+
+    /// Marks `pack` covered and records exactly the concepts its loaded entries carry.
+    fn with_entries(self, pack: PackLanguage, entries: &[GlossaryEntry]) -> Self {
+        let mut coverage = self.with(pack);
+        for entry in entries {
+            if entry.concept < u128::BITS as u8 {
+                coverage.concepts |= 1u128 << entry.concept;
+            }
+        }
+        coverage
     }
 }
 
@@ -165,7 +185,7 @@ impl InstalledPacks {
                 &mut lock,
             ) {
                 Ok(entries) => {
-                    installed.coverage = installed.coverage.with(pack);
+                    installed.coverage = installed.coverage.with_entries(pack, &entries);
                     installed.glossary.packs.push(PackInfo {
                         id,
                         version: record.version,

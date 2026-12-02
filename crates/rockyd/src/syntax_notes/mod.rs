@@ -597,10 +597,12 @@ impl SyntaxNotes {
                 continue;
             }
             queued.note.notes.retain(|note| {
-                self.days
-                    .get(&note_day_key(note, &queued.note.line))
-                    .copied()
-                    != Some(today)
+                covered.covers_concept(note.concept)
+                    && self
+                        .days
+                        .get(&note_day_key(note, &queued.note.line))
+                        .copied()
+                        != Some(today)
             });
             // A relation belongs to the path note it was resolved for. A path occurrence capped
             // after dispatch must take its relation with it, so a note never carries a row for a
@@ -966,7 +968,9 @@ fn run_job(
 
     let mut pending = Vec::new();
     let covered = |lang| job.covered.covers(lang);
-    let skip = |concept: u8, text: &str| job.shown_today.contains(&day_key(concept, text));
+    let skip = |concept: u8, text: &str| {
+        !job.covered.covers_concept(concept) || job.shown_today.contains(&day_key(concept, text))
+    };
     for version in candidates {
         if started.elapsed().saturating_sub(relation_time) >= budget {
             send_log(results, &abandoned(job, budget_ms));
