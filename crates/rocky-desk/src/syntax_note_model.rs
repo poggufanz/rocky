@@ -111,6 +111,11 @@ impl FrameSlot {
     fn take(&self) -> Option<FrameSeen> {
         self.0.presented.borrow_mut().take()
     }
+
+    /// Whether a presented frame waits to be confirmed or refused.
+    pub fn has_frame(&self) -> bool {
+        self.0.presented.borrow().is_some()
+    }
 }
 
 /// The note the panel shows until its row, its turn, or the user ends it.
@@ -204,6 +209,27 @@ impl SyntaxNoteModel {
         }
     }
 
+    /// The drawn mode of an admitted note: a recall question only when the asked concept is one
+    /// admission kept. A wider dictionary may explain a concept the note was admitted without,
+    /// but that note may never ask about or draw it.
+    fn shown_drawn_mode(
+        shown: &ShownNote,
+        glossary: &SyntaxGlossaryModel,
+        lang: UiLang,
+    ) -> NoteMode {
+        match Self::drawn_mode(&shown.note, glossary, lang) {
+            NoteMode::Recall
+                if shown
+                    .note
+                    .recall
+                    .is_some_and(|concept| shown.concepts.contains(&concept)) =>
+            {
+                NoteMode::Recall
+            }
+            _ => NoteMode::Explain,
+        }
+    }
+
     /// The mode the visible note draws now.
     ///
     /// Until the `Rendered` ack, the served dictionary decides. After the ack, a note the daemon
@@ -213,7 +239,7 @@ impl SyntaxNoteModel {
         let Some(shown) = self.shown.as_ref() else {
             return NoteMode::Explain;
         };
-        let drawn = Self::drawn_mode(&shown.note, glossary, lang);
+        let drawn = Self::shown_drawn_mode(shown, glossary, lang);
         match shown.rendered_mode {
             None | Some(NoteMode::Recall) => drawn,
             Some(NoteMode::Explain) => NoteMode::Explain,
@@ -263,6 +289,18 @@ impl SyntaxNoteModel {
     /// Whether the reader revealed the visible note's recall answer.
     pub fn answer_revealed(&self) -> bool {
         self.shown.as_ref().is_some_and(|shown| shown.revealed)
+    }
+
+    /// Whether the visible note still waits for its one `Rendered` ack.
+    pub fn awaiting_ack(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|shown| shown.rendered_ack_ms.is_none())
+    }
+
+    /// Whether a presented frame waits to be confirmed or refused.
+    pub fn frame_pending(&self) -> bool {
+        self.frames.has_frame()
     }
 
     /// Expands or collapses one known concept's best practice. Returns whether the panel must
@@ -393,7 +431,7 @@ impl SyntaxNoteModel {
         }
         let (note_id, key, card_id, mode, concepts) = {
             let shown = self.shown.as_mut()?;
-            let mode = Self::drawn_mode(&shown.note, glossary, lang);
+            let mode = Self::shown_drawn_mode(shown, glossary, lang);
             if shown.rendered_ack_ms.is_some()
                 || shown.note.note_id != frame.note_id
                 || shown.note.key != frame.key
@@ -488,10 +526,21 @@ impl SyntaxNoteModel {
         if concepts.is_empty() {
             return self.drop_shown(now_ms);
         }
+        let pending = shown.rendered_ack_ms.is_none();
+        let recall_pending = shown
+            .note
+            .recall
+            .is_some_and(|concept| shown.concepts.contains(&concept));
         if concepts == shown.concepts {
+            if pending && recall_pending {
+                // A dictionary refresh can add or remove the recall question while every
+                // concept id stays the same. The frame painted before it carries the old mode,
+                // so revoke it and let the next paint supply the current mode.
+                self.frames.clear();
+                return true;
+            }
             return false;
         }
-        let pending = shown.rendered_ack_ms.is_none();
         let open = self
             .open_concept
             .filter(|concept| concepts.contains(concept));
@@ -516,7 +565,7 @@ impl SyntaxNoteModel {
         now_ms: u64,
     ) -> Option<ClientMsg> {
         let shown = self.shown.take()?;
-        let mode = Self::drawn_mode(&shown.note, glossary, lang);
+        let mode = Self::shown_drawn_mode(&shown, glossary, lang);
         self.frames.clear();
         self.open_concept = None;
         self.notes.remember(&shown.note.note_id, now_ms);
@@ -1529,6 +1578,49 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_expansion_never_asks_about_a_concept_the_note_was_admitted_without() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let only_rust = glossary(&[(20, "rust@1.0.0")]);
+        let mut note = multi_note("n1", &k, "c1", 1_000, &[20, 21]);
+        note.recall = Some(21);
+        assert!(model.on_note(note, &live(&[&k]), true, &only_rust, 1_005));
+        assert_eq!(model.known_concepts(), &[20], "21 was never admitted");
+
+        // The refresh keeps every id but adds 21 and its question. The admitted note may not
+        // ask about a concept it was admitted without, so it still explains.
+        let mut wider = rust_and_ts();
+        let mut first = wider.entry(20).expect("first entry").clone();
+        first.recall = None;
+        let mut second = wider.entry(21).expect("second entry").clone();
+        second.recall = Some(localized("What is this?", "Apa ini?"));
+        wider.replace(SyntaxGlossary {
+            packs: Vec::new(),
+            entries: vec![first, second],
+        });
+        assert!(!model.prune_glossary(&wider, 1_030));
+        assert_eq!(model.shown_mode(&wider, UiLang::En), NoteMode::Explain);
+
+        frame_drawing_mode(&model, "n1", &k, &[21], NoteMode::Recall, 1_040);
+        assert!(
+            model
+                .confirm_frame(&live(&[&k]), true, &wider, UiLang::En)
+                .is_none(),
+            "evidence for a concept the note was admitted without is not charged"
+        );
+        frame_drawing_mode(&model, "n1", &k, &[20], NoteMode::Explain, 1_050);
+        let ack = model
+            .confirm_frame(&live(&[&k]), true, &wider, UiLang::En)
+            .expect("the admitted row is acked");
+        assert_eq!(acked_mode(&ack), NoteMode::Explain);
+        assert_eq!(acked_concepts(&ack), Some(vec![20]));
+        assert!(
+            model.reveal("n1", 1_100).is_none(),
+            "no question about the unadmitted concept was asked"
+        );
+    }
+
+    #[test]
     fn dictionary_shrink_after_the_ack_keeps_the_rendered_evidence() {
         let mut model = SyntaxNoteModel::new();
         let k = key("s1", "");
@@ -2055,6 +2147,40 @@ mod tests {
             model.shown_mode(&recall_glossary(), UiLang::En),
             NoteMode::Recall,
             "before the one ack, a refreshed question can still be asked"
+        );
+    }
+
+    #[test]
+    fn recall_glossary_change_revokes_the_pending_frame() {
+        let mut model = SyntaxNoteModel::new();
+        let k = key("s1", "");
+        let fallback = glossary(&[(KNOWN, "rust@1.0.0")]);
+        assert!(model.on_note(
+            recall_note("n1", &k, "c1", 1_000),
+            &live(&[&k]),
+            true,
+            &fallback,
+            1_005
+        ));
+        frame_drawing_mode(&model, "n1", &k, &[KNOWN], NoteMode::Explain, 1_040);
+        assert!(model.frame_pending());
+
+        // The refresh adds the question while every concept id stays the same. The frame
+        // painted before it carries the old mode and must not suppress the fresh paint.
+        let recalled = recall_glossary();
+        assert!(model.prune_glossary(&recalled, 1_050));
+        assert!(!model.frame_pending(), "the stale frame is revoked");
+        assert_eq!(model.shown_mode(&recalled, UiLang::En), NoteMode::Recall);
+
+        frame_drawing_mode(&model, "n1", &k, &[KNOWN], NoteMode::Recall, 1_060);
+        let ack = model
+            .confirm_frame(&live(&[&k]), true, &recalled, UiLang::En)
+            .expect("the fresh recall frame is acked");
+        assert_eq!(acked_mode(&ack), NoteMode::Recall);
+        assert_eq!(acked_concepts(&ack), Some(vec![KNOWN]));
+        assert!(
+            model.reveal("n1", 1_070).is_some(),
+            "the reveal uses the answer the refreshed frame asked about"
         );
     }
 
