@@ -18,7 +18,7 @@ use crate::atlas_model::time_scale::{BREAK_W, hidden_text};
 use crate::atlas_model::{SkyWindow, StepRef};
 use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
-use crate::ui::harness::{HarnessKind, session_badge_with_theme};
+use crate::ui::harness::{HarnessKind, session_badge_with_tooltip};
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 
@@ -278,8 +278,16 @@ fn label_column(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, height: f3
         .bands
         .iter()
         .zip(tops)
-        .map(|(band, top)| band_label(theme, lang, band, top));
+        .enumerate()
+        .map(|(idx, (band, top))| band_label(theme, lang, idx, band, top));
     div().relative().h(px(height)).children(bands)
+}
+
+fn band_badge_id(idx: usize, band: &SkyBand) -> String {
+    format!(
+        "atlas-sky-session:{idx}:{}:{}",
+        band.key.session_id, band.key.agent_id
+    )
 }
 
 fn row_name(lang: UiLang, band: &SkyBand, row: RowKind) -> String {
@@ -296,7 +304,7 @@ fn row_name(lang: UiLang, band: &SkyBand, row: RowKind) -> String {
 }
 
 /// One band's left cell: harness icon with status dot, branch, row names.
-fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> Div {
+fn band_label(theme: &ThemePalette, lang: UiLang, idx: usize, band: &SkyBand, top: f32) -> Div {
     let kind = HarnessKind::from_id(band.harness.as_deref());
     let mut cell = div()
         .absolute()
@@ -309,8 +317,10 @@ fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> D
                 .absolute()
                 .top(px(6.0))
                 .left_0()
-                .child(session_badge_with_theme(
+                .child(session_badge_with_tooltip(
                     theme,
+                    lang,
+                    band_badge_id(idx, band),
                     &kind,
                     band.status,
                     px(BADGE_ICON),
@@ -604,8 +614,8 @@ mod tests {
     use rocky_proto::pipe::{AgentKey, Status};
 
     use super::{
-        PLOT_MIN_W, drawable_width, plot_gutter, plot_scroller, plot_surface, plot_width,
-        star_hit_box,
+        BAND_LABEL_W, PLOT_MIN_W, band_badge_id, band_label, drawable_width, plot_gutter,
+        plot_scroller, plot_surface, plot_width, star_hit_box,
     };
     use crate::atlas_model::SkyWindow;
     use crate::atlas_model::StepRef;
@@ -613,6 +623,7 @@ mod tests {
         LIVE_RADIUS, QuietNote, RowKind, SkyBand, SkyChart, Star, StarKind, SubLane,
     };
     use crate::atlas_model::time_scale::TimeScale;
+    use crate::i18n::UiLang;
     use crate::ui::atlas::sky_paint::{ROW_H, TITLE_H, band_height, plot_height, row_y, title_y};
     use crate::ui::theme::ThemePalette;
 
@@ -721,5 +732,38 @@ mod tests {
         assert_eq!(size.width, size.height);
         assert!(size.width.is_some());
         assert!(hit.style().corner_radii.top_left.is_some());
+    }
+
+    #[test]
+    fn band_badge_ids_are_distinct_and_band_label_keeps_compact_geometry() {
+        use crate::ui::theme::ThemeMode;
+        use std::collections::HashSet;
+
+        let mut b0 = band(false, 0);
+        b0.harness = Some("claude-code".into());
+        b0.status = Status::Working;
+        let mut b1 = band(true, 0);
+        b1.key.agent_id = "sub-1".into();
+        b1.harness = Some("codex".into());
+        b1.status = Status::NeedsYou;
+        let mut b2 = band(false, 1);
+        b2.key.session_id = "s2".into();
+        b2.status = Status::Failed;
+
+        let ids = [
+            band_badge_id(0, &b0),
+            band_badge_id(1, &b1),
+            band_badge_id(2, &b2),
+        ];
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+
+        for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
+            for lang in [UiLang::En, UiLang::Id] {
+                let mut cell = band_label(theme, lang, 0, &b0, 12.0);
+                let style = cell.style();
+                assert_eq!(style.size.width, Some(px(BAND_LABEL_W - 2.0).into()));
+                assert_eq!(style.size.height, Some(px(band_height(&b0)).into()));
+            }
+        }
     }
 }

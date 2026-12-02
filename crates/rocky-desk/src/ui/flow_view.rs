@@ -21,7 +21,7 @@ use crate::flow_model::{EdgeKind, FlowGraph, RecordedTurn, SessionTab, SessionTa
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::card_detail::{SectionInset, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction};
-use crate::ui::harness::{HarnessKind, session_badge_with_theme};
+use crate::ui::harness::{HarnessKind, session_badge_tooltip, session_badge_with_theme};
 use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction, control, count_badge};
@@ -40,13 +40,13 @@ pub(crate) fn timeline_tabs<T: 'static>(
     let selected = tabs.selected.map(|s| s.id.as_str());
     let mut recent = div().flex().flex_wrap().items_center().gap_2();
     for session in &tabs.recent {
-        recent = recent.child(session_tab(theme, project, session, selected, cx, on));
+        recent = recent.child(session_tab(theme, lang, project, session, selected, cx, on));
     }
     if let Some(session) = tabs
         .selected
         .filter(|s| !earlier_open && tabs.earlier.contains(s))
     {
-        recent = recent.child(session_tab(theme, project, session, selected, cx, on));
+        recent = recent.child(session_tab(theme, lang, project, session, selected, cx, on));
     }
     if !tabs.earlier.is_empty() {
         recent = recent.child(
@@ -73,7 +73,7 @@ pub(crate) fn timeline_tabs<T: 'static>(
             )),
         );
         for session in &tabs.earlier {
-            list = list.child(session_tab(theme, project, session, selected, cx, on));
+            list = list.child(session_tab(theme, lang, project, session, selected, cx, on));
         }
         strip = strip.child(
             div()
@@ -89,8 +89,17 @@ pub(crate) fn timeline_tabs<T: 'static>(
     strip
 }
 
+fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
+    let kind = HarnessKind::from_id(session.harness.as_deref());
+    vec![
+        TooltipLine::text(&session.title),
+        session_badge_tooltip(lang, &kind, session.status),
+    ]
+}
+
 fn session_tab<T: 'static>(
     theme: &'static ThemePalette,
+    lang: UiLang,
     project: &ProjectId,
     session: &SessionTab,
     selected: Option<&str>,
@@ -99,7 +108,7 @@ fn session_tab<T: 'static>(
 ) -> impl IntoElement {
     let project = project.clone();
     let id = session.id.clone();
-    let title = TooltipLine::text(&session.title);
+    let lines = session_tab_tooltip(lang, session);
     control(theme, format!("flow-session:{id}"), selected == Some(&id))
         .max_w_full()
         .child(session_badge_with_theme(
@@ -115,7 +124,7 @@ fn session_tab<T: 'static>(
                 .truncate()
                 .child(session.title.clone()),
         )
-        .tooltip(move |window, cx| tooltip_view(theme, vec![title.clone()], window, cx))
+        .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
                 this,
@@ -793,5 +802,53 @@ mod tests {
         // Two rows centered among four start one row down.
         assert_eq!(row_y(0, 2, 4), PAD_Y + ROW_H + ROW_H / 2.0);
         assert_eq!(row_y(0, 4, 4), PAD_Y + ROW_H / 2.0);
+    }
+
+    #[test]
+    fn session_tab_tooltip_preserves_title_and_names_status_in_both_languages() {
+        use crate::i18n::{Msg, tr};
+        use rocky_proto::pipe::Status;
+
+        let working = SessionTab {
+            id: "s1".into(),
+            harness: Some("claude-code".into()),
+            title: "Fix auth retry loop".into(),
+            status: Status::Working,
+            last_ms: 100,
+            last_step_ms: Some(100),
+        };
+        let failed = SessionTab {
+            id: "s2".into(),
+            harness: None,
+            title: "Check migration".into(),
+            status: Status::Failed,
+            last_ms: 90,
+            last_step_ms: None,
+        };
+        for lang in [UiLang::En, UiLang::Id] {
+            let lines = session_tab_tooltip(lang, &working);
+            assert_eq!(
+                lines,
+                vec![
+                    TooltipLine::text("Fix auth retry loop"),
+                    TooltipLine::text(format!(
+                        "Claude Code \u{00b7} {}",
+                        tr(lang, &Msg::Status(Status::Working))
+                    )),
+                ]
+            );
+            let lines = session_tab_tooltip(lang, &failed);
+            let expected_agent = workspace_text(lang, "Agent", "Agen");
+            assert_eq!(
+                lines,
+                vec![
+                    TooltipLine::text("Check migration"),
+                    TooltipLine::text(format!(
+                        "{expected_agent} \u{00b7} {}",
+                        tr(lang, &Msg::Status(Status::Failed))
+                    )),
+                ]
+            );
+        }
     }
 }

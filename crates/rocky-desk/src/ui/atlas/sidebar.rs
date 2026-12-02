@@ -5,9 +5,9 @@ use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, px, rgb};
 
 use super::{AtlasAction, OnAtlasAction};
 use crate::atlas_model::ProjectId;
-use crate::atlas_model::projects::{ProjectRow, ProjectState};
+use crate::atlas_model::projects::{ProjectRow, ProjectState, SessionChip};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
-use crate::ui::harness::{HarnessKind, session_badge_with_theme};
+use crate::ui::harness::{HarnessKind, session_badge_with_tooltip};
 use crate::ui::status::{failures_chip, status_pill};
 use crate::ui::theme::ThemePalette;
 use rocky_proto::pipe::Status;
@@ -152,12 +152,21 @@ fn name_line(theme: &ThemePalette, lang: UiLang, name: &str, state: ProjectState
         .child(state_el)
 }
 
+fn session_badge_id(project: &ProjectId, idx: usize, chip: &SessionChip) -> String {
+    format!(
+        "atlas-project-session:{}:{idx}:{}:{}",
+        project.0, chip.key.session_id, chip.key.agent_id
+    )
+}
+
 fn badge_line(theme: &ThemePalette, lang: UiLang, row: &ProjectRow) -> Div {
     let mut line = div().flex().flex_wrap().items_center().gap(px(4.0));
-    for chip in &row.sessions {
+    for (idx, chip) in row.sessions.iter().enumerate() {
         let kind = HarnessKind::from_id(chip.harness.as_deref());
-        line = line.child(session_badge_with_theme(
+        line = line.child(session_badge_with_tooltip(
             theme,
+            lang,
+            session_badge_id(&row.id, idx, chip),
             &kind,
             chip.status,
             px(BADGE_ICON),
@@ -177,7 +186,7 @@ mod tests {
     use gpui::{Fill, Hsla, Overflow, Rgba, Styled, rgb};
     use rocky_proto::pipe::{AgentKey, Status};
 
-    use super::{row_body, strip};
+    use super::{badge_line, row_body, session_badge_id, strip};
     use crate::atlas_model::ProjectId;
     use crate::atlas_model::projects::{ProjectRow, ProjectState, SessionChip};
     use crate::i18n::UiLang;
@@ -231,5 +240,54 @@ mod tests {
     fn horizontal_sidebar_scrolls_on_x() {
         let mut strip = strip();
         assert_eq!(strip.style().overflow.x, Some(Overflow::Scroll));
+    }
+
+    #[test]
+    fn session_badge_ids_are_distinct_across_sessions_and_projects() {
+        use std::collections::HashSet;
+
+        let chip_a = SessionChip {
+            key: AgentKey {
+                session_id: "s1".into(),
+                agent_id: String::new(),
+            },
+            harness: Some("claude-code".into()),
+            status: Status::Working,
+        };
+        let chip_sub = SessionChip {
+            key: AgentKey {
+                session_id: "s1".into(),
+                agent_id: "sub-1".into(),
+            },
+            harness: Some("codex".into()),
+            status: Status::NeedsYou,
+        };
+        let chip_b = SessionChip {
+            key: AgentKey {
+                session_id: "s2".into(),
+                agent_id: String::new(),
+            },
+            harness: None,
+            status: Status::Done,
+        };
+        let p1 = ProjectId("/repo-a".into());
+        let p2 = ProjectId("/repo-b".into());
+        let ids = [
+            session_badge_id(&p1, 0, &chip_a),
+            session_badge_id(&p1, 1, &chip_sub),
+            session_badge_id(&p1, 2, &chip_b),
+            session_badge_id(&p2, 0, &chip_a),
+        ];
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+
+        let multi = ProjectRow {
+            sessions: vec![chip_a, chip_sub, chip_b],
+            ..row()
+        };
+        for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
+            for lang in [UiLang::En, UiLang::Id] {
+                let _ = badge_line(theme, lang, &multi);
+            }
+        }
     }
 }

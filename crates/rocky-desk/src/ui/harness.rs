@@ -1,11 +1,14 @@
 //! Harness identity: which agent tool a session runs in, and its icon.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Div, FontWeight, Pixels, div, img, px, rgb, svg};
+use gpui::{AnyElement, Div, FontWeight, Pixels, SharedString, Stateful, div, img, px, rgb, svg};
 use rocky_proto::pipe::Status;
 
+use crate::cards_model::TooltipLine;
+use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::ui::status::dot_el;
 use crate::ui::theme::{ThemeMode, ThemePalette};
+use crate::ui::tooltip::tooltip_view;
 
 const CLAUDE_COLOR: u32 = 0xD97757;
 const BADGE_BOX: f32 = 22.0;
@@ -133,6 +136,8 @@ fn icon_tint(theme: &ThemePalette, kind: &HarnessKind) -> Option<u32> {
 }
 
 /// A 22 px box holding the harness icon with a status dot at its corner.
+/// Callers whose enclosing control does not name the session's status should use
+/// [`session_badge_with_tooltip`].
 pub fn session_badge(kind: &HarnessKind, status: Status, size: Pixels) -> Div {
     session_badge_with_theme(ThemeMode::default().palette(), kind, status, size)
 }
@@ -158,6 +163,38 @@ pub fn session_badge_with_theme(
                 .right_0()
                 .size(px(BADGE_DOT)),
         )
+}
+
+/// Localized tooltip copy naming both the harness and session status.
+pub(crate) fn session_badge_tooltip(
+    lang: UiLang,
+    kind: &HarnessKind,
+    status: Status,
+) -> TooltipLine {
+    let harness = match kind {
+        HarnessKind::Other(id) if id.is_empty() => workspace_text(lang, "Agent", "Agen").into(),
+        _ => kind.display_name(),
+    };
+    TooltipLine::text(format!(
+        "{harness} \u{00b7} {}",
+        tr(lang, &Msg::Status(status))
+    ))
+}
+
+/// A 22 px session badge with its own theme-aware status tooltip for standalone callers.
+pub(crate) fn session_badge_with_tooltip(
+    theme: &ThemePalette,
+    lang: UiLang,
+    id: impl Into<SharedString>,
+    kind: &HarnessKind,
+    status: Status,
+    size: Pixels,
+) -> Stateful<Div> {
+    let tooltip_theme = theme.mode().palette();
+    let line = session_badge_tooltip(lang, kind, status);
+    session_badge_with_theme(theme, kind, status, size)
+        .id(id.into())
+        .tooltip(move |window, cx| tooltip_view(tooltip_theme, vec![line.clone()], window, cx))
 }
 
 #[cfg(test)]
@@ -262,5 +299,50 @@ mod tests {
         let kind = HarnessKind::from_id(Some("generic"));
         assert_eq!(kind, HarnessKind::Other("generic".into()));
         assert_eq!(kind.display_name(), "Generic CLI");
+    }
+
+    #[test]
+    fn session_badge_tooltip_includes_harness_and_localized_status_in_both_languages() {
+        for status in [
+            Status::Idle,
+            Status::Working,
+            Status::NeedsYou,
+            Status::Done,
+            Status::Failed,
+            Status::Ended,
+        ] {
+            for lang in [UiLang::En, UiLang::Id] {
+                let status_label = tr(lang, &Msg::Status(status));
+                let claude = session_badge_tooltip(lang, &HarnessKind::ClaudeCode, status);
+                assert_eq!(claude.text, format!("Claude Code \u{00b7} {status_label}"));
+
+                let unknown = session_badge_tooltip(lang, &HarnessKind::from_id(None), status);
+                let expected_agent = match lang {
+                    UiLang::En => "Agent",
+                    UiLang::Id => "Agen",
+                };
+                assert_eq!(
+                    unknown.text,
+                    format!("{expected_agent} \u{00b7} {status_label}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_badge_with_tooltip_preserves_compact_badge_geometry() {
+        for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
+            let mut badge = session_badge_with_tooltip(
+                theme,
+                UiLang::En,
+                "badge-test-1",
+                &HarnessKind::Codex,
+                Status::Working,
+                px(14.0),
+            );
+            let style = badge.style();
+            assert_eq!(style.size.width, Some(px(BADGE_BOX).into()));
+            assert_eq!(style.size.height, Some(px(BADGE_BOX).into()));
+        }
     }
 }

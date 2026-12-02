@@ -170,6 +170,14 @@ impl ThemePalette {
         self.bg_canvas == ThemeMode::Dark.palette().bg_canvas
     }
 
+    pub(crate) fn mode(&self) -> ThemeMode {
+        if self.is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        }
+    }
+
     pub fn inverse(&self) -> &'static ThemePalette {
         if self.is_dark() {
             ThemeMode::Light.palette()
@@ -373,6 +381,16 @@ mod tests {
         assert!(std::ptr::eq(
             ThemeMode::Light.palette().inverse(),
             ThemeMode::Dark.palette()
+        ));
+        assert_eq!(ThemePalette::dark().mode(), ThemeMode::Dark);
+        assert_eq!(ThemePalette::light().mode(), ThemeMode::Light);
+        assert!(std::ptr::eq(
+            ThemePalette::dark().mode().palette(),
+            ThemeMode::Dark.palette()
+        ));
+        assert!(std::ptr::eq(
+            ThemePalette::light().mode().palette(),
+            ThemeMode::Light.palette()
         ));
     }
 
