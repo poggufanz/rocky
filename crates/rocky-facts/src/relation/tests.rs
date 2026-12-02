@@ -1912,14 +1912,11 @@ fn impl_in_edited_file_resolves_cross_file_type() {
 
 #[test]
 fn same_named_type_from_another_module_is_not_associated() {
-    const SOURCE: &str = "mod theme;\nmod other;\nuse crate::other::Palette;\nfn main() {\n    let _ = crate::theme::Palette::extra();\n}\n";
+    const SOURCE: &str = "mod theme;\nmod other;\nuse crate::other::Palette;\nimpl Palette {\n    fn extra() {}\n}\nfn main() {\n    let _ = crate::theme::Palette::extra();\n}\n";
     let mut reader = MapReader::with_files(&[
         ("Cargo.toml", CARGO),
         ("src/theme.rs", "pub struct Palette;\n"),
-        (
-            "src/other.rs",
-            "pub struct Palette;\nimpl Palette {\n    pub fn extra() {}\n}\n",
-        ),
+        ("src/other.rs", "pub struct Palette;\n"),
     ]);
     let rels = relations(
         "src/main.rs",
@@ -2108,4 +2105,546 @@ fn super_import_from_nested_module() {
     assert_eq!(item_name, Some("dark"));
     assert_eq!(item.expect("super import item").file_rel, "src/ui/mod.rs");
     assert!(!possible);
+}
+
+#[test]
+fn super_from_direct_child_reaches_crate_root() {
+    const SOURCE: &str =
+        "pub struct Palette;\nfn build() {\n    let _ = super::Shared::make();\n}\n";
+    const LIB: &str =
+        "pub mod theme;\npub struct Shared;\nimpl Shared {\n    pub fn make() {}\n}\n";
+    let mut reader = MapReader::with_files(&[("Cargo.toml", CARGO), ("src/lib.rs", LIB)]);
+    let rels = relations(
+        "src/theme.rs",
+        SOURCE,
+        "let _ = super::Shared::make();",
+        "super::Shared::make",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Shared");
+    assert_eq!(target.file_rel, "src/lib.rs");
+    assert_eq!(item_name, Some("make"));
+    assert_eq!(item.expect("root item").file_rel, "src/lib.rs");
+    assert!(!possible);
+}
+
+#[test]
+fn module_glob_does_not_override_same_file_item() {
+    const SOURCE: &str = "mod theme;\nuse crate::theme::*;\nstruct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[("Cargo.toml", CARGO), ("src/theme.rs", THEME)]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Palette::dark();",
+        "Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.file_rel, "src/main.rs");
+    assert_eq!(item_name, Some("dark"));
+    assert_eq!(item.expect("same-file item").file_rel, "src/main.rs");
+    assert!(!possible);
+}
+
+#[test]
+fn module_glob_does_not_override_declared_module() {
+    const SOURCE: &str = "mod theme;\nmod other;\nuse crate::other::*;\nfn main() {\n    let _ = theme::Palette::dark();\n}\n";
+    const OTHER: &str = "pub mod theme;\n";
+    const OTHER_THEME: &str = "pub struct Palette;\nimpl Palette {\n    pub fn light() {}\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/theme.rs", THEME),
+        ("src/other.rs", OTHER),
+        ("src/other/theme.rs", OTHER_THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = theme::Palette::dark();",
+        "theme::Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.file_rel, "src/theme.rs");
+    assert_eq!(item_name, Some("dark"));
+    assert_eq!(item.expect("declared module item").file_rel, "src/theme.rs");
+    assert!(!possible);
+    assert!(!reader.requested("src/other/theme.rs"));
+}
+
+#[test]
+fn external_glob_does_not_hide_known_bindings() {
+    const MANIFEST: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\ncore-types = { path = \"core-types\" }\n";
+    const SAME_FILE: &str = "use serde::*;\nstruct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    const WORKSPACE: &str =
+        "use serde::*;\nfn main() {\n    let _ = core_types::model::Card::new();\n}\n";
+    const PRELUDE: &str = "use serde::*;\nfn main() {\n    let _ = Vec::new();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", MANIFEST),
+        ("core-types/src/lib.rs", "pub mod model;\n"),
+        (
+            "core-types/src/model.rs",
+            "pub struct Card;\nimpl Card {\n    pub fn new() -> Self {\n        Self\n    }\n}\n",
+        ),
+    ]);
+
+    let rels = relations(
+        "src/main.rs",
+        SAME_FILE,
+        "let _ = Palette::dark();",
+        "Palette::dark",
+        &mut reader,
+    );
+    let (target, _, item, _) = resolved(&rels[0]);
+    assert_eq!(target.file_rel, "src/main.rs");
+    assert_eq!(item.expect("same-file item").file_rel, "src/main.rs");
+
+    let rels = relations(
+        "src/main.rs",
+        WORKSPACE,
+        "let _ = core_types::model::Card::new();",
+        "core_types::model::Card::new",
+        &mut reader,
+    );
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.name, "Card");
+    assert_eq!(target.file_rel, "core-types/src/model.rs");
+    assert_eq!(item_name, Some("new"));
+    assert_eq!(
+        item.expect("workspace item").file_rel,
+        "core-types/src/model.rs"
+    );
+
+    let rels = relations(
+        "src/main.rs",
+        PRELUDE,
+        "let _ = Vec::new();",
+        "Vec::new",
+        &mut reader,
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::External {
+            crate_name: "std".into()
+        }
+    );
+}
+
+#[test]
+fn unexamined_glob_does_not_hide_prelude() {
+    const SOURCE: &str =
+        "enum MyEnum { A }\nuse MyEnum::*;\nfn main() {\n    let _ = Vec::new();\n}\n";
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Vec::new();",
+        "Vec::new",
+        &mut MapReader::empty(),
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::External {
+            crate_name: "std".into()
+        }
+    );
+}
+
+#[test]
+fn multiple_external_globs_do_not_choose_one() {
+    const MANIFEST: &str = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nserde = \"1\"\nrand = \"0.8\"\n";
+    const SOURCE: &str = "use serde::*;\nuse rand::*;\nfn main() {\n    let _ = Thing::x();\n}\n";
+    let mut reader = MapReader::with_files(&[("Cargo.toml", MANIFEST)]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Thing::x();",
+        "Thing::x",
+        &mut reader,
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 2 }
+    );
+}
+
+#[test]
+fn duplicate_explicit_imports_list_candidates() {
+    const SOURCE: &str = "mod a;\nmod b;\n#[cfg(windows)]\nuse crate::a::Palette;\n#[cfg(unix)]\nuse crate::b::Palette;\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/a.rs", THEME),
+        ("src/b.rs", THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Palette::dark();",
+        "Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let items = match &rels[0].outcome {
+        RelationOutcome::Candidates { items } => items,
+        other => panic!("expected candidates, got {other:?}"),
+    };
+    assert_eq!(items.len(), 2);
+    let files: Vec<&str> = items.iter().map(|item| item.file_rel.as_str()).collect();
+    assert_eq!(files, ["src/a.rs", "src/b.rs"]);
+}
+
+#[test]
+fn function_local_module_does_not_resolve_self() {
+    const SOURCE: &str = "mod m {\n    pub struct Foo;\n    impl Foo {\n        pub fn new() {}\n    }\n}\nfn main() {\n    mod m {\n        fn f() {\n            self::Foo::new();\n        }\n    }\n}\n";
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "self::Foo::new();",
+        "self::Foo::new",
+        &mut MapReader::empty(),
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 1 }
+    );
+}
+
+#[test]
+fn glob_reexport_is_possible() {
+    const SOURCE: &str = "mod prelude;\nmod theme;\nuse crate::prelude::Palette;\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/prelude.rs", "pub use crate::theme::*;\n"),
+        ("src/theme.rs", THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Palette::dark();",
+        "Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.file_rel, "src/theme.rs");
+    assert_eq!(item_name, Some("dark"));
+    assert_eq!(item.expect("glob re-export item").file_rel, "src/theme.rs");
+    assert!(possible);
+}
+
+#[test]
+fn two_hop_public_use_is_not_followed() {
+    const SOURCE: &str = "mod a;\nmod b;\nmod c;\nuse crate::a::re;\nfn main() {\n    let _ = re::Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/a.rs", "pub use crate::b as re;\n"),
+        ("src/b.rs", "pub use crate::c::Palette;\n"),
+        ("src/c.rs", THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = re::Palette::dark();",
+        "re::Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 4 }
+    );
+}
+
+#[test]
+fn dependency_glob_import_is_possible() {
+    const SOURCE: &str = "use core_types::*;\nfn main() {\n    let _ = model::Card::new();\n}\n";
+    const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore-types = { path = \"../core-types\" }\n";
+    let mut reader = MapReader::with_files(&[
+        ("crates/app/Cargo.toml", MANIFEST),
+        ("crates/core-types/src/lib.rs", "pub mod model;\n"),
+        (
+            "crates/core-types/src/model.rs",
+            "pub struct Card;\nimpl Card {\n    pub fn new() -> Self {\n        Self\n    }\n}\n",
+        ),
+    ]);
+    let rels = relations(
+        "crates/app/src/main.rs",
+        SOURCE,
+        "let _ = model::Card::new();",
+        "model::Card::new",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Card");
+    assert_eq!(target.file_rel, "crates/core-types/src/model.rs");
+    assert_eq!(item_name, Some("new"));
+    assert_eq!(
+        item.expect("dependency glob item").file_rel,
+        "crates/core-types/src/model.rs"
+    );
+    assert!(possible);
+}
+
+#[test]
+fn glob_imported_module_is_walked() {
+    const SOURCE: &str =
+        "mod a;\nuse crate::a::*;\nfn main() {\n    let _ = theme::Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/a.rs", "pub mod theme;\n"),
+        ("src/a/theme.rs", THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = theme::Palette::dark();",
+        "theme::Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Palette");
+    assert_eq!(target.file_rel, "src/a/theme.rs");
+    assert_eq!(item_name, Some("dark"));
+    assert_eq!(item.expect("glob module item").file_rel, "src/a/theme.rs");
+    assert!(possible);
+}
+
+#[test]
+fn function_suffix_is_not_associated() {
+    const SOURCE: &str =
+        "mod util;\nuse crate::util::helper;\nfn main() {\n    let _ = helper::Nope;\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/util.rs", "pub fn helper() {}\n"),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = helper::Nope;",
+        "helper::Nope",
+        &mut reader,
+    );
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 3 }
+    );
+}
+
+#[test]
+fn pub_use_dependency_in_submodule_resolves() {
+    const SOURCE: &str = "mod ui;\nfn main() {\n    let _ = crate::ui::Card::new();\n}\n";
+    const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore-types = { path = \"core-types\" }\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", MANIFEST),
+        ("src/ui/mod.rs", "pub use core_types::model::Card;\n"),
+        ("core-types/src/lib.rs", "pub mod model;\n"),
+        (
+            "core-types/src/model.rs",
+            "pub struct Card;\nimpl Card {\n    pub fn new() -> Self {\n        Self\n    }\n}\n",
+        ),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = crate::ui::Card::new();",
+        "crate::ui::Card::new",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, possible) = resolved(&rels[0]);
+    assert_eq!(target.name, "Card");
+    assert_eq!(target.file_rel, "core-types/src/model.rs");
+    assert_eq!(item_name, Some("new"));
+    assert_eq!(
+        item.expect("dependency re-export item").file_rel,
+        "core-types/src/model.rs"
+    );
+    assert!(!possible);
+}
+
+#[test]
+fn path_attribute_after_comment_and_spaces_is_not_followed() {
+    const SOURCE: &str = "#[ path = \"other.rs\" ]\n// keep the gap\nmod theme;\nuse crate::theme::Palette;\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/theme.rs", THEME),
+        ("src/other.rs", THEME),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Palette::dark();",
+        "Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 2 }
+    );
+    assert!(!reader.requested("src/theme.rs"));
+    assert!(!reader.requested("src/other.rs"));
+}
+
+#[test]
+fn undeclared_edited_file_does_not_resolve_super() {
+    const SOURCE: &str = "pub struct Local;\nfn build() {\n    let _ = super::Shared::make();\n}\n";
+    const UI: &str = "pub struct Shared;\nimpl Shared {\n    pub fn make() {}\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/lib.rs", "pub mod ui;\n"),
+        ("src/ui/mod.rs", UI),
+    ]);
+    let rels = relations(
+        "src/ui/ghost.rs",
+        SOURCE,
+        "let _ = super::Shared::make();",
+        "super::Shared::make",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 4 }
+    );
+    assert!(!reader.requested("src/ui/ghost.rs"));
+}
+
+#[test]
+fn undeclared_edited_file_does_not_read_self_child() {
+    const SOURCE: &str = "mod child;\nfn build() {\n    let _ = self::child::Thing::new();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/lib.rs", "pub mod ui;\n"),
+        ("src/ui/mod.rs", "pub struct Local;\n"),
+        (
+            "src/ui/ghost/child.rs",
+            "pub struct Thing;\nimpl Thing {\n    pub fn new() {}\n}\n",
+        ),
+    ]);
+    let rels = relations(
+        "src/ui/ghost/mod.rs",
+        SOURCE,
+        "let _ = self::child::Thing::new();",
+        "self::child::Thing::new",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert!(!matches!(rels[0].outcome, RelationOutcome::Resolved { .. }));
+    assert!(!reader.requested("src/ui/ghost/child.rs"));
+}
+
+#[test]
+fn unsupported_layout_does_not_load_crate_root() {
+    const SOURCE: &str = "fn main() {\n    let _ = crate::Palette;\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/lib.rs", "pub struct Palette;\n"),
+    ]);
+    let rels = relations(
+        "tests/it.rs",
+        SOURCE,
+        "let _ = crate::Palette;",
+        "crate::Palette",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::NotFound { files_checked: 2 }
+    );
+    assert!(!reader.requested("src/lib.rs"));
+}
+
+#[test]
+fn crate_manifest_exhaustion_yields_partial() {
+    const SOURCE: &str = "fn main() {\n    let _ = Vec::new();\n}\n";
+    let mut reader = MapReader::with_files(&[]).exhausting_on("Cargo.toml");
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Vec::new();",
+        "Vec::new",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 1 }
+    );
+}
+
+#[test]
+fn ambiguous_impl_imports_fail_closed() {
+    const SOURCE: &str = "mod theme;\nmod prelude;\nuse crate::theme::Palette;\nuse crate::prelude::Palette;\nimpl Palette {\n    fn extra() {}\n}\nfn main() {\n    let _ = crate::theme::Palette::extra();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/theme.rs", "pub struct Palette;\n"),
+        ("src/prelude.rs", "pub use crate::theme::Palette;\n"),
+    ]);
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = crate::theme::Palette::extra();",
+        "crate::theme::Palette::extra",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    let (target, item_name, item, _) = resolved(&rels[0]);
+    assert_eq!(target.file_rel, "src/theme.rs");
+    assert_eq!(item_name, Some("extra"));
+    assert_eq!(item, None);
+}
+
+#[test]
+fn impl_import_exhaustion_yields_partial() {
+    const SOURCE: &str = "mod prelude;\nmod theme;\nuse crate::prelude::Palette;\nimpl Palette {\n    fn extra() {}\n}\nfn main() {\n    let _ = crate::theme::Palette::extra();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/theme.rs", "pub struct Palette;\n"),
+        ("src/prelude.rs", "pub use crate::theme::Palette;\n"),
+    ])
+    .exhausting_on("src/prelude.rs");
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = crate::theme::Palette::extra();",
+        "crate::theme::Palette::extra",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 3 }
+    );
+}
+
+#[test]
+fn glob_hit_with_exhausted_source_is_partial() {
+    const SOURCE: &str = "mod a;\nmod b;\nuse crate::a::*;\nuse crate::b::*;\nfn main() {\n    let _ = Palette::dark();\n}\n";
+    let mut reader = MapReader::with_files(&[
+        ("Cargo.toml", CARGO),
+        ("src/a.rs", THEME),
+        ("src/b.rs", THEME),
+    ])
+    .exhausting_on("src/b.rs");
+    let rels = relations(
+        "src/main.rs",
+        SOURCE,
+        "let _ = Palette::dark();",
+        "Palette::dark",
+        &mut reader,
+    );
+    assert_eq!(rels.len(), 1);
+    assert_eq!(
+        rels[0].outcome,
+        RelationOutcome::Partial { files_checked: 3 }
+    );
 }

@@ -264,15 +264,33 @@ fn index_decl(index: &mut Index, node: Node<'_>, kind: &str, src: &str) {
 fn has_path_attribute(node: Node<'_>, src: &str) -> bool {
     let mut current = node.prev_named_sibling();
     while let Some(previous) = current {
+        if is_comment_kind(previous.kind()) {
+            current = previous.prev_named_sibling();
+            continue;
+        }
         if previous.kind() != "attribute_item" {
             break;
         }
-        if node_text(previous, src).trim_start().starts_with("#[path") {
+        if is_path_attribute_text(node_text(previous, src)) {
             return true;
         }
         current = previous.prev_named_sibling();
     }
     false
+}
+
+/// True for `#[path = "..."]`, including inner whitespace such as `#[ path = "..." ]`.
+fn is_path_attribute_text(text: &str) -> bool {
+    let Some(inner) = text
+        .trim()
+        .strip_prefix("#[")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    inner.trim().strip_prefix("path").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|ch: char| ch.is_whitespace() || ch == '=' || ch == '(')
+    })
 }
 
 fn index_use(index: &mut Index, node: Node<'_>, src: &str) {
