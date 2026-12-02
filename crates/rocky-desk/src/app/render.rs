@@ -12,7 +12,7 @@ use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::{remember_flow_project, workspace_projects};
-use crate::i18n::{Msg, tr, workspace_text};
+use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
@@ -25,13 +25,14 @@ use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
     INSPECTOR_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
 };
-use crate::ui::modal::card_modal;
+use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::notices::setup_diagnostics;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
+use crate::ui::tooltip::back_button;
 
 const COMPACT_BELOW: f32 = 640.0;
 const PAGE_PADDING: f32 = 12.0;
@@ -103,7 +104,7 @@ impl Render for DeskView {
             if !self.modal_focus.contains_focused(window, cx) {
                 self.modal_focus.focus(window);
             }
-        } else if window.focused(cx).is_none() || self.modal_focus.is_focused(window) {
+        } else if window.focused(cx).is_none() || self.modal_focus.contains_focused(window, cx) {
             self.root_focus.focus(window);
         }
 
@@ -122,7 +123,7 @@ impl Render for DeskView {
             .child(page);
 
         if harness_open {
-            root = root.child(self.harness_dialog(cx));
+            root = root.child(self.harness_dialog(window, cx));
         } else if inspector_overlay {
             root = root.child(self.card_overlay(theme, now, cx));
         }
@@ -657,7 +658,22 @@ impl DeskView {
             })
             .map(|id| format!("{id:?}"))
             .unwrap_or_default();
-        let body = if self.ctl.view == View::BlockDiff {
+        let is_diff = self.ctl.view == View::BlockDiff;
+        let leading = if is_diff {
+            back_button(
+                theme,
+                "diff-back",
+                card_text(lang, &CardMsg::BackDone),
+                |this: &mut Self, window, cx| {
+                    this.on_card_action(CardAction::BackFromDiff, window, cx)
+                },
+                cx,
+            )
+            .into_any_element()
+        } else {
+            modal_title(theme, card_text(lang, &CardMsg::CardModalTitle)).into_any_element()
+        };
+        let body = if is_diff {
             block_diff_view(
                 theme,
                 lang,
@@ -697,6 +713,7 @@ impl DeskView {
             theme,
             lang,
             &key,
+            leading,
             body,
             &self.modal_focus,
             cx,

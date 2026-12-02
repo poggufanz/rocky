@@ -1,14 +1,16 @@
-//! A layer over the current page for one change card: a dimmed backdrop
+//! A layer over the current page for change cards and connection settings: a dimmed backdrop
 //! that closes on click, and a panel that closes on Escape or its button.
 //! The page underneath stays in place, so closing returns to the same scroll.
 
 use gpui::prelude::*;
 use gpui::{
-    Context, FocusHandle, FontWeight, SharedString, Stateful, Window, div, px, relative, rgb, rgba,
+    AnyElement, Context, Div, FocusHandle, FontWeight, SharedString, Stateful, Window, div, px,
+    relative, rgb, rgba,
 };
 
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::motion;
+use crate::ui::settings_kit::one_line;
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::TITLE_BAR_H;
 
@@ -18,17 +20,33 @@ const SCRIM: u32 = 0x00000059;
 /// Called to close the modal.
 pub type OnClose<T> = fn(&mut T, &mut Window, &mut Context<T>);
 
-/// Wraps `body` in the backdrop and panel. `key` is the card id, so a new
-/// card replays the entrance and the same card does not.
+pub fn modal_title(theme: &ThemePalette, text: String) -> Div {
+    one_line(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_size(px(15.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_primary))
+            .child(text),
+    )
+}
+
+/// Wraps the header and body in a modal. Changing `key` replays the entrance.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared modal layout and focus inputs"
+)]
 pub fn card_modal<T: 'static>(
     theme: &ThemePalette,
     lang: UiLang,
     key: &str,
+    leading: AnyElement,
     body: impl IntoElement,
     focus: &FocusHandle,
     cx: &mut Context<T>,
     on_close: OnClose<T>,
-) -> Stateful<gpui::Div> {
+) -> Stateful<Div> {
     let backdrop = div()
         .id(SharedString::from("modal-backdrop"))
         .absolute()
@@ -83,11 +101,14 @@ pub fn card_modal<T: 'static>(
             div()
                 .flex()
                 .flex_none()
-                .justify_end()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .px(px(10.0))
                 .py(px(8.0))
                 .border_b_1()
                 .border_color(rgb(theme.border_subtle))
+                .child(div().flex().flex_1().min_w_0().child(leading))
                 .child(close),
         )
         .child(

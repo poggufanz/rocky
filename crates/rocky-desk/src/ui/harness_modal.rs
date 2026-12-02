@@ -1,7 +1,7 @@
 //! Connection picker and harness-specific settings inside the modal.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Window, div, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, px, rgb};
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
@@ -11,6 +11,7 @@ use crate::setup_settings::{
     home_short, home_short_text,
 };
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
+use crate::ui::modal::modal_title;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::{
     OnAction, SettingsAction, action_button, error_line, weighted_button,
@@ -29,9 +30,29 @@ pub(crate) enum HarnessModal {
 
 pub(crate) type OnHarnessModal<T> = fn(&mut T, HarnessModal, &mut Window, &mut Context<T>);
 
+pub(crate) fn harness_modal_leading<T: 'static>(
+    theme: &ThemePalette,
+    lang: UiLang,
+    selected: &HarnessModal,
+    cx: &mut Context<T>,
+    navigate: OnHarnessModal<T>,
+) -> AnyElement {
+    let title = tr(lang, &Msg::Setup(SetupMsg::Connections));
+    if let HarnessModal::Detail(_) = selected {
+        control(theme, "harness-modal-back", false)
+            .child(format!("‹ {title}"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                navigate(this, HarnessModal::Picker, window, cx);
+            }))
+            .into_any_element()
+    } else {
+        modal_title(theme, title).into_any_element()
+    }
+}
+
 pub(crate) struct HarnessPanel<'a> {
     pub lang: UiLang,
-    pub selected: &'a HarnessModal,
+    pub detail: Option<&'a HarnessRow>,
     pub model: &'a SetupSettings,
     pub requests: &'a Requests,
     pub rows: &'a [HarnessRow],
@@ -49,29 +70,9 @@ pub(crate) fn harness_modal<T: 'static>(
 ) -> Div {
     let lang = data.lang;
     let mut body = div().flex().flex_col().gap_3();
-    if let HarnessModal::Detail(id) = data.selected {
-        body = body.child(
-            div().flex().child(
-                control(theme, "harness-modal-back", false)
-                    .child(format!(
-                        "‹ {}",
-                        tr(lang, &Msg::Setup(SetupMsg::Connections))
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        navigate(this, HarnessModal::Picker, window, cx);
-                    })),
-            ),
-        );
-        if let Some(row) = data.rows.iter().find(|row| &row.harness == id) {
-            return body.child(harness_detail(theme, &data, row, cx, action));
-        }
+    if let Some(row) = data.detail {
+        return body.child(harness_detail(theme, &data, row, cx, action));
     }
-    body = body.child(
-        div()
-            .text_lg()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(tr(lang, &Msg::Setup(SetupMsg::Connections))),
-    );
     for row in data.rows {
         let id = row.harness.clone();
         body = body.child(
