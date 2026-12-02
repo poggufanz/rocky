@@ -8,11 +8,12 @@ use rocky_proto::syntax::{ItemKind, RelatedItem, RelationOutcome, SyntaxRelation
 use tree_sitter::Node;
 
 use super::index::{
-    Assoc, Decl, Index, Scope, build_index, containing_use, declaration_list_binds, enclosing_impl,
-    in_local_module, is_type_like, module_container, scope_of, type_parameters_include,
+    Assoc, Decl, Index, Scope, binds_type_name, build_index, containing_use, enclosing_impl,
+    in_local_module, is_type_like, item_kind, module_container, scope_of, type_parameters_include,
 };
+use super::modules::{Captured, FileId, Site, Target, Tree};
 use super::parse::{ParseOutcome, parse_rust};
-use super::use_tree::{WrittenPath, node_for_range, paths_in_target};
+use super::use_tree::{UseBinding, WrittenPath, node_for_range, paths_in_target, use_bindings};
 use super::{MAX_CANDIDATES, MAX_RELATIONS, SourceReader};
 
 // ponytail: fixed prelude subset; extend when a common std type reports NotFound.
@@ -84,13 +85,20 @@ pub fn rust_relations(
 
     let file_rel = file_rel.replace('\\', "/");
     let content_sha256 = OnceCell::new();
-    let resolver = Resolver {
+    let mut resolver = Resolver {
+        tree: Tree::new(
+            reader,
+            deadline,
+            Captured {
+                rel: &file_rel,
+                index: &index,
+            },
+        ),
         index: &index,
         src: source,
         file_rel: &file_rel,
         content_sha256: &content_sha256,
         deadline,
-        reader,
     };
     occurrences
         .into_iter()
@@ -194,21 +202,19 @@ pub(super) fn collect_occurrences<'a>(
 
 /// Resolves one written path, stopping at the first conclusive step.
 struct Resolver<'a> {
+    tree: Tree<'a>,
     index: &'a Index,
     src: &'a str,
     file_rel: &'a str,
     content_sha256: &'a OnceCell<String>,
     deadline: Instant,
-    reader: &'a dyn SourceReader,
 }
 
 impl Resolver<'_> {
-    fn resolve(&self, written: &WrittenPath, occurrence: Node<'_>) -> RelationOutcome {
+    fn resolve(&mut self, written: &WrittenPath, occurrence: Node<'_>) -> RelationOutcome {
         // An expired analysis reports the path, but never claims certainty, std paths included.
         if Instant::now() >= self.deadline {
-            return RelationOutcome::Partial {
-                files_checked: self.files_checked(),
-            };
+            return self.partial();
         }
         let Some(first) = written.segments.first() else {
             return self.not_found();
@@ -217,31 +223,25 @@ impl Resolver<'_> {
         if written.unsupported {
             return self.not_found();
         }
-        // An absolute path is rooted outside the current module. Only the standard crates are
-        // conclusive; everything else needs the cross-file crate step this stage does not have.
         if written.absolute {
-            if matches!(first.as_str(), "std" | "core" | "alloc") {
-                return RelationOutcome::External {
-                    crate_name: first.clone(),
-                };
-            }
-            return self.miss();
+            return self.absolute_outcome(&written.segments);
         }
-
-        let container = module_container(occurrence, self.src);
         if first == "Self" {
             return self
                 .resolve_self(&written.segments, occurrence)
                 .unwrap_or_else(|| self.not_found());
         }
-        if is_modal(first) {
-            // Modal paths need the edited file's imports and modules, which this stage does not
-            // resolve; an exhausted reader makes that an incomplete rather than a definite miss.
-            return self.miss();
-        }
-        // A local item, local import, or generic binding shadows outer and prelude names.
-        if self.is_shadowed(occurrence, first) {
+        let container = module_container(occurrence, self.src);
+        if self.generic_shadowed(occurrence, first) {
             return self.not_found();
+        }
+        if is_modal(first) {
+            return self.modal_outcome(&written.segments, &container);
+        }
+        match self.lexical(occurrence, &container, &written.segments) {
+            Lexical::Shadow => return self.not_found(),
+            Lexical::Outcome(outcome) => return *outcome,
+            Lexical::Continue => {}
         }
         // A module declared inside a function is not indexed. Its contents must never resolve
         // against a same-named module-level container.
@@ -249,6 +249,9 @@ impl Resolver<'_> {
             return self.not_found();
         }
         if let Some(outcome) = self.resolve_in_file(&written.segments, &container) {
+            return outcome;
+        }
+        if let Some(outcome) = self.current_module_outcome(&container, &written.segments) {
             return outcome;
         }
 
@@ -262,8 +265,7 @@ impl Resolver<'_> {
                 crate_name: first.clone(),
             };
         }
-        // Unqualified prelude names are std types unless the file declares the name itself.
-        // Task 3 inserts explicit imports ahead of this fallback.
+        // Unqualified prelude names are std types unless the file binds the name itself.
         if PRELUDE.contains(&first.as_str()) {
             if self.declares_anywhere(first) {
                 return self.miss();
@@ -273,6 +275,433 @@ impl Resolver<'_> {
             };
         }
         self.miss()
+    }
+
+    fn absolute_outcome(&mut self, segments: &[String]) -> RelationOutcome {
+        let first = &segments[0];
+        if matches!(first.as_str(), "std" | "core" | "alloc") {
+            return RelationOutcome::External {
+                crate_name: first.clone(),
+            };
+        }
+        self.tree.ensure_crate();
+        let Some(module) = self.tree.current_module("") else {
+            return self.miss();
+        };
+        let target = self
+            .tree
+            .resolve_written_path(module, segments, true, 1, false);
+        self.outcome_from_target(target, false)
+    }
+
+    fn modal_outcome(&mut self, segments: &[String], container: &str) -> RelationOutcome {
+        self.tree.ensure_crate();
+        let Some(module) = self.tree.current_module(container) else {
+            return self.miss();
+        };
+        let target = self
+            .tree
+            .resolve_written_path(module, segments, false, 1, false);
+        self.outcome_from_target(target, false)
+    }
+
+    fn current_module_outcome(
+        &mut self,
+        container: &str,
+        segments: &[String],
+    ) -> Option<RelationOutcome> {
+        self.tree.ensure_crate();
+        let module = self.tree.current_module(container)?;
+        let target = self
+            .tree
+            .resolve_written_path(module, segments, false, 1, true);
+        match target {
+            Target::Missing => None,
+            other => Some(self.outcome_from_target(other, false)),
+        }
+    }
+
+    fn binding_outcome(
+        &mut self,
+        container: &str,
+        binding: &UseBinding,
+        rest: &[String],
+    ) -> RelationOutcome {
+        self.tree.ensure_crate();
+        let Some(module) = self.tree.current_module(container) else {
+            return self.miss();
+        };
+        let mut segments = binding.segments.clone();
+        segments.extend_from_slice(rest);
+        let target = self
+            .tree
+            .resolve_written_path(module, &segments, binding.absolute, 1, true);
+        self.outcome_from_target(target, false)
+    }
+
+    fn lexical(&mut self, occurrence: Node<'_>, container: &str, segments: &[String]) -> Lexical {
+        let name = &segments[0];
+        let rest = &segments[1..];
+        let own_use = containing_use(occurrence);
+
+        let mut frames: Vec<Node<'_>> = Vec::new();
+        let mut current = occurrence.parent();
+        while let Some(parent) = current {
+            match parent.kind() {
+                "block" => frames.push(parent),
+                "declaration_list"
+                    if parent
+                        .parent()
+                        .is_some_and(|owner| owner.kind() == "mod_item") =>
+                {
+                    frames.push(parent);
+                    break;
+                }
+                "source_file" => {
+                    frames.push(parent);
+                    break;
+                }
+                _ => {}
+            }
+            current = parent.parent();
+        }
+
+        for frame in frames {
+            if frame.kind() == "block" && self.block_declares(frame, name) {
+                return Lexical::Shadow;
+            }
+            let mut explicit: Vec<UseBinding> = Vec::new();
+            let mut globs: Vec<UseBinding> = Vec::new();
+            let mut cursor = frame.walk();
+            for child in frame.named_children(&mut cursor) {
+                if child.kind() != "use_declaration" {
+                    continue;
+                }
+                if own_use == Some(child.start_byte()) {
+                    continue;
+                }
+                for binding in use_bindings(child, self.src) {
+                    if binding.glob {
+                        globs.push(binding);
+                    } else if binding.name == *name {
+                        explicit.push(binding);
+                    }
+                }
+            }
+            if let Some(binding) = explicit.first() {
+                let outcome = self.binding_outcome(container, binding, rest);
+                return Lexical::Outcome(Box::new(outcome));
+            }
+            if !globs.is_empty()
+                && let Some(outcome) = self.glob_outcome(container, &globs, name, rest)
+            {
+                return Lexical::Outcome(Box::new(outcome));
+            }
+        }
+        Lexical::Continue
+    }
+
+    fn block_declares(&self, block: Node<'_>, name: &str) -> bool {
+        let mut cursor = block.walk();
+        for child in block.named_children(&mut cursor) {
+            if let Some(kind) = item_kind(child.kind())
+                && binds_type_name(kind)
+                && child
+                    .child_by_field_name("name")
+                    .is_some_and(|node| node_text(node, self.src) == name)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolves every visible glob source for `name`, or returns `None` to try an outer scope.
+    fn glob_outcome(
+        &mut self,
+        container: &str,
+        globs: &[UseBinding],
+        name: &str,
+        rest: &[String],
+    ) -> Option<RelationOutcome> {
+        self.tree.ensure_crate();
+        let Some(module) = self.tree.current_module(container) else {
+            return Some(self.miss());
+        };
+        let mut sites: Vec<Site> = Vec::new();
+        let mut external: Option<String> = None;
+        let mut partial = false;
+        let mut unexamined = false;
+        for glob in globs {
+            let base = self.tree.resolve_written_path(
+                module.clone(),
+                &glob.segments,
+                glob.absolute,
+                1,
+                true,
+            );
+            let base = match base {
+                Target::Module { module, .. } => module,
+                Target::Partial => {
+                    partial = true;
+                    continue;
+                }
+                Target::External(name) => {
+                    external = Some(name);
+                    continue;
+                }
+                Target::Ambiguous(_) => {
+                    partial = true;
+                    continue;
+                }
+                _ => {
+                    unexamined = true;
+                    continue;
+                }
+            };
+            match self.tree.find_in_module(&base, name, 1) {
+                Target::Item {
+                    file,
+                    decl,
+                    item_name: None,
+                } => sites.push(Site { file, decl }),
+                Target::Ambiguous(mut found) => sites.append(&mut found),
+                Target::Partial => partial = true,
+                Target::External(name) => external = Some(name),
+                _ => {}
+            }
+        }
+        if partial {
+            return Some(self.partial());
+        }
+        if let Some(name) = external {
+            if !sites.is_empty() {
+                return Some(self.partial());
+            }
+            return Some(RelationOutcome::External { crate_name: name });
+        }
+        if sites.is_empty() {
+            if unexamined {
+                return Some(self.miss());
+            }
+            return None;
+        }
+        if unexamined {
+            // Another glob source could add a definition this run did not inspect.
+            return Some(self.partial());
+        }
+        sites.sort_by_key(|site| {
+            let view = self.tree.view(site.file);
+            (view.rel.to_string(), view.index.decls[site.decl].order)
+        });
+        sites.dedup();
+        if sites.len() > 1 {
+            return Some(RelationOutcome::Candidates {
+                items: self.candidate_sites(&sites),
+            });
+        }
+        let site = sites[0];
+        Some(match rest.len() {
+            0 => self.resolved_site(site.file, site.decl, None, true),
+            1 => self.resolved_site(site.file, site.decl, Some(rest[0].clone()), true),
+            _ => self.not_found(),
+        })
+    }
+
+    fn outcome_from_target(&mut self, target: Target, possible: bool) -> RelationOutcome {
+        match target {
+            Target::Item {
+                file,
+                decl,
+                item_name,
+            } => self.resolved_site(file, decl, item_name, possible),
+            Target::Module {
+                file,
+                decl: Some(decl),
+                ..
+            } => self.resolved_site(file, decl, None, possible),
+            Target::Module { decl: None, .. } => self.miss(),
+            Target::Ambiguous(sites) => RelationOutcome::Candidates {
+                items: self.candidate_sites(&sites),
+            },
+            Target::External(crate_name) => RelationOutcome::External { crate_name },
+            Target::Missing => self.miss(),
+            Target::Partial => self.partial(),
+        }
+    }
+
+    fn resolved_site(
+        &mut self,
+        file: FileId,
+        decl: usize,
+        item_name: Option<String>,
+        possible: bool,
+    ) -> RelationOutcome {
+        let target = self.decl_related(file, decl);
+        let item = match item_name.as_deref() {
+            None => None,
+            Some(name) => {
+                let associated = self.associated_for(file, decl, name);
+                match associated.len() {
+                    0 => None,
+                    1 => Some(associated[0].clone()),
+                    _ => return RelationOutcome::Candidates { items: associated },
+                }
+            }
+        };
+        RelationOutcome::Resolved {
+            target,
+            item_name,
+            item,
+            possible,
+        }
+    }
+
+    fn associated_for(&mut self, file: FileId, decl: usize, name: &str) -> Vec<RelatedItem> {
+        let (type_name, kind, container) = {
+            let target = &self.tree.view(file).index.decls[decl];
+            (target.name.clone(), target.kind, target.container.clone())
+        };
+        let mut matched: Vec<(usize, RelatedItem)> = Vec::new();
+        {
+            let view = self.tree.view(file);
+            let target = &view.index.decls[decl];
+            if matches!(kind, ItemKind::Enum | ItemKind::Trait) {
+                for member in &target.members {
+                    if member.name == name {
+                        matched.push((
+                            member.order,
+                            related_assoc(&view, member, None, self.file_sha(file)),
+                        ));
+                    }
+                }
+            }
+            if matches!(kind, ItemKind::Enum | ItemKind::Struct | ItemKind::Union) {
+                for implementation in &view.index.impls {
+                    if implementation.type_name == type_name
+                        && implementation.container == container
+                    {
+                        for item in &implementation.items {
+                            if item.name == name {
+                                matched.push((
+                                    item.order,
+                                    related_assoc(
+                                        &view,
+                                        item,
+                                        Some(&implementation.owner),
+                                        self.file_sha(file),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matched.is_empty() && file != FileId::Captured {
+            matched = self.edited_associated(&type_name, name, Site { file, decl });
+        }
+        matched.sort_by_key(|(order, _)| *order);
+        matched.truncate(MAX_CANDIDATES);
+        matched.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// Searches `impl` blocks in the edited file for a type imported from `target`.
+    fn edited_associated(
+        &mut self,
+        type_name: &str,
+        item_name: &str,
+        target: Site,
+    ) -> Vec<(usize, RelatedItem)> {
+        let pairs: Vec<(usize, usize, String)> = self
+            .index
+            .impls
+            .iter()
+            .enumerate()
+            .filter(|(_, implementation)| implementation.type_name == type_name)
+            .flat_map(|(impl_idx, implementation)| {
+                let container = implementation.container.clone();
+                implementation
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.name == item_name)
+                    .map(move |(item_idx, _)| (impl_idx, item_idx, container.clone()))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (impl_idx, item_idx, container) in pairs {
+            if !self.edited_impl_imports(&container, type_name, target) {
+                continue;
+            }
+            let implementation = &self.index.impls[impl_idx];
+            let item = &implementation.items[item_idx];
+            let related = RelatedItem {
+                name: item.name.clone(),
+                kind: item.kind,
+                owner: Some(implementation.owner.clone()),
+                file_rel: self.file_rel.to_string(),
+                line: item.line,
+                doc: item.doc.clone(),
+                working_tree: false,
+                content_sha256: Some(self.content_sha256().to_string()),
+            };
+            out.push((item.order, related));
+        }
+        out
+    }
+
+    /// True when an import in `container` resolves to the same cross-file definition.
+    fn edited_impl_imports(&mut self, container: &str, name: &str, target: Site) -> bool {
+        self.tree
+            .edited_import_target(container, name, 1)
+            .iter()
+            .any(|candidate| {
+                matches!(
+                    candidate,
+                    Target::Item {
+                        file,
+                        decl,
+                        item_name: None
+                    } if *file == target.file && *decl == target.decl
+                )
+            })
+    }
+
+    fn candidate_sites(&mut self, sites: &[Site]) -> Vec<RelatedItem> {
+        let mut sorted = sites.to_vec();
+        sorted.sort_by_key(|site| {
+            let view = self.tree.view(site.file);
+            (view.rel.to_string(), view.index.decls[site.decl].order)
+        });
+        sorted.dedup();
+        sorted
+            .into_iter()
+            .take(MAX_CANDIDATES)
+            .map(|site| self.decl_related(site.file, site.decl))
+            .collect()
+    }
+
+    fn decl_related(&self, file: FileId, decl: usize) -> RelatedItem {
+        let view = self.tree.view(file);
+        let decl = &view.index.decls[decl];
+        RelatedItem {
+            name: decl.name.clone(),
+            kind: decl.kind,
+            owner: None,
+            file_rel: view.rel.to_string(),
+            line: decl.line,
+            doc: decl.doc.clone(),
+            working_tree: view.working_tree,
+            content_sha256: Some(self.file_sha(file)),
+        }
+    }
+
+    fn file_sha(&self, file: FileId) -> String {
+        match file {
+            FileId::Captured => self.content_sha256().to_string(),
+            FileId::Cached(_) => self.tree.view(file).sha.unwrap_or_default().to_string(),
+        }
     }
 
     fn resolve_in_file(&self, segments: &[String], container: &str) -> Option<RelationOutcome> {
@@ -479,55 +908,43 @@ impl Resolver<'_> {
             .any(|decl| decl.name.as_str() == name)
     }
 
-    /// True when a local item, local import, or generic binding shadows `name` at this path.
-    fn is_shadowed(&self, occurrence: Node<'_>, name: &str) -> bool {
-        let own_use = containing_use(occurrence);
+    /// True when one of an enclosing item's declared type parameters binds `name`.
+    fn generic_shadowed(&self, occurrence: Node<'_>, name: &str) -> bool {
         let mut current = occurrence.parent();
         while let Some(parent) = current {
-            match parent.kind() {
-                "block" => {
-                    if declaration_list_binds(parent, name, self.src, own_use) {
-                        return true;
-                    }
-                }
-                "declaration_list" => {
-                    // A module declared inside a function is not indexed; its own items and
-                    // imports still shadow module-level and prelude names.
-                    if let Some(owner) = parent.parent()
-                        && owner.kind() == "mod_item"
-                        && !matches!(scope_of(owner), Scope::Module)
-                        && declaration_list_binds(parent, name, self.src, own_use)
-                    {
-                        return true;
-                    }
-                }
+            if matches!(
+                parent.kind(),
                 "function_item"
-                | "function_signature_item"
-                | "impl_item"
-                | "trait_item"
-                | "struct_item"
-                | "enum_item"
-                | "union_item"
-                | "type_item" => {
-                    if type_parameters_include(parent, name, self.src) {
-                        return true;
-                    }
-                }
-                _ => {}
+                    | "function_signature_item"
+                    | "impl_item"
+                    | "trait_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "type_item"
+            ) && type_parameters_include(parent, name, self.src)
+            {
+                return true;
             }
             current = parent.parent();
         }
         false
     }
 
+    fn partial(&self) -> RelationOutcome {
+        RelationOutcome::Partial {
+            files_checked: self.files_checked(),
+        }
+    }
+
     fn files_checked(&self) -> u32 {
         // The edited file is examined in place and is not one of the reader's files.
-        self.reader.files_read().saturating_add(1)
+        self.tree.files_read().saturating_add(1)
     }
 
     fn miss(&self) -> RelationOutcome {
         let files_checked = self.files_checked();
-        if self.reader.exhausted() {
+        if self.tree.exhausted() {
             RelationOutcome::Partial { files_checked }
         } else {
             RelationOutcome::NotFound { files_checked }
@@ -538,6 +955,30 @@ impl Resolver<'_> {
         RelationOutcome::NotFound {
             files_checked: self.files_checked(),
         }
+    }
+}
+
+enum Lexical {
+    Shadow,
+    Outcome(Box<RelationOutcome>),
+    Continue,
+}
+
+fn related_assoc(
+    view: &super::modules::FileView<'_>,
+    item: &Assoc,
+    owner: Option<&str>,
+    sha: String,
+) -> RelatedItem {
+    RelatedItem {
+        name: item.name.clone(),
+        kind: item.kind,
+        owner: owner.map(str::to_string),
+        file_rel: view.rel.to_string(),
+        line: item.line,
+        doc: item.doc.clone(),
+        working_tree: view.working_tree,
+        content_sha256: Some(sha),
     }
 }
 
@@ -552,3 +993,5 @@ fn join_container(container: &str, prefix: &str) -> String {
 fn is_modal(first: &str) -> bool {
     matches!(first, "self" | "super" | "crate")
 }
+
+use crate::syntax::node_text;

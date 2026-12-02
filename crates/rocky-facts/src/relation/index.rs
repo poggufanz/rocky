@@ -6,7 +6,7 @@ use std::time::Instant;
 use rocky_proto::syntax::ItemKind;
 use tree_sitter::Node;
 
-use super::use_tree::bound_use_names;
+use super::use_tree::use_bindings;
 use crate::syntax::{is_comment_kind, node_text};
 
 /// At most 80 characters of an `impl` header are kept as an item's owner.
@@ -21,38 +21,6 @@ pub(super) fn is_type_like(kind: ItemKind) -> bool {
 
 pub(super) fn binds_type_name(kind: ItemKind) -> bool {
     is_type_like(kind) || kind == ItemKind::Module
-}
-
-/// True when a block or declaration list directly declares or imports `name`.
-/// The use declaration containing the path is the path's own import, not a shadow.
-pub(super) fn declaration_list_binds(
-    list: Node<'_>,
-    name: &str,
-    src: &str,
-    ignore_use: Option<usize>,
-) -> bool {
-    let mut cursor = list.walk();
-    for child in list.named_children(&mut cursor) {
-        if child.kind() == "use_declaration" {
-            if ignore_use == Some(child.start_byte()) {
-                continue;
-            }
-            let bound = bound_use_names(child, src);
-            if bound.glob || bound.names.iter().any(|bound| bound == name) {
-                return true;
-            }
-            continue;
-        }
-        if let Some(kind) = item_kind(child.kind())
-            && binds_type_name(kind)
-            && child
-                .child_by_field_name("name")
-                .is_some_and(|node| node_text(node, src) == name)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub(super) fn containing_use(node: Node<'_>) -> Option<usize> {
@@ -97,6 +65,10 @@ pub(super) struct Decl {
     pub(super) doc: Option<String>,
     /// Enum variants and trait items, in file order.
     pub(super) members: Vec<Assoc>,
+    /// True for a `mod name { ... }` declaration with an inline body.
+    pub(super) inline_module: bool,
+    /// True when the declaration carries a `#[path]` attribute this stage does not follow.
+    pub(super) path_attribute: bool,
 }
 
 pub(super) struct Assoc {
@@ -114,10 +86,21 @@ pub(super) struct Impl {
     pub(super) items: Vec<Assoc>,
 }
 
+#[derive(Clone)]
+pub(super) struct UseEntry {
+    pub(super) name: String,
+    pub(super) container: String,
+    pub(super) segments: Vec<String>,
+    pub(super) absolute: bool,
+    pub(super) glob: bool,
+    pub(super) public: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Index {
     pub(super) decls: Vec<Decl>,
     pub(super) impls: Vec<Impl>,
+    pub(super) uses: Vec<UseEntry>,
     pub(super) trait_by_start: HashMap<usize, usize>,
     pub(super) enum_by_start: HashMap<usize, usize>,
     pub(super) impl_by_start: HashMap<usize, usize>,
@@ -179,6 +162,7 @@ pub(super) fn build_index(root: Node<'_>, src: &str, deadline: Instant) -> Optio
                     });
                 }
             }
+            "use_declaration" => index_use(&mut index, node, src),
             _ => {}
         }
 
@@ -235,6 +219,8 @@ fn index_decl(index: &mut Index, node: Node<'_>, kind: &str, src: &str) {
                 container: module_container(node, src),
                 doc,
                 members: Vec::new(),
+                inline_module: kind == "mod_item" && node.child_by_field_name("body").is_some(),
+                path_attribute: kind == "mod_item" && has_path_attribute(node, src),
             };
             let idx = index.decls.len();
             index.decls.push(decl);
@@ -271,6 +257,42 @@ fn index_decl(index: &mut Index, node: Node<'_>, kind: &str, src: &str) {
             }
         }
         Scope::Enum(_) | Scope::Blocked => {}
+    }
+}
+
+/// True for a `mod` declaration that carries a `#[path]` attribute.
+fn has_path_attribute(node: Node<'_>, src: &str) -> bool {
+    let mut current = node.prev_named_sibling();
+    while let Some(previous) = current {
+        if previous.kind() != "attribute_item" {
+            break;
+        }
+        if node_text(previous, src).trim_start().starts_with("#[path") {
+            return true;
+        }
+        current = previous.prev_named_sibling();
+    }
+    false
+}
+
+fn index_use(index: &mut Index, node: Node<'_>, src: &str) {
+    let public = {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).any(|child| {
+            child.kind() == "visibility_modifier"
+                && node_text(child, src).trim_start().starts_with("pub")
+        })
+    };
+    let container = module_container(node, src);
+    for binding in use_bindings(node, src) {
+        index.uses.push(UseEntry {
+            name: binding.name,
+            container: container.clone(),
+            segments: binding.segments,
+            absolute: binding.absolute,
+            glob: binding.glob,
+            public,
+        });
     }
 }
 

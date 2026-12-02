@@ -248,38 +248,65 @@ pub(super) fn written_path_text(node: Node<'_>, src: &str, shape: &PathShape) ->
     }
 }
 
-#[derive(Default)]
-pub(super) struct BoundNames {
-    pub(super) names: Vec<String>,
+/// One name a `use` tree binds, with the imported path it names.
+#[derive(Clone)]
+pub(super) struct UseBinding {
+    pub(super) name: String,
+    pub(super) segments: Vec<String>,
+    pub(super) absolute: bool,
     pub(super) glob: bool,
 }
 
-pub(super) fn bound_use_names(use_node: Node<'_>, src: &str) -> BoundNames {
-    let mut out = BoundNames::default();
+pub(super) fn use_bindings(use_node: Node<'_>, src: &str) -> Vec<UseBinding> {
+    let mut out = Vec::new();
     if let Some(argument) = use_node.child_by_field_name("argument") {
-        collect_bound_names(argument, src, &[], &mut out);
+        bindings_in(argument, src, &[], false, &mut out);
     }
     out
 }
 
-fn collect_bound_names(node: Node<'_>, src: &str, prefix: &[String], out: &mut BoundNames) {
+fn bindings_in(
+    node: Node<'_>,
+    src: &str,
+    prefix: &[String],
+    absolute: bool,
+    out: &mut Vec<UseBinding>,
+) {
     match node.kind() {
         "use_as_clause" => {
-            if let Some(alias) = node.child_by_field_name("alias") {
-                out.names.push(node_text(alias, src).to_string());
+            let (Some(path), Some(alias)) = (
+                node.child_by_field_name("path"),
+                node.child_by_field_name("alias"),
+            ) else {
+                return;
+            };
+            let shape = path_shape(path, src);
+            let mut segments = prefix.to_vec();
+            if path.kind() != "self" {
+                segments.extend(shape.segments);
             }
+            out.push(UseBinding {
+                name: node_text(alias, src).to_string(),
+                segments,
+                absolute: absolute || shape.absolute,
+                glob: false,
+            });
         }
-        "use_wildcard" => out.glob = true,
         "scoped_use_list" => {
-            let mut next = prefix.to_vec();
-            if let Some(path) = node.child_by_field_name("path") {
-                next.extend(path_shape(path, src).segments);
+            let Some(path) = node.child_by_field_name("path") else {
+                return;
+            };
+            let shape = path_shape(path, src);
+            if shape.segments.is_empty() && !shape.unsupported {
+                return;
             }
+            let mut next = prefix.to_vec();
+            next.extend(shape.segments);
             if let Some(list) = node.child_by_field_name("list") {
                 let mut cursor = list.walk();
                 for child in list.named_children(&mut cursor) {
                     if !is_comment_kind(child.kind()) {
-                        collect_bound_names(child, src, &next, out);
+                        bindings_in(child, src, &next, absolute || shape.absolute, out);
                     }
                 }
             }
@@ -288,27 +315,63 @@ fn collect_bound_names(node: Node<'_>, src: &str, prefix: &[String], out: &mut B
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if !is_comment_kind(child.kind()) {
-                    collect_bound_names(child, src, prefix, out);
+                    bindings_in(child, src, prefix, absolute, out);
                 }
             }
         }
+        "use_wildcard" => {
+            let mut segments = prefix.to_vec();
+            let mut absolute = absolute;
+            let mut cursor = node.walk();
+            if let Some(path) = node.named_children(&mut cursor).next() {
+                let shape = path_shape(path, src);
+                if !shape.segments.is_empty() {
+                    segments.extend(shape.segments);
+                    absolute |= shape.absolute;
+                }
+            }
+            out.push(UseBinding {
+                name: String::new(),
+                segments,
+                absolute,
+                glob: true,
+            });
+        }
         "self" => {
             if let Some(last) = prefix.last() {
-                out.names.push(last.clone());
+                out.push(UseBinding {
+                    name: last.clone(),
+                    segments: prefix.to_vec(),
+                    absolute,
+                    glob: false,
+                });
             }
         }
         "identifier" | "type_identifier" | "crate" | "super" => {
-            out.names.push(node_text(node, src).to_string());
+            let mut segments = prefix.to_vec();
+            segments.push(node_text(node, src).to_string());
+            let name = segments.last().cloned().unwrap_or_default();
+            out.push(UseBinding {
+                name,
+                segments,
+                absolute,
+                glob: false,
+            });
         }
         "scoped_identifier" | "scoped_type_identifier" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                out.names.push(node_text(name, src).to_string());
-            }
+            let shape = path_shape(node, src);
+            let Some(name) = shape.segments.last().cloned() else {
+                return;
+            };
+            let mut segments = prefix.to_vec();
+            segments.extend(shape.segments);
+            out.push(UseBinding {
+                name,
+                segments,
+                absolute: absolute || shape.absolute,
+                glob: false,
+            });
         }
-        _ => {
-            if let Some(name) = node.child_by_field_name("name") {
-                out.names.push(node_text(name, src).to_string());
-            }
-        }
+        _ => {}
     }
 }
