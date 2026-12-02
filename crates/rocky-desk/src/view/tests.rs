@@ -693,7 +693,10 @@ fn conn_inactive_and_banner_retryable_match_recovery_rules() {
     assert!(!Conn::TiedToJob.is_inactive());
     assert_eq!(Conn::Connecting.banner_msg(), None);
     assert_eq!(Conn::Connected.banner_msg(), None);
-    assert_eq!(Conn::TiedToJob.banner_msg(), Some((Msg::ConnTiedToJob, false)));
+    assert_eq!(
+        Conn::TiedToJob.banner_msg(),
+        Some((Msg::ConnTiedToJob, false))
+    );
 
     for (conn, msg, retryable) in [
         (Conn::Disconnected, Msg::ConnDisconnected, true),

@@ -260,7 +260,9 @@ fn relation_row(
     }
     let tip = TooltipLine::text(tip_parts.join(" · "));
     let mut line = div()
-        .id(SharedString::from(format!("syntax-relation:{note_id}:{idx}")))
+        .id(SharedString::from(format!(
+            "syntax-relation:{note_id}:{idx}"
+        )))
         .flex()
         .items_center()
         .gap_2()

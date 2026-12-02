@@ -445,7 +445,10 @@ fn inactive_connection_never_sticks_on_loading_empty_msg() {
             "{conn:?}"
         );
     }
-    assert_eq!(fresh.empty_msg_with_conn(Conn::Connecting), CardMsg::Loading);
+    assert_eq!(
+        fresh.empty_msg_with_conn(Conn::Connecting),
+        CardMsg::Loading
+    );
     assert_eq!(fresh.empty_msg_with_conn(Conn::Connected), CardMsg::Loading);
     assert_eq!(fresh.empty_msg_with_conn(Conn::TiedToJob), CardMsg::Loading);
 

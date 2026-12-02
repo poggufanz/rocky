@@ -11,9 +11,7 @@ use crate::i18n::{Msg, SetupMsg, tr};
 use crate::repo_banner::{BannerPlace, banner_places};
 use crate::requests::{Outcome as RequestOutcome, RequestKind};
 use crate::settings_view::View;
-use crate::setup_settings::{
-    CloseAction, Control, SetupSettings, UNINSTALL_COMMAND, close_action,
-};
+use crate::setup_settings::{CloseAction, Control, SetupSettings, UNINSTALL_COMMAND, close_action};
 use crate::ui::repo_banner::repo_banner;
 use crate::ui::setup_settings::{SettingsAction, setup_sections};
 use crate::view::RepoGroup;

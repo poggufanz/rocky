@@ -144,25 +144,23 @@ pub(crate) fn inspector<T: 'static>(
                 )
                 .child(close_button(theme, lang, cx, on)),
         )
-        .child(
-            div().flex().child({
-                let diff_tip =
-                    TooltipLine::text(format!("{} (d)", card_text(lang, &CardMsg::ViewFullDiff)));
-                kit::button(
-                    theme,
-                    SharedString::from("inspector-open-diff"),
-                    card_text(lang, &CardMsg::ViewFullDiff),
-                    kit::Weight::Normal,
-                    diff.is_some(),
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(seq) = diff {
-                            on(this, CardAction::OpenDiff(seq), window, cx);
-                        }
-                    }),
-                )
-                .tooltip(move |window, cx| tooltip_view(theme, vec![diff_tip.clone()], window, cx))
-            }),
-        );
+        .child(div().flex().child({
+            let diff_tip =
+                TooltipLine::text(format!("{} (d)", card_text(lang, &CardMsg::ViewFullDiff)));
+            kit::button(
+                theme,
+                SharedString::from("inspector-open-diff"),
+                card_text(lang, &CardMsg::ViewFullDiff),
+                kit::Weight::Normal,
+                diff.is_some(),
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(seq) = diff {
+                        on(this, CardAction::OpenDiff(seq), window, cx);
+                    }
+                }),
+            )
+            .tooltip(move |window, cx| tooltip_view(theme, vec![diff_tip.clone()], window, cx))
+        }));
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
     if let Some(summary) = summary {
         let files = ready.map(|(_, view)| view.file_count_text(lang));
@@ -410,11 +408,9 @@ pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'st
             "File changes appear once the turn finishes.",
             "Perubahan file muncul setelah giliran selesai.",
         ),
-        Some(GraceState::JustFinished) => workspace_text(
-            lang,
-            "Recording file changes…",
-            "Mencatat perubahan file…",
-        ),
+        Some(GraceState::JustFinished) => {
+            workspace_text(lang, "Recording file changes…", "Mencatat perubahan file…")
+        }
         Some(GraceState::Stopped | GraceState::Offline) => workspace_text(
             lang,
             "File changes are recorded when a turn completes.",

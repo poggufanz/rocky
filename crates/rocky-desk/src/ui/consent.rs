@@ -1,7 +1,9 @@
 //! Render tree for the first-use consent screen and the Settings install row.
 
 use gpui::prelude::*;
-use gpui::{App, ClickEvent, Div, FontWeight, IntoElement, SharedString, Stateful, Window, div, px, rgb};
+use gpui::{
+    App, ClickEvent, Div, FontWeight, IntoElement, SharedString, Stateful, Window, div, px, rgb,
+};
 
 use crate::consent_view::{
     ConsentModel, PlanFailure, PlanRow, Stage, consent_notes, plan_failure_msg,
