@@ -1,0 +1,293 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "key": "rust.try_operator",
+      "title": {
+        "en": "Try operator",
+        "id": "Operator try"
+      },
+      "summary": {
+        "en": "The ? operator unwraps success and returns early from the enclosing context on failure or absence.",
+        "id": "Operator ? mengambil nilai sukses dan keluar lebih awal dari konteks sekitar saat terjadi galat atau nilai tidak ada."
+      },
+      "best_practice": {
+        "en": "Use ? when the caller can handle the error or absence.",
+        "id": "Pakai ? jika pemanggil dapat menangani galat atau ketiadaan nilai."
+      },
+      "link": "https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html#a-shortcut-for-propagating-errors-the--operator"
+    },
+    {
+      "key": "rust.option_type",
+      "title": {
+        "en": "Option type",
+        "id": "Tipe Option"
+      },
+      "summary": {
+        "en": "Option<T> represents a value as Some(T) or an absence as None.",
+        "id": "Option<T> menyatakan adanya nilai sebagai Some(T) atau ketiadaannya sebagai None."
+      },
+      "best_practice": {
+        "en": "Use Option for expected absence and handle both variants when the difference matters.",
+        "id": "Pakai Option jika nilai boleh tidak ada dan tangani kedua varian saat perbedaannya penting."
+      },
+      "link": "https://doc.rust-lang.org/std/option/enum.Option.html"
+    },
+    {
+      "key": "rust.result_type",
+      "title": {
+        "en": "Result type",
+        "id": "Tipe Result"
+      },
+      "summary": {
+        "en": "Result<T, E> represents success as Ok(T) or failure as Err(E).",
+        "id": "Result<T, E> menyatakan keberhasilan sebagai Ok(T) atau kegagalan sebagai Err(E)."
+      },
+      "best_practice": {
+        "en": "Choose an error type that gives the caller enough information to respond.",
+        "id": "Pilih tipe galat yang memberi pemanggil cukup informasi untuk menanganinya."
+      },
+      "link": "https://doc.rust-lang.org/std/result/enum.Result.html"
+    },
+    {
+      "key": "rust.serde_default",
+      "title": {
+        "en": "Serde default",
+        "id": "Nilai bawaan Serde"
+      },
+      "summary": {
+        "en": "Serde's default attribute supplies a value during deserialization when input is missing.",
+        "id": "Atribut default Serde memasok nilai saat deserialisasi jika masukan untuk kolom itu tidak ada."
+      },
+      "best_practice": {
+        "en": "Choose a default that is valid for older or incomplete input.",
+        "id": "Pilih nilai bawaan yang valid untuk masukan versi lama atau yang belum lengkap."
+      },
+      "link": "https://serde.rs/field-attrs.html#default"
+    },
+    {
+      "key": "rust.serde_flatten",
+      "title": {
+        "en": "Serde flatten",
+        "id": "Perataan struktur Serde"
+      },
+      "summary": {
+        "en": "Serde's flatten attribute places a field's map entries or struct fields at the containing object's level.",
+        "id": "Atribut flatten Serde menempatkan entri peta atau kolom struct pada tingkat yang sama dengan objek pembungkus."
+      },
+      "best_practice": {
+        "en": "Check for key collisions between flattened and ordinary fields.",
+        "id": "Periksa apakah ada nama kunci yang sama pada kolom yang diratakan dan kolom biasa."
+      },
+      "link": "https://serde.rs/field-attrs.html#flatten"
+    },
+    {
+      "key": "rust.serde_skip_serializing_if",
+      "title": {
+        "en": "Serde conditional serialization",
+        "id": "Serialisasi kondisional Serde"
+      },
+      "summary": {
+        "en": "Serde's skip_serializing_if omits a field from output when its predicate returns true.",
+        "id": "Atribut skip_serializing_if Serde menghilangkan kolom dari keluaran ketika predikatnya bernilai true."
+      },
+      "best_practice": {
+        "en": "Check how the omitted field will be read back when round trips matter.",
+        "id": "Periksa cara kolom yang dihilangkan dibaca kembali jika data perlu dipulihkan."
+      },
+      "link": "https://serde.rs/field-attrs.html#skip_serializing_if"
+    },
+    {
+      "key": "rust.arc",
+      "title": {
+        "en": "Atomically reference-counted pointer",
+        "id": "Pointer dengan hitungan referensi atomik"
+      },
+      "summary": {
+        "en": "Arc<T> gives multiple owners shared access to T using an atomic reference count.",
+        "id": "Arc<T> memungkinkan beberapa pemilik berbagi akses ke T dengan hitungan referensi yang atomik."
+      },
+      "best_practice": {
+        "en": "Use Arc when ownership must cross threads. Protect shared mutable state separately.",
+        "id": "Pakai Arc jika kepemilikan melintasi thread. Lindungi data bersama yang dapat berubah secara terpisah."
+      },
+      "link": "https://doc.rust-lang.org/std/sync/struct.Arc.html"
+    },
+    {
+      "key": "rust.mutex",
+      "title": {
+        "en": "Mutex",
+        "id": "Mutex"
+      },
+      "summary": {
+        "en": "A Mutex permits one holder at a time to access the protected value through a lock guard.",
+        "id": "Mutex mengizinkan satu pemegang pada satu waktu mengakses nilai yang dilindungi melalui penjaga kunci."
+      },
+      "best_practice": {
+        "en": "Keep the lock guard's scope short and use an async-aware lock if a guard must cross an await.",
+        "id": "Perpendek masa pegang kunci dan pakai kunci yang mendukung async jika harus ditahan melewati await."
+      },
+      "link": "https://doc.rust-lang.org/std/sync/struct.Mutex.html"
+    },
+    {
+      "key": "rust.cow",
+      "title": {
+        "en": "Clone on write",
+        "id": "Salin saat ditulis"
+      },
+      "summary": {
+        "en": "Cow holds borrowed or owned data and can clone borrowed data when mutable access is requested.",
+        "id": "Cow menyimpan data pinjaman atau milik sendiri dan bisa menyalin data pinjaman saat akses tulis diminta."
+      },
+      "best_practice": {
+        "en": "Use Cow when callers usually borrow data but sometimes need an owned copy.",
+        "id": "Pakai Cow jika pemanggil biasanya meminjam data, tetapi sesekali memerlukan salinan miliknya sendiri."
+      },
+      "link": "https://doc.rust-lang.org/std/borrow/enum.Cow.html"
+    },
+    {
+      "key": "rust.impl_trait",
+      "title": {
+        "en": "Impl Trait",
+        "id": "Impl Trait"
+      },
+      "summary": {
+        "en": "Impl Trait expresses a trait bound without naming the concrete type in a function parameter or return type.",
+        "id": "Impl Trait menyatakan batas trait tanpa menyebut tipe konkret pada parameter atau tipe hasil fungsi."
+      },
+      "best_practice": {
+        "en": "Use a named generic parameter when its type must be shared across multiple positions.",
+        "id": "Pakai parameter generik bernama jika tipe yang sama perlu dirujuk pada beberapa posisi."
+      },
+      "link": "https://doc.rust-lang.org/reference/types/impl-trait.html"
+    },
+    {
+      "key": "rust.unwrap",
+      "title": {
+        "en": "Unwrap",
+        "id": "Unwrap"
+      },
+      "summary": {
+        "en": "Unwrap extracts a Some or Ok value and panics on None or Err.",
+        "id": "Unwrap mengambil nilai dari Some atau Ok dan memicu panic jika mendapat None atau Err."
+      },
+      "best_practice": {
+        "en": "Handle the missing or error case when it is possible in normal use.",
+        "id": "Tangani ketiadaan nilai atau galat jika kondisi itu bisa terjadi dalam penggunaan biasa."
+      },
+      "link": "https://doc.rust-lang.org/std/option/enum.Option.html#method.unwrap"
+    },
+    {
+      "key": "rust.expect",
+      "title": {
+        "en": "Expect",
+        "id": "Expect"
+      },
+      "summary": {
+        "en": "Expect extracts a Some or Ok value and panics with the supplied message on None or Err.",
+        "id": "Expect mengambil nilai dari Some atau Ok dan memicu panic dengan pesan yang diberikan jika mendapat None atau Err."
+      },
+      "best_practice": {
+        "en": "Use expect for invariants and make the message explain why a value should be present.",
+        "id": "Pakai expect untuk asumsi yang harus selalu berlaku dan jelaskan asumsi itu di pesannya."
+      },
+      "link": "https://doc.rust-lang.org/std/option/enum.Option.html#method.expect"
+    },
+    {
+      "key": "rust.if_let",
+      "title": {
+        "en": "If let",
+        "id": "If let"
+      },
+      "summary": {
+        "en": "If let runs a branch when a value matches a pattern and exposes the pattern's bindings inside that branch.",
+        "id": "If let menjalankan cabang saat nilai cocok dengan pola dan menyediakan hasil ikatan pola di cabang tersebut."
+      },
+      "best_practice": {
+        "en": "Use match when several outcomes need separate handling.",
+        "id": "Pakai match jika beberapa hasil perlu ditangani secara terpisah."
+      },
+      "link": "https://doc.rust-lang.org/book/ch06-03-if-let.html"
+    },
+    {
+      "key": "rust.let_else",
+      "title": {
+        "en": "Let else",
+        "id": "Let else"
+      },
+      "summary": {
+        "en": "Let else binds a matching pattern in the surrounding scope and requires the else branch to diverge.",
+        "id": "Let else mengikat pola yang cocok di lingkup sekitar dan mengharuskan cabang else mengalihkan alur eksekusi."
+      },
+      "best_practice": {
+        "en": "Use let else to handle a failed match early when the main path needs the bindings.",
+        "id": "Pakai let else untuk menangani pola yang gagal cocok lebih awal jika alur utama membutuhkan hasil ikatannya."
+      },
+      "link": "https://doc.rust-lang.org/reference/statements.html#let-statements"
+    },
+    {
+      "key": "rust.lifetime",
+      "title": {
+        "en": "Lifetime",
+        "id": "Masa hidup referensi"
+      },
+      "summary": {
+        "en": "A named lifetime describes how long references can be used in relation to other references.",
+        "id": "Lifetime bernama menyatakan berapa lama referensi dapat digunakan relatif terhadap referensi lain."
+      },
+      "best_practice": {
+        "en": "Let Rust infer lifetimes when it can and name them when the relationship needs to be explicit.",
+        "id": "Biarkan Rust menyimpulkan lifetime jika bisa, dan beri nama saat hubungan antarreferensi perlu dinyatakan."
+      },
+      "link": "https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html"
+    },
+    {
+      "key": "rust.type_path",
+      "title": {
+        "en": "Type path",
+        "id": "Jalur tipe"
+      },
+      "summary": {
+        "en": "A type path names an item through the modules and types that contain it, such as ThemePalette::dark.",
+        "id": "Jalur tipe menyebut item melalui modul dan tipe yang memuatnya, misalnya ThemePalette::dark."
+      },
+      "best_practice": {
+        "en": "Read the path from left to right so the owning module and type are clear before the item name.",
+        "id": "Baca jalur dari kiri ke kanan supaya modul dan tipe pemiliknya jelas sebelum nama item."
+      },
+      "link": "https://doc.rust-lang.org/reference/paths.html"
+    },
+    {
+      "key": "rust.use_import",
+      "title": {
+        "en": "Use import",
+        "id": "Impor use"
+      },
+      "summary": {
+        "en": "A use declaration brings a path into scope so later code can name the item without its full path.",
+        "id": "Deklarasi use membawa sebuah jalur ke lingkup sekitar supaya kode berikutnya dapat menyebut item tanpa jalur lengkapnya."
+      },
+      "best_practice": {
+        "en": "Import the smallest path that keeps the origin clear, and prefer crate-relative paths for local modules.",
+        "id": "Impor jalur terpendek yang masih jelas asalnya, dan pakai jalur relatif crate untuk modul lokal."
+      },
+      "link": "https://doc.rust-lang.org/reference/items/use-declarations.html"
+    },
+    {
+      "key": "rust.use_alias",
+      "title": {
+        "en": "Use alias",
+        "id": "Alias use"
+      },
+      "summary": {
+        "en": "A use declaration with as renames the imported item for the rest of the scope.",
+        "id": "Deklarasi use dengan as mengganti nama item yang diimpor untuk sisa lingkup tersebut."
+      },
+      "best_practice": {
+        "en": "Choose an alias that keeps the original name recognizable, especially when two imports would collide.",
+        "id": "Pilih alias yang masih mengenali nama aslinya, terutama saat dua impor akan bertabrakan."
+      },
+      "link": "https://doc.rust-lang.org/reference/items/use-declarations.html"
+    }
+  ]
+}

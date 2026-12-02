@@ -16,21 +16,35 @@ use super::{InstalledPacks, MAX_PACK_JSON_BYTES, validate_concepts};
 use crate::cards::detail::build_block_diff_with;
 use crate::cards::store::ObjectRead;
 
-fn repo_pack(id: &str) -> PathBuf {
+fn repo_version(id: &str, version: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packs")
         .join(id)
-        .join("1.0.0")
+        .join(version)
+}
+
+fn repo_pack(id: &str) -> PathBuf {
+    repo_version(id, "1.0.0")
+}
+
+fn copy_pack(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).unwrap();
+    for name in ["manifest.json", "concepts.json"] {
+        fs::copy(source.join(name), destination.join(name)).unwrap();
+    }
 }
 
 /// Copies one bundled pack into `<home>/packs/<id>/<dir>`.
 fn install(home: &Path, id: &str, dir: &str) {
-    let src = repo_pack(id);
-    let dst = home.join("packs").join(id).join(dir);
-    fs::create_dir_all(&dst).unwrap();
-    for name in ["manifest.json", "concepts.json"] {
-        fs::copy(src.join(name), dst.join(name)).unwrap();
-    }
+    copy_pack(&repo_pack(id), &home.join("packs").join(id).join(dir));
+}
+
+/// Copies one released bundle into `<home>/packs/<id>/<version>`.
+fn install_release(home: &Path, id: &str, version: &str) {
+    copy_pack(
+        &repo_version(id, version),
+        &home.join("packs").join(id).join(version),
+    );
 }
 
 fn marker_path(home: &Path) -> PathBuf {
@@ -302,14 +316,46 @@ fn validate_concepts_rules() {
 fn repo_packs_pass_validation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
     let cases = [
-        ("typescript", PackLanguage::Typescript, 20),
-        ("rust", PackLanguage::Rust, 15),
+        ("typescript", PackLanguage::Typescript, "1.0.0", 20),
+        ("rust", PackLanguage::Rust, "1.0.0", 15),
+        ("rust", PackLanguage::Rust, "1.1.0", 18),
     ];
-    for (id, pack, expected) in cases {
-        let json = fs::read_to_string(root.join(id).join("1.0.0").join("concepts.json")).unwrap();
-        let entries = validate_concepts(pack, &format!("{id}@1.0.0"), &json)
-            .unwrap_or_else(|reason| panic!("{id}: {reason}"));
-        assert_eq!(entries.len(), expected, "{id}");
+    for (id, pack, version, expected) in cases {
+        let json = fs::read_to_string(root.join(id).join(version).join("concepts.json")).unwrap();
+        let entries = validate_concepts(pack, &format!("{id}@{version}"), &json)
+            .unwrap_or_else(|reason| panic!("{id}@{version}: {reason}"));
+        assert_eq!(entries.len(), expected, "{id}@{version}");
+    }
+}
+
+#[test]
+fn bundled_rust_releases_load_from_their_original_pins() {
+    for (version, expected) in [("1.0.0", 15), ("1.1.0", 18)] {
+        let home = tempfile::tempdir().unwrap();
+        install_release(home.path(), "rust", version);
+        write_marker(home.path(), &pinned_marker("rust", version));
+
+        let (packs, logs) = InstalledPacks::load(home.path());
+        assert!(logs.is_empty(), "{version}: {logs:?}");
+        assert!(packs.covers(Lang::Rust), "{version}");
+        let glossary = packs.glossary();
+        assert_eq!(glossary.entries.len(), expected, "{version}");
+        assert!(
+            glossary
+                .entries
+                .iter()
+                .all(|entry| entry.pack == format!("rust@{version}")),
+            "{version}"
+        );
+        assert_eq!(
+            glossary.packs,
+            [PackInfo {
+                id: "rust".to_string(),
+                version: version.to_string(),
+                pinned: true,
+            }],
+            "{version}"
+        );
     }
 }
 

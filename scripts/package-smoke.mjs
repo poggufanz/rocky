@@ -599,22 +599,22 @@ async function main() {
   const emptyList = runInstalledPack("list");
   assert.match(emptyList.stderr, /^rocky: No syntax packs installed\.$/m);
   const pinnedInstall = runInstalledPack("add", "rust");
-  assert.match(pinnedInstall.stderr, /^rocky: Installed rust 1\.0\.0\.$/m);
-  const installedVersion = join(packHome, "rust", "1.0.0");
+  assert.match(pinnedInstall.stderr, /^rocky: Installed rust 1\.1\.0\.$/m);
+  const installedVersion = join(packHome, "rust", "1.1.0");
   for (const name of ["manifest.json", "concepts.json"]) {
     const bytes = readFileSync(join(installedVersion, name));
     assert.equal(
       createHash("sha256").update(bytes).digest("hex"),
-      installedLock.packs.rust.versions["1.0.0"][name],
+      installedLock.packs.rust.versions["1.1.0"][name],
       `installed pack ${name} does not match the shipped lock`,
     );
   }
   assert.deepEqual(JSON.parse(readFileSync(join(packHome, "installed.json"), "utf8")), {
     schema: 1,
-    packs: { rust: { version: "1.0.0", pinned: true } },
+    packs: { rust: { version: "1.1.0", pinned: true } },
   });
   const installedList = runInstalledPack("list");
-  assert.match(installedList.stderr, /^rust 1\.0\.0 \(pinned\)$/m);
+  assert.match(installedList.stderr, /^rust 1\.1\.0 \(pinned\)$/m);
   const devSource = join(packDirectory, "dev-pack");
   mkdirSync(devSource, { recursive: true });
   writeFileSync(join(devSource, "manifest.json"), `${JSON.stringify({

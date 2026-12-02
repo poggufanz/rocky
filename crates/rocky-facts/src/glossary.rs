@@ -65,6 +65,9 @@ pub enum SyntaxConceptId {
     IfLet = 32,
     LetElse = 33,
     Lifetime = 34,
+    TypePath = 35,
+    UseImport = 36,
+    UseAlias = 37,
 }
 
 impl SyntaxConceptId {
@@ -118,6 +121,9 @@ impl SyntaxConceptId {
             Self::IfLet => "rust.if_let",
             Self::LetElse => "rust.let_else",
             Self::Lifetime => "rust.lifetime",
+            Self::TypePath => "rust.type_path",
+            Self::UseImport => "rust.use_import",
+            Self::UseAlias => "rust.use_alias",
         }
     }
 
@@ -166,7 +172,10 @@ impl SyntaxConceptId {
             | Self::Expect
             | Self::IfLet
             | Self::LetElse
-            | Self::Lifetime => PackLanguage::Rust,
+            | Self::Lifetime
+            | Self::TypePath
+            | Self::UseImport
+            | Self::UseAlias => PackLanguage::Rust,
         }
     }
 
@@ -206,7 +215,18 @@ impl SyntaxConceptId {
         Self::IfLet,
         Self::LetElse,
         Self::Lifetime,
+        Self::TypePath,
+        Self::UseImport,
+        Self::UseAlias,
     ];
+}
+
+/// Whether the wire id names a Rust path or import concept.
+pub fn is_path_concept(wire: u8) -> bool {
+    matches!(
+        SyntaxConceptId::from_wire_id(wire),
+        Some(SyntaxConceptId::TypePath | SyntaxConceptId::UseImport | SyntaxConceptId::UseAlias)
+    )
 }
 
 #[cfg(test)]
@@ -217,7 +237,7 @@ mod tests {
 
     #[test]
     fn keys_are_unique_and_round_trip() {
-        assert_eq!(SyntaxConceptId::ALL.len(), 35);
+        assert_eq!(SyntaxConceptId::ALL.len(), 38);
         let mut keys = HashSet::new();
         for &concept in SyntaxConceptId::ALL {
             let key = concept.key();
@@ -262,6 +282,15 @@ mod tests {
                 concept.key()
             );
         }
+    }
+
+    #[test]
+    fn is_path_concept_only_for_paths() {
+        for wire in [35, 36, 37] {
+            assert!(is_path_concept(wire), "{wire}");
+        }
+        assert!(!is_path_concept(20));
+        assert!(!is_path_concept(0));
     }
 
     #[test]
