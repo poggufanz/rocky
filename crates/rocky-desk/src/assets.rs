@@ -1,4 +1,4 @@
-//! Embedded harness logos for the Desk.
+//! Embedded icons for the Desk.
 
 use std::borrow::Cow;
 
@@ -15,8 +15,10 @@ const OPENCODE_SVG: &[u8] = include_bytes!("../assets/icons/opencode.svg");
 const PI_SVG: &[u8] = include_bytes!("../assets/icons/pi.svg");
 const OMP_SVG: &[u8] = include_bytes!("../assets/icons/omp.svg");
 const VSCODE_SVG: &[u8] = include_bytes!("../assets/icons/vscode.svg");
+const SUN_SVG: &[u8] = include_bytes!("../assets/icons/sun.svg");
+const MOON_SVG: &[u8] = include_bytes!("../assets/icons/moon.svg");
 
-const ICON_PATHS: [&str; 10] = [
+const ICON_PATHS: [&str; 12] = [
     "icons/claude.svg",
     "icons/codex.svg",
     "icons/gemini.svg",
@@ -27,6 +29,8 @@ const ICON_PATHS: [&str; 10] = [
     "icons/pi.svg",
     "icons/omp.svg",
     "icons/vscode.svg",
+    "icons/sun.svg",
+    "icons/moon.svg",
 ];
 
 /// Serves the SVG icons compiled into the desk binary.
@@ -45,6 +49,8 @@ impl AssetSource for DeskAssets {
             "icons/pi.svg" => Some(Cow::Borrowed(PI_SVG)),
             "icons/omp.svg" => Some(Cow::Borrowed(OMP_SVG)),
             "icons/vscode.svg" => Some(Cow::Borrowed(VSCODE_SVG)),
+            "icons/sun.svg" => Some(Cow::Borrowed(SUN_SVG)),
+            "icons/moon.svg" => Some(Cow::Borrowed(MOON_SVG)),
             _ => None,
         })
     }
@@ -65,11 +71,15 @@ mod tests {
 
     #[test]
     fn desk_assets_serve_harness_icons() {
-        for path in ICON_PATHS {
-            let bytes = DeskAssets.load(path).unwrap().expect(path);
+        let icons = DeskAssets.list("icons").unwrap();
+        for path in ["icons/sun.svg", "icons/moon.svg"] {
+            assert!(icons.iter().any(|icon| icon.as_ref() == path));
+        }
+        assert_eq!(icons.len(), ICON_PATHS.len());
+        for path in icons {
+            let bytes = DeskAssets.load(&path).unwrap().expect(&path);
             assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
         }
         assert!(DeskAssets.load("icons/missing.svg").unwrap().is_none());
-        assert_eq!(DeskAssets.list("icons").unwrap().len(), ICON_PATHS.len());
     }
 }

@@ -110,10 +110,8 @@ pub fn harness_icon_with_theme(
             .child(letter)
             .into_any_element();
     };
-    let tint = match kind {
-        HarnessKind::ClaudeCode => CLAUDE_COLOR,
-        HarnessKind::Cursor | HarnessKind::CopilotCli | HarnessKind::OpenCode => theme.text_primary,
-        _ => return img(path).size(size).flex_shrink_0().into_any_element(),
+    let Some(tint) = icon_tint(theme, kind) else {
+        return img(path).size(size).flex_shrink_0().into_any_element();
     };
     svg()
         .path(path)
@@ -121,6 +119,17 @@ pub fn harness_icon_with_theme(
         .flex_shrink_0()
         .text_color(rgb(tint))
         .into_any_element()
+}
+
+fn icon_tint(theme: &ThemePalette, kind: &HarnessKind) -> Option<u32> {
+    match kind {
+        HarnessKind::ClaudeCode => Some(CLAUDE_COLOR),
+        HarnessKind::Codex
+        | HarnessKind::Cursor
+        | HarnessKind::CopilotCli
+        | HarnessKind::OpenCode => Some(theme.text_primary),
+        _ => None,
+    }
 }
 
 /// A 22 px box holding the harness icon with a status dot at its corner.
@@ -154,6 +163,21 @@ pub fn session_badge_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_icon_is_tinted_like_the_other_monochrome_marks() {
+        let theme = ThemePalette::dark();
+        assert_eq!(
+            icon_tint(&theme, &HarnessKind::Codex),
+            Some(theme.text_primary)
+        );
+    }
+
+    #[test]
+    fn codex_svg_has_no_opaque_backdrop() {
+        let svg = include_str!("../../assets/icons/codex.svg");
+        assert!(!svg.contains("fill=\"#fff\""));
+    }
 
     #[test]
     fn harness_kind_maps_ids_and_names() {
