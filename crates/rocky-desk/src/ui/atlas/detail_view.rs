@@ -7,12 +7,13 @@ use super::sky_view::card_shell;
 use super::{AtlasAction, OnAtlasAction};
 use crate::atlas_model::detail::{StepDetail, StepOutcome};
 use crate::card_detail_model::format_step_dur;
+use crate::cards_model::TooltipLine;
 use crate::clock::{local_hhmm, local_hhmmss};
-use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
+use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::status_pill;
 use crate::ui::theme::{StatusColors, ThemePalette};
-use crate::ui::tooltip::mono_font;
+use crate::ui::tooltip::{mono_font, tooltip_view};
 use crate::view::{age_secs, short8};
 use rocky_proto::pipe::{Outcome, Status};
 
@@ -88,10 +89,20 @@ fn field_label(theme: &ThemePalette, text: String) -> Div {
         .child(text)
 }
 
-fn small_button(theme: &ThemePalette, id: &'static str, label: String) -> Stateful<Div> {
-    div()
+fn small_button(
+    theme: &'static ThemePalette,
+    id: &'static str,
+    label: String,
+    enabled: bool,
+    tip: Option<&'static str>,
+) -> Stateful<Div> {
+    let mut btn = div()
         .id(SharedString::from(id))
-        .tab_index(0)
+        .min_w(px(24.0))
+        .min_h(px(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
         .whitespace_nowrap()
         .py(px(3.0))
@@ -100,29 +111,61 @@ fn small_button(theme: &ThemePalette, id: &'static str, label: String) -> Statef
         .border_1()
         .border_color(rgb(theme.border_control))
         .bg(rgb(theme.bg_surface))
-        .cursor_pointer()
         .text_size(px(12.0))
-        .text_color(rgb(theme.text_primary))
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .focus(|s| {
             s.border_color(rgb(theme.accent))
                 .shadow(vec![theme.focus_ring()])
         })
-        .child(label)
+        .child(label);
+    if enabled {
+        btn = btn
+            .tab_index(0)
+            .text_color(rgb(theme.text_primary))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)));
+    } else {
+        btn = btn
+            .text_color(rgb(theme.text_muted))
+            .opacity(0.5)
+            .cursor_default();
+    }
+    if let Some(tip) = tip {
+        let line = TooltipLine::text(tip);
+        btn = btn.tooltip(move |window, cx| tooltip_view(theme, vec![line.clone()], window, cx));
+    }
+    btn
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_column<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     d: &StepDetail,
     now_ms: u64,
+    copied: bool,
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Div {
-    let button = |id: &'static str, label: String, action: AtlasAction, cx: &mut Context<T>| {
-        small_button(theme, id, label).on_click(cx.listener(move |this, _, window, cx| {
-            on(this, action.clone(), window, cx);
-        }))
+    let can_prev = d.n > 1;
+    let can_next = d.n < d.of;
+    let button = |id: &'static str,
+                  label: String,
+                  enabled: bool,
+                  tip: Option<&'static str>,
+                  action: AtlasAction,
+                  cx: &mut Context<T>| {
+        let mut btn = small_button(theme, id, label, enabled, tip);
+        if enabled {
+            btn = btn.on_click(cx.listener(move |this, _, window, cx| {
+                on(this, action.clone(), window, cx);
+            }));
+        }
+        btn
+    };
+    let copy_label = if copied {
+        workspace_text(lang, "Copied", "Tersalin").to_string()
+    } else {
+        atlas_text(lang, &AtlasMsg::Copy)
     };
     let controls = div()
         .flex()
@@ -134,18 +177,24 @@ fn step_column<T: 'static>(
         .child(button(
             "atlas-step-prev",
             "\u{2039}".into(),
+            can_prev,
+            Some(workspace_text(lang, "Previous step", "Langkah sebelumnya")),
             AtlasAction::StepBy(false),
             cx,
         ))
         .child(button(
             "atlas-step-next",
             "\u{203a}".into(),
+            can_next,
+            Some(workspace_text(lang, "Next step", "Langkah berikutnya")),
             AtlasAction::StepBy(true),
             cx,
         ))
         .child(button(
             "atlas-step-copy",
-            atlas_text(lang, &AtlasMsg::Copy),
+            copy_label,
+            true,
+            None,
             AtlasAction::CopyStep,
             cx,
         ));
@@ -265,12 +314,14 @@ fn turn_column(theme: &ThemePalette, lang: UiLang, d: &StepDetail, now_ms: u64) 
 
 /// The selected step: what it was, how it ended, and where it ran. Three
 /// columns, or one when `narrow`. `None` shows a hint to click a star.
+#[allow(clippy::too_many_arguments)]
 pub fn detail_card<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     detail: Option<&StepDetail>,
     now_ms: u64,
     narrow: bool,
+    copied: bool,
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
 ) -> Div {
@@ -289,7 +340,7 @@ pub fn detail_card<T: 'static>(
         columns.items_start()
     };
     let fields = [
-        step_column(theme, lang, d, now_ms, cx, on),
+        step_column(theme, lang, d, now_ms, copied, cx, on),
         when_column(theme, lang, d),
         turn_column(theme, lang, d, now_ms),
     ];

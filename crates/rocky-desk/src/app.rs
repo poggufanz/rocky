@@ -292,6 +292,10 @@ struct DeskView {
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
     atlas: AtlasState,
+    /// Expiry timestamp (ms) for temporary "Copied" feedback on atlas step copy.
+    atlas_copied_until: Option<u64>,
+    /// Expiry timestamp (ms) for temporary "Copied" feedback on removed screen uninstall copy.
+    removed_copied_until: Option<u64>,
     /// Focus inside the card modal, so Escape reaches it.
     modal_focus: FocusHandle,
     /// Focus on the window root, so Tab and Escape reach the desk's key

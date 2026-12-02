@@ -205,11 +205,15 @@ impl DeskView {
         cx: &mut Context<Self>,
     ) {
         apply_atlas_action(&mut self.atlas, &self.ctl.model, &action);
-        if action == AtlasAction::CopyStep
-            && let Some(detail) =
+        if action == AtlasAction::CopyStep {
+            if let Some(detail) =
                 resolve_detail(&self.atlas, &self.ctl.model, self.home_dir.as_deref())
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(detail.text));
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(detail.text));
+                self.atlas_copied_until = Some(super::now_ms().saturating_add(1_500));
+            }
+        } else {
+            self.atlas_copied_until = None;
         }
         cx.notify();
     }
@@ -334,6 +338,7 @@ impl DeskView {
                     detail.as_ref(),
                     now,
                     content_width < 550.0,
+                    self.atlas_copied_until.is_some_and(|until| now < until),
                     cx,
                     Self::on_atlas_action,
                 )),

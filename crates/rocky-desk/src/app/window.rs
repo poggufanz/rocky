@@ -274,6 +274,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 theme_mode: Default::default(),
                 flow_hover: None,
                 atlas: Default::default(),
+                atlas_copied_until: None,
+                removed_copied_until: None,
                 modal_focus: cx.focus_handle().tab_stop(false),
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.

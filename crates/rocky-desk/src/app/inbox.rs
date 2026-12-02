@@ -249,6 +249,14 @@ impl DeskView {
             changed |=
                 !self.ctl.model.agents().is_empty() || !self.cards.history.items().is_empty();
         }
+        if self.atlas_copied_until.is_some_and(|until| now >= until) {
+            self.atlas_copied_until = None;
+            changed = true;
+        }
+        if self.removed_copied_until.is_some_and(|until| now >= until) {
+            self.removed_copied_until = None;
+            changed = true;
+        }
         if changed {
             cx.notify();
         }

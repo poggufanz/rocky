@@ -81,6 +81,8 @@ impl Render for DeskView {
                     &self.ctl.rocky_home.display().to_string(),
                     self.setup.removed_cleanup_errors(),
                     self.setup.notes(),
+                    self.removed_copied_until.is_some_and(|until| now < until),
+                    Self::copy_uninstall_command,
                     Self::finish_removed,
                     cx,
                 )
