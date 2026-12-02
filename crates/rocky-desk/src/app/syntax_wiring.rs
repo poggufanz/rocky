@@ -450,6 +450,7 @@ mod tests {
                 title: localized("Option type", "Tipe Option"),
                 summary: localized("Summary", "Ringkasan"),
                 best_practice: localized("Practice", "Praktik"),
+                recall: None,
                 link: "https://example.com/docs".into(),
             }],
         }

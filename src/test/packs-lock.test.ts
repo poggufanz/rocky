@@ -31,8 +31,8 @@ interface PackFixture {
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const packsDir = join(packageRoot, "packs");
 const EXPECTED_ENTRIES: Record<string, Record<string, number>> = {
-  rust: { "1.0.0": 15, "1.1.0": 18 },
-  typescript: { "1.0.0": 20 },
+  rust: { "1.0.0": 15, "1.1.0": 18, "1.2.0": 18 },
+  typescript: { "1.0.0": 20, "1.1.0": 20 },
 };
 const VERSION_FILES = ["concepts.json", "manifest.json"];
 const packLock = await import(pathToFileURL(join(packageRoot, "scripts", "pack-lock.mjs")).href) as {

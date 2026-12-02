@@ -48,6 +48,12 @@ impl SyntaxGlossaryModel {
         ))
     }
 
+    /// The recall question served for a wire concept, when its pack has one.
+    pub fn recall(&self, concept: u8, lang: UiLang) -> Option<&str> {
+        let recall = self.entry(concept)?.recall.as_ref()?;
+        Some(localized(recall, lang))
+    }
+
     /// Installed packs in the order the daemon served them.
     pub fn packs(&self) -> &[PackInfo] {
         &self.packs
@@ -84,6 +90,7 @@ mod tests {
             title: localized(title_en, title_id),
             summary: localized("English summary.", "Ringkasan Indonesia."),
             best_practice: localized("English practice.", "Praktik Indonesia."),
+            recall: None,
             link: "https://example.com/docs".to_string(),
         }
     }
@@ -112,6 +119,34 @@ mod tests {
             model.text(20, UiLang::Id),
             Some(("Tipe Option", "Ringkasan Indonesia.", "Praktik Indonesia."))
         );
+    }
+
+    #[test]
+    fn glossary_model_returns_recall_text() {
+        let mut model = SyntaxGlossaryModel::new();
+        let mut with_recall = entry(35, "rust@1.2.0", "Type path", "Jalur tipe");
+        with_recall.recall = Some(localized(
+            "What does :: do in this path?",
+            "Apa fungsi :: di path ini?",
+        ));
+        model.replace(SyntaxGlossary {
+            packs: vec![pack("rust", "1.2.0")],
+            entries: vec![
+                with_recall,
+                entry(20, "rust@1.2.0", "Try operator", "Operator try"),
+            ],
+        });
+
+        assert_eq!(
+            model.recall(35, UiLang::Id),
+            Some("Apa fungsi :: di path ini?")
+        );
+        assert_eq!(
+            model.recall(35, UiLang::En),
+            Some("What does :: do in this path?")
+        );
+        assert_eq!(model.recall(20, UiLang::En), None);
+        assert_eq!(model.recall(99, UiLang::En), None);
     }
 
     #[test]

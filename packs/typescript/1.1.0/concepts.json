@@ -1,0 +1,405 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "key": "typescript.optional_property",
+      "title": {
+        "en": "Optional property",
+        "id": "Properti opsional"
+      },
+      "summary": {
+        "en": "A property marked with ? may be absent from an object.",
+        "id": "Properti yang ditandai dengan ? boleh tidak ada pada objek."
+      },
+      "best_practice": {
+        "en": "Handle the missing value before using the property.",
+        "id": "Tangani nilai yang tidak tersedia sebelum memakai properti."
+      },
+      "recall": {
+        "en": "What does ? mean after a property name in a type?",
+        "id": "Apa arti ? setelah nama properti pada sebuah tipe?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/objects.html#optional-properties"
+    },
+    {
+      "key": "typescript.unknown_type",
+      "title": {
+        "en": "Unknown type",
+        "id": "Tipe unknown"
+      },
+      "summary": {
+        "en": "The unknown type accepts any value and requires narrowing before type-specific operations.",
+        "id": "Tipe unknown menerima nilai apa pun dan perlu dipersempit sebelum operasi khusus tipe."
+      },
+      "best_practice": {
+        "en": "Narrow unknown with a check or validate it against a schema before use.",
+        "id": "Periksa tipe nilai atau validasi dengan skema sebelum menggunakannya."
+      },
+      "recall": {
+        "en": "What does the unknown type require before a type-specific operation?",
+        "id": "Apa yang disyaratkan tipe unknown sebelum operasi khusus tipe?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-0.html#new-unknown-top-type"
+    },
+    {
+      "key": "typescript.any_type",
+      "title": {
+        "en": "Any type",
+        "id": "Tipe any"
+      },
+      "summary": {
+        "en": "The any type allows operations without checking whether the value supports them.",
+        "id": "Tipe any mengizinkan operasi tanpa memeriksa apakah nilai mendukungnya."
+      },
+      "best_practice": {
+        "en": "Use a concrete type or unknown when the value still needs validation.",
+        "id": "Pakai tipe konkret atau unknown untuk nilai yang masih perlu divalidasi."
+      },
+      "recall": {
+        "en": "What does the any type skip during type checking?",
+        "id": "Apa yang dilewati tipe any saat pemeriksaan tipe?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#any"
+    },
+    {
+      "key": "typescript.readonly",
+      "title": {
+        "en": "Readonly",
+        "id": "Hanya baca"
+      },
+      "summary": {
+        "en": "Readonly prevents writes through a TypeScript property, array, or tuple type.",
+        "id": "Readonly mencegah penulisan melalui tipe properti, array, atau tuple TypeScript."
+      },
+      "best_practice": {
+        "en": "Use readonly for data that callers should only read. Freeze values separately if runtime protection is needed.",
+        "id": "Pakai readonly untuk data yang hanya dibaca. Bekukan nilai bila perlu perlindungan saat runtime."
+      },
+      "recall": {
+        "en": "What does readonly prevent on a property, array, or tuple?",
+        "id": "Apa yang dicegah readonly pada properti, array, atau tuple?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/objects.html#readonly-properties"
+    },
+    {
+      "key": "typescript.pick_type",
+      "title": {
+        "en": "Pick type",
+        "id": "Tipe Pick"
+      },
+      "summary": {
+        "en": "Pick<T, K> makes a type containing only the named properties of T.",
+        "id": "Pick<T, K> membentuk tipe yang hanya berisi properti T yang disebutkan."
+      },
+      "best_practice": {
+        "en": "Use Pick when an API needs a small, explicit subset of an existing type.",
+        "id": "Pakai Pick jika API hanya membutuhkan sebagian kecil properti yang jelas dari tipe yang sudah ada."
+      },
+      "recall": {
+        "en": "Which properties does Pick<T, K> keep?",
+        "id": "Properti mana yang dipertahankan Pick<T, K>?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/utility-types.html#picktype-keys"
+    },
+    {
+      "key": "typescript.omit_type",
+      "title": {
+        "en": "Omit type",
+        "id": "Tipe Omit"
+      },
+      "summary": {
+        "en": "Omit<T, K> makes a type without the named properties of T.",
+        "id": "Omit<T, K> membentuk tipe T tanpa properti yang disebutkan."
+      },
+      "best_practice": {
+        "en": "Use Omit when the remaining properties should follow the source type as it evolves.",
+        "id": "Pakai Omit agar properti yang tersisa mengikuti perubahan tipe asal."
+      },
+      "recall": {
+        "en": "Which properties does Omit<T, K> remove?",
+        "id": "Properti mana yang dihapus Omit<T, K>?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/utility-types.html#omittype-keys"
+    },
+    {
+      "key": "typescript.record_type",
+      "title": {
+        "en": "Record type",
+        "id": "Tipe Record"
+      },
+      "summary": {
+        "en": "Record<K, V> describes an object with keys of type K and values of type V.",
+        "id": "Record<K, V> mendeskripsikan objek dengan kunci bertipe K dan nilai bertipe V."
+      },
+      "best_practice": {
+        "en": "Use an explicit key union for a fixed set of required keys.",
+        "id": "Gunakan union kunci yang eksplisit untuk himpunan kunci wajib yang tetap."
+      },
+      "recall": {
+        "en": "What do K and V describe in Record<K, V>?",
+        "id": "Apa yang dijelaskan K dan V pada Record<K, V>?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/utility-types.html#recordkeys-type"
+    },
+    {
+      "key": "typescript.partial_type",
+      "title": {
+        "en": "Partial type",
+        "id": "Tipe Partial"
+      },
+      "summary": {
+        "en": "Partial<T> makes all of T's top-level properties optional.",
+        "id": "Partial<T> membuat semua properti tingkat teratas T menjadi opsional."
+      },
+      "best_practice": {
+        "en": "Use Partial for patch inputs and validate nested fields separately.",
+        "id": "Pakai Partial untuk masukan pembaruan sebagian dan validasi properti bertingkat secara terpisah."
+      },
+      "recall": {
+        "en": "Which properties does Partial<T> make optional?",
+        "id": "Properti mana yang dibuat opsional oleh Partial<T>?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/utility-types.html#partialtype"
+    },
+    {
+      "key": "typescript.required_type",
+      "title": {
+        "en": "Required type",
+        "id": "Tipe Required"
+      },
+      "summary": {
+        "en": "Required<T> makes all of T's top-level properties required.",
+        "id": "Required<T> membuat semua properti tingkat teratas T menjadi wajib."
+      },
+      "best_practice": {
+        "en": "Use Required after validating or filling in missing properties.",
+        "id": "Pakai Required setelah memvalidasi atau mengisi properti yang belum ada."
+      },
+      "recall": {
+        "en": "Which properties does Required<T> make required?",
+        "id": "Properti mana yang dibuat wajib oleh Required<T>?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/utility-types.html#requiredtype"
+    },
+    {
+      "key": "typescript.as_const",
+      "title": {
+        "en": "Const assertion",
+        "id": "Asersi const"
+      },
+      "summary": {
+        "en": "A const assertion preserves literal types, marks object properties readonly, and turns array literals into readonly tuples.",
+        "id": "Asersi const mempertahankan tipe literal, menjadikan properti objek hanya baca, dan mengubah literal array menjadi tuple hanya baca."
+      },
+      "best_practice": {
+        "en": "Use as const when exact literal values matter to the type checker.",
+        "id": "Pakai as const ketika pemeriksa tipe membutuhkan nilai literal yang persis."
+      },
+      "recall": {
+        "en": "What does as const preserve in a literal?",
+        "id": "Apa yang dipertahankan as const pada sebuah literal?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-4.html#const-assertions"
+    },
+    {
+      "key": "typescript.non_null_assertion",
+      "title": {
+        "en": "Non-null assertion",
+        "id": "Asersi non-null"
+      },
+      "summary": {
+        "en": "A postfix ! tells TypeScript to exclude null and undefined from an expression's type.",
+        "id": "Tanda ! setelah ekspresi meminta TypeScript mengecualikan null dan undefined dari tipe ekspresi itu."
+      },
+      "best_practice": {
+        "en": "Prefer a runtime check when the value can actually be missing.",
+        "id": "Periksa nilai saat runtime jika nilainya bisa tidak tersedia."
+      },
+      "recall": {
+        "en": "What does a postfix ! remove from an expression's type?",
+        "id": "Apa yang dihapus tanda ! setelah ekspresi dari tipe ekspresi itu?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#non-null-assertion-operator-postfix-"
+    },
+    {
+      "key": "typescript.nullish_coalescing",
+      "title": {
+        "en": "Nullish coalescing",
+        "id": "Nilai pengganti nullish"
+      },
+      "summary": {
+        "en": "The ?? operator evaluates its right side only when its left side is null or undefined.",
+        "id": "Operator ?? mengevaluasi sisi kanan hanya jika sisi kiri bernilai null atau undefined."
+      },
+      "best_practice": {
+        "en": "Use ?? for defaults that should preserve values such as 0, false, and the empty string.",
+        "id": "Pakai ?? untuk nilai bawaan yang tetap mempertahankan 0, false, dan string kosong."
+      },
+      "recall": {
+        "en": "When does ?? evaluate its right side?",
+        "id": "Kapan ?? mengevaluasi sisi kanannya?"
+      },
+      "link": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Nullish_coalescing"
+    },
+    {
+      "key": "typescript.optional_chaining",
+      "title": {
+        "en": "Optional chaining",
+        "id": "Rantai opsional"
+      },
+      "summary": {
+        "en": "The ?. operator short-circuits access or a call to undefined when its receiver is null or undefined.",
+        "id": "Operator ?. menghentikan akses atau pemanggilan dan menghasilkan undefined jika penerimanya null atau undefined."
+      },
+      "best_practice": {
+        "en": "Use ?. when a missing receiver is expected and handle undefined if a value is required.",
+        "id": "Pakai ?. jika penerima boleh tidak ada dan tangani undefined bila nilai dibutuhkan."
+      },
+      "recall": {
+        "en": "What does ?. return when its receiver is null or undefined?",
+        "id": "Apa yang dihasilkan ?. saat penerimanya null atau undefined?"
+      },
+      "link": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/Optional_chaining"
+    },
+    {
+      "key": "typescript.export_type",
+      "title": {
+        "en": "Type-only export",
+        "id": "Ekspor khusus tipe"
+      },
+      "summary": {
+        "en": "A type-only export exposes a name to TypeScript without exporting a JavaScript value.",
+        "id": "Ekspor khusus tipe menyediakan nama bagi TypeScript tanpa mengekspor nilai JavaScript."
+      },
+      "best_practice": {
+        "en": "Use a type-only export for declarations that consumers only need during type checking.",
+        "id": "Pakai ekspor khusus tipe untuk deklarasi yang hanya dibutuhkan saat pemeriksaan tipe."
+      },
+      "recall": {
+        "en": "What does a type-only export leave out of JavaScript output?",
+        "id": "Apa yang tidak disertakan ekspor khusus tipe pada keluaran JavaScript?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-8.html#type-only-imports-and-export"
+    },
+    {
+      "key": "typescript.import_type",
+      "title": {
+        "en": "Type-only import",
+        "id": "Impor khusus tipe"
+      },
+      "summary": {
+        "en": "A type-only import brings a name into TypeScript's type system and is erased from emitted JavaScript.",
+        "id": "Impor khusus tipe membawa nama ke sistem tipe TypeScript dan dihapus dari JavaScript yang dihasilkan."
+      },
+      "best_practice": {
+        "en": "Use a type-only import when the name is only used in types.",
+        "id": "Pakai impor khusus tipe ketika nama itu hanya digunakan dalam tipe."
+      },
+      "recall": {
+        "en": "What happens to a type-only import in emitted JavaScript?",
+        "id": "Apa yang terjadi pada impor khusus tipe di JavaScript yang dihasilkan?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/modules.html#import-type"
+    },
+    {
+      "key": "typescript.union_type",
+      "title": {
+        "en": "Union type",
+        "id": "Tipe union"
+      },
+      "summary": {
+        "en": "A union type describes a value that can match any of its member types.",
+        "id": "Tipe union mendeskripsikan nilai yang dapat cocok dengan salah satu tipe anggotanya."
+      },
+      "best_practice": {
+        "en": "Use a discriminant or a type guard to narrow a union before accessing member-specific properties.",
+        "id": "Pakai penanda varian atau pemeriksaan tipe sebelum mengakses properti khusus suatu anggota."
+      },
+      "recall": {
+        "en": "What does a value have to match in a union type?",
+        "id": "Apa yang harus dipenuhi nilai pada tipe union?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/everyday-types.html#union-types"
+    },
+    {
+      "key": "typescript.intersection_type",
+      "title": {
+        "en": "Intersection type",
+        "id": "Tipe irisan"
+      },
+      "summary": {
+        "en": "An intersection type requires a value to satisfy all of its member types.",
+        "id": "Tipe irisan mengharuskan nilai memenuhi semua tipe anggotanya."
+      },
+      "best_practice": {
+        "en": "Check for incompatible overlapping properties when combining object types.",
+        "id": "Periksa apakah properti yang sama memiliki tipe yang bertentangan saat menggabungkan tipe objek."
+      },
+      "recall": {
+        "en": "What must a value satisfy in an intersection type?",
+        "id": "Apa yang harus dipenuhi nilai pada tipe irisan?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/objects.html#intersection-types"
+    },
+    {
+      "key": "typescript.extends",
+      "title": {
+        "en": "Extends",
+        "id": "Extends"
+      },
+      "summary": {
+        "en": "Extends specifies inheritance in a declaration, a type parameter bound, or an assignability test in a conditional type.",
+        "id": "Extends menyatakan pewarisan, batas parameter tipe, atau uji kecocokan tipe dalam tipe kondisional."
+      },
+      "best_practice": {
+        "en": "Use a base type or constraint that expresses the minimum contract required.",
+        "id": "Gunakan tipe dasar atau batas yang menyatakan syarat minimum yang diperlukan."
+      },
+      "recall": {
+        "en": "Where can extends appear in a type declaration?",
+        "id": "Di mana extends dapat muncul pada deklarasi tipe?"
+      },
+      "link": "https://www.typescriptlang.org/docs/handbook/2/generics.html#generic-constraints"
+    },
+    {
+      "key": "typescript.async",
+      "title": {
+        "en": "Async function",
+        "id": "Fungsi async"
+      },
+      "summary": {
+        "en": "Calling an ordinary async function returns a promise, and calling an async generator function returns an async generator object.",
+        "id": "Fungsi async biasa menghasilkan promise, sedangkan fungsi generator async menghasilkan objek generator async."
+      },
+      "best_practice": {
+        "en": "Handle rejections when awaiting the promise or iterating over the generator.",
+        "id": "Tangani penolakan saat menunggu promise atau melakukan iterasi pada generator."
+      },
+      "recall": {
+        "en": "What does calling an ordinary async function return?",
+        "id": "Apa yang dihasilkan pemanggilan fungsi async biasa?"
+      },
+      "link": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/async_function"
+    },
+    {
+      "key": "typescript.await",
+      "title": {
+        "en": "Await expression",
+        "id": "Ekspresi await"
+      },
+      "summary": {
+        "en": "Await suspends the current execution until a promise settles and yields its fulfillment value or throws its rejection.",
+        "id": "Await menjeda eksekusi hingga promise selesai, lalu menghasilkan nilainya atau melempar penolakannya."
+      },
+      "best_practice": {
+        "en": "Start independent work together when it can run concurrently.",
+        "id": "Mulai pekerjaan independen bersama-sama jika pekerjaan itu bisa berjalan serentak."
+      },
+      "recall": {
+        "en": "What does await do with a promise?",
+        "id": "Apa yang dilakukan await dengan sebuah promise?"
+      },
+      "link": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/await"
+    }
+  ]
+}

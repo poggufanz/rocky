@@ -2,7 +2,7 @@
   "schema": 1,
   "packs": {
     "rust": {
-      "latest": "1.1.0",
+      "latest": "1.2.0",
       "versions": {
         "1.0.0": {
           "manifest.json": "35bd82236848b70592241278f2e2268a52373e8e9679141ae7a2b38f6b6addb6",
@@ -11,15 +11,23 @@
         "1.1.0": {
           "manifest.json": "143632b4e9d4a224dc430fc84e8fd9d53c2ce2640cfab59c824e722f3a002ce2",
           "concepts.json": "55e8195bdb518e5745beaf54ca361e3006e8b9ccb4f438064a4c968d86cafed6"
+        },
+        "1.2.0": {
+          "manifest.json": "2bbf7a10003532fb114be7e6899e0d9e811ecbf4d8eac793cfd1d3eb35fae540",
+          "concepts.json": "309a8d039b46c6520621173c2f69664a029711777ba1c6785f00a03b19ba5528"
         }
       }
     },
     "typescript": {
-      "latest": "1.0.0",
+      "latest": "1.1.0",
       "versions": {
         "1.0.0": {
           "manifest.json": "28c361d0ea5834d4672b15ab94031cca68182fe87cd7871540ddd29e7ea146d6",
           "concepts.json": "0fb6ad755a0c25e7e9de9a8810fa3d1b073a17abf2894f9458c75e450a77aa5b"
+        },
+        "1.1.0": {
+          "manifest.json": "7c4a72d2aa55371f016f935ca03fd463c2f0e510e355e5dc8421272dd1e03f37",
+          "concepts.json": "a9d90b11c31be084b0ce3ab25fc190430221efecee24f5338ca731da19730536"
         }
       }
     }

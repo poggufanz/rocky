@@ -576,6 +576,7 @@ mod tests {
                     title: localized("Title", "Judul"),
                     summary: localized("Summary.", "Ringkasan."),
                     best_practice: localized("Practice.", "Praktik."),
+                    recall: None,
                     link: "https://example.com".to_string(),
                 })
                 .collect(),

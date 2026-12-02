@@ -40,6 +40,8 @@ pub struct PackCoverage {
     /// Bit per supported syntax concept wire id, so a pack release that predates a concept
     /// never selects a line or note that release cannot explain.
     concepts: u128,
+    /// Bit per concept whose installed pack carries a recall question.
+    recall: u128,
 }
 
 impl PackCoverage {
@@ -49,6 +51,7 @@ impl PackCoverage {
             typescript: true,
             rust: true,
             concepts: u128::MAX,
+            recall: u128::MAX,
         }
     }
 
@@ -64,6 +67,11 @@ impl PackCoverage {
     /// Whether an installed pack carries the concept with this wire id.
     pub fn covers_concept(self, wire: u8) -> bool {
         u32::from(wire) < u128::BITS && (self.concepts & (1u128 << wire)) != 0
+    }
+
+    /// Whether the installed pack carries a recall question for this wire id.
+    pub fn has_recall(self, wire: u8) -> bool {
+        u32::from(wire) < u128::BITS && (self.recall & (1u128 << wire)) != 0
     }
 
     fn with(self, pack: PackLanguage) -> Self {
@@ -82,6 +90,9 @@ impl PackCoverage {
         for entry in entries {
             if entry.concept < u128::BITS as u8 {
                 coverage.concepts |= 1u128 << entry.concept;
+                if entry.recall.is_some() {
+                    coverage.recall |= 1u128 << entry.concept;
+                }
             }
         }
         coverage
@@ -273,6 +284,22 @@ pub fn validate_concepts(
         if !raw.link.starts_with("https://") {
             return Err(format!("link for {:?} must start with https://", raw.key));
         }
+        if let Some(recall) = &raw.recall {
+            for (lang, value) in [("en", &recall.en), ("id", &recall.id)] {
+                if value.trim().is_empty() {
+                    return Err(format!("recall.{lang} needs text"));
+                }
+                if !value.ends_with('?') {
+                    return Err(format!("recall.{lang} must end with ?"));
+                }
+                if has_causal_word(value) {
+                    return Err(format!("recall.{lang} contains causal wording"));
+                }
+                if value.chars().count() > 160 {
+                    return Err(format!("recall.{lang} is longer than 160 characters"));
+                }
+            }
+        }
 
         entries.push(GlossaryEntry {
             concept: concept.wire_id(),
@@ -280,6 +307,7 @@ pub fn validate_concepts(
             title: raw.title,
             summary: raw.summary,
             best_practice: raw.best_practice,
+            recall: raw.recall,
             link: raw.link,
         });
     }
@@ -595,6 +623,8 @@ struct ConceptEntry {
     title: LocalizedText,
     summary: LocalizedText,
     best_practice: LocalizedText,
+    #[serde(default)]
+    recall: Option<LocalizedText>,
     link: String,
 }
 

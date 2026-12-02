@@ -402,6 +402,10 @@ pub struct GlossaryEntry {
     pub title: LocalizedText,
     pub summary: LocalizedText,
     pub best_practice: LocalizedText,
+    /// Optional question that asks the reader to recall what this syntax does.
+    /// Omitted when the pack predates recall questions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall: Option<LocalizedText>,
     pub link: String,
 }
 
@@ -1075,6 +1079,7 @@ mod tests {
                     en: "Use ? when the caller can handle the result.".into(),
                     id: "Pakai ? saat pemanggil dapat menangani hasilnya.".into(),
                 },
+                recall: None,
                 link: "https://doc.rust-lang.org/reference/expressions/operator-expr.html".into(),
             }],
         };
@@ -1103,6 +1108,65 @@ mod tests {
             panic!("expected Snapshot");
         };
         assert_eq!(syntax, SyntaxGlossary::default());
+    }
+
+    #[test]
+    fn recall_question_round_trips_in_glossary() {
+        let entry = GlossaryEntry {
+            concept: 35,
+            pack: "rust@1.2.0".into(),
+            title: LocalizedText {
+                en: "Type path".into(),
+                id: "Jalur tipe".into(),
+            },
+            summary: LocalizedText {
+                en: "A type path names an item through its modules and types.".into(),
+                id: "Jalur tipe menyebut item melalui modul dan tipenya.".into(),
+            },
+            best_practice: LocalizedText {
+                en: "Read the path from left to right.".into(),
+                id: "Baca jalur dari kiri ke kanan.".into(),
+            },
+            recall: Some(LocalizedText {
+                en: "What does :: do in this path?".into(),
+                id: "Apa fungsi :: di path ini?".into(),
+            }),
+            link: "https://doc.rust-lang.org/reference/paths.html".into(),
+        };
+        let glossary = SyntaxGlossary {
+            packs: vec![PackInfo {
+                id: "rust".into(),
+                version: "1.2.0".into(),
+                pinned: true,
+            }],
+            entries: vec![entry],
+        };
+        let msg = ServerMsg::SyntaxGlossary {
+            glossary: glossary.clone(),
+        };
+        let encoded = encode(&msg);
+        assert!(
+            encoded.contains(
+                r#""recall":{"en":"What does :: do in this path?","id":"Apa fungsi :: di path ini?"}"#
+            ),
+            "{encoded}"
+        );
+        assert_eq!(decode::<ServerMsg>(encoded.trim_end()).unwrap(), msg);
+
+        // An entry served without the field decodes to None and never
+        // serializes an empty `recall` object back to the desk.
+        let old = json!({
+            "concept": 35,
+            "pack": "rust@1.0.0",
+            "title": {"en": "Type path", "id": "Jalur tipe"},
+            "summary": {"en": "Summary.", "id": "Ringkasan."},
+            "best_practice": {"en": "Practice.", "id": "Praktik."},
+            "link": "https://example.com/docs",
+        });
+        let decoded: GlossaryEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded.recall, None);
+        let value = serde_json::to_value(&decoded).unwrap();
+        assert!(value.get("recall").is_none(), "{value}");
     }
 
     #[test]

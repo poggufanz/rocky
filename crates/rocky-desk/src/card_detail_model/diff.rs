@@ -258,6 +258,7 @@ mod tests {
                         en: "Practice".to_string(),
                         id: "Praktik".to_string(),
                     },
+                    recall: None,
                     link: "https://example.com/docs".to_string(),
                 })
                 .collect(),
