@@ -32,9 +32,11 @@ pub struct SyntaxNote {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SyntaxRelation {
-    /// Path as written, whitespace removed, e.g. `ThemePalette::dark`.
+    /// Simple identifier paths use canonical `::` joining; complex syntax keeps the trimmed
+    /// written source. Before AST discovery, a `Partial` may quote the trimmed target range.
     pub path: String,
-    /// Byte span of the path in the note's shown line.
+    /// Byte span of the written occurrence in the note's shown line. A grouped `use` leaf
+    /// carries its own leaf span while `path` is the reconstructed imported name.
     pub span: [u32; 2],
     pub outcome: RelationOutcome,
 }

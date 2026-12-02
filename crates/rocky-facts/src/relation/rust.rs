@@ -2,11 +2,11 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::time::Instant;
 
 use rocky_proto::syntax::{ItemKind, RelatedItem, RelationOutcome, SyntaxRelation};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point};
 
 use super::{DOC_CHARS, MAX_CANDIDATES, MAX_RELATIONS, SourceReader};
 use crate::syntax::{is_comment_kind, node_text};
@@ -53,8 +53,12 @@ pub fn rust_relations(
         return partial_for_targets(source, &valid_targets, line_start, reader.files_read());
     }
 
-    let Some(tree) = parse_rust(source) else {
-        return Vec::new();
+    let tree = match parse_rust(source, deadline) {
+        ParseOutcome::Parsed(tree) => tree,
+        ParseOutcome::Canceled => {
+            return partial_for_targets(source, &valid_targets, line_start, reader.files_read());
+        }
+        ParseOutcome::Failed => return Vec::new(),
     };
     let root = tree.root_node();
     let occurrences = collect_occurrences(root, source, &valid_targets, line_start, line_end);
@@ -62,15 +66,16 @@ pub fn rust_relations(
         return Vec::new();
     }
     if Instant::now() >= deadline {
-        return partial_for_targets(source, &valid_targets, line_start, reader.files_read());
+        return partial_for_occurrences(occurrences, line_start, reader.files_read());
     }
 
-    let index = build_index(root, source);
+    let Some(index) = build_index(root, source, deadline) else {
+        return partial_for_occurrences(occurrences, line_start, reader.files_read());
+    };
     if Instant::now() >= deadline {
         // The edited file was indexed, so it counts as checked; no resolution or hash ran.
-        return partial_for_targets(
-            source,
-            &valid_targets,
+        return partial_for_occurrences(
+            occurrences,
             line_start,
             reader.files_read().saturating_add(1),
         );
@@ -124,10 +129,29 @@ fn partial_for_targets(
         .iter()
         .take(MAX_RELATIONS)
         .map(|target| SyntaxRelation {
-            path: compact_written_text(&source[target.clone()]),
+            path: source[target.clone()].trim().to_string(),
             span: [
                 (target.start - line_start) as u32,
                 (target.end - line_start) as u32,
+            ],
+            outcome: RelationOutcome::Partial { files_checked },
+        })
+        .collect()
+}
+
+/// Reports already-expanded AST occurrences as stopped by the budget.
+fn partial_for_occurrences(
+    occurrences: Vec<(WrittenPath, Node<'_>)>,
+    line_start: usize,
+    files_checked: u32,
+) -> Vec<SyntaxRelation> {
+    occurrences
+        .into_iter()
+        .map(|(written, _)| SyntaxRelation {
+            path: written.text,
+            span: [
+                (written.span.start - line_start) as u32,
+                (written.span.end - line_start) as u32,
             ],
             outcome: RelationOutcome::Partial { files_checked },
         })
@@ -167,14 +191,45 @@ fn collect_occurrences<'a>(
     occurrences
 }
 
-fn parse_rust(source: &str) -> Option<tree_sitter::Tree> {
+enum ParseOutcome {
+    Parsed(tree_sitter::Tree),
+    Canceled,
+    Failed,
+}
+
+fn parse_rust(source: &str, deadline: Instant) -> ParseOutcome {
     #[cfg(test)]
     RELATION_PARSES.with(|count| count.set(count.get() + 1));
+    // Avoid starting a parse that cannot finish inside the budget.
+    if Instant::now() >= deadline {
+        return ParseOutcome::Canceled;
+    }
     let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .ok()?;
-    parser.parse(source, None)
+    let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    if parser.set_language(&language).is_err() {
+        return ParseOutcome::Failed;
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut canceled = false;
+    let mut progress = |_: &ParseState| {
+        if Instant::now() >= deadline {
+            canceled = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let options = ParseOptions::new().progress_callback(&mut progress);
+    let mut input =
+        |offset: usize, _: Point| -> &[u8] { if offset < len { &bytes[offset..] } else { &[] } };
+    let tree = parser.parse_with_options(&mut input, None, Some(options));
+    if canceled {
+        ParseOutcome::Canceled
+    } else {
+        tree.map_or(ParseOutcome::Failed, ParseOutcome::Parsed)
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +264,8 @@ struct PathShape {
     segments: Vec<String>,
     absolute: bool,
     unsupported: bool,
+    /// A turbofish, qualified type, function type, or other non-identifier syntax.
+    complex: bool,
 }
 
 /// Returns the exact node covering `range`, or `None` when the note span is not a node boundary.
@@ -233,7 +290,7 @@ fn paths_in_target(node: Node<'_>, src: &str) -> Vec<WrittenPath> {
             return Vec::new();
         }
         return vec![WrittenPath {
-            text: compact_written_text(node_text(node, src)),
+            text: written_path_text(node, src, &shape),
             span: node.byte_range(),
             segments: shape.segments,
             absolute: shape.absolute,
@@ -241,7 +298,7 @@ fn paths_in_target(node: Node<'_>, src: &str) -> Vec<WrittenPath> {
         }];
     }
     let mut out = Vec::new();
-    expand_use(node, src, &[], false, false, &mut out);
+    expand_use(node, src, &[], false, false, false, &mut out);
     out
 }
 
@@ -265,24 +322,37 @@ fn collect_segments(node: Node<'_>, src: &str, shape: &mut PathShape) {
             }
         }
         // A turbofish is a parsed type plus arguments: keep the type, ignore the arguments.
-        "generic_type" | "generic_type_with_turbofish" => match node.child_by_field_name("type") {
-            Some(ty) => collect_segments(ty, src, shape),
-            None => shape.unsupported = true,
-        },
+        "generic_type" | "generic_type_with_turbofish" => {
+            shape.complex = true;
+            match node.child_by_field_name("type") {
+                Some(ty) => collect_segments(ty, src, shape),
+                None => {
+                    shape.unsupported = true;
+                }
+            }
+        }
         "generic_function" => {
+            shape.complex = true;
             if let Some(function) = node.child_by_field_name("function") {
                 collect_segments(function, src, shape);
             } else {
                 shape.unsupported = true;
             }
         }
+        "metavariable" => {
+            shape.complex = true;
+            shape.segments.push(node_text(node, src).to_string());
+        }
         "identifier" | "type_identifier" | "field_identifier" | "crate" | "super" | "self"
-        | "metavariable" | "primitive_type" => {
+        | "primitive_type" => {
             shape.segments.push(node_text(node, src).to_string());
         }
         // Bracketed and qualified type paths (`<T as Trait>::x`) are not simple paths. Never
         // flatten their children into segments that could look like a same-file match.
-        _ => shape.unsupported = true,
+        _ => {
+            shape.unsupported = true;
+            shape.complex = true;
+        }
     }
 }
 
@@ -292,12 +362,13 @@ fn expand_use(
     prefix: &[String],
     absolute: bool,
     unsupported: bool,
+    complex: bool,
     out: &mut Vec<WrittenPath>,
 ) {
     match node.kind() {
         "use_as_clause" => {
             if let Some(path) = node.child_by_field_name("path") {
-                expand_use(path, src, prefix, absolute, unsupported, out);
+                expand_use(path, src, prefix, absolute, unsupported, complex, out);
             }
         }
         "scoped_use_list" => {
@@ -317,11 +388,12 @@ fn expand_use(
                     &next,
                     absolute || shape.absolute,
                     unsupported || shape.unsupported,
+                    complex || shape.complex,
                     out,
                 );
             }
         }
-        "use_list" => expand_use_list(node, src, prefix, absolute, unsupported, out),
+        "use_list" => expand_use_list(node, src, prefix, absolute, unsupported, complex, out),
         "use_wildcard" => {}
         "self" if !prefix.is_empty() => out.push(WrittenPath {
             text: display_path(prefix, absolute),
@@ -343,14 +415,17 @@ fn expand_use(
         }
         "scoped_identifier" | "scoped_type_identifier" => {
             let shape = path_shape(node, src);
+            let text = if prefix.is_empty() {
+                written_path_text(node, src, &shape)
+            } else {
+                // Expanded use leaves keep the reconstructed imported name.
+                let mut joined = prefix.to_vec();
+                joined.extend(shape.segments.iter().cloned());
+                display_path(&joined, absolute || shape.absolute)
+            };
             let mut segments = prefix.to_vec();
             segments.extend(shape.segments);
             if !segments.is_empty() || shape.unsupported {
-                let text = if prefix.is_empty() {
-                    compact_written_text(node_text(node, src))
-                } else {
-                    display_path(&segments, absolute || shape.absolute)
-                };
                 out.push(WrittenPath {
                     text,
                     span: node.byte_range(),
@@ -361,7 +436,7 @@ fn expand_use(
             }
         }
         _ => {
-            let leaf = compact_written_text(node_text(node, src));
+            let leaf = node_text(node, src).trim().to_string();
             if !leaf.is_empty() {
                 let mut segments = prefix.to_vec();
                 segments.push(leaf);
@@ -383,6 +458,7 @@ fn expand_use_list(
     prefix: &[String],
     absolute: bool,
     unsupported: bool,
+    complex: bool,
     out: &mut Vec<WrittenPath>,
 ) {
     let mut cursor = list.walk();
@@ -390,7 +466,7 @@ fn expand_use_list(
         if is_comment_kind(child.kind()) {
             continue;
         }
-        expand_use(child, src, prefix, absolute, unsupported, out);
+        expand_use(child, src, prefix, absolute, unsupported, complex, out);
     }
 }
 
@@ -403,17 +479,13 @@ fn display_path(segments: &[String], absolute: bool) -> String {
     }
 }
 
-/// Collapses whitespace and removes it beside path punctuation, keeping keyword spaces.
-fn compact_written_text(text: &str) -> String {
-    const TIGHT: &[char] = &[
-        ':', '<', '>', ',', '{', '}', '(', ')', '[', ']', ';', '&', '*', '+', '\'', '=', '!',
-    ];
-    let mut compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for ch in TIGHT {
-        compact = compact.replace(&format!(" {ch}"), &ch.to_string());
-        compact = compact.replace(&format!("{ch} "), &ch.to_string());
+/// Keeps the trimmed written source for complex syntax; simple paths join their segments.
+fn written_path_text(node: Node<'_>, src: &str, shape: &PathShape) -> String {
+    if shape.complex || shape.unsupported {
+        node_text(node, src).trim().to_string()
+    } else {
+        display_path(&shape.segments, shape.absolute)
     }
-    compact.trim().to_string()
 }
 
 /// Resolves one written path, stopping at the first conclusive step.
@@ -449,7 +521,7 @@ impl Resolver<'_> {
                     crate_name: first.clone(),
                 };
             }
-            return self.not_found();
+            return self.miss();
         }
 
         let container = module_container(occurrence, self.src);
@@ -459,10 +531,17 @@ impl Resolver<'_> {
                 .unwrap_or_else(|| self.not_found());
         }
         if is_modal(first) {
-            return self.not_found();
+            // Modal paths need the edited file's imports and modules, which this stage does not
+            // resolve; an exhausted reader makes that an incomplete rather than a definite miss.
+            return self.miss();
         }
         // A local item, local import, or generic binding shadows outer and prelude names.
         if self.is_shadowed(occurrence, first) {
+            return self.not_found();
+        }
+        // A module declared inside a function is not indexed. Its contents must never resolve
+        // against a same-named module-level container.
+        if in_local_module(occurrence) {
             return self.not_found();
         }
         if let Some(outcome) = self.resolve_in_file(&written.segments, &container) {
@@ -946,10 +1025,15 @@ struct Index {
     impl_by_start: HashMap<usize, usize>,
 }
 
-fn build_index(root: Node<'_>, src: &str) -> Index {
+fn build_index(root: Node<'_>, src: &str, deadline: Instant) -> Option<Index> {
     let mut index = Index::default();
     let mut stack = vec![root];
+    let mut visited = 0usize;
     while let Some(node) = stack.pop() {
+        if visited.is_multiple_of(256) && Instant::now() >= deadline {
+            return None;
+        }
+        visited += 1;
         let kind = node.kind();
         if is_comment_kind(kind) {
             continue;
@@ -1000,6 +1084,9 @@ fn build_index(root: Node<'_>, src: &str) -> Index {
             _ => {}
         }
 
+        if !traverse_index_children(kind) {
+            continue;
+        }
         let mut cursor = node.walk();
         let children: Vec<Node<'_>> = node
             .named_children(&mut cursor)
@@ -1009,7 +1096,28 @@ fn build_index(root: Node<'_>, src: &str) -> Index {
             stack.push(child);
         }
     }
-    index
+    Some(index)
+}
+
+/// Items that can never contain an indexed module, impl, trait, enum, or free declaration.
+fn traverse_index_children(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "block"
+            | "function_item"
+            | "function_signature_item"
+            | "const_item"
+            | "static_item"
+            | "struct_item"
+            | "union_item"
+            | "type_item"
+            | "macro_definition"
+            | "use_declaration"
+            | "attribute_item"
+            | "enum_variant"
+            | "foreign_mod_item"
+            | "extern_crate_declaration"
+    )
 }
 
 fn index_decl(index: &mut Index, node: Node<'_>, kind: &str, src: &str) {
@@ -1133,6 +1241,18 @@ fn module_container(node: Node<'_>, src: &str) -> String {
     }
     parts.reverse();
     parts.join("::")
+}
+
+/// True when the occurrence sits inside a module declared in a function or block.
+fn in_local_module(node: Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "mod_item" && !matches!(scope_of(parent), Scope::Module) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 fn enclosing_impl(node: Node<'_>) -> Option<Node<'_>> {
@@ -1291,6 +1411,14 @@ mod tests {
                 files: HashMap::new(),
                 reads,
                 exhausted: false,
+            }
+        }
+
+        fn with_exhausted() -> Self {
+            Self {
+                files: HashMap::new(),
+                reads: 0,
+                exhausted: true,
             }
         }
     }
@@ -2429,5 +2557,260 @@ mod tests {
         assert_eq!(target.kind, ItemKind::Struct);
         assert_eq!(item_name, None);
         assert_eq!(item, None);
+    }
+
+    #[test]
+    fn complex_qualified_path_keeps_written_spacing() {
+        const SOURCE: &str =
+            "fn main() {\n    let _ = (<Vec<u8> as Display>::fmt, <() as Default>::default);\n}\n";
+        let line_start = offset(SOURCE, "let _ = (<Vec<u8> as Display>::fmt");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[
+                target(SOURCE, "<Vec<u8> as Display>::fmt"),
+                target(SOURCE, "<() as Default>::default"),
+            ],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 2);
+        assert_eq!(rels[0].path, "<Vec<u8> as Display>::fmt");
+        assert_eq!(rels[1].path, "<() as Default>::default");
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn complex_turbofish_keeps_written_spacing() {
+        const SOURCE: &str = "fn main() {\n    let _ = Palette::<for<'a> fn(&'a str)>::dark;\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::<for<'a> fn");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::<for<'a> fn(&'a str)>::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "Palette::<for<'a> fn(&'a str)>::dark");
+    }
+
+    #[test]
+    fn complex_function_type_keeps_arrow_spacing() {
+        const SOURCE: &str = "fn main() {\n    let _ = Palette::<fn() -> u8>::dark;\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::<fn() -> u8>::dark");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::<fn() -> u8>::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "Palette::<fn() -> u8>::dark");
+    }
+
+    #[test]
+    fn simple_path_uses_canonical_join() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette :: dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette :: dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette :: dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "Palette::dark");
+    }
+
+    #[test]
+    fn expired_partial_quotes_trimmed_raw_target() {
+        const SOURCE: &str = "fn main() {\n    let _ = <Vec<u8> as Display>::fmt;\n}\n";
+        let line_start = offset(SOURCE, "let _ = <Vec<u8> as Display>::fmt");
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "<Vec<u8> as Display>::fmt")],
+            line_start,
+            &mut MapReader::empty(),
+            deadline,
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].path, "<Vec<u8> as Display>::fmt");
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::Partial { files_checked: 0 }
+        );
+    }
+
+    #[test]
+    fn exhausted_reader_makes_modal_paths_partial() {
+        const SOURCE: &str = "fn main() {\n    crate::Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "crate::Palette::dark();");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "crate::Palette::dark")],
+            line_start,
+            &mut MapReader::with_exhausted(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::Partial { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn exhausted_reader_makes_absolute_other_paths_partial() {
+        const SOURCE: &str = "fn main() {\n    ::other::Foo::new();\n}\n";
+        let line_start = offset(SOURCE, "::other::Foo::new();");
+        let rels = rust_relations(
+            "src/main.rs",
+            SOURCE,
+            &[target(SOURCE, "::other::Foo::new")],
+            line_start,
+            &mut MapReader::with_exhausted(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::Partial { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn exhausted_reader_still_resolves_same_file() {
+        const SOURCE: &str = "struct Palette;\nimpl Palette {\n    fn dark() {}\n}\nfn main() {\n    let _ = Palette::dark();\n}\n";
+        let line_start = offset(SOURCE, "let _ = Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::with_exhausted(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(item_name, Some("dark"));
+        assert_eq!(item.expect("same-file item").kind, ItemKind::Function);
+    }
+
+    #[test]
+    fn function_local_module_does_not_reuse_top_level_container() {
+        const SOURCE: &str = "mod inner {\n    pub struct Palette;\n    impl Palette {\n        pub fn dark() {}\n    }\n}\nfn main() {\n    mod inner {\n        fn use_it() {\n            Palette::dark();\n        }\n    }\n}\n";
+        let line_start = offset(SOURCE, "Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        assert_eq!(
+            rels[0].outcome,
+            RelationOutcome::NotFound { files_checked: 1 }
+        );
+    }
+
+    #[test]
+    fn module_scope_module_still_resolves_inside() {
+        const SOURCE: &str = "mod inner {\n    pub struct Palette;\n    impl Palette {\n        pub fn dark() {}\n    }\n    pub fn use_it() {\n        Palette::dark();\n    }\n}\n";
+        let line_start = offset(SOURCE, "Palette::dark();");
+        let rels = rust_relations(
+            "src/theme.rs",
+            SOURCE,
+            &[target(SOURCE, "Palette::dark")],
+            line_start,
+            &mut MapReader::empty(),
+            soon(),
+        );
+        assert_eq!(rels.len(), 1);
+        let (target, item_name, item, _) = resolved(&rels[0]);
+        assert_eq!(target.name, "Palette");
+        assert_eq!(target.kind, ItemKind::Struct);
+        assert_eq!(item_name, Some("dark"));
+        assert_eq!(item.expect("module item").kind, ItemKind::Function);
+    }
+
+    #[test]
+    fn mid_stage_partial_keeps_expanded_occurrences() {
+        const SOURCE: &str = "struct Alpha;\nstruct Beta;\nuse {Alpha, Beta};\nfn main() {}\n";
+        let line_start = offset(SOURCE, "use {Alpha, Beta};");
+        let line_end = SOURCE[line_start..]
+            .find('\n')
+            .map_or(SOURCE.len(), |newline| line_start + newline);
+        let note = target(SOURCE, "{Alpha, Beta}");
+        let tree = match super::parse_rust(SOURCE, soon()) {
+            super::ParseOutcome::Parsed(tree) => tree,
+            _ => panic!("expected a parsed tree"),
+        };
+        let occurrences = super::collect_occurrences(
+            tree.root_node(),
+            SOURCE,
+            std::slice::from_ref(&note),
+            line_start,
+            line_end,
+        );
+        assert_eq!(occurrences.len(), 2);
+        let rels = super::partial_for_occurrences(occurrences, line_start, 1);
+        assert_eq!(rels.len(), 2);
+        let paths: Vec<&str> = rels.iter().map(|rel| rel.path.as_str()).collect();
+        assert_eq!(paths, ["Alpha", "Beta"]);
+        assert!(
+            rels.windows(2)
+                .all(|pair| pair[0].span[0] < pair[1].span[0])
+        );
+        assert!(rels.iter().all(|rel| {
+            rel.span[0] as usize >= note.start - line_start
+                && rel.span[1] as usize <= note.end - line_start
+                && rel.outcome == RelationOutcome::Partial { files_checked: 1 }
+        }));
+    }
+
+    #[test]
+    fn parser_with_expired_deadline_cancels_before_parse() {
+        assert!(matches!(
+            super::parse_rust("struct A;", Instant::now() - Duration::from_millis(1)),
+            super::ParseOutcome::Canceled
+        ));
+        assert!(matches!(
+            super::parse_rust("struct A;", soon()),
+            super::ParseOutcome::Parsed(_)
+        ));
+    }
+
+    #[test]
+    fn index_walk_cancels_when_deadline_is_gone() {
+        const SOURCE: &str = "mod inner {\n    pub struct Palette;\n}\n";
+        let tree = match super::parse_rust(SOURCE, soon()) {
+            super::ParseOutcome::Parsed(tree) => tree,
+            _ => panic!("expected a parsed tree"),
+        };
+        assert!(
+            super::build_index(
+                tree.root_node(),
+                SOURCE,
+                Instant::now() - Duration::from_millis(1)
+            )
+            .is_none()
+        );
+        assert!(super::build_index(tree.root_node(), SOURCE, soon()).is_some());
     }
 }
