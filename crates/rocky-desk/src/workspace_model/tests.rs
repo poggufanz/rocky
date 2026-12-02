@@ -71,10 +71,16 @@ fn timeline_and_settings_start_with_the_inspector_closed() {
     assert_eq!(view, View::Settings);
     assert_eq!(state.inspector_placement(1400.0, view), None);
     state.toggle_inspector();
-    assert_eq!(
-        state.inspector_placement(900.0, view),
-        Some(InspectorPlacement::Overlay)
-    );
+    assert_eq!(state.inspector_placement(1400.0, view), None);
+    assert_eq!(state.inspector_placement(900.0, view), None);
+}
+
+#[test]
+fn settings_view_never_exposes_inspector_placement() {
+    let mut state = WorkspaceState::default();
+    state.set_inspector_open(true);
+    assert_eq!(state.inspector_placement(1400.0, View::Settings), None);
+    assert_eq!(state.inspector_placement(800.0, View::Settings), None);
 }
 
 #[test]

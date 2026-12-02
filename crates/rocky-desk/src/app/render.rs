@@ -506,20 +506,20 @@ impl DeskView {
                 );
             }
             actions = actions.child(tabs);
+            let inspector_open = self.workspace_state.inspector_open;
+            actions = actions.child(
+                control(theme, "workspace-inspector", inspector_open)
+                    .flex_none()
+                    .child(if inspector_open {
+                        workspace_text(lang, "Hide inspector", "Tutup rincian")
+                    } else {
+                        workspace_text(lang, "Show inspector", "Buka rincian")
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_workspace_action(WorkspaceAction::ToggleInspector, window, cx);
+                    })),
+            );
         }
-        let inspector_open = self.workspace_state.inspector_open;
-        actions = actions.child(
-            control(theme, "workspace-inspector", inspector_open)
-                .flex_none()
-                .child(if inspector_open {
-                    workspace_text(lang, "Hide inspector", "Tutup rincian")
-                } else {
-                    workspace_text(lang, "Show inspector", "Buka rincian")
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.on_workspace_action(WorkspaceAction::ToggleInspector, window, cx);
-                })),
-        );
         div()
             .w_full()
             .min_w_0()

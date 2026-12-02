@@ -6,13 +6,33 @@ use gpui::{Context, Div, div, rgb};
 use rocky_proto::pipe::PendingRepo;
 
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
-use crate::requests::Requests;
+use crate::requests::{RequestKind, Requests};
 use crate::setup_settings::{Control, SetupSettings};
 use crate::ui::setup_settings::{OnAction, SettingsAction, action_button, error_line};
 use crate::ui::theme::ThemePalette;
-/// Question with Allow and No. Both buttons are disabled, and say "working",
-/// while a request for this repo is in flight; a failed one shows its error
-/// and leaves the buttons ready for another try.
+
+/// Resolves the Allow/No button labels and disabled state while a decision is in flight.
+/// Only the clicked action switches to `SwitchWorking`; the opposite keeps its original label.
+pub(crate) fn banner_button_labels(requests: &Requests, root: &str) -> (SetupMsg, SetupMsg, bool) {
+    let allow_busy = requests.pending(&RequestKind::RepoAllow(root.to_string()));
+    let decline_busy = requests.pending(&RequestKind::RepoDecline(root.to_string()));
+    let busy = allow_busy || decline_busy;
+    let allow = if allow_busy {
+        SetupMsg::SwitchWorking
+    } else {
+        SetupMsg::RepoAllow
+    };
+    let no = if decline_busy {
+        SetupMsg::SwitchWorking
+    } else {
+        SetupMsg::RepoBannerNo
+    };
+    (allow, no, busy)
+}
+
+/// Question with Allow and No. Both buttons are disabled while a request for
+/// this repo is in flight, and only the clicked button shows "working"; a
+/// failed one shows its error and leaves the buttons ready for another try.
 pub fn repo_banner<T: 'static>(
     theme: &ThemePalette,
     lang: UiLang,
@@ -23,14 +43,10 @@ pub fn repo_banner<T: 'static>(
     on_action: OnAction<T>,
 ) -> Div {
     let control = Control::Repo(repo.main.clone());
-    let busy = control.busy(requests);
-    let (allow, no) = if busy {
-        (SetupMsg::SwitchWorking, SetupMsg::SwitchWorking)
-    } else {
-        (SetupMsg::RepoAllow, SetupMsg::RepoBannerNo)
-    };
+    let (allow, no, busy) = banner_button_labels(requests, &repo.main);
     let text = |m: SetupMsg| tr(lang, &Msg::Setup(m));
     let mut out = div()
+        .flex()
         .flex_col()
         .gap_1()
         .p_2()
@@ -66,4 +82,33 @@ pub fn repo_banner<T: 'static>(
         out = out.child(error_line(theme, lang, error));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_clicked_banner_button_shows_working_while_in_flight() {
+        let root = "/repos/demo";
+        let idle = Requests::default();
+        assert_eq!(
+            banner_button_labels(&idle, root),
+            (SetupMsg::RepoAllow, SetupMsg::RepoBannerNo, false)
+        );
+
+        let mut allowing = Requests::default();
+        allowing.start(RequestKind::RepoAllow(root.into()), 1, 0);
+        assert_eq!(
+            banner_button_labels(&allowing, root),
+            (SetupMsg::SwitchWorking, SetupMsg::RepoBannerNo, true)
+        );
+
+        let mut declining = Requests::default();
+        declining.start(RequestKind::RepoDecline(root.into()), 2, 0);
+        assert_eq!(
+            banner_button_labels(&declining, root),
+            (SetupMsg::RepoAllow, SetupMsg::SwitchWorking, true)
+        );
+    }
 }

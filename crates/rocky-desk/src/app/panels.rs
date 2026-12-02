@@ -375,6 +375,7 @@ impl DeskView {
         let install_busy = self.requests.pending(&RequestKind::TranslateInstall(pair));
         let remove_busy = self.requests.pending(&RequestKind::TranslateRemove);
         let asked = self.translate.asking();
+        let asking_remove = self.translate.asking_remove();
 
         let mut buttons: Vec<AnyElement> = Vec::new();
         let install = match sl {
@@ -402,7 +403,7 @@ impl DeskView {
                 cx,
             ));
         }
-        if can_remove {
+        if can_remove && !asking_remove {
             buttons.push(translate_button(
                 theme,
                 lang,
@@ -429,6 +430,9 @@ impl DeskView {
         if let Some(asked) = asked {
             let confirm_busy = self.requests.pending(&RequestKind::TranslateInstall(asked));
             extras.push(translate_ask(theme, lang, editable, confirm_busy, cx));
+        }
+        if asking_remove {
+            extras.push(translate_remove_ask(theme, lang, editable, remove_busy, cx));
         }
         if let Some(err) = self.translate.error() {
             extras
@@ -504,6 +508,44 @@ fn translate_button(
         }),
     )
     .into_any_element()
+}
+
+/// The inline remove confirmation with Remove and Cancel.
+fn translate_remove_ask(
+    theme: &ThemePalette,
+    lang: UiLang,
+    editable: bool,
+    remove_busy: bool,
+    cx: &mut Context<DeskView>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(kit::note_line(
+            theme,
+            setup_text(lang, SetupMsg::TranslateRemoveAsk),
+        ))
+        .child(translate_button(
+            theme,
+            lang,
+            "translate:remove-confirm",
+            busy_label(remove_busy, SetupMsg::RemoveConfirm),
+            (kit::Weight::Danger, editable && !remove_busy),
+            TranslateAction::ConfirmRemove,
+            cx,
+        ))
+        .child(translate_button(
+            theme,
+            lang,
+            "translate:remove-cancel",
+            SetupMsg::TranslateCancel,
+            (kit::Weight::Quiet, editable && !remove_busy),
+            TranslateAction::CancelRemove,
+            cx,
+        ))
+        .into_any_element()
 }
 
 /// The inline download question with Download and Cancel.

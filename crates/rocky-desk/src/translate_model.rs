@@ -78,6 +78,8 @@ pub enum TranslateAction {
     Confirm,
     Cancel,
     Remove,
+    ConfirmRemove,
+    CancelRemove,
 }
 
 /// Commands emitted by [`TranslateFlow`] for the caller to send over the pipe.
@@ -123,6 +125,7 @@ impl TranslateError {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TranslateFlow {
     asking: Option<(TranslatePair, bool /* turn_on */)>,
+    asking_remove: bool,
     error: Option<TranslateError>,
 }
 
@@ -140,9 +143,11 @@ impl TranslateFlow {
         match action {
             TranslateAction::Toggle if enabled => {
                 self.asking = None;
+                self.asking_remove = false;
                 vec![Outgoing::SetEnabled(false)]
             }
             TranslateAction::Toggle => {
+                self.asking_remove = false;
                 if status.ready.contains(&pair) {
                     self.asking = None;
                     vec![Outgoing::SetEnabled(true)]
@@ -152,39 +157,67 @@ impl TranslateFlow {
                 }
             }
             TranslateAction::Download | TranslateAction::Retry => {
+                self.asking_remove = false;
                 self.asking = Some((pair, !enabled));
                 Vec::new()
             }
-            TranslateAction::Confirm => match self.asking.take() {
-                Some((asking_pair, turn_on)) if asking_pair == pair => {
-                    if turn_on {
-                        vec![Outgoing::SetEnabled(true), Outgoing::Install(asking_pair)]
-                    } else {
-                        vec![Outgoing::Install(asking_pair)]
+            TranslateAction::Confirm => {
+                self.asking_remove = false;
+                match self.asking.take() {
+                    Some((asking_pair, turn_on)) if asking_pair == pair => {
+                        if turn_on {
+                            vec![Outgoing::SetEnabled(true), Outgoing::Install(asking_pair)]
+                        } else {
+                            vec![Outgoing::Install(asking_pair)]
+                        }
                     }
+                    Some(_) | None => Vec::new(),
                 }
-                Some(_) | None => Vec::new(),
-            },
+            }
             TranslateAction::Cancel => {
                 self.asking = None;
+                self.asking_remove = false;
                 Vec::new()
             }
-            TranslateAction::Remove => vec![Outgoing::Remove],
+            TranslateAction::Remove => {
+                self.asking = None;
+                self.asking_remove = true;
+                Vec::new()
+            }
+            TranslateAction::ConfirmRemove => {
+                if std::mem::take(&mut self.asking_remove) {
+                    vec![Outgoing::Remove]
+                } else {
+                    Vec::new()
+                }
+            }
+            TranslateAction::CancelRemove => {
+                self.asking_remove = false;
+                Vec::new()
+            }
         }
     }
 
-    /// Drops an open download confirmation once its asked pair is ready.
+    /// Drops open confirmations once the daemon status already satisfies them.
     pub fn on_status(&mut self, status: &TranslateStatus) {
         if let Some((asked, _)) = self.asking
             && status.ready.contains(&asked)
         {
             self.asking = None;
         }
+        if status.ready.is_empty() && status.failed.is_none() {
+            self.asking_remove = false;
+        }
     }
 
     /// Returns the pair awaiting user confirmation to download, if any.
     pub fn asking(&self) -> Option<TranslatePair> {
         self.asking.map(|(pair, _)| pair)
+    }
+
+    /// True while awaiting user confirmation to delete downloaded translation files.
+    pub fn asking_remove(&self) -> bool {
+        self.asking_remove
     }
 
     /// Records the request outcome of an install or remove command.
@@ -482,7 +515,48 @@ mod tests {
         assert!(out.is_empty());
 
         let out = flow.act(TranslateAction::Remove, true, &status, UiLang::En);
+        assert!(out.is_empty());
+        assert!(flow.asking_remove());
+
+        let out = flow.act(TranslateAction::ConfirmRemove, true, &status, UiLang::En);
         assert_eq!(out, vec![Outgoing::Remove]);
+        assert!(!flow.asking_remove());
+    }
+
+    #[test]
+    fn remove_requires_confirmation_and_can_cancel_or_clear_on_status() {
+        let mut flow = TranslateFlow::default();
+        let ready = status_with(vec![TranslatePair::IdEn], None, None);
+
+        // ConfirmRemove without asking first emits nothing.
+        assert!(
+            flow.act(TranslateAction::ConfirmRemove, true, &ready, UiLang::En)
+                .is_empty()
+        );
+
+        // Remove opens confirmation without emitting Outgoing::Remove yet.
+        assert!(
+            flow.act(TranslateAction::Remove, true, &ready, UiLang::En)
+                .is_empty()
+        );
+        assert!(flow.asking_remove());
+
+        // CancelRemove closes confirmation without deleting.
+        assert!(
+            flow.act(TranslateAction::CancelRemove, true, &ready, UiLang::En)
+                .is_empty()
+        );
+        assert!(!flow.asking_remove());
+        assert!(
+            flow.act(TranslateAction::ConfirmRemove, true, &ready, UiLang::En)
+                .is_empty()
+        );
+
+        // Empty daemon status clears a stale remove confirmation.
+        let _ = flow.act(TranslateAction::Remove, true, &ready, UiLang::En);
+        assert!(flow.asking_remove());
+        flow.on_status(&TranslateStatus::default());
+        assert!(!flow.asking_remove());
     }
 
     #[test]
