@@ -670,6 +670,8 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::DiffNotStored
         | CardMsg::SyntaxNotePack { .. }
         | CardMsg::SyntaxNoteLive { .. }
+        | CardMsg::SyntaxNoteRecall { .. }
+        | CardMsg::SyntaxNoteShowAnswer
         | CardMsg::SyntaxRelationInRepo
         | CardMsg::SyntaxRelationItem
         | CardMsg::SyntaxRelationTargetDetail { .. }
@@ -732,7 +734,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::Translating => {}
     };
     let _ = check;
-    81
+    83
 }
 
 #[test]
@@ -1118,6 +1120,29 @@ fn live_syntax_note_label_names_the_pack_and_close_is_translated() {
     );
     assert_eq!(card_text(UiLang::En, &CardMsg::CloseCard), "Close");
     assert_eq!(card_text(UiLang::Id, &CardMsg::CloseCard), "Tutup");
+}
+
+#[test]
+fn recall_copy_en_and_id() {
+    let label = CardMsg::SyntaxNoteRecall {
+        pack: "rust@1.0.0".into(),
+    };
+    assert_eq!(
+        card_text(UiLang::En, &label),
+        "Try to recall · local · pack rust@1.0.0"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &label),
+        "Coba ingat · lokal · pack rust@1.0.0"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::SyntaxNoteShowAnswer),
+        "Show answer"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::SyntaxNoteShowAnswer),
+        "Tampilkan jawaban"
+    );
 }
 
 #[test]
