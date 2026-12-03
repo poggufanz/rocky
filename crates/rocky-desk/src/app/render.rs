@@ -358,6 +358,10 @@ impl Render for DeskView {
                     cx,
                     Self::on_consent_action,
                 );
+                #[cfg(test)]
+                {
+                    self.last_consent_nav = Some(nav.clone());
+                }
                 (el.into_any_element(), None, None, Some(nav))
             }
             View::Removed => (

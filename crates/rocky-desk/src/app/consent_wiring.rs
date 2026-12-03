@@ -58,6 +58,7 @@ impl DeskView {
     /// Show the consent screen with a fresh plan.
     pub(super) fn open_consent(&mut self, cx: &mut Context<Self>) {
         self.consent.open();
+        self.consent_scroll.set_offset(Default::default());
         self.ctl.view = View::Consent;
         self.request_plan();
         cx.notify();

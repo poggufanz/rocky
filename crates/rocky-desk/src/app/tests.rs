@@ -1030,6 +1030,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         activity_scroll: Default::default(),
         sidebar_scroll: Default::default(),
         consent_scroll: Default::default(),
+        last_consent_nav: None,
         workspace_state: Default::default(),
         flow_project: None,
         activity_filter: Default::default(),
@@ -1380,57 +1381,307 @@ fn shows_backdrop_follows_consent_split_width() {
     });
 }
 
+#[test]
+fn open_consent_resets_scroll_offset_after_reopen() {
+    use crate::ui::consent::ConsentAction;
+    use gpui::AppContext;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let entity = cx.new(|cx| build_test_desk_view(&dir, cx));
+        entity.update(cx, |desk, cx| {
+            desk.open_consent(cx);
+            assert_eq!(desk.ctl.view, View::Consent);
+
+            // Scroll the editorial panel down, then dismiss via Later.
+            let scrolled = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+            desk.consent_scroll.set_offset(scrolled);
+            assert_eq!(desk.consent_scroll.offset(), scrolled);
+            desk.on_consent_action(ConsentAction::Later, cx);
+            assert_eq!(desk.ctl.view, View::Agents);
+
+            // Reopening consent from Settings resets the editorial scroll offset to zero.
+            desk.open_consent(cx);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert_eq!(desk.consent_scroll.offset(), Default::default());
+        });
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}
+
 // GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
 #[test]
 #[cfg_attr(
     target_os = "linux",
     ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
 )]
-fn consent_actions_dispatch_distinct_handlers() {
+fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
     use crate::consent_view::{PlanFailure, Stage};
     use crate::requests::{Outcome, RequestKind};
-    use crate::ui::consent::ConsentAction;
-    use rocky_proto::pipe::{SetupTarget, TargetState};
+    use gpui::{
+        AnyWindowHandle, AppContext, Bounds, ClickEvent, Modifiers, MouseButton, MouseClickEvent,
+        MouseDownEvent, MouseUpEvent, WindowBounds, WindowOptions, px, size,
+    };
+    use rocky_proto::pipe::{
+        ClientMsg, CmdName, ConsentState, SetupAction, SetupTarget, TargetState,
+    };
+    use std::sync::mpsc;
 
-    with_test_desk_window(|desk, _window, cx| {
-        desk.ctl.view = View::Consent;
-        desk.consent.open();
-        desk.consent.on_plan(&[SetupTarget {
-            harness: "claude-code".into(),
-            kind: "hooks".into(),
-            path: "/home/user/.claude/settings.json".into(),
-            state: TargetState::Missing,
-            detail: None,
-        }]);
+    fn run_fresh_click(
+        setup: impl FnOnce(&mut DeskView) + 'static,
+        control_key: &'static str,
+        verify: impl FnOnce(&DeskView, Vec<ClientMsg>) + 'static,
+    ) {
+        let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done_inner = std::rc::Rc::clone(&done);
+        let mut setup = Some(setup);
+        let mut verify = Some(verify);
+        gpui::Application::headless()
+            .with_assets(crate::assets::DeskAssets)
+            .run(move |cx| {
+                let dir = tempfile::TempDir::new().unwrap();
+                let (tx, rx) = mpsc::channel::<ClientMsg>();
+                let options = WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1120.), px(720.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                };
+                let handle = cx
+                    .open_window(options, |_window, cx| {
+                        cx.new(|cx| {
+                            let mut desk = build_test_desk_view(&dir, cx);
+                            desk.ctl.outbox = Some(tx);
+                            desk.ctl.view = View::Consent;
+                            if let Some(setup) = setup.take() {
+                                setup(&mut desk);
+                            }
+                            desk
+                        })
+                    })
+                    .unwrap();
+                let any_window: AnyWindowHandle = handle.into();
+                // Draw once so GPUI runs DeskView::render, lays out, prepaints, and records each
+                // rendered control's bounds and attached click closure in ConsentNavigation.
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+                let (button_bounds, click_handler) = handle
+                    .read_with(cx, |desk, _| {
+                        let nav = desk
+                            .last_consent_nav
+                            .as_ref()
+                            .expect("consent view should record navigation bounds");
+                        let bounds = nav
+                            .bounds_of(control_key)
+                            .unwrap_or_else(|| panic!("missing rendered bounds for {control_key}"));
+                        let handler = nav.click_handler_of(control_key).unwrap_or_else(|| {
+                            panic!("missing rendered click handler for {control_key}")
+                        });
+                        (bounds, handler)
+                    })
+                    .unwrap();
+                // Headless GPUI windows report a 0 px viewport width, so check the rendered height.
+                assert!(
+                    f32::from(button_bounds.size.height) >= 24.0,
+                    "rendered hit height too small for {control_key}: {button_bounds:?}"
+                );
+                let pos = button_bounds.center();
+                // GPUI 0.2.2 without `test-support` cannot call `Window::dispatch_event` from
+                // outside `gpui` because its return type `DispatchEventResult` is `pub(crate)`.
+                // Invoke the exact Rc click closure attached to the rendered button instead.
+                let click = ClickEvent::Mouse(MouseClickEvent {
+                    down: MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    up: MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    },
+                });
+                any_window
+                    .update(cx, |_, window, cx| {
+                        click_handler(&click, window, cx);
+                    })
+                    .unwrap();
+                let sent: Vec<ClientMsg> = rx.try_iter().collect();
+                handle
+                    .read_with(cx, |desk, _| {
+                        if let Some(verify) = verify.take() {
+                            verify(desk, sent);
+                        }
+                    })
+                    .unwrap();
+                done_inner.set(true);
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert!(
+            done.get(),
+            "headless GPUI click scenario for {control_key} did not finish"
+        );
+    }
 
-        // ToggleAutostart flips autostart without answering consent.
-        assert!(desk.consent.autostart);
-        desk.on_consent_action(ConsentAction::ToggleAutostart, cx);
-        assert!(!desk.consent.autostart);
-        assert!(!desk.consent.answered());
+    let sample_target = |state| SetupTarget {
+        harness: "claude-code".into(),
+        kind: "hooks".into(),
+        path: "/home/user/.claude/settings.json".into(),
+        state,
+        detail: None,
+    };
 
-        // Agree with no daemon marks NotConnected and stays on View::Consent.
-        desk.on_consent_action(ConsentAction::Agree, cx);
-        assert_eq!(desk.consent.plan_failure, Some(PlanFailure::NotConnected));
-        assert_eq!(desk.ctl.view, View::Consent);
-        assert!(!desk.consent.answered());
+    // 1. Fresh state: clicking autostart toggles autostart without answering or sending Approve/Later.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+            assert!(desk.consent.autostart);
+        },
+        "consent-focus:consent-autostart",
+        |desk, sent| {
+            assert!(!desk.consent.autostart);
+            assert_eq!(desk.consent.stage, Stage::Ready);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert!(!desk.consent.answered());
+            assert!(sent.is_empty());
+        },
+    );
 
-        // Retry clears TimedOut and re-issues request_plan (NotConnected with no daemon outbox).
-        desk.consent
-            .route(RequestKind::Plan, Outcome::Expired, "late");
-        assert_eq!(desk.consent.plan_failure, Some(PlanFailure::TimedOut));
-        desk.on_consent_action(ConsentAction::Retry, cx);
-        assert_eq!(desk.consent.plan_failure, Some(PlanFailure::NotConnected));
-        assert_eq!(desk.consent.stage, Stage::Ready);
+    // 2. Fresh state: clicking Agree starts applying and sends ConsentApprove.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.autostart = false; // keep OS sign-in registry untouched
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+        },
+        "consent-focus:consent-agree",
+        |desk, sent| {
+            assert_eq!(desk.consent.stage, Stage::Applying);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert!(!desk.consent.answered());
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentApprove,
+                    ..
+                }
+            )));
+            assert!(!sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentLater,
+                    ..
+                }
+            )));
+        },
+    );
 
-        // Later marks consent answered and closes View::Consent to View::Agents.
-        desk.on_consent_action(ConsentAction::Later, cx);
-        assert!(desk.consent.answered());
-        assert_eq!(desk.ctl.view, View::Agents);
+    // 3. Fresh state: clicking Later dismisses Consent without applying or approving.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+        },
+        "consent-focus:consent-later",
+        |desk, sent| {
+            assert_eq!(desk.ctl.view, View::Agents);
+            assert_eq!(desk.consent.stage, Stage::Ready);
+            assert_eq!(desk.consent.consent(), ConsentState::None);
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentLater,
+                    ..
+                }
+            )));
+            assert!(!sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentApprove,
+                    ..
+                }
+            )));
+        },
+    );
 
-        // Done closes View::Consent back to the workspace.
-        desk.ctl.view = View::Consent;
-        desk.on_consent_action(ConsentAction::Done, cx);
-        assert_eq!(desk.ctl.view, View::Agents);
-    });
+    // 4. Fresh state in Stage::Result (never clicked Later): clicking Done closes Consent.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.autostart = false;
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+            desk.consent.begin_agree(&mut || Ok(()));
+            desk.consent.route(
+                RequestKind::Approve,
+                Outcome::Done {
+                    ok: true,
+                    error: None,
+                    cleanup_errors: 0,
+                    notes: Vec::new(),
+                },
+                "late",
+            );
+            desk.consent.on_plan(&[sample_target(TargetState::Ok)]);
+            assert_eq!(desk.consent.stage, Stage::Result);
+        },
+        "consent-focus:consent-done",
+        |desk, sent| {
+            assert_eq!(desk.ctl.view, View::Agents);
+            assert_eq!(desk.consent.stage, Stage::Result);
+            assert!(sent.is_empty());
+        },
+    );
+
+    // 5. Fresh state after TimedOut plan failure: clicking Retry clears TimedOut and requests Plan.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent
+                .route(RequestKind::Plan, Outcome::Expired, "late");
+            assert_eq!(desk.consent.plan_failure, Some(PlanFailure::TimedOut));
+        },
+        "consent-focus:consent-retry",
+        |desk, sent| {
+            assert_eq!(desk.consent.plan_failure, None);
+            assert_eq!(desk.consent.stage, Stage::Loading);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::Plan,
+                    ..
+                }
+            )));
+            assert!(!sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Cmd {
+                    name: CmdName::Stop,
+                    ..
+                }
+            )));
+        },
+    );
 }

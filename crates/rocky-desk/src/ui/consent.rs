@@ -1,5 +1,7 @@
 //! Render tree for the first-use consent screen and the Settings install row.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
     App, ClickEvent, Context, Div, FontWeight, IntoElement, PathBuilder, ScrollHandle,
@@ -31,7 +33,11 @@ const CTA_HEIGHT: f32 = 40.0;
 const CTA_RADIUS: f32 = 8.0;
 const STEP_MARKER_SIZE: f32 = 14.0;
 const FAILED_CROSS_BAR_W: f32 = 1.5;
-const PLAN_PATH_MAX_CHARS: usize = 44;
+const PLAN_PATH_MIN_CHARS: usize = 16;
+const MONO_CHAR_ADVANCE_PX: f32 = 7.2;
+/// Group border (2) + row horizontal padding (24) + harness icon (16) + gap (10) + scrollbar reserve (12).
+const PLAN_ROW_CHROME_PX: f32 = 64.0;
+const FILENAME_TAIL_STEM_CHARS: usize = 4;
 
 /// Reuses the workspace sidebar's focus-and-bounds reveal tracker for the editorial scroll.
 pub(crate) type ConsentNavigation = SidebarNavigation;
@@ -162,14 +168,78 @@ pub(crate) struct ConsentPathDisplay {
     pub tooltip: String,
 }
 
-/// Formats a setup target path for one-line display while preserving the full path for tooltips.
+/// Derives the plan-row monospace character budget from the window width so the row fits without
+/// end-clipping the filename at both 480 px unsplit and 820+ px split layouts.
+pub(crate) fn plan_path_budget(window_width: f32) -> usize {
+    if !window_width.is_finite() || window_width <= 0.0 {
+        return PLAN_PATH_MIN_CHARS;
+    }
+    let split = consent_split(window_width);
+    let panel_w = if split {
+        window_width * 0.52
+    } else {
+        window_width
+    };
+    let pad_x = if split { 64.0 } else { 40.0 };
+    let content_w = (panel_w - pad_x).min(EDITORIAL_MAX_W);
+    let avail_w = (content_w - PLAN_ROW_CHROME_PX).max(0.0);
+    ((avail_w / MONO_CHAR_ADVANCE_PX).floor() as usize).max(PLAN_PATH_MIN_CHARS)
+}
+
+/// Middle-truncates `name` to at most `budget` characters, keeping the extension and trailing stem
+/// characters (e.g. `very-long-na…tail.json`).
+fn middle_truncate_filename(name: &str, budget: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= budget {
+        return name.to_string();
+    }
+    if budget == 0 {
+        return String::new();
+    }
+    if budget == 1 {
+        return "\u{2026}".to_string();
+    }
+
+    let available = budget - 1; // reserve 1 char for '…'
+    let ext_len = chars
+        .iter()
+        .rposition(|&c| c == '.')
+        .filter(|&dot| dot > 0 && dot + 1 < chars.len())
+        .map(|dot| chars.len() - dot)
+        .unwrap_or(0);
+
+    let tail_len = if ext_len > 0 && ext_len <= available {
+        let min_head = (available - ext_len).min(FILENAME_TAIL_STEM_CHARS);
+        (ext_len + FILENAME_TAIL_STEM_CHARS).min(available - min_head)
+    } else if ext_len > available {
+        available
+    } else {
+        (available / 3).max(FILENAME_TAIL_STEM_CHARS).min(available)
+    };
+    let head_len = available - tail_len;
+
+    let mut out = String::with_capacity(name.len());
+    out.extend(&chars[..head_len]);
+    out.push('\u{2026}');
+    out.extend(&chars[chars.len() - tail_len..]);
+    out
+}
+
+/// Formats a setup target path for one-line display within `budget` characters while preserving the
+/// full original path for tooltips.
 ///
 /// Replaces the home prefix via [`home_short`], then start-truncates long directory prefixes with
-/// `…` so the trailing filename (and immediate parent directory when it fits) stays visible.
-pub(crate) fn format_plan_path(path: &str, home: Option<&str>) -> ConsentPathDisplay {
+/// `…` so the trailing filename (and immediate parent directory when it fits) stays visible. If
+/// the filename itself exceeds the remaining budget, middle-truncates it while keeping its
+/// extension and trailing characters.
+pub(crate) fn format_plan_path(
+    path: &str,
+    home: Option<&str>,
+    budget: usize,
+) -> ConsentPathDisplay {
     let tooltip = path.to_string();
     let short = home_short(path, home);
-    if short.chars().count() <= PLAN_PATH_MAX_CHARS {
+    if short.chars().count() <= budget {
         return ConsentPathDisplay {
             display: short,
             tooltip,
@@ -178,20 +248,37 @@ pub(crate) fn format_plan_path(path: &str, home: Option<&str>) -> ConsentPathDis
 
     let sep = if short.contains('\\') { '\\' } else { '/' };
     let segments: Vec<&str> = short.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-    if segments.len() <= 1 {
+    if segments.is_empty() {
         return ConsentPathDisplay {
-            display: short,
+            display: middle_truncate_filename(&short, budget),
+            tooltip,
+        };
+    }
+    if segments.len() == 1 {
+        return ConsentPathDisplay {
+            display: middle_truncate_filename(segments[0], budget),
             tooltip,
         };
     }
 
-    // Always include the filename; add parent segments from the right while within budget.
+    let filename = *segments.last().unwrap();
     let prefix_len = 2; // '…' + separator
-    let mut kept = vec![*segments.last().unwrap()];
-    let mut used = prefix_len + kept[0].chars().count();
+    if prefix_len + filename.chars().count() > budget {
+        let display = if budget > prefix_len + 2 {
+            let truncated = middle_truncate_filename(filename, budget - prefix_len);
+            format!("\u{2026}{sep}{truncated}")
+        } else {
+            middle_truncate_filename(filename, budget)
+        };
+        return ConsentPathDisplay { display, tooltip };
+    }
+
+    // Include the filename; add parent segments from the right while within budget.
+    let mut kept = vec![filename];
+    let mut used = prefix_len + filename.chars().count();
     for segment in segments[..segments.len() - 1].iter().rev() {
         let added = 1 + segment.chars().count();
-        if used + added > PLAN_PATH_MAX_CHARS {
+        if used + added > budget {
             break;
         }
         kept.push(*segment);
@@ -308,10 +395,11 @@ pub(crate) fn build_consent_view(
         )),
         Stage::Ready | Stage::Result => None,
     };
+    let path_budget = plan_path_budget(width);
     let rows = model
         .rows
         .iter()
-        .map(|row| plan_row_view(row, lang, home))
+        .map(|row| plan_row_view(row, lang, home, path_budget))
         .collect();
     let consent_notes = if is_result {
         Vec::new()
@@ -335,7 +423,12 @@ pub(crate) fn build_consent_view(
     }
 }
 
-fn plan_row_view(row: &PlanRow, lang: UiLang, home: Option<&str>) -> ConsentPlanRowView {
+fn plan_row_view(
+    row: &PlanRow,
+    lang: UiLang,
+    home: Option<&str>,
+    path_budget: usize,
+) -> ConsentPlanRowView {
     let kind = HarnessKind::from_id(Some(row.harness.as_str()));
     ConsentPlanRowView {
         harness_id: row.harness.clone(),
@@ -343,7 +436,7 @@ fn plan_row_view(row: &PlanRow, lang: UiLang, home: Option<&str>) -> ConsentPlan
         installed_label: row
             .installed
             .then(|| text(lang, SetupMsg::ConsentInstalled)),
-        path: format_plan_path(&row.path, home),
+        path: format_plan_path(&row.path, home, path_budget),
         failure: row.failure.as_ref().map(|f| tr(lang, f)),
     }
 }
@@ -579,19 +672,43 @@ fn consent_screen_shell(theme: &ThemePalette) -> Stateful<Div> {
         .text_color(rgb(theme.text_primary))
 }
 
+type SharedClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+fn shared_click_handler<T: 'static>(
+    control: &RenderedControl,
+    cx: &mut Context<T>,
+    on_action: OnConsentAction<T>,
+) -> SharedClickHandler {
+    let action = control.action;
+    Rc::new(cx.listener(move |this, _, _, cx| on_action(this, action, cx)))
+}
+
+fn invoke_shared(
+    handler: &SharedClickHandler,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let handler = Rc::clone(handler);
+    move |ev, window, cx| handler(ev, window, cx)
+}
+
 fn track_control(
     control: &RenderedControl,
     full_width: bool,
     element: Stateful<Div>,
+    click: SharedClickHandler,
     nav: &mut ConsentNavigation,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::AnyElement {
     if !control.enabled {
+        let _ = click;
         return element.into_any_element();
     }
     let key = SharedString::from(format!("consent-focus:{}", control.id));
     let (index, focus) = nav.register_keyed(key, window, cx);
+    #[cfg(test)]
+    nav.record_click(index, click);
+    #[cfg(not(test))]
+    let _ = click;
     nav.capture_item(index, full_width, element.track_focus(&focus))
         .into_any_element()
 }
@@ -650,18 +767,18 @@ fn editorial_panel<T: 'static>(
             .iter()
             .filter(|c| c.kind == ControlKind::Retry)
         {
-            let action = control.action;
+            let click = shared_click_handler(control, cx, on_action);
             let btn = kit::button(
                 theme,
                 SharedString::from(control.id),
                 control.label.clone(),
                 kit::Weight::Normal,
                 control.enabled,
-                cx.listener(move |this, _, _, cx| on_action(this, action, cx)),
+                invoke_shared(&click),
             )
             .min_h(px(28.0))
             .min_w(px(24.0));
-            fail = fail.child(track_control(control, false, btn, nav, window, cx));
+            fail = fail.child(track_control(control, false, btn, click, nav, window, cx));
         }
         content = content.child(fail);
     }
@@ -715,7 +832,7 @@ fn editorial_panel<T: 'static>(
         .iter()
         .filter(|c| c.kind == ControlKind::Autostart)
     {
-        let action = control.action;
+        let click = shared_click_handler(control, cx, on_action);
         let row = toggle_row(
             theme,
             SharedString::from(control.id),
@@ -723,11 +840,11 @@ fn editorial_panel<T: 'static>(
             None,
             view.autostart,
             control.enabled,
-            cx.listener(move |this, _, _, cx| on_action(this, action, cx)),
+            invoke_shared(&click),
         );
         content = content.child(kit::group(
             theme,
-            vec![track_control(control, true, row, nav, window, cx)],
+            vec![track_control(control, true, row, click, nav, window, cx)],
         ));
     }
 
@@ -737,26 +854,25 @@ fn editorial_panel<T: 'static>(
         .iter()
         .filter(|c| matches!(c.kind, ControlKind::PrimaryCta | ControlKind::Secondary))
     {
-        let action = control.action;
-        let handler = cx.listener(move |this, _, _, cx| on_action(this, action, cx));
+        let click = shared_click_handler(control, cx, on_action);
         let btn = match control.kind {
             ControlKind::PrimaryCta => cta_button(
                 theme,
                 control.id,
                 control.label.clone(),
                 control.enabled,
-                handler,
+                invoke_shared(&click),
             ),
             ControlKind::Secondary => secondary_button(
                 theme,
                 control.id,
                 control.label.clone(),
                 control.enabled,
-                handler,
+                invoke_shared(&click),
             ),
             ControlKind::Retry | ControlKind::Autostart => unreachable!(),
         };
-        actions = actions.child(track_control(control, false, btn, nav, window, cx));
+        actions = actions.child(track_control(control, false, btn, click, nav, window, cx));
     }
     content = content.child(actions);
 
@@ -1370,38 +1486,94 @@ mod tests {
 
     #[test]
     fn consent_plan_path_exposes_full_tooltip_and_keeps_filename_visible() {
+        let budget_480 = plan_path_budget(480.0);
+        let budget_820 = plan_path_budget(820.0);
+        let budget_1120 = plan_path_budget(1120.0);
+        assert!(budget_820 < budget_480 && budget_480 < budget_1120);
+
         // Home-shortened paths stay readable while tooltip exposes the full path.
-        let short_win =
-            format_plan_path(r"C:\Users\me\.claude\settings.json", Some(r"C:\Users\me"));
+        let short_win = format_plan_path(
+            r"C:\Users\me\.claude\settings.json",
+            Some(r"C:\Users\me"),
+            budget_820,
+        );
         assert_eq!(short_win.display, r"~\.claude\settings.json");
         assert_eq!(short_win.tooltip, r"C:\Users\me\.claude\settings.json");
 
-        let short_unix = format_plan_path("/home/me/.claude/settings.json", Some("/home/me"));
+        let short_unix = format_plan_path(
+            "/home/me/.claude/settings.json",
+            Some("/home/me"),
+            budget_820,
+        );
         assert_eq!(short_unix.display, "~/.claude/settings.json");
         assert_eq!(short_unix.tooltip, "/home/me/.claude/settings.json");
 
         // Long Unix path start-truncates the prefix so the filename stays visible, with full path in tooltip.
         let long_unix = "/Users/developer-with-a-very-long-account-name/Library/Application Support/Code/User/settings.json";
-        let unix_display = format_plan_path(long_unix, None);
+        let unix_display = format_plan_path(long_unix, None, budget_820);
         assert_eq!(unix_display.tooltip, long_unix);
         assert!(unix_display.display.starts_with("\u{2026}/"));
         assert!(unix_display.display.ends_with("/settings.json"));
-        assert!(unix_display.display.chars().count() <= PLAN_PATH_MAX_CHARS);
+        assert!(unix_display.display.chars().count() <= budget_820);
 
-        // Long Windows path preserves backslash separator and keeps config.toml visible.
+        // 65-char filename (both standalone and nested) always fits the budget and keeps its extension + tail.
+        let name_65 = "very-long-configuration-filename-for-local-agent-hooks-v2-tail.json";
+        assert!(name_65.chars().count() >= 65);
+        for candidate in [
+            name_65.to_string(),
+            format!("/home/developer/.config/rocky/{name_65}"),
+        ] {
+            for budget in [budget_820, budget_480] {
+                let res = format_plan_path(&candidate, None, budget);
+                assert_eq!(res.tooltip, candidate);
+                assert!(
+                    res.display.chars().count() <= budget,
+                    "display {:?} exceeded budget {budget}",
+                    res.display
+                );
+                assert!(
+                    res.display.ends_with("tail.json"),
+                    "expected extension and tail in {:?}",
+                    res.display
+                );
+                assert!(res.display.contains('\u{2026}'));
+            }
+        }
+
+        // Multibyte (UTF-8) overlong filename fits the budget and preserves its extension without panicking.
+        let utf8_name =
+            "とても長いローカルエージェント用の設定ファイル名_日本語テスト確認用_末尾.json";
+        let utf8_path = format!("/home/開発者/.claude/{utf8_name}");
+        for candidate in [utf8_name.to_string(), utf8_path] {
+            let res = format_plan_path(&candidate, None, budget_820);
+            assert_eq!(res.tooltip, candidate);
+            assert!(
+                res.display.chars().count() <= budget_820,
+                "display {:?} exceeded budget {budget_820}",
+                res.display
+            );
+            assert!(
+                res.display.ends_with(".json"),
+                "expected .json extension in {:?}",
+                res.display
+            );
+            assert!(res.display.contains('\u{2026}'));
+        }
+
+        // Windows backslash path (both normal and overlong filename) keeps backslash, extension, and budget.
         let long_win = r"C:\Users\very-long-account-name\AppData\Roaming\Company\Nested\Tools\.codex\config.toml";
-        let win_display = format_plan_path(long_win, None);
+        let win_display = format_plan_path(long_win, None, budget_820);
         assert_eq!(win_display.tooltip, long_win);
         assert!(win_display.display.starts_with("\u{2026}\\"));
         assert!(win_display.display.ends_with(r"\config.toml"));
-        assert!(win_display.display.chars().count() <= PLAN_PATH_MAX_CHARS);
+        assert!(win_display.display.chars().count() <= budget_820);
 
-        // Multi-byte UTF-8 paths truncate on segment boundaries without panicking.
-        let utf8_path =
-            "/home/開発者/とても長いディレクトリ名/さらに長い設定フォルダ/.claude/settings.json";
-        let utf8_display = format_plan_path(utf8_path, None);
-        assert_eq!(utf8_display.tooltip, utf8_path);
-        assert!(utf8_display.display.ends_with("/settings.json"));
+        let long_win_name = r"C:\Users\developer\AppData\Roaming\Codex\very-long-windows-hook-configuration-filename-for-local-agents-tail.toml";
+        let win_long_display = format_plan_path(long_win_name, None, budget_820);
+        assert_eq!(win_long_display.tooltip, long_win_name);
+        assert!(win_long_display.display.starts_with("\u{2026}\\"));
+        assert!(win_long_display.display.ends_with("tail.toml"));
+        assert!(win_long_display.display.chars().count() <= budget_820);
     }
 
     #[test]

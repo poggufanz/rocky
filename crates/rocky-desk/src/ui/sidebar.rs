@@ -123,11 +123,18 @@ pub(crate) fn reveal_focused_offset(
     Some(reveal_row_offset(row, viewport, offset_y, max_offset))
 }
 
+#[cfg(test)]
+pub(crate) type RecordedClick = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+
 /// Tracks sidebar focus handles and unscrolled row bounds so Tab/Shift+Tab reveals off-screen rows.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct SidebarNavigation {
     focus: Vec<FocusHandle>,
     bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    #[cfg(test)]
+    keys: Vec<SharedString>,
+    #[cfg(test)]
+    clicks: Vec<Option<RecordedClick>>,
 }
 
 impl SidebarNavigation {
@@ -137,14 +144,38 @@ impl SidebarNavigation {
         window: &mut Window,
         cx: &mut gpui::App,
     ) -> (usize, FocusHandle) {
-        let focus = window.use_keyed_state(key, cx, |_, cx| {
+        let focus = window.use_keyed_state(key.clone(), cx, |_, cx| {
             cx.focus_handle().tab_index(0).tab_stop(true)
         });
         let index = self.focus.len();
         let handle = focus.read(cx).clone();
         self.focus.push(handle.clone());
         self.bounds.borrow_mut().push(None);
+        #[cfg(test)]
+        {
+            self.keys.push(key);
+            self.clicks.push(None);
+        }
         (index, handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_click(&mut self, index: usize, handler: RecordedClick) {
+        if let Some(slot) = self.clicks.get_mut(index) {
+            *slot = Some(handler);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounds_of(&self, key: &str) -> Option<Bounds<Pixels>> {
+        let index = self.keys.iter().position(|k| k.as_ref() == key)?;
+        *self.bounds.borrow().get(index)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn click_handler_of(&self, key: &str) -> Option<RecordedClick> {
+        let index = self.keys.iter().position(|k| k.as_ref() == key)?;
+        self.clicks.get(index)?.clone()
     }
 
     fn register<T: 'static>(

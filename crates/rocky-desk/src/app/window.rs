@@ -283,6 +283,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 activity_scroll: Default::default(),
                 sidebar_scroll: Default::default(),
                 consent_scroll: Default::default(),
+                #[cfg(test)]
+                last_consent_nav: None,
                 workspace_state: Default::default(),
                 flow_project: None,
                 activity_filter: Default::default(),
