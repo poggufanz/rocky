@@ -187,15 +187,17 @@ pub(crate) fn plan_path_budget(window_width: f32) -> usize {
 }
 
 /// Monospace cells one character occupies in the plan row. ASCII and `…` take one advance
-/// (`MONO_CHAR_ADVANCE_PX`); every other character counts as two, which covers an 11.5 px
-/// full-width (CJK or fallback) glyph.
-// ponytail: non-ASCII Latin (é, ü) is also counted as two cells, so such paths truncate a little
-// early; measure with the text system if that ever matters.
+/// (`MONO_CHAR_ADVANCE_PX`). Combining marks, the zero-width joiner and variation selectors
+/// take none. Emoji and pictographs count as three, which covers their ~19 px fallback glyphs.
+/// Every other character counts as two, which covers an 11.5 px full-width (CJK) glyph.
+// ponytail: a char-class heuristic, not shaping; non-ASCII Latin (é, ü) counts as two cells and
+// truncates a little early. Measure with the text system if that ever matters.
 fn cell_width(c: char) -> usize {
-    if c.is_ascii() || c == '\u{2026}' {
-        1
-    } else {
-        2
+    match c {
+        _ if c.is_ascii() || c == '\u{2026}' => 1,
+        '\u{0300}'..='\u{036F}' | '\u{200D}' | '\u{20E3}' | '\u{FE00}'..='\u{FE0F}' => 0,
+        '\u{2600}'..='\u{27BF}' | '\u{1F000}'.. => 3,
+        _ => 2,
     }
 }
 
@@ -253,6 +255,14 @@ fn middle_truncate_filename(name: &str, budget: usize) -> String {
         head_used += cell_width(c);
         head_len += 1;
     }
+    // Never cut inside a displayed character: the tail must not open with a mark or joiner
+    // (it would attach to the ellipsis), and the head must not end on a joiner.
+    while tail_len > 0 && cell_width(chars[chars.len() - tail_len]) == 0 {
+        tail_len -= 1;
+    }
+    while head_len > 0 && chars[head_len - 1] == '\u{200D}' {
+        head_len -= 1;
+    }
 
     let mut out = String::with_capacity(name.len());
     out.extend(&chars[..head_len]);
@@ -302,7 +312,12 @@ pub(crate) fn format_plan_path(
     if prefix_len + text_cells(filename) > budget {
         let display = if budget > prefix_len + 2 {
             let truncated = middle_truncate_filename(filename, budget - prefix_len);
-            format!("\u{2026}{sep}{truncated}")
+            if filename.contains('.') && !truncated.contains('.') {
+                // The `…/` prefix would cost the extension its dot; the filename alone wins.
+                middle_truncate_filename(filename, budget)
+            } else {
+                format!("\u{2026}{sep}{truncated}")
+            }
         } else {
             middle_truncate_filename(filename, budget)
         };
@@ -1629,6 +1644,51 @@ mod tests {
         assert!(win_long_display.display.starts_with("\u{2026}\\"));
         assert!(win_long_display.display.ends_with("tail.toml"));
         assert!(text_cells(&win_long_display.display) <= budget_820);
+
+        // Emoji paint near 19 px: they count three cells, so the extension survives paint.
+        let emoji = format!("/p/{}.json", "\u{1F634}".repeat(16));
+        let res = format_plan_path(&emoji, None, budget_820);
+        assert!(res.display.ends_with(".json"), "{:?}", res.display);
+        assert!(text_cells(&res.display) <= budget_820);
+        let painted: f32 = res
+            .display
+            .chars()
+            .map(|c| {
+                if c.is_ascii() || c == '\u{2026}' {
+                    MONO_CHAR_ADVANCE_PX
+                } else {
+                    19.0
+                }
+            })
+            .sum();
+        assert!(
+            painted <= budget_820 as f32 * MONO_CHAR_ADVANCE_PX,
+            "{painted} px"
+        );
+
+        // A wide extension that only fits without the `…/` prefix keeps its dot.
+        let wide_ext = format!("/p/longstem.{}", "\u{754C}".repeat(19));
+        let res = format_plan_path(&wide_ext, None, budget_820);
+        assert!(res.display.contains('.'), "{:?}", res.display);
+        assert!(res.display.ends_with(&"\u{754C}".repeat(19)));
+        assert!(text_cells(&res.display) <= budget_820);
+
+        // Truncation never strands a combining mark or splits at a joiner.
+        let decomposed = format!("/p/{}xx.json", "e\u{0301}".repeat(40));
+        let res = format_plan_path(&decomposed, None, budget_820);
+        let tail = res.display.rsplit('\u{2026}').next().unwrap();
+        assert!(!tail.starts_with('\u{0301}'), "{:?}", res.display);
+        assert!(res.display.ends_with("xx.json"));
+        let joined = format!("/p/{}.json", "\u{1F469}\u{200D}\u{1F4BB}".repeat(12));
+        let res = format_plan_path(&joined, None, budget_820);
+        for part in res.display.split('\u{2026}') {
+            assert!(
+                !part.starts_with('\u{200D}') && !part.ends_with('\u{200D}'),
+                "{:?}",
+                res.display
+            );
+        }
+        assert!(res.display.ends_with(".json"));
     }
 
     #[test]
