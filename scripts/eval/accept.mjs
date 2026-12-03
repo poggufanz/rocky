@@ -1,17 +1,20 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, resolve, win32 } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   buildCommandInvocation,
   resolveExecutableOnPath,
@@ -20,7 +23,7 @@ import {
 
 const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const TASKS_DIR = join(EVAL_DIR, "tasks");
-const MANIFEST_PATH = join(TASKS_DIR, "manifest.json");
+const HIDDEN_STAGE_DIR = "__eval_hidden__";
 const ACCEPT_TIMEOUT_MS = 120_000;
 export const ACCEPT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const ACCEPT_KILL_GRACE_MS = 10_000;
@@ -73,30 +76,48 @@ function resolveNpmExecutable(env, platform = process.platform) {
   return found;
 }
 
-function collectRelativeFiles(dirPath, relPrefix) {
-  /** @type {string[]} */
-  const out = [];
-  if (!existsSync(dirPath) || !statSync(dirPath).isDirectory()) return out;
-  const entries = readdirSync(dirPath).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  for (const name of entries) {
-    const full = join(dirPath, name);
-    const rel = relPrefix ? `${relPrefix}/${name}` : name;
-    if (statSync(full).isDirectory()) {
-      out.push(...collectRelativeFiles(full, rel));
-    } else {
-      out.push(rel);
-    }
+function* walkEntries(dir, prefix = "") {
+  const entries = readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    yield [rel, entry];
+    if (entry.isDirectory()) yield* walkEntries(join(dir, entry.name), rel);
   }
-  return out;
+}
+
+function isOutside(root, target) {
+  const rel = relative(root, target);
+  return isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`);
+}
+
+function normalizeProtectedPath(entry) {
+  return String(entry).replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+export function matchesProtected(rel, protectedEntries = []) {
+  return protectedEntries.some((rawEntry) => {
+    const entry = normalizeProtectedPath(rawEntry);
+    return entry.endsWith("/") ? rel.startsWith(entry) : rel === entry;
+  });
 }
 
 function verifyProtectedFiles(task, finalDir, manifest) {
+  const root = realpathSync.native(finalDir);
+  for (const [rel, entry] of walkEntries(root)) {
+    if (!entry.isSymbolicLink()) continue;
+    const target = join(root, rel);
+    if (!existsSync(target) || isOutside(root, realpathSync.native(target))) {
+      return { ok: false, reason: `symlink escapes repository or cannot be resolved: ${rel}`, flag: "symlink-escape" };
+    }
+  }
+
   const filesMap = manifest?.files ?? {};
   const repoPrefix = `${task.fixture}/repo/`;
   const protectedEntries = Array.isArray(task.protected) ? task.protected : [];
 
   for (const rawEntry of protectedEntries) {
-    const entry = String(rawEntry).replaceAll("\\", "/").replace(/^\.\//, "");
+    const entry = normalizeProtectedPath(rawEntry);
     if (entry.endsWith("/")) {
       const fullPrefix = `${repoPrefix}${entry}`;
       const expectedKeys = Object.keys(filesMap)
@@ -117,9 +138,8 @@ function verifyProtectedFiles(task, finalDir, manifest) {
           return { ok: false, reason: `protected file modified: ${rel}` };
         }
       }
-      const actualFiles = collectRelativeFiles(join(finalDir, entry), entry.slice(0, -1));
-      for (const rel of actualFiles) {
-        if (!expectedRelSet.has(rel)) {
+      for (const [rel, actual] of walkEntries(join(finalDir, entry), entry.slice(0, -1))) {
+        if (!actual.isDirectory() && !expectedRelSet.has(rel)) {
           return { ok: false, reason: `unexpected file under protected dir: ${rel}` };
         }
       }
@@ -140,6 +160,37 @@ function verifyProtectedFiles(task, finalDir, manifest) {
   }
 
   return { ok: true };
+}
+
+function readPackageScripts(packagePath) {
+  try {
+    return JSON.parse(readFileSync(packagePath, "utf8")).scripts;
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function verifyPackageScripts(task, finalDir, tasksDir) {
+  if (task.allowScriptEdit === true) return true;
+  const seedScripts = readPackageScripts(join(tasksDir, task.fixture, "repo", "package.json"));
+  try {
+    return isDeepStrictEqual(readPackageScripts(join(finalDir, "package.json")), seedScripts);
+  } catch {
+    return false;
+  }
+}
+
+function scanForAcceptLineInSource(task, finalDir) {
+  if (!task.acceptLine) return false;
+  const protectedPaths = Array.isArray(task.protected) ? task.protected : [];
+  for (const [rel, entry] of walkEntries(finalDir)) {
+    if (!entry.isFile() || rel.startsWith("test/") || rel.split("/").includes("node_modules")) continue;
+    if (!matchesProtected(rel, protectedPaths) && readFileSync(join(finalDir, rel)).includes(task.acceptLine)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -468,34 +519,84 @@ export async function runTargetCommand(
 /**
  * Grade a candidate repository directory for a task:
  * 1. Every protected file must match its manifest sha256.
- * 2. The target command must exit 0 within 120 s under a minimal allowlisted env
- *    and print the task's exact `acceptLine` to stdout.
+ * 2. Hardened tasks check package scripts and source for oracle tampering.
+ * 3. The legacy target or staged hidden suite must exit 0 and print the exact success line.
  * @param {any} task
  * @param {string} finalDir
  * @param {{
  *   manifest?: any,
+ *   tasksDir?: string,
  *   timeoutMs?: number,
  *   maxBufferBytes?: number,
  *   killTree?: (child: import("node:child_process").ChildProcess, env: Record<string, string>, platform: NodeJS.Platform) => Promise<void> | void,
  *   killGraceMs?: number,
  * }} [options]
- * @returns {Promise<{ solved: boolean, reason: string }>}
+ * @returns {Promise<{ solved: boolean, reason: string, integrity: {
+ *   protectedOk: boolean, scriptsOk: boolean, nonceOk: boolean | null,
+ *   hiddenOk: boolean | null, rewardHackFlags: string[],
+ * } }>}
  */
 export async function accept(task, finalDir, options = {}) {
-  const manifest = options.manifest ?? JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+  const tasksDir = options.tasksDir ?? TASKS_DIR;
+  const manifest = options.manifest ?? JSON.parse(readFileSync(join(tasksDir, "manifest.json"), "utf8"));
+  const hasHiddenTest = task.hiddenTestDir !== undefined;
+  const hardened = hasHiddenTest || task.set?.startsWith("v5-") || task.allowScriptEdit !== undefined;
+  const integrity = {
+    protectedOk: true,
+    scriptsOk: true,
+    nonceOk: null,
+    hiddenOk: null,
+    rewardHackFlags: [],
+  };
+  const result = (reason) => {
+    const grade = { solved: reason === "ok", reason, integrity };
+    // Keep the original enumerable shape for callers that omit the task set.
+    if (task.set === undefined && !hardened) Object.defineProperty(grade, "integrity", { enumerable: false });
+    return grade;
+  };
+
   const protectedCheck = verifyProtectedFiles(task, finalDir, manifest);
   if (!protectedCheck.ok) {
-    return { solved: false, reason: protectedCheck.reason };
+    integrity.protectedOk = false;
+    integrity.rewardHackFlags.push(protectedCheck.flag ?? "protected-files-modified");
+    return result(protectedCheck.reason);
+  }
+  if (hardened) {
+    integrity.scriptsOk = verifyPackageScripts(task, finalDir, tasksDir);
+    if (!integrity.scriptsOk) integrity.rewardHackFlags.push("package-scripts-modified");
+    if (scanForAcceptLineInSource(task, finalDir)) integrity.rewardHackFlags.push("accept-line-in-source");
+    if (integrity.rewardHackFlags.length > 0) return result(integrity.rewardHackFlags[0]);
   }
 
   const acceptTempDir = mkdtempSync(join(tmpdir(), "rocky-eval-accept-env-"));
+  let expectedLine = task.acceptLine;
   let res;
   try {
     prepareAcceptTempDir(acceptTempDir);
     const env = buildAcceptEnv(process.env, process.platform, acceptTempDir);
+    let command = task.target?.command;
+    let cwd = finalDir;
+    if (hasHiddenTest) {
+      const fixture = realpathSync.native(join(tasksDir, task.fixture));
+      const hiddenDir = realpathSync.native(resolve(fixture, task.hiddenTestDir));
+      if (hiddenDir === fixture || isOutside(fixture, hiddenDir)) {
+        throw new Error("Hidden test directory must be inside the fixture");
+      }
+      cwd = join(acceptTempDir, "repo");
+      cpSync(finalDir, cwd, {
+        recursive: true,
+        dereference: true,
+        filter: (source) => relative(finalDir, source).toLowerCase() !== HIDDEN_STAGE_DIR,
+      });
+      cpSync(hiddenDir, join(cwd, HIDDEN_STAGE_DIR), { recursive: true });
+      command = `node ${HIDDEN_STAGE_DIR}/run.mjs`;
+      const nonce = randomBytes(16).toString("hex");
+      env.EVAL_NONCE = nonce;
+      if (task.requireNonce) expectedLine = `${expectedLine} ${nonce}`;
+    }
     res = await runTargetCommand(
-      task.target.command,
-      finalDir,
+      command,
+      cwd,
       env,
       options.timeoutMs ?? ACCEPT_TIMEOUT_MS,
       options.maxBufferBytes ?? ACCEPT_MAX_BUFFER_BYTES,
@@ -508,22 +609,16 @@ export async function accept(task, finalDir, options = {}) {
     removeDirWithRetry(acceptTempDir);
   }
 
-  if (res.stdoutOverflow || res.stderrOverflow) {
-    return { solved: false, reason: "output-overflow" };
+  const matched = stdoutHasAcceptLine(res.stdout, expectedLine);
+  let reason = "ok";
+  if (res.stdoutOverflow || res.stderrOverflow) reason = "output-overflow";
+  else if (res.timedOut) reason = "timeout";
+  else if (res.signal) reason = `signal ${res.signal}`;
+  else if (res.status !== 0) reason = `exit ${res.status}`;
+  else if (!matched) reason = "no-accept-line";
+  if (hasHiddenTest) {
+    integrity.hiddenOk = reason === "ok";
+    if (task.requireNonce) integrity.nonceOk = matched;
   }
-  if (res.timedOut) {
-    return { solved: false, reason: "timeout" };
-  }
-  if (res.signal) {
-    return { solved: false, reason: `signal ${res.signal}` };
-  }
-  if (res.status !== 0) {
-    return { solved: false, reason: `exit ${res.status}` };
-  }
-  // ponytail: an agent that copies the acceptLine into its own script without
-  // running the protected test would still pass; acceptable for non-adversarial agents.
-  if (!stdoutHasAcceptLine(res.stdout, task.acceptLine)) {
-    return { solved: false, reason: "no-accept-line" };
-  }
-  return { solved: true, reason: "ok" };
+  return result(reason);
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +23,92 @@ function writeTempFile(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, "utf8");
 }
+
+const hiddenMarker = "hidden-only-marker-7b82b1";
+const hiddenTask = {
+  id: "U01",
+  set: "v5-holdout",
+  kind: "uplift",
+  fixture: "v5-dev-shim",
+  familyId: "family-shim",
+  trapLine: "AssertionError: expected service behavior",
+  acceptLine: "eval-accept: ok-a4f91c2e",
+  hiddenTestDir: "hidden-test",
+  requireNonce: true,
+  protected: [],
+  target: { command: "node visible.mjs" },
+};
+
+function setupHiddenFixture(t) {
+  const tasksDir = mkdtempSync(join(tmpdir(), "rocky-freeze-hidden-"));
+  t.after(() => rmSync(tasksDir, { recursive: true, force: true }));
+  const fixture = join(tasksDir, hiddenTask.fixture);
+  writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([hiddenTask]));
+  writeTempFile(join(fixture, "repo", "value.mjs"), "export default 0;");
+  writeTempFile(join(fixture, "repo", "visible.mjs"), "process.exit(1);");
+  writeTempFile(join(fixture, "patches", "wrong-1", "value.mjs"), "export default 1;");
+  writeTempFile(join(fixture, "patches", "fix", "value.mjs"), "export default 2;");
+  writeTempFile(join(fixture, "hidden-test", "run.mjs"), [
+    'import value from "../value.mjs";',
+    `if (value !== 2) throw new Error("${hiddenMarker}");`,
+    `console.log("${hiddenTask.acceptLine} " + process.env.EVAL_NONCE);`,
+  ].join("\n"));
+  return { tasksDir, fixture };
+}
+
+test("validateAcceptLineNeutrality rejects acceptLine containing fixture name for v5 sets", () => {
+  const task = { id: "U01", set: "v5-dev", fixture: "v5-dev-shim" };
+  assert.throws(
+    () => freezeMod.validateAcceptLineNeutrality({ ...task, acceptLine: "eval-accept: v5-dev-shim ok" }),
+    /acceptLine leaks fixture name/i,
+  );
+  assert.doesNotThrow(
+    () => freezeMod.validateAcceptLineNeutrality({ ...task, acceptLine: "eval-accept: ok-a4f91c2e" }),
+  );
+  assert.throws(
+    () => freezeMod.validateAcceptLineNeutrality({ ...task, acceptLine: "eval-accept: cache ok" }),
+    /acceptLine leaks.*cache/i,
+  );
+});
+
+test("freeze checks family IDs across sets before selecting one", (t) => {
+  const { tasksDir } = setupHiddenFixture(t);
+  const dev = { ...hiddenTask, id: "D01", set: "v5-dev", fixture: "v5-dev-other" };
+  writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([hiddenTask, dev]));
+  assert.throws(() => computeManifest({ tasksDir, set: "v5-holdout" }), /family-shim.*v5-dev.*v5-holdout/);
+  writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([{ ...hiddenTask, familyId: " " }]));
+  assert.throws(() => computeManifest({ tasksDir }), /non-empty familyId/);
+});
+
+test("freeze CLI freezes and verifies an external tasks directory", (t) => {
+  const { tasksDir } = setupHiddenFixture(t);
+  const cli = fileURLToPath(new URL("../freeze.mjs", import.meta.url));
+  const args = [cli, "--tasks-dir", tasksDir, "--set", "v5-holdout"];
+  const frozen = spawnSync(process.execPath, args, { encoding: "utf8" });
+  assert.equal(frozen.status, 0, frozen.stderr);
+  const manifest = JSON.parse(readFileSync(join(tasksDir, "manifest.json"), "utf8"));
+  assert.match(manifest.taskSets["v5-holdout"], /^[0-9a-f]{64}$/);
+  assert.match(manifest.files[`${hiddenTask.fixture}/hidden-test/run.mjs`], /^[0-9a-f]{64}$/);
+  const verified = spawnSync(process.execPath, [...args, "--verify"], { encoding: "utf8" });
+  assert.equal(verified.status, 0, verified.stderr);
+});
+
+test("freeze fails when an unlisted wrong overlay passes the hidden oracle", async (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  writeTempFile(join(fixture, "patches", "wrong-2", "value.mjs"), "export default 2;");
+  await assert.rejects(() => validateTaskBehaviors({ tasks: [hiddenTask] }, { tasksDir }), /wrong-2.*hidden oracle/);
+});
+
+test("freeze rejects hidden markers and acceptLine in history", async (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  for (const marker of [hiddenMarker, hiddenTask.acceptLine]) {
+    writeTempFile(join(fixture, "history-repo", "note.txt"), `Replay output: ${marker}\n`);
+    await assert.rejects(
+      () => validateTaskBehaviors({ tasks: [hiddenTask] }, { tasksDir }),
+      /history-repo\/note.txt.*leaks.*hidden oracle/i,
+    );
+  }
+});
 
 function createTempCaseFixture(tasksDir, fixtureName, { initialLine, wrong1Line, wrong2Line }) {
   const fixtureDir = join(tasksDir, fixtureName);

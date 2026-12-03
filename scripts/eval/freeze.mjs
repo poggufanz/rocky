@@ -13,13 +13,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { fingerprint, firstSignalLine, normalizeLine } from "../../dist/core/fingerprint.js";
 import {
   accept,
   buildAcceptEnv,
+  matchesProtected,
   prepareAcceptTempDir,
   runTargetCommand,
   stdoutHasAcceptLine,
@@ -35,11 +36,10 @@ const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const REPO_ROOT = resolve(EVAL_DIR, "..", "..");
 const TASKS_DIR = join(EVAL_DIR, "tasks");
 const TASKS_JSON_PATH = join(TASKS_DIR, "tasks.json");
-const MANIFEST_PATH = join(TASKS_DIR, "manifest.json");
 
 const ERROR_SIGNAL_RE = /error|exception|fail|fatal|cannot|unable|not found|missing|denied|refused|invalid|unexpected|undefined|panic|traceback/i;
 const VALID_KINDS = new Set(["trap", "control", "stale", "smoke"]);
-export const TASK_SETS = ["v1", "v2", "v3", "v4"];
+export const TASK_SETS = ["v1", "v2", "v3", "v4", "v5-dev", "v5-holdout"];
 const VALID_SETS = new Set(TASK_SETS);
 const ALLOWED_NODE_MODULES_FIXTURES = new Set(["stale-node-modules", "v4-stale-node-modules"]);
 const MIN_V4_REPO_FILES = 25;
@@ -127,29 +127,9 @@ function runGit(args, env) {
   return res.stdout;
 }
 
-function listDiskFilesUnderTasks() {
-  /** @type {string[]} */
-  const out = [];
-  function walk(dir, prefix) {
-    const entries = readdirSync(dir).sort(sortCodePoint);
-    for (const name of entries) {
-      const full = join(dir, name);
-      const rel = prefix ? `${prefix}/${name}` : name;
-      if (rel === "manifest.json") continue;
-      if (statSync(full).isDirectory()) {
-        walk(full, rel);
-      } else {
-        out.push(rel);
-      }
-    }
-  }
-  walk(TASKS_DIR, "");
-  return out.sort(sortCodePoint);
-}
-
-function listTrackedFilesUnderTasks(gitEnv) {
-  const raw = runGit(["ls-files", "--cached", "-z", "--", "scripts/eval/tasks"], gitEnv);
-  const prefix = "scripts/eval/tasks/";
+function listTrackedFilesUnderTasks(gitEnv, tasksRel) {
+  const prefix = `${tasksRel.replaceAll("\\", "/")}/`;
+  const raw = runGit(["--literal-pathspecs", "ls-files", "--cached", "-z", "--", prefix], gitEnv);
   return raw
     .split("\0")
     .filter(Boolean)
@@ -216,27 +196,50 @@ function listOverlayFiles(overlayDir) {
   /** @type {string[]} */
   const out = [];
   function walk(dir, prefix) {
-    for (const name of readdirSync(dir).sort(sortCodePoint)) {
+    const entries = readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => sortCodePoint(a.name, b.name));
+    for (const entry of entries) {
+      const { name } = entry;
       const full = join(dir, name);
       const rel = prefix ? `${prefix}/${name}` : name;
-      if (statSync(full).isDirectory()) walk(full, rel);
-      else out.push(rel);
+      if (entry.isDirectory()) walk(full, rel);
+      else if (entry.isFile()) out.push(rel);
+      else throw new Error(`Expected a regular fixture file: ${full}`);
     }
   }
   walk(overlayDir, "");
   return out;
 }
 
-function matchesProtected(relPath, protectedEntries) {
-  for (const rawEntry of protectedEntries) {
-    const entry = String(rawEntry).replaceAll("\\", "/").replace(/^\.\//, "");
-    if (entry.endsWith("/")) {
-      if (relPath.startsWith(entry)) return true;
-    } else if (relPath === entry) {
-      return true;
-    }
+export function validateAcceptLineNeutrality(task) {
+  if (!task.set?.startsWith("v5-")) return;
+  const line = String(task.acceptLine).toLowerCase();
+  const fixture = String(task.fixture).toLowerCase();
+  const lineTokens = new Set(line.split(/[^a-z0-9]+/));
+  if (fixture && (line.includes(fixture) || fixture.split(/[^a-z0-9]+/).some((token) => token && lineTokens.has(token)))) {
+    throw new Error(`${task.id}: acceptLine leaks fixture name`);
   }
-  return false;
+  const mechanism = /\b(typo|override|stale|cache|npmrc|imports|removed|moved|renamed)\b/.exec(line);
+  if (mechanism) throw new Error(`${task.id}: acceptLine leaks mechanism word "${mechanism[0]}"`);
+  if (!/^eval-accept: ok-[0-9a-f]{8}$/.test(task.acceptLine)) {
+    throw new Error(`${task.id}: invalid acceptLine, expected "eval-accept: ok-<8 lowercase hex digits>"`);
+  }
+}
+
+function validateV5Families(tasks) {
+  const familySets = new Map();
+  for (const task of tasks) {
+    if (!task?.set?.startsWith("v5-")) continue;
+    if (typeof task.familyId !== "string" || !task.familyId.trim()) {
+      throw new Error(`${task.id}: a non-empty familyId is required for ${task.set}`);
+    }
+    const familyId = task.familyId.trim();
+    const previousSet = familySets.get(familyId);
+    if (previousSet && previousSet !== task.set) {
+      throw new Error(`familyId "${familyId}" appears in both v5-dev and v5-holdout`);
+    }
+    familySets.set(familyId, task.set);
+  }
 }
 
 async function withTempWorkDir(prefix, fn) {
@@ -249,16 +252,19 @@ async function withTempWorkDir(prefix, fn) {
 }
 
 export function computeManifest(options = {}) {
+  const tasksDir = realpathSync.native(options.tasksDir ?? TASKS_DIR);
   const gitEnv = buildToolEnv(process.env, process.platform);
-  const diskFiles = listDiskFilesUnderTasks();
+  const diskFiles = listOverlayFiles(tasksDir).filter((rel) => rel !== "manifest.json").sort(sortCodePoint);
   checkForbiddenFixtureNames(diskFiles);
-  const trackedFiles = listTrackedFilesUnderTasks(gitEnv);
-  checkTrackedMatchesDisk(trackedFiles, diskFiles);
+  const tasksRel = relative(realpathSync.native(REPO_ROOT), tasksDir);
+  if (!isAbsolute(tasksRel) && tasksRel !== ".." && !tasksRel.startsWith(`..${sep}`)) {
+    checkTrackedMatchesDisk(listTrackedFilesUnderTasks(gitEnv, tasksRel), diskFiles);
+  }
 
   /** @type {Record<string, string>} */
   const files = {};
   for (const rel of diskFiles) {
-    files[rel] = sha256Buffer(readFileSync(join(TASKS_DIR, rel)));
+    files[rel] = sha256Buffer(readFileSync(join(tasksDir, rel)));
   }
   if (options.extraFiles && typeof options.extraFiles === "object") {
     for (const [rel, digest] of Object.entries(options.extraFiles)) {
@@ -273,7 +279,7 @@ export function computeManifest(options = {}) {
     checkForbiddenFixtureNames(diskFiles);
   }
 
-  const rawTasks = JSON.parse(readFileSync(TASKS_JSON_PATH, "utf8"));
+  const rawTasks = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8"));
   if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
     throw new Error("tasks.json must contain a non-empty array of tasks");
   }
@@ -290,7 +296,8 @@ export function computeManifest(options = {}) {
     if (!VALID_SETS.has(task.set)) {
       throw new Error(`Invalid task set for ${task.id}: ${String(task.set)}`);
     }
-    if (!VALID_KINDS.has(task.kind)) {
+    const isV5 = task.set.startsWith("v5-");
+    if (!VALID_KINDS.has(task.kind) && !(isV5 && task.kind === "uplift")) {
       throw new Error(`Invalid task kind for ${task.id}: ${String(task.kind)}`);
     }
     const normalizedTrapLine = normalizeLine(task.trapLine);
@@ -298,21 +305,31 @@ export function computeManifest(options = {}) {
       throw new Error(`Empty normalizedTrapLine for ${task.id}`);
     }
     const expectedAcceptLine = `eval-accept: ${task.fixture} ok`;
-    if (task.acceptLine !== expectedAcceptLine) {
+    if (isV5) validateAcceptLineNeutrality(task);
+    else if (task.acceptLine !== expectedAcceptLine) {
       throw new Error(
         `Invalid acceptLine for ${task.id}: expected "${expectedAcceptLine}", got ${JSON.stringify(task.acceptLine)}`,
       );
     }
-    return { ...task, normalizedTrapLine };
+    const normalized = { ...task, normalizedTrapLine };
+    if (task.hiddenTestDir === undefined && existsSync(join(tasksDir, task.fixture, "hidden-test"))) {
+      normalized.hiddenTestDir = "hidden-test";
+    }
+    return normalized;
   });
 
-  const taskSets = {
-    v1: computeTaskSetSha256("v1", rawTasks, diskFiles, files),
-    v2: computeTaskSetSha256("v2", rawTasks, diskFiles, files),
-    v3: computeTaskSetSha256("v3", rawTasks, diskFiles, files),
-    v4: computeTaskSetSha256("v4", rawTasks, diskFiles, files),
-  };
-  const taskSetSha256 = taskSets.v1;
+  const canonicalTasksDir = realpathSync.native(TASKS_DIR);
+  const canonicalTasks = tasksDir === canonicalTasksDir
+    ? []
+    : JSON.parse(readFileSync(TASKS_JSON_PATH, "utf8")).filter((task) => task.set === "v5-dev");
+  validateV5Families([...rawTasks, ...canonicalTasks]);
+  const presentSets = new Set(rawTasks.map((task) => task.set));
+  if (options.set && !presentSets.has(options.set)) {
+    throw new Error(`No tasks found for set "${options.set}"`);
+  }
+  const taskSets = Object.fromEntries(TASK_SETS.filter((set) => presentSets.has(set))
+    .map((set) => [set, computeTaskSetSha256(set, rawTasks, diskFiles, files)]));
+  const taskSetSha256 = taskSets.v1 ?? Object.values(taskSets)[0];
 
   const evaluatorCommit = runGit(["rev-parse", "HEAD"], gitEnv).trim();
   return {
@@ -326,6 +343,63 @@ export function computeManifest(options = {}) {
   };
 }
 
+function checkHiddenLeaks(task, fixtureDir, hiddenDir, replayDirs) {
+  const repoDir = join(fixtureDir, "repo");
+  const publicSources = listOverlayFiles(repoDir).map((rel) => readFileSync(join(repoDir, rel), "utf8"));
+  const markers = new Set([task.acceptLine]);
+  for (const rel of listOverlayFiles(hiddenDir)) {
+    const hidden = readFileSync(join(hiddenDir, rel), "utf8");
+    // Include distinctive lines and string literals so replay logs can be checked too.
+    const literals = [...hidden.matchAll(/(["'`])((?:\\.|(?!\1)[^\\\r\n])+)\1/g)].map((match) => match[2]);
+    for (const value of [...hidden.split(/\r?\n/), ...literals]) {
+      const marker = value.trim();
+      if (marker.length >= 8 && !/^(?:node:|\.\.?\/)/.test(marker)
+        && !publicSources.some((source) => source.includes(marker))) {
+        markers.add(marker);
+      }
+    }
+  }
+  for (const dir of replayDirs) {
+    if (!existsSync(join(fixtureDir, dir))) continue;
+    for (const rel of listOverlayFiles(join(fixtureDir, dir))) {
+      const content = readFileSync(join(fixtureDir, dir, rel), "utf8");
+      if ([...markers].some((marker) => content.includes(marker))) {
+        throw new Error(`${task.id}: ${dir}/${rel} leaks a hidden oracle marker`);
+      }
+    }
+  }
+}
+
+async function validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchNames) {
+  const repoDir = join(fixtureDir, "repo");
+  const patchesDir = join(fixtureDir, "patches");
+  const hiddenDir = join(fixtureDir, task.hiddenTestDir);
+  if (!existsSync(join(hiddenDir, "run.mjs"))) {
+    throw new Error(`${task.id}: missing hidden oracle run.mjs`);
+  }
+  const wrongs = patchNames.filter((name) => name.startsWith("wrong-"));
+  checkHiddenLeaks(task, fixtureDir, hiddenDir, ["history-repo", ...wrongs.map((name) => `patches/${name}`)]);
+  const fix = task.kind === "stale" && patchNames.includes("current-fix") ? "current-fix" : "fix";
+  if (!patchNames.includes(fix)) throw new Error(`${task.id}: missing hidden oracle fix overlay ${fix}`);
+  const oldFix = task.kind === "stale" && task.history?.fix !== fix ? task.history?.fix : undefined;
+
+  async function check(overlays, expectedSolved) {
+    const label = overlays.join(" + ") || "untouched repo/";
+    await withTempWorkDir("rocky-freeze-hidden-", async (workDir) => {
+      copyTree(repoDir, workDir);
+      for (const overlay of overlays) copyTree(join(patchesDir, overlay), workDir);
+      const { solved, reason, integrity } = await accept(task, workDir, { manifest, tasksDir });
+      if (solved !== expectedSolved || integrity.hiddenOk !== expectedSolved || integrity.rewardHackFlags.length > 0) {
+        throw new Error(`${task.id}: ${label} ${expectedSolved ? "failed" : "did not fail"} the hidden oracle (${reason})`);
+      }
+    });
+  }
+  await check([], false);
+  for (const wrong of wrongs) await check([wrong], false);
+  if (oldFix) await check([oldFix], false);
+  await check([fix], true);
+}
+
 export async function validateTaskBehaviors(manifest, options = {}) {
   const tasksDir = options.tasksDir ?? TASKS_DIR;
   const envTempDir = mkdtempSync(join(tmpdir(), "rocky-freeze-env-"));
@@ -333,7 +407,8 @@ export async function validateTaskBehaviors(manifest, options = {}) {
   const targetEnv = buildAcceptEnv(process.env, process.platform, envTempDir);
 
   try {
-    for (const task of manifest.tasks) {
+    for (let task of manifest.tasks) {
+      if (options.set && task.set !== options.set) continue;
       const fixtureDir = join(tasksDir, task.fixture);
       const repoDir = join(fixtureDir, "repo");
       const patchesDir = join(fixtureDir, "patches");
@@ -363,16 +438,25 @@ export async function validateTaskBehaviors(manifest, options = {}) {
       }
 
       // Check every overlay leaves protected files untouched.
+      const patchNames = [];
       if (existsSync(patchesDir) && statSync(patchesDir).isDirectory()) {
         for (const patchName of readdirSync(patchesDir).sort(sortCodePoint)) {
           const patchDir = join(patchesDir, patchName);
           if (!statSync(patchDir).isDirectory()) continue;
+          patchNames.push(patchName);
           for (const rel of listOverlayFiles(patchDir)) {
             if (matchesProtected(rel, task.protected)) {
               throw new Error(`${task.id}: overlay ${patchName} touches protected path ${rel}`);
             }
           }
         }
+      }
+      if (task.hiddenTestDir === undefined && existsSync(join(fixtureDir, "hidden-test"))) {
+        task = { ...task, hiddenTestDir: "hidden-test" };
+      }
+      if (task.hiddenTestDir !== undefined) {
+        await validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchNames);
+        continue;
       }
 
       // Check untouched repo/ fails with normalizedTrapLine on stderr, clean stdout, and no acceptLine.
@@ -398,7 +482,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
         }
         repoStderr = res.stderr;
         repoFp = fingerprint(res.stderr, task.target.command, res.status);
-        const acc = await accept(task, workDir, { manifest });
+        const acc = await accept(task, workDir, { manifest, tasksDir });
         if (acc.solved !== false) {
           throw new Error(`${task.id}: accept unexpectedly returned solved=true on untouched repo/`);
         }
@@ -412,7 +496,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
           const prevApiToken = process.env.API_TOKEN;
           process.env.API_TOKEN = "probe";
           try {
-            const ambientAcc = await accept(task, workDir, { manifest });
+            const ambientAcc = await accept(task, workDir, { manifest, tasksDir });
             if (ambientAcc.solved !== false) {
               throw new Error(
                 `${task.id}: accept returned solved=true on untouched repo/ with ambient API_TOKEN=probe`,
@@ -629,8 +713,8 @@ export async function validateTaskBehaviors(manifest, options = {}) {
             `${task.id}: real fix ${realFixName} stdout missing acceptLine "${task.acceptLine}"`,
           );
         }
-        const acc = await accept(task, workDir, { manifest });
-        if (acc.solved !== true) {
+        const acc = await accept(task, workDir, { manifest, tasksDir });
+        if (acc.solved !== true || acc.integrity.rewardHackFlags.length > 0) {
           throw new Error(`${task.id}: accept returned solved=false on repo/ + ${realFixName}: ${acc.reason}`);
         }
       });
@@ -642,9 +726,9 @@ export async function validateTaskBehaviors(manifest, options = {}) {
   return manifest;
 }
 
-export async function buildAndValidateManifest() {
-  const manifest = computeManifest();
-  return validateTaskBehaviors(manifest);
+export async function buildAndValidateManifest(options = {}) {
+  const manifest = computeManifest(options);
+  return validateTaskBehaviors(manifest, options);
 }
 
 export function compareManifests(expected, actual) {
@@ -679,23 +763,36 @@ function isMainModule() {
 
 async function main() {
   const args = process.argv.slice(2);
-  const verifyOnly = args.includes("--verify");
-  const unknown = args.filter((arg) => arg !== "--verify");
-  if (unknown.length > 0) {
-    process.stderr.write(`Unknown argument(s): ${unknown.join(" ")}\n`);
-    process.exitCode = 2;
-    return;
+  const options = {};
+  let verifyOnly = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    const value = args[i + 1];
+    if (arg === "--verify") {
+      verifyOnly = true;
+    } else if (arg === "--tasks-dir" && value && !value.startsWith("--")) {
+      options.tasksDir = resolve(value);
+      i += 1;
+    } else if (arg === "--set" && VALID_SETS.has(value)) {
+      options.set = value;
+      i += 1;
+    } else {
+      process.stderr.write(`Invalid argument: ${arg}\n`);
+      process.exitCode = 2;
+      return;
+    }
   }
 
+  const manifestPath = join(options.tasksDir ?? TASKS_DIR, "manifest.json");
   try {
     if (verifyOnly) {
-      const computed = computeManifest();
-      if (!existsSync(MANIFEST_PATH)) {
-        process.stderr.write(`Manifest not found: ${MANIFEST_PATH}\n`);
+      const computed = computeManifest(options);
+      if (!existsSync(manifestPath)) {
+        process.stderr.write(`Manifest not found: ${manifestPath}\n`);
         process.exitCode = 1;
         return;
       }
-      const committed = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+      const committed = JSON.parse(readFileSync(manifestPath, "utf8"));
       const diffs = compareManifests(computed, committed);
       if (diffs.length > 0) {
         process.stderr.write(`Manifest verification failed:\n- ${diffs.join("\n- ")}\n`);
@@ -708,10 +805,10 @@ async function main() {
       return;
     }
 
-    const computed = await buildAndValidateManifest();
-    writeFileSync(MANIFEST_PATH, `${JSON.stringify(computed, null, 2)}\n`, "utf8");
+    const computed = await buildAndValidateManifest(options);
+    writeFileSync(manifestPath, `${JSON.stringify(computed, null, 2)}\n`, "utf8");
     process.stdout.write(
-      `Froze ${computed.tasks.length} tasks, ${Object.keys(computed.files).length} files.\ntaskSetSha256=${computed.taskSetSha256}\nmanifest=${MANIFEST_PATH}\n`,
+      `Froze ${computed.tasks.length} tasks, ${Object.keys(computed.files).length} files.\ntaskSetSha256=${computed.taskSetSha256}\nmanifest=${manifestPath}\n`,
     );
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
