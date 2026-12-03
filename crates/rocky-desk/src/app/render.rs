@@ -12,7 +12,7 @@ use crate::card_detail_model::DetailState;
 use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
-use crate::flow_model::{remember_flow_project, workspace_projects};
+use crate::flow_model::workspace_projects;
 use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
@@ -34,7 +34,8 @@ use crate::ui::rail::{RAIL_W, connections_badge, rail};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{
-    COMPACT_BELOW, SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar, sidebar_docked,
+    SIDEBAR_WIDTH, Sidebar, SidebarNavigation, SidebarPlacement, WorkspaceAction, control, sidebar,
+    sidebar_placement, timeline_project_for_scope,
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
@@ -267,7 +268,7 @@ impl Render for DeskView {
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
-        let (body, activity) = match view {
+        let (body, activity, sidebar_nav) = match view {
             View::Consent => (
                 consent_screen(
                     theme,
@@ -284,6 +285,7 @@ impl Render for DeskView {
                 )
                 .into_any_element(),
                 None,
+                None,
             ),
             View::Removed => (
                 removed_screen(
@@ -298,6 +300,7 @@ impl Render for DeskView {
                     cx,
                 )
                 .into_any_element(),
+                None,
                 None,
             ),
             _ => self.workspace(width, placement, now, window, cx),
@@ -330,7 +333,7 @@ impl Render for DeskView {
             }))
             .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                this.on_root_key(ev, activity.as_ref(), window, cx);
+                this.on_root_key(ev, activity.as_ref(), sidebar_nav.as_ref(), window, cx);
             }))
             .child(title_bar(
                 theme,
@@ -395,6 +398,7 @@ impl DeskView {
         &mut self,
         ev: &KeyDownEvent,
         activity: Option<&ActivityNavigation>,
+        sidebar: Option<&SidebarNavigation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -403,10 +407,15 @@ impl DeskView {
         if key == "tab" {
             if self.is_modal_open(window) {
                 self.step_modal_focus(m.shift, window, cx);
-            } else if m.shift {
-                window.focus_prev();
             } else {
-                window.focus_next();
+                if m.shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                if let Some(sidebar) = sidebar {
+                    sidebar.reveal_focused(&self.sidebar_scroll, window);
+                }
             }
             cx.stop_propagation();
             cx.notify();
@@ -472,13 +481,18 @@ impl DeskView {
         now: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, Option<ActivityNavigation>) {
+    ) -> (
+        AnyElement,
+        Option<ActivityNavigation>,
+        Option<SidebarNavigation>,
+    ) {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
         let settings = tab == Tab::Settings;
-        let compact = width < COMPACT_BELOW;
-        let docked = sidebar_docked(tab, width, self.sidebar_open);
+        let sidebar_layout = sidebar_placement(tab, width, self.sidebar_open);
+        let docked = sidebar_layout == Some(SidebarPlacement::Docked);
+        let stacked = sidebar_layout == Some(SidebarPlacement::Stacked);
         let side_inspector = placement == Some(InspectorPlacement::Side);
         let content_width = workspace_content_width(width, !docked, side_inspector);
         let projects = workspace_projects(
@@ -548,14 +562,8 @@ impl DeskView {
             let (banners, _) = self.repo_banners(&[], cx);
             page = page.children(banners);
             if tab == Tab::Flow {
-                let chart_project = if scope.is_some() {
-                    project
-                } else {
-                    remember_flow_project(&mut self.flow_project, &projects);
-                    projects
-                        .iter()
-                        .find(|p| Some(&p.id) == self.flow_project.as_ref())
-                };
+                let chart_project =
+                    timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project);
                 timeline_project = chart_project;
                 page.child(self.flow_content(chart_project, content_width, now, cx))
             } else {
@@ -638,11 +646,12 @@ impl DeskView {
             .p(px(SHELL_BORDER))
             .overflow_hidden()
             .bg(rgb(theme.bg_canvas));
-        if compact {
+        if stacked {
             inner_shell = inner_shell.flex_col();
         }
-        if docked || (compact && !settings) {
-            let side = sidebar(
+        let mut sidebar_nav = None;
+        if let Some(layout) = sidebar_layout {
+            let (side, nav) = sidebar(
                 Sidebar {
                     mode: self.theme_mode,
                     lang,
@@ -653,14 +662,17 @@ impl DeskView {
                     timeline_project,
                     project: scope.as_ref(),
                     session: self.workspace_state.session.as_deref(),
-                    compact,
+                    scroll: &self.sidebar_scroll,
+                    compact: layout == SidebarPlacement::Stacked,
                     show_projects: self.compact_projects_open,
                     earlier_open: self.earlier_open,
                     now_ms: now,
                 },
+                window,
                 cx,
                 Self::on_workspace_action,
             );
+            sidebar_nav = Some(nav);
             inner_shell = inner_shell.child(side);
         }
         inner_shell = inner_shell.child(canvas);
@@ -707,7 +719,7 @@ impl DeskView {
                     .pb(px(SHELL_INSET))
                     .child(inner_shell),
             );
-        (shell.into_any_element(), activity)
+        (shell.into_any_element(), activity, sidebar_nav)
     }
 
     fn conn_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {

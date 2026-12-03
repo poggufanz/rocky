@@ -1,14 +1,21 @@
 //! Workspace sidebar: repositories, agents, timeline sessions, and daemon footer.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
+use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, px, rgb, svg};
+use gpui::{
+    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, SharedString, Stateful,
+    Window, div, point, px, rgb, svg,
+};
 
 use crate::atlas_model::ProjectId;
 use crate::cards_model::{ActivityGroups, StatusFilter, TooltipLine};
+use crate::cards_nav::reveal_row_offset;
 use crate::clock::relative_time;
-use crate::flow_model::{SessionTab, WorkspaceProject, session_tabs};
+use crate::flow_model::{SessionTab, WorkspaceProject, remember_flow_project, session_tabs};
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme, session_badge_tooltip};
@@ -22,8 +29,9 @@ use crate::view::Conn;
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const COMPACT_BELOW: f32 = 640.0;
 pub const SIDEBAR_AGENTS_MAX: usize = 8;
+const ROW_TEXT_SIZE: f32 = 13.5;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WorkspaceAction {
     Navigate(Tab),
     Filter(StatusFilter),
@@ -39,6 +47,148 @@ pub enum WorkspaceAction {
 }
 
 pub type OnWorkspaceAction<T> = fn(&mut T, WorkspaceAction, &mut Window, &mut Context<T>);
+
+/// How the sidebar sits inside the inner shell for the current tab, width, and toggle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarPlacement {
+    /// Side column beside the canvas (`width >= COMPACT_BELOW`).
+    Docked,
+    /// Stacked block above the canvas (`width < COMPACT_BELOW`).
+    Stacked,
+}
+
+/// Computes sidebar visibility and placement from the active tab, window width, and open toggle.
+pub fn sidebar_placement(tab: Tab, width: f32, open: bool) -> Option<SidebarPlacement> {
+    if tab == Tab::Settings || !open {
+        return None;
+    }
+    Some(if width >= COMPACT_BELOW {
+        SidebarPlacement::Docked
+    } else {
+        SidebarPlacement::Stacked
+    })
+}
+
+/// True when the sidebar renders as a docked side column beside the canvas.
+pub fn sidebar_docked(tab: Tab, width: f32, open: bool) -> bool {
+    sidebar_placement(tab, width, open) == Some(SidebarPlacement::Docked)
+}
+
+/// Resolves the project shown on Timeline: explicit scope wins, otherwise the remembered project.
+pub(crate) fn timeline_project_for_scope<'a>(
+    projects: &'a [WorkspaceProject],
+    scope: Option<&ProjectId>,
+    remembered: &mut Option<ProjectId>,
+) -> Option<&'a WorkspaceProject> {
+    if let Some(id) = scope {
+        projects.iter().find(|project| &project.id == id)
+    } else {
+        remember_flow_project(remembered, projects);
+        projects
+            .iter()
+            .find(|project| Some(&project.id) == remembered.as_ref())
+    }
+}
+
+struct TimelineRepoRow<'a> {
+    project: &'a WorkspaceProject,
+    selected: bool,
+    action: WorkspaceAction,
+}
+
+fn timeline_repo_rows<'a>(
+    projects: &'a [WorkspaceProject],
+    active: Option<&WorkspaceProject>,
+) -> Vec<TimelineRepoRow<'a>> {
+    projects
+        .iter()
+        .map(|project| TimelineRepoRow {
+            project,
+            selected: active.is_some_and(|current| current.id == project.id),
+            action: WorkspaceAction::Project(Some(project.id.clone())),
+        })
+        .collect()
+}
+
+/// Computes the target vertical scroll offset to reveal the focused sidebar row, if any.
+pub(crate) fn reveal_focused_offset(
+    focused_index: Option<usize>,
+    rows: &[Option<Range<f32>>],
+    viewport: Range<f32>,
+    offset_y: f32,
+    max_offset: f32,
+) -> Option<f32> {
+    let row = rows.get(focused_index?)?.clone()?;
+    Some(reveal_row_offset(row, viewport, offset_y, max_offset))
+}
+
+/// Tracks sidebar focus handles and unscrolled row bounds so Tab/Shift+Tab reveals off-screen rows.
+#[derive(Default)]
+pub(crate) struct SidebarNavigation {
+    focus: Vec<FocusHandle>,
+    bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+}
+
+impl SidebarNavigation {
+    fn register<T: 'static>(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) -> (usize, FocusHandle) {
+        let key = SharedString::from(format!("sidebar-focus:{id}"));
+        let focus = window.use_keyed_state(key, cx, |_, cx| {
+            cx.focus_handle().tab_index(0).tab_stop(true)
+        });
+        let index = self.focus.len();
+        let handle = focus.read(cx).clone();
+        self.focus.push(handle.clone());
+        self.bounds.borrow_mut().push(None);
+        (index, handle)
+    }
+
+    fn capture_row(&self, index: usize, child: impl IntoElement) -> Div {
+        let bounds = Rc::clone(&self.bounds);
+        div()
+            .w_full()
+            .min_w_0()
+            .on_children_prepainted(move |children, window, _| {
+                if let Some(mut row) = children.into_iter().next() {
+                    row.origin -= window.element_offset();
+                    if let Some(slot) = bounds.borrow_mut().get_mut(index) {
+                        *slot = Some(row);
+                    }
+                }
+            })
+            .child(child)
+    }
+
+    /// Scrolls the sidebar minimally so whichever sidebar row currently has focus stays visible.
+    pub(crate) fn reveal_focused(&self, scroll: &ScrollHandle, window: &Window) -> bool {
+        let focused = self
+            .focus
+            .iter()
+            .position(|handle| handle.is_focused(window));
+        let bounds = self.bounds.borrow();
+        let rows: Vec<Option<Range<f32>>> = bounds
+            .iter()
+            .map(|slot| slot.map(|row| f32::from(row.top())..f32::from(row.bottom())))
+            .collect();
+        let viewport = scroll.bounds();
+        let offset = scroll.offset();
+        let Some(y) = reveal_focused_offset(
+            focused,
+            &rows,
+            f32::from(viewport.top())..f32::from(viewport.bottom()),
+            f32::from(offset.y),
+            f32::from(scroll.max_offset().height),
+        ) else {
+            return false;
+        };
+        scroll.set_offset(point(offset.x, px(y)));
+        true
+    }
+}
 
 /// Agents shown in the sidebar Agents section, capped to keep the footer on screen.
 pub struct SidebarAgents<'a> {
@@ -111,11 +261,6 @@ pub fn daemon_summary(conn: &Conn, active: usize, lang: UiLang) -> DaemonSummary
     }
 }
 
-/// True when the sidebar renders as a docked side column beside the canvas.
-pub fn sidebar_docked(tab: Tab, width: f32, open: bool) -> bool {
-    tab != Tab::Settings && width >= COMPACT_BELOW && open
-}
-
 fn live_count(groups: &ActivityGroups) -> usize {
     groups
         .counts()
@@ -141,6 +286,7 @@ pub(crate) struct Sidebar<'a> {
     pub timeline_project: Option<&'a WorkspaceProject>,
     pub project: Option<&'a ProjectId>,
     pub session: Option<&'a str>,
+    pub scroll: &'a ScrollHandle,
     pub compact: bool,
     pub show_projects: bool,
     pub earlier_open: bool,
@@ -149,14 +295,16 @@ pub(crate) struct Sidebar<'a> {
 
 pub(crate) fn sidebar<T: 'static>(
     data: Sidebar<'_>,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
-) -> Div {
+) -> (Div, SidebarNavigation) {
     let theme = data.mode.palette();
+    let mut nav = SidebarNavigation::default();
     let content = if data.active == Tab::Flow {
-        timeline_sections(&data, theme, cx, on)
+        timeline_sections(&data, theme, &mut nav, window, cx, on)
     } else {
-        activity_sections(&data, theme, cx, on)
+        activity_sections(&data, theme, &mut nav, window, cx, on)
     };
 
     let mut panel = div()
@@ -171,37 +319,42 @@ pub(crate) fn sidebar<T: 'static>(
     } else {
         panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
     };
-    panel
+    let el = panel
         .child(
             div()
                 .id("workspace-sidebar-scroll")
+                .track_scroll(data.scroll)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .p(px(12.0))
                 .child(content),
         )
-        .child(daemon_footer(theme, &data))
+        .child(daemon_footer(theme, &data));
+    (el, nav)
 }
 
 fn activity_sections<T: 'static>(
     data: &Sidebar<'_>,
     theme: &'static ThemePalette,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
     let repos_label = workspace_text(data.lang, "Repositories", "Repositori");
     let mut repos = div().flex().flex_col().gap(px(2.0));
     if data.compact {
-        repos = repos.child(
-            sidebar_row(theme, "workspace-projects", data.show_projects)
-                .justify_between()
-                .child(repos_label)
-                .child(if data.show_projects { "▾" } else { "▸" })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::ToggleProjects, window, cx);
-                })),
-        );
+        let (index, focus) = nav.register("workspace-projects", window, cx);
+        let toggle = sidebar_row(theme, "workspace-projects", data.show_projects)
+            .track_focus(&focus)
+            .justify_between()
+            .child(repos_label)
+            .child(if data.show_projects { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleProjects, window, cx);
+            }));
+        repos = repos.child(nav.capture_row(index, toggle));
     } else {
         repos = repos.child(heading(theme, repos_label));
     }
@@ -209,19 +362,33 @@ fn activity_sections<T: 'static>(
     let mut body = div().flex().flex_col().gap(px(12.0));
     if !data.compact || data.show_projects {
         let all_selected = data.active != Tab::Settings && data.project.is_none();
-        repos = repos.child(
-            sidebar_row(theme, "workspace-all-projects", all_selected)
-                .child(row_text(
-                    theme,
-                    workspace_text(data.lang, "All repositories", "Semua repositori"),
-                    all_selected,
-                ))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::Project(None), window, cx);
-                })),
-        );
+        let (index, focus) = nav.register("workspace-all-projects", window, cx);
+        let all_row = sidebar_row(theme, "workspace-all-projects", all_selected)
+            .track_focus(&focus)
+            .child(row_text(
+                theme,
+                workspace_text(data.lang, "All repositories", "Semua repositori"),
+                all_selected,
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::Project(None), window, cx);
+            }));
+        repos = repos.child(nav.capture_row(index, all_row));
         for project in data.projects {
-            repos = repos.child(repo_row(data, theme, project, cx, on));
+            let selected = data.active != Tab::Settings
+                && data.project == Some(&project.id)
+                && data.session.is_none();
+            repos = repos.child(repo_row(
+                data,
+                theme,
+                project,
+                selected,
+                WorkspaceAction::Project(Some(project.id.clone())),
+                nav,
+                window,
+                cx,
+                on,
+            ));
         }
         body = body.child(repos);
 
@@ -233,7 +400,9 @@ fn activity_sections<T: 'static>(
                 .gap(px(2.0))
                 .child(heading(theme, workspace_text(data.lang, "Agents", "Agen")));
             for (project, session) in agents.shown {
-                agent_list = agent_list.child(agent_row(data, theme, project, session, cx, on));
+                agent_list = agent_list.child(agent_row(
+                    data, theme, project, session, nav, window, cx, on,
+                ));
             }
             if agents.more > 0 {
                 agent_list = agent_list.child(
@@ -256,30 +425,58 @@ fn activity_sections<T: 'static>(
 fn timeline_sections<T: 'static>(
     data: &Sidebar<'_>,
     theme: &'static ThemePalette,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
     let sessions_label = workspace_text(data.lang, "Sessions", "Sesi");
-    let mut body = div().flex().flex_col().gap(px(8.0));
+    let mut body = div().flex().flex_col().gap(px(12.0));
     if data.compact {
-        body = body.child(
-            sidebar_row(theme, "workspace-projects", data.show_projects)
-                .justify_between()
-                .child(sessions_label)
-                .child(if data.show_projects { "▾" } else { "▸" })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::ToggleProjects, window, cx);
-                })),
-        );
+        let (index, focus) = nav.register("workspace-projects", window, cx);
+        let toggle = sidebar_row(theme, "workspace-projects", data.show_projects)
+            .track_focus(&focus)
+            .justify_between()
+            .child(sessions_label)
+            .child(if data.show_projects { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleProjects, window, cx);
+            }));
+        body = body.child(nav.capture_row(index, toggle));
         if !data.show_projects {
             return body;
         }
-    } else {
-        body = body.child(heading(theme, sessions_label));
     }
 
+    let repo_rows = timeline_repo_rows(data.projects, data.timeline_project);
+    if !repo_rows.is_empty() {
+        let mut repos = div().flex().flex_col().gap(px(2.0)).child(heading(
+            theme,
+            workspace_text(data.lang, "Repositories", "Repositori"),
+        ));
+        for row in repo_rows {
+            repos = repos.child(repo_row(
+                data,
+                theme,
+                row.project,
+                row.selected,
+                row.action,
+                nav,
+                window,
+                cx,
+                on,
+            ));
+        }
+        body = body.child(repos);
+    }
+
+    let mut sessions = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(heading(theme, sessions_label));
     let Some(project) = data.timeline_project else {
-        return body;
+        return body.child(sessions);
     };
     let active_session = data.session.filter(|_| data.project == Some(&project.id));
     let tabs = session_tabs(&project.sessions, active_session, data.now_ms);
@@ -295,6 +492,8 @@ fn timeline_sections<T: 'static>(
             &project.id,
             session,
             selected,
+            nav,
+            window,
             cx,
             on,
         ));
@@ -310,31 +509,38 @@ fn timeline_sections<T: 'static>(
             &project.id,
             session,
             selected,
+            nav,
+            window,
             cx,
             on,
         ));
     }
     if has_recent {
-        body = body.child(recent);
+        sessions = sessions.child(recent);
     }
 
     if !tabs.earlier.is_empty() {
-        let mut earlier = div().flex().flex_col().gap(px(2.0)).child(
-            sidebar_row(theme, "flow-earlier-toggle", data.earlier_open)
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(workspace_text(data.lang, "Earlier", "Sebelumnya"))
-                        .child(count_badge(theme, theme.text_secondary, tabs.earlier.len())),
-                )
-                .child(if data.earlier_open { "▾" } else { "▸" })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::ToggleEarlier, window, cx);
-                })),
-        );
+        let (index, focus) = nav.register("flow-earlier-toggle", window, cx);
+        let toggle = sidebar_row(theme, "flow-earlier-toggle", data.earlier_open)
+            .track_focus(&focus)
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(workspace_text(data.lang, "Earlier", "Sebelumnya"))
+                    .child(count_badge(theme, theme.text_secondary, tabs.earlier.len())),
+            )
+            .child(if data.earlier_open { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleEarlier, window, cx);
+            }));
+        let mut earlier = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(nav.capture_row(index, toggle));
         if data.earlier_open {
             earlier = earlier.child(
                 div().px(px(8.0)).py(px(2.0)).child(kit::note_line(
@@ -354,36 +560,44 @@ fn timeline_sections<T: 'static>(
                     &project.id,
                     session,
                     selected,
+                    nav,
+                    window,
                     cx,
                     on,
                 ));
             }
         }
-        body = body.child(earlier);
+        sessions = sessions.child(earlier);
     }
-    body
+    body.child(sessions)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repo_row<T: 'static>(
     data: &Sidebar<'_>,
     theme: &'static ThemePalette,
     project: &WorkspaceProject,
+    selected: bool,
+    action: WorkspaceAction,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
-) -> impl IntoElement {
+) -> Div {
     let name = project
         .name
         .clone()
         .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
-    let selected =
-        data.active != Tab::Settings && data.project == Some(&project.id) && data.session.is_none();
     let id = project.id.clone();
-    let tooltip_key = SharedString::from(format!("project:{}:tooltip", id.0));
+    let row_id = format!("project:{}", id.0);
+    let (index, focus) = nav.register(&row_id, window, cx);
+    let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
     let tooltip_lines = vec![TooltipLine::text(format!(
         "{name} \u{00b7} {}",
         tr(data.lang, &Msg::Status(project.status))
     ))];
-    let row = sidebar_row(theme, format!("project:{}", id.0), selected)
+    let row = sidebar_row(theme, row_id, selected)
+        .track_focus(&focus)
         .child(dot_el(theme.status_colors(project.status).dot))
         .child(row_text(theme, name, selected))
         .child(
@@ -396,47 +610,46 @@ fn repo_row<T: 'static>(
                 .child(relative_time(data.lang, data.now_ms, project.last_ms)),
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, WorkspaceAction::Project(Some(id.clone())), window, cx);
+            on(this, action.clone(), window, cx);
         }));
-    live_tooltip(tooltip_key, theme, tooltip_lines, row)
+    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn agent_row<T: 'static>(
     data: &Sidebar<'_>,
     theme: &'static ThemePalette,
     project: &WorkspaceProject,
     session: &SessionTab,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
-) -> impl IntoElement {
+) -> Div {
     let selected = data.active != Tab::Settings
         && data.project == Some(&project.id)
         && data.session == Some(session.id.as_str());
     let project_id = project.id.clone();
     let session_id = session.id.clone();
+    let row_id = format!("project-session:{}:{session_id}", project_id.0);
+    let (index, focus) = nav.register(&row_id, window, cx);
     let kind = HarnessKind::from_id(session.harness.as_deref());
-    let tooltip_key = SharedString::from(format!(
-        "project-session:{}:{session_id}:tooltip",
-        project_id.0
-    ));
+    let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
     let tooltip_lines = session_tab_tooltip(data.lang, session);
-    let row = sidebar_row(
-        theme,
-        format!("project-session:{}:{session_id}", project_id.0),
-        selected,
-    )
-    .child(harness_icon_with_theme(theme, &kind, px(14.0)))
-    .child(row_text(theme, session.title.clone(), selected))
-    .child(dot_el(theme.status_colors(session.status).dot))
-    .on_click(cx.listener(move |this, _, window, cx| {
-        on(
-            this,
-            WorkspaceAction::Session(project_id.clone(), session_id.clone()),
-            window,
-            cx,
-        );
-    }));
-    live_tooltip(tooltip_key, theme, tooltip_lines, row)
+    let row = sidebar_row(theme, row_id, selected)
+        .track_focus(&focus)
+        .child(harness_icon_with_theme(theme, &kind, px(14.0)))
+        .child(row_text(theme, session.title.clone(), selected))
+        .child(dot_el(theme.status_colors(session.status).dot))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(
+                this,
+                WorkspaceAction::Session(project_id.clone(), session_id.clone()),
+                window,
+                cx,
+            );
+        }));
+    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
 }
 
 fn session_tab_button_id(session_id: &str) -> SharedString {
@@ -455,23 +668,28 @@ fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn timeline_session_row<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     project: &ProjectId,
     session: &SessionTab,
     selected: Option<&str>,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
-) -> impl IntoElement {
+) -> Div {
     let project_id = project.clone();
     let session_id = session.id.clone();
     let is_selected = selected == Some(session_id.as_str());
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let button_id = session_tab_button_id(&session_id);
+    let (index, focus) = nav.register(&button_id, window, cx);
     let tooltip_key = session_tab_tooltip_key(&session_id);
     let lines = session_tab_tooltip(lang, session);
     let row = sidebar_row(theme, button_id, is_selected)
+        .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
         .child(row_text(theme, session.title.clone(), is_selected))
         .child(dot_el(theme.status_colors(session.status).dot))
@@ -483,7 +701,7 @@ fn timeline_session_row<T: 'static>(
                 cx,
             );
         }));
-    live_tooltip(tooltip_key, theme, lines, row)
+    nav.capture_row(index, live_tooltip(tooltip_key, theme, lines, row))
 }
 
 fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
@@ -523,16 +741,22 @@ fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
         ))
 }
 
-fn row_text(theme: &ThemePalette, text: impl Into<SharedString>, selected: bool) -> Div {
-    let style = div()
-        .text_size(px(13.0))
+fn row_text_style(theme: &ThemePalette, selected: bool) -> Div {
+    div()
+        .text_size(px(ROW_TEXT_SIZE))
         .text_color(rgb(if selected {
             theme.text_primary
         } else {
             theme.text_secondary
         }))
-        .when(selected, |el| el.font_weight(FontWeight::MEDIUM));
-    div().flex_1().min_w_0().child(kit::one_line(text, style))
+        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+}
+
+fn row_text(theme: &ThemePalette, text: impl Into<SharedString>, selected: bool) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(kit::one_line(text, row_text_style(theme, selected)))
 }
 
 fn heading(theme: &ThemePalette, label: impl IntoElement) -> Div {
@@ -566,7 +790,7 @@ fn sidebar_row(theme: &ThemePalette, id: impl Into<SharedString>, selected: bool
                 .font_weight(FontWeight::MEDIUM)
         })
         .when(!selected, |el| el.text_color(rgb(theme.text_secondary)))
-        .text_size(px(13.0))
+        .text_size(px(ROW_TEXT_SIZE))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .focus(|s| {
@@ -819,6 +1043,136 @@ mod tests {
         assert!(!sidebar_docked(Tab::Agents, 1120.0, false));
         assert!(!sidebar_docked(Tab::Agents, 600.0, true));
         assert!(!sidebar_docked(Tab::Settings, 1120.0, true));
+    }
+
+    #[test]
+    fn sidebar_placement_gates_visibility_on_open_and_splits_stacked_at_breakpoint() {
+        for tab in [Tab::Agents, Tab::Flow] {
+            assert_eq!(
+                sidebar_placement(tab, 639.0, true),
+                Some(SidebarPlacement::Stacked)
+            );
+            assert_eq!(sidebar_placement(tab, 639.0, false), None);
+            assert_eq!(
+                sidebar_placement(tab, 640.0, true),
+                Some(SidebarPlacement::Docked)
+            );
+            assert_eq!(sidebar_placement(tab, 640.0, false), None);
+        }
+        for (width, open) in [(639.0, true), (639.0, false), (640.0, true), (1120.0, true)] {
+            assert_eq!(sidebar_placement(Tab::Settings, width, open), None);
+        }
+    }
+
+    #[test]
+    fn picking_another_repository_on_timeline_keeps_timeline_active_and_switches_sessions() {
+        use crate::settings_view::View;
+        use crate::workspace_model::WorkspaceState;
+
+        let repo_a = ProjectId("repo-a".into());
+        let repo_b = ProjectId("repo-b".into());
+        let projects = vec![
+            test_project(&repo_a.0, vec![test_session("a1", 100)]),
+            test_project(
+                &repo_b.0,
+                vec![test_session("b1", 200), test_session("b2", 250)],
+            ),
+        ];
+
+        let mut state = WorkspaceState::default();
+        let mut view = View::Agents;
+        assert!(state.select_tab(Tab::Flow, &mut view));
+        let mut remembered = None;
+
+        // Initially defaults to repo A while on Timeline.
+        let active_before =
+            timeline_project_for_scope(&projects, state.project.as_ref(), &mut remembered)
+                .expect("initial timeline project");
+        assert_eq!(active_before.id, repo_a);
+        let rows_before = timeline_repo_rows(&projects, Some(active_before));
+        assert_eq!(rows_before.len(), 2);
+        assert!(rows_before[0].selected);
+        assert!(!rows_before[1].selected);
+        assert_eq!(
+            rows_before[1].action,
+            WorkspaceAction::Project(Some(repo_b.clone()))
+        );
+
+        // Picking repo B via WorkspaceAction::Project keeps Timeline active and switches to B's sessions.
+        let WorkspaceAction::Project(next_scope) = rows_before[1].action.clone() else {
+            panic!("expected WorkspaceAction::Project");
+        };
+        state.select_scope(next_scope, None, &mut view);
+        assert_eq!(state.active_tab(view), Tab::Flow);
+        assert_eq!(state.project.as_ref(), Some(&repo_b));
+        assert_eq!(state.session, None);
+
+        let active_after =
+            timeline_project_for_scope(&projects, state.project.as_ref(), &mut remembered)
+                .expect("switched timeline project");
+        assert_eq!(active_after.id, repo_b);
+        let rows_after = timeline_repo_rows(&projects, Some(active_after));
+        assert!(!rows_after[0].selected);
+        assert!(rows_after[1].selected);
+
+        let tabs = session_tabs(&active_after.sessions, None, 260);
+        let ids: Vec<&str> = tabs.recent.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "b2"]);
+    }
+
+    #[test]
+    fn sidebar_reveal_focused_offset_scrolls_minimally_in_both_directions() {
+        let rows = vec![
+            Some(100.0..130.0),
+            Some(132.0..162.0),
+            Some(360.0..390.0),
+            None,
+        ];
+        let viewport = 100.0..300.0;
+
+        // Nothing focused or unmeasured row -> no scroll change.
+        assert_eq!(
+            reveal_focused_offset(None, &rows, viewport.clone(), 0.0, 400.0),
+            None
+        );
+        assert_eq!(
+            reveal_focused_offset(Some(3), &rows, viewport.clone(), 0.0, 400.0),
+            None
+        );
+
+        // Already visible row stays put.
+        assert_eq!(
+            reveal_focused_offset(Some(1), &rows, viewport.clone(), 0.0, 400.0),
+            Some(0.0)
+        );
+
+        // Tab forward to a row below the viewport scrolls down minimally.
+        assert_eq!(
+            reveal_focused_offset(Some(2), &rows, viewport.clone(), 0.0, 400.0),
+            Some(-90.0)
+        );
+
+        // Shift+Tab backward to a row above the viewport scrolls up minimally.
+        assert_eq!(
+            reveal_focused_offset(Some(1), &rows, viewport, -200.0, 400.0),
+            Some(-32.0)
+        );
+    }
+
+    #[test]
+    fn sidebar_row_and_text_use_body_13_5_px() {
+        let theme = ThemeMode::Dark.palette();
+        assert_eq!(ROW_TEXT_SIZE, 13.5);
+        let mut row = sidebar_row(theme, "test-row", false);
+        assert_eq!(
+            row.style().text.as_ref().and_then(|t| t.font_size),
+            Some(px(13.5).into())
+        );
+        let mut text = row_text_style(theme, false);
+        assert_eq!(
+            text.style().text.as_ref().and_then(|t| t.font_size),
+            Some(px(13.5).into())
+        );
     }
 
     #[test]
