@@ -1291,7 +1291,12 @@ fn tab_navigation_to_search_scrolls_feed_only_when_controls_live_in_feed() {
     });
 }
 
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
 fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
     use crate::cards_model::{ActivityId, InspectorPlacement};
 

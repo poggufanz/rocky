@@ -92,7 +92,7 @@ pub(crate) fn file_rows(view: &DetailView, stale: bool, lang: UiLang) -> Vec<Fil
                 .map(|(i, (seq, head))| FileDiffLink {
                     seq,
                     label: if multi {
-                        format!("{diff_word} {}", i + 1)
+                        card_text(lang, &CardMsg::DiffNumbered { n: i + 1 })
                     } else {
                         diff_word.to_string()
                     },
@@ -107,6 +107,16 @@ pub(crate) fn file_rows(view: &DetailView, stale: bool, lang: UiLang) -> Vec<Fil
             }
         })
         .collect()
+}
+
+fn file_diff_actions() -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .min_w_0()
+        .max_w_full()
+        .items_center()
+        .gap(px(4.0))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,6 +383,7 @@ pub(crate) fn inspector<T: 'static>(
             let mut row = div()
                 .flex()
                 .flex_wrap()
+                .w_full()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -395,12 +406,7 @@ pub(crate) fn inspector<T: 'static>(
                         .when(file.via_cmd, |left| left.child(via_cmd_badge(theme, lang))),
                 );
             if !file.diffs.is_empty() {
-                let mut actions = div()
-                    .flex()
-                    .flex_wrap()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.0));
+                let mut actions = file_diff_actions();
                 for diff_link in file.diffs {
                     let seq = diff_link.seq;
                     let tip = TooltipLine::text(diff_link.tooltip);
@@ -821,13 +827,17 @@ fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
 #[cfg(test)]
 mod tests {
     use gpui::prelude::*;
-    use gpui::{AlignItems, Display, Fill, Styled, div, px, rgb, rgba};
+    use gpui::{AlignItems, Display, Fill, FlexWrap, Styled, div, px, relative, rgb, rgba};
+    use rocky_proto::cards::{
+        Block, BlockVia, CARD_VERSION, Card, CardStatus, Coverage, CoverageState, Importance,
+    };
 
     use super::{
         CARD_INSET, CARD_RADIUS, INSPECTOR_SLOT_WIDTH, INSPECTOR_WIDTH, evidence_card_shell,
-        live_files_notice, side_slot, summary_value_cell,
+        file_diff_actions, file_rows, live_files_notice, side_slot, summary_value_cell,
     };
-    use crate::i18n::UiLang;
+    use crate::card_detail_model::{DetailModel, DetailState};
+    use crate::i18n::{CardMsg, UiLang, card_text};
     use crate::now_model::GraceState;
     use crate::ui::theme::ThemeMode;
 
@@ -885,6 +895,87 @@ mod tests {
             assert_eq!(
                 style.box_shadow.as_deref(),
                 Some(&[theme.float_shadow()][..])
+            );
+        }
+    }
+
+    #[test]
+    fn file_diff_actions_wrap_within_row_for_many_blocks() {
+        let mut actions = file_diff_actions();
+        let style = actions.style();
+        assert_eq!(style.display, Some(Display::Flex));
+        assert_eq!(style.flex_wrap, Some(FlexWrap::Wrap));
+        assert_eq!(style.max_size.width, Some(relative(1.0).into()));
+        assert_eq!(style.min_size.width, Some(px(0.0).into()));
+        assert_ne!(style.flex_shrink, Some(0.0));
+
+        let card = Card {
+            v: CARD_VERSION,
+            card_id: "c-many-blocks".to_string(),
+            rev: 1,
+            repo_id: "repo-1".to_string(),
+            root: "/work/rocky".to_string(),
+            main_root: Some("/work/rocky".to_string()),
+            branch: Some("main".to_string()),
+            session_id: "sess-1".to_string(),
+            agent_id: String::new(),
+            agent_type: String::new(),
+            parent_card_id: None,
+            started_ms: 1_000,
+            ended_ms: Some(2_000),
+            status: CardStatus::Done,
+            prompt: "Many edits".to_string(),
+            prompt_truncated: false,
+            importance: Importance::Medium,
+            blocks: (1..=30)
+                .map(|seq| Block {
+                    seq,
+                    path: "src/big.rs".to_string(),
+                    symbol: None,
+                    labels: Vec::new(),
+                    importance: Importance::Medium,
+                    via: BlockVia::Edit,
+                    tool_use_ids: vec![format!("tu-{seq}")],
+                    bash: None,
+                    before: Some("a".to_string()),
+                    after: Some("b".to_string()),
+                    recorded: true,
+                    line: Some(seq),
+                    added: Some(1),
+                    removed: Some(0),
+                    quote: None,
+                })
+                .collect(),
+            more_count: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            reads: Vec::new(),
+            reads_more: 0,
+            sequence: None,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+        };
+
+        let (mut model, _) = DetailModel::open("c-many-blocks".to_string(), 1, None);
+        model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), UiLang::En);
+        let DetailState::Ready(view) = model.state() else {
+            panic!("expected Ready state");
+        };
+        for lang in [UiLang::En, UiLang::Id] {
+            let rows = file_rows(view, false, lang);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].path, "src/big.rs");
+            assert_eq!(rows[0].diffs.len(), 30);
+            assert_eq!(
+                rows[0].diffs[0].label,
+                card_text(lang, &CardMsg::DiffNumbered { n: 1 })
+            );
+            assert_eq!(
+                rows[0].diffs[29].label,
+                card_text(lang, &CardMsg::DiffNumbered { n: 30 })
             );
         }
     }

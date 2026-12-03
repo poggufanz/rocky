@@ -201,6 +201,10 @@ pub enum CardMsg {
         events: usize,
         partial_files: bool,
     },
+    /// Numbered diff button label when one file row has multiple diffable edits.
+    DiffNumbered {
+        n: usize,
+    },
 }
 
 /// One definition a sample relation points at.
@@ -397,6 +401,7 @@ pub fn card_samples() -> Vec<CardMsg> {
             events: 5,
             partial_files: true,
         },
+        CardMsg::DiffNumbered { n: 2 },
     ]
 }
 
@@ -613,6 +618,7 @@ fn card_en(msg: &CardMsg) -> String {
                 plural(*events as u64, "event", "events"),
             )
         }
+        CardMsg::DiffNumbered { n } => format!("Diff {n}"),
     }
 }
 
@@ -780,6 +786,7 @@ fn card_id(msg: &CardMsg) -> String {
             };
             format!("{file_part} \u{00b7} {events} kejadian terekam")
         }
+        CardMsg::DiffNumbered { n } => format!("Diff {n}"),
     }
 }
 

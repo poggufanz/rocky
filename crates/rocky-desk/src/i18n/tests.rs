@@ -748,10 +748,11 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::ShowOriginal
         | CardMsg::ShowTranslation
         | CardMsg::Translating
-        | CardMsg::EvidenceFooter { .. } => {}
+        | CardMsg::EvidenceFooter { .. }
+        | CardMsg::DiffNumbered { .. } => {}
     };
     let _ = check;
-    85
+    86
 }
 
 #[test]
@@ -1361,5 +1362,25 @@ fn evidence_footer_formats_counts_in_both_languages() {
             }
         ),
         "2 file ditampilkan \u{00b7} 5 kejadian terekam"
+    );
+}
+
+#[test]
+fn numbered_diff_label_renders_in_both_languages() {
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::DiffNumbered { n: 1 }),
+        "Diff 1"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::DiffNumbered { n: 2 }),
+        "Diff 2"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::DiffNumbered { n: 1 }),
+        "Diff 1"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::DiffNumbered { n: 2 }),
+        "Diff 2"
     );
 }
