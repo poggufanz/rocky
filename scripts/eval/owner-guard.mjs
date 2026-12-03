@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { join, posix, resolve, win32 } from "node:path";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { getEvalDriver } from "./drivers/index.mjs";
 
@@ -123,10 +124,60 @@ function readMemorySize(memoryPath) {
 }
 
 /**
+ * Refuse canary paths that could alias host settings or memory. The disposable
+ * account or VM provides the operating-system boundary.
+ */
+export function assertCanaryUnwritableToHost(home, {
+  provider = "claude-code",
+  hostHome = homedir(),
+  env = process.env,
+} = {}) {
+  if (typeof home !== "string" || !home.trim()) throw new Error("--owner-home requires a non-empty path");
+  const canary = realpathSync.native(resolve(home));
+  if (!statSync(canary).isDirectory()) throw new Error("--owner-home must be a directory");
+  const pathApi = process.platform === "win32" ? win32 : posix;
+  const normalize = (path) => normalizeForCompare(path, pathApi, pathApi === win32);
+  const host = normalize(realpathSync.native(hostHome));
+  const hostRoots = [
+    join(host, ".rocky"),
+    join(host, ".claude"),
+    join(host, ".codex"),
+    env.ROCKY_HOME,
+    env.CLAUDE_CONFIG_DIR,
+    env.CODEX_HOME,
+  ].filter(Boolean).map((path) => {
+    const absolute = resolve(path);
+    return normalize(resolveCanonical(absolute, pathApi, realpathSync.native) ?? absolute);
+  });
+  const normalizedCanary = normalize(canary);
+  if (isPathUnderNormalized(host, normalizedCanary, pathApi) || hostRoots.some((root) =>
+    isPathUnderNormalized(root, normalizedCanary, pathApi)
+    || isPathUnderNormalized(normalizedCanary, root, pathApi))) {
+    throw new Error("--owner-home must be separate from the host home, Rocky memory, and provider config");
+  }
+  const canaryFiles = [
+    join(canary, ".rocky", "memory.jsonl"),
+    ...getEvalDriver(provider).ownerConfigPaths(canary, {}),
+  ];
+  for (const path of new Set(canaryFiles.flatMap((file) => [dirname(file), file]))) {
+    try {
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink > 1)) {
+        throw new Error("--owner-home canary files and directories must not be linked");
+      }
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
+    }
+  }
+  return canary;
+}
+
+/**
  * Snapshot the owner's Rocky memory byte offset and provider config metadata
  * (paths, byte size, sha256, mtime — never file contents).
  * @param {{
- *   ownerHome: string,
+ *   ownerHome?: string,
+ *   home?: string,
  *   ownerConfigDir?: string | null,
  *   ownerRockyHome?: string | null,
  *   provider?: import("./drivers/index.mjs").EvalProvider,
@@ -141,27 +192,29 @@ function readMemorySize(memoryPath) {
  */
 export function ownerBaseline({
   ownerHome,
+  home,
   ownerConfigDir,
   ownerRockyHome,
   provider = "claude-code",
   env,
   platform = process.platform,
 }) {
-  if (typeof ownerHome !== "string" || ownerHome.trim().length === 0) {
+  const homePath = home === undefined ? ownerHome : home;
+  if (typeof homePath !== "string" || homePath.trim().length === 0) {
     throw new TypeError("ownerBaseline requires a non-empty ownerHome path");
   }
 
-  const resolvedHome = resolve(ownerHome);
-  const memoryDir = typeof ownerRockyHome === "string" && ownerRockyHome.trim().length > 0
+  const resolvedHome = resolve(homePath);
+  const memoryDir = home === undefined && typeof ownerRockyHome === "string" && ownerRockyHome.trim().length > 0
     ? resolve(ownerRockyHome)
     : join(resolvedHome, ".rocky");
   const memoryPath = join(memoryDir, "memory.jsonl");
   const memoryBytes = readMemorySize(memoryPath);
 
   const driver = getEvalDriver(provider);
-  const configEnv = env ?? (provider === "codex" ? process.env : {});
+  const configEnv = home === undefined ? (env ?? (provider === "codex" ? process.env : {})) : {};
   const candidateSettings = driver.ownerConfigPaths(resolvedHome, configEnv);
-  if (typeof ownerConfigDir === "string" && ownerConfigDir.trim().length > 0) {
+  if (home === undefined && typeof ownerConfigDir === "string" && ownerConfigDir.trim().length > 0) {
     candidateSettings.push(...driver.ownerConfigPaths(resolvedHome, {
       [driver.configEnvName]: ownerConfigDir,
     }));
@@ -197,7 +250,7 @@ export function ownerBaseline({
  *   memoryBytes: number,
  *   settings?: readonly { path: string, sha256: string | null, mtimeMs: number | null }[],
  * }} baseline
- * @param {{
+ * @param {string | {
  *   evalRoot: string,
  *   platform?: NodeJS.Platform,
  *   realpath?: (candidate: string) => string,
@@ -211,10 +264,9 @@ export function ownerBaseline({
  *   leak: boolean,
  * }}
  */
-export function ownerCheck(
-  baseline,
-  { evalRoot, platform = process.platform, realpath = realpathSync.native },
-) {
+export function ownerCheck(baseline, options) {
+  const { evalRoot, platform = process.platform, realpath = realpathSync.native } =
+    typeof options === "string" ? { evalRoot: options } : options;
   if (!baseline || typeof baseline !== "object") {
     throw new TypeError("ownerCheck requires a baseline object");
   }

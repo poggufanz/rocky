@@ -3,6 +3,7 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -15,11 +16,11 @@ import {
 } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { verdict } from "../analyze.mjs";
 import { evaluateBatch } from "../evaluate.mjs";
-import { ownerBaseline, ownerCheck } from "../owner-guard.mjs";
+import { assertCanaryUnwritableToHost, ownerBaseline, ownerCheck } from "../owner-guard.mjs";
 import {
   BatchLeakError,
   ProvenanceMismatchError,
@@ -83,6 +84,36 @@ function makeFakeDeps(owner, overrides = {}) {
 }
 
 describe("owner-guard unit checks", () => {
+  test("an explicit owner home monitors the Codex canary and ignores ambient config", () => {
+    const canaryHome = mkdtempSync(join(tmpdir(), "rocky-canary-home-"));
+    try {
+      const evalRoot = join(canaryHome, "eval");
+      const memoryPath = join(canaryHome, ".rocky", "memory.jsonl");
+      const settingsPath = join(canaryHome, ".codex", "config.toml");
+      mkdirSync(join(canaryHome, ".rocky"));
+      mkdirSync(join(canaryHome, ".codex"));
+      writeFileSync(memoryPath, "", "utf8");
+      const base = ownerBaseline({ home: canaryHome, env: { CODEX_HOME: tmpdir() }, provider: "codex" });
+      assert.equal(base.memoryPath, memoryPath);
+      assert.ok(base.settings.every(({ path }) => dirname(path) === join(canaryHome, ".codex")));
+      assert.equal(ownerCheck(base, evalRoot).leak, false);
+      writeFileSync(settingsPath, "# changed\n", "utf8");
+      assert.equal(ownerCheck(base, evalRoot).leak, true);
+      const fakeHost = join(canaryHome, "host");
+      mkdirSync(fakeHost);
+      assert.throws(() => assertCanaryUnwritableToHost(canaryHome, { hostHome: fakeHost, env: {} }),
+        /separate from the host/);
+      const realSettings = join(fakeHost, "config.toml");
+      writeFileSync(realSettings, "# host config\n", "utf8");
+      rmSync(settingsPath);
+      linkSync(realSettings, settingsPath);
+      assert.throws(() => assertCanaryUnwritableToHost(canaryHome, { provider: "codex", env: {} }),
+        /must not be linked/);
+    } finally {
+      rmSync(canaryHome, { recursive: true, force: true });
+    }
+  });
+
   test("records appended under the eval root are a leak, others are not", () => {
     const baseTmp = mkdtempSync(join(tmpdir(), "rocky-owner-guard-mem-"));
     try {

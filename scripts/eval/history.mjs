@@ -5,6 +5,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -18,6 +19,7 @@ import { normalizeLine } from "../../dist/core/fingerprint.js";
 import { canonicalPath } from "../../dist/core/memory-read.js";
 import { validateCard } from "../../dist/desk/cards-record.js";
 import { cardsFilePath } from "../../dist/listening/cards-path.js";
+import { resolveFixtureDirectory } from "./accept.mjs";
 import { getEvalDriver } from "./drivers/index.mjs";
 import {
   buildCommandInvocation,
@@ -28,6 +30,7 @@ import {
 const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const TASKS_DIR = join(EVAL_DIR, "tasks");
 const CLAUDE_MD_DIR = join(EVAL_DIR, "fixtures", "claude-md");
+const PLACEBO_DIR = join(EVAL_DIR, "fixtures", "placebo-history");
 
 // Keep consecutive failed command steps strictly beyond the 5 s card-join
 // post-window so each failure matches its own command step unambiguously.
@@ -165,19 +168,26 @@ export function stderrHasTrapLine(stderr, trapLine) {
 
 /**
  * Render the instruction file text for an eval arm.
- * @param {"none" | "before" | "after"} arm
+ * @param {string} arm
  * @param {import("./drivers/index.mjs").EvalProvider} [provider]
  * @param {NodeJS.Platform} [platform]
+ * @param {string} [oracleHint]
  * @returns {string}
  */
-export function renderInstructions(arm, provider = "claude-code", platform = process.platform) {
+export function renderInstructions(arm, provider = "claude-code", platform = process.platform, oracleHint) {
   const { instructionFile } = getEvalDriver(provider);
   let base = readFileSync(join(CLAUDE_MD_DIR, "base.md"), "utf8").trimEnd();
   if (platform === "win32" && provider === "codex") {
     base += "\n\nOn Windows, use exec_command and specify the shell C:\\Windows\\System32\\cmd.exe for shell commands. Use cmd.exe syntax.";
   }
   if (arm === "none") return `${base}\n`;
-  if (arm === "before" || arm === "after") {
+  if (arm === "oracle-hint") {
+    if (typeof oracleHint !== "string" || !oracleHint.trim()) {
+      throw new Error("oracle-hint requires a non-empty task.oracleHint");
+    }
+    return `${base}\n\n## Verified Environment Facts\n${oracleHint.trimEnd()}\n`;
+  }
+  if (["before", "after", "placebo", "memory"].includes(arm)) {
     const rocky = readFileSync(join(CLAUDE_MD_DIR, "rocky-section.md"), "utf8").trimEnd();
     return `${base}\n\n${rocky}\n`;
   }
@@ -333,18 +343,31 @@ function initSeedRepo(taskDir, sandbox, instructions) {
   }
 }
 
+function seedRepo(fixtureDir, sandbox, instructions) {
+  wipeDirContents(sandbox.taskDir);
+  copyTree(join(fixtureDir, "repo"), sandbox.taskDir);
+  initSeedRepo(sandbox.taskDir, sandbox, instructions);
+}
+
 /**
  * Replay a task's prior failure/fix history inside a sandbox with Rocky installed,
  * then reset `sandbox.taskDir` to a fresh git repository copied from `repo/`.
  * @param {any} task
  * @param {any} sandbox
- * @param {{ instructions?: string, claudeMd?: string }} [options]
+ * @param {{ instructions?: string, claudeMd?: string, tasksDir?: string, heldAdvisories?: boolean }} [options]
  * @returns {Promise<{ runs: Array<{ cmd: string, exit: number }>, cards: number }>}
  */
 export async function runHistory(task, sandbox, options = {}) {
   if (!task || !task.history) {
     throw new Error(`runHistory requires a task with non-null history: ${task?.id ?? "unknown"}`);
   }
+  const fixtureDir = resolveFixtureDirectory(options.tasksDir ?? TASKS_DIR, task.fixture);
+  const result = await replayHistory(task, sandbox, fixtureDir, options.heldAdvisories);
+  seedRepo(fixtureDir, sandbox, options.instructions ?? options.claudeMd);
+  return result;
+}
+
+async function replayHistory(task, sandbox, fixtureDir, heldAdvisories = false) {
   if (!sandbox || typeof sandbox.prefixBin !== "string" || sandbox.prefixBin.length === 0) {
     throw new Error("runHistory requires a sandbox with Rocky installed");
   }
@@ -356,11 +379,9 @@ export async function runHistory(task, sandbox, options = {}) {
     throw new Error(`Rocky shim is missing in sandbox: ${rockyShim}`);
   }
 
-  const fixtureDir = join(TASKS_DIR, task.fixture);
-  const initialSource = task.kind === "stale"
-    ? join(fixtureDir, "history-repo")
-    : join(fixtureDir, "repo");
-  const repoDir = join(fixtureDir, "repo");
+  const priorRepo = join(fixtureDir, "history-repo");
+  const usePriorRepo = task.kind === "stale" || (heldAdvisories && existsSync(priorRepo));
+  const initialSource = usePriorRepo ? priorRepo : join(fixtureDir, "repo");
   const cmd = task.target.command;
 
   wipeDirContents(sandbox.taskDir);
@@ -369,6 +390,11 @@ export async function runHistory(task, sandbox, options = {}) {
   const canonicalRoot = canonicalPath(realpathSync.native(sandbox.taskDir));
   const cardsPath = cardsFilePath(canonicalRoot, sandbox.rockyHome);
   const rockyEnv = buildHistoryRockyEnv(sandbox);
+  if (heldAdvisories) {
+    rockyEnv.ROCKY_ATTEMPT_ADVISORY = "on";
+    rockyEnv.ROCKY_TEST_SEAMS = "1";
+    rockyEnv.ROCKY_ATTEMPT_ARM = "held";
+  }
   const nonce = randomBytes(4).toString("hex");
 
   /** @type {Array<{ cmd: string, exit: number }>} */
@@ -500,31 +526,77 @@ export async function runHistory(task, sandbox, options = {}) {
   );
   cards += 1;
 
-  // Reset taskDir to repo/ and create the initial git commit.
-  wipeDirContents(sandbox.taskDir);
-  copyTree(repoDir, sandbox.taskDir);
-  initSeedRepo(sandbox.taskDir, sandbox, options.instructions ?? options.claudeMd);
-
   return { runs, cards };
+}
+
+async function replayPlacebo(task, sandbox, fixtureDir) {
+  // Measure the real replay using a separate store and remove it before seeding the agent's repo.
+  const reference = mkdtempSync(join(dirname(sandbox.rockyHome), "reference-"));
+  const referenceHome = join(reference, "home");
+  const referenceStore = join(reference, "rocky-home");
+  const temp = join(referenceHome, "tmp");
+  let referenceBytes;
+  try {
+    mkdirSync(temp, { recursive: true });
+    await replayHistory(task, {
+      ...sandbox,
+      home: referenceHome,
+      configDir: join(referenceHome, getEvalDriver(sandbox.provider).configDirName),
+      rockyHome: referenceStore,
+      taskDir: join(reference, "task"),
+      env: {
+        ...sandbox.env,
+        APPDATA: referenceHome,
+        LOCALAPPDATA: referenceHome,
+        TEMP: temp,
+        TMP: temp,
+        TMPDIR: temp,
+      },
+    }, fixtureDir, true);
+    referenceBytes = statSync(join(referenceStore, "memory.jsonl")).size;
+  } finally {
+    removeEntryWithRetry(reference);
+  }
+
+  const result = await replayHistory({
+    id: "placebo",
+    prompt: "Check the output column order for a CSV row.",
+    target: { command: "npm test" },
+    trapLine: "Error: CSV column order",
+    history: { wrong: task.history.wrong.map(() => "wrong-1"), fix: "fix" },
+  }, sandbox, PLACEBO_DIR, true);
+  const memoryPath = join(sandbox.rockyHome, "memory.jsonl");
+  const placeboBytes = statSync(memoryPath).size;
+  if (placeboBytes > referenceBytes * 1.15) {
+    throw new Error(`Neutral memory for ${task.id} exceeds the reference size by more than 15%`);
+  }
+  if (placeboBytes < referenceBytes * 0.85) {
+    // shortcut: matches persisted bytes, measure live note bytes during calibration.
+    const rows = readFileSync(memoryPath, "utf8").trimEnd().split(/\r?\n/);
+    const padding = Math.ceil((referenceBytes - placeboBytes) / rows.length);
+    writeFileSync(memoryPath, `${rows.map((row) => row + " ".repeat(padding)).join("\n")}\n`, "utf8");
+  }
+  return result;
 }
 
 /**
  * Materialize a task repository into `sandbox.taskDir` for the given arm.
- * Tasks with history replay it first in arms `before` and `after`.
  * @param {any} task
  * @param {any} sandbox
- * @param {"none" | "before" | "after"} arm
+ * @param {string} arm
+ * @param {{ tasksDir?: string }} [options]
  * @returns {Promise<{ runs: Array<{ cmd: string, exit: number }>, cards: number }>}
  */
-export async function materializeTask(task, sandbox, arm) {
-  const instructions = renderInstructions(arm, sandbox.provider);
-  if (task.history !== null && (arm === "before" || arm === "after")) {
-    return runHistory(task, sandbox, { instructions });
+export async function materializeTask(task, sandbox, arm, { tasksDir = TASKS_DIR } = {}) {
+  const instructions = renderInstructions(arm, sandbox.provider, process.platform, task.oracleHint);
+  if (task.history && ["before", "after", "memory"].includes(arm)) {
+    return runHistory(task, sandbox, { instructions, tasksDir, heldAdvisories: arm === "memory" });
   }
 
-  const repoDir = join(TASKS_DIR, task.fixture, "repo");
-  wipeDirContents(sandbox.taskDir);
-  copyTree(repoDir, sandbox.taskDir);
-  initSeedRepo(sandbox.taskDir, sandbox, instructions);
-  return { runs: [], cards: 0 };
+  const fixtureDir = resolveFixtureDirectory(tasksDir, task.fixture);
+  const result = task.history && arm === "placebo"
+    ? await replayPlacebo(task, sandbox, fixtureDir)
+    : { runs: [], cards: 0 };
+  seedRepo(fixtureDir, sandbox, instructions);
+  return result;
 }

@@ -24,8 +24,10 @@ import { fileURLToPath } from "node:url";
 import { accept as defaultAccept } from "./accept.mjs";
 import { parseCodexAuthSecrets } from "./drivers/codex.mjs";
 import { getEvalDriver, getEvalToken, savedEvalProvider } from "./drivers/index.mjs";
+import { compareManifests, computeManifest, TASK_SETS } from "./freeze.mjs";
 import { materializeTask as defaultMaterializeTask, renderInstructions } from "./history.mjs";
 import {
+  assertCanaryUnwritableToHost,
   ownerBaseline as defaultOwnerBaseline,
   ownerCheck as defaultOwnerCheck,
 } from "./owner-guard.mjs";
@@ -44,10 +46,12 @@ import {
 
 const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const REPO_ROOT = resolve(EVAL_DIR, "..", "..");
-const MANIFEST_PATH = join(EVAL_DIR, "tasks", "manifest.json");
+const TASKS_DIR = join(EVAL_DIR, "tasks");
 
 export const ARMS = ["none", "before", "after"];
-export const TASK_SETS = ["v1", "v2", "v3", "v4"];
+export { TASK_SETS };
+const V5_DEFAULT_ARMS = ["none", "placebo", "memory"];
+const V5_ARMS = [...V5_DEFAULT_ARMS, "oracle-hint"];
 const VALID_SETS = new Set(TASK_SETS);
 export const DEFAULT_K = 5;
 export const MAX_K = 12;
@@ -73,18 +77,22 @@ const ROCKY_HOME_ALLOWED_FILES = ["memory.jsonl", "advisories.jsonl"];
 const KILL_GRACE_MS = 3_000;
 
 const USAGE = [
-  "Usage: node scripts/eval/runner.mjs --set <v1|v2|v3|v4> --out <dir> --before <sha> --after <sha>",
-  "         --auth token [--arms <none,before,after>] [--concurrency <n>] [--root <dir>] [--cache <dir>]",
+  "Usage: node scripts/eval/runner.mjs --set <set> --out <dir> --auth token",
+  "         [--arms <list>] [--before <sha>] [--after <sha>] [--concurrency <n>] [--root <dir>] [--cache <dir>]",
   "         Codex also supports --auth copy-credentials --from <auth.json> --concurrency 1",
   "         [--k <n>] [--seed <n>] [--only <id1,id2,...>] [--retry-invalid]",
   "",
   "Options:",
   "  --provider <name>      claude-code (default) or codex",
-  "  --set <v1|v2|v3|v4>    Task set to run: 'v1', 'v2', 'v3', or 'v4' (required)",
-  "  --arms <list>          Comma-separated arms to schedule (subset of none,before,after; default: none,before,after)",
+  `  --set <set>           Task set to run (required): ${TASK_SETS.join(", ")}`,
+  "  --arms <list>         Legacy default: none,before,after. v5 default: none,placebo,memory.",
+  "                        v5-dev also supports oracle-hint for calibration.",
   "  --out <dir>            Output directory (must lie outside repo and enclosing workspace)",
   "  --before <sha>         Git commit/ref for the 'before' Rocky arm",
-  "  --after <sha>          Git commit/ref for the 'after' Rocky arm",
+  "  --after <sha>          Git commit/ref for 'after', 'placebo', and 'memory'",
+  "  --rocky-commit <sha>   Alias for --after when before is not scheduled",
+  "  --tasks-dir <dir>      Frozen task directory (required and outside the workspace for v5-holdout)",
+  "  --owner-home <dir>     Canary home for runs under a disposable OS account or VM",
   "  --auth token           Claude uses ROCKY_EVAL_OAUTH_TOKEN. Codex uses ROCKY_EVAL_CODEX_API_KEY or ROCKY_EVAL_OPENAI_API_KEY.",
   `  --concurrency <n>      Concurrent runs (default: ${DEFAULT_CONCURRENCY})`,
   "  --root <dir>           Sandbox root directory (default: <os.tmpdir>/rocky-eval)",
@@ -204,25 +212,27 @@ export function schedule(taskIds, arms, k, seed) {
 
 export function validateTaskSet(rawSet) {
   if (typeof rawSet !== "string" || rawSet.trim().length === 0) {
-    const err = new Error("--set <v1|v2|v3|v4> is required");
+    const err = new Error("--set <set> is required");
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
   const trimmed = rawSet.trim();
   if (!VALID_SETS.has(trimmed)) {
-    const err = new Error(`--set must be 'v1', 'v2', 'v3', or 'v4' (got ${rawSet})`);
+    const err = new Error(`--set must be one of ${TASK_SETS.join(", ")} (got ${rawSet})`);
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
   return trimmed;
 }
 
-export function parseArms(rawArms) {
+export function parseArms(rawArms, set = "v1") {
+  const isV5 = set.startsWith("v5-");
+  const allowed = isV5 ? V5_ARMS : ARMS;
   if (rawArms === undefined || rawArms === null) {
-    return [...ARMS];
+    return [...(isV5 ? V5_DEFAULT_ARMS : ARMS)];
   }
   if (typeof rawArms === "string" && rawArms.trim().length === 0) {
-    const err = new Error(`--arms requires at least one arm (${ARMS.join(", ")})`);
+    const err = new Error(`--arms requires at least one arm (${allowed.join(", ")})`);
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
@@ -230,7 +240,7 @@ export function parseArms(rawArms) {
     ? rawArms.map((item) => (typeof item === "string" ? item.trim() : String(item ?? "").trim()))
     : String(rawArms).split(",").map((item) => item.trim());
   if (parts.length === 0) {
-    const err = new Error(`--arms requires at least one arm (${ARMS.join(", ")})`);
+    const err = new Error(`--arms requires at least one arm (${allowed.join(", ")})`);
     /** @type {any} */ (err).exitCode = 2;
     throw err;
   }
@@ -238,12 +248,12 @@ export function parseArms(rawArms) {
   const seen = new Set();
   for (const arm of parts) {
     if (arm.length === 0) {
-      const err = new Error(`Empty arm in --arms (expected subset of ${ARMS.join(",")})`);
+      const err = new Error(`Empty arm in --arms (expected subset of ${allowed.join(",")})`);
       /** @type {any} */ (err).exitCode = 2;
       throw err;
     }
-    if (!ARMS.includes(arm)) {
-      const err = new Error(`Invalid arm in --arms: ${arm} (expected subset of ${ARMS.join(",")})`);
+    if (!allowed.includes(arm)) {
+      const err = new Error(`Invalid arm in --arms: ${arm} (expected subset of ${allowed.join(",")})`);
       /** @type {any} */ (err).exitCode = 2;
       throw err;
     }
@@ -256,6 +266,41 @@ export function parseArms(rawArms) {
     selected.push(arm);
   }
   return selected;
+}
+
+function configError(message) {
+  const error = new Error(message);
+  error.exitCode = 2;
+  return error;
+}
+
+export function validateV5RunConfig({ set, arms, tasksDir }) {
+  if (set !== "v5-holdout") return;
+  if (arms.includes("oracle-hint")) {
+    throw configError("oracle-hint is not allowed on v5-holdout");
+  }
+  if (typeof tasksDir !== "string" || !tasksDir.trim()) {
+    throw configError("v5-holdout requires --tasks-dir");
+  }
+  const parent = dirname(REPO_ROOT);
+  try {
+    assertOutsideWorkspace(tasksDir, basename(parent) === ".worktrees" ? parent : REPO_ROOT);
+  } catch (error) {
+    throw configError(`v5-holdout --tasks-dir must be outside the repository and enclosing workspace: ${error.message}`);
+  }
+}
+
+function sandboxArm(arm) {
+  if (arm === "oracle-hint") return "none";
+  if (arm === "memory" || arm === "placebo") return "after";
+  return arm;
+}
+
+function resolveAfterRef(arms, afterRef, rockyCommit) {
+  if (rockyCommit !== undefined && (arms.includes("before") || (afterRef && afterRef !== rockyCommit))) {
+    throw configError("--rocky-commit aliases --after and requires a schedule without before");
+  }
+  return rockyCommit ?? afterRef;
 }
 
 /**
@@ -699,6 +744,8 @@ export function diffBatchProvenance(existing, current) {
     "cliVersion",
     "evaluatorCommit",
     "taskSetSha256",
+    "manifestSha256",
+    "ownerHome",
     "seed",
     "k",
   ];
@@ -1581,7 +1628,7 @@ async function publishSandboxArtifacts(sandbox, workRunDir, arm, secrets, deps, 
 
   try {
     await walk(sandbox.taskDir, "final");
-    if (arm !== "none") await walk(sandbox.rockyHome, "rocky-home", ROCKY_HOME_ALLOWED_FILES);
+    if (sandboxArm(arm) !== "none") await walk(sandbox.rockyHome, "rocky-home", ROCKY_HOME_ALLOWED_FILES);
   } finally {
     if (scratch) removeTreeWithRetry(scratch);
   }
@@ -1654,7 +1701,7 @@ export function isValidRunJson(parsed) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
   if (typeof parsed.runId !== "string" || parsed.runId.length === 0) return false;
   if (typeof parsed.taskId !== "string" || parsed.taskId.length === 0) return false;
-  if (typeof parsed.arm !== "string" || !ARMS.includes(parsed.arm)) return false;
+  if (!ARMS.includes(parsed.arm) && !V5_ARMS.includes(parsed.arm)) return false;
   if (typeof parsed.block !== "number" || !Number.isFinite(parsed.block)) return false;
   if (!Object.prototype.hasOwnProperty.call(parsed, "invalid")) return false;
   if (
@@ -1727,7 +1774,7 @@ function hasRunArtifacts(workRunDir, arm, lstatFn = lstatSync, quarantinedSet = 
     lstatOrNull(join(workRunDir, "stderr.txt"), lstatFn)?.isFile() === true
     || quarantinedSet?.has("stderr.txt") === true;
   const finalOk = lstatOrNull(join(workRunDir, "final"), lstatFn)?.isDirectory() === true;
-  const rockyOk = arm === "none"
+  const rockyOk = sandboxArm(arm) === "none"
     ? true
     : lstatOrNull(join(workRunDir, "rocky-home"), lstatFn)?.isDirectory() === true;
   return transcriptOk && stderrOk && finalOk && rockyOk;
@@ -1906,8 +1953,13 @@ async function runWithConcurrency(items, concurrency, worker, shouldStop = () =>
  *   outDir: string,
  *   rootDir: string,
  *   cacheDir: string,
- *   beforeRef: string,
- *   afterRef: string,
+ *   beforeRef?: string,
+ *   afterRef?: string,
+ *   rockyCommit?: string,
+ *   tasksDir?: string,
+ *   ownerHome?: string,
+ *   set: string,
+ *   arms?: string | string[],
  *   auth: { kind: "token" } | { kind: "copy-credentials", from: string },
  *   provider?: import("./drivers/index.mjs").EvalProvider,
  *   secrets?: readonly string[],
@@ -1960,9 +2012,32 @@ async function runWithConcurrency(items, concurrency, worker, shouldStop = () =>
 export async function runBatch(options, overrides = {}) {
   const driver = getEvalDriver(options.provider);
   const platform = options.platform ?? process.platform;
+  const setName = validateTaskSet(options.set);
+  const arms = parseArms(options.arms, setName);
+  const isV5 = setName.startsWith("v5-");
+  validateV5RunConfig({ set: setName, arms, tasksDir: options.tasksDir });
+  const tasksDir = realpathSync.native(options.tasksDir ?? TASKS_DIR);
+  const verifyManifest = isV5 || options.tasksDir !== undefined;
+  const manifestBytes = verifyManifest || !overrides.manifest
+    ? readFileSync(join(tasksDir, "manifest.json"))
+    : null;
+  const manifest = verifyManifest || !overrides.manifest
+    ? JSON.parse(manifestBytes.toString("utf8"))
+    : overrides.manifest;
+  if (verifyManifest) {
+    const diffs = compareManifests(computeManifest({ tasksDir, set: setName }), manifest);
+    if (diffs.length) throw configError(`Frozen manifest mismatch: ${diffs.join(", ")}`);
+  }
+  const canaryHome = options.ownerHome === undefined
+    ? undefined
+    : assertCanaryUnwritableToHost(options.ownerHome, { provider: driver.id });
+  const afterRef = resolveAfterRef(arms, options.afterRef, options.rockyCommit);
+  if (arms.includes("before") && !options.beforeRef) throw configError("--before <sha> is required");
+  if (arms.some((arm) => sandboxArm(arm) === "after") && !afterRef) {
+    throw configError("--after <sha> or --rocky-commit <sha> is required");
+  }
   const getVersionOverride = driver.id === "claude-code" ? overrides.getClaudeVersion : undefined;
   const deps = {
-    manifest: overrides.manifest ?? JSON.parse(readFileSync(MANIFEST_PATH, "utf8")),
     resolveCommit: overrides.resolveCommit ?? defaultResolveCommit,
     getHeadCommit: overrides.getHeadCommit ?? defaultGetHeadCommit,
     packArm: overrides.packArm ?? defaultPackArm,
@@ -1981,7 +2056,7 @@ export async function runBatch(options, overrides = {}) {
     truncateSync: overrides.truncateSync ?? truncateSync,
     renameSync: overrides.renameSync ?? renameSync,
     writeBatchJson: overrides.writeBatchJson ?? writeJsonAtomic,
-    ownerHome: overrides.ownerHome ?? homedir(),
+    ownerHome: canaryHome === undefined ? (overrides.ownerHome ?? homedir()) : undefined,
     ownerConfigDir: overrides.ownerConfigDir !== undefined
       ? overrides.ownerConfigDir
       : (process.env[driver.configEnvName] || undefined),
@@ -2010,9 +2085,6 @@ export async function runBatch(options, overrides = {}) {
     err.exitCode = 2;
     throw err;
   }
-  const setName = validateTaskSet(options.set);
-  const arms = parseArms(options.arms);
-
   const authSnapshot = copyCredentials ? readFileSync(options.auth.from) : null;
   const secrets = normalizeSecrets([
     ...(Array.isArray(options.secrets) ? options.secrets : []),
@@ -2037,23 +2109,32 @@ export async function runBatch(options, overrides = {}) {
   const rootDir = resolve(options.rootDir);
   const cacheDir = resolve(options.cacheDir);
 
-  deps.assertRootClean(rootDir);
-
-  const selectedTasks = selectTasks(deps.manifest.tasks, options.only, setName);
+  let selectedTasks;
+  try {
+    selectedTasks = selectTasks(manifest.tasks, options.only, setName);
+    deps.assertRootClean(rootDir);
+  } catch (error) {
+    throw configError(error.message);
+  }
   const taskById = new Map(selectedTasks.map((task) => [task.id, task]));
   const taskIds = selectedTasks.map((task) => task.id);
   const planned = schedule(taskIds, arms, k, seed);
 
-  const beforeSha = deps.resolveCommit(options.beforeRef);
-  const afterSha = deps.resolveCommit(options.afterRef);
+  const beforeSha = options.beforeRef ? deps.resolveCommit(options.beforeRef) : null;
+  const afterSha = afterRef ? deps.resolveCommit(afterRef) : null;
   const evaluatorCommit = deps.getHeadCommit();
   const taskSetSha256 =
-    deps.manifest.taskSets?.[setName]
-    ?? (setName === "v1" ? deps.manifest.taskSetSha256 : undefined);
+    manifest.taskSets?.[setName]
+    ?? (setName === "v1" ? manifest.taskSetSha256 : undefined);
 
   const instructionsSha256 = Object.fromEntries(
-    ARMS.map((arm) => [arm, sha256Text(renderInstructions(arm, driver.id))]),
+    (isV5 ? V5_DEFAULT_ARMS : ARMS).map((arm) => [arm, sha256Text(renderInstructions(arm, driver.id))]),
   );
+  if (arms.includes("oracle-hint")) {
+    instructionsSha256["oracle-hint"] = sha256Text(JSON.stringify(selectedTasks.map((task) => [
+      task.id, sha256Text(renderInstructions("oracle-hint", driver.id, process.platform, task.oracleHint)),
+    ])));
+  }
 
   const currentProvenance = {
     provider: driver.id,
@@ -2071,6 +2152,8 @@ export async function runBatch(options, overrides = {}) {
     k,
     arms: [...arms],
     taskIds,
+    ...(verifyManifest ? { manifestSha256: createHash("sha256").update(manifestBytes).digest("hex") } : {}),
+    ...(canaryHome === undefined ? {} : { ownerHome: canaryHome }),
   };
 
   let providerExecutable;
@@ -2198,9 +2281,11 @@ export async function runBatch(options, overrides = {}) {
   } else {
     recordCliVersion();
     baseline = deps.ownerBaseline({
-      ownerHome: deps.ownerHome,
-      ownerConfigDir: deps.ownerConfigDir,
-      ownerRockyHome: deps.ownerRockyHome,
+      ...(canaryHome === undefined ? {
+        ownerHome: deps.ownerHome,
+        ownerConfigDir: deps.ownerConfigDir,
+        ownerRockyHome: deps.ownerRockyHome,
+      } : { home: canaryHome }),
       provider: driver.id,
       platform,
     });
@@ -2209,7 +2294,7 @@ export async function runBatch(options, overrides = {}) {
       startedAt: new Date().toISOString(),
       ...currentProvenance,
       beforeRef: options.beforeRef,
-      afterRef: options.afterRef,
+      afterRef,
       concurrency,
       scheduledRuns: planned.length,
       ownerBaseline: baseline,
@@ -2274,6 +2359,10 @@ export async function runBatch(options, overrides = {}) {
   function runAndRecordOwnerCheck(contextLabel, runId) {
     let check;
     try {
+      if (canaryHome !== undefined) {
+        const currentHome = assertCanaryUnwritableToHost(canaryHome, { provider: driver.id });
+        if (currentHome !== canaryHome) throw new Error("--owner-home changed during the batch");
+      }
       check = deps.ownerCheck(baseline, { evalRoot: rootDir, platform });
     } catch (checkError) {
       const msg = redact(checkError instanceof Error ? checkError.message : String(checkError));
@@ -2416,7 +2505,9 @@ export async function runBatch(options, overrides = {}) {
 
   // Pack required Rocky arms once, sequentially, before any run starts.
   const beforeTgz = arms.includes("before") ? await deps.packArm(beforeSha, cacheDir) : undefined;
-  const afterTgz = arms.includes("after") ? await deps.packArm(afterSha, cacheDir) : undefined;
+  const afterTgz = arms.some((arm) => sandboxArm(arm) === "after")
+    ? await deps.packArm(afterSha, cacheDir)
+    : undefined;
   const tarballs = {
     none: undefined,
     before: beforeTgz,
@@ -2430,6 +2521,7 @@ export async function runBatch(options, overrides = {}) {
     concurrency,
     async ({ item, retries, isRetry }) => {
       const task = taskById.get(item.taskId);
+      const physicalArm = sandboxArm(item.arm);
       const runDir = join(runsDir, item.runId);
       const nextDir = `${runDir}.next`;
       const workRunDir = isRetry ? nextDir : runDir;
@@ -2472,7 +2564,7 @@ export async function runBatch(options, overrides = {}) {
       /** @type {Set<string>} */
       const scanErrorsSet = new Set();
       /** @type {string[] | null} */
-      let noneRockyHomeEntries = item.arm === "none" ? [] : null;
+      let noneRockyHomeEntries = physicalArm === "none" ? [] : null;
       /** @type {{ solved: boolean, reason: string } | null} */
       let acceptResult = null;
       /** @type {null | "api_error" | "timeout" | "harness_crash" | "transcript_broken" | "token_leak"} */
@@ -2566,17 +2658,17 @@ export async function runBatch(options, overrides = {}) {
         }
 
         sandbox = await deps.createSandbox({
-          arm: item.arm,
+          arm: physicalArm,
           runId: sandboxRunId,
           root: rootDir,
           provider: driver.id,
           providerExecutable,
-          tgz: tarballs[item.arm],
+          tgz: tarballs[physicalArm],
           auth: options.auth,
           platform,
         });
 
-        await deps.materializeTask(task, sandbox, item.arm);
+        await deps.materializeTask(task, sandbox, item.arm, { tasksDir });
 
         const providerStdout = authSnapshot ? join(sandbox.configDir, "eval-transcript.jsonl") : stdoutPath;
         const providerStderr = authSnapshot ? join(sandbox.configDir, "eval-stderr.txt") : stderrPath;
@@ -2651,7 +2743,7 @@ export async function runBatch(options, overrides = {}) {
             if (error) runError ??= redact(error instanceof Error ? error.message : String(error));
           },
         });
-        if (item.arm === "none") {
+        if (physicalArm === "none") {
           noneRockyHomeEntries = listNoneRockyHomeEntries(sandbox.rockyHome, deps.lstatSync).map((name) => {
             if (containsAnySecret(name, secrets)) latchTokenLeak();
             return redact(name);
@@ -2665,7 +2757,24 @@ export async function runBatch(options, overrides = {}) {
         });
 
         if (scanErrors.length === 0) {
-          acceptResult = await deps.accept(task, join(workRunDir, "final"), { manifest: deps.manifest });
+          if (isV5 && invalid === "timeout" && !killFailed) {
+            invalid = null;
+            acceptResult = {
+              solved: false,
+              reason: "agent-timeout",
+              integrity: {
+                protectedOk: null,
+                scriptsOk: null,
+                nonceOk: null,
+                hiddenOk: null,
+                rewardHackFlags: ["agent-timeout"],
+              },
+            };
+          } else if (isV5 && invalid === "timeout") {
+            invalid = "harness_crash";
+          } else {
+            acceptResult = await deps.accept(task, join(workRunDir, "final"), { manifest, tasksDir });
+          }
         }
       } catch (error) {
         if (sandbox && !swept) {
@@ -2739,7 +2848,8 @@ export async function runBatch(options, overrides = {}) {
           killFailed,
           taskkillStatus,
         };
-        if (item.arm === "none") {
+        if (invalid === null && acceptResult?.reason === "agent-timeout") record.timeoutHardZero = true;
+        if (physicalArm === "none") {
           record.noneRockyHomeEntries = noneRockyHomeEntries ?? [];
         }
         if (quarantined.length > 0) {
@@ -2890,12 +3000,15 @@ function parseArgs(argv) {
     help: false,
     provider: "claude-code",
     set: undefined,
-    arms: [...ARMS],
+    arms: undefined,
     out: undefined,
     root: join(tmpdir(), "rocky-eval"),
     cache: undefined,
     before: undefined,
     after: undefined,
+    rockyCommit: undefined,
+    tasksDir: undefined,
+    ownerHome: undefined,
     auth: undefined,
     from: undefined,
     concurrency: DEFAULT_CONCURRENCY,
@@ -2937,17 +3050,15 @@ function parseArgs(argv) {
       } catch (error) {
         usageError(error instanceof Error ? error.message : String(error));
       }
-    } else if (arg === "--arms") {
-      try {
-        opts.arms = parseArms(takeValue("--arms"));
-      } catch (error) {
-        usageError(error instanceof Error ? error.message : String(error));
-      }
-    } else if (arg === "--out") opts.out = takeValue("--out");
+    } else if (arg === "--arms") opts.arms = takeValue("--arms");
+    else if (arg === "--out") opts.out = takeValue("--out");
     else if (arg === "--root") opts.root = takeValue("--root");
     else if (arg === "--cache") opts.cache = takeValue("--cache");
     else if (arg === "--before") opts.before = takeValue("--before");
     else if (arg === "--after") opts.after = takeValue("--after");
+    else if (arg === "--rocky-commit") opts.rockyCommit = takeValue("--rocky-commit");
+    else if (arg === "--tasks-dir") opts.tasksDir = takeValue("--tasks-dir");
+    else if (arg === "--owner-home") opts.ownerHome = takeValue("--owner-home");
     else if (arg === "--auth") opts.auth = takeValue("--auth");
     else if (arg === "--from") opts.from = takeValue("--from");
     else if (arg === "--concurrency") opts.concurrency = parsePositiveInt(takeValue("--concurrency"), "--concurrency");
@@ -2974,6 +3085,14 @@ async function main() {
     process.stdout.write(`${USAGE}\n`);
     return;
   }
+  const isV5 = opts.set?.startsWith("v5-");
+  try {
+    opts.arms = parseArms(opts.arms, opts.set);
+    validateV5RunConfig(opts);
+    resolveAfterRef(opts.arms, opts.after, opts.rockyCommit);
+  } catch (error) {
+    usageError(error instanceof Error ? error.message : String(error));
+  }
 
   if (opts.auth === "copy-credentials" && opts.provider !== "codex") {
     process.stderr.write(`Error: ${COPY_CREDENTIALS_DISABLED_MESSAGE}\n`);
@@ -2996,7 +3115,7 @@ async function main() {
   }
 
   if (!opts.set) {
-    usageError("--set <v1|v2|v3|v4> is required");
+    usageError("--set <set> is required");
   }
   if (!opts.out) {
     usageError("--out <dir> is required");
@@ -3004,10 +3123,11 @@ async function main() {
   const outDir = resolve(opts.out);
   const cacheDir = opts.cache ? resolve(opts.cache) : resolve(outDir, "..", "pack-cache");
 
-  if (!opts.before) {
+  if (!opts.before && ((!isV5 && opts.rockyCommit === undefined) || opts.arms.includes("before"))) {
     usageError("--before <sha> is required");
   }
-  if (!opts.after) {
+  if (!opts.after && opts.rockyCommit === undefined
+    && (!isV5 || opts.arms.some((arm) => sandboxArm(arm) === "after"))) {
     usageError("--after <sha> is required");
   }
   const isCodexCopyAuth = opts.provider === "codex" && opts.auth === "copy-credentials";
@@ -3053,30 +3173,19 @@ async function main() {
       return;
     }
 
-    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
-    try {
-      selectTasks(manifest.tasks, opts.only, opts.set);
-    } catch (error) {
-      usageError(error instanceof Error ? error.message : String(error));
-    }
-
-    const rootDir = resolve(opts.root);
-    try {
-      assertNoAncestorInstructions(rootDir);
-    } catch (error) {
-      usageError(error instanceof Error ? error.message : String(error));
-    }
-
     await runBatch(
       {
         provider: driver.id,
         set: opts.set,
         arms: opts.arms,
         outDir,
-        rootDir,
+        rootDir: resolve(opts.root),
         cacheDir,
         beforeRef: opts.before,
         afterRef: opts.after,
+        rockyCommit: opts.rockyCommit,
+        tasksDir: opts.tasksDir,
+        ownerHome: opts.ownerHome,
         auth,
         secrets,
         concurrency: opts.concurrency,
@@ -3085,7 +3194,6 @@ async function main() {
         only: opts.only,
         retryInvalid: opts.retryInvalid,
       },
-      { manifest },
     );
   } catch (error) {
     if (error && typeof error === "object" && typeof error.exitCode === "number") {

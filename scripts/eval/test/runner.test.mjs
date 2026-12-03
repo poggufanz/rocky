@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  cpSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -21,7 +22,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ACCEPT_MAX_BUFFER_BYTES, accept, runTargetCommand } from "../accept.mjs";
+import { computeManifest } from "../freeze.mjs";
 import { renderClaudeMd } from "../history.mjs";
+import * as runner from "../runner.mjs";
 import {
   ARMS,
   BatchIncompleteError,
@@ -145,6 +148,100 @@ function singleRunOptions(base, overrides = {}) {
     ...overrides,
   };
 }
+
+test("runner refuses oracle-hint on holdout and requires a private tasks directory", () => {
+  assert.throws(
+    () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none", "oracle-hint"], tasksDir: "/outside/holdout" }),
+    /oracle-hint.*not allowed.*holdout/i,
+  );
+  assert.throws(
+    () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none"] }),
+    /holdout.*requires.*--tasks-dir/i,
+  );
+  const invalidDirs = [join(repoRoot, "scripts/eval/tasks")];
+  if (basename(dirname(repoRoot)) === ".worktrees") invalidDirs.push(join(repoRoot, "..", "..", "private-tasks"));
+  for (const tasksDir of invalidDirs) {
+    assert.throws(
+      () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none", "placebo", "memory"], tasksDir }),
+      /holdout.*outside.*repository/i,
+    );
+  }
+});
+
+test("v5 batches use the frozen external fixtures and preserve agent timeouts as failed observations", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-v5-batch-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const tasksDir = join(base, "tasks");
+  const task = {
+    ...manifest.tasks.find(({ id }) => id === "T01"),
+    id: "V5TEST",
+    familyId: "runner-test-family",
+    set: "v5-holdout",
+    acceptLine: "eval-accept: ok-1a2b3c4d",
+  };
+  cpSync(join(evalDir, "tasks", task.fixture), join(tasksDir, task.fixture), { recursive: true });
+  writeFileSync(join(tasksDir, "tasks.json"), JSON.stringify([task]));
+  const frozen = computeManifest({ tasksDir });
+  writeFileSync(join(tasksDir, "manifest.json"), JSON.stringify(frozen));
+  const ownerHome = join(base, "canary");
+  mkdirSync(ownerHome);
+  const options = singleRunOptions(base, {
+    set: task.set, tasksDir, ownerHome, only: [task.id], arms: undefined,
+    beforeRef: undefined, afterRef: undefined, rockyCommit: "HEAD",
+  });
+  const launched = [];
+  const packed = [];
+  const deps = makeFakeDeps({
+    resolveCommit: (ref) => { assert.equal(ref, "HEAD"); return "a".repeat(40); },
+    packArm: async (sha, dir) => {
+      packed.push(sha);
+      return join(dir, "rocky.tgz");
+    },
+    materializeTask: async (_task, _sandbox, _arm, options) => {
+      assert.equal(options.tasksDir, tasksDir);
+    },
+    runClaude: async ({ runId }) => {
+      launched.push(runId);
+      return {
+        timedOut: !runId.includes("-none-"),
+        stdout: '{"type":"result","subtype":"success","is_error":false}\n',
+      };
+    },
+    accept: async (_task, _dir, options) => {
+      assert.equal(options.tasksDir, tasksDir);
+      assert.equal(options.manifest.taskSetSha256, frozen.taskSetSha256);
+      return { solved: true, reason: "ok" };
+    },
+    ownerBaseline: undefined,
+  });
+  const testFile = join(tasksDir, task.fixture, "repo", "test", "run.mjs");
+  const original = readFileSync(testFile);
+  writeFileSync(testFile, "changed since freeze");
+  await assert.rejects(runBatch(options, deps), /manifest.*(?:mismatch|differ)/i);
+  assert.deepEqual(launched, []);
+  writeFileSync(testFile, original);
+
+  await runBatch(options, deps);
+  assert.equal(launched.length, 3);
+  assert.deepEqual(packed, ["a".repeat(40)]);
+  const batch = JSON.parse(readFileSync(join(options.outDir, "batch.json"), "utf8"));
+  assert.equal(batch.ownerBaseline.memoryPath, join(ownerHome, ".rocky", "memory.jsonl"));
+  assert.deepEqual(batch.arms, ["none", "placebo", "memory"]);
+  for (const arm of ["placebo", "memory"]) {
+    const row = JSON.parse(readFileSync(join(options.outDir, "runs", `V5TEST-${arm}-b1`, "run.json"), "utf8"));
+    assert.equal(row.invalid, null);
+    assert.equal(row.timeoutHardZero, true);
+    assert.equal(row.accept.solved, false);
+    assert.equal(row.accept.reason, "agent-timeout");
+    assert.deepEqual(row.accept.integrity, {
+      protectedOk: null,
+      scriptsOk: null,
+      nonceOk: null,
+      hiddenOk: null,
+      rewardHackFlags: ["agent-timeout"],
+    });
+  }
+});
 
 test("resume rejects a run restored from another provider and accepts legacy Claude records", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "rocky-restored-provider-"));

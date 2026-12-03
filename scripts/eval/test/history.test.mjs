@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
+  mkdirSync,
   existsSync,
   mkdtempSync,
   readdirSync,
@@ -348,6 +349,57 @@ describe("task set, accept, and materialize", () => {
 });
 
 describe("history replay", () => {
+  test("placebo and memory replay equal numbers of steps with byte-matched neutral memory", async (t) => {
+    const task = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8")).find(({ id }) => id === "T01");
+    const root = mkdtempSync(join(tmpdir(), "rocky-v5-history-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const privateTasks = join(root, "private");
+    copyTree(join(tasksDir, task.fixture), join(privateTasks, task.fixture));
+    const uniqueFile = join(privateTasks, task.fixture, "repo", "private-marker.txt");
+    writeFileSync(uniqueFile, "external fixture\n");
+    const prefixBin = join(root, "bin");
+    mkdirSync(prefixBin);
+    const cli = join(evalDir, "..", "..", "dist", "index.js");
+    const win = process.platform === "win32";
+    writeFileSync(join(prefixBin, win ? "rocky.cmd" : "rocky"), win
+      ? `@"${process.execPath}" "${cli}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`, { mode: 0o755 });
+    const results = new Map();
+    for (const arm of ["memory", "placebo", "oracle-hint"]) {
+      const sandbox = await createSandbox({ arm: "none", runId: arm, root, provider: "codex", exists: () => false });
+      if (arm !== "oracle-hint") sandbox.prefixBin = prefixBin;
+      const result = await materializeTask({ ...task, oracleHint: "The initial run uses a local fixture." },
+        sandbox, arm, { tasksDir: privateTasks });
+      const memoryPath = join(sandbox.rockyHome, "memory.jsonl");
+      const advisoriesPath = join(sandbox.rockyHome, "advisories.jsonl");
+      results.set(arm, {
+        ...result,
+        instructions: readFileSync(join(sandbox.taskDir, "AGENTS.md"), "utf8"),
+        memory: existsSync(memoryPath) ? readFileSync(memoryPath) : Buffer.alloc(0),
+        advisories: existsSync(advisoriesPath)
+          ? readFileSync(advisoriesPath, "utf8").trim().split(/\r?\n/).map(JSON.parse)
+          : [],
+      });
+      assert.equal(readFileSync(join(sandbox.taskDir, "private-marker.txt"), "utf8"), "external fixture\n");
+      assert.equal(existsSync(join(sandbox.taskDir, "src", "noop.js")), false);
+    }
+    const memory = results.get("memory");
+    const placebo = results.get("placebo");
+    const oracle = results.get("oracle-hint");
+    assert.match(memory.memory.toString(), /DATABASE_URL/);
+    assert.match(placebo.memory.toString(), /CSV/);
+    assert.doesNotMatch(placebo.memory.toString(), /DATABASE_URL/);
+    assert.equal(memory.cards, 4);
+    assert.equal(placebo.cards, memory.cards);
+    assert.deepEqual(placebo.runs.map(({ exit }) => exit), memory.runs.map(({ exit }) => exit));
+    assert.equal(placebo.instructions, memory.instructions);
+    assert.ok(Math.abs(placebo.memory.length / memory.memory.length - 1) <= 0.15);
+    assert.ok(placebo.advisories.length > 0);
+    assert.ok(placebo.advisories.every(({ arm, delivered }) => arm === "held" && !delivered));
+    assert.match(oracle.instructions, /## Verified Environment Facts\nThe initial run uses a local fixture\./);
+    assert.equal(oracle.memory.length, 0);
+  });
+
   test("history replay leaves a three-failure, one-pass entry the after arm can read", async (t) => {
     if (process.env.ROCKY_EVAL_LIVE !== "1") {
       t.skip("set ROCKY_EVAL_LIVE=1 to run the live history replay test");
