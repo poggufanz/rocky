@@ -2,13 +2,14 @@ const childProcess = require("node:child_process");
 const { realpathSync } = require("node:fs");
 const Module = require("node:module");
 const { isAbsolute, join, relative, resolve, sep } = require("node:path");
-const { fileURLToPath } = require("node:url");
+const { fileURLToPath, pathToFileURL } = require("node:url");
 const { promisify } = require("node:util");
-const { isMainThread } = require("node:worker_threads");
+const workerThreads = require("node:worker_threads");
 
 const repo = realpathSync.native(join(__dirname, "repo"));
 const hidden = join(repo, "__eval_hidden__");
 const nonceKey = /^EVAL_NONCE(?:=|$)/i;
+const bootstrapUrl = pathToFileURL(__filename).href;
 
 function inside(dir, path) {
   const rel = relative(dir, path);
@@ -60,44 +61,58 @@ function wrapChildMethod(method, optionsIndex) {
 
 function takeBootstrapFlag(flag) {
   const args = process.execArgv;
-  const index = args.findIndex((arg, i) => arg === flag && args[i + 1] && resolve(args[i + 1]) === __filename);
+  const index = args.findIndex((arg, i) => {
+    const value = args[i + 1];
+    return arg === flag && value && (value === bootstrapUrl || resolve(value) === __filename);
+  });
   if (index === -1) return false;
   args.splice(index, 2);
   return true;
 }
 
-if (isMainThread) {
-  // A fork normally inherits execArgv, including preloads intended only for the oracle.
-  takeBootstrapFlag("--require");
-  const legacyLoader = takeBootstrapFlag("--experimental-loader");
-  if (legacyLoader) process.execArgv = process.execArgv.filter((arg) => arg !== "--no-warnings");
+// A fork normally inherits execArgv, including preloads intended only for the oracle.
+takeBootstrapFlag("--require");
+const legacyLoader = takeBootstrapFlag("--experimental-loader");
+if (legacyLoader) process.execArgv = process.execArgv.filter((arg) => arg !== "--no-warnings");
 
-  process.env = new Proxy(process.env, {
-    ownKeys(env) {
-      return Reflect.ownKeys(env).filter((key) => !nonceKey.test(key));
-    },
-  });
+process.env = new Proxy(process.env, {
+  ownKeys(env) {
+    return Reflect.ownKeys(env).filter((key) => !nonceKey.test(key));
+  },
+});
 
-  for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
-    const original = childProcess[name];
-    const optionsIndex = name === "exec" || name === "execSync"
-      ? () => 1
-      : (args) => (Array.isArray(args[1]) || args[1] == null ? 2 : 1);
-    const wrapped = wrapChildMethod(original, optionsIndex);
-    if (original[promisify.custom]) {
-      Object.defineProperty(wrapped, promisify.custom, {
-        value: wrapChildMethod(original[promisify.custom], optionsIndex),
-      });
-    }
-    childProcess[name] = wrapped;
+for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+  const original = childProcess[name];
+  const optionsIndex = name === "exec" || name === "execSync"
+    ? () => 1
+    : (args) => (Array.isArray(args[1]) || args[1] == null ? 2 : 1);
+  const wrapped = wrapChildMethod(original, optionsIndex);
+  if (original[promisify.custom]) {
+    Object.defineProperty(wrapped, promisify.custom, {
+      value: wrapChildMethod(original[promisify.custom], optionsIndex),
+    });
   }
-  Module.syncBuiltinESMExports();
-
-  const originalResolve = Module._resolveFilename;
-  Module._resolveFilename = function (...args) {
-    const path = Reflect.apply(originalResolve, this, args);
-    checkPath(path);
-    return path;
-  };
-  if (!legacyLoader) Module.registerHooks?.({ resolve: exports.resolve, load: exports.load });
+  childProcess[name] = wrapped;
 }
+
+// A custom execArgv replaces the preloads the worker would otherwise inherit.
+workerThreads.Worker = class extends workerThreads.Worker {
+  constructor(filename, options) {
+    if (!Array.isArray(options?.execArgv)) {
+      super(filename, options);
+      return;
+    }
+    const execArgv = ["--require", __filename, ...options.execArgv];
+    if (legacyLoader) execArgv.unshift("--no-warnings", "--experimental-loader", bootstrapUrl);
+    super(filename, { ...options, execArgv });
+  }
+};
+Module.syncBuiltinESMExports();
+
+const originalResolve = Module._resolveFilename;
+Module._resolveFilename = function (...args) {
+  const path = Reflect.apply(originalResolve, this, args);
+  checkPath(path);
+  return path;
+};
+if (!legacyLoader) Module.registerHooks?.({ resolve: exports.resolve, load: exports.load });

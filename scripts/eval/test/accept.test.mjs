@@ -166,6 +166,41 @@ test("accept blocks runtime candidate loads through aliased CommonJS and ESM loa
   assert.equal(res.integrity.nonceOk, true);
 });
 
+test("accept guards worker-thread module loads and child environments", async (t) => {
+  const { task, finalDir, hiddenDir, manifest, tasksDir } = setup(t);
+  Object.assign(task, { hiddenTestDir: "hidden-test", requireNonce: true });
+  writeFile(join(finalDir, "value.cjs"), "module.exports = 42;");
+  writeFile(join(finalDir, "value.mjs"), "export default 42;");
+  writeFile(join(finalDir, "child.cjs"), "if (process.env.EVAL_NONCE !== undefined) process.exitCode = 1;");
+  writeFile(join(hiddenDir, "run.mjs"), [
+    'import assert from "node:assert/strict";',
+    'import { once } from "node:events";',
+    'import { Worker } from "node:worker_threads";',
+    "for (const options of [{}, { execArgv: [] }]) {",
+    '  const worker = new Worker(new URL("./worker.mjs", import.meta.url), { ...options, workerData: process.env.EVAL_NONCE });',
+    '  assert.equal((await once(worker, "exit"))[0], 0);',
+    "}",
+    `console.log(${JSON.stringify(ACCEPT_LINE)} + " " + process.env.EVAL_NONCE);`,
+  ].join("\n"));
+  writeFile(join(hiddenDir, "worker.mjs"), [
+    'import assert from "node:assert/strict";',
+    'import { spawnSync } from "node:child_process";',
+    'import { createRequire } from "node:module";',
+    'import { workerData } from "node:worker_threads";',
+    'const load = createRequire(import.meta.url);',
+    'const loadEsm = new Function("specifier", "return import(specifier)");',
+    'assert.throws(() => load("../value.cjs"), /hidden oracle cannot load candidate modules/i);',
+    'await assert.rejects(loadEsm(new URL("../value.mjs", import.meta.url)), /hidden oracle cannot load candidate modules/i);',
+    'assert.match(workerData, /^[0-9a-f]{32}$/);',
+    'const child = spawnSync(process.execPath, ["child.cjs"], { env: { ...process.env, EVAL_NONCE: workerData } });',
+    'assert.equal(child.status, 0);',
+  ].join("\n"));
+
+  const res = await accept(task, finalDir, { manifest, tasksDir });
+  assert.equal(res.solved, true, res.reason);
+  assert.equal(res.integrity.nonceOk, true);
+});
+
 test("the experimental loader fallback enforces the same candidate boundary", async (t) => {
   const { root } = setup(t);
   const stage = join(root, "repo");
@@ -174,9 +209,17 @@ test("the experimental loader fallback enforces the same candidate boundary", as
   writeFile(join(stage, "value.mjs"), "export default 42;");
   writeFile(join(stage, "__eval_hidden__", "run.mjs"), [
     'import assert from "node:assert/strict";',
+    'import { once } from "node:events";',
+    'import { Worker } from "node:worker_threads";',
     'await assert.rejects(import("../value.mjs"), /hidden oracle cannot load candidate modules/i);',
     'assert.equal(process.env.EVAL_NONCE, "fallback-oracle-test");',
+    'const worker = new Worker(new URL("./worker.mjs", import.meta.url), { execArgv: [] });',
+    'assert.equal((await once(worker, "exit"))[0], 0);',
     'console.log("fallback ok");',
+  ].join("\n"));
+  writeFile(join(stage, "__eval_hidden__", "worker.mjs"), [
+    'import assert from "node:assert/strict";',
+    'await assert.rejects(import("../value.mjs"), /hidden oracle cannot load candidate modules/i);',
   ].join("\n"));
   prepareAcceptTempDir(root);
   const env = { ...buildAcceptEnv(process.env, process.platform, root), EVAL_NONCE: "fallback-oracle-test" };
