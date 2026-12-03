@@ -596,23 +596,31 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
 #[test]
 fn sky_plot_fits_the_card_in_a_narrow_window() {
     use crate::ui::atlas::sky_view::{BAND_LABEL_W, plot_width};
-    // A 455 px window is narrow: no sidebar column, 12 px page padding, 14 px
-    // card padding and a 1 px border on each side.
-    let avail = atlas_wiring::sky_avail_width(render::workspace_content_width(455.0, true, false));
-    assert_eq!(avail, 455.0 - 24.0 - 30.0);
+    // At the 480 px minimum viewport: no sidebar column, 66 px rail/shell
+    // chrome, 24 px page padding, and 30 px card insets leave 360 px.
+    let avail = atlas_wiring::sky_avail_width(render::workspace_content_width(480.0, true, false));
+    assert_eq!(avail, 360.0);
     assert!(plot_width(avail) + BAND_LABEL_W <= avail);
 }
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: the sidebar takes 240 px, with a 380 px inspector beside the center column.
+    // Wide: 66 px rail/shell chrome, 240 px sidebar, and 380 px inspector.
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
-        1400.0 - 240.0 - 380.0 - 24.0 - 30.0
+        1400.0 - 66.0 - 240.0 - 380.0 - 24.0 - 30.0
     );
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),
         1200.0 - 30.0
+    );
+}
+
+#[test]
+fn workspace_width_deducts_shell_chrome_from_viewport() {
+    assert_eq!(
+        render::workspace_content_width(480.0, true, false),
+        480.0 - 66.0 - 24.0
     );
 }
 

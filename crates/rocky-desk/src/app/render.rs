@@ -2,8 +2,9 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Window,
-    div, px, rgb,
+    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, px, quad,
+    rgb, size,
 };
 
 use super::{DeskView, now_ms};
@@ -40,15 +41,146 @@ use crate::ui::tooltip::back_button;
 const COMPACT_BELOW: f32 = 640.0;
 const PAGE_PADDING: f32 = 12.0;
 const SHELL_INSET: f32 = 10.0;
+const SHELL_BORDER: f32 = 1.0;
 const SHELL_RADIUS: f32 = 10.0;
+const SHELL_CHROME_W: f32 = RAIL_W + SHELL_INSET + 2.0 * SHELL_BORDER;
 const MAX_CENTER_WIDTH: f32 = 1200.0;
 
 pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
     (width
+        - SHELL_CHROME_W
         - if compact { 0.0 } else { SIDEBAR_WIDTH }
         - if side_inspector { INSPECTOR_WIDTH } else { 0.0 }
         - 2.0 * PAGE_PADDING)
-        .min(MAX_CENTER_WIDTH)
+        .clamp(0.0, MAX_CENTER_WIDTH)
+}
+
+struct ShellFrameGeometry {
+    radius: f32,
+    cutout_bounds: Bounds<Pixels>,
+    cutout_radius: f32,
+    cutout_border: f32,
+    corner_masks: [Bounds<Pixels>; 4],
+    edge_masks: [Bounds<Pixels>; 4],
+}
+
+fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFrameGeometry> {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    if r <= 0.0 {
+        return None;
+    }
+    let pad = r;
+    let cutout_bounds = Bounds::new(
+        point(bounds.origin.x - px(pad), bounds.origin.y - px(pad)),
+        size(
+            bounds.size.width + px(2.0 * pad),
+            bounds.size.height + px(2.0 * pad),
+        ),
+    );
+    let cutout_radius = r + pad;
+    // Inner arc at `r - 0.5` stays transparent inside the 1 px border (`r - 1.0`)
+    // and paints opaque `bg_shell` outside the border's outer arc (`r`).
+    let cutout_border = pad + SHELL_BORDER * 0.5;
+    let corner_size = size(px(r), px(r));
+    let corner_masks = [
+        Bounds::new(bounds.origin, corner_size),
+        Bounds::new(
+            point(bounds.top_right().x - px(r), bounds.origin.y),
+            corner_size,
+        ),
+        Bounds::new(
+            point(bounds.origin.x, bounds.bottom_left().y - px(r)),
+            corner_size,
+        ),
+        Bounds::new(
+            point(
+                bounds.bottom_right().x - px(r),
+                bounds.bottom_right().y - px(r),
+            ),
+            corner_size,
+        ),
+    ];
+    let strip = SHELL_BORDER.max(r);
+    let top = Bounds::from_corners(
+        bounds.origin,
+        bounds.top_right() + point(Pixels::ZERO, px(strip)),
+    );
+    let bottom = Bounds::from_corners(
+        bounds.bottom_left() - point(Pixels::ZERO, px(strip)),
+        bounds.bottom_right(),
+    );
+    let left = Bounds::from_corners(
+        top.bottom_left(),
+        bottom.origin + point(px(SHELL_BORDER), Pixels::ZERO),
+    );
+    let right = Bounds::from_corners(
+        top.bottom_right() - point(px(SHELL_BORDER), Pixels::ZERO),
+        bottom.top_right(),
+    );
+    Some(ShellFrameGeometry {
+        radius: r,
+        cutout_bounds,
+        cutout_radius,
+        cutout_border,
+        corner_masks,
+        edge_masks: [top, right, bottom, left],
+    })
+}
+
+/// Paints shell-colored corner cutouts and the 1 px rounded border above the
+/// inner shell's children. GPUI 0.2.2 `overflow_hidden()` clips to a rectangle,
+/// so opaque pane fills and the dither canvas otherwise leak past the corner arc.
+fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let Some(geom) = shell_frame_geometry(bounds, radius) else {
+                return;
+            };
+            let shell_hsla = Hsla::from(rgb(bg_shell));
+            let mut shell_clear = shell_hsla;
+            shell_clear.a = 0.0;
+            let cutout = quad(
+                geom.cutout_bounds,
+                Corners::all(px(geom.cutout_radius)),
+                shell_clear,
+                Edges::all(px(geom.cutout_border)),
+                shell_hsla,
+                BorderStyle::Solid,
+            );
+            for mask in geom.corner_masks {
+                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                    window.paint_quad(cutout.clone());
+                });
+            }
+
+            let border_hsla = Hsla::from(rgb(border_color));
+            let mut border_clear = border_hsla;
+            border_clear.a = 0.0;
+            let border = quad(
+                bounds,
+                Corners::all(px(geom.radius)),
+                border_clear,
+                Edges::all(px(SHELL_BORDER)),
+                border_hsla,
+                BorderStyle::Solid,
+            );
+            for mask in geom.edge_masks {
+                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                    window.paint_quad(border.clone());
+                });
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 impl DeskView {
@@ -282,9 +414,7 @@ impl DeskView {
         let settings = tab == Tab::Settings;
         let compact = width < COMPACT_BELOW;
         let side_inspector = placement == Some(InspectorPlacement::Side);
-        let inner_width = (width - RAIL_W - SHELL_INSET - 2.0).max(0.0);
-        let content_width =
-            workspace_content_width(inner_width, compact || settings, side_inspector);
+        let content_width = workspace_content_width(width, compact || settings, side_inspector);
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -430,14 +560,14 @@ impl DeskView {
             )
             .child(scroller);
         let mut inner_shell = div()
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .size_full()
             .rounded(px(SHELL_RADIUS))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
+            .p(px(SHELL_BORDER))
             .overflow_hidden()
             .bg(rgb(theme.bg_canvas));
         if compact {
@@ -476,6 +606,11 @@ impl DeskView {
                 Self::on_card_action,
             ));
         }
+        inner_shell = inner_shell.child(shell_frame_overlay(
+            theme.bg_shell,
+            theme.border_subtle,
+            SHELL_RADIUS,
+        ));
         let nav_rail = rail(
             theme,
             lang,
@@ -856,5 +991,47 @@ impl DeskView {
             Self::close_modal,
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_frame_geometry_aligns_cutout_arc_and_clamps_small_bounds() {
+        let bounds = Bounds::new(point(px(54.0), px(44.0)), size(px(800.0), px(600.0)));
+        let geom = shell_frame_geometry(bounds, SHELL_RADIUS).expect("valid shell bounds");
+        assert_eq!(geom.radius, SHELL_RADIUS);
+        // Cutout shares the exact corner center as the 1 px outer border.
+        assert_eq!(
+            geom.cutout_bounds.origin + point(px(geom.cutout_radius), px(geom.cutout_radius)),
+            bounds.origin + point(px(SHELL_RADIUS), px(SHELL_RADIUS))
+        );
+        // Cutout inner arc sits at `r - 0.5`: transparent inside `r - 1.0`, opaque outside `r`.
+        assert_eq!(geom.cutout_radius - geom.cutout_border, SHELL_RADIUS - 0.5);
+        // Cutout outer circle encloses the sharp corner vertex at `r * sqrt(2)`.
+        assert!(geom.cutout_radius > SHELL_RADIUS * std::f32::consts::SQRT_2);
+        for mask in geom.corner_masks {
+            assert_eq!(mask.size, size(px(SHELL_RADIUS), px(SHELL_RADIUS)));
+            assert!(mask.origin.x >= bounds.origin.x && mask.origin.y >= bounds.origin.y);
+            assert!(
+                mask.bottom_right().x <= bounds.bottom_right().x
+                    && mask.bottom_right().y <= bounds.bottom_right().y
+            );
+        }
+
+        let small = Bounds::new(point(px(0.0), px(0.0)), size(px(12.0), px(16.0)));
+        assert_eq!(
+            shell_frame_geometry(small, SHELL_RADIUS).unwrap().radius,
+            6.0
+        );
+        assert!(
+            shell_frame_geometry(
+                Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0))),
+                SHELL_RADIUS
+            )
+            .is_none()
+        );
     }
 }

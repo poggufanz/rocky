@@ -102,11 +102,26 @@ fn rail_tooltip(item: RailItem, lang: UiLang, summary: &str) -> String {
     }
 }
 
+fn rail_tooltip_lines(
+    item: RailItem,
+    lang: UiLang,
+    badge: Option<Status>,
+    summary: &str,
+) -> Vec<TooltipLine> {
+    let mut lines = vec![TooltipLine::text(rail_tooltip(item, lang, summary))];
+    if item == RailItem::Connections
+        && let Some(status) = badge
+    {
+        lines.push(TooltipLine::text(tr(lang, &Msg::Status(status))));
+    }
+    lines
+}
+
 struct RailButton {
     item: RailItem,
     active: bool,
     badge: Option<Status>,
-    tooltip: String,
+    tooltip: Vec<TooltipLine>,
 }
 
 fn rail_button<T: 'static>(
@@ -161,19 +176,14 @@ fn rail_button<T: 'static>(
                 .bg(rgb(theme.status_colors(status).dot)),
         );
     }
-    let btn = live_tooltip(
-        format!("tooltip:{id}"),
-        theme,
-        vec![TooltipLine::text(spec.tooltip)],
-        btn,
-    );
+    let btn = live_tooltip(format!("tooltip:{id}"), theme, spec.tooltip, btn);
     let mut slot = div()
         .relative()
-        .w_full()
-        .h(px(ITEM_SIZE))
+        .size(px(ITEM_SIZE))
         .flex()
         .items_center()
-        .justify_center();
+        .justify_center()
+        .child(btn);
     if spec.active {
         slot = slot.child(
             div()
@@ -182,11 +192,11 @@ fn rail_button<T: 'static>(
                 .top(px((ITEM_SIZE - ACTIVE_BAR_H) / 2.0))
                 .w(px(ACTIVE_BAR_W))
                 .h(px(ACTIVE_BAR_H))
-                .rounded_r(px(2.0))
+                .rounded(px(2.0))
                 .bg(rgb(theme.brand)),
         );
     }
-    slot.child(btn)
+    slot
 }
 
 /// Renders the far-left shell rail with top navigation and bottom utility controls.
@@ -203,13 +213,14 @@ pub fn rail<T: 'static>(
     let mut top = div().flex().flex_col().items_center().w_full().gap(px(4.0));
     let mut bottom = div().flex().flex_col().items_center().w_full().gap(px(4.0));
     for item in rail_items() {
+        let item_badge = (item == RailItem::Connections).then_some(badge).flatten();
         let row = rail_button(
             theme,
             RailButton {
                 item,
                 active: item == active,
-                badge: (item == RailItem::Connections).then_some(badge).flatten(),
-                tooltip: rail_tooltip(item, lang, &summary),
+                badge: item_badge,
+                tooltip: rail_tooltip_lines(item, lang, item_badge, &summary),
             },
             cx,
             on,
@@ -294,5 +305,38 @@ mod tests {
             rail_tooltip(RailItem::Settings, UiLang::Id, ""),
             "Pengaturan"
         );
+    }
+
+    #[test]
+    fn connections_tooltip_distinguishes_badge_status_with_identical_counts() {
+        for (lang, summary, needs_you_status, failed_status) in [
+            (
+                UiLang::En,
+                "0 agents connected \u{00b7} 1 notice",
+                "needs you",
+                "failed",
+            ),
+            (
+                UiLang::Id,
+                "0 agen terhubung \u{00b7} 1 catatan",
+                "perlu Anda",
+                "gagal",
+            ),
+        ] {
+            let clean = rail_tooltip_lines(RailItem::Connections, lang, None, summary);
+            let notice =
+                rail_tooltip_lines(RailItem::Connections, lang, Some(Status::NeedsYou), summary);
+            let failed =
+                rail_tooltip_lines(RailItem::Connections, lang, Some(Status::Failed), summary);
+
+            assert_eq!(clean.len(), 1);
+            assert_eq!(notice.len(), 2);
+            assert_eq!(failed.len(), 2);
+            assert_eq!(notice[0], clean[0]);
+            assert_eq!(failed[0], clean[0]);
+            assert_eq!(notice[1], TooltipLine::text(needs_you_status));
+            assert_eq!(failed[1], TooltipLine::text(failed_status));
+            assert_ne!(notice, failed);
+        }
     }
 }
