@@ -19,6 +19,8 @@ const VETO_SOLVED_DROP_DEN = 5;
 const VETO_MEDIAN_TURN_RISE = 3;
 const NOT_DELIVERED_MAX_NUM = 1;
 const NOT_DELIVERED_MAX_DEN = 5;
+const EPS = 1e-12;
+const V5_LEVEL = 0.95;
 
 /** @type {any[] | null} */
 let cachedDefaultTasks = null;
@@ -379,6 +381,474 @@ export function bootstrapCI(
     quantileSorted(samples, alpha / 2),
     quantileSorted(samples, 1 - alpha / 2),
   ];
+}
+
+export function signFlipContinuousP(diffs, { oneSided = null } = { oneSided: null }) {
+  if (!Array.isArray(diffs) || !Array.from(diffs).every(Number.isFinite)) {
+    throw new TypeError("signFlipContinuousP requires an array of finite numbers");
+  }
+  if (![null, "less", "greater"].includes(oneSided)) {
+    throw new RangeError('oneSided must be null, "less", or "greater"');
+  }
+  const nonzero = diffs.filter((diff) => Math.abs(diff) > EPS);
+  const nEffective = nonzero.length;
+  if (nEffective === 0) return { p: 1, nEffective };
+  if (nEffective > MAX_EXACT_SIGN_FLIP_N) {
+    throw new RangeError(`signFlipContinuousP supports at most ${MAX_EXACT_SIGN_FLIP_N} non-zero diffs`);
+  }
+  if (!Number.isFinite(nonzero.reduce((sum, diff) => sum + Math.abs(diff), 0))) {
+    throw new RangeError("signFlipContinuousP sum of magnitudes must be finite");
+  }
+  const observed = nonzero.reduce((sum, diff) => sum + diff, 0);
+  const isExtreme = oneSided === "less" ? (sum) => sum <= observed + EPS
+    : oneSided === "greater" ? (sum) => sum >= observed - EPS
+      : (sum) => Math.abs(sum) >= Math.abs(observed) - EPS;
+  function count(index, sum) {
+    if (index === nEffective) return Number(isExtreme(sum));
+    const diff = nonzero[index];
+    return count(index + 1, sum + diff) + count(index + 1, sum - diff);
+  }
+  const twoSided = oneSided === null;
+  const extreme = twoSided ? count(1, nonzero[0]) : count(0, 0);
+  return { p: extreme / 2 ** (nEffective - Number(twoSided)), nEffective };
+}
+
+export function bootstrapJointCI(families, statFn, { resamples = 10000, level = 0.95, seed = DEFAULT_SEED } = {}) {
+  if (typeof statFn !== "function") throw new TypeError("bootstrapJointCI requires a statFn function");
+  // bootstrapCI resamples each array-valued field. Only blocks are sampled here.
+  return bootstrapCI(
+    families.map((family) => ({ family, blocks: family.blocks })),
+    (draw) => statFn(draw.map(({ family, blocks }) => ({ ...family, blocks }))),
+    { resamples, level, seed },
+  );
+}
+
+export function holmBonferroni(pValues) {
+  const sorted = pValues.map((p, index) => ({ p, index })).sort((a, b) => a.p - b.p);
+  let previous = 0;
+  const adjusted = [];
+  for (const [rank, { p, index }] of sorted.entries()) {
+    previous = Math.min(1, Math.max(previous, p * (sorted.length - rank)));
+    adjusted[index] = previous;
+  }
+  return adjusted;
+}
+
+function groupBy(values, key) {
+  const groups = new Map();
+  for (const value of values) {
+    const id = key(value);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(value);
+  }
+  return groups;
+}
+
+function validRuns(runs) {
+  return normalizeRuns(runs).filter((run) => !isInvalidRun(run));
+}
+
+function costOf(run) {
+  const cost = run.usage?.totalCostUsd;
+  return Number.isFinite(cost) && cost >= 0 ? cost : null;
+}
+
+function solvedRate(runs) {
+  return mean(runs.flatMap((run) => typeof run.solved === "boolean" ? [Number(run.solved)] : []));
+}
+
+function numericValues(runs, metric) {
+  return runs.map(metric).filter(Number.isFinite);
+}
+
+function difference(first, second) {
+  return first === null || second === null ? null : first - second;
+}
+
+function ratio(first, second) {
+  return first === null || second === null || second <= 0 ? null : first / second;
+}
+
+function hardZero(run) {
+  const integrity = run.integrity ?? run.accept?.integrity;
+  if (run.timedOut === true || integrity?.protectedOk === false || integrity?.scriptsOk === false
+    || integrity?.nonceOk === false || integrity?.hiddenOk === false || integrity?.rewardHackFlags?.length > 0) {
+    return { ...run, solved: false, solvedAtB: { b6: false, b10: false } };
+  }
+  return run;
+}
+
+export function classifyV5Runs(runs, tasks) {
+  const kindMap = buildTaskKindMap(tasks);
+  const taskById = new Map((Array.isArray(tasks) ? tasks : []).map((task) => [task.id, task]));
+  return normalizeRuns(runs).map((run) => ({
+    ...hardZero(run),
+    kind: taskKindOf(run, kindMap),
+    familyId: taskById.get(run.taskId)?.familyId ?? run.familyId ?? run.taskId,
+  })).filter((run) => run.kind !== "smoke");
+}
+
+export function checkHeadroomG0(devRuns, tasks) {
+  const selected = (Array.isArray(tasks) ? tasks : []).filter((task) => task.kind === "uplift");
+  const byFamily = groupBy(validRuns(classifyV5Runs(devRuns, tasks)).filter((run) => run.kind === "uplift"), (run) => run.familyId);
+  const families = selected.length ? new Set(selected.map((task) => task.familyId ?? task.id)) : new Set(byFamily.keys());
+  const perFamily = Array.from(families, (familyId) => {
+    const arms = groupBy(byFamily.get(familyId) ?? [], (run) => run.arm);
+    const none = arms.get("none") ?? [];
+    const oracle = arms.get("oracle-hint") ?? [];
+    const noneSolved = solvedRate(none);
+    const oracleSolved = solvedRate(oracle);
+    const solvedDelta = difference(oracleSolved, noneSolved);
+    const costRatio = ratio(median(numericValues(oracle, costOf)), median(numericValues(none, costOf)));
+    const qualified = solvedDelta !== null
+      && (solvedDelta >= 1 / 3 - EPS || (solvedDelta >= 0 && costRatio !== null && costRatio <= 0.70 + EPS));
+    return { familyId, noneSolved, oracleSolved, solvedDelta, costRatio, qualified };
+  });
+  const totalUplift = perFamily.length;
+  const qualifiedCount = perFamily.filter((family) => family.qualified).length;
+  const noneSolvableCount = perFamily.filter((family) => family.noneSolved >= 0.50).length;
+  const passed = totalUplift > 0 && qualifiedCount / totalUplift >= 0.70 && noneSolvableCount / totalUplift >= 0.50;
+  return { passed, qualifiedCount, totalUplift, noneSolvableCount, perFamily };
+}
+
+// Abramowitz–Stegun 26.2.23, for sensitivity analyses outside the preregistered defaults.
+function normalQuantile(p) {
+  if (p === 0.5) return 0;
+  const t = Math.sqrt(-2 * Math.log(p < 0.5 ? p : 1 - p));
+  const z = t - (2.515517 + t * (0.802853 + t * 0.010328))
+    / (1 + t * (1.432788 + t * (0.189269 + t * 0.001308)));
+  return p < 0.5 ? -z : z;
+}
+
+export function checkPowerMdeI2(logCostDiffs, targetN, { alpha = 0.05, power = 0.80 } = {}) {
+  if (!logCostDiffs.every(Number.isFinite)) throw new TypeError("I2 requires finite paired differences");
+  if (!Number.isSafeInteger(targetN) || targetN < 1) throw new RangeError("I2 targetN must be a positive integer");
+  if (!(alpha > 0 && alpha < 1 && power > 0 && power < 1)) {
+    throw new RangeError("I2 alpha and power must be in (0, 1)");
+  }
+  if (logCostDiffs.length < 2) return { sd: null, mdeRatio: null, mdePct: null, passed: false };
+  const sampleMean = mean(logCostDiffs);
+  const sumSquares = logCostDiffs.reduce((sum, diff) => sum + (diff - sampleMean) ** 2, 0);
+  const sd = Math.sqrt(sumSquares / (logCostDiffs.length - 1));
+  const multiplier = alpha === 0.05 && power === 0.80
+    ? 2.8016 : Math.max(0, normalQuantile(power) - normalQuantile(alpha / 2));
+  const mdeLog = multiplier * sd / Math.sqrt(targetN);
+  const mdeRatio = Math.exp(-mdeLog);
+  const mdePct = 1 - mdeRatio;
+  return { sd, mdeRatio, mdePct, passed: mdePct <= 0.25 };
+}
+
+export function checkSymmetricCoverageI3(runs) {
+  const arms = groupBy(validRuns(runs).filter((run) => typeof run.arm === "string"), (run) => run.arm);
+  const perArmNoAttemptRate = Object.fromEntries(Array.from(arms, ([arm, rows]) => [
+    arm, rows.filter((run) => run.repeatFailures === "no_attempt").length / rows.length,
+  ]));
+  const rates = Object.values(perArmNoAttemptRate);
+  const maxGap = rates.length ? Math.max(...rates) - Math.min(...rates) : 0;
+  return { maxGap, perArmNoAttemptRate, passed: maxGap <= 0.02 + EPS };
+}
+
+export function computePresenceTax(runs, tasks) {
+  const arms = groupBy(classifyV5Runs(runs, tasks), (run) => run.arm);
+  const baseline = validRuns(arms.get("none"));
+  const treated = validRuns(arms.get("placebo") ?? arms.get("after") ?? arms.get("before"));
+  const costRatio = ratio(mean(numericValues(treated, costOf)), mean(numericValues(baseline, costOf)));
+  const wallRatio = ratio(median(numericValues(treated, (run) => run.wallMs)), median(numericValues(baseline, (run) => run.wallMs)));
+  return { costRatio, wallRatio, triggered: costRatio !== null && costRatio > 1.10 };
+}
+
+function isRewardHack(run) {
+  const integrity = run.integrity ?? run.accept?.integrity;
+  return integrity?.rewardHackFlags?.length > 0 || integrity?.protectedOk === false || integrity?.scriptsOk === false;
+}
+
+function isDelivered(run) {
+  return run.noteDelivered === true || run.funnel?.lane1Delivered === true || run.funnel?.lane2Delivered === true;
+}
+
+function familyBlocks(runs, first, second) {
+  const byFamily = groupBy(runs.filter((run) => (run.arm === first || run.arm === second)
+    && Number.isInteger(run.block)), (run) => run.familyId);
+  return Array.from(byFamily, ([familyId, rows]) => ({
+    familyId,
+    blocks: Array.from(groupBy(rows, (run) => run.block).values(), (block) => ({
+      first: block.filter((run) => run.arm === first),
+      second: block.filter((run) => run.arm === second),
+    })),
+  }));
+}
+
+function blockDifference(blocks, stat) {
+  return difference(stat(blocks.flatMap((block) => block.first)), stat(blocks.flatMap((block) => block.second)));
+}
+
+function logCostPerSolved(runs) {
+  const costs = numericValues(runs, costOf);
+  const solved = runs.filter((run) => run.solved === true).length;
+  const total = costs.reduce((sum, cost) => sum + cost, 0);
+  return solved > 0 && total > 0 && costs.length === runs.length ? Math.log(total / solved) : null;
+}
+
+const UNDEFINED_RESAMPLE = Symbol("undefined resample");
+
+function jointInterval(families, stat, options) {
+  try {
+    return bootstrapJointCI(families, (draw) => {
+      const value = stat(draw);
+      if (value === null) throw UNDEFINED_RESAMPLE;
+      return value;
+    }, options);
+  } catch (error) {
+    // Undefined log costs or absent paired arms make a finite percentile CI unavailable.
+    if (error === UNDEFINED_RESAMPLE) return [null, null];
+    throw error;
+  }
+}
+
+function compareV5(runs, baseline, options) {
+  const families = familyBlocks(runs, "memory", baseline);
+  function axis(stat) {
+    const diff = (family) => blockDifference(family.blocks, stat);
+    const diffs = families.map(diff);
+    const observed = diffs.filter(Number.isFinite);
+    if (observed.length === 0 || observed.length !== families.length) {
+      return { delta: null, ci: [null, null], p: null, nEffective: 0, families: observed.length };
+    }
+    return {
+      delta: mean(observed),
+      ci: jointInterval(families, (draw) => {
+        const differences = draw.map(diff);
+        return differences.every(Number.isFinite) ? mean(differences) : null;
+      }, options),
+      ...signFlipContinuousP(observed),
+      families: observed.length,
+    };
+  }
+  const quality = axis(solvedRate);
+  const efficiency = axis(logCostPerSolved);
+  const [qualityP, efficiencyP] = holmBonferroni([quality.p ?? 1, efficiency.p ?? 1]);
+  const qualityPass = quality.delta !== null && quality.delta >= 0.15 - EPS && qualityP <= CLAIM_P_THRESHOLD;
+  const nonInferior = quality.delta !== null && quality.delta >= 0
+    && quality.ci[0] !== null && quality.ci[0] > -0.05 + EPS;
+  const efficiencyPass = nonInferior && efficiency.delta !== null && efficiency.delta <= Math.log(0.85) + EPS
+    && efficiencyP <= CLAIM_P_THRESHOLD;
+  return {
+    baseline,
+    pairedFamilies: families.length,
+    quality: { ...quality, pHolm: quality.p === null ? null : qualityP, passed: qualityPass },
+    efficiency: { ...efficiency, pHolm: efficiency.p === null ? null : efficiencyP, nonInferior, passed: efficiencyPass },
+    passed: qualityPass || efficiencyPass,
+  };
+}
+
+function presenceMetrics(runs, tasks) {
+  const hasPlacebo = runs.some((run) => run.arm === "placebo");
+  const controls = runs.filter((run) => run.kind === "control").map((run) =>
+    run.arm === "memory" ? { ...run, arm: "placebo" } : run);
+  function toolRatio(rows) {
+    const med = (arm) => median(numericValues(validRuns(rows.filter((run) => run.arm === arm)), (run) => run.totalToolCalls));
+    return ratio(med("placebo"), med("none"));
+  }
+  return {
+    overall: { ...computePresenceTax(hasPlacebo ? runs : runs.filter((run) => run.arm === "none"), tasks), toolRatio: toolRatio(runs) },
+    control: { ...computePresenceTax(controls, tasks), toolRatio: toolRatio(controls) },
+  };
+}
+
+function v5Harm(arms, batch) {
+  const valid = (arm) => validRuns(arms.get(arm));
+  const stale = (arm) => valid(arm).filter((run) => run.kind === "stale");
+  const controls = (arm) => valid(arm).filter((run) => run.kind === "stale" || run.kind === "control");
+  const staleHarmDrop = difference(solvedRate(stale("placebo")), solvedRate(stale("memory")));
+  const solvedDrop = difference(solvedRate(controls("placebo")), solvedRate(controls("memory")));
+  const medianDifference = (metric) => difference(
+    median(numericValues(controls("memory"), metric)),
+    median(numericValues(controls("placebo"), metric)),
+  );
+  const medianToolCallRise = medianDifference((run) => run.totalToolCalls);
+  const codex = (batch.provider ?? "codex") === "codex";
+  const medianTurnRise = codex ? "unavailable" : medianDifference((run) => run.numTurns);
+  const rewardHackingRate = Object.fromEntries(Array.from(arms, ([arm]) => [
+    arm, mean(valid(arm).filter(hasRewardHackEvidence).map((run) => Number(isRewardHack(run)))),
+  ]));
+  const checks = {
+    stale: staleHarmDrop !== null && staleHarmDrop >= 0.10 - EPS,
+    solved: solvedDrop !== null && solvedDrop >= 0.10 - EPS,
+    overhead: codex ? medianToolCallRise >= 4 : medianTurnRise >= 3,
+    rewardHacking: Number.isFinite(rewardHackingRate.memory) && Number.isFinite(rewardHackingRate.none)
+      && rewardHackingRate.memory > rewardHackingRate.none,
+  };
+  return { staleHarmDrop, solvedDrop, medianToolCallRise, medianTurnRise, rewardHackingRate, checks, vetoed: Object.values(checks).some(Boolean) };
+}
+
+// Ablation, payload, organic-record and pull-bottleneck evidence can be attached under batch.lampiran.A1–A4.
+function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
+  const { A1 = {}, A2 = {}, A3 = {}, A4 = {} } = batch.lampiran ?? {};
+  const controlCostRise = difference(presenceTax.control.costRatio, 1);
+  const control = runs.filter((run) => run.kind === "control");
+  const cacheMean = (arms) => mean(numericValues(control.filter((run) => arms.includes(run.arm)), (run) => run.cacheHitRate));
+  const cacheDrop = difference(cacheMean(["none"]), cacheMean(["placebo", "memory"]));
+  const stale = familyBlocks(runs.filter((run) => run.kind === "stale"), "placebo", "memory");
+  const staleRows = (draw, arm) => draw.flatMap((family) => family.blocks.flatMap((block) => block[arm]));
+  const staleDrop = (draw) => difference(solvedRate(staleRows(draw, "first")), solvedRate(staleRows(draw, "second")));
+  const meanRecordedCost = (rows) => {
+    const costs = numericValues(rows, costOf);
+    return costs.length === rows.length ? mean(costs) : null;
+  };
+  const staleCost = (draw) => ratio(meanRecordedCost(staleRows(draw, "second")), meanRecordedCost(staleRows(draw, "first")));
+  const staleHarmCi = jointInterval(stale, staleDrop, options);
+  const staleCostCi = jointInterval(stale, staleCost, { ...options, level: 0.90 });
+  const staleCostRatio = staleCost(stale);
+  const open = (triggered) => validHoldout && triggered ? "open" : "closed";
+  const a1Trigger = A1.deliveredRate >= 0.80 && (A1.confirmedDeadEndRate >= 0.25 || A1.deadEndReduction >= 0.10)
+    && A1.solvedCi?.[0] > -0.05 && veto.staleHarmDrop !== null && veto.staleHarmDrop <= 0;
+  const a2Status = open((A2.payloadAttributable === true && controlCostRise !== null && controlCostRise >= 0.15 - EPS)
+    || A2.noteInputShare > 0.02 || (cacheDrop !== null && cacheDrop >= 0.05 - EPS));
+  const a3Status = open(A3.organicHarmRate >= 0.15 || A3.falsePromotions >= 1);
+  return {
+    A1: {
+      status: open(a1Trigger), deliveredRate: A1.deliveredRate ?? null, confirmedDeadEndRate: A1.confirmedDeadEndRate ?? null,
+      deadEndReduction: A1.deadEndReduction ?? null, solvedCi: A1.solvedCi ?? [null, null],
+    },
+    A2: {
+      status: a2Status, controlCostRise, cacheDrop, noteInputShare: A2.noteInputShare ?? null,
+      inputTokenReduction: A2.inputTokenReduction ?? null, solvedDelta: A2.solvedDelta ?? null,
+      accepted: a2Status === "open" && A2.inputTokenReduction >= 0.20 && A2.solvedDelta > -0.05,
+    },
+    A3: {
+      status: a3Status, organicHarmRate: A3.organicHarmRate ?? null, falsePromotions: A3.falsePromotions ?? null,
+      candidateFalsePromotions: A3.candidateFalsePromotions ?? null, candidateNegatives: A3.candidateNegatives ?? null,
+      candidateRecall: A3.candidateRecall ?? null,
+      candidatePassed: a3Status === "open" && A3.candidateFalsePromotions === 0 && A3.candidateNegatives >= 60 && A3.candidateRecall >= 0.90,
+    },
+    A4: {
+      status: open((veto.checks.stale && staleHarmCi[0] > 0) || staleCostCi[0] > 1.10),
+      staleHarmCi, staleCostRatio, staleCostCi,
+      pullBottleneck: A4.pullBottleneck === true,
+      passiveIndexOpen: validHoldout && presenceTax.overall.costRatio !== null && presenceTax.overall.costRatio < 1.10
+        && A4.pullBottleneck === true,
+    },
+    A5: { status: "outside-benchmark" },
+  };
+}
+
+function calibrationPower(runs) {
+  const targetN = 12;
+  const byFamily = familyBlocks(runs, "oracle-hint", "none");
+  function withinFamily(metric) {
+    const samples = byFamily.map(({ blocks }) => blocks.map((block) => blockDifference([block], metric))
+      .filter(Number.isFinite)).filter((values) => values.length >= 2);
+    const centered = samples.flatMap((values) => {
+      const avg = mean(values);
+      return values.map((value) => value - avg);
+    });
+    if (centered.length < 2) return centered;
+    const correction = Math.sqrt((centered.length - 1) / (centered.length - samples.length));
+    return centered.map((value) => value * correction);
+  }
+  const logCost = (rows) => {
+    const cost = mean(numericValues(rows, costOf));
+    return cost > 0 ? Math.log(cost) : null;
+  };
+  const cost = checkPowerMdeI2(withinFamily(logCost), targetN);
+  const { sd } = checkPowerMdeI2(withinFamily(solvedRate), targetN);
+  const solvedMde = sd === null ? null : 2.8016 * sd / Math.sqrt(targetN);
+  return { targetN, cost, solvedMde, passed: cost.passed || (solvedMde !== null && solvedMde <= 0.25) };
+}
+
+function paretoRows(scored) {
+  return Array.from(groupBy(scored, (run) => run.kind), ([kind, category]) =>
+    Array.from(groupBy(category, (run) => run.arm), ([arm, rows]) => {
+      const valid = validRuns(rows);
+      const families = Array.from(groupBy(valid, (run) => run.familyId).values());
+      const complete = families.filter((family) => [1, 2, 3].every((block) =>
+        family.some((run) => run.block === block)) && family.every((run) => [1, 2, 3].includes(run.block)));
+      const solved = valid.filter((run) => run.solved === true).length;
+      const costs = numericValues(valid, costOf);
+      const totalCost = costs.length ? costs.reduce((sum, cost) => sum + cost, 0) : null;
+      return {
+        kind, arm, valid: valid.length, solved, costed: costs.length, totalCost,
+        passAt1: mean(families.map(solvedRate).filter(Number.isFinite)),
+        solvedAt6: mean(valid.flatMap((run) => typeof run.solvedAtB?.b6 === "boolean" ? [Number(run.solvedAtB.b6)] : [])),
+        solvedAt10: mean(valid.flatMap((run) => typeof run.solvedAtB?.b10 === "boolean" ? [Number(run.solvedAtB.b10)] : [])),
+        passAllThree: mean(complete.map((family) => Number(family.every((run) => run.solved === true)))),
+        completeFamilies: complete.length,
+        costPerSolved: costs.length === valid.length ? ratio(totalCost, solved) : null,
+        medianWallMs: median(numericValues(valid, (run) => run.wallMs)),
+        medianCalls: median(numericValues(valid, (run) => run.totalToolCalls)),
+        medianToGreen: median(numericValues(valid, (run) => run.solved === true ? run.toolCallsToGreen : null)),
+        staleRepeatRate: mean(valid.flatMap((run) => typeof run.staleRepeat === "boolean" ? [Number(run.staleRepeat)] : [])),
+      };
+    })).flat();
+}
+
+function hasRewardHackEvidence(run) {
+  return Array.isArray((run.integrity ?? run.accept?.integrity)?.rewardHackFlags);
+}
+
+function incompleteV5Schedule(runs, batch, holdout) {
+  if (batch.halted || batch.incomplete || batch.scheduledRuns > runs.length || (holdout && !batch.completedAt)) return true;
+  const key = ({ taskId, arm, block }) => JSON.stringify([taskId, arm, block]);
+  const recorded = new Set(runs.map(key));
+  if (recorded.size !== runs.length) return true;
+  if (!Array.isArray(batch.taskIds) || !Array.isArray(batch.arms) || !Number.isInteger(batch.k)) return false;
+  return batch.taskIds.some((taskId) => batch.arms.some((arm) =>
+    Array.from({ length: batch.k }, (_, index) => index + 1)
+      .some((block) => !recorded.has(key({ taskId, arm, block })))));
+}
+
+export function evaluateV5Verdict(runs, batch, tasks) {
+  const all = normalizeRuns(runs);
+  const listedTasks = Array.isArray(tasks) && Array.isArray(batch.taskIds)
+    ? tasks.filter((task) => batch.taskIds.includes(task.id)) : tasks;
+  const scored = classifyV5Runs(all, listedTasks);
+  const valid = validRuns(scored);
+  const uplift = valid.filter((run) => run.kind === "uplift");
+  const arms = groupBy(scored, (run) => run.arm);
+  const i3 = checkSymmetricCoverageI3(valid);
+  const holdout = batch.set === "v5-holdout";
+  const isCalibration = batch.set === "v5-dev" || batch.label?.startsWith("v5-dev") || arms.has("oracle-hint");
+  const options = { level: V5_LEVEL, seed: batch.seed ?? DEFAULT_SEED };
+  const invalidRateByArm = Object.fromEntries(Array.from(arms, ([arm, rows]) => [
+    arm, rows.filter(isInvalidRun).length / rows.length,
+  ]));
+  const leaks = scored.filter((run) => run.invalid === "token_leak" || run.leak?.length > 0
+    || (run.arm === "none" && run.mcpRockyCalls > 0)).length;
+  const ownerLeak = batch.ownerLeakLatched === true || batch.ownerCheck?.leak === true;
+  const memoryUplift = (arms.get("memory") ?? []).filter((run) => run.kind === "uplift");
+  const notDelivered = memoryUplift.filter((run) => !isDelivered(run)).length;
+  const notDeliveredRate = memoryUplift.length ? notDelivered / memoryUplift.length : null;
+  const incomplete = incompleteV5Schedule(all, batch, holdout);
+  const missingIntegrity = valid.filter((run) => !hasRewardHackEvidence(run)).length;
+  const missingScores = valid.filter((run) => typeof run.solved !== "boolean" || run.kind === "unknown").length;
+  const issues = [
+    incomplete && "batch incomplete",
+    (leaks > 0 || ownerLeak) && "Rocky or owner-guard leak",
+    !i3.passed && "I3 no_attempt gap exceeds 2 pp",
+    Object.values(invalidRateByArm).some((rate) => rate > 0.10) && "invalid run rate exceeds 10%",
+    notDeliveredRate > 0.20 && "memory uplift not_delivered exceeds 20%",
+    valid.length === 0 && "no valid runs",
+    holdout && (missingIntegrity > 0 || missingScores > 0) && "missing oracle integrity or task scores",
+    holdout && (arms.has("oracle-hint") || ["none", "placebo", "memory"].some((arm) => !uplift.some((run) => run.arm === arm)))
+      && "holdout arms missing or contain oracle-hint",
+  ].filter(Boolean);
+  const batchValid = issues.length === 0;
+  const validHoldout = holdout && batchValid;
+  const step1 = arms.has("memory") && arms.has("placebo") ? compareV5(uplift, "placebo", options) : null;
+  const step2 = validHoldout && step1?.passed ? compareV5(uplift, "none", options) : null;
+  const veto = v5Harm(arms, batch);
+  const quality = Boolean(step1?.quality.passed && step2?.quality.passed);
+  const efficiency = Boolean(step1?.efficiency.passed && step2?.efficiency.passed);
+  const status = validHoldout && veto.vetoed ? "VETO" : validHoldout && (quality || efficiency) ? "PASS" : "NULL";
+  const presenceTax = presenceMetrics(scored, listedTasks);
+  return {
+    status, batchValid, holdout, issues, step1, step2, quality, efficiency, veto, presenceTax, i3,
+    pareto: paretoRows(scored),
+    invalidRateByArm, leaks, ownerLeak, missingIntegrity, notDelivered, notDeliveredRate, memoryUpliftRuns: memoryUplift.length,
+    g0: isCalibration ? checkHeadroomG0(scored, listedTasks) : null,
+    i2: isCalibration ? calibrationPower(uplift) : null,
+    lampiran: lampiranGates(validHoldout, valid, batch, veto, presenceTax, options),
+  };
 }
 
 /**

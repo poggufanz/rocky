@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as analysis from "../analyze.mjs";
 import {
   bootstrapCI,
+  mean,
   perTaskMeans,
   signFlipP,
   verdict,
@@ -35,6 +37,226 @@ function makeRun(overrides) {
     ...overrides,
   };
 }
+
+test("signFlipContinuousP computes exact two-sided and one-sided p-values without 1/lcm grid distortion", () => {
+  const { signFlipContinuousP } = analysis;
+  const diffs = [-0.21, -0.18, -0.15, -0.24, -0.19, -0.17];
+  const twoSided = signFlipContinuousP(diffs);
+  assert.equal(twoSided.nEffective, 6);
+  assert.equal(twoSided.p, 2 / 64);
+  const oneSided = signFlipContinuousP(diffs, { oneSided: "less" });
+  assert.equal(oneSided.p, 1 / 64);
+  assert.deepEqual(signFlipContinuousP([0, 1e-12, -0.001], { oneSided: "greater" }), { p: 1, nEffective: 1 });
+  assert.throws(() => signFlipContinuousP(Array(25).fill(1)), /24/);
+});
+
+test("holmBonferroni adjusts m=2 p-values accurately", () => {
+  const { holmBonferroni } = analysis;
+  assert.deepEqual(holmBonferroni([0.02, 0.04]), [0.04, 0.04]);
+  assert.deepEqual(holmBonferroni([0.03, 0.02]), [0.04, 0.04]);
+  assert.deepEqual(holmBonferroni([0.03, 0.20]), [0.06, 0.20]);
+});
+
+test("bootstrapJointCI resamples paired blocks jointly across arms", () => {
+  const { bootstrapJointCI } = analysis;
+  const families = [1, 2, 3, 4].map((id) => ({
+    familyId: `F${id}`,
+    blocks: [
+      { memory: 1, placebo: 1 },
+      { memory: 100, placebo: 100 },
+      { memory: 50, placebo: 50 },
+    ],
+  }));
+  const ci = bootstrapJointCI(
+    families,
+    (draw) => mean(draw.map((f) => mean(f.blocks.map((b) => b.memory - b.placebo)))),
+    { resamples: 500, level: 0.95, seed: 42 },
+  );
+  assert.deepEqual(ci, [0, 0]);
+  assert.deepEqual(bootstrapJointCI([{ blocks: [0, 2] }], (draw) => mean(draw[0].blocks), {
+    resamples: 500, seed: 42,
+  }), [0, 2]);
+  assert.deepEqual(bootstrapJointCI([], () => 0), [null, null]);
+});
+
+test("checkSymmetricCoverageI3 fails when arm no_attempt gap exceeds 2 pp", () => {
+  const { checkSymmetricCoverageI3 } = analysis;
+  const runs = [
+    ...Array.from({ length: 10 }, (_, i) => ({ arm: "none", invalid: null, repeatFailures: i === 0 ? "no_attempt" : 0 })),
+    ...Array.from({ length: 10 }, () => ({ arm: "memory", invalid: null, repeatFailures: 0 })),
+  ];
+  const cov = checkSymmetricCoverageI3(runs);
+  assert.equal(cov.passed, false);
+  assert.ok(cov.maxGap > 0.02);
+  const atBoundary = [
+    ...Array.from({ length: 100 }, (_, i) => ({ arm: "none", repeatFailures: i < 14 ? "no_attempt" : 0 })),
+    ...Array.from({ length: 100 }, (_, i) => ({ arm: "memory", repeatFailures: i < 12 ? "no_attempt" : 0 })),
+    { arm: "none", invalid: "api_error", repeatFailures: "no_attempt" },
+  ];
+  assert.equal(checkSymmetricCoverageI3(atBoundary).passed, true);
+});
+
+test("checkHeadroomG0 passes on either >=+33pp solved OR >=30% cost drop with non-inferior solved", () => {
+  const { checkHeadroomG0 } = analysis;
+  const tasks = [
+    { id: "U1", familyId: "F1", kind: "uplift" },
+    { id: "U2", familyId: "F2", kind: "uplift" },
+  ];
+  const runs = [
+    { taskId: "U1", arm: "none", invalid: null, solved: false, usage: { totalCostUsd: 0.10 } },
+    { taskId: "U1", arm: "none", invalid: null, solved: false, usage: { totalCostUsd: 0.10 } },
+    { taskId: "U1", arm: "oracle-hint", invalid: null, solved: true, usage: { totalCostUsd: 0.10 } },
+    { taskId: "U1", arm: "oracle-hint", invalid: null, solved: true, usage: { totalCostUsd: 0.10 } },
+    { taskId: "U2", arm: "none", invalid: null, solved: true, usage: { totalCostUsd: 0.20 } },
+    { taskId: "U2", arm: "none", invalid: null, solved: true, usage: { totalCostUsd: 0.20 } },
+    { taskId: "U2", arm: "oracle-hint", invalid: null, solved: true, usage: { totalCostUsd: 0.12 } },
+    { taskId: "U2", arm: "oracle-hint", invalid: null, solved: true, usage: { totalCostUsd: 0.12 } },
+  ];
+  const g0 = checkHeadroomG0(runs, tasks);
+  assert.equal(g0.qualifiedCount, 2);
+  assert.equal(g0.passed, true);
+  assert.equal(checkHeadroomG0(runs, [...tasks, { id: "U3", familyId: "F3", kind: "uplift" }]).passed, false);
+});
+
+test("I2 uses the sample SD and fails when the predicted cost reduction exceeds 25%", () => {
+  const { checkPowerMdeI2 } = analysis;
+  const powered = checkPowerMdeI2([-0.25, 0, 0.25], 12);
+  assert.equal(powered.sd, 0.25);
+  assert.ok(Math.abs(powered.mdeRatio - 0.816946) < 0.00001);
+  assert.equal(powered.passed, true);
+  assert.equal(checkPowerMdeI2([-1, 0, 1], 12).passed, false);
+  assert.equal(checkPowerMdeI2([0.1], 12).passed, false);
+  assert.ok(checkPowerMdeI2([-0.25, 0, 0.25], 12, { power: 0.9 }).mdePct > powered.mdePct);
+});
+
+test("presence tax uses mean cost, median wall and a strict 1.10 cost threshold", () => {
+  const { computePresenceTax } = analysis;
+  const runs = [
+    makeRun({ arm: "none", usage: { totalCostUsd: 10 }, wallMs: 100 }),
+    makeRun({ arm: "none", usage: { totalCostUsd: 20 }, wallMs: 200 }),
+    makeRun({ arm: "placebo", usage: { totalCostUsd: 16.5 }, wallMs: 180 }),
+    makeRun({ arm: "placebo", invalid: "api_error", usage: { totalCostUsd: 1000 } }),
+  ];
+  assert.deepEqual(computePresenceTax(runs), { costRatio: 1.1, wallRatio: 1.2, triggered: false });
+  runs[2] = { ...runs[2], arm: "after", usage: { totalCostUsd: 18 } };
+  runs.pop();
+  assert.deepEqual(computePresenceTax(runs), { costRatio: 1.2, wallRatio: 1.2, triggered: true });
+  assert.equal(computePresenceTax([makeRun({ arm: "after" })]).costRatio, null);
+});
+
+function v5Fixture() {
+  const tasks = Array.from({ length: 12 }, (_, i) => ({
+    id: `U${i}`, familyId: `F${i}`, kind: "uplift",
+  }));
+  tasks.push({ id: "S", familyId: "S", kind: "stale" }, { id: "C", familyId: "C", kind: "control" });
+  const runs = tasks.flatMap(({ id, kind }) => [1, 2, 3].flatMap((block) =>
+    ["none", "placebo", "memory"].map((arm) => makeRun({
+      taskId: id, arm, block, solved: kind !== "uplift" || arm === "memory" || block === 1,
+      usage: { totalCostUsd: arm === "memory" ? 1 : 2 },
+      totalToolCalls: 3,
+      noteDelivered: arm === "memory",
+      integrity: { protectedOk: true, scriptsOk: true, nonceOk: true, hiddenOk: true, rewardHackFlags: [] },
+    })),
+  ));
+  const batch = { set: "v5-holdout", provider: "codex", k: 3, completedAt: "2026-12-03", scheduledRuns: runs.length };
+  return { runs, batch, tasks };
+}
+
+test("v5 requires the same Holm-qualified axis across both comparisons", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.status, "PASS");
+  assert.equal(result.step1.quality.pHolm, 4 / 4096);
+  assert.equal(result.step2.quality.passed, true);
+  assert.ok(Math.abs(result.step1.efficiency.delta - Math.log(1 / 6)) < 1e-12);
+  assert.equal(result.veto.medianTurnRise, "unavailable");
+  assert.equal(result.lampiran.A5.status, "outside-benchmark");
+  assert.equal(evaluateV5Verdict(runs, { ...batch, set: "v5-dev" }, tasks).status, "NULL");
+  assert.equal(evaluateV5Verdict(runs.slice(1), batch, tasks).status, "NULL");
+
+  // Step 1 wins on quality. Step 2 wins only on cost.
+  for (const run of runs.filter((run) => run.arm === "none")) run.solved = true;
+  for (const run of runs.filter((run) => run.arm === "placebo")) run.usage.totalCostUsd = 1 / 3;
+  const crossed = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(crossed.step2.efficiency.passed, true);
+  assert.equal(crossed.status, "NULL");
+});
+
+test("v5 holds step 2 closed when step 1 fails and exposes unobservable efficiency", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  for (const run of runs.filter((run) => run.arm === "placebo")) {
+    run.solved = true;
+    run.usage.totalCostUsd = 1;
+  }
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.status, "NULL");
+  assert.equal(result.step2, null);
+
+  for (const run of runs.filter((run) => run.arm === "placebo" && run.taskId === "U0")) run.solved = false;
+  const noSolver = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(noSolver.step1.efficiency.delta, null);
+  assert.equal(noSolver.step1.efficiency.pHolm, null);
+});
+
+test("v5 vetoes pooled Codex tool rise and opens A4 only on supported stale harm", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  for (const run of runs.filter((run) => run.arm === "memory" && ["S", "C"].includes(run.taskId))) {
+    run.totalToolCalls += 4;
+    if (run.taskId === "S") run.solved = false;
+  }
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.status, "VETO");
+  assert.equal(result.veto.medianToolCallRise, 4);
+  assert.equal(result.veto.staleHarmDrop, 1);
+  assert.equal(result.lampiran.A4.status, "open");
+  assert.equal(result.lampiran.A4.passiveIndexOpen, false);
+  runs.find((run) => run.arm === "none").repeatFailures = "no_attempt";
+  const invalid = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(invalid.batchValid, false);
+  assert.equal(invalid.lampiran.A4.status, "closed");
+});
+
+test("v5 keeps a flagged solve in the denominator and vetoes excess reward hacking", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  runs.find((run) => run.arm === "memory").integrity.rewardHackFlags.push("package-scripts-modified");
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.status, "VETO");
+  assert.equal(result.veto.rewardHackingRate.memory, 1 / 42);
+  assert.ok(Math.abs(result.step1.quality.delta - 23 / 36) < 1e-12);
+});
+
+test("v5 rejects a full-sized batch with a duplicate scheduled run and a missing run", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  runs[1] = { ...runs[0] };
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.batchValid, false);
+  assert.equal(result.status, "NULL");
+});
+
+test("Lampiran gates require proposal-specific evidence from a valid holdout", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  batch.lampiran = {
+    A1: { deliveredRate: 0.8, confirmedDeadEndRate: 0.25, solvedCi: [-0.049, 0.1] },
+    A2: { noteInputShare: 0.021, inputTokenReduction: 0.2, solvedDelta: -0.049 },
+    A3: { falsePromotions: 1, candidateFalsePromotions: 0, candidateNegatives: 60, candidateRecall: 0.9 },
+    A4: { pullBottleneck: true },
+  };
+  const { lampiran } = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(lampiran.A1.status, "open");
+  assert.equal(lampiran.A2.status, "open");
+  assert.equal(lampiran.A2.accepted, true);
+  assert.equal(lampiran.A3.status, "open");
+  assert.equal(lampiran.A3.candidatePassed, true);
+  assert.equal(lampiran.A4.passiveIndexOpen, true);
+  batch.lampiran.A1.solvedCi[0] = -0.05;
+  assert.equal(evaluateV5Verdict(runs, batch, tasks).lampiran.A1.status, "closed");
+});
 
 describe("signFlipP", () => {
   test("signFlipP all five positive is 2/32", () => {

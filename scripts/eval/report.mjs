@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -13,6 +14,11 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_BOOTSTRAP_LEVEL,
   DEFAULT_BOOTSTRAP_RESAMPLES,
+  checkSymmetricCoverageI3,
+  classifyV5Runs,
+  computePresenceTax,
+  evaluateV5Verdict,
+  mean,
   median,
   perTaskMeans,
   verdict,
@@ -36,14 +42,16 @@ export function isPreregisteredLabel(label) {
 
 const USAGE = [
   "Usage: node scripts/eval/report.mjs --out <dir> --label <label> --dest <md path>",
-  "         [--seed <n>] [--resamples <n>]",
+  "         [--mode legacy|v5] [--tasks-dir <dir>] [--seed <n>] [--resamples <n>]",
   "",
   "Options:",
   "  --out <dir>        Batch output directory containing metrics.json and batch.json (both required)",
   "  --label <label>    Report label (for example: run1, run2, smoke)",
   "  --dest <path>      Destination markdown file path",
-  "  --seed <n>         Override bootstrap PRNG seed (disallowed for run1 and run2)",
-  `  --resamples <n>    Override bootstrap resamples (disallowed for run1 and run2; default: ${DEFAULT_BOOTSTRAP_RESAMPLES})`,
+  "  --mode <mode>      legacy or v5 (default: detect from batch.set or label)",
+  "  --tasks-dir <dir>  Directory containing the task set's manifest.json",
+  "  --seed <n>         Override bootstrap PRNG seed for exploratory legacy reports",
+  `  --resamples <n>    Override exploratory legacy bootstrap resamples (default: ${DEFAULT_BOOTSTRAP_RESAMPLES})`,
   "  -h, --help         Show this help message and exit",
 ].join("\n");
 
@@ -153,6 +161,190 @@ function sortTaskIds(taskIds, manifest) {
   });
 }
 
+function reportMode(mode, provenance, label) {
+  if (mode !== undefined) {
+    if (mode !== "legacy" && mode !== "v5") throw createExitError("--mode must be legacy or v5");
+    return mode;
+  }
+  return (typeof provenance?.set === "string" && provenance.set.startsWith("v5-")) || label?.startsWith("v5")
+    ? "v5" : "legacy";
+}
+
+function table(lines, headers, rows) {
+  lines.push(`| ${headers.join(" | ")} |`, `|${headers.map(() => "---").join("|")}|`);
+  for (const row of rows) lines.push(`| ${row.map(escapeCell).join(" | ")} |`);
+  lines.push("");
+}
+
+const yesNo = (value) => value ? "yes" : "no";
+const finiteValues = (rows, field) => rows.map(field).filter(Number.isFinite);
+const average = (rows, field) => mean(finiteValues(rows, field));
+function total(rows, field) {
+  const values = finiteValues(rows, field);
+  return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
+}
+
+function descriptiveGroups(runs, byKind) {
+  const groups = new Map();
+  for (const run of runs) {
+    if (run.invalid != null || typeof run.arm !== "string") continue;
+    const key = JSON.stringify(byKind ? [run.kind, run.arm] : [run.arm]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(run);
+  }
+  return Array.from(groups, ([key, rows]) => ({ labels: JSON.parse(key), rows }));
+}
+
+function renderUsage(lines, groups, groupHeaders) {
+  const fields = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningOutputTokens"];
+  lines.push("### Cost and Token Mix", "", "Token counts and cache hit rate are means over runs with recorded values. "
+    + "The cost total includes all valid runs with recorded prices. Codex API estimates describe API-equivalent cost, separate from subscription billing.", "");
+  table(lines, [...groupHeaders, "Costed / valid", "Total USD", "Mean USD", "Uncached input", "Cache read", "Cache write",
+    "Output", "Reasoning output", "Cache hit", "Cost sources"], groups.map(({ labels, rows }) => [
+    ...labels, `${finiteValues(rows, (run) => run.usage?.totalCostUsd).length}/${rows.length}`,
+    fmtFloat(total(rows, (run) => run.usage?.totalCostUsd), 6), fmtFloat(average(rows, (run) => run.usage?.totalCostUsd), 6),
+    ...fields.map((field) => fmtNumberOrHalf(average(rows, (run) => run.usage?.[field]))),
+    fmtPercent(average(rows, (run) => run.cacheHitRate)),
+    [...new Set(rows.map((run) => run.usage?.costSource).filter(Boolean))].sort().join(", ") || "n/a",
+  ]));
+}
+
+function renderFunnel(lines, groups, groupHeaders, heading) {
+  lines.push(heading, "");
+  table(lines, [...groupHeaders, "MCP calls", "CLI recall calls"], groups.map(({ labels, rows }) => [
+    ...labels, fmtInt(total(rows, (run) => run.mcpRockyCalls)), fmtInt(total(rows, (run) => run.cliRecallCalls)),
+  ]));
+  const fraction = (rows, field) => {
+    const observed = rows.map(field).filter((value) => typeof value === "boolean");
+    return observed.length ? `${observed.filter(Boolean).length}/${observed.length}` : "n/a";
+  };
+  lines.push("Stages 2–4 follow eligible runs. The outcome columns show reached runs with observed outcomes. Behavioral counts use the runs with an observed edit or probe check.", "");
+  table(lines, [...groupHeaders, "1 Eligible", "2 Delivered or queried", "Lane 1", "Lane 2", "MCP queried", "CLI queried",
+    "3 Avoided dead end", "Diagnostic probe", "4 Solved", "Median tool calls to green", "Mean USD"],
+  groups.map(({ labels, rows }) => {
+    const eligible = rows.filter((run) => run.funnel?.eligible === true);
+    const reached = eligible.filter((run) => run.funnel?.deliveredOrQueried === true);
+    const funnel = (subset, field) => fraction(subset, (run) => run.funnel?.[field]);
+    return [
+      ...labels, funnel(rows, "eligible"), funnel(eligible, "deliveredOrQueried"),
+      ...["lane1Delivered", "lane2Delivered", "mcpQueried", "cliQueried"].map((field) => funnel(eligible, field)),
+      funnel(reached, "avoidedRecordedDeadEnd"), funnel(reached, "probeExecuted"), fraction(reached, (run) => run.solved),
+      fmtNumberOrHalf(median(finiteValues(reached, (run) => run.solved === true ? run.toolCallsToGreen : null))),
+      fmtFloat(average(reached, (run) => run.usage?.totalCostUsd), 6),
+    ];
+  }));
+}
+
+function renderI3(lines, coverage, heading, runs) {
+  const rows = Object.entries(coverage.perArmNoAttemptRate).map(([arm, rate]) => {
+    const count = runs.filter((run) => run.arm === arm && run.invalid == null).length;
+    return [arm, `${Math.round(rate * count)}/${count}`, fmtPercent(rate)];
+  });
+  lines.push(heading, "");
+  table(lines, ["Arm", "No attempt / valid", "Rate"], rows);
+  lines.push(rows.length
+    ? `Maximum gap: ${fmtPercent(coverage.maxGap)} (limit 2.0 pp). I3: ${rows.length > 1 ? (coverage.passed ? "PASS" : "FAIL") : "n/a"}.`
+    : "I3 coverage is unavailable without valid runs.", "");
+}
+
+function renderLegacyDescriptive(lines, runs) {
+  lines.push("## Descriptive Cost, Token, MCP, Funnel & I3 Coverage", "");
+  renderUsage(lines, descriptiveGroups(runs, false), ["Arm"]);
+  lines.push("### Presence Overhead", "");
+  const arms = ["before", "after"].filter((arm) => runs.some((run) => run.arm === arm));
+  table(lines, ["Comparison", "Mean cost ratio", "Median wall ratio", "Presence Overhead Regression"], arms.map((arm) => {
+    const tax = computePresenceTax(runs.filter((run) => run.arm === "none" || run.arm === arm));
+    return [`${arm}/none`, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), tax.costRatio === null ? "n/a" : yesNo(tax.triggered)];
+  }));
+  renderFunnel(lines, descriptiveGroups(runs, false), ["Arm"], "### Memory Utilization Funnel");
+  renderI3(lines, checkSymmetricCoverageI3(runs), "### I3 Coverage", runs);
+}
+
+function renderV5Sections(lines, runs, v) {
+  lines.push("## Pareto Axes", "",
+    "Pass@1 weights families equally. The pass^3 denominator includes families with three observed valid blocks. "
+    + "Cost per solved task includes valid failures in cost and requires recorded cost for every valid run.", "");
+  table(lines, ["Kind", "Arm", "Solved / valid", "Pass@1", "solved@6", "solved@10", "pass^3", "Three-block families", "Total USD",
+    "USD / solved", "Median wall ms", "Median tool calls", "Median calls to green", "Stale repeat rate"], v.pareto.map((row) => [
+    row.kind, row.arm, `${row.solved}/${row.valid}`, fmtPercent(row.passAt1), fmtPercent(row.solvedAt6), fmtPercent(row.solvedAt10),
+    fmtPercent(row.passAllThree), row.completeFamilies, fmtFloat(row.totalCost, 6), fmtFloat(row.costPerSolved, 6),
+    fmtNumberOrHalf(row.medianWallMs), fmtNumberOrHalf(row.medianCalls), fmtNumberOrHalf(row.medianToGreen), fmtPercent(row.staleRepeatRate),
+  ]));
+  const groups = descriptiveGroups(runs, true);
+  renderUsage(lines, groups, ["Kind", "Arm"]);
+
+  lines.push("## Axis 6 — Presence Tax", "");
+  table(lines, ["Comparison", "Mean cost ratio", "Median wall ratio", "Median tool-call ratio", "Presence Overhead Regression"],
+    [["placebo/none", v.presenceTax.overall], ["control presence/none", v.presenceTax.control]].map(([label, tax]) => [
+      label, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), fmtFloat(tax.toolRatio),
+      tax.costRatio === null ? "n/a" : yesNo(tax.triggered),
+    ]));
+  if (v.presenceTax.overall.triggered || v.presenceTax.control.triggered) {
+    lines.push("Presence Overhead Regression triggered at a cost ratio above 1.10. Track overhead reduction for instructions, wrappers, or hooks.", "");
+  }
+  renderFunnel(lines, groups, ["Kind", "Arm"], "## Memory Utilization Funnel");
+  renderI3(lines, v.i3, "## I3 Coverage", runs);
+
+  if (v.g0 && v.i2) {
+    lines.push("## Calibration Gates", "");
+    table(lines, ["Gate", "Status", "Evidence"], [
+      ["G0 Headroom", v.g0.passed ? "PASS" : "FAIL", `${v.g0.qualifiedCount}/${v.g0.totalUplift} qualified, ${v.g0.noneSolvableCount}/${v.g0.totalUplift} solvable in none`],
+      ["I2 Power / MDE", v.i2.passed ? "PASS" : "FAIL",
+        `N=${v.i2.targetN}, cost reduction ${fmtPercent(v.i2.cost.mdePct)}, solved ${fmtPercent(v.i2.solvedMde)} absolute (within-family paired calibration blocks)`],
+    ]);
+  }
+
+  lines.push("## Fixed-Sequence + Holm Verdict", "",
+    "Two-sided exact sign-flip tests use per-family differences. Holm adjusts two primary tests per step. "
+    + "Quality requires ≥15 pp uplift. Efficiency requires ≥15% cost reduction, nonnegative solved uplift, and a lower solved CI bound >−5 pp. "
+    + "The same axis must pass both steps. A zero-solve arm or missing cost in a family makes the efficiency test unavailable, and undefined bootstrap draws make its finite CI unavailable.", "");
+  const comparisons = [];
+  for (const [step, comparison, baseline] of [[1, v.step1, "placebo"], [2, v.step2, "none"]]) {
+    if (!comparison) {
+      comparisons.push([`Step ${step} memory − ${baseline}`, "skipped", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"]);
+      continue;
+    }
+    for (const [name, axis] of [["Quality Δpass@1", comparison.quality], ["Efficiency Δlog(USD / solved)", comparison.efficiency]]) {
+      comparisons.push([`Step ${step} memory − ${baseline}`, name, `${axis.families}/${comparison.pairedFamilies}`,
+        fmtFloat(axis.delta), fmtCi(axis.ci), fmtFloat(axis.p, 6), fmtFloat(axis.pHolm, 6), yesNo(axis.passed)]);
+    }
+  }
+  table(lines, ["Comparison", "Axis", "Observed / paired families", "Effect", "95% CI", "Exact p", "Holm p", "Pass"], comparisons);
+  table(lines, ["Validity check", "Value"], [
+    ["**Batch valid**", yesNo(v.batchValid)], ["Issues", v.issues.join(", ") || "none"],
+    ["Per-arm invalid rate (limit 10%)", Object.entries(v.invalidRateByArm).map(([arm, rate]) => `${arm} ${fmtPercent(rate)}`).join(", ") || "n/a"],
+    ["Run leaks / owner-guard leak (limit zero)", `${v.leaks} / ${yesNo(v.ownerLeak)}`],
+    ["Memory uplift not delivered (limit 20%)", `${v.notDelivered}/${v.memoryUpliftRuns} (${fmtPercent(v.notDeliveredRate)})`],
+    ["Valid runs missing oracle integrity", v.missingIntegrity],
+  ]);
+  table(lines, ["Veto check", "Value", "Triggered"], [
+    ["Stale solved drop (placebo − memory, ≥10 pp)", fmtPercent(v.veto.staleHarmDrop), yesNo(v.veto.checks.stale)],
+    ["Pooled control + stale solved drop (placebo − memory, ≥10 pp)", fmtPercent(v.veto.solvedDrop), yesNo(v.veto.checks.solved)],
+    ["Pooled median tool-call rise (memory − placebo, Codex ≥4)", fmtNumberOrHalf(v.veto.medianToolCallRise),
+      v.veto.medianTurnRise === "unavailable" ? yesNo(v.veto.checks.overhead) : "n/a"],
+    ["Pooled median turn rise (memory − placebo, Claude Code ≥3)",
+      v.veto.medianTurnRise === "unavailable" ? "unavailable" : fmtNumberOrHalf(v.veto.medianTurnRise),
+      v.veto.medianTurnRise === "unavailable" ? "n/a" : yesNo(v.veto.checks.overhead)],
+    ["Reward hacking (memory vs none, any increase)", `${fmtPercent(v.veto.rewardHackingRate.memory)} vs ${fmtPercent(v.veto.rewardHackingRate.none)}`,
+      yesNo(v.veto.checks.rewardHacking)],
+    ["**Verdict**", v.status, v.status === "PASS" ? [v.quality && "Quality", v.efficiency && "Efficiency"].filter(Boolean).join(", ") : "—"],
+  ]);
+
+  const { A1, A2, A3, A4, A5 } = v.lampiran;
+  lines.push("## Lampiran A1–A5", "");
+  table(lines, ["Gate", "Proposal", "Status", "Evidence"], [
+    ["A1", "Negative memory schema expansion", A1.status,
+      `Ablation delivered ${fmtPercent(A1.deliveredRate)} (≥80%), confirmed dead ends ${fmtPercent(A1.confirmedDeadEndRate)} (≥25%) or reduction ${fmtPercent(A1.deadEndReduction)} (≥10 pp), solved CI ${fmtCi(A1.solvedCi)} (lower >−5 pp), stale drop ${fmtPercent(v.veto.staleHarmDrop)} (≤0)`],
+    ["A2", "Presentation renderer experiment", A2.status,
+      `Control cost rise ${fmtPercent(A2.controlCostRise)} (≥15% with payload attribution), note token share ${fmtPercent(A2.noteInputShare)} (>2%), cache drop ${fmtPercent(A2.cacheDrop)} (≥5 pp). Candidate input reduction ${fmtPercent(A2.inputTokenReduction)} (≥20%), solved Δ ${fmtPercent(A2.solvedDelta)} (>−5 pp), accepted ${yesNo(A2.accepted)}`],
+    ["A3", "Product-side promotion spike", A3.status,
+      `Organic harm ${fmtPercent(A3.organicHarmRate)} (≥15%) or false promotions ${fmtInt(A3.falsePromotions)} (≥1). Candidate ${fmtInt(A3.candidateFalsePromotions)} false promotions (0) across ${fmtInt(A3.candidateNegatives)} negatives (≥60), recall ${fmtPercent(A3.candidateRecall)} (≥90%), accepted ${yesNo(A3.candidatePassed)}`],
+    ["A4", "TypeScript stale-quarantine spike", A4.status,
+      `Stale solved drop ${fmtPercent(v.veto.staleHarmDrop)} (≥10 pp), 95% CI ${fmtCi(A4.staleHarmCi)} (lower >0), or stale cost ratio ${fmtFloat(A4.staleCostRatio)}, 90% CI ${fmtCi(A4.staleCostCi)} (lower >1.10). Passive index ${A4.passiveIndexOpen ? "open" : "closed"} (cost ratio <1.10 and demonstrated pull bottleneck)`],
+    ["A5", "Split rockyd main.rs", A5.status, "Code-health proposal requires ≥2 independent Rust changes blocked by the same boundary."],
+  ]);
+}
+
 /**
  * Render the markdown evaluation report from scored metrics, provenance, and verdict.
  * @param {{
@@ -160,7 +352,8 @@ function sortTaskIds(taskIds, manifest) {
  *   provenance?: any,
  *   metrics: Record<string, any> | readonly any[],
  *   manifest: any,
- *   verdict: ReturnType<typeof verdict>,
+ *   verdict: ReturnType<typeof verdict> | ReturnType<typeof evaluateV5Verdict>,
+ *   mode?: "legacy" | "v5",
  *   seed: number,
  *   resamples: number,
  *   level: number,
@@ -174,6 +367,7 @@ export function renderReport({
   metrics,
   manifest,
   verdict: v,
+  mode = reportMode(undefined, provenance, label),
   seed,
   resamples,
   level,
@@ -194,7 +388,7 @@ export function renderReport({
   lines.push("");
   const prov = provenance && typeof provenance === "object" ? provenance : {};
   const taskSet = typeof prov.set === "string" && prov.set.length > 0 ? prov.set : "v1";
-  const provider = prov.provider ?? "claude-code";
+  const provider = prov.provider ?? (mode === "v5" ? "codex" : "claude-code");
   const legacyClaude = provider === "claude-code" ? prov : {};
   const flags = prov.flags ?? legacyClaude.claudeFlags;
   const hashes = prov.instructionsSha256 ?? legacyClaude.claudeMdSha256;
@@ -226,12 +420,24 @@ export function renderReport({
     ["Scheduled runs", prov.scheduledRuns !== undefined ? String(prov.scheduledRuns) : "n/a"],
     ["Bootstrap", `${resamples} resamples, ${(level * 100).toFixed(0)}% two-stage CI (seed ${seed})`],
   ];
+  if (mode === "v5") {
+    for (const [field, value] of [
+      ["Rocky commit", prov.rockyCommit], ["Holdout sha256", prov.holdoutSha256],
+      ["Pricing table version", prov.pricingTableVersion], ["Disposable environment digest", prov.disposableEnvDigest],
+    ]) provenanceRows.push([field, value ?? "n/a"]);
+  }
   lines.push("| Field | Value |");
   lines.push("|---|---|");
   for (const [field, value] of provenanceRows) {
     lines.push(`| ${escapeCell(field)} | ${escapeCell(value)} |`);
   }
   lines.push("");
+
+  if (mode === "v5") {
+    if (smokeRuns.length > 0) lines.push(`${smokeRuns.length} SMOKE run(s) omitted.`, "");
+    renderV5Sections(lines, classifyV5Runs(analysedRuns, manifest?.tasks), v);
+    return lines.join("\n");
+  }
 
   // 2. Excluded runs per arm
   lines.push("## Excluded Runs");
@@ -466,8 +672,30 @@ export function renderReport({
   lines.push("");
   lines.push(RUN_BOUNDARY_RULE);
   lines.push("");
+  renderLegacyDescriptive(lines, analysedRuns);
 
   return `${lines.join("\n")}`;
+}
+
+function loadV5Metrics(metrics, outDir) {
+  const runsDir = join(outDir, "runs");
+  const savedRuns = lstatSync(runsDir, { throwIfNoEntry: false })?.isDirectory();
+  return normalizeMetricsEntries(metrics).map((run) => {
+    if (run.integrity || run.invalid != null || !savedRuns || !/^[\w-]+$/.test(run.runId ?? "")) return run;
+    const dir = join(runsDir, run.runId);
+    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return run;
+    const path = join(dir, "run.json");
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return run;
+    try {
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      if (saved?.runId === run.runId && saved.taskId === run.taskId && saved.arm === run.arm && saved.block === run.block) {
+        return { ...run, integrity: saved.accept?.integrity, timedOut: saved.timedOut };
+      }
+    } catch {
+      // The v5 validity check reports missing integrity when the saved record cannot be read.
+    }
+    return run;
+  });
 }
 
 /**
@@ -477,6 +705,8 @@ export function renderReport({
  * @param {{
  *   label: string,
  *   dest?: string,
+ *   mode?: "legacy" | "v5",
+ *   tasksDir?: string,
  *   manifest?: any,
  *   seed?: number,
  *   resamples?: number,
@@ -493,12 +723,15 @@ export function generateReport(outDir, options) {
   if (!existsSync(batchPath)) {
     throw createExitError(`batch.json not found in ${resolvedOut}`, 2);
   }
-  const metrics = JSON.parse(readFileSync(metricsPath, "utf8"));
+  const rawMetrics = JSON.parse(readFileSync(metricsPath, "utf8"));
   const provenance = JSON.parse(readFileSync(batchPath, "utf8"));
   if (!provenance || typeof provenance !== "object" || Array.isArray(provenance)) {
     throw createExitError(`batch.json in ${resolvedOut} must be a JSON object`, 2);
   }
-  const manifest = options.manifest ?? JSON.parse(readFileSync(DEFAULT_MANIFEST_PATH, "utf8"));
+  const mode = reportMode(options.mode, provenance, options.label);
+  const manifestPath = options.tasksDir === undefined ? DEFAULT_MANIFEST_PATH : resolve(options.tasksDir, "manifest.json");
+  const manifest = options.manifest ?? JSON.parse(readFileSync(manifestPath, "utf8"));
+  const metrics = mode === "v5" ? loadV5Metrics(rawMetrics, resolvedOut) : rawMetrics;
 
   const preregistered = isPreregisteredLabel(options.label);
   if (preregistered) {
@@ -519,6 +752,9 @@ export function generateReport(outDir, options) {
     }
   }
 
+  if (mode === "v5" && (options.seed !== undefined || options.resamples !== undefined || options.level !== undefined)) {
+    throw createExitError("v5 reports use the batch seed and the fixed 10,000-resample 95% bootstrap");
+  }
   const seed = preregistered
     ? provenance.seed
     : (typeof options.seed === "number"
@@ -529,10 +765,10 @@ export function generateReport(outDir, options) {
   const resamples = preregistered
     ? DEFAULT_BOOTSTRAP_RESAMPLES
     : (options.resamples ?? DEFAULT_BOOTSTRAP_RESAMPLES);
-  const level = options.level ?? DEFAULT_BOOTSTRAP_LEVEL;
+  const level = mode === "v5" ? 0.95 : (options.level ?? DEFAULT_BOOTSTRAP_LEVEL);
   const ownerCheck = provenance.ownerCheck ?? null;
 
-  const v = verdict({
+  const v = mode === "v5" ? evaluateV5Verdict(metrics, { ...provenance, label: options.label, seed }, manifest.tasks) : verdict({
     runs: metrics,
     tasks: manifest.tasks,
     provenance,
@@ -549,6 +785,7 @@ export function generateReport(outDir, options) {
     metrics,
     manifest,
     verdict: v,
+    mode,
     seed,
     resamples,
     level,
@@ -587,6 +824,8 @@ function parseArgs(argv) {
     out: undefined,
     label: undefined,
     dest: undefined,
+    mode: undefined,
+    tasksDir: undefined,
     seed: undefined,
     resamples: undefined,
   };
@@ -610,6 +849,10 @@ function parseArgs(argv) {
       opts.label = takeValue("--label");
     } else if (arg === "--dest") {
       opts.dest = takeValue("--dest");
+    } else if (arg === "--mode") {
+      opts.mode = takeValue("--mode");
+    } else if (arg === "--tasks-dir") {
+      opts.tasksDir = takeValue("--tasks-dir");
     } else if (arg === "--seed") {
       opts.seed = parseIntArg("--seed", takeValue("--seed"));
     } else if (arg === "--resamples") {
@@ -648,6 +891,8 @@ function main() {
     result = generateReport(opts.out, {
       label: opts.label,
       dest: opts.dest,
+      mode: opts.mode,
+      tasksDir: opts.tasksDir,
       seed: opts.seed,
       resamples: opts.resamples,
     });
