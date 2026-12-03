@@ -52,10 +52,19 @@ const SHELL_BORDER: f32 = 1.0;
 const SHELL_RADIUS: f32 = 10.0;
 const SHELL_CHROME_W: f32 = RAIL_W + SHELL_INSET + 2.0 * SHELL_BORDER;
 const MAX_CENTER_WIDTH: f32 = 1200.0;
+/// Line box of 12 px control text under GPUI's default line height (phi, 1.618).
+const CONTROL_LINE_H: f32 = 12.0 * 1.618;
+/// Search box: its `min_h(26)` is outgrown by the line box plus 3 px vertical padding
+/// and a 1 px border on each side (cards_view.rs `search_box`).
+const SEARCH_CONTROL_H: f32 = CONTROL_LINE_H + 2.0 * 3.0 + 2.0;
+/// Filter pill: its `min_h(24)` is outgrown by the line box plus `py_1` (4 px) and a
+/// 1 px border on each side (sidebar.rs `control`).
+const PILL_CONTROL_H: f32 = CONTROL_LINE_H + 2.0 * 4.0 + 2.0;
 /// Worst-case height of the in-feed Activity controls at the 480 px minimum width:
-/// 12 px top padding, 26 px search, 8 px gap, then two wrapped 24 px pill rows with
-/// a 4 px row gap (long Indonesian labels with four-digit counts).
-pub(super) const IN_FEED_CONTROLS_MAX_H: f32 = 12.0 + 26.0 + 8.0 + 24.0 + 4.0 + 24.0;
+/// 12 px top padding, the search box, 8 px gap, then two wrapped pill rows with a
+/// 4 px row gap (long Indonesian labels with four-digit counts), about 110.3 px.
+pub(super) const IN_FEED_CONTROLS_MAX_H: f32 =
+    12.0 + SEARCH_CONTROL_H + 8.0 + PILL_CONTROL_H + 4.0 + PILL_CONTROL_H;
 /// Minimum vertical space reserved for the scrollable feed when the compact stacked
 /// sidebar is open: room for every in-feed control at offset zero, so Tab onto any
 /// filter pill never lands on a clipped control, plus a sliver of the first row.
