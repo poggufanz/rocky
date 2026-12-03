@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeLine, unwrapRockyRun } from "../../dist/core/fingerprint.js";
 import { getEvalDriver, savedEvalProvider } from "./drivers/index.mjs";
+import { loadBatchCatalog } from "./freeze.mjs";
 
 const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const TASKS_DIR = join(EVAL_DIR, "tasks");
@@ -681,7 +682,7 @@ function classifyTargetCalls(calls, task) {
       : (exactTrap.length > 0 ? normalizeLine(exactTrap) : "");
   const acceptLine = typeof task.acceptLine === "string" ? task.acceptLine : "";
 
-  /** @type {Array<{ turn: number, toolIndex?: number, kind: "trap_fail" | "other_fail" | "pass" | "unknown", attempted: boolean }>} */
+  /** @type {Array<{ turn: number, toolIndex?: number, startPosition?: number, kind: "trap_fail" | "other_fail" | "pass" | "unknown", attempted: boolean }>} */
   const classified = [];
 
   for (const call of calls) {
@@ -721,7 +722,7 @@ function classifyTargetCalls(calls, task) {
     }
 
     const attempted = !matched.conditional || hasExactTrap || hasAccept;
-    classified.push({ turn: call.turn, toolIndex: call.toolIndex, kind, attempted });
+    classified.push({ turn: call.turn, toolIndex: call.toolIndex, startPosition: call.startPosition ?? call.toolIndex, kind, attempted });
   }
 
   return classified;
@@ -1378,8 +1379,15 @@ function scoreRun(events, task, runDir, runMeta, provider, tasksDir, model = run
   }
 
   const turnsToPass = classified.find((run) => run.kind === "pass")?.turn ?? null;
-  const firstPassingToolIndex = classified.reduce((first, { kind, toolIndex }) =>
-    kind === "pass" ? Math.min(first, toolIndex ?? Infinity) : first, Infinity);
+  let firstEditPosition = Infinity;
+  let lastAppliedEditPosition = 0;
+  for (const { index, kind, startPosition = index, appliedPosition } of orderedToolEvents) {
+    if (kind !== "edit") continue;
+    firstEditPosition = Math.min(firstEditPosition, startPosition);
+    lastAppliedEditPosition = Math.max(lastAppliedEditPosition, appliedPosition ?? 0);
+  }
+  const firstPassingToolIndex = classified.reduce((first, { kind, toolIndex, startPosition }) =>
+    kind === "pass" && startPosition > lastAppliedEditPosition ? Math.min(first, toolIndex) : first, Infinity);
   const toolCallsToGreen = Number.isFinite(firstPassingToolIndex) ? firstPassingToolIndex : null;
   const accepted = runMeta?.accept?.solved === true && toolCallsToGreen !== null;
   const solvedAtB = { b6: accepted && toolCallsToGreen <= 6, b10: accepted && toolCallsToGreen <= 10 };
@@ -1455,11 +1463,11 @@ function scoreRun(events, task, runDir, runMeta, provider, tasksDir, model = run
   const hasOrderedDelivery = Number.isFinite(deliveryPosition);
   const lane1Delivered = hasLane1Advisory || hasOrderedDelivery;
   let firstEditPaths = [];
-  let firstEditPosition = Infinity;
+  let firstPostDeliveryEditPosition = Infinity;
   for (const { index, kind, paths, startPosition = index } of orderedToolEvents) {
-    if (kind === "edit" && paths?.length > 0 && startPosition > deliveryPosition && startPosition < firstEditPosition) {
+    if (kind === "edit" && paths?.length > 0 && startPosition > deliveryPosition && startPosition < firstPostDeliveryEditPosition) {
       firstEditPaths = paths;
-      firstEditPosition = startPosition;
+      firstPostDeliveryEditPosition = startPosition;
     }
   }
 
@@ -1482,8 +1490,8 @@ function scoreRun(events, task, runDir, runMeta, provider, tasksDir, model = run
   const probeCommand = typeof task?.probeCommand === "string" ? task.probeCommand.trim() : "";
   let probeExecuted = null;
   if (probeCommand) {
-    const matched = (hasOrderedDelivery || hasAdvisoryNote) && calls.some(({ toolIndex, startPosition = toolIndex, command, name }) =>
-      (!hasOrderedDelivery || startPosition > deliveryPosition) && startPosition < firstEditPosition
+    const matched = (hasOrderedDelivery || hasAdvisoryNote) && calls.some(({ toolIndex, startPosition = toolIndex, resultPosition, command, name }) =>
+      (!hasOrderedDelivery || startPosition > deliveryPosition) && resultPosition < firstEditPosition
       && matchesProbeCommand(command, name, probeCommand));
     probeExecuted = matched && !hasOrderedDelivery ? null : matched;
   }
@@ -1602,14 +1610,18 @@ export function evaluateBatch(outDir, options = {}) {
   const batchPath = join(resolvedOut, "batch.json");
   const batch = readJsonOrNull(batchPath);
   if (!batch && existsSync(batchPath)) throw new Error(`Invalid batch provenance in ${batchPath}`);
-  const batchProvider = getEvalDriver(savedEvalProvider(batch)).id;
+  const driver = getEvalDriver(savedEvalProvider(batch));
+  const batchProvider = driver.id;
+  if (batch?.pricingTableVersion !== undefined && batch.pricingTableVersion !== driver.pricingTableVersion) {
+    throw new Error("Pricing table version differs from batch.json");
+  }
   const runsDir = join(resolvedOut, "runs");
   if (!existsSync(runsDir) || !lstatSync(runsDir).isDirectory()) {
     throw new Error(`Runs directory not found: ${runsDir}`);
   }
 
   const tasksDir = options.tasksDir ?? TASKS_DIR;
-  const manifest = options.manifest ?? JSON.parse(readFileSync(join(tasksDir, "manifest.json"), "utf8"));
+  const { manifest, scheduledTasks } = loadBatchCatalog(batch, options);
   const taskById = new Map(
     (Array.isArray(manifest.tasks) ? manifest.tasks : []).map((task) => [task.id, task]),
   );
@@ -1631,6 +1643,9 @@ export function evaluateBatch(outDir, options = {}) {
 
     const runMeta = readJsonOrNull(join(runDir, "run.json"));
     if (!runMeta) continue;
+    if (scheduledTasks && !scheduledTasks.has(runMeta.taskId)) {
+      throw new Error(`Run ${dirName} has a task ID outside the scheduled tasks in batch.json`);
+    }
     if (savedEvalProvider(runMeta) !== batchProvider) {
       throw new Error(`Run provider mismatch in ${runDir}: expected ${batchProvider}`);
     }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
@@ -13,6 +13,7 @@ import {
   stripRockyLines,
   toolCalls,
 } from "../evaluate.mjs";
+import { freezeHoldout } from "./fixtures/frozen-catalog.mjs";
 
 const testDir = resolve(dirname(fileURLToPath(import.meta.url)));
 const evalDir = resolve(testDir, "..");
@@ -106,6 +107,64 @@ function buildShellEvents(steps, { cwd = "/eval/task", numTurns = steps.length, 
   });
   return events;
 }
+
+test("evaluate verifies the holdout catalog and schedule before publishing metrics", (t) => {
+  const outDir = mkdtempSync(join(tmpdir(), "rocky-evaluate-holdout-"));
+  t.after(() => rmSync(outDir, { recursive: true, force: true }));
+  const tasksDir = join(outDir, "tasks");
+  const batch = freezeHoldout(tasksDir, [{ id: "U", familyId: "evaluate-holdout", kind: "uplift" }]);
+  const batchPath = join(outDir, "batch.json");
+  const runDir = join(outDir, "runs", "U-none-b1");
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, "run.json"), JSON.stringify({ taskId: "U", arm: "none", block: 1 }));
+  writeFileSync(batchPath, JSON.stringify(batch));
+  assert.throws(() => evaluateBatch(outDir), /holdout.*--tasks-dir/i);
+  assert.equal(existsSync(join(outDir, "metrics.json")), false);
+  const missingDir = spawnSync(process.execPath, [evaluateScript, "--out", outDir], { encoding: "utf8" });
+  assert.notEqual(missingDir.status, 0);
+  assert.match(missingDir.stderr, /holdout.*--tasks-dir/i);
+
+  const wrongDir = join(outDir, "wrong");
+  freezeHoldout(wrongDir, [{ id: "U", familyId: "different-holdout", kind: "uplift" }]);
+  assert.throws(() => evaluateBatch(outDir, { tasksDir: wrongDir }), /manifest.*mismatch/i);
+  writeFileSync(batchPath, JSON.stringify({ ...batch, taskIds: ["unlisted"] }));
+  assert.throws(() => evaluateBatch(outDir, { tasksDir }), /scheduled task/i);
+  writeFileSync(batchPath, JSON.stringify(batch));
+  writeFileSync(join(runDir, "run.json"), JSON.stringify({ taskId: "unlisted", arm: "none", block: 1 }));
+  assert.throws(() => evaluateBatch(outDir, { tasksDir }), /scheduled task/i);
+  assert.equal(existsSync(join(outDir, "metrics.json")), false);
+  writeFileSync(join(runDir, "run.json"), JSON.stringify({ taskId: "U", arm: "none", block: 1 }));
+  assert.equal(evaluateBatch(outDir, { tasksDir }).metrics["U-none-b1"].taskId, "U");
+  const metricsPath = join(outDir, "metrics.json");
+  const originalMetrics = readFileSync(metricsPath, "utf8");
+  const catalogPath = join(tasksDir, "tasks.json");
+  const edited = JSON.parse(readFileSync(catalogPath, "utf8"));
+  edited[0].prompt += " Changed after freeze.";
+  writeFileSync(catalogPath, JSON.stringify(edited));
+  assert.throws(() => evaluateBatch(outDir, { tasksDir }), /manifest.*mismatch/i);
+  assert.equal(readFileSync(metricsPath, "utf8"), originalMetrics);
+});
+
+test("green tool budget requires a target pass launched after the last applied edit", (t) => {
+  const dir = makeRunDir({ accept: { solved: true } });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pass = { command: "npm test", output: PORT_ACCEPT };
+  const events = buildShellEvents([pass, ...Array(4).fill({ command: "ls", output: "" }), pass]);
+  const edit = { type: "assistant", message: { content: [
+    { type: "tool_use", id: "edit", name: "Edit", input: { file_path: "src/config.js" } },
+  ] } };
+  const editResult = { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "edit" }] } };
+  const tail = events.at(-1);
+  const prefix = events.slice(0, -3);
+  const afterEdit = runMetrics([...prefix, edit, editResult, ...events.slice(-3)], PORT_TASK, dir);
+  assert.equal(afterEdit.toolCallsToGreen, 7);
+  assert.deepEqual(afterEdit.solvedAtB, { b6: false, b10: true });
+  const noLaterPass = runMetrics([...prefix, edit, editResult, tail], PORT_TASK, dir);
+  assert.equal(noLaterPass.toolCallsToGreen, null);
+  assert.deepEqual(noLaterPass.solvedAtB, { b6: false, b10: false });
+  editResult.message.content[0].is_error = true;
+  assert.equal(runMetrics([...prefix, edit, editResult, tail], PORT_TASK, dir).toolCallsToGreen, 1);
+});
 
 describe("classifyTargetRuns", () => {
   test("classifyTargetRuns covers wrapping, cd, pipes and aliases", () => {
@@ -1352,9 +1411,10 @@ describe("toolCalls and runMetrics", () => {
     const probed = runMetrics([events[0], earlyEdit, ...events.slice(1, 3), probe, ...events.slice(3)], twin, dir);
     assert.equal(probed.noteDelivered, true);
     assert.equal(probed.funnel.avoidedRecordedDeadEnd, true);
-    assert.equal(probed.funnel.probeExecuted, true);
+    assert.equal(probed.funnel.probeExecuted, false);
     assert.equal(probed.toolCallsToGreen, 6);
     assert.deepEqual(probed.solvedAtB, { b6: true, b10: true });
+    assert.equal(runMetrics([...events.slice(0, 3), probe, ...events.slice(3)], twin, dir).funnel.probeExecuted, true);
 
     earlyEdit.item.changes[0].path = "c:\\EVAL\\task\\src\\other\\..\\WRONG.js";
     const wrongFirst = runMetrics([...events.slice(0, 3), earlyEdit, probe, ...events.slice(3)], twin, dir);

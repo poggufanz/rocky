@@ -6,6 +6,7 @@ export const CODEX_MODEL = "gpt-6.2-sol";
 
 // Standard short-context rates, with 30-minute cache writes.
 // https://developers.openai.com/api/docs/models/gpt-6.2-sol
+const PRICING_TABLE_VERSION = "codex-api-rates-v1";
 export const CODEX_API_RATES_USD_PER_1M = Object.freeze({
   [CODEX_MODEL]: Object.freeze({ input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 }),
 });
@@ -164,6 +165,7 @@ export const codexDriver = Object.freeze({
   lanes: Object.freeze(["lane1", "mcp"]),
   defaultModel: CODEX_MODEL,
   defaultFlags: CODEX_FLAGS,
+  pricingTableVersion: PRICING_TABLE_VERSION,
 
   buildCommand(prompt, model = CODEX_MODEL, { taskDir = ".", platform = process.platform } = {}) {
     return { file: "codex", args: ["exec", ...codexFlags(taskDir, model, platform), "--", prompt] };
@@ -281,6 +283,7 @@ export const codexDriver = Object.freeze({
             }
           }
           toolEvent = { index, turn: numTurns, kind: "edit", name: item.type, paths, startPosition };
+          if (item.status === "completed") toolEvent.appliedPosition = position;
         } else if (item.type === "mcp_tool_call") {
           const previous = mcpCalls.get(item.id);
           const server = typeof item.server === "string" ? item.server : previous?.server;

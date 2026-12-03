@@ -42,7 +42,7 @@ test("Codex indexes completed tools once and uses the final cumulative usage", (
   } });
   const reduced = reducer.finish();
   assert.equal(reduced.totalToolCalls, 4);
-  assert.deepEqual(reduced.orderedToolEvents.map(({ startPosition, ...event }) => event), [
+  assert.deepEqual(reduced.orderedToolEvents.map(({ startPosition, appliedPosition, ...event }) => event), [
     { index: 1, turn: 1, kind: "edit", name: "file_change", paths: ["/sbx/task/probe-marker.txt"] },
     { index: 2, turn: 1, kind: "mcp", name: "mcp__rocky__stats" },
     { index: 3, turn: 1, kind: "shell", name: "Bash", command: "npm test" },
@@ -66,6 +66,21 @@ test("Codex toolCallsToGreen uses the first completion when target calls overlap
     { type: "item.completed", item: { ...first, exit_code: 0 } },
   ], { target: { aliases: ["^npm test$"] } }, null, "codex");
   assert.equal(metrics.toolCallsToGreen, 1);
+});
+
+test("Codex green budget excludes a target launched before the last edit completed", () => {
+  const target = { id: "test", type: "command_execution", command: "npm test", exit_code: 0 };
+  const edit = { id: "edit", type: "file_change", status: "completed", changes: [{ path: "src/fix.js" }] };
+  const events = [
+    { type: "item.started", item: edit },
+    { type: "item.started", item: target },
+    { type: "item.completed", item: edit },
+    { type: "item.completed", item: target },
+  ];
+  const task = { target: { aliases: ["^npm test$"] } };
+  assert.equal(runMetrics(events, task, null, "codex").toolCallsToGreen, null);
+  events.push({ type: "item.completed", item: { ...target, id: "post-edit-test" } });
+  assert.equal(runMetrics(events, task, null, "codex").toolCallsToGreen, 3);
 });
 
 test("Codex funnel excludes overlapping pre-delivery work and finds the first applied edit by start order", () => {

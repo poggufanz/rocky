@@ -62,6 +62,7 @@ export const claudeCodeDriver = Object.freeze({
   lanes: Object.freeze(["lane1", "lane2", "mcp"]),
   defaultModel: MODEL,
   defaultFlags: CLAUDE_FLAGS,
+  pricingTableVersion: "claude-code-provider-reported-v1",
 
   buildCommand(prompt, model = MODEL) {
     const args = [...CLAUDE_FLAGS, prompt];
@@ -136,6 +137,7 @@ export const claudeCodeDriver = Object.freeze({
     const mcpCalls = [];
     const toolOutputs = [];
     const orderedToolEvents = [];
+    const editUses = [];
     let assistantTurn = 0;
     let resultEvent = null;
 
@@ -175,6 +177,7 @@ export const claudeCodeDriver = Object.freeze({
               for (const path of paths) fileEdits.push(path);
               toolEvent.kind = "edit";
               toolEvent.paths = paths;
+              editUses.push({ id: block.id, toolEvent });
             } else if (typeof block.name === "string" && block.name.startsWith("mcp__")) {
               mcpCalls.push({ name: block.name });
               toolEvent.kind = "mcp";
@@ -204,6 +207,10 @@ export const claudeCodeDriver = Object.freeze({
         for (const { id, ...use } of uses) {
           const result = resultsById.get(id);
           if (result) toolCalls.push({ ...use, ...result });
+        }
+        for (const { id, toolEvent } of editUses) {
+          const result = resultsById.get(id);
+          if (result?.isError === false) toolEvent.appliedPosition = result.resultPosition;
         }
         const numTurns = typeof resultEvent?.num_turns === "number" ? resultEvent.num_turns : 0;
         const wallMs = typeof resultEvent?.duration_ms === "number" ? resultEvent.duration_ms : 0;

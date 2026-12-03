@@ -5,7 +5,7 @@ import { codexDriver } from "./codex.mjs";
 /** @typedef {Record<string, string | undefined>} Env */
 /** @typedef {{ name: string, command: string }} ShellUse */
 /** @typedef {ShellUse & { turn: number, output: string, isError: boolean | null, exitCode?: number | null, toolIndex: number, startPosition?: number, resultPosition: number }} ShellCall */
-/** @typedef {{ index: number, turn: number, kind: "shell" | "edit" | "mcp" | "other", name: string, command?: string, paths?: string[], startPosition?: number }} OrderedToolEvent */
+/** @typedef {{ index: number, turn: number, kind: "shell" | "edit" | "mcp" | "other", name: string, command?: string, paths?: string[], startPosition?: number, appliedPosition?: number }} OrderedToolEvent */
 /** @typedef {{
  *   inputTokens: number | null,
  *   cacheReadTokens: number | null,
@@ -57,6 +57,7 @@ import { codexDriver } from "./codex.mjs";
  *   lanes: readonly string[],
  *   defaultModel: string,
  *   defaultFlags: readonly string[],
+ *   pricingTableVersion: string,
  *   buildCommand: (prompt: string, model?: string, options?: { taskDir?: string, platform?: NodeJS.Platform }) => { file: string, args: string[] },
  *   setupSandbox: (ctx: SandboxContext) => void,
  *   ownerConfigPaths: (home: string, env: Env) => string[],

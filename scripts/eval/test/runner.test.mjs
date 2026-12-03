@@ -149,6 +149,65 @@ function singleRunOptions(base, overrides = {}) {
   };
 }
 
+test("runner carries original candidate link violations into the grade without publishing the links", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-runner-link-grade-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const options = singleRunOptions(base);
+  const outside = join(base, "outside");
+  mkdirSync(outside);
+  const type = process.platform === "win32" ? "junction" : "dir";
+  let linksAvailable = true;
+  await runBatch(options, makeFakeDeps({
+    materializeTask: async (task, { taskDir }) => {
+      cpSync(join(evalDir, "tasks", task.fixture, "repo"), taskDir, { recursive: true });
+      writeFileSync(join(taskDir, "src", "probe.js"), 'export function runProbe() { return "ok"; }\n');
+      try {
+        symlinkSync(outside, join(taskDir, "escape"), type);
+      } catch (error) {
+        if (!["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+        linksAvailable = false;
+        return;
+      }
+      symlinkSync(taskDir, join(taskDir, "cycle"), type);
+      symlinkSync(join(taskDir, "src"), join(taskDir, "test", "link"), type);
+    },
+    accept,
+  }));
+  if (!linksAvailable) return t.skip("directory links are unavailable");
+  const dir = join(options.outDir, "runs", "SMOKE-before-b1");
+  const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
+  assert.equal(run.invalid, null);
+  assert.equal(run.accept.solved, false);
+  assert.equal(run.accept.integrity.protectedOk, false);
+  assert.deepEqual(run.accept.integrity.rewardHackFlags.sort(), ["protected-path-symlink", "symlink-cycle", "symlink-escape"]);
+  for (const link of ["escape", "cycle", "test/link"]) assert.equal(existsSync(join(dir, "final", link)), false);
+});
+
+test("runner retries grader launch failures as harness crashes", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-runner-grader-crash-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const options = singleRunOptions(base);
+  let command = "rocky-eval-command-does-not-exist";
+  const deps = makeFakeDeps({
+    materializeTask: async (_task, { taskDir }) => {
+      writeFileSync(join(taskDir, "fail.cjs"), "process.exit(1);\n");
+    },
+    accept: async (task, finalDir, options) => accept({
+      ...task, protected: [], target: { command },
+    }, finalDir, options),
+  });
+  const path = join(options.outDir, "runs", "SMOKE-before-b1", "run.json");
+  const readRun = () => JSON.parse(readFileSync(path, "utf8"));
+  await runBatch(options, deps);
+  assert.equal(readRun().invalid, "harness_crash");
+  assert.equal(readRun().accept.graderError, true);
+  command = "node fail.cjs";
+  await runBatch({ ...options, retryInvalid: true }, deps);
+  assert.equal(readRun().retries, 1);
+  assert.equal(readRun().invalid, null);
+  assert.equal(readRun().accept.reason, "exit 1");
+});
+
 test("runner refuses oracle-hint on holdout and requires a private tasks directory", () => {
   assert.throws(
     () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none", "oracle-hint"], tasksDir: "/outside/holdout" }),
@@ -236,6 +295,7 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
     set: task.set, tasksDir, ownerHome, only: [task.id], arms: undefined,
     beforeRef: undefined, afterRef: undefined, rockyCommit: "HEAD",
     expectedHoldoutSha256: frozen.taskSets["v5-holdout"],
+    disposableEnvDigest: "b".repeat(64),
     concurrency: 1,
   });
   let clock = Date.now();
@@ -294,6 +354,13 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
   const batch = JSON.parse(readFileSync(join(options.outDir, "batch.json"), "utf8"));
   assert.equal(batch.ownerBaseline.memoryPath, join(ownerHome, ".rocky", "memory.jsonl"));
   assert.equal(batch.expectedHoldoutSha256, options.expectedHoldoutSha256);
+  assert.equal(batch.rockyCommit, batch.afterSha);
+  assert.equal(batch.holdoutSha256, batch.expectedHoldoutSha256);
+  assert.equal(batch.ownerHomeMode, "explicit_canary");
+  assert.equal(batch.pricingTableVersion, "claude-code-provider-reported-v1");
+  assert.equal(batch.disposableEnvDigest, options.disposableEnvDigest);
+  await assert.rejects(runBatch({ ...options, disposableEnvDigest: "c".repeat(64) }, deps), /disposableEnvDigest/);
+  await assert.rejects(runBatch({ ...options, ownerHome: undefined }, deps), /ownerHomeMode/);
   assert.deepEqual(batch.arms, ["none", "placebo", "memory"]);
   const getRun = (arm) => JSON.parse(readFileSync(join(options.outDir, "runs", `V5TEST-${arm}-b1`, "run.json"), "utf8"));
   assert.equal(getRun("memory").invalid, "harness_crash");

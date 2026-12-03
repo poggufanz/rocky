@@ -163,7 +163,7 @@ function v5Fixture() {
   ));
   const batch = {
     set: "v5-holdout", provider: "codex", k: 3, completedAt: "2026-12-03", scheduledRuns: runs.length,
-    arms, taskIds: tasks.map(({ id }) => id), ownerCheck: { leak: false },
+    arms, taskIds: tasks.map(({ id }) => id), ownerCheck: { leak: false }, ownerHomeMode: "explicit_canary",
   };
   return { runs, batch, tasks };
 }
@@ -296,6 +296,63 @@ test("v5 ignores unilateral observations in the 144-run unmatched-invalid fixtur
   assert.equal(second.step2.quality.delta, 0);
   assert.equal(second.step2.matchedPairs, 28);
   assert.equal(second.status, "NULL");
+});
+
+test("v5 withholds efficiency when a $100 unmatched memory failure reverses the result in a 144-run holdout", () => {
+  const { runs, batch, tasks } = v5Fixture();
+  assert.equal(runs.length, 144);
+  for (const run of runs) run.solved = true;
+  assert.equal(analysis.evaluateV5Verdict(runs, batch, tasks).efficiency, true);
+  for (const run of runs.filter(({ taskId, block }) => taskId === "U0" && block === 2)) {
+    if (run.arm === "memory") {
+      run.solved = false;
+      run.usage.totalCostUsd = 100;
+    } else {
+      run.invalid = "harness_crash";
+    }
+  }
+  const result = analysis.evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.batchValid, true);
+  assert.equal(result.step1.matchedPairs, 35);
+  assert.equal(result.step1.quality.delta, 0);
+  assert.ok(Math.abs(result.step1.efficiency.delta - Math.log(0.5)) < 1e-12);
+  assert.equal(result.status, "NULL");
+  assert.ok(result.step1.efficiency.fullValid.deltaSolved < 0);
+  assert.ok(result.step1.efficiency.fullValid.deltaLogCostPerSolved > 0);
+  assert.equal(result.efficiency, false);
+
+  const unmatched = runs.find(({ taskId, arm, block }) => taskId === "U0" && arm === "memory" && block === 2);
+  unmatched.usage.totalCostUsd = 1;
+  assert.equal(analysis.evaluateV5Verdict(runs, batch, tasks).status, "NULL");
+  unmatched.solved = true;
+  unmatched.usage.totalCostUsd = 100;
+  assert.equal(analysis.evaluateV5Verdict(runs, batch, tasks).status, "NULL");
+});
+
+test("Checkpoint B requires all eight calibration families and both blocks in each arm", () => {
+  const tasks = Array.from({ length: 8 }, (_, i) => ({ id: `U${i}`, familyId: `F${i}`, kind: "uplift" }));
+  const arms = ["none", "oracle-hint"];
+  const runs = tasks.flatMap(({ id }) => [1, 2].flatMap((block) => arms.map((arm) =>
+    makeRun({ taskId: id, arm, block, solved: true, usage: { totalCostUsd: arm === "none" ? 2 : 1 } }),
+  )));
+  const batch = { set: "v5-dev", arms, k: 2, taskIds: tasks.map(({ id }) => id), scheduledRuns: 32 };
+  const partialBatch = { ...batch, taskIds: batch.taskIds.slice(0, 4), scheduledRuns: 16 };
+  const partial = analysis.evaluateV5Verdict(runs.slice(0, 16), partialBatch, tasks);
+  assert.equal(partial.g0.passed, true);
+  assert.equal(partial.i2.passed, true);
+  assert.equal(partial.checkpointB, false);
+  assert.equal(analysis.evaluateV5Verdict(runs, batch, tasks).checkpointB, true);
+  const invalid = runs.map((run, i) => i === 0 ? { ...run, invalid: "harness_crash" } : run);
+  assert.equal(analysis.evaluateV5Verdict(invalid, batch, tasks).checkpointB, false);
+});
+
+test("v5 requires an explicit owner canary to authorize a holdout claim", () => {
+  const { runs, batch, tasks } = v5Fixture();
+  for (const ownerHomeMode of ["host_default", undefined]) {
+    const result = analysis.evaluateV5Verdict(runs, { ...batch, ownerHomeMode }, tasks);
+    assert.equal(result.status, "NULL");
+    assert.ok(result.claimBlockers.some((reason) => reason.includes("canary")));
+  }
 });
 
 test("v5 withholds confirmation with fewer than 12 paired uplift families", () => {

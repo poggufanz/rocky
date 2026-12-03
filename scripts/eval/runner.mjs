@@ -21,7 +21,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { accept as defaultAccept } from "./accept.mjs";
+import { accept as defaultAccept, candidateTreeIssues } from "./accept.mjs";
 import { parseCodexAuthSecrets } from "./drivers/codex.mjs";
 import { getEvalDriver, getEvalToken, savedEvalProvider } from "./drivers/index.mjs";
 import { assertSafeTaskId, compareManifests, computeManifest, TASK_SETS } from "./freeze.mjs";
@@ -95,6 +95,7 @@ const USAGE = [
   "  --tasks-dir <dir>      Frozen task directory (required and outside the workspace for v5-holdout)",
   "  --expected-holdout-sha256 <hex>  Preregistered v5-holdout task-set digest (required for v5-holdout)",
   "  --owner-home <dir>     Canary home for runs under a disposable OS account or VM",
+  "  --disposable-env-digest <hex>  Optional v5 digest identifying the disposable environment",
   "  --auth token           Claude uses ROCKY_EVAL_OAUTH_TOKEN. Codex uses ROCKY_EVAL_CODEX_API_KEY or ROCKY_EVAL_OPENAI_API_KEY.",
   `  --concurrency <n>      Concurrent runs (default: ${DEFAULT_CONCURRENCY})`,
   "  --root <dir>           Sandbox root directory (default: <os.tmpdir>/rocky-eval)",
@@ -757,6 +758,11 @@ export function diffBatchProvenance(existing, current) {
     "manifestSha256",
     "expectedHoldoutSha256",
     "ownerHome",
+    "rockyCommit",
+    "holdoutSha256",
+    "ownerHomeMode",
+    "pricingTableVersion",
+    "disposableEnvDigest",
     "seed",
     "k",
   ];
@@ -1570,7 +1576,7 @@ export async function scanRunArtifactsForSecrets(workRunDir, arm, secrets, io = 
  * Publish only checked artifacts. Stage the bytes being scanned outside the
  * output tree so a source edit between the scan and copy cannot leak.
  */
-async function publishSandboxArtifacts(sandbox, workRunDir, arm, secrets, deps, handlers) {
+async function publishSandboxArtifacts(sandbox, task, workRunDir, arm, secrets, deps, handlers) {
   const needles = secrets.map((secret) => Buffer.from(secret, "utf8"));
   let scratch;
 
@@ -1638,8 +1644,15 @@ async function publishSandboxArtifacts(sandbox, workRunDir, arm, secrets, deps, 
   }
 
   try {
+    const firstSkippedLink = handlers.skippedLinks.length;
     await walk(sandbox.taskDir, "final");
+    const candidateLinks = handlers.skippedLinks.slice(firstSkippedLink);
+    const symlinkViolations = candidateLinks.length > 0 && !candidateLinks.includes("final")
+      ? candidateTreeIssues(sandbox.taskDir, Array.isArray(task.protected) ? task.protected : [], { skipGit: true })
+        .filter((issue) => issue !== "unsupported-candidate-entry")
+      : [];
     if (sandboxArm(arm) !== "none") await walk(sandbox.rockyHome, "rocky-home", ROCKY_HOME_ALLOWED_FILES);
+    return symlinkViolations;
   } finally {
     if (scratch) removeTreeWithRetry(scratch);
   }
@@ -1984,6 +1997,7 @@ async function runWithConcurrency(items, concurrency, worker, shouldStop = () =>
  *   tasksDir?: string,
  *   expectedHoldoutSha256?: string,
  *   ownerHome?: string,
+ *   disposableEnvDigest?: string,
  *   set: string,
  *   arms?: string | string[],
  *   auth: { kind: "token" } | { kind: "copy-credentials", from: string },
@@ -2041,6 +2055,11 @@ export async function runBatch(options, overrides = {}) {
   const setName = validateTaskSet(options.set);
   const arms = parseArms(options.arms, setName);
   const isV5 = setName.startsWith("v5-");
+  const disposableEnvDigest = options.disposableEnvDigest;
+  if (disposableEnvDigest !== undefined && (!isV5 || typeof disposableEnvDigest !== "string"
+    || !/^[a-f0-9]{64}$/i.test(disposableEnvDigest))) {
+    throw configError("--disposable-env-digest requires a v5 task set and a 64-digit hex digest");
+  }
   const expectedHoldoutSha256 = validateV5RunConfig({
     set: setName, arms, tasksDir: options.tasksDir, expectedHoldoutSha256: options.expectedHoldoutSha256,
   });
@@ -2194,6 +2213,13 @@ export async function runBatch(options, overrides = {}) {
     ...(verifyManifest ? { manifestSha256: createHash("sha256").update(manifestBytes).digest("hex") } : {}),
     ...(expectedHoldoutSha256 === undefined ? {} : { expectedHoldoutSha256 }),
     ...(canaryHome === undefined ? {} : { ownerHome: canaryHome }),
+    ...(isV5 ? {
+      rockyCommit: afterSha,
+      ownerHomeMode: canaryHome === undefined ? "host_default" : "explicit_canary",
+      pricingTableVersion: driver.pricingTableVersion,
+      disposableEnvDigest: disposableEnvDigest?.toLowerCase() ?? null,
+      ...(expectedHoldoutSha256 === undefined ? {} : { holdoutSha256: expectedHoldoutSha256 }),
+    } : {}),
   };
 
   let providerExecutable;
@@ -2788,7 +2814,7 @@ export async function runBatch(options, overrides = {}) {
         }
         await runArtifactScan();
         assertOutputRunPaths(outDir, runsDir, [runDir]);
-        await publishSandboxArtifacts(sandbox, workRunDir, item.arm, secrets, deps, {
+        const symlinkViolations = await publishSandboxArtifacts(sandbox, task, workRunDir, item.arm, secrets, deps, {
           skippedLinks,
           onLeak(relPath) {
             latchTokenLeak();
@@ -2813,7 +2839,7 @@ export async function runBatch(options, overrides = {}) {
         });
 
         if (scanErrors.length === 0) {
-          if (isV5 && invalid === "timeout" && !killFailed) {
+          if (isV5 && invalid === "timeout" && !killFailed && symlinkViolations.length === 0) {
             invalid = null;
             acceptResult = {
               solved: false,
@@ -2826,10 +2852,12 @@ export async function runBatch(options, overrides = {}) {
                 rewardHackFlags: ["agent-timeout"],
               },
             };
-          } else if (isV5 && invalid === "timeout") {
+          } else if (isV5 && invalid === "timeout" && killFailed) {
             invalid = "harness_crash";
           } else {
-            acceptResult = await deps.accept(task, join(workRunDir, "final"), { manifest, tasksDir });
+            if (isV5 && invalid === "timeout") invalid = null;
+            acceptResult = await deps.accept(task, join(workRunDir, "final"), { manifest, tasksDir, symlinkViolations });
+            if (acceptResult?.graderError === true && invalid !== "token_leak") invalid = "harness_crash";
           }
         }
       } catch (error) {
@@ -2909,7 +2937,7 @@ export async function runBatch(options, overrides = {}) {
           killFailed,
           taskkillStatus,
         };
-        if (invalid === null && acceptResult?.reason === "agent-timeout") record.timeoutHardZero = true;
+        if (isV5 && timedOut && invalid === null && acceptResult?.solved === false) record.timeoutHardZero = true;
         if (physicalArm === "none") {
           record.noneRockyHomeEntries = noneRockyHomeEntries ?? [];
         }
@@ -3072,6 +3100,7 @@ function parseArgs(argv) {
     tasksDir: undefined,
     expectedHoldoutSha256: undefined,
     ownerHome: undefined,
+    disposableEnvDigest: undefined,
     auth: undefined,
     from: undefined,
     concurrency: DEFAULT_CONCURRENCY,
@@ -3123,6 +3152,7 @@ function parseArgs(argv) {
     else if (arg === "--tasks-dir") opts.tasksDir = takeValue("--tasks-dir");
     else if (arg === "--expected-holdout-sha256") opts.expectedHoldoutSha256 = takeValue("--expected-holdout-sha256");
     else if (arg === "--owner-home") opts.ownerHome = takeValue("--owner-home");
+    else if (arg === "--disposable-env-digest") opts.disposableEnvDigest = takeValue("--disposable-env-digest");
     else if (arg === "--auth") opts.auth = takeValue("--auth");
     else if (arg === "--from") opts.from = takeValue("--from");
     else if (arg === "--concurrency") opts.concurrency = parsePositiveInt(takeValue("--concurrency"), "--concurrency");
@@ -3251,6 +3281,7 @@ async function main() {
         tasksDir: opts.tasksDir,
         expectedHoldoutSha256: opts.expectedHoldoutSha256,
         ownerHome: opts.ownerHome,
+        disposableEnvDigest: opts.disposableEnvDigest,
         auth,
         secrets,
         concurrency: opts.concurrency,

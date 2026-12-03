@@ -23,10 +23,8 @@ import {
   perTaskMeans,
   verdict,
 } from "./analyze.mjs";
+import { loadBatchCatalog } from "./freeze.mjs";
 import { ARMS, DEFAULT_SEED } from "./runner.mjs";
-
-const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
-const DEFAULT_MANIFEST_PATH = join(EVAL_DIR, "tasks", "manifest.json");
 
 export const POSITIVE_CONTROL_SOURCE =
   "note text in a tool result or a delivered note row in the run's advisories.jsonl";
@@ -292,6 +290,8 @@ function renderV5Sections(lines, runs, v) {
       ["G0 Headroom", v.g0.passed ? "PASS" : "FAIL", `${v.g0.qualifiedCount}/${v.g0.totalUplift} qualified, ${v.g0.noneSolvableCount}/${v.g0.totalUplift} solvable in none`],
       ["I2 Power / MDE", v.i2.passed ? "PASS" : "FAIL",
         `N=${v.i2.targetN}, cost reduction ${fmtPercent(v.i2.cost.mdePct)}, solved ${fmtPercent(v.i2.solvedMde)} absolute (within-family paired calibration blocks)`],
+      ["Checkpoint B", v.checkpointB ? "PASS" : v.calibrationComplete ? "FAIL" : "Not authorized",
+        "Requires valid observations for eight uplift families, both none and oracle-hint arms, and two blocks per arm (32 runs)."],
     ]);
   }
 
@@ -311,6 +311,14 @@ function renderV5Sections(lines, runs, v) {
     }
   }
   table(lines, ["Comparison", "Axis", "Observed / paired families", "Matched task blocks", "Effect", "95% CI", "Exact p", "Holm p", "Pass"], comparisons);
+  const fullValidRows = [v.step1, v.step2].filter((comparison) => comparison?.efficiency.fullValid).map(({ baseline, efficiency }) => [
+    `memory − ${baseline}`, fmtPercent(efficiency.fullValid.deltaSolved), fmtFloat(efficiency.fullValid.deltaLogCostPerSolved),
+    yesNo(efficiency.fullValidPass),
+  ]);
+  if (fullValidRows.length) {
+    lines.push("The efficiency guard includes all valid uplift runs when either arm has unmatched observations.", "");
+    table(lines, ["Comparison", "Full-valid Δ solved", "Full-valid Δ log(USD / solved)", "Guard passed"], fullValidRows);
+  }
   table(lines, ["Validity check", "Value"], [
     ["**Batch valid**", yesNo(v.batchValid)], ["Issues", v.issues.join(", ") || "none"],
     ["Malformed run entries", v.malformedRunEntries.join(", ") || "none"],
@@ -428,7 +436,8 @@ export function renderReport({
   ];
   if (mode === "v5") {
     for (const [field, value] of [
-      ["Rocky commit", prov.rockyCommit], ["Holdout sha256", prov.holdoutSha256],
+      ["Rocky commit", prov.rockyCommit ?? prov.afterSha], ["Holdout sha256", prov.holdoutSha256 ?? prov.expectedHoldoutSha256],
+      ["Manifest sha256", prov.manifestSha256], ["Owner home mode", prov.ownerHomeMode],
       ["Pricing table version", prov.pricingTableVersion], ["Disposable environment digest", prov.disposableEnvDigest],
     ]) provenanceRows.push([field, value ?? "n/a"]);
   }
@@ -441,6 +450,7 @@ export function renderReport({
 
   if (mode === "v5") {
     if (smokeRuns.length > 0) lines.push(`${smokeRuns.length} SMOKE run(s) omitted.`, "");
+    lines.push("Placebo matches store record count and neutral-donor `noteBytes` (±15%) with zero target-error notes. The memory − placebo comparison includes target-error lane-1 note delivery overhead.", "");
     renderV5Sections(lines, classifyV5Runs(analysedRuns, manifest?.tasks), v);
     return lines.join("\n");
   }
@@ -740,8 +750,11 @@ export function generateReport(outDir, options) {
     throw createExitError(`batch.json in ${resolvedOut} must be a JSON object`, 2);
   }
   const mode = reportMode(options.mode, provenance, options.label);
-  const manifestPath = options.tasksDir === undefined ? DEFAULT_MANIFEST_PATH : resolve(options.tasksDir, "manifest.json");
-  const manifest = options.manifest ?? JSON.parse(readFileSync(manifestPath, "utf8"));
+  const { manifest, scheduledTasks } = loadBatchCatalog(provenance, options);
+  if (scheduledTasks && normalizeMetricsEntries(rawMetrics).some(({ taskId }) =>
+    typeof taskId === "string" && !scheduledTasks.has(taskId))) {
+    throw createExitError("Metrics contain a task ID outside the scheduled tasks in batch.json", 2);
+  }
   const metrics = mode === "v5" ? loadV5Metrics(rawMetrics, resolvedOut) : rawMetrics;
 
   const preregistered = isPreregisteredLabel(options.label);

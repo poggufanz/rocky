@@ -1,22 +1,25 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generateReport } from "../report.mjs";
+import { freezeHoldout } from "./fixtures/frozen-catalog.mjs";
 
 const reportScript = fileURLToPath(new URL("../report.mjs", import.meta.url));
 
-function withBatch(batch, metrics, check) {
+function withBatch(batch, metrics, check, tasks) {
   const dir = mkdtempSync(join(tmpdir(), "rocky-report-modes-"));
   try {
+    const tasksDir = tasks ? join(dir, "tasks") : undefined;
+    const frozen = tasks ? freezeHoldout(tasksDir, tasks) : {};
     writeFileSync(join(dir, "batch.json"), JSON.stringify({
-      seed: 20261203, k: 1, completedAt: "2026-12-03", scheduledRuns: Object.keys(metrics).length, ...batch,
+      seed: 20261203, k: 1, completedAt: "2026-12-03", scheduledRuns: Object.keys(metrics).length, ...frozen, ...batch,
     }));
     writeFileSync(join(dir, "metrics.json"), JSON.stringify(metrics));
-    check(dir);
+    check(dir, tasksDir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -27,6 +30,24 @@ const usage = {
   outputTokens: 10, reasoningOutputTokens: 4, costSource: "codex-api-estimate",
 };
 const base = { block: 1, solved: true, repeatFailures: 0, wallMs: 100, usage, cacheHitRate: 0.2 };
+
+test("report verifies the frozen holdout catalog before writing markdown", () => {
+  const task = { id: "U", familyId: "report-holdout", kind: "uplift" };
+  withBatch({}, { none: { ...base, taskId: task.id, arm: "none" } }, (dir, tasksDir) => {
+    const dest = join(dir, "report.md");
+    const options = { label: "v5-holdout", dest };
+    assert.throws(() => generateReport(dir, options), /holdout.*--tasks-dir/i);
+    const wrongDir = join(dir, "wrong");
+    freezeHoldout(wrongDir, [{ ...task, kind: "stale" }]);
+    assert.throws(() => generateReport(dir, { ...options, tasksDir: wrongDir }), /manifest.*mismatch/i);
+    assert.equal(existsSync(dest), false);
+    assert.equal(generateReport(dir, { ...options, tasksDir }).destPath, dest);
+    const batchPath = join(dir, "batch.json");
+    const batch = JSON.parse(readFileSync(batchPath, "utf8"));
+    writeFileSync(batchPath, JSON.stringify({ ...batch, taskIds: ["unlisted"] }));
+    assert.throws(() => generateReport(dir, { ...options, tasksDir }), /scheduled task/i);
+  }, [task]);
+});
 
 test("legacy report adds descriptive overhead, usage, calls, funnel, and I3 for a run1 rescore", () => {
   withBatch({ set: "v1" }, {
@@ -74,15 +95,17 @@ test("v5 CLI auto-detects the batch set and writes its axes, funnel, coverage, a
     usage: { ...usage, totalCostUsd: arm === "placebo" ? 0.28 : 0.20 },
   }]));
   delete metrics.memory.integrity;
-  withBatch({ set: "v5-holdout", provider: "codex" }, metrics, (dir) => {
-    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ tasks: [task] }));
+  withBatch({
+    provider: "codex", rockyCommit: "a".repeat(40), ownerHomeMode: "explicit_canary",
+    pricingTableVersion: "codex-api-rates-v1", disposableEnvDigest: "b".repeat(64),
+  }, metrics, (dir, tasksDir) => {
     mkdirSync(join(dir, "runs", "memory"), { recursive: true });
     writeFileSync(join(dir, "runs", "memory", "run.json"), JSON.stringify({
       ...metrics.memory, runId: "memory", accept: { integrity: metrics.none.integrity },
     }));
     const dest = join(dir, "report.md");
     const args = [reportScript, "--out", dir, "--label", "claim", "--dest", dest];
-    const v5 = spawnSync(process.execPath, [...args, "--tasks-dir", dir], { encoding: "utf8" });
+    const v5 = spawnSync(process.execPath, [...args, "--tasks-dir", tasksDir], { encoding: "utf8" });
     assert.equal(v5.status, 0, v5.stderr);
     const md = readFileSync(dest, "utf8");
     assert.match(md, /## Pareto/);
@@ -99,12 +122,17 @@ test("v5 CLI auto-detects the batch set and writes its axes, funnel, coverage, a
     assert.match(md, /Claim evidence issues \| complete holdout schedule required/);
     assert.match(md, /\*\*Verdict\*\* \| NULL/);
     assert.match(md, /## Lampiran A1.A5/);
+    assert.match(md, /\| Rocky commit \| .*a{40}/);
+    assert.match(md, /\| Holdout sha256 \| .*\b[a-f0-9]{64}\b/);
+    assert.match(md, /\| Owner home mode \| explicit_canary/);
+    assert.match(md, /\| Pricing table version \| codex-api-rates-v1/);
+    assert.match(md, /\| Disposable environment digest \| .*b{64}/);
     for (let i = 1; i <= 5; i++) assert.match(md, new RegExp(`\\| A${i} \\|`));
 
-    const legacy = spawnSync(process.execPath, [...args, "--mode", "legacy"], { encoding: "utf8" });
+    const legacy = spawnSync(process.execPath, [...args, "--mode", "legacy", "--tasks-dir", tasksDir], { encoding: "utf8" });
     assert.equal(legacy.status, 0, legacy.stderr);
     assert.match(readFileSync(dest, "utf8"), /## Descriptive Cost, Token, MCP, Funnel & I3 Coverage/);
-  });
+  }, [task]);
 });
 
 test("v5 labels choose v5 rendering and calibration prints G0 and I2 without a holdout claim", () => {
@@ -114,7 +142,15 @@ test("v5 labels choose v5 rendering and calibration prints G0 and I2 without a h
     assert.match(markdown, /## Calibration Gates/);
     assert.match(markdown, /G0 Headroom/);
     assert.match(markdown, /I2 Power \/ MDE/);
+    assert.match(markdown, /Checkpoint B \| not authorized/i);
     assert.match(markdown, /\*\*Verdict\*\* \| NULL/);
+  });
+});
+
+test("v5 discloses placebo matching and lane-1 note delivery overhead", () => {
+  withBatch({}, {}, (dir) => {
+    const { markdown } = generateReport(dir, { label: "v5-dev", manifest: { tasks: [] } });
+    assert.match(markdown, /placebo.*store record count.*neutral-donor.*noteBytes.*±15%.*zero target-error notes.*lane-1 note delivery overhead/i);
   });
 });
 
@@ -141,12 +177,12 @@ test("v5 reports a presence cost estimate with an unavailable threshold when pri
     placebo: { ...base, taskId: "U", arm: "placebo", usage: { ...usage, totalCostUsd: 0.28 } },
     unpriced: { ...base, taskId: "U", arm: "placebo", block: 2, invalid: "timeout", usage: { ...usage, totalCostUsd: null } },
   };
-  withBatch({ set: "v5-holdout", provider: "codex" }, entries, (dir) => {
-    const { markdown } = generateReport(dir, { label: "v5-holdout", manifest: { tasks: [task] } });
+  withBatch({ provider: "codex" }, entries, (dir, tasksDir) => {
+    const { markdown } = generateReport(dir, { label: "v5-holdout", tasksDir });
     assert.match(markdown, /\| placebo\/none \| 1\.400 \| 1\.000 \| n\/a \| n\/a \|/);
     assert.doesNotMatch(markdown, /Presence Overhead Regression triggered/);
     assert.match(markdown, /Passive index unavailable/);
-  });
+  }, [task]);
 });
 
 test("v5 reports malformed metrics before considering a complete holdout for claims", () => {
@@ -165,13 +201,13 @@ test("v5 reports malformed metrics before considering a complete holdout for cla
     set: "v5-holdout", provider: "codex", k: 3, scheduledRuns: 144,
     arms, taskIds: tasks.map((task) => task.id), ownerCheck: { leak: false },
   };
-  withBatch(batch, { ...metrics, unexpected: null }, (dir) => {
+  withBatch(batch, { ...metrics, unexpected: null }, (dir, tasksDir) => {
     mkdirSync(join(dir, "runs"));
-    const { markdown, verdict } = generateReport(dir, { label: "v5-holdout", manifest: { tasks } });
+    const { markdown, verdict } = generateReport(dir, { label: "v5-holdout", tasksDir });
     assert.equal(verdict.status, "NULL");
     assert.match(markdown, /Malform[^|]*\| unexpected/);
     assert.match(markdown, /\*\*Claim authorized\*\* \| no/);
-  });
+  }, tasks);
 });
 
 test("v5 reports a missing provider without assuming a provider for harm checks", () => {
@@ -180,10 +216,10 @@ test("v5 reports a missing provider without assuming a provider for harm checks"
     placebo: { ...base, taskId: "S", arm: "placebo", provider: "claude-code", totalToolCalls: 3 },
     memory: { ...base, taskId: "S", arm: "memory", provider: "claude-code", totalToolCalls: 8 },
   };
-  withBatch({ set: "v5-holdout" }, metrics, (dir) => {
-    const { markdown } = generateReport(dir, { label: "v5-holdout", manifest: { tasks: [task] } });
+  withBatch({}, metrics, (dir, tasksDir) => {
+    const { markdown } = generateReport(dir, { label: "v5-holdout", tasksDir });
     assert.match(markdown, /\| Provider \| n\/a \|/);
     assert.match(markdown, /Claim evidence issues .*explicit.*provider/i);
     assert.match(markdown, /Codex ≥4\) \| 5 \| n\/a \|/);
-  });
+  }, [task]);
 });

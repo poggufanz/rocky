@@ -22,6 +22,7 @@ const NOT_DELIVERED_MAX_DEN = 5;
 const EPS = 1e-12;
 const V5_LEVEL = 0.95;
 const V5_HOLDOUT_ARMS = ["none", "placebo", "memory"];
+const V5_CALIBRATION_ARMS = ["none", "oracle-hint"];
 const V5_MIN_FAMILIES = { uplift: 12, stale: 2, control: 2 };
 
 /** @type {any[] | null} */
@@ -645,14 +646,24 @@ function compareV5(runs, baseline, options) {
   const qualityPass = quality.delta !== null && quality.delta >= 0.15 - EPS && qualityP <= CLAIM_P_THRESHOLD;
   const nonInferior = quality.delta !== null && quality.delta >= 0
     && quality.ci[0] !== null && quality.ci[0] > -0.05 + EPS;
+  const memory = runs.filter((run) => run.arm === "memory");
+  const comparator = runs.filter((run) => run.arm === baseline);
+  const fullValid = memory.length === matchedPairs && comparator.length === matchedPairs ? null : {
+    deltaSolved: difference(solvedRate(memory), solvedRate(comparator)),
+    deltaLogCostPerSolved: difference(logCostPerSolved(memory), logCostPerSolved(comparator)),
+  };
+  const fullValidPass = fullValid === null || (fullValid.deltaSolved !== null && fullValid.deltaSolved >= 0
+    && fullValid.deltaLogCostPerSolved !== null && fullValid.deltaLogCostPerSolved <= Math.log(0.85) + EPS);
   const efficiencyPass = nonInferior && efficiency.delta !== null && efficiency.delta <= Math.log(0.85) + EPS
-    && efficiencyP <= CLAIM_P_THRESHOLD;
+    && efficiencyP <= CLAIM_P_THRESHOLD && fullValidPass;
   return {
     baseline,
     pairedFamilies: families.length,
     matchedPairs,
     quality: { ...quality, pHolm: quality.p === null ? null : qualityP, passed: qualityPass },
-    efficiency: { ...efficiency, pHolm: efficiency.p === null ? null : efficiencyP, nonInferior, passed: efficiencyPass },
+    efficiency: {
+      ...efficiency, pHolm: efficiency.p === null ? null : efficiencyP, nonInferior, fullValid, fullValidPass, passed: efficiencyPass,
+    },
     passed: qualityPass || efficiencyPass,
   };
 }
@@ -830,6 +841,17 @@ function meetsHoldoutDesign(batch, taskById) {
   return Object.entries(V5_MIN_FAMILIES).every(([kind, minimum]) => (counts.get(kind)?.length ?? 0) >= minimum);
 }
 
+function meetsCalibrationDesign(batch, taskById, valid) {
+  if (batch.set !== "v5-dev" || batch.k !== 2 || batch.arms.length !== V5_CALIBRATION_ARMS.length
+    || !V5_CALIBRATION_ARMS.every((arm) => batch.arms.includes(arm))
+    || batch.taskIds.length !== 8 || valid.length !== 32 || valid.some((run) => typeof run.solved !== "boolean")) return false;
+  const families = batch.taskIds.map((id) => {
+    const task = taskById.get(id);
+    return task?.kind === "uplift" && typeof task.familyId === "string" ? task.familyId.trim() : "";
+  });
+  return families.every(Boolean) && new Set(families).size === 8;
+}
+
 function hasAffirmativeOracle(run, task) {
   const integrity = run.integrity ?? run.accept?.integrity;
   return integrity?.protectedOk === true && integrity.scriptsOk === true && integrity.hiddenOk === true
@@ -901,6 +923,7 @@ export function evaluateV5Verdict(runs, batch, tasks) {
     !batchValid && "valid batch required",
     !providerRecognized && "explicit recognized batch provider required",
     providerMismatch && "recorded run providers must match the batch provider",
+    holdout && batch.ownerHomeMode !== "explicit_canary" && "explicit owner canary required",
     !ownerCheckComplete && "completed owner check required",
     missingSolvedOracle > 0 && "solved runs missing affirmative hidden-oracle evidence",
     (!Number.isFinite(veto.staleHarmDrop) || !Number.isFinite(harmRise)) && "provider-specific harm comparisons unavailable",
@@ -912,14 +935,16 @@ export function evaluateV5Verdict(runs, batch, tasks) {
   const efficiency = Boolean(step1?.efficiency.passed && step2?.efficiency.passed);
   const status = hasHoldoutDesign && batchValid && veto.vetoed ? "VETO" : validHoldout && (quality || efficiency) ? "PASS" : "NULL";
   const presenceTax = presenceMetrics(scored, listedTasks);
+  const g0 = isCalibration ? checkHeadroomG0(scored, listedTasks) : null;
+  const i2 = isCalibration ? calibrationPower(uplift) : null;
+  const calibrationComplete = batchValid && scheduleMatch === true && meetsCalibrationDesign(batch, taskById, valid);
   return {
     status, claimAuthorized: status === "PASS", claimBlockers, batchValid, holdout, issues, malformedRunEntries, provider,
     step1, step2, quality, efficiency, veto, presenceTax, i3,
     pareto: paretoRows(scored),
     invalidRateByArm, leaks, ownerLeak, ownerCheckComplete, missingIntegrity, missingSolvedOracle,
     notDelivered, notDeliveredRate, memoryUpliftRuns: memoryUplift.length,
-    g0: isCalibration ? checkHeadroomG0(scored, listedTasks) : null,
-    i2: isCalibration ? calibrationPower(uplift) : null,
+    g0, i2, calibrationComplete, checkpointB: calibrationComplete && g0?.passed === true && i2?.passed === true,
     lampiran: lampiranGates(validHoldout, valid, batch, veto, presenceTax, options),
   };
 }

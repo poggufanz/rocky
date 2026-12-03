@@ -809,6 +809,40 @@ export function compareManifests(expected, actual) {
   return diffs;
 }
 
+export function loadBatchCatalog(batch, { tasksDir, manifest } = {}) {
+  const set = batch?.set ?? "v1";
+  const holdout = set === "v5-holdout";
+  const verify = holdout || batch?.manifestSha256 !== undefined || batch?.expectedHoldoutSha256 !== undefined
+    || (set === "v5-dev" && (batch?.taskSetSha256 !== undefined || batch?.taskIds !== undefined));
+  if (holdout && !tasksDir) throw new Error("v5-holdout requires --tasks-dir");
+  const dir = tasksDir ?? TASKS_DIR;
+  // Legacy batches did not pin a manifest and remain readable with their existing catalog.
+  if (!verify) {
+    return { manifest: manifest ?? JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")), scheduledTasks: null };
+  }
+  const manifestBytes = readFileSync(join(dir, "manifest.json"));
+  const frozen = JSON.parse(manifestBytes.toString("utf8"));
+  const computed = computeManifest({ tasksDir: dir, set });
+  const diffs = compareManifests(computed, frozen);
+  const digest = computed.taskSets[set];
+  if (digest !== batch.taskSetSha256) diffs.push("taskSetSha256 differs from batch.json");
+  if (holdout && digest !== batch.expectedHoldoutSha256) diffs.push("expectedHoldoutSha256 differs from batch.json");
+  if (batch.holdoutSha256 !== undefined && batch.holdoutSha256 !== batch.expectedHoldoutSha256) {
+    diffs.push("holdoutSha256 differs from expectedHoldoutSha256");
+  }
+  if (batch.manifestSha256 !== undefined && sha256Buffer(manifestBytes) !== batch.manifestSha256) {
+    diffs.push("manifestSha256 differs from batch.json");
+  }
+  if (diffs.length) throw new Error(`Frozen manifest mismatch: ${diffs.join(", ")}`);
+  const catalogTasks = new Set(frozen.tasks.filter((task) => task.set === set).map((task) => task.id));
+  const ids = batch.taskIds;
+  if (!Array.isArray(ids) || ids.length === 0 || new Set(ids).size !== ids.length
+    || ids.some((id) => !catalogTasks.has(id))) {
+    throw new Error("Scheduled task IDs in batch.json do not match the frozen catalog");
+  }
+  return { manifest: frozen, scheduledTasks: new Set(ids) };
+}
+
 function isMainModule() {
   if (!process.argv[1]) return false;
   try {

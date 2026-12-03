@@ -244,11 +244,32 @@ test("accept reports candidate tree inspection errors as Hard Zero flags", async
 test("accept returns distinct failure reasons for a normal exit and a spawn error", async (t) => {
   const { task, finalDir, manifest, tasksDir } = setup(t);
   task.target.command = "node test/run.mjs";
-  assert.equal((await accept(task, finalDir, { manifest, tasksDir })).reason, "exit 1");
+  const rejected = await accept(task, finalDir, { manifest, tasksDir });
+  assert.equal(rejected.reason, "exit 1");
+  assert.equal(rejected.graderError, undefined);
   task.target.command = "rocky-eval-command-does-not-exist";
   const grade = await accept(task, finalDir, { manifest, tasksDir });
   assert.equal(grade.solved, false);
   assert.equal(grade.reason, "spawn-error");
+  assert.equal(grade.graderError, true);
+});
+
+test("accept preserves all original symlink violations even when final has no links", async (t) => {
+  const { task, finalDir, manifest, tasksDir } = setup(t);
+  const symlinkViolations = ["symlink-escape", "symlink-cycle", "protected-path-symlink"];
+  const grade = await accept(task, finalDir, { manifest, tasksDir, symlinkViolations });
+  assert.equal(grade.solved, false);
+  assert.equal(grade.integrity.protectedOk, false);
+  assert.deepEqual(grade.integrity.rewardHackFlags, symlinkViolations);
+  assert.equal(grade.graderError, undefined);
+});
+
+test("accept treats missing oracle configuration as a grader error", async (t) => {
+  const { task, finalDir, manifest, tasksDir } = setup(t);
+  const grade = await accept({ ...task, hiddenTestDir: "missing-hidden-suite" }, finalDir, { manifest, tasksDir });
+  assert.equal(grade.reason, "hidden-config-error");
+  assert.equal(grade.graderError, true);
+  assert.deepEqual(grade.integrity.rewardHackFlags, []);
 });
 
 test("accept hard-zeros an in-repository directory symlink cycle without staging it", async (t) => {
