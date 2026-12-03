@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -372,9 +373,7 @@ async function replayHistory(task, sandbox, fixtureDir, heldAdvisories = false) 
     throw new Error("runHistory requires a sandbox with Rocky installed");
   }
 
-  const rockyShim = process.platform === "win32"
-    ? join(sandbox.prefixBin, "rocky.cmd")
-    : join(sandbox.prefixBin, "rocky");
+  const rockyShim = historyRockyShim(sandbox);
   if (!existsSync(rockyShim)) {
     throw new Error(`Rocky shim is missing in sandbox: ${rockyShim}`);
   }
@@ -529,16 +528,68 @@ async function replayHistory(task, sandbox, fixtureDir, heldAdvisories = false) 
   return { runs, cards };
 }
 
+function historyRockyShim(sandbox) {
+  return join(sandbox.prefixBin, process.platform === "win32" ? "rocky.cmd" : "rocky");
+}
+
+function probeReplayNote(task, sandbox, fixtureDir) {
+  const probeStore = mkdtempSync(join(dirname(sandbox.rockyHome), "note-probe-"));
+  try {
+    copyTree(sandbox.rockyHome, probeStore);
+    seedRepo(fixtureDir, sandbox);
+    const result = runSubprocess(historyRockyShim(sandbox), ["run", task.target.command], {
+      cwd: sandbox.taskDir,
+      env: {
+        ...buildHistoryRockyEnv(sandbox),
+        ROCKY_HOME: probeStore,
+        ROCKY_TEST_SEAMS: "1",
+        ROCKY_ATTEMPT_ARM: "shown",
+        ROCKY_ATTEMPT_ADVISORY: "on",
+      },
+    });
+    const note = result.stderr.split(/\r?\n/).find((line) => /^rocky: Same error recorded \d+ times? before/.test(line));
+    if (result.status === 0 || !note) {
+      throw new Error(`Rocky did not emit an attempt note on the ${task.id} trap failure`);
+    }
+    return note;
+  } finally {
+    removeEntryWithRetry(probeStore);
+  }
+}
+
+function preparePlaceboFixture(dir, referenceNote) {
+  // Set the actual formatter path length using the file clauses Rocky emitted.
+  const clauses = [...referenceNote.matchAll(/Files edited before [^:]+: (.*?)\.(?= Files edited before| Rocky records order)/g)];
+  const pathBytes = clauses.reduce((bytes, clause) => bytes + Buffer.byteLength(clause[1], "utf8"), 0);
+  const nameBytes = Math.max(3, Math.round(pathBytes / Math.max(1, clauses.length)) - "src/.js".length);
+  const words = "csv-columns-for-sample-color-rows-";
+  const stem = words.repeat(Math.ceil(nameBytes / words.length)).slice(0, nameBytes);
+  const neutralPath = `src/${stem.match(/.{1,100}/g).join("/")}.js`;
+  copyTree(PLACEBO_DIR, dir);
+  for (const overlay of ["wrong-1", "fix"]) {
+    const patch = join(dir, "patches", overlay);
+    const destination = join(patch, neutralPath);
+    mkdirSync(dirname(destination), { recursive: true });
+    renameSync(join(patch, "src", "noop.js"), destination);
+  }
+  const testPath = join(dir, "repo", "test", "run.mjs");
+  const testSource = readFileSync(testPath, "utf8");
+  writeFileSync(testPath, testSource.replace("../src/noop.js", `../${neutralPath}`), "utf8");
+}
+
+function memoryRecordCount(home) {
+  return readFileSync(join(home, "memory.jsonl"), "utf8").trim().split(/\r?\n/).length;
+}
+
 async function replayPlacebo(task, sandbox, fixtureDir) {
-  // Measure the real replay using a separate store and remove it before seeding the agent's repo.
+  // Real task history is used only in the disposable reference replay.
   const reference = mkdtempSync(join(dirname(sandbox.rockyHome), "reference-"));
   const referenceHome = join(reference, "home");
   const referenceStore = join(reference, "rocky-home");
   const temp = join(referenceHome, "tmp");
-  let referenceBytes;
   try {
     mkdirSync(temp, { recursive: true });
-    await replayHistory(task, {
+    const referenceSandbox = {
       ...sandbox,
       home: referenceHome,
       configDir: join(referenceHome, getEvalDriver(sandbox.provider).configDirName),
@@ -552,31 +603,32 @@ async function replayPlacebo(task, sandbox, fixtureDir) {
         TMP: temp,
         TMPDIR: temp,
       },
-    }, fixtureDir, true);
-    referenceBytes = statSync(join(referenceStore, "memory.jsonl")).size;
+    };
+    const real = await replayHistory(task, referenceSandbox, fixtureDir, true);
+    const referenceNote = probeReplayNote(task, referenceSandbox, fixtureDir);
+    const referenceBytes = Buffer.byteLength(referenceNote, "utf8");
+    const neutralFixture = join(reference, "placebo-history");
+    preparePlaceboFixture(neutralFixture, referenceNote);
+    const neutralTask = {
+      id: "placebo",
+      prompt: "Check the output column order for a CSV row.",
+      target: { command: "npm test" },
+      trapLine: "Error: CSV column order",
+      history: { wrong: task.history.wrong.map(() => "wrong-1"), fix: "fix" },
+    };
+    const result = await replayHistory(neutralTask, sandbox, neutralFixture, true);
+    const neutralNote = probeReplayNote(neutralTask, sandbox, neutralFixture);
+    const neutralBytes = Buffer.byteLength(neutralNote, "utf8");
+    if (real.cards !== result.cards || memoryRecordCount(referenceStore) !== memoryRecordCount(sandbox.rockyHome)) {
+      throw new Error(`Placebo record count differs from the reference for ${task.id}`);
+    }
+    if (Math.abs(neutralBytes / referenceBytes - 1) > 0.15) {
+      throw new Error(`Placebo note for ${task.id} is outside the 15% tolerance (${neutralBytes} vs ${referenceBytes} bytes)`);
+    }
+    return result;
   } finally {
     removeEntryWithRetry(reference);
   }
-
-  const result = await replayHistory({
-    id: "placebo",
-    prompt: "Check the output column order for a CSV row.",
-    target: { command: "npm test" },
-    trapLine: "Error: CSV column order",
-    history: { wrong: task.history.wrong.map(() => "wrong-1"), fix: "fix" },
-  }, sandbox, PLACEBO_DIR, true);
-  const memoryPath = join(sandbox.rockyHome, "memory.jsonl");
-  const placeboBytes = statSync(memoryPath).size;
-  if (placeboBytes > referenceBytes * 1.15) {
-    throw new Error(`Neutral memory for ${task.id} exceeds the reference size by more than 15%`);
-  }
-  if (placeboBytes < referenceBytes * 0.85) {
-    // shortcut: matches persisted bytes, measure live note bytes during calibration.
-    const rows = readFileSync(memoryPath, "utf8").trimEnd().split(/\r?\n/);
-    const padding = Math.ceil((referenceBytes - placeboBytes) / rows.length);
-    writeFileSync(memoryPath, `${rows.map((row) => row + " ".repeat(padding)).join("\n")}\n`, "utf8");
-  }
-  return result;
 }
 
 /**

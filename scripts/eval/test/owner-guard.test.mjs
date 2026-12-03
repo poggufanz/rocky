@@ -84,6 +84,25 @@ function makeFakeDeps(owner, overrides = {}) {
 }
 
 describe("owner-guard unit checks", () => {
+  test("explicit canary detects same-length memory rewrites and truncation", (t) => {
+    const home = mkdtempSync(join(tmpdir(), "rocky-owner-canary-rewrite-"));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    mkdirSync(join(home, ".rocky"));
+    const file = join(home, ".rocky", "memory.jsonl");
+    const original = '{"cwd":"original"}\n';
+    writeFileSync(file, original);
+    const explicit = ownerBaseline({ home });
+    const legacy = ownerBaseline({ ownerHome: home });
+    assert.match(explicit.memorySha256 ?? "", /^[a-f0-9]{64}$/);
+    writeFileSync(file, original.replace("original", "replaced"));
+    assert.equal(ownerCheck(explicit, home).leak, true);
+    assert.equal(ownerCheck(legacy, home).leak, false);
+    truncateSync(file, 0);
+    const check = ownerCheck(explicit, home);
+    assert.equal(check.memoryTruncated, true);
+    assert.equal(check.leak, true);
+  });
+
   test("an explicit owner home monitors the Codex canary and ignores ambient config", () => {
     const canaryHome = mkdtempSync(join(tmpdir(), "rocky-canary-home-"));
     try {

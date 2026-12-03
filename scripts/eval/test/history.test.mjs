@@ -349,12 +349,19 @@ describe("task set, accept, and materialize", () => {
 });
 
 describe("history replay", () => {
-  test("placebo and memory replay equal numbers of steps with byte-matched neutral memory", async (t) => {
+  test("placebo matches the emitted memory note on a neutral failure without echoing it on the target", async (t) => {
     const task = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8")).find(({ id }) => id === "T01");
     const root = mkdtempSync(join(tmpdir(), "rocky-v5-history-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const privateTasks = join(root, "private");
     copyTree(join(tasksDir, task.fixture), join(privateTasks, task.fixture));
+    for (const patch of [...task.history.wrong, task.history.fix]) {
+      const src = join(privateTasks, task.fixture, "patches", patch, "src");
+      mkdirSync(src, { recursive: true });
+      for (const name of ["fixture-marker-for-validating-path-lengths", "a-second-fixture-path-recorded-in-history"]) {
+        writeFileSync(join(src, name + ".js"), `export default "${patch}";\n`);
+      }
+    }
     const uniqueFile = join(privateTasks, task.fixture, "repo", "private-marker.txt");
     writeFileSync(uniqueFile, "external fixture\n");
     const prefixBin = join(root, "bin");
@@ -372,16 +379,38 @@ describe("history replay", () => {
         sandbox, arm, { tasksDir: privateTasks });
       const memoryPath = join(sandbox.rockyHome, "memory.jsonl");
       const advisoriesPath = join(sandbox.rockyHome, "advisories.jsonl");
-      results.set(arm, {
+      const recorded = {
         ...result,
         instructions: readFileSync(join(sandbox.taskDir, "AGENTS.md"), "utf8"),
         memory: existsSync(memoryPath) ? readFileSync(memoryPath) : Buffer.alloc(0),
         advisories: existsSync(advisoriesPath)
           ? readFileSync(advisoriesPath, "utf8").trim().split(/\r?\n/).map(JSON.parse)
           : [],
-      });
+      };
+      results.set(arm, recorded);
       assert.equal(readFileSync(join(sandbox.taskDir, "private-marker.txt"), "utf8"), "external fixture\n");
       assert.equal(existsSync(join(sandbox.taskDir, "src", "noop.js")), false);
+      if (arm === "oracle-hint") continue;
+      const shim = join(prefixBin, win ? "rocky.cmd" : "rocky");
+      const env = {
+        ...buildHistoryRockyEnv(sandbox),
+        ROCKY_ATTEMPT_ADVISORY: "on",
+        ROCKY_ATTEMPT_ARM: "shown",
+        ROCKY_TEST_SEAMS: "1",
+      };
+      const runFailure = (cmd) => {
+        const result = runChild(shim, ["run", cmd], { cwd: sandbox.taskDir, env });
+        assert.notEqual(result.status, 0);
+        return result.stderr.split(/\r?\n/).find((line) => /^rocky: Same error recorded \d+ times? before/.test(line)) ?? "";
+      };
+      recorded.targetNote = runFailure(task.target.command);
+      if (arm === "placebo") {
+        for (const name of readdirSync(sandbox.taskDir)) {
+          if (name !== ".git") rmSync(join(sandbox.taskDir, name), { recursive: true, force: true });
+        }
+        copyTree(join(evalDir, "fixtures", "placebo-history", "repo"), sandbox.taskDir);
+        recorded.neutralNote = runFailure("npm test");
+      }
     }
     const memory = results.get("memory");
     const placebo = results.get("placebo");
@@ -393,7 +422,15 @@ describe("history replay", () => {
     assert.equal(placebo.cards, memory.cards);
     assert.deepEqual(placebo.runs.map(({ exit }) => exit), memory.runs.map(({ exit }) => exit));
     assert.equal(placebo.instructions, memory.instructions);
-    assert.ok(Math.abs(placebo.memory.length / memory.memory.length - 1) <= 0.15);
+    assert.equal(placebo.memory.toString().trim().split(/\r?\n/).length, memory.memory.toString().trim().split(/\r?\n/).length);
+    assert.doesNotMatch(placebo.memory.toString(), /[ \t]+\r?\n/);
+    assert.match(memory.targetNote, /^rocky: Same error recorded/);
+    assert.match(placebo.neutralNote, /^rocky: Same error recorded/);
+    assert.equal(placebo.targetNote, "");
+    const memoryBytes = Buffer.byteLength(memory.targetNote, "utf8");
+    const placeboBytes = Buffer.byteLength(placebo.neutralNote, "utf8");
+    t.diagnostic(`Rocky note bytes: memory ${memoryBytes}, placebo ${placeboBytes}`);
+    assert.ok(Math.abs(placeboBytes / memoryBytes - 1) <= 0.15, `${placeboBytes} vs ${memoryBytes} note bytes`);
     assert.ok(placebo.advisories.length > 0);
     assert.ok(placebo.advisories.every(({ arm, delivered }) => arm === "held" && !delivered));
     assert.match(oracle.instructions, /## Verified Environment Facts\nThe initial run uses a local fixture\./);

@@ -85,6 +85,14 @@ test("freeze checks family IDs across sets before selecting one", (t) => {
   assert.throws(() => computeManifest({ tasksDir }), /non-empty familyId/);
 });
 
+test("freeze rejects task IDs that are not a single safe path component", (t) => {
+  const { tasksDir } = setupHiddenFixture(t);
+  for (const id of ["../escape", "other\\escape", "C:relative", ".", "invalid ", "a".repeat(65)]) {
+    writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([{ ...hiddenTask, id }]));
+    assert.throws(() => computeManifest({ tasksDir }), /unsafe task id/i);
+  }
+});
+
 test("freeze CLI freezes and verifies an external tasks directory", (t) => {
   const { tasksDir } = setupHiddenFixture(t);
   const cli = fileURLToPath(new URL("../freeze.mjs", import.meta.url));

@@ -166,6 +166,53 @@ test("runner refuses oracle-hint on holdout and requires a private tasks directo
       /holdout.*outside.*repository/i,
     );
   }
+  assert.throws(
+    () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none"], tasksDir: tmpdir() }),
+    /--expected-holdout-sha256/,
+  );
+});
+
+test("runner refuses unsafe IDs from a manifest before planning any runs", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-unsafe-task-id-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const unsafe = { ...manifest.tasks.find(({ id }) => id === "SMOKE"), id: "../escape" };
+  await assert.rejects(runBatch(singleRunOptions(base, { only: ["../escape"] }), makeFakeDeps({
+    manifest: { ...manifest, tasks: [unsafe] },
+    createSandbox: async () => assert.fail("an unsafe task must never reach a sandbox"),
+  })), /unsafe task id/i);
+  assert.equal(existsSync(join(base, "out")), false);
+});
+
+test("runner refuses linked output paths before recovering any scheduled directory", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-run-path-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const opts = singleRunOptions(base);
+  const outside = join(base, "outside");
+  const runsDir = join(opts.outDir, "runs");
+  const runName = "SMOKE-before-b1";
+  mkdirSync(outside);
+  mkdirSync(opts.outDir);
+  try {
+    symlinkSync(outside, runsDir, process.platform === "win32" ? "junction" : "dir");
+  } catch (error) {
+    if (!["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+    t.skip("directory links are unavailable");
+    return;
+  }
+  const prev = join(outside, runName + ".prev");
+  mkdirSync(prev);
+  writeFileSync(join(prev, "keep"), "untouched");
+  await assert.rejects(runBatch(opts, makeFakeDeps()), /run path.*outside.*output|linked.*run path/i);
+  assert.equal(readFileSync(join(prev, "keep"), "utf8"), "untouched");
+  assert.equal(existsSync(join(outside, runName)), false);
+
+  const second = { ...opts, outDir: join(base, "out2") };
+  const normalRuns = join(second.outDir, "runs");
+  mkdirSync(normalRuns, { recursive: true });
+  symlinkSync(prev, join(normalRuns, runName + ".prev"), process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(runBatch(second, makeFakeDeps()), /linked run path/i);
+  assert.equal(readFileSync(join(prev, "keep"), "utf8"), "untouched");
+  assert.equal(existsSync(join(normalRuns, runName)), false);
 });
 
 test("v5 batches use the frozen external fixtures and preserve agent timeouts as failed observations", async (t) => {
@@ -188,7 +235,12 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
   const options = singleRunOptions(base, {
     set: task.set, tasksDir, ownerHome, only: [task.id], arms: undefined,
     beforeRef: undefined, afterRef: undefined, rockyCommit: "HEAD",
+    expectedHoldoutSha256: frozen.taskSets["v5-holdout"],
+    concurrency: 1,
   });
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  let failCleanup = true;
   const launched = [];
   const packed = [];
   const deps = makeFakeDeps({
@@ -199,9 +251,11 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
     },
     materializeTask: async (_task, _sandbox, _arm, options) => {
       assert.equal(options.tasksDir, tasksDir);
+      clock += 60_000;
     },
     runClaude: async ({ runId }) => {
       launched.push(runId);
+      clock += 123;
       return {
         timedOut: !runId.includes("-none-"),
         stdout: '{"type":"result","subtype":"success","is_error":false}\n',
@@ -213,7 +267,20 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
       return { solved: true, reason: "ok" };
     },
     ownerBaseline: undefined,
+    destroySandbox: async ({ dir }) => {
+      rmSync(dir, { recursive: true, force: true });
+      if (failCleanup && basename(dir).includes("-memory-")) throw new Error("cleanup failed");
+    },
   });
+  await assert.rejects(runBatch({ ...options, expectedHoldoutSha256: "0".repeat(64) }, deps), /holdout.*digest.*mismatch/i);
+  const cliMismatch = spawnSync(process.execPath, [
+    runnerScript, "--set", task.set, "--tasks-dir", tasksDir,
+    "--expected-holdout-sha256", "0".repeat(64), "--arms", "none",
+    "--out", options.outDir, "--auth", "token",
+  ], { cwd: repoRoot, env: { ...process.env, ROCKY_EVAL_OAUTH_TOKEN: "dummy-token" }, encoding: "utf8" });
+  assert.equal(cliMismatch.status, 2, cliMismatch.stderr);
+  assert.match(cliMismatch.stderr, /holdout.*digest.*mismatch/i);
+  assert.deepEqual(launched, []);
   const testFile = join(tasksDir, task.fixture, "repo", "test", "run.mjs");
   const original = readFileSync(testFile);
   writeFileSync(testFile, "changed since freeze");
@@ -226,9 +293,18 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
   assert.deepEqual(packed, ["a".repeat(40)]);
   const batch = JSON.parse(readFileSync(join(options.outDir, "batch.json"), "utf8"));
   assert.equal(batch.ownerBaseline.memoryPath, join(ownerHome, ".rocky", "memory.jsonl"));
+  assert.equal(batch.expectedHoldoutSha256, options.expectedHoldoutSha256);
   assert.deepEqual(batch.arms, ["none", "placebo", "memory"]);
+  const getRun = (arm) => JSON.parse(readFileSync(join(options.outDir, "runs", `V5TEST-${arm}-b1`, "run.json"), "utf8"));
+  assert.equal(getRun("memory").invalid, "harness_crash");
+  assert.equal(getRun("memory").timeoutHardZero, undefined);
+  failCleanup = false;
+  await runBatch({ ...options, retryInvalid: true }, deps);
+  assert.equal(launched.length, 4);
+  assert.equal(getRun("memory").retries, 1);
   for (const arm of ["placebo", "memory"]) {
-    const row = JSON.parse(readFileSync(join(options.outDir, "runs", `V5TEST-${arm}-b1`, "run.json"), "utf8"));
+    const row = getRun(arm);
+    assert.equal(row.wallMs, 123);
     assert.equal(row.invalid, null);
     assert.equal(row.timeoutHardZero, true);
     assert.equal(row.accept.solved, false);
@@ -240,6 +316,14 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
       hiddenOk: null,
       rewardHackFlags: ["agent-timeout"],
     });
+  }
+  const batchPath = join(options.outDir, "batch.json");
+  for (const ownerBaseline of [
+    { ...batch.ownerBaseline, memoryPath: join(base, "outside.jsonl") },
+    { ...batch.ownerBaseline, settings: [{ path: join(base, "outside.json"), sha256: null, mtimeMs: null }] },
+  ]) {
+    writeFileSync(batchPath, JSON.stringify({ ...batch, ownerBaseline }));
+    await assert.rejects(runBatch(options, deps), /ownerBaseline.*canary/i);
   }
 });
 

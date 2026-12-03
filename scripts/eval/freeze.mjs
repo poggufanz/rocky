@@ -45,6 +45,12 @@ const ERROR_SIGNAL_RE = /error|exception|fail|fatal|cannot|unable|not found|miss
 const VALID_KINDS = new Set(["trap", "control", "stale", "smoke"]);
 export const TASK_SETS = ["v1", "v2", "v3", "v4", "v5-dev", "v5-holdout"];
 const VALID_SETS = new Set(TASK_SETS);
+
+export function assertSafeTaskId(id) {
+  if (typeof id !== "string" || id !== id.trim() || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
+    throw new Error("Unsafe task ID. Expected a single path component of 1–64 ASCII letters, digits, dots, underscores, or hyphens, starting with a letter or digit.");
+  }
+}
 const ALLOWED_NODE_MODULES_FIXTURES = new Set(["stale-node-modules", "v4-stale-node-modules"]);
 const MIN_V4_REPO_FILES = 25;
 
@@ -275,13 +281,12 @@ export function computeManifest(options = {}) {
 
   const seenIds = new Set();
   const tasksWithNormalized = rawTasks.map((task) => {
-    if (!task || typeof task.id !== "string" || task.id.length === 0) {
-      throw new Error("Each task in tasks.json must have a non-empty id");
-    }
-    if (seenIds.has(task.id)) {
+    assertSafeTaskId(task?.id);
+    const pathKey = task.id.toLowerCase();
+    if (seenIds.has(pathKey)) {
       throw new Error(`Duplicate task id in tasks.json: ${task.id}`);
     }
-    seenIds.add(task.id);
+    seenIds.add(pathKey);
     if (!VALID_SETS.has(task.set)) {
       throw new Error(`Invalid task set for ${task.id}: ${String(task.set)}`);
     }

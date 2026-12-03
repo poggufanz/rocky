@@ -18,15 +18,16 @@ import {
 } from "node:fs";
 import { open as openFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { accept as defaultAccept } from "./accept.mjs";
 import { parseCodexAuthSecrets } from "./drivers/codex.mjs";
 import { getEvalDriver, getEvalToken, savedEvalProvider } from "./drivers/index.mjs";
-import { compareManifests, computeManifest, TASK_SETS } from "./freeze.mjs";
+import { assertSafeTaskId, compareManifests, computeManifest, TASK_SETS } from "./freeze.mjs";
 import { materializeTask as defaultMaterializeTask, renderInstructions } from "./history.mjs";
 import {
+  assertCanaryBaselinePaths,
   assertCanaryUnwritableToHost,
   ownerBaseline as defaultOwnerBaseline,
   ownerCheck as defaultOwnerCheck,
@@ -92,6 +93,7 @@ const USAGE = [
   "  --after <sha>          Git commit/ref for 'after', 'placebo', and 'memory'",
   "  --rocky-commit <sha>   Alias for --after when before is not scheduled",
   "  --tasks-dir <dir>      Frozen task directory (required and outside the workspace for v5-holdout)",
+  "  --expected-holdout-sha256 <hex>  Preregistered v5-holdout task-set digest (required for v5-holdout)",
   "  --owner-home <dir>     Canary home for runs under a disposable OS account or VM",
   "  --auth token           Claude uses ROCKY_EVAL_OAUTH_TOKEN. Codex uses ROCKY_EVAL_CODEX_API_KEY or ROCKY_EVAL_OPENAI_API_KEY.",
   `  --concurrency <n>      Concurrent runs (default: ${DEFAULT_CONCURRENCY})`,
@@ -274,7 +276,10 @@ function configError(message) {
   return error;
 }
 
-export function validateV5RunConfig({ set, arms, tasksDir }) {
+export function validateV5RunConfig({ set, arms, tasksDir, expectedHoldoutSha256 }) {
+  if (expectedHoldoutSha256 !== undefined && set !== "v5-holdout") {
+    throw configError("--expected-holdout-sha256 requires --set v5-holdout");
+  }
   if (set !== "v5-holdout") return;
   if (arms.includes("oracle-hint")) {
     throw configError("oracle-hint is not allowed on v5-holdout");
@@ -288,6 +293,11 @@ export function validateV5RunConfig({ set, arms, tasksDir }) {
   } catch (error) {
     throw configError(`v5-holdout --tasks-dir must be outside the repository and enclosing workspace: ${error.message}`);
   }
+  if (typeof expectedHoldoutSha256 !== "string" || expectedHoldoutSha256.length !== 64
+    || !/^[a-f0-9]{64}$/i.test(expectedHoldoutSha256)) {
+    throw configError("v5-holdout requires --expected-holdout-sha256 with a 64-digit hex digest");
+  }
+  return expectedHoldoutSha256.toLowerCase();
 }
 
 function sandboxArm(arm) {
@@ -745,6 +755,7 @@ export function diffBatchProvenance(existing, current) {
     "evaluatorCommit",
     "taskSetSha256",
     "manifestSha256",
+    "expectedHoldoutSha256",
     "ownerHome",
     "seed",
     "k",
@@ -1650,6 +1661,20 @@ function lstatOrNull(targetPath, lstatFn = lstatSync) {
   }
 }
 
+function assertOutputRunPaths(outDir, runsDir, runDirs) {
+  if (realpathSync.native(outDir) !== outDir) {
+    throw configError(`Run path resolves outside the original output directory: ${outDir}`);
+  }
+  for (const path of [runsDir, ...runDirs.flatMap((dir) => [dir, `${dir}.prev`, `${dir}.next`])]) {
+    const stat = lstatOrNull(path);
+    if (stat?.isSymbolicLink()) throw configError(`Refusing linked run path: ${path}`);
+    const rel = relative(outDir, stat ? realpathSync.native(path) : path);
+    if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) {
+      throw configError(`Run path resolves outside the output directory: ${path}`);
+    }
+  }
+}
+
 function recoverInterruptedSwap(runDir, lstatFn = lstatSync) {
   const nextDir = `${runDir}.next`;
   const prevDir = `${runDir}.prev`;
@@ -1957,6 +1982,7 @@ async function runWithConcurrency(items, concurrency, worker, shouldStop = () =>
  *   afterRef?: string,
  *   rockyCommit?: string,
  *   tasksDir?: string,
+ *   expectedHoldoutSha256?: string,
  *   ownerHome?: string,
  *   set: string,
  *   arms?: string | string[],
@@ -2015,7 +2041,9 @@ export async function runBatch(options, overrides = {}) {
   const setName = validateTaskSet(options.set);
   const arms = parseArms(options.arms, setName);
   const isV5 = setName.startsWith("v5-");
-  validateV5RunConfig({ set: setName, arms, tasksDir: options.tasksDir });
+  const expectedHoldoutSha256 = validateV5RunConfig({
+    set: setName, arms, tasksDir: options.tasksDir, expectedHoldoutSha256: options.expectedHoldoutSha256,
+  });
   const tasksDir = realpathSync.native(options.tasksDir ?? TASKS_DIR);
   const verifyManifest = isV5 || options.tasksDir !== undefined;
   const manifestBytes = verifyManifest || !overrides.manifest
@@ -2024,9 +2052,18 @@ export async function runBatch(options, overrides = {}) {
   const manifest = verifyManifest || !overrides.manifest
     ? JSON.parse(manifestBytes.toString("utf8"))
     : overrides.manifest;
+  try {
+    for (const task of manifest.tasks) assertSafeTaskId(task?.id);
+  } catch (error) {
+    throw configError(error.message);
+  }
   if (verifyManifest) {
-    const diffs = compareManifests(computeManifest({ tasksDir, set: setName }), manifest);
+    const computed = computeManifest({ tasksDir, set: setName });
+    const diffs = compareManifests(computed, manifest);
     if (diffs.length) throw configError(`Frozen manifest mismatch: ${diffs.join(", ")}`);
+    if (expectedHoldoutSha256 !== undefined && computed.taskSets[setName] !== expectedHoldoutSha256) {
+      throw configError(`Frozen holdout digest mismatch (expected ${expectedHoldoutSha256}, found ${computed.taskSets[setName]})`);
+    }
   }
   const canaryHome = options.ownerHome === undefined
     ? undefined
@@ -2105,7 +2142,6 @@ export async function runBatch(options, overrides = {}) {
   const timeoutMs = options.timeoutMs ?? RUN_TIMEOUT_MS;
   const retryInvalid = Boolean(options.retryInvalid);
 
-  const outDir = resolve(options.outDir);
   const rootDir = resolve(options.rootDir);
   const cacheDir = resolve(options.cacheDir);
 
@@ -2118,6 +2154,9 @@ export async function runBatch(options, overrides = {}) {
   }
   const taskById = new Map(selectedTasks.map((task) => [task.id, task]));
   const taskIds = selectedTasks.map((task) => task.id);
+  if (new Set(taskIds.map((id) => id.toLowerCase())).size !== taskIds.length) {
+    throw configError("Scheduled task IDs must be distinct without regard to case");
+  }
   const planned = schedule(taskIds, arms, k, seed);
 
   const beforeSha = options.beforeRef ? deps.resolveCommit(options.beforeRef) : null;
@@ -2153,6 +2192,7 @@ export async function runBatch(options, overrides = {}) {
     arms: [...arms],
     taskIds,
     ...(verifyManifest ? { manifestSha256: createHash("sha256").update(manifestBytes).digest("hex") } : {}),
+    ...(expectedHoldoutSha256 === undefined ? {} : { expectedHoldoutSha256 }),
     ...(canaryHome === undefined ? {} : { ownerHome: canaryHome }),
   };
 
@@ -2172,10 +2212,15 @@ export async function runBatch(options, overrides = {}) {
     }
   }
 
+  const requestedOutDir = resolve(options.outDir);
+  mkdirSync(requestedOutDir, { recursive: true });
+  const outDir = realpathSync.native(requestedOutDir);
   const batchPath = join(outDir, "batch.json");
   const runsDir = join(outDir, "runs");
+  assertOutputRunPaths(outDir, runsDir, planned.map(({ runId }) => join(runsDir, runId)));
 
   function persistBatchJson(data) {
+    assertOutputRunPaths(outDir, runsDir, []);
     deps.writeBatchJson(batchPath, data, secrets);
   }
 
@@ -2277,6 +2322,7 @@ export async function runBatch(options, overrides = {}) {
       );
     }
     baseline = existingBatch.ownerBaseline;
+    if (canaryHome !== undefined) assertCanaryBaselinePaths(baseline, canaryHome, driver.id);
     batchData = { ...existingBatch, ...currentProvenance, scheduledRuns: planned.length };
   } else {
     recordCliVersion();
@@ -2448,6 +2494,7 @@ export async function runBatch(options, overrides = {}) {
   let malformed = 0;
   for (const item of planned) {
     const runDir = join(runsDir, item.runId);
+    assertOutputRunPaths(outDir, runsDir, [runDir]);
     const decision = decideRunAction(runDir, driver.id, retryInvalid, deps.lstatSync);
     if (decision.action === "run") {
       pending.push({ item, retries: decision.retries, isRetry: decision.isRetry });
@@ -2620,6 +2667,7 @@ export async function runBatch(options, overrides = {}) {
       };
       const runArtifactScan = async () => {
         try {
+          assertOutputRunPaths(outDir, runsDir, [runDir]);
           const scanRes = await scanRunArtifactsForSecrets(workRunDir, item.arm, secrets, {
             lstatSync: deps.lstatSync,
             readdirSync: deps.readdirSync,
@@ -2644,6 +2692,7 @@ export async function runBatch(options, overrides = {}) {
       };
 
       try {
+        assertOutputRunPaths(outDir, runsDir, [runDir]);
         if (isRetry) {
           // Persist incremented retry count BEFORE launching the retry so crashes cannot reset the cap.
           writeJsonAtomic(join(runDir, "retries.json"), { count: retries }, secrets);
@@ -2714,6 +2763,7 @@ export async function runBatch(options, overrides = {}) {
         if (result.streamed === true) {
           transcriptSummary = result.transcript;
         } else {
+          assertOutputRunPaths(outDir, runsDir, [runDir]);
           const outWriter = createRedactingFileWriter(providerStdout, secrets, { onLeak: latchTokenLeak });
           const errWriter = createRedactingFileWriter(providerStderr, secrets, { onLeak: latchTokenLeak });
           const parser = createTranscriptParser(undefined, driver.id);
@@ -2727,11 +2777,13 @@ export async function runBatch(options, overrides = {}) {
         }
 
         if (authSnapshot) {
+          assertOutputRunPaths(outDir, runsDir, [runDir]);
           assertAuthUnchanged();
           deps.copyFileSync(providerStdout, stdoutPath);
           deps.copyFileSync(providerStderr, stderrPath);
         }
         await runArtifactScan();
+        assertOutputRunPaths(outDir, runsDir, [runDir]);
         await publishSandboxArtifacts(sandbox, workRunDir, item.arm, secrets, deps, {
           skippedLinks,
           onLeak(relPath) {
@@ -2807,6 +2859,10 @@ export async function runBatch(options, overrides = {}) {
             await deps.destroySandbox(sandbox);
           } catch (error) {
             cleanupError = redact(error instanceof Error ? error.message : String(error));
+            if (isV5 && timedOut && invalid !== "token_leak") {
+              invalid = "harness_crash";
+              acceptResult = null;
+            }
             deps.log(`[eval] warning: destroySandbox failed for ${item.runId}: ${cleanupError}`);
           }
         }
@@ -2815,6 +2871,7 @@ export async function runBatch(options, overrides = {}) {
       // Check artifact/retry metadata and publish inside one guard so any metadata or write
       // error logs, increments publishFailed, and never rejects the worker pool.
       try {
+        assertOutputRunPaths(outDir, runsDir, [runDir]);
         const artifactsExist = hasRunArtifacts(workRunDir, item.arm, deps.lstatSync, quarantinedSet);
         if (runError === null && !artifactsExist) {
           if (invalid !== "token_leak") {
@@ -2837,7 +2894,7 @@ export async function runBatch(options, overrides = {}) {
           arm: item.arm,
           block: item.block,
           startedAt,
-          wallMs: (driver.id === "codex" ? providerWallMs : null) ?? Math.max(0, Date.now() - startMs),
+          wallMs: (isV5 || driver.id === "codex" ? providerWallMs : null) ?? Math.max(0, Date.now() - startMs),
           exitCode,
           timedOut,
           invalid,
@@ -2871,6 +2928,7 @@ export async function runBatch(options, overrides = {}) {
         mkdirSync(workRunDir, { recursive: true });
         writeJsonAtomic(runJsonPath, record, secrets);
         if (isRetry) {
+          assertOutputRunPaths(outDir, runsDir, [runDir]);
           swapStagedRunDir(runDir, workRunDir, deps.lstatSync);
         }
         completed += 1;
@@ -3008,6 +3066,7 @@ function parseArgs(argv) {
     after: undefined,
     rockyCommit: undefined,
     tasksDir: undefined,
+    expectedHoldoutSha256: undefined,
     ownerHome: undefined,
     auth: undefined,
     from: undefined,
@@ -3058,6 +3117,7 @@ function parseArgs(argv) {
     else if (arg === "--after") opts.after = takeValue("--after");
     else if (arg === "--rocky-commit") opts.rockyCommit = takeValue("--rocky-commit");
     else if (arg === "--tasks-dir") opts.tasksDir = takeValue("--tasks-dir");
+    else if (arg === "--expected-holdout-sha256") opts.expectedHoldoutSha256 = takeValue("--expected-holdout-sha256");
     else if (arg === "--owner-home") opts.ownerHome = takeValue("--owner-home");
     else if (arg === "--auth") opts.auth = takeValue("--auth");
     else if (arg === "--from") opts.from = takeValue("--from");
@@ -3185,6 +3245,7 @@ async function main() {
         afterRef: opts.after,
         rockyCommit: opts.rockyCommit,
         tasksDir: opts.tasksDir,
+        expectedHoldoutSha256: opts.expectedHoldoutSha256,
         ownerHome: opts.ownerHome,
         auth,
         secrets,

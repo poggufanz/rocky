@@ -78,13 +78,13 @@ function isPathUnderNormalized(normCandidate, normRoot, pathApi) {
   return firstSegment !== "..";
 }
 
-function snapshotSettingsFile(filePath) {
+function snapshotFile(filePath) {
   let fd;
   try {
     fd = openSync(filePath, "r");
   } catch (error) {
     if (isMissingFileError(error)) {
-      return { path: filePath, sha256: null, mtimeMs: null };
+      return { size: 0, sha256: null, mtimeMs: null };
     }
     throw error;
   }
@@ -92,7 +92,7 @@ function snapshotSettingsFile(filePath) {
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
-      return { path: filePath, sha256: null, mtimeMs: null };
+      return { size: 0, sha256: null, mtimeMs: null };
     }
     const hash = createHash("sha256");
     const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
@@ -104,7 +104,7 @@ function snapshotSettingsFile(filePath) {
       pos += bytesRead;
     }
     return {
-      path: filePath,
+      size: pos,
       sha256: hash.digest("hex"),
       mtimeMs: stat.mtimeMs,
     };
@@ -172,6 +172,19 @@ export function assertCanaryUnwritableToHost(home, {
   return canary;
 }
 
+export function assertCanaryBaselinePaths(baseline, home, provider) {
+  const expectedSettings = new Set(getEvalDriver(provider).ownerConfigPaths(home, {}));
+  const digest = baseline.memorySha256;
+  if (baseline.memoryPath !== join(home, ".rocky", "memory.jsonl")
+    || (digest !== null && (typeof digest !== "string" || digest.length !== 64 || !/^[a-f0-9]{64}$/.test(digest)))
+    || !Number.isSafeInteger(baseline.memoryBytes) || baseline.memoryBytes < 0
+    || !Array.isArray(baseline.settings)
+    || !baseline.settings.every((entry) => expectedSettings.delete(entry?.path))
+    || expectedSettings.size !== 0) {
+    throw new Error("Restored ownerBaseline must contain the selected canary's memory digest and paths");
+  }
+}
+
 /**
  * Snapshot the owner's Rocky memory byte offset and provider config metadata
  * (paths, byte size, sha256, mtime — never file contents).
@@ -187,6 +200,7 @@ export function assertCanaryUnwritableToHost(home, {
  * @returns {{
  *   memoryPath: string,
  *   memoryBytes: number,
+ *   memorySha256?: string | null,
  *   settings: Array<{ path: string, sha256: string | null, mtimeMs: number | null }>,
  * }}
  */
@@ -209,7 +223,8 @@ export function ownerBaseline({
     ? resolve(ownerRockyHome)
     : join(resolvedHome, ".rocky");
   const memoryPath = join(memoryDir, "memory.jsonl");
-  const memoryBytes = readMemorySize(memoryPath);
+  const canaryMemory = home === undefined ? null : snapshotFile(memoryPath);
+  const memoryBytes = canaryMemory?.size ?? readMemorySize(memoryPath);
 
   const driver = getEvalDriver(provider);
   const configEnv = home === undefined ? (env ?? (provider === "codex" ? process.env : {})) : {};
@@ -229,12 +244,14 @@ export function ownerBaseline({
     const key = caseInsensitive ? settingsPath.toLowerCase() : settingsPath;
     if (seen.has(key)) continue;
     seen.add(key);
-    settings.push(snapshotSettingsFile(settingsPath));
+    const { sha256, mtimeMs } = snapshotFile(settingsPath);
+    settings.push({ path: settingsPath, sha256, mtimeMs });
   }
 
   return {
     memoryPath,
     memoryBytes,
+    ...(canaryMemory && { memorySha256: canaryMemory.sha256 }),
     settings,
   };
 }
@@ -248,6 +265,7 @@ export function ownerBaseline({
  * @param {{
  *   memoryPath: string,
  *   memoryBytes: number,
+ *   memorySha256?: string | null,
  *   settings?: readonly { path: string, sha256: string | null, mtimeMs: number | null }[],
  * }} baseline
  * @param {string | {
@@ -415,7 +433,7 @@ export function ownerCheck(baseline, options) {
   const settingsTouched = [];
   for (const entry of baseline.settings ?? []) {
     if (!entry || typeof entry.path !== "string" || entry.path.length === 0) continue;
-    const current = snapshotSettingsFile(entry.path);
+    const current = snapshotFile(entry.path);
     if (current.sha256 !== entry.sha256) {
       settingsChanged.push(entry.path);
     } else if (current.mtimeMs !== entry.mtimeMs) {
@@ -423,7 +441,9 @@ export function ownerCheck(baseline, options) {
     }
   }
 
-  const leak = appendedUnderEvalRoot > 0 || settingsChanged.length > 0;
+  const canaryMemoryChanged = baseline.memorySha256 !== undefined
+    && (memoryTruncated || snapshotFile(baseline.memoryPath).sha256 !== baseline.memorySha256);
+  const leak = canaryMemoryChanged || appendedUnderEvalRoot > 0 || settingsChanged.length > 0;
   return {
     appendedTotal,
     appendedUnderEvalRoot,
