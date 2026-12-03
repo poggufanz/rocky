@@ -302,6 +302,8 @@ struct DeskView {
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
     atlas: AtlasState,
+    /// True when the current left mouse-down on `?` started while the legend was open.
+    legend_closing_click: bool,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on atlas step copy.
     atlas_copied_until: Option<u64>,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on removed screen uninstall copy.
@@ -377,6 +379,8 @@ impl DeskView {
         };
         self.workspace_state.set_inspector_open(false);
         self.harness_modal = HarnessModal::Closed;
+        self.atlas.legend_open = false;
+        self.legend_closing_click = false;
         if self.ctl.view == View::Settings {
             self.read_autostart();
             self.refresh_setup();
@@ -409,6 +413,8 @@ impl DeskView {
         }
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
+        self.atlas.legend_open = false;
+        self.legend_closing_click = false;
         self.flow_hover = None;
         if tab == Tab::Settings {
             self.read_autostart();

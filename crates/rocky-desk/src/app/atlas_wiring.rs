@@ -11,12 +11,12 @@ use crate::atlas_model::sky::sky_chart_from;
 use crate::atlas_model::{AtlasLayout, AtlasState, ProjectId, SkyWindow, StepRef, wanted_keys};
 use crate::cards_model::{InspectorPlacement, workspace_project};
 use crate::flow_model::{self, SessionTab, WorkspaceProject};
-use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
+use crate::i18n::{CardMsg, card_text, workspace_text};
 use crate::settings_view::View;
+use crate::ui::atlas::AtlasAction;
 use crate::ui::atlas::constellation_view::constellation_card;
 use crate::ui::atlas::detail_view::detail_card;
 use crate::ui::atlas::sky_view::{CARD_BORDER, CARD_PAD, sky_card};
-use crate::ui::atlas::{AtlasAction, project_header};
 use crate::ui::cards_view::CardAction;
 use crate::ui::flow_view::{flow_section, recorded_timeline_section};
 use crate::ui::settings_kit as kit;
@@ -135,6 +135,7 @@ pub(super) fn apply_atlas_action(state: &mut AtlasState, model: &Model, action: 
             }
         }
         AtlasAction::SetWindow(window) => state.window = *window,
+        AtlasAction::SetLegend(open) => state.legend_open = *open,
         AtlasAction::SelectStep(step) => {
             state.step = Some(step.clone());
             if state.layout == AtlasLayout::Constellation {
@@ -216,6 +217,26 @@ impl DeskView {
             self.atlas_copied_until = None;
         }
         cx.notify();
+    }
+
+    pub(crate) fn on_legend_mouse_down(&mut self, was_open: bool) {
+        self.legend_closing_click = was_open;
+    }
+
+    pub(crate) fn on_legend_click(
+        &mut self,
+        was_open: bool,
+        is_mouse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closing = std::mem::take(&mut self.legend_closing_click);
+        let target = if is_mouse && closing {
+            false
+        } else {
+            !was_open
+        };
+        self.on_atlas_action(AtlasAction::SetLegend(target), window, cx);
     }
 
     /// Handle layout and step shortcuts for the visible Timeline.
@@ -323,14 +344,6 @@ impl DeskView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(project_header(
-                    theme,
-                    lang,
-                    title,
-                    self.atlas.layout,
-                    cx,
-                    Self::on_atlas_action,
-                ))
                 .child(chart)
                 .child(detail_card(
                     theme,
@@ -378,15 +391,6 @@ impl DeskView {
                 self.atlas.step = None;
                 self.atlas.turn = None;
                 self.flow_hover = None;
-            }
-            if self.workspace_state.project.is_none() {
-                page = page.child(kit::note_line(
-                    theme,
-                    project
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
-                ));
             }
             if let Some(session) = tabs.selected {
                 let earlier = tabs.earlier.contains(&session);

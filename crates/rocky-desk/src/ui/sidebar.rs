@@ -712,7 +712,7 @@ fn agent_row<T: 'static>(
 /// Unambiguous focus key for one session row: the project length prefix keeps
 /// `("/r", "topic:s")` and `("/r:topic", "s")` apart, and Timeline and Activity
 /// share it so a row's handle never moves to another repository's session.
-fn session_focus_id(project: &str, session: &str) -> String {
+pub(crate) fn session_focus_id(project: &str, session: &str) -> String {
     format!("session:{}:{project}:{session}", project.len())
 }
 

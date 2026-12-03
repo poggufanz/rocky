@@ -12,13 +12,18 @@ use crate::card_detail_model::DetailState;
 use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
-use crate::flow_model::workspace_projects;
+use crate::flow_model::{session_tabs, workspace_projects};
 use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::setup_settings::unassigned_connection_notices;
 use crate::theme_pref::ThemePreference;
+use crate::ui::atlas::{
+    AtlasAction, TimelineControls, TimelineHandlers, timeline_controls,
+    timeline_controls_fit_subbar, timeline_legend_control, timeline_page_controls,
+    timeline_session_pill_text,
+};
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
@@ -526,7 +531,7 @@ impl DeskView {
         }
     }
 
-    fn on_root_key(
+    pub(super) fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
         activity: Option<&ActivityNavigation>,
@@ -587,6 +592,12 @@ impl DeskView {
                 modal_panel_focused: self.modal_focus.is_focused(window),
                 harness_open: self.harness_modal != HarnessModal::Closed,
                 inspector_open: self.workspace_state.inspector_open,
+                legend_open: self.active_tab() == Tab::Flow
+                    && matches!(
+                        self.ctl.view,
+                        View::Agents | View::CardDetail | View::BlockDiff
+                    )
+                    && self.atlas.legend_open,
             },
         );
         match action {
@@ -599,6 +610,9 @@ impl DeskView {
             }
             Some(WorkspaceKeyAction::CloseHarness) => {
                 self.show_harness_modal(HarnessModal::Closed, window, cx);
+            }
+            Some(WorkspaceKeyAction::CloseLegend) => {
+                self.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
             }
             Some(WorkspaceKeyAction::LeaveSearch) => {
                 self.root_focus.focus(window);
@@ -638,9 +652,12 @@ impl DeskView {
         let docked = sidebar_layout == Some(SidebarPlacement::Docked);
         let stacked = sidebar_layout == Some(SidebarPlacement::Stacked);
         let side_inspector = placement == Some(InspectorPlacement::Side);
+        let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
         let content_width = workspace_content_width(width, !docked, side_inspector);
         let controls_in_feed = self.activity_controls_in_feed(width);
         let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
+        let timeline_controls_in_page =
+            tab == Tab::Flow && !timeline_controls_fit_subbar(canvas_width);
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -695,7 +712,18 @@ impl DeskView {
 
         let conn = self.ctl.model.conn();
         let mut activity = None;
-        let mut timeline_project = None;
+        let timeline_project = (tab == Tab::Flow)
+            .then(|| timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project))
+            .flatten();
+        let timeline_pill = timeline_project.map(|project| {
+            let active_session = self
+                .workspace_state
+                .session
+                .as_deref()
+                .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
+            let tabs = session_tabs(&project.sessions, active_session, now);
+            timeline_session_pill_text(lang, project, tabs.selected)
+        });
         let mut page = div().flex().flex_col().gap_3().w_full();
         if controls_in_feed {
             page = page.child(activity_controls(
@@ -711,6 +739,19 @@ impl DeskView {
                 Self::on_search_key,
                 Self::on_workspace_action,
             ));
+        } else if timeline_controls_in_page {
+            page = page.child(timeline_page_controls(
+                theme,
+                TimelineControls {
+                    lang,
+                    session_pill: timeline_pill.as_deref(),
+                    window: self.atlas.window,
+                    layout: self.atlas.layout,
+                    legend_open: self.atlas.legend_open,
+                },
+                cx,
+                Self::on_atlas_action,
+            ));
         }
         if let Some(conn_banner) = self.conn_banner(cx) {
             page = page.child(conn_banner);
@@ -724,10 +765,7 @@ impl DeskView {
             let (banners, _) = self.repo_banners(&[], cx);
             page = page.children(banners);
             if tab == Tab::Flow {
-                let chart_project =
-                    timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project);
-                timeline_project = chart_project;
-                page.child(self.flow_content(chart_project, content_width, now, cx))
+                page.child(self.flow_content(timeline_project, content_width, now, cx))
             } else {
                 let list = self.cards.activity_list();
                 let (section, navigation) = cards_section(
@@ -783,6 +821,37 @@ impl DeskView {
                 Self::on_search_key,
                 Self::on_workspace_action,
             )
+        } else if tab == Tab::Flow && !timeline_controls_in_page {
+            timeline_controls(
+                theme,
+                TimelineControls {
+                    lang,
+                    session_pill: timeline_pill.as_deref(),
+                    window: self.atlas.window,
+                    layout: self.atlas.layout,
+                    legend_open: self.atlas.legend_open,
+                },
+                cx,
+                TimelineHandlers {
+                    on_atlas: Self::on_atlas_action,
+                    on_legend_mouse_down: Self::on_legend_mouse_down,
+                    on_legend_click: Self::on_legend_click,
+                },
+            )
+        } else if tab == Tab::Flow {
+            timeline_legend_control(
+                theme,
+                lang,
+                self.atlas.layout,
+                self.atlas.legend_open,
+                cx,
+                TimelineHandlers {
+                    on_atlas: Self::on_atlas_action,
+                    on_legend_mouse_down: Self::on_legend_mouse_down,
+                    on_legend_click: Self::on_legend_click,
+                },
+            )
+            .into_any_element()
         } else {
             div().into_any_element()
         };

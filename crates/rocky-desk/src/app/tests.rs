@@ -751,6 +751,25 @@ fn atlas_show_turn_without_steps_shows_no_detail_and_keys_do_nothing() {
     assert_eq!(state.step, None);
 }
 
+#[test]
+fn legend_open_is_set_not_toggled_and_survives_layout_change() {
+    use crate::atlas_model::{AtlasLayout, AtlasState};
+    use crate::ui::atlas::AtlasAction;
+
+    let (ctl, _rx) = test_controller();
+    let mut s = AtlasState::default();
+    atlas_wiring::apply_atlas_action(&mut s, &ctl.model, &AtlasAction::SetLegend(true));
+    atlas_wiring::apply_atlas_action(
+        &mut s,
+        &ctl.model,
+        &AtlasAction::SetLayout(AtlasLayout::Constellation),
+    );
+    assert!(s.legend_open);
+    atlas_wiring::apply_atlas_action(&mut s, &ctl.model, &AtlasAction::SetLegend(false));
+    atlas_wiring::apply_atlas_action(&mut s, &ctl.model, &AtlasAction::SetLegend(false));
+    assert!(!s.legend_open);
+}
+
 fn translate_snapshot(on: bool, ready: Vec<TranslatePair>) -> ServerMsg {
     ServerMsg::Snapshot {
         agents: Vec::new(),
@@ -1045,6 +1064,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         theme_path: dir.path().join("theme"),
         flow_hover: None,
         atlas: Default::default(),
+        legend_closing_click: false,
         atlas_copied_until: None,
         removed_copied_until: None,
         modal_focus: cx.focus_handle().tab_stop(false),
@@ -1684,4 +1704,352 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
             )));
         },
     );
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn timeline_preserves_session_selection_and_both_panels_across_repositories() {
+    use crate::atlas_model::ProjectId;
+    use crate::flow_model::{self, is_shared_hotspot, workspace_projects};
+    use crate::ui::sidebar::{session_focus_id, timeline_project_for_scope};
+    use rocky_proto::cards::{
+        Block, BlockVia, Card, CardStatus, Coverage, CoverageState, Importance,
+    };
+
+    fn make_agent(repo_root: &str, repo_name: &str, session: &str, ms: u64) -> AgentStatus {
+        let mut a = test_agent(session, Status::Working, ms);
+        a.repo.root = Some(repo_root.into());
+        a.repo.main_root = Some(repo_root.into());
+        a.repo.name = repo_name.into();
+        a
+    }
+
+    fn make_card(
+        card_id: &str,
+        repo_root: &str,
+        session: &str,
+        agent_id: &str,
+        path: &str,
+        ms: u64,
+    ) -> Card {
+        Card {
+            v: 1,
+            card_id: card_id.into(),
+            rev: 1,
+            repo_id: repo_root.into(),
+            root: repo_root.into(),
+            main_root: Some(repo_root.into()),
+            branch: Some("main".into()),
+            session_id: session.into(),
+            agent_id: agent_id.into(),
+            agent_type: if agent_id.is_empty() {
+                String::new()
+            } else {
+                "worker".into()
+            },
+            parent_card_id: None,
+            started_ms: ms,
+            ended_ms: Some(ms + 100),
+            status: CardStatus::Done,
+            prompt: "Update shared module".into(),
+            prompt_truncated: false,
+            importance: Importance::None,
+            blocks: vec![Block {
+                seq: 1,
+                path: path.into(),
+                symbol: None,
+                labels: Vec::new(),
+                importance: Importance::None,
+                via: BlockVia::Edit,
+                tool_use_ids: Vec::new(),
+                bash: None,
+                before: None,
+                after: None,
+                recorded: true,
+                line: None,
+                added: Some(2),
+                removed: Some(1),
+                quote: None,
+            }],
+            more_count: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+            reads: Vec::new(),
+            reads_more: 0,
+            sequence: None,
+        }
+    }
+
+    with_test_desk_window(|desk, window, cx| {
+        let repo_a = ProjectId("/repos/alpha".into());
+        let repo_b = ProjectId("/repos/beta".into());
+        let agent_a = make_agent(&repo_a.0, "alpha", "s-shared", 1_500);
+        let agent_b1 = make_agent(&repo_b.0, "beta", "s-shared", 1_600);
+        let agent_b2 = make_agent(&repo_b.0, "beta", "s-beta-2", 1_900);
+        let key_b2 = agent_b2.key.clone();
+
+        // Cross-repository session focus IDs remain distinct even for identical session IDs.
+        assert_ne!(
+            session_focus_id(&repo_a.0, "s-shared"),
+            session_focus_id(&repo_b.0, "s-shared")
+        );
+
+        desk.ctl.model.apply(ServerMsg::Snapshot {
+            agents: vec![agent_a, agent_b1, agent_b2],
+            aggregate: Status::Working,
+            health: Health::default(),
+            settings: Settings::default(),
+            repo_pending: Vec::new(),
+            translate: TranslateStatus::default(),
+            syntax: Default::default(),
+        });
+        desk.ctl.model.apply(ServerMsg::Timeline {
+            id: 1,
+            key: key_b2,
+            entries: vec![turn_start_entry(1_800), tool_step(1_850)],
+        });
+        desk.cards.history.on_push(make_card(
+            "c-a1",
+            &repo_a.0,
+            "s-shared",
+            "",
+            "src/alpha.rs",
+            1_500,
+        ));
+        desk.cards.history.on_push(make_card(
+            "c-b2-main",
+            &repo_b.0,
+            "s-beta-2",
+            "",
+            "src/shared.rs",
+            1_820,
+        ));
+        desk.cards.history.on_push(make_card(
+            "c-b2-sub",
+            &repo_b.0,
+            "s-beta-2",
+            "sub-1",
+            "src/shared.rs",
+            1_860,
+        ));
+
+        // Navigate to Timeline and switch across repositories that share a session ID via real handlers.
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        desk.on_workspace_action(
+            WorkspaceAction::Session(repo_a.clone(), "s-shared".into()),
+            window,
+            cx,
+        );
+        let projects = workspace_projects(
+            desk.cards.history.items(),
+            &desk.ctl.model,
+            &desk.linger,
+            2_000,
+            UiLang::En,
+        );
+        let active_a = timeline_project_for_scope(
+            &projects,
+            desk.workspace_state.project.as_ref(),
+            &mut desk.flow_project,
+        )
+        .expect("repo_a selected on Timeline");
+        let _ = desk.flow_content(Some(active_a), 800.0, 2_000, cx);
+        assert_eq!(
+            desk.atlas.session,
+            Some((repo_a.clone(), "s-shared".into()))
+        );
+
+        desk.on_workspace_action(
+            WorkspaceAction::Session(repo_b.clone(), "s-shared".into()),
+            window,
+            cx,
+        );
+        let active_b_shared = timeline_project_for_scope(
+            &projects,
+            desk.workspace_state.project.as_ref(),
+            &mut desk.flow_project,
+        )
+        .expect("repo_b selected on Timeline");
+        let _ = desk.flow_content(Some(active_b_shared), 800.0, 2_000, cx);
+        assert_eq!(
+            desk.atlas.session,
+            Some((repo_b.clone(), "s-shared".into()))
+        );
+
+        // Select a second session in repo_b and confirm selection survives tab switches.
+        desk.on_workspace_action(
+            WorkspaceAction::Session(repo_b.clone(), "s-beta-2".into()),
+            window,
+            cx,
+        );
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Agents), window, cx);
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        assert_eq!(desk.active_tab(), Tab::Flow);
+        assert_eq!(desk.workspace_state.project.as_ref(), Some(&repo_b));
+        assert_eq!(desk.workspace_state.session.as_deref(), Some("s-beta-2"));
+
+        let active = timeline_project_for_scope(
+            &projects,
+            desk.workspace_state.project.as_ref(),
+            &mut desk.flow_project,
+        )
+        .expect("selected repository on Timeline");
+        assert_eq!(active.id, repo_b);
+
+        // Render flow_content to sync atlas selection and verify both panels are preserved.
+        let _ = desk.flow_content(Some(active), 800.0, 2_000, cx);
+        assert_eq!(
+            desk.atlas.session,
+            Some((repo_b.clone(), "s-beta-2".into()))
+        );
+
+        let tabs = flow_model::session_tabs(&active.sessions, Some("s-beta-2"), 2_000);
+        let selected_tab = tabs.selected.expect("selected session tab");
+        assert_eq!(
+            crate::ui::atlas::timeline_session_pill_text(UiLang::En, active, Some(selected_tab)),
+            "beta \u{00b7} s-beta-2"
+        );
+        assert!(
+            desk.flow_timeline(&active.id, selected_tab, (2_000, false), 800.0, cx)
+                .is_some(),
+            "top timeline chart panel must remain available"
+        );
+        let cards = flow_model::session_cards(desk.cards.history.items(), &active.id, "s-beta-2");
+        let graph = flow_model::build_from(cards.iter().copied(), &[]);
+        assert!(!graph.is_empty(), "bottom flow panel must remain available");
+        assert!(
+            graph.files.iter().any(is_shared_hotspot),
+            "shared hotspot file must be detected in the bottom flow panel"
+        );
+
+        // Layout and step shortcuts (`1`/`2`/`j`/`k`) still dispatch through `on_root_key`.
+        let key_ev = |key: &str| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("valid keystroke"),
+            is_held: false,
+        };
+        desk.on_root_key(&key_ev("2"), None, None, None, window, cx);
+        assert_eq!(
+            desk.atlas.layout,
+            crate::atlas_model::AtlasLayout::Constellation
+        );
+        desk.on_root_key(&key_ev("1"), None, None, None, window, cx);
+        assert_eq!(desk.atlas.layout, crate::atlas_model::AtlasLayout::Sky);
+        desk.on_root_key(&key_ev("j"), None, None, None, window, cx);
+        desk.on_root_key(&key_ev("k"), None, None, None, window, cx);
+    });
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn legend_close_actions_are_idempotent_and_navigate_clears_legend() {
+    use crate::atlas_model::AtlasLayout;
+    use crate::ui::atlas::AtlasAction;
+    use crate::ui::harness_modal::HarnessModal;
+
+    with_test_desk_window(|desk, window, cx| {
+        let esc = || gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("escape").expect("escape keystroke"),
+            is_held: false,
+        };
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        assert_eq!(desk.active_tab(), Tab::Flow);
+        assert!(!desk.atlas.legend_open);
+
+        // Opening via real click handler sets legend_open.
+        desk.on_legend_mouse_down(false);
+        desk.on_legend_click(false, true, window, cx);
+        assert!(desk.atlas.legend_open);
+
+        // Clicking `?` while open when outside-click already closed and repainted stays closed.
+        desk.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
+        desk.on_legend_mouse_down(true);
+        desk.on_legend_click(false, true, window, cx);
+        assert!(!desk.atlas.legend_open);
+
+        // Repeated SetLegend(false) closes are idempotent.
+        desk.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
+        desk.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
+        assert!(!desk.atlas.legend_open);
+
+        // Legend survives layout changes and closes on tab navigation.
+        desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+        desk.on_atlas_action(
+            AtlasAction::SetLayout(AtlasLayout::Constellation),
+            window,
+            cx,
+        );
+        assert!(desk.atlas.legend_open);
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Agents), window, cx);
+        assert!(!desk.atlas.legend_open);
+
+        // Reopen on Timeline, then navigate to Settings -> clears legend_open.
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+        assert!(desk.atlas.legend_open);
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Settings), window, cx);
+        assert!(!desk.atlas.legend_open);
+
+        // Keyboard toggle works even if an earlier mouse-down was abandoned.
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        desk.on_legend_mouse_down(true);
+        desk.on_legend_click(false, false, window, cx);
+        assert!(desk.atlas.legend_open);
+        desk.on_legend_click(true, false, window, cx);
+        assert!(!desk.atlas.legend_open);
+
+        // Real Escape handler respects precedence: BlockDiff -> CloseLegend -> BackFromDetail, idempotently.
+        desk.ctl.view = View::BlockDiff;
+        desk.workspace_state.set_inspector_open(true);
+        desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert!(desk.atlas.legend_open);
+        assert!(desk.workspace_state.inspector_open);
+
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert!(!desk.atlas.legend_open);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert!(desk.workspace_state.inspector_open);
+
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert!(!desk.workspace_state.inspector_open);
+
+        // Extra Escape is an idempotent no-op.
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert!(!desk.atlas.legend_open);
+        assert!(!desk.workspace_state.inspector_open);
+
+        // CloseLegend beats LeaveSearch when both are active.
+        desk.search_focus.focus(window);
+        desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert!(!desk.atlas.legend_open);
+        assert!(desk.search_focus.is_focused(window));
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert!(!desk.search_focus.is_focused(window));
+
+        // CloseHarness stays top precedence on Settings and is idempotent on repeat Escape.
+        desk.on_workspace_action(WorkspaceAction::Connections, window, cx);
+        assert_eq!(desk.ctl.view, View::Settings);
+        assert_eq!(desk.harness_modal, HarnessModal::Picker);
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert_eq!(desk.harness_modal, HarnessModal::Closed);
+        desk.on_root_key(&esc(), None, None, None, window, cx);
+        assert_eq!(desk.harness_modal, HarnessModal::Closed);
+    });
 }

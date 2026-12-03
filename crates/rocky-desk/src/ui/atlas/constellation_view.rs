@@ -259,7 +259,6 @@ pub fn constellation_card<T: 'static>(
         .child(header_title(theme, lang, view))
         .child(header_meta(theme, lang, view, now_ms, cx, on))
         .child(plot_scroller().child(plot_column(theme, lang, view, selected, cx, on)))
-        .child(legend(theme, lang))
 }
 
 fn header_title(theme: &ThemePalette, lang: UiLang, view: &ConstellationView) -> Div {
@@ -705,7 +704,7 @@ fn star_button<T: 'static>(
     command_edit_tooltip(theme, lang, star.edited_files, button)
 }
 
-fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
+pub(crate) fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
     let note = |msg: AtlasMsg| {
         div()
             .text_size(px(11.5))

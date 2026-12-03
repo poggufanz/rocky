@@ -19,6 +19,7 @@ use crate::atlas_model::{SkyWindow, StepRef};
 use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
 use crate::ui::harness::{HarnessKind, session_badge_with_tooltip};
+use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 
@@ -39,11 +40,6 @@ const TICK_STRIP_H: f32 = 20.0;
 const LIVE_GUTTER: f32 = LIVE_RADIUS * 2.0 + 4.0;
 const BADGE_ICON: f32 = 18.0;
 const BRANCH_MAX_W: f32 = 38.0;
-const WINDOWS: [(SkyWindow, &str); 3] = [
-    (SkyWindow::Min10, "10"),
-    (SkyWindow::Min30, "30"),
-    (SkyWindow::Hours2, "120"),
-];
 
 /// The Sky chart card for `chart`; `avail_w` is the card's inner width. `repo` names the project in the subtitle.
 #[allow(clippy::too_many_arguments)]
@@ -58,7 +54,7 @@ pub fn sky_card<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     card_shell(theme)
-        .child(header(theme, lang, chart.window, repo, cx, on))
+        .child(header(theme, lang, repo))
         .child(plot_scroller().child(plot_row(
             theme,
             lang,
@@ -68,7 +64,6 @@ pub fn sky_card<T: 'static>(
             cx,
             on,
         )))
-        .child(legend(theme, lang))
 }
 
 /// The padded, bordered card both atlas views sit in.
@@ -84,94 +79,29 @@ pub(super) fn card_shell(theme: &ThemePalette) -> Div {
         .border_color(rgb(theme.border_subtle))
 }
 
-fn header<T: 'static>(
-    theme: &ThemePalette,
-    lang: UiLang,
-    window: SkyWindow,
-    repo: &str,
-    cx: &mut Context<T>,
-    on: OnAtlasAction<T>,
-) -> Div {
-    let titles = div()
-        .flex()
-        .flex_col()
-        .flex_grow()
-        .min_w(px(0.0))
-        .child(
-            div()
-                .truncate()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text_primary))
-                .child(atlas_text(lang, &AtlasMsg::SkyChart)),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(rgb(theme.text_secondary))
-                .child(atlas_text(
-                    lang,
-                    &AtlasMsg::SkySub {
-                        repo: repo.to_string(),
-                    },
-                )),
-        );
-    let switch = div()
-        .flex()
-        .flex_shrink_0()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(rgb(theme.bg_sidebar))
-        .children(
-            WINDOWS.map(|(target, key)| window_segment(theme, lang, window, target, key, cx, on)),
-        );
+fn header(theme: &ThemePalette, lang: UiLang, repo: &str) -> Div {
     div()
         .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(titles)
-        .child(switch)
-}
-
-fn window_segment<T: 'static>(
-    theme: &ThemePalette,
-    lang: UiLang,
-    current: SkyWindow,
-    target: SkyWindow,
-    key: &'static str,
-    cx: &mut Context<T>,
-    on: OnAtlasAction<T>,
-) -> Stateful<Div> {
-    let seg = div()
-        .id(SharedString::from(format!("atlas-window-{key}")))
-        .tab_index(0)
-        .py(px(3.0))
-        .px(px(9.0))
-        .rounded(px(6.0))
-        .border_1()
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .text_size(px(12.0))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, AtlasAction::SetWindow(target), window, cx);
-        }));
-    let seg = if current == target {
-        seg.bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_strong))
-            .text_color(rgb(theme.text_primary))
-            .font_weight(FontWeight::SEMIBOLD)
-    } else {
-        seg.border_color(gpui::transparent_black())
-            .text_color(rgb(theme.text_secondary))
-            .hover(|s| s.text_color(rgb(theme.text_primary)))
-    };
-    seg.child(atlas_text(lang, &AtlasMsg::Window(target)))
+        .flex_col()
+        .min_w_0()
+        .child(kit::one_line(
+            atlas_text(lang, &AtlasMsg::SkyChart),
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_primary)),
+        ))
+        .child(kit::one_line(
+            atlas_text(
+                lang,
+                &AtlasMsg::SkySub {
+                    repo: repo.to_string(),
+                },
+            ),
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_secondary)),
+        ))
 }
 
 /// The horizontal scroll container the plot lives in.
@@ -590,7 +520,7 @@ fn star_button<T: 'static>(
     command_edit_tooltip(theme, lang, star.edited_files, button)
 }
 
-fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
+pub(crate) fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
     let note = |msg: AtlasMsg| {
         div()
             .text_size(px(11.5))

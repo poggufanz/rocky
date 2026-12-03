@@ -299,6 +299,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 theme_path,
                 flow_hover: None,
                 atlas: Default::default(),
+                legend_closing_click: false,
                 atlas_copied_until: None,
                 removed_copied_until: None,
                 modal_focus: cx.focus_handle().tab_stop(false),

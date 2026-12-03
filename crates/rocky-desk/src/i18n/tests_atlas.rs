@@ -23,6 +23,10 @@ fn atlas_copy_renders_en_and_id() {
     check(AtlasMsg::Window(SkyWindow::Min10), "10 min", "10 mnt");
     check(AtlasMsg::Window(SkyWindow::Min30), "30 min", "30 mnt");
     check(AtlasMsg::Window(SkyWindow::Hours2), "2 hours", "2 jam");
+    check(AtlasMsg::WindowShort(SkyWindow::Min10), "10m", "10 mnt");
+    check(AtlasMsg::WindowShort(SkyWindow::Min30), "30m", "30 mnt");
+    check(AtlasMsg::WindowShort(SkyWindow::Hours2), "2h", "2 jam");
+    check(AtlasMsg::Legend, "Legend", "Keterangan");
     check(
         AtlasMsg::Quiet {
             window: s("10 min"),

@@ -16,7 +16,7 @@ use gpui::{
 
 use crate::cards_model::TooltipLine;
 use crate::clock::local_hhmmss;
-use crate::flow_model::{EdgeKind, FlowGraph, RecordedTurn};
+use crate::flow_model::{EdgeKind, FileNode, FlowGraph, RecordedTurn, is_shared_hotspot};
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::card_detail::{SectionInset, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction};
@@ -391,7 +391,7 @@ fn panel<T: 'static>(
         }
         lines.push(TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest)));
         panel = panel.child(
-            div()
+            file_row_shell(theme, file)
                 .id(SharedString::from(format!("flow-file-{i}")))
                 .tab_index(0)
                 .absolute()
@@ -403,11 +403,12 @@ fn panel<T: 'static>(
                 .items_center()
                 .pl(px(14.0))
                 .pr(px(12.0))
-                .border_1()
-                .border_color(gpui::transparent_black())
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                .focus(|s| s.border_color(rgb(theme.accent)))
+                .focus(|s| {
+                    s.border_color(rgb(theme.accent))
+                        .shadow(vec![theme.focus_ring()])
+                })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     on_hover(this, FlowHover::File(i), *hovered, cx);
                 }))
@@ -431,6 +432,17 @@ fn panel<T: 'static>(
         );
     }
     panel.children(nodes)
+}
+
+fn file_row_shell(theme: &ThemePalette, file: &FileNode) -> Div {
+    let hotspot = is_shared_hotspot(file);
+    let mut row = div().border_1();
+    row = if hotspot {
+        row.rounded(px(6.0)).border_color(rgb(theme.brand))
+    } else {
+        row.border_color(gpui::transparent_black())
+    };
+    row
 }
 
 #[derive(Clone, Copy)]
@@ -692,5 +704,34 @@ mod tests {
         // Two rows centered among four start one row down.
         assert_eq!(row_y(0, 2, 4), PAD_Y + ROW_H + ROW_H / 2.0);
         assert_eq!(row_y(0, 4, 4), PAD_Y + ROW_H / 2.0);
+    }
+
+    #[test]
+    fn shared_hotspot_file_row_gets_brand_border_in_both_themes() {
+        use crate::flow_model::FileKey;
+        use crate::ui::theme::ThemeMode;
+
+        let file = |changers| FileNode {
+            key: FileKey {
+                repo: "r".into(),
+                path: "src/lib.rs".into(),
+            },
+            label: "src/lib.rs".into(),
+            full: "src/lib.rs".into(),
+            readers: 1,
+            changers,
+            latest_card: "c1".into(),
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut single = file_row_shell(theme, &file(1));
+            assert_eq!(single.style().border_color, Some(gpui::transparent_black()));
+            let mut shared = file_row_shell(theme, &file(2));
+            assert_eq!(
+                shared.style().border_color,
+                Some(Hsla::from(rgb(theme.brand)))
+            );
+            assert_eq!(shared.style().border_widths.top, Some(px(1.0).into()));
+        }
     }
 }

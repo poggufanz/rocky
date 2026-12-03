@@ -290,3 +290,58 @@ fn workspace_shortcuts_respect_search_focus() {
         Some(WorkspaceKeyAction::LeaveSearch)
     );
 }
+
+#[test]
+fn escape_closes_the_legend_before_search_and_inspector() {
+    let state = WorkspaceKeyState {
+        legend_open: true,
+        search_focused: true,
+        inspector_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("escape", false, false, state),
+        Some(WorkspaceKeyAction::CloseLegend)
+    );
+    let diff = WorkspaceKeyState {
+        view: View::BlockDiff,
+        legend_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("escape", false, false, diff),
+        Some(WorkspaceKeyAction::Card(CardAction::BackFromDiff))
+    );
+    let harness = WorkspaceKeyState {
+        view: View::Settings,
+        harness_open: true,
+        legend_open: true,
+        search_focused: true,
+        inspector_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("escape", false, false, harness),
+        Some(WorkspaceKeyAction::CloseHarness)
+    );
+    let search_only = WorkspaceKeyState {
+        legend_open: false,
+        search_focused: true,
+        inspector_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("escape", false, false, search_only),
+        Some(WorkspaceKeyAction::LeaveSearch)
+    );
+    let inspector_only = WorkspaceKeyState {
+        legend_open: false,
+        search_focused: false,
+        inspector_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        map_workspace_key("escape", false, false, inspector_only),
+        Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
+    );
+}

@@ -16,6 +16,8 @@ pub enum AtlasMsg {
         repo: String,
     },
     Window(SkyWindow),
+    WindowShort(SkyWindow),
+    Legend,
     Quiet {
         window: String,
         last: String,
@@ -94,6 +96,10 @@ fn atlas_en(msg: &AtlasMsg) -> String {
         AtlasMsg::Window(SkyWindow::Min10) => "10 min".into(),
         AtlasMsg::Window(SkyWindow::Min30) => "30 min".into(),
         AtlasMsg::Window(SkyWindow::Hours2) => "2 hours".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min10) => "10m".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min30) => "30m".into(),
+        AtlasMsg::WindowShort(SkyWindow::Hours2) => "2h".into(),
+        AtlasMsg::Legend => "Legend".into(),
         AtlasMsg::Quiet {
             window,
             last,
@@ -158,6 +164,10 @@ fn atlas_id(msg: &AtlasMsg) -> String {
         AtlasMsg::Window(SkyWindow::Min10) => "10 mnt".into(),
         AtlasMsg::Window(SkyWindow::Min30) => "30 mnt".into(),
         AtlasMsg::Window(SkyWindow::Hours2) => "2 jam".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min10) => "10 mnt".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min30) => "30 mnt".into(),
+        AtlasMsg::WindowShort(SkyWindow::Hours2) => "2 jam".into(),
+        AtlasMsg::Legend => "Keterangan".into(),
         AtlasMsg::Quiet {
             window,
             last,
