@@ -1001,7 +1001,7 @@ impl DeskView {
                     lang,
                     active: tab,
                     conn,
-                    groups: &groups,
+                    active_agents: self.ctl.model.active_agent_count(),
                     projects: &projects,
                     timeline_project,
                     project: scope.as_ref(),

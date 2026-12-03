@@ -328,13 +328,6 @@ pub fn daemon_summary(conn: &Conn, active: usize, lang: UiLang) -> DaemonSummary
     }
 }
 
-fn live_count(groups: &ActivityGroups) -> usize {
-    groups
-        .counts()
-        .find_map(|(filter, count)| (filter == StatusFilter::Live).then_some(count))
-        .unwrap_or(0)
-}
-
 fn daemon_dot_color(theme: &ThemePalette, tone: DaemonTone) -> u32 {
     match tone {
         DaemonTone::Ok => theme.status_done.dot,
@@ -348,7 +341,8 @@ pub(crate) struct Sidebar<'a> {
     pub lang: UiLang,
     pub active: Tab,
     pub conn: Conn,
-    pub groups: &'a ActivityGroups,
+    /// Agents the daemon reports as active, independent of the Activity search and scope.
+    pub active_agents: usize,
     pub projects: &'a [WorkspaceProject],
     pub timeline_project: Option<&'a WorkspaceProject>,
     pub project: Option<&'a ProjectId>,
@@ -798,7 +792,7 @@ fn timeline_session_row<T: 'static>(
 }
 
 fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
-    let summary = daemon_summary(&data.conn, live_count(data.groups), data.lang);
+    let summary = daemon_summary(&data.conn, data.active_agents, data.lang);
     let indicator = div()
         .id("sidebar-daemon-footer")
         .flex()

@@ -262,6 +262,14 @@ impl Model {
         &self.agents
     }
 
+    /// Agents the daemon reports as working or needing the user; ignores UI search and scope.
+    pub(crate) fn active_agent_count(&self) -> usize {
+        self.agents
+            .values()
+            .filter(|a| is_active_status(a.status))
+            .count()
+    }
+
     /// Monotonic counter incremented whenever live agent state changes.
     pub(crate) fn agents_revision(&self) -> u64 {
         self.agents_revision

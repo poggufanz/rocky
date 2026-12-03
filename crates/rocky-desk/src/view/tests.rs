@@ -212,6 +212,18 @@ fn aggregate_priority_ignores_snapshot() {
 }
 
 #[test]
+fn active_agent_count_counts_working_and_needs_you_only() {
+    let mut m = Model::new();
+    m.apply(snapshot(vec![
+        agent("S1", "", Status::Working),
+        agent("S2", "", Status::NeedsYou),
+        agent("S3", "", Status::Idle),
+        agent("S4", "", Status::Failed),
+    ]));
+    assert_eq!(m.active_agent_count(), 2);
+}
+
+#[test]
 fn age_boundaries() {
     let live_age = Msg::Age {
         secs: age_secs(130_000, 130_000),

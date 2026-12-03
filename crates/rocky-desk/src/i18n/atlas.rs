@@ -161,9 +161,9 @@ fn atlas_en(msg: &AtlasMsg) -> String {
 fn atlas_id(msg: &AtlasMsg) -> String {
     match msg {
         AtlasMsg::Projects => "Proyek".into(),
-        AtlasMsg::SkyChart => "Lini waktu".into(),
+        AtlasMsg::SkyChart => "Linimasa".into(),
         AtlasMsg::Constellation => "Langkah turn".into(),
-        AtlasMsg::LayoutShortcut(AtlasLayout::Sky) => "Lini waktu (1)".into(),
+        AtlasMsg::LayoutShortcut(AtlasLayout::Sky) => "Linimasa (1)".into(),
         AtlasMsg::LayoutShortcut(AtlasLayout::Constellation) => "Langkah turn (2)".into(),
         AtlasMsg::SkySub { repo } => format!("setiap langkah agen di {repo}, menurut waktu"),
         AtlasMsg::Window(SkyWindow::Min10) => "10 mnt".into(),

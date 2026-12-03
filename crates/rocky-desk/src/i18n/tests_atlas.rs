@@ -13,12 +13,12 @@ fn check(msg: AtlasMsg, en: &str, id: &str) {
 #[test]
 fn atlas_copy_renders_en_and_id() {
     check(AtlasMsg::Projects, "Projects", "Proyek");
-    check(AtlasMsg::SkyChart, "Timeline", "Lini waktu");
+    check(AtlasMsg::SkyChart, "Timeline", "Linimasa");
     check(AtlasMsg::Constellation, "Turn steps", "Langkah turn");
     check(
         AtlasMsg::LayoutShortcut(AtlasLayout::Sky),
         "Timeline (1)",
-        "Lini waktu (1)",
+        "Linimasa (1)",
     );
     check(
         AtlasMsg::LayoutShortcut(AtlasLayout::Constellation),
