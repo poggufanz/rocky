@@ -48,6 +48,14 @@ pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector:
         .min(MAX_CENTER_WIDTH)
 }
 
+impl DeskView {
+    /// Whether the current view paints the dither backdrop; the pump only
+    /// steps the clock while this holds, so other screens stay idle.
+    pub(super) fn shows_backdrop(&self) -> bool {
+        !matches!(self.ctl.view, View::Consent | View::Removed)
+    }
+}
+
 impl Render for DeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme_mode.palette();

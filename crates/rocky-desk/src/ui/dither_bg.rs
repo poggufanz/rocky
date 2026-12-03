@@ -187,6 +187,30 @@ mod tests {
     use crate::ui::theme::ThemeMode;
 
     #[test]
+    fn wave_moves_with_phase_in_both_modes() {
+        let cells = |mode, phase| {
+            dither_quads(640.0, 480.0, mode, ThemeMode::Dark, phase)
+                .iter()
+                .map(|q| (q.x.to_bits(), q.y.to_bits()))
+                .collect::<std::collections::HashSet<_>>()
+        };
+        for mode in [DitherMode::Workspace, DitherMode::SplitStrata] {
+            assert_ne!(
+                cells(mode, 0.0),
+                cells(mode, std::f32::consts::PI),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bayer_threshold_reads_row_then_column() {
+        assert_eq!(threshold(1, 0), 8.5 / 16.0);
+        assert_eq!(threshold(0, 1), 12.5 / 16.0);
+        assert_eq!(threshold(5, 4), threshold(1, 0));
+    }
+
+    #[test]
     fn workspace_wave_stays_in_the_top_three_quarters() {
         let quads = dither_quads(1120.0, 720.0, DitherMode::Workspace, ThemeMode::Dark, 0.0);
         assert!(!quads.is_empty());

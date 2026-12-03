@@ -447,6 +447,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             cx.spawn({
                 let view = view.downgrade();
                 async move |cx| {
+                    // Monotonic: a wall-clock jump backward must not freeze the dither.
+                    let started = std::time::Instant::now();
                     let mut tick = 0u32;
                     loop {
                         cx.background_executor()
@@ -486,10 +488,13 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);
                                     show = std::mem::take(&mut v.show_requested);
-                                    // ponytail: notify re-renders the whole view at ~7 fps while focused; move the backdrop into its own cached entity if idle CPU shows it.
+                                    // ponytail: notify re-renders the whole view at ~5 fps while focused (100 ms pump first sees the 140 ms step at 200 ms); move the backdrop into its own cached entity if idle CPU shows it.
+                                    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                    let live = active && surface.visible && v.shows_backdrop();
                                     if v.dither.tick(
-                                        super::now_ms(),
-                                        active && surface.visible,
+                                        elapsed_ms,
+                                        live,
                                         motion::prefers_reduced_motion(),
                                     ) {
                                         cx.notify();
