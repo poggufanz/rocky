@@ -196,6 +196,10 @@ pub enum CardMsg {
     ShowOriginal,
     ShowTranslation,
     Translating,
+    EvidenceFooter {
+        files: usize,
+        events: usize,
+    },
 }
 
 /// One definition a sample relation points at.
@@ -372,6 +376,14 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::ShowOriginal,
         CardMsg::ShowTranslation,
         CardMsg::Translating,
+        CardMsg::EvidenceFooter {
+            files: 1,
+            events: 1,
+        },
+        CardMsg::EvidenceFooter {
+            files: 2,
+            events: 5,
+        },
     ]
 }
 
@@ -572,6 +584,11 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::ShowOriginal => "Show original".to_string(),
         CardMsg::ShowTranslation => "Show translation".to_string(),
         CardMsg::Translating => "Translating\u{2026}".to_string(),
+        CardMsg::EvidenceFooter { files, events } => format!(
+            "{files} {} \u{00b7} {events} recorded {}",
+            plural(*files as u64, "file", "files"),
+            plural(*events as u64, "event", "events"),
+        ),
     }
 }
 
@@ -727,6 +744,9 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::ShowOriginal => "Lihat asli".to_string(),
         CardMsg::ShowTranslation => "Lihat terjemahan".to_string(),
         CardMsg::Translating => "Menerjemahkan\u{2026}".to_string(),
+        CardMsg::EvidenceFooter { files, events } => {
+            format!("{files} file \u{00b7} {events} kejadian terekam")
+        }
     }
 }
 

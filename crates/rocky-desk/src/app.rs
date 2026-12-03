@@ -473,12 +473,7 @@ impl DeskView {
 
     /// The diff steps back to its card. Closing the inspector keeps selection.
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let action = if self.ctl.view == View::BlockDiff {
-            CardAction::BackFromDiff
-        } else {
-            CardAction::BackFromDetail
-        };
-        self.on_card_action(action, window, cx);
+        self.on_card_action(overlay_close_action(self.ctl.view), window, cx);
     }
 
     fn on_flow_hover(&mut self, row: FlowHover, entered: bool, cx: &mut Context<Self>) {
@@ -590,3 +585,12 @@ fn apply_os_appearance(
 
 #[cfg(test)]
 mod tests;
+
+/// Overlay close/backdrop action: block diff steps back to the card, while card detail closes.
+pub(super) fn overlay_close_action(view: View) -> CardAction {
+    if view == View::BlockDiff {
+        CardAction::BackFromDiff
+    } else {
+        CardAction::BackFromDetail
+    }
+}

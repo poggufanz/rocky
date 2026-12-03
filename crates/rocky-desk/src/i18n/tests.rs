@@ -747,10 +747,11 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::TranslatedFrom { .. }
         | CardMsg::ShowOriginal
         | CardMsg::ShowTranslation
-        | CardMsg::Translating => {}
+        | CardMsg::Translating
+        | CardMsg::EvidenceFooter { .. } => {}
     };
     let _ = check;
-    84
+    85
 }
 
 #[test]
@@ -1290,5 +1291,39 @@ fn pulse_summary_formats_counts_in_both_languages() {
             }
         ),
         "5 pembaruan \u{00b7} 2 gagal"
+    );
+}
+
+#[test]
+fn evidence_footer_formats_counts_in_both_languages() {
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5
+            }
+        ),
+        "2 files \u{00b7} 5 recorded events"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1
+            }
+        ),
+        "1 file \u{00b7} 1 recorded event"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5
+            }
+        ),
+        "2 file \u{00b7} 5 kejadian terekam"
     );
 }

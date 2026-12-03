@@ -1,22 +1,25 @@
 //! Activity properties and recorded evidence in the right workspace column.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Svg, div, px, rgb, svg};
 
-use crate::card_detail_model::{DetailModel, DetailState};
-use crate::cards_model::{ActivitySummary, TooltipLine, last_path_segment};
+use crate::card_detail_model::{DetailModel, DetailState, FooterSummary};
+use crate::cards_model::{ActivitySummary, TooltipLine};
 use crate::clock::{local_hhmmss, relative_time};
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::{GraceState, LiveDetail};
 use crate::ui::card_detail::{SectionInset, quote_label_row, related_section, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction, activity_status};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
+use crate::ui::modal::modal_title;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
 use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{tooltip_view, via_cmd_badge};
+use crate::ui::tooltip::{live_tooltip, mono_font, via_cmd_badge};
 
-pub(crate) const INSPECTOR_WIDTH: f32 = 380.0;
+pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
+const CARD_INSET: f32 = 12.0;
+const CARD_RADIUS: f32 = 9.0;
 
 pub(crate) struct Selection<'a> {
     pub detail: Option<&'a DetailModel>,
@@ -26,6 +29,32 @@ pub(crate) struct Selection<'a> {
     pub grace: Option<GraceState>,
 }
 
+fn side_slot() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w(px(INSPECTOR_WIDTH))
+        .h_full()
+        .min_h_0()
+        .p(px(CARD_INSET))
+}
+
+fn evidence_card_shell(theme: &ThemePalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .bg(rgb(theme.bg_elevated))
+        .border_1()
+        .border_color(rgb(theme.border_subtle))
+        .rounded(px(CARD_RADIUS))
+        .shadow(vec![theme.float_shadow()])
+        .overflow_hidden()
+}
+
 pub(crate) fn inspector_column<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
@@ -33,19 +62,10 @@ pub(crate) fn inspector_column<T: 'static>(
     cx: &mut Context<T>,
     on: OnCardAction<T>,
 ) -> Div {
-    let column = div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w(px(INSPECTOR_WIDTH))
-        .h_full()
-        .min_h_0()
-        .bg(rgb(theme.bg_sidebar))
-        .border_l_1()
-        .border_color(rgb(theme.border_subtle));
-    match body {
-        Some(body) => column.child(body),
-        None => column
+    let card = evidence_card_shell(theme);
+    let card = match body {
+        Some(body) => card.child(body),
+        None => card
             .child(
                 div()
                     .flex()
@@ -62,12 +82,13 @@ pub(crate) fn inspector_column<T: 'static>(
                     .p_4()
                     .child(inspector_hint(theme, lang)),
             ),
-    }
+    };
+    side_slot().child(card)
 }
 
 pub(crate) fn inspector_hint(theme: &ThemePalette, lang: UiLang) -> Div {
     div()
-        .text_sm()
+        .text_size(px(13.5))
         .text_center()
         .text_color(rgb(theme.text_secondary))
         .child(workspace_text(
@@ -77,26 +98,34 @@ pub(crate) fn inspector_hint(theme: &ThemePalette, lang: UiLang) -> Div {
         ))
 }
 
+fn icon(path: &'static str, size_px: f32, color: u32) -> Svg {
+    svg()
+        .path(path)
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(rgb(color))
+}
+
 fn close_button<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     cx: &mut Context<T>,
     on: OnCardAction<T>,
-) -> Stateful<Div> {
-    control(theme, "inspector-close", false)
+) -> impl IntoElement {
+    let button = control(theme, "inspector-close", false)
         .flex_none()
+        .min_w(px(24.0))
+        .justify_center()
         .child("×")
-        .tooltip(move |window, cx| {
-            tooltip_view(
-                theme,
-                vec![TooltipLine::text(card_text(lang, &CardMsg::CloseCard))],
-                window,
-                cx,
-            )
-        })
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, CardAction::BackFromDetail, window, cx);
-        }))
+        }));
+    live_tooltip(
+        "inspector-close:tooltip",
+        theme,
+        vec![TooltipLine::text(card_text(lang, &CardMsg::CloseCard))],
+        button,
+    )
 }
 
 pub(crate) fn inspector<T: 'static>(
@@ -121,6 +150,8 @@ pub(crate) fn inspector<T: 'static>(
     let diff = ready
         .filter(|(model, _)| !model.revision_is_stale())
         .and_then(|(_, view)| view.first_diff_seq());
+
+    // 1. Header: title via modal_title, close, View full diff (d).
     let header = div()
         .flex()
         .flex_col()
@@ -132,22 +163,15 @@ pub(crate) fn inspector<T: 'static>(
         .child(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
+                .child(div().flex_1().min_w_0().child(modal_title(theme, title)))
                 .child(close_button(theme, lang, cx, on)),
         )
         .child(div().flex().child({
             let diff_tip =
                 TooltipLine::text(format!("{} (d)", card_text(lang, &CardMsg::ViewFullDiff)));
-            kit::button(
+            let button = kit::button(
                 theme,
                 SharedString::from("inspector-open-diff"),
                 card_text(lang, &CardMsg::ViewFullDiff),
@@ -159,9 +183,13 @@ pub(crate) fn inspector<T: 'static>(
                     }
                 }),
             )
-            .tooltip(move |window, cx| tooltip_view(theme, vec![diff_tip.clone()], window, cx))
+            .min_h(px(24.0));
+            live_tooltip("inspector-open-diff:tooltip", theme, vec![diff_tip], button)
         }));
+
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
+
+    // 2. Properties.
     if let Some(summary) = summary {
         let files = ready.map(|(_, view)| view.file_count_text(lang));
         content = content.child(properties(
@@ -174,90 +202,18 @@ pub(crate) fn inspector<T: 'static>(
             now_ms,
         ));
     }
+
+    let mut footer = None;
     if let Some((model, view)) = ready {
+        // 3. What was asked.
         let asked = section(
             theme,
             workspace_text(lang, "What was asked", "Yang diminta"),
         )
-        .child(div().text_sm().child(view.prompt.clone()));
-        let mut quotes = section(
-            theme,
-            workspace_text(lang, "Agent summary", "Ringkasan agen"),
-        );
-        for (idx, group) in view
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|(_, group)| group.quote.is_some())
-        {
-            let display = model.quote_display(group, lang);
-            quotes = quotes.child(
-                div()
-                    .pl_2()
-                    .border_l_2()
-                    .border_color(rgb(theme.border_strong))
-                    .when(
-                        display.translated_from.is_some() || display.translating,
-                        |quote| quote.child(quote_label_row(theme, lang, idx, &display, cx, on)),
-                    )
-                    .child(div().text_sm().child(display.text)),
-            );
-        }
-        if view.groups.iter().all(|group| group.quote.is_none()) {
-            quotes = quotes.child(empty_text(
-                theme,
-                workspace_text(lang, "No summary recorded", "Ringkasan tidak tercatat"),
-            ));
-        }
-        let mut files = div().flex().flex_wrap().gap(px(6.0));
-        for block in view.blocks() {
-            let seq = block.seq;
-            let name = last_path_segment(&block.path);
-            let label = match &block.symbol {
-                Some(symbol) => format!("{name} · {symbol}"),
-                None => name,
-            };
-            let chip = div()
-                .flex()
-                .min_w_0()
-                .items_center()
-                .gap(px(4.0))
-                .child(div().min_w_0().truncate().child(label))
-                .when(block.via_cmd, |chip| chip.child(via_cmd_badge(theme, lang)));
-            let file = if block.diffable && !model.revision_is_stale() {
-                let path = TooltipLine::text(&block.path);
-                control(theme, format!("inspector-file:{seq}"), false)
-                    .max_w_full()
-                    .child(chip)
-                    .tooltip(move |window, cx| tooltip_view(theme, vec![path.clone()], window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on(this, CardAction::OpenDiff(seq), window, cx)
-                    }))
-                    .into_any_element()
-            } else {
-                div()
-                    .max_w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(theme.bg_surface_hover))
-                    .text_xs()
-                    .text_color(rgb(theme.text_secondary))
-                    .child(chip)
-                    .into_any_element()
-            };
-            files = files.child(file);
-        }
-        let files = section(
-            theme,
-            workspace_text(lang, "Files changed", "File yang diubah"),
-        )
-        .child(if let Some(empty) = view.file_empty_text(lang) {
-            empty_text(theme, empty)
-        } else {
-            files
-        });
-        content = content.child(asked).child(quotes).child(files);
+        .child(div().text_size(px(13.5)).child(view.prompt.clone()));
+        content = content.child(asked);
+
+        // 4. Recorded timeline (existing timeline_section, preserving run highlights).
         let sequence = view
             .sequence_line
             .as_deref()
@@ -282,16 +238,131 @@ pub(crate) fn inspector<T: 'static>(
                 SectionInset::Panel,
             ));
         }
+
+        // 5. Files: one row each with file.svg, mono path via one_line, and Diff button when diffable.
+        let mut file_rows = div().flex().flex_col().gap(px(6.0));
+        for block in view.blocks() {
+            let seq = block.seq;
+            let path_tip = TooltipLine::text(&block.head);
+            let path_cell = live_tooltip(
+                format!("inspector-file-path:{seq}:tooltip"),
+                theme,
+                vec![path_tip],
+                div()
+                    .id(SharedString::from(format!("inspector-file-path:{seq}")))
+                    .w_full()
+                    .min_w_0()
+                    .child(kit::one_line(
+                        block.path.clone(),
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.text_primary)),
+                    )),
+            );
+            let row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .min_w_0()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(rgb(theme.bg_surface))
+                .border_1()
+                .border_color(rgb(theme.border_subtle))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon("icons/file.svg", 14.0, theme.text_secondary))
+                        .child(div().flex_1().min_w_0().child(path_cell))
+                        .when(block.via_cmd, |left| left.child(via_cmd_badge(theme, lang))),
+                )
+                .when(block.diffable && !model.revision_is_stale(), |row| {
+                    row.child(
+                        kit::button(
+                            theme,
+                            SharedString::from(format!("inspector-file:{seq}")),
+                            workspace_text(lang, "Diff", "Diff").into(),
+                            kit::Weight::Normal,
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                on(this, CardAction::OpenDiff(seq), window, cx);
+                            }),
+                        )
+                        .min_h(px(24.0))
+                        .min_w(px(24.0)),
+                    )
+                });
+            file_rows = file_rows.child(row);
+        }
+        let files = section(
+            theme,
+            workspace_text(lang, "Files changed", "File yang diubah"),
+        )
+        .child(if let Some(empty) = view.file_empty_text(lang) {
+            empty_text(theme, empty)
+        } else {
+            file_rows
+        });
+        content = content.child(files);
+
+        // 6. Recorded by Rocky / Direkam oleh Rocky: box with shield.svg wrapping coverage and outside.
+        content = content.child(recorded_box(
+            theme,
+            lang,
+            &view.coverage,
+            view.outside.as_deref(),
+        ));
+
+        // 7. Agent quotes under the existing label with quote.svg.
+        let mut quotes = section_with_icon(
+            theme,
+            "icons/quote.svg",
+            workspace_text(lang, "Agent summary", "Ringkasan agen"),
+        );
+        for (idx, group) in view
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| group.quote.is_some())
+        {
+            let display = model.quote_display(group, lang);
+            quotes = quotes.child(
+                div()
+                    .pl_2()
+                    .border_l_2()
+                    .border_color(rgb(theme.border_strong))
+                    .when(
+                        display.translated_from.is_some() || display.translating,
+                        |quote| quote.child(quote_label_row(theme, lang, idx, &display, cx, on)),
+                    )
+                    .child(div().text_size(px(13.5)).child(display.text)),
+            );
+        }
+        if view.groups.iter().all(|group| group.quote.is_none()) {
+            quotes = quotes.child(empty_text(
+                theme,
+                workspace_text(lang, "No summary recorded", "Ringkasan tidak tercatat"),
+            ));
+        }
+        content = content.child(quotes);
+
+        // 8. Related.
         let earlier = model.related_rows(lang);
         content = content.child(if earlier.is_empty() {
             empty_attempts(theme, lang)
         } else {
             related_section(theme, lang, model.card_id(), &earlier, SectionInset::Panel)
         });
-        content = content.child(kit::note_line(theme, view.coverage.clone()));
-        if let Some(outside) = &view.outside {
-            content = content.child(kit::note_line(theme, outside.clone()));
-        }
+
+        // 9. Footer: file.svg + count and event.svg + count, with footer_tooltip.
+        footer = Some(evidence_footer(theme, view.footer_summary(lang)));
     } else if let Some(live) = selection.live {
         content = content.child(live_body(theme, lang, live));
     } else {
@@ -305,11 +376,13 @@ pub(crate) fn inspector<T: 'static>(
         };
         content = content.child(kit::note_line(theme, card_text(lang, &message)));
     }
+
     let selection_id = selection
         .detail
         .map(|d| d.card_id().to_string())
         .or_else(|| selection.live.map(|live| format!("{:?}", live.summary.key)))
         .unwrap_or_default();
+
     div()
         .flex()
         .flex_col()
@@ -326,6 +399,93 @@ pub(crate) fn inspector<T: 'static>(
                 .overflow_y_scroll()
                 .child(content),
         )
+        .children(footer)
+}
+
+fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Option<&str>) -> Div {
+    let mut box_el = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(rgb(theme.bg_surface))
+        .border_1()
+        .border_color(rgb(theme.border_subtle))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon("icons/shield.svg", 14.0, theme.text_secondary))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_primary))
+                        .child(workspace_text(
+                            lang,
+                            "Recorded by Rocky",
+                            "Direkam oleh Rocky",
+                        )),
+                ),
+        )
+        .child(kit::note_line(theme, coverage.to_string()));
+    if let Some(outside) = outside {
+        box_el = box_el.child(kit::note_line(theme, outside.to_string()));
+    }
+    box_el
+}
+
+fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div {
+    let counts = div()
+        .id("inspector-footer-counts")
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .min_h(px(24.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(icon("icons/file.svg", 12.5, theme.text_secondary))
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(summary.files.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(icon("icons/event.svg", 12.5, theme.text_secondary))
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(summary.events.to_string()),
+                ),
+        );
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .border_t_1()
+        .border_color(rgb(theme.border_subtle))
+        .px_3()
+        .py(px(6.0))
+        .child(live_tooltip(
+            "inspector-footer-counts:tooltip",
+            theme,
+            vec![TooltipLine::text(summary.tooltip)],
+            counts,
+        ))
 }
 
 fn properties(
@@ -388,7 +548,7 @@ fn properties(
         .bg(rgb(theme.bg_surface))
         .border_1()
         .border_color(rgb(theme.border_subtle))
-        .text_xs()
+        .text_size(px(12.0))
         .children(rows.into_iter().map(|(label, value)| {
             div()
                 .flex()
@@ -432,13 +592,13 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
         theme,
         workspace_text(lang, "What was asked", "Yang diminta"),
     )
-    .child(div().text_sm().child(live.prompt.clone()));
+    .child(div().text_size(px(13.5)).child(live.prompt.clone()));
     let note = live.status_note.as_ref().map(|note| {
         section(
             theme,
             workspace_text(lang, "Activity note", "Catatan aktivitas"),
         )
-        .child(div().text_sm().child(note.clone()))
+        .child(div().text_size(px(13.5)).child(note.clone()))
     });
     let mut timeline = section(theme, workspace_text(lang, "Timeline", "Linimasa"));
     for (at, step) in live.steps.iter().flatten() {
@@ -447,10 +607,12 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
                 .flex()
                 .items_start()
                 .gap_2()
-                .text_xs()
+                .text_size(px(12.0))
                 .child(
                     div()
                         .flex_none()
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
                         .text_color(rgb(theme.text_secondary))
                         .child(local_hhmmss(*at)),
                 )
@@ -466,6 +628,7 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
         .gap_3()
         .child(asked)
         .children(note)
+        .child(timeline)
         .child(
             section(
                 theme,
@@ -473,7 +636,6 @@ pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -
             )
             .child(empty_text(theme, live_files_notice(lang, live.grace))),
         )
-        .child(timeline)
         .child(empty_attempts(theme, lang))
 }
 
@@ -492,10 +654,34 @@ fn section(theme: &ThemePalette, label: &str) -> Div {
         .border_color(rgb(theme.border_subtle))
         .child(
             div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_secondary))
                 .child(label.to_string()),
+        )
+}
+
+fn section_with_icon(theme: &ThemePalette, icon_path: &'static str, label: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(rgb(theme.border_subtle))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(icon(icon_path, 14.0, theme.text_secondary))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_secondary))
+                        .child(label.to_string()),
+                ),
         )
 }
 
@@ -513,7 +699,7 @@ fn empty_section(
 
 fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
     div()
-        .text_xs()
+        .text_size(px(12.0))
         .text_color(rgb(theme.text_secondary))
         .child(text)
 }
@@ -521,11 +707,15 @@ fn empty_text(theme: &ThemePalette, text: impl IntoElement) -> Div {
 #[cfg(test)]
 mod tests {
     use gpui::prelude::*;
-    use gpui::{AlignItems, Display, Styled, div};
+    use gpui::{AlignItems, Display, Fill, Styled, div, px, rgb, rgba};
 
-    use super::{live_files_notice, summary_value_cell};
+    use super::{
+        CARD_INSET, CARD_RADIUS, INSPECTOR_WIDTH, evidence_card_shell, live_files_notice,
+        side_slot, summary_value_cell,
+    };
     use crate::i18n::UiLang;
     use crate::now_model::GraceState;
+    use crate::ui::theme::ThemeMode;
 
     #[test]
     fn summary_value_cell_lets_a_pill_hug_its_text() {
@@ -549,6 +739,37 @@ mod tests {
                 assert_ne!(text, "No file edits recorded");
                 assert_ne!(text, "Perubahan file tidak tercatat");
             }
+        }
+    }
+
+    #[test]
+    fn side_evidence_card_is_solid_elevated_with_shadow_radius_and_inset() {
+        assert_eq!(INSPECTOR_WIDTH, 390.0);
+        let mut slot = side_slot();
+        let slot_style = slot.style();
+        assert_eq!(slot_style.size.width, Some(px(390.0).into()));
+        assert_eq!(slot_style.padding.top, Some(px(CARD_INSET).into()));
+        assert_eq!(slot_style.padding.right, Some(px(CARD_INSET).into()));
+        assert_eq!(slot_style.padding.bottom, Some(px(CARD_INSET).into()));
+        assert_eq!(slot_style.padding.left, Some(px(CARD_INSET).into()));
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut card = evidence_card_shell(theme);
+            let style = card.style();
+            assert_eq!(style.background, Some(Fill::from(rgb(theme.bg_elevated))));
+            assert_ne!(style.background, Some(Fill::from(rgba(theme.bg_frost))));
+            assert_eq!(style.corner_radii.top_left, Some(px(CARD_RADIUS).into()));
+            assert_eq!(style.corner_radii.top_right, Some(px(CARD_RADIUS).into()));
+            assert_eq!(style.corner_radii.bottom_left, Some(px(CARD_RADIUS).into()));
+            assert_eq!(
+                style.corner_radii.bottom_right,
+                Some(px(CARD_RADIUS).into())
+            );
+            assert_eq!(
+                style.box_shadow.as_deref(),
+                Some(&[theme.float_shadow()][..])
+            );
         }
     }
 }

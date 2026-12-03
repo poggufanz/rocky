@@ -340,8 +340,22 @@ pub struct DetailView {
     pub sequence_command: Option<String>,
     pub timeline: Vec<Step>,
     pub timeline_more: Option<String>,
+    pub event_count: usize,
     pub coverage: String,
     pub outside: Option<String>,
+}
+
+/// Counts and matching tooltip copy rendered in the evidence card footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FooterSummary {
+    pub files: usize,
+    pub events: usize,
+    pub tooltip: String,
+}
+
+/// Formats the evidence card footer tooltip for `files` and recorded `events`.
+pub fn footer_tooltip(files: usize, events: usize, lang: UiLang) -> String {
+    card_text(lang, &CardMsg::EvidenceFooter { files, events })
 }
 
 impl DetailView {
@@ -349,11 +363,22 @@ impl DetailView {
         self.groups.iter().flat_map(|group| &group.blocks)
     }
 
-    fn file_count(&self) -> usize {
+    pub(crate) fn file_count(&self) -> usize {
         self.blocks()
             .map(|block| block.path.as_str())
             .collect::<HashSet<_>>()
             .len()
+    }
+
+    /// Returns the footer icon counts and their matching tooltip from one source of truth.
+    pub fn footer_summary(&self, lang: UiLang) -> FooterSummary {
+        let files = self.file_count();
+        let events = self.event_count;
+        FooterSummary {
+            files,
+            events,
+            tooltip: footer_tooltip(files, events, lang),
+        }
     }
 
     pub(crate) fn file_count_text(&self, lang: UiLang) -> String {
@@ -462,6 +487,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
 
     let groups = build_quote_groups(card, &snippet_by_seq, lang);
     let (timeline, timeline_more) = recorded_timeline(card, lang);
+    let event_count = card.flow.len().saturating_add(card.flow_more as usize);
 
     let coverage = match card.coverage.state {
         CoverageState::Full => card_text(lang, &CardMsg::CoverageFull),
@@ -495,6 +521,7 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
         sequence_command,
         timeline,
         timeline_more,
+        event_count,
         coverage,
         outside,
     }

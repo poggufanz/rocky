@@ -605,10 +605,10 @@ fn sky_plot_fits_the_card_in_a_narrow_window() {
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: 66 px rail/shell chrome, 220 px sidebar, and 380 px inspector.
+    // Wide: 66 px rail/shell chrome, 220 px sidebar, and 390 px inspector.
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
-        1400.0 - 66.0 - 220.0 - 380.0 - 24.0 - 30.0
+        1400.0 - 66.0 - 220.0 - 390.0 - 24.0 - 30.0
     );
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),
@@ -1235,4 +1235,83 @@ fn tab_navigation_to_search_scrolls_feed_only_when_controls_live_in_feed() {
         assert!(stepped_modal);
         assert_eq!(desk.activity_scroll.offset(), saved);
     });
+}
+
+#[test]
+fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
+    use crate::cards_model::InspectorPlacement;
+    use crate::cards_nav::{self, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
+    use crate::workspace_model::WorkspaceState;
+
+    let mut workspace = WorkspaceState::default();
+    let mut view = View::Agents;
+    let mut detail = None;
+    let mut diff = None;
+
+    // Open a card and then open its block diff.
+    let _ = cards_nav::open_detail(&mut view, &mut detail, &mut diff, "c1".into(), 1, None);
+    workspace.set_inspector_open(true);
+    let _ = cards_nav::open_diff(&mut view, detail.as_ref(), &mut diff, 1, 2);
+    assert_eq!(view, View::BlockDiff);
+    assert!(diff.is_some());
+
+    // Side placement applies at >= 1020 px for CardDetail, while BlockDiff always uses Overlay.
+    assert_eq!(
+        workspace.inspector_placement(1019.0, view),
+        Some(InspectorPlacement::Overlay)
+    );
+    assert_eq!(
+        workspace.inspector_placement(1020.0, view),
+        Some(InspectorPlacement::Overlay)
+    );
+
+    // Closing the overlay (or pressing Escape) in BlockDiff steps back to CardDetail, not closed.
+    assert_eq!(overlay_close_action(view), CardAction::BackFromDiff);
+    assert_eq!(
+        map_workspace_key(
+            "escape",
+            false,
+            false,
+            WorkspaceKeyState {
+                view,
+                inspector_open: true,
+                ..Default::default()
+            }
+        ),
+        Some(WorkspaceKeyAction::Card(CardAction::BackFromDiff))
+    );
+    cards_nav::back_from_diff(&mut view, &mut diff);
+    assert_eq!(view, View::CardDetail);
+    assert!(detail.is_some());
+    assert!(diff.is_none());
+
+    // After stepping back from diff, narrow windows keep Overlay while wide windows show Side.
+    assert_eq!(
+        workspace.inspector_placement(1019.0, view),
+        Some(InspectorPlacement::Overlay)
+    );
+    assert_eq!(
+        workspace.inspector_placement(1020.0, view),
+        Some(InspectorPlacement::Side)
+    );
+
+    // Closing the overlay (or pressing Escape) in CardDetail closes the overlay and keeps selection.
+    assert_eq!(overlay_close_action(view), CardAction::BackFromDetail);
+    assert_eq!(
+        map_workspace_key(
+            "escape",
+            false,
+            false,
+            WorkspaceKeyState {
+                view,
+                inspector_open: true,
+                ..Default::default()
+            }
+        ),
+        Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
+    );
+    workspace.set_inspector_open(false);
+    assert_eq!(workspace.inspector_placement(1019.0, view), None);
+    assert_eq!(workspace.inspector_placement(1020.0, view), None);
+    assert!(detail.is_some());
 }
