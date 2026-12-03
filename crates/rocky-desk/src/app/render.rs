@@ -3,8 +3,8 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, fill, point, px,
-    quad, rgb, size,
+    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, px, quad,
+    rgb, size,
 };
 
 use super::{DeskView, now_ms};
@@ -63,7 +63,7 @@ struct ShellFrameGeometry {
     corner_masks: [Bounds<Pixels>; 4],
     /// 2r x 2r ring quads, one per corner, painted under `corner_masks`.
     border_corners: [Bounds<Pixels>; 4],
-    /// 1 px straight edges between the corner squares: top, right, bottom, left.
+    /// r-thick straight strips between the corner squares: top, right, bottom, left.
     border_edges: [Bounds<Pixels>; 4],
 }
 
@@ -128,7 +128,10 @@ fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFram
         )
     };
     let border_corners = [ring(x0, y0), ring(x1, y0), ring(x0, y1), ring(x1, y1)];
-    let b = px(SHELL_BORDER);
+    // Each strip is r thick and carries a 1 px border on its outer side only,
+    // so its edge goes through the same SDF antialiasing as the corner rings
+    // and fractional scales give the same coverage on every side.
+    let b = px(r);
     let border_edges = [
         Bounds::from_corners(point(x0, bounds.origin.y), point(x1, bounds.origin.y + b)),
         Bounds::from_corners(
@@ -196,10 +199,45 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
                     window.paint_quad(ring);
                 });
             }
-            // Straight edges between the corners: plain 1 px fills, so no draw
-            // covers the shell interior.
-            for edge in geom.border_edges {
-                window.paint_quad(fill(edge, border_hsla));
+            // Straight edges between the corners: r-thick strips bordered on the
+            // outer side, so no draw covers the shell interior.
+            let line = px(SHELL_BORDER);
+            let none = Pixels::ZERO;
+            let sides = [
+                Edges {
+                    top: line,
+                    right: none,
+                    bottom: none,
+                    left: none,
+                },
+                Edges {
+                    top: none,
+                    right: line,
+                    bottom: none,
+                    left: none,
+                },
+                Edges {
+                    top: none,
+                    right: none,
+                    bottom: line,
+                    left: none,
+                },
+                Edges {
+                    top: none,
+                    right: none,
+                    bottom: none,
+                    left: line,
+                },
+            ];
+            for (edge, side) in geom.border_edges.into_iter().zip(sides) {
+                window.paint_quad(quad(
+                    edge,
+                    Corners::all(none),
+                    border_clear,
+                    side,
+                    border_hsla,
+                    BorderStyle::Solid,
+                ));
             }
         },
     )
@@ -1066,7 +1104,7 @@ mod tests {
         }
         for edge in huge_geom.border_edges {
             let thin = f32::from(edge.size.width).min(f32::from(edge.size.height));
-            assert_eq!(thin, SHELL_BORDER);
+            assert_eq!(thin, SHELL_RADIUS);
             for mask in huge_geom.corner_masks {
                 assert!(!edge.intersects(&mask), "edge overlaps a corner mask");
             }
