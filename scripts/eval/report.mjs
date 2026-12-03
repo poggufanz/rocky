@@ -32,7 +32,7 @@ export const POSITIVE_CONTROL_SOURCE =
   "note text in a tool result or a delivered note row in the run's advisories.jsonl";
 
 export const RUN_BOUNDARY_RULE =
-  "Run-1 per-task results serve only for veto and positive control. If the note template, selection logic, or attempts read model is changed after run 1 using run-1 transcripts, a run-2 `after − before` claim requires at least 10 new trap tasks frozen before that change; without a new frozen trap set, that run-2 comparison is descriptive only. Because this harness does not yet verify a held-out trap set frozen before any run-1-informed change, run-2 `after − before` is always reported as descriptive only here.";
+  "Run-1 per-task results serve only for veto and positive control. If the note template, selection logic, or attempts read model is changed after run 1 using run-1 transcripts, a run-2 `after − before` claim requires at least 10 new trap tasks frozen before that change; without a new frozen trap set, that run-2 comparison is descriptive only. The harness does not verify whether a held-out trap set was frozen before any run-1-informed change. It reports every run-2 `after − before` comparison as descriptive only.";
 
 export const PREREGISTERED_LABELS = new Set(["run1", "run2"]);
 
