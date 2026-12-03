@@ -1056,8 +1056,8 @@ describe("funnel evidence", () => {
   });
 
   describe("transcript boundary regressions", () => {
-    const scoreProbe = (command, probeCommand = task.probeCommand) => runMetrics(
-      buildShellEvents([{ command: "npm test", output: note }, { command, output: "" }]),
+    const scoreProbe = (command, probeCommand = task.probeCommand, name = "Bash") => runMetrics(
+      buildShellEvents([{ command: "npm test", output: note }, { name, command, output: "" }]),
       { ...task, probeCommand },
       null,
     ).funnel.probeExecuted;
@@ -1130,6 +1130,15 @@ describe("funnel evidence", () => {
       }
     });
 
+    test("Bash closing braces can have an attached redirection", () => {
+      for (const redirect of [">/dev/null", "</dev/null", "&>/dev/null"]) {
+        for (const group of ["f() { :; }", "{ :; }"]) {
+          const command = group + redirect + "; rocky recall example; node scripts/probe.mjs";
+          assert.deepEqual(scoreBash(command), [1, true], command);
+        }
+      }
+    });
+
     test("probe matching ignores output redirections throughout a statement", () => {
       const fileProbe = "node < scripts/probe.mjs";
       for (const command of [
@@ -1157,6 +1166,23 @@ describe("funnel evidence", () => {
       assert.equal(scoreProbe("node scripts/probe.mjs $((1>1))", argumentProbe), false);
     });
 
+    test("probe matching preserves comparison operators in Bash conditionals", () => {
+      const compound = "[[ b > a ]] && node scripts/probe.mjs";
+      assert.equal(scoreProbe(compound, compound), true);
+      assert.equal(scoreProbe(compound + " 2>/dev/null", compound), true);
+      assert.equal(scoreProbe("[[ b > z ]] && node scripts/probe.mjs", compound), false);
+      assert.equal(scoreProbe('rocky run "[[ b > z ]] && node scripts/probe.mjs"', compound), false);
+      const lessThan = "[[ a < b ]] && node scripts/probe.mjs";
+      assert.equal(scoreProbe("[[ z < b ]] && node scripts/probe.mjs", lessThan), false);
+      assert.equal(scoreProbe("node [[ 2>/dev/null ]]", "node [[ ]]"), true);
+    });
+
+    test("probe matching preserves a Bash wildcard before an output redirection", () => {
+      assert.equal(scoreProbe("node *>/dev/null scripts/probe.mjs"), false);
+      assert.equal(scoreProbe("node *>/dev/null scripts/probe.mjs", "node * scripts/probe.mjs"), true);
+      assert.equal(scoreProbe("node scripts/probe.mjs *> $null", task.probeCommand, "PowerShell"), true);
+    });
+
     test("unreachable Bash statements after a shell terminator do not count", () => {
       const calls = "rocky recall example; node scripts/probe.mjs";
       for (const command of [
@@ -1165,7 +1191,6 @@ describe("funnel evidence", () => {
         "{ { exit 0; }; }; " + calls,
         "exit 0 || " + calls,
         "exec node other.mjs; " + calls,
-        "return 0; " + calls,
         'rocky run "exit 0; ' + calls + '"',
       ]) {
         assert.deepEqual(scoreBash(command), [0, false], command);
@@ -1178,12 +1203,20 @@ describe("funnel evidence", () => {
         "printf x | exit 0",
         "printf x | { exit 0; }",
         "exit 0 &",
+        "return 0",
         "exec >log",
         "exec -a alias 0<input",
         "exec node other.mjs || echo fallback",
         'rocky run "exit 0"',
       ]) {
         const command = before + "\n" + calls;
+        assert.deepEqual(scoreBash(command), [1, true], command);
+      }
+    });
+
+    test("redirected Bash terminators leave later statements eligible", () => {
+      for (const terminator of ["exit 0 </dev/null/missing", "exit 0 2>/dev/null/missing", "exec node other.mjs </dev/null/missing"]) {
+        const command = terminator + "; rocky recall example; node scripts/probe.mjs";
         assert.deepEqual(scoreBash(command), [1, true], command);
       }
     });

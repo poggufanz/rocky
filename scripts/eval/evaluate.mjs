@@ -1065,8 +1065,15 @@ function stripShellRedirections(command, name, keepInput = true) {
   const text = command.trim();
   const isPowerShell = name === "PowerShell";
   const literalsMasked = maskShellLiterals(text, isPowerShell);
-  const syntax = isPowerShell ? literalsMasked : maskBashExpansions(literalsMasked);
-  const redirection = /((?<![^\s;|&()<>])(?:\d+|\*))?(<<<|<<-?|<>|<&|<|&>>?|>&|>>?)[ \t]*([^\s<>&;|()]+)/g;
+  // Match conditionals at command boundaries so bracket arguments remain ordinary words.
+  const bashConditional = /((?:^|[;\r\n|&(])(?:\s*(?:[!{]|if|elif|then|else|while|until|do|time)(?=\s))*\s*)(\[\[(?=[\s(])[\s\S]*?(?<=[\s)])\]\](?=$|[\s;|&()<>]))/g;
+  const syntax = isPowerShell ? literalsMasked : maskBashExpansions(literalsMasked.replace(
+    bashConditional, (_, prefix, expression) => prefix + "~".repeat(expression.length),
+  ));
+  const redirection = new RegExp(
+    String.raw`((?<![^\s;|&()<>])(?:\d+${isPowerShell ? "|\\*" : ""}))?(<<<|<<-?|<>|<&|<|&>>?|>&|>>?)[ \t]*([^\s<>&;|()]+)`,
+    "g",
+  );
   let result = "";
   let end = 0;
   let headerEnd = null;
@@ -1095,9 +1102,10 @@ function withoutBashAssignments(statement) {
 }
 
 function terminatesBashList(statement, separator) {
-  const invocation = withoutBashAssignments(stripShellRedirections(statement, "Bash", false));
+  if (stripShellRedirections(statement, "Bash", false) !== statement) return false;
+  const invocation = withoutBashAssignments(statement);
   const [program, ...args] = tokenizeShellStatement(invocation, false);
-  if (program === "exit" || program === "return") return true;
+  if (program === "exit") return true;
   if (program !== "exec" || separator === "||") return false;
   for (let i = 0; i < args.length; i += 1) {
     if (args[i] === "--") return i + 1 < args.length;
@@ -1124,7 +1132,7 @@ function topLevelBashStatement(text, blocks, conditional) {
     blocks.push(BASH_UNCONDITIONAL_BRACE);
     text = text.slice(1).trimStart();
   }
-  const words = maskShellLiterals(text, false).match(/[()]|[^\s()]+/g) ?? [];
+  const words = maskShellLiterals(text, false).match(/}(?=[<>]|&>)|[()]|[^\s()]+/g) ?? [];
   let atCommandStart = true;
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i];
@@ -1199,7 +1207,7 @@ function someShellStatement(command, name, matches, unconditionalOnly = false) {
       const inner = payload === bare ? bare : stripShellRedirections(payload, name);
       if (matches(inner) || (payload !== bare && someShellStatement(payload, name, matches, unconditionalOnly))) return true;
       if (!isPowerShell && !conditional && !detached && (!pipedIn || depth > previousDepth)
-        && terminatesBashList(bare, separator)) {
+        && terminatesBashList(statement, separator)) {
         if (depth === 0) break;
         terminatedDepth = depth;
       }
