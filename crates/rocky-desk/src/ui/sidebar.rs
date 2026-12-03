@@ -191,8 +191,8 @@ pub(crate) fn sidebar<T: 'static>(
 pub(crate) fn filter_label(lang: UiLang, filter: StatusFilter) -> &'static str {
     match filter {
         StatusFilter::All => workspace_text(lang, "All", "Semua"),
-        StatusFilter::Running => workspace_text(lang, "Running", "Berjalan"),
-        StatusFilter::NeedsYou => workspace_text(lang, "Needs you", "Butuh Anda"),
+        StatusFilter::Live => workspace_text(lang, "Live", "Berjalan"),
+        StatusFilter::Failed => workspace_text(lang, "Failed", "Gagal"),
         StatusFilter::Done => workspace_text(lang, "Done", "Selesai"),
     }
 }
@@ -204,8 +204,8 @@ pub(crate) fn group_colors(theme: &ThemePalette, filter: StatusFilter) -> Status
             fg: theme.text_secondary,
             dot: theme.text_secondary,
         },
-        StatusFilter::Running => theme.status_running,
-        StatusFilter::NeedsYou => theme.status_attention,
+        StatusFilter::Live => theme.status_running,
+        StatusFilter::Failed => theme.status_failed,
         StatusFilter::Done => theme.status_done,
     }
 }
@@ -501,4 +501,34 @@ pub(crate) fn control(
             s.border_color(rgb(theme.accent))
                 .shadow(vec![theme.focus_ring()])
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_labels_and_colors_match_live_failed_done_groups() {
+        assert_eq!(filter_label(UiLang::En, StatusFilter::All), "All");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::All), "Semua");
+        assert_eq!(filter_label(UiLang::En, StatusFilter::Live), "Live");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::Live), "Berjalan");
+        assert_eq!(filter_label(UiLang::En, StatusFilter::Failed), "Failed");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::Failed), "Gagal");
+        assert_eq!(filter_label(UiLang::En, StatusFilter::Done), "Done");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::Done), "Selesai");
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            assert_eq!(
+                group_color(theme, StatusFilter::Live),
+                theme.status_running.fg
+            );
+            assert_eq!(
+                group_color(theme, StatusFilter::Failed),
+                theme.status_failed.fg
+            );
+            assert_eq!(group_color(theme, StatusFilter::Done), theme.status_done.fg);
+        }
+    }
 }

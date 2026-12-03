@@ -199,9 +199,9 @@ fn workspace_review_activity_groups_share_counts_with_every_filter() {
         counts,
         [
             (StatusFilter::All, 4),
-            (StatusFilter::Running, 1),
-            (StatusFilter::NeedsYou, 1),
-            (StatusFilter::Done, 2)
+            (StatusFilter::Live, 2),
+            (StatusFilter::Failed, 1),
+            (StatusFilter::Done, 1)
         ]
     );
     for (filter, count) in counts {
@@ -209,18 +209,18 @@ fn workspace_review_activity_groups_share_counts_with_every_filter() {
         assert_eq!(visible.len(), count);
         assert!(visible.iter().all(|row| filter.matches(row.summary.status)));
     }
+    let failed: Vec<_> = groups
+        .visible(StatusFilter::Failed)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| &row.id)
+        .collect();
+    assert_eq!(failed, [&ActivityId::Card("failed".into())]);
     let done: Vec<_> = groups
         .visible(StatusFilter::Done)
         .flat_map(|(_, rows)| rows)
         .map(|row| &row.id)
         .collect();
-    assert_eq!(
-        done,
-        [
-            &ActivityId::Card("failed".into()),
-            &ActivityId::Card("completed".into())
-        ]
-    );
+    assert_eq!(done, [&ActivityId::Card("completed".into())]);
 }
 
 #[test]
@@ -279,9 +279,12 @@ fn workspace_filters_running_waiting_and_closed_cards() {
             .collect::<Vec<_>>()
     };
     assert_eq!(matching(StatusFilter::All), statuses);
-    assert_eq!(matching(StatusFilter::Running), [Status::Working]);
-    assert_eq!(matching(StatusFilter::NeedsYou), [Status::NeedsYou]);
-    assert_eq!(matching(StatusFilter::Done), [Status::Failed, Status::Done]);
+    assert_eq!(
+        matching(StatusFilter::Live),
+        [Status::Working, Status::NeedsYou]
+    );
+    assert_eq!(matching(StatusFilter::Failed), [Status::Failed]);
+    assert_eq!(matching(StatusFilter::Done), [Status::Done]);
 }
 
 #[test]
@@ -298,6 +301,137 @@ fn workspace_inspector_splits_at_1020_and_keeps_full_diff_in_overlay() {
         InspectorPlacement::for_window(1500.0, true),
         InspectorPlacement::Overlay
     );
+}
+
+fn sample_activity_row(id: &str, status: Status, updated_ms: u64) -> ActivityRow {
+    ActivityRow {
+        id: ActivityId::Card(id.into()),
+        summary: ActivitySummary {
+            key: rocky_proto::pipe::AgentKey {
+                session_id: format!("sess-{id}"),
+                agent_id: String::new(),
+            },
+            project_id: ProjectId("/work/rocky".into()),
+            title: format!("Task {id}"),
+            project: Some("rocky".into()),
+            status,
+            updated_ms,
+        },
+        harness: Some("codex".into()),
+        grace: None,
+        files: Vec::new(),
+        files_more: 0,
+    }
+}
+
+#[test]
+fn needs_you_rows_lead_the_live_group() {
+    let groups = ActivityGroups::new(vec![
+        sample_activity_row("working-new", Status::Working, 4_000),
+        sample_activity_row("needs-old", Status::NeedsYou, 3_000),
+        sample_activity_row("failed", Status::Failed, 2_000),
+        sample_activity_row("done", Status::Done, 1_000),
+    ]);
+    let live: Vec<_> = groups
+        .visible(StatusFilter::Live)
+        .flat_map(|(_, rows)| rows)
+        .map(|r| r.summary.status)
+        .collect();
+    assert_eq!(live, [Status::NeedsYou, Status::Working]);
+    assert_eq!(
+        groups
+            .visible(StatusFilter::Failed)
+            .flat_map(|(_, rows)| rows)
+            .count(),
+        1
+    );
+    let counts: Vec<_> = groups.counts().collect();
+    assert_eq!(
+        counts,
+        [
+            (StatusFilter::All, 4),
+            (StatusFilter::Live, 2),
+            (StatusFilter::Failed, 1),
+            (StatusFilter::Done, 1),
+        ]
+    );
+    assert_eq!(groups.rows().count(), 4);
+}
+
+#[test]
+fn pulse_ignores_old_rows_and_clamps_future_rows() {
+    let now = 10_000_000;
+    let rows = [
+        sample_activity_row("now", Status::Done, now),
+        sample_activity_row("bucket23-edge", Status::Done, now - 299_999),
+        sample_activity_row("bucket22", Status::Working, now - 300_000),
+        sample_activity_row("dropped", Status::Done, now - 7_200_000),
+        sample_activity_row("future", Status::NeedsYou, now + 60_000),
+        sample_activity_row("failed21", Status::Failed, now - 600_000),
+    ];
+    let p = pulse(rows.iter(), now);
+    assert_eq!(p.counts[23], 3);
+    assert_eq!(p.counts[22], 1);
+    assert_eq!(p.counts[21], 1);
+    assert_eq!(p.failed[21], 1);
+    assert_eq!((p.total, p.failed_total), (5, 1));
+    assert_eq!(PULSE_BUCKET_MS, 300_000);
+    assert_eq!(PULSE_BUCKETS, 24);
+}
+
+#[test]
+fn pulse_of_no_rows_is_flat() {
+    let p = pulse(std::iter::empty(), 1_000);
+    assert_eq!((p.total, p.counts), (0, [0; 24]));
+    assert_eq!((p.failed_total, p.failed), (0, [0; 24]));
+}
+
+#[test]
+fn live_group_preserves_recency_within_needs_you_and_working() {
+    let groups = ActivityGroups::new(vec![
+        sample_activity_row("work-new", Status::Working, 5_000),
+        sample_activity_row("needs-new", Status::NeedsYou, 4_000),
+        sample_activity_row("work-old", Status::Working, 3_000),
+        sample_activity_row("needs-old", Status::NeedsYou, 2_000),
+    ]);
+    let ids: Vec<_> = groups
+        .visible(StatusFilter::Live)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| &row.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            &ActivityId::Card("needs-new".into()),
+            &ActivityId::Card("needs-old".into()),
+            &ActivityId::Card("work-new".into()),
+            &ActivityId::Card("work-old".into()),
+        ]
+    );
+}
+
+#[test]
+fn pulse_oldest_boundary_and_single_bucket_do_not_panic() {
+    let now = 10_000_000;
+    let rows = [
+        sample_activity_row("oldest-kept", Status::Failed, now - 7_199_999),
+        sample_activity_row("oldest-drop", Status::Failed, now - 7_200_000),
+        sample_activity_row("ancient", Status::Done, 0),
+    ];
+    let p = pulse(rows.iter(), now);
+    assert_eq!(p.counts[0], 1);
+    assert_eq!(p.failed[0], 1);
+    assert_eq!((p.total, p.failed_total), (1, 1));
+
+    let same_bucket = [
+        sample_activity_row("a", Status::Done, 500),
+        sample_activity_row("b", Status::Failed, 500),
+        sample_activity_row("c", Status::Working, u64::MAX),
+    ];
+    let p2 = pulse(same_bucket.iter(), 0);
+    assert_eq!(p2.counts[23], 3);
+    assert_eq!(p2.failed[23], 1);
+    assert_eq!((p2.total, p2.failed_total), (3, 1));
 }
 use crate::i18n::UiLang;
 

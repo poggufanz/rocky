@@ -1900,11 +1900,11 @@ mod tests {
             live_keys(&groups, StatusFilter::All),
             live(&[&working, &waiting])
         );
-        assert_eq!(live_keys(&groups, StatusFilter::Running), live(&[&working]));
         assert_eq!(
-            live_keys(&groups, StatusFilter::NeedsYou),
-            live(&[&waiting])
+            live_keys(&groups, StatusFilter::Live),
+            live(&[&working, &waiting])
         );
+        assert_eq!(live_keys(&groups, StatusFilter::Failed), BTreeSet::new());
         assert_eq!(live_keys(&groups, StatusFilter::Done), BTreeSet::new());
     }
 

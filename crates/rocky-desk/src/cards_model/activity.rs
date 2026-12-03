@@ -77,21 +77,22 @@ impl ActivityGroups {
     pub(crate) fn new(rows: Vec<ActivityRow>) -> Self {
         let mut groups: [Vec<ActivityRow>; 3] = Default::default();
         for row in rows {
-            let index = match row.summary.status {
-                Status::Working => 0,
-                Status::NeedsYou => 1,
-                _ => 2,
+            let index = match StatusFilter::group(row.summary.status) {
+                StatusFilter::Live => 0,
+                StatusFilter::Failed => 1,
+                StatusFilter::Done | StatusFilter::All => 2,
             };
             groups[index].push(row);
         }
+        groups[0].sort_by_key(|row| row.summary.status != Status::NeedsYou);
         Self { groups }
     }
 
     pub(crate) fn counts(&self) -> impl Iterator<Item = (StatusFilter, usize)> {
-        let [running, waiting, done] = self.groups.each_ref().map(Vec::len);
+        let [live, failed, done] = self.groups.each_ref().map(Vec::len);
         StatusFilter::ALL
             .into_iter()
-            .zip([running + waiting + done, running, waiting, done])
+            .zip([live + failed + done, live, failed, done])
     }
 
     pub(crate) fn visible(
@@ -106,8 +107,12 @@ impl ActivityGroups {
             })
     }
 
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &ActivityRow> {
+        self.groups.iter().flatten()
+    }
+
     pub(crate) fn find(&self, id: &ActivityId) -> Option<&ActivityRow> {
-        self.groups.iter().flatten().find(|row| &row.id == id)
+        self.rows().find(|row| &row.id == id)
     }
 }
 

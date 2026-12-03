@@ -172,18 +172,13 @@ pub(crate) fn cards_section<T: 'static>(
         .borrow_mut()
         .resize(navigation.rows.len(), None);
     if navigation.rows.is_empty() {
-        let copy = if !data.loading
-            && (!data.search.text.is_empty() || data.filter != StatusFilter::All)
-        {
-            workspace_text(
-                lang,
-                "No matching activity",
-                "Tidak ada aktivitas yang cocok",
-            )
-            .into()
-        } else {
-            card_text(lang, &data.empty)
-        };
+        let copy = empty_activity_copy(
+            lang,
+            data.loading,
+            data.search.text.is_empty(),
+            data.filter,
+            &data.empty,
+        );
         section = section.child(
             div()
                 .p_3()
@@ -479,4 +474,81 @@ fn file_chip(
         el = el.tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx));
     }
     el
+}
+
+fn empty_activity_copy(
+    lang: UiLang,
+    loading: bool,
+    search_empty: bool,
+    filter: StatusFilter,
+    empty: &CardMsg,
+) -> String {
+    if loading {
+        return card_text(lang, empty);
+    }
+    if search_empty && filter == StatusFilter::Failed {
+        return workspace_text(lang, "No failed activity.", "Tidak ada aktivitas gagal.").into();
+    }
+    if !search_empty || filter != StatusFilter::All {
+        return workspace_text(
+            lang,
+            "No matching activity",
+            "Tidak ada aktivitas yang cocok",
+        )
+        .into();
+    }
+    card_text(lang, empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_filter_uses_dedicated_empty_copy() {
+        assert_eq!(
+            empty_activity_copy(
+                UiLang::En,
+                false,
+                true,
+                StatusFilter::Failed,
+                &CardMsg::Empty
+            ),
+            "No failed activity."
+        );
+        assert_eq!(
+            empty_activity_copy(
+                UiLang::Id,
+                false,
+                true,
+                StatusFilter::Failed,
+                &CardMsg::Empty
+            ),
+            "Tidak ada aktivitas gagal."
+        );
+        assert_eq!(
+            empty_activity_copy(
+                UiLang::En,
+                false,
+                false,
+                StatusFilter::Failed,
+                &CardMsg::Empty
+            ),
+            "No matching activity"
+        );
+        assert_eq!(
+            empty_activity_copy(UiLang::En, false, true, StatusFilter::Live, &CardMsg::Empty),
+            "No matching activity"
+        );
+        assert_eq!(
+            empty_activity_copy(
+                UiLang::En,
+                true,
+                true,
+                StatusFilter::Failed,
+                &CardMsg::Loading
+            ),
+            card_text(UiLang::En, &CardMsg::Loading)
+        );
+    }
 }

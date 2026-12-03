@@ -17,9 +17,11 @@ pub(crate) use rows::{
 use rows::{build_card_row, card_matches_query, card_sort_key};
 
 mod activity;
+mod pulse;
 mod rows;
 pub(crate) use activity::{ActivityGroups, card_project, harness_for, workspace_project};
 pub use activity::{ActivityId, ActivityRow, ActivitySummary};
+pub use pulse::{PULSE_BUCKET_MS, PULSE_BUCKETS, Pulse, pulse};
 
 /// Number of cards requested per page from the daemon.
 pub const PAGE_LIMIT: u32 = 20;
@@ -28,14 +30,14 @@ pub const PAGE_LIMIT: u32 = 20;
 pub enum StatusFilter {
     #[default]
     All,
-    Running,
-    NeedsYou,
+    Live,
+    Failed,
     Done,
 }
 
 impl StatusFilter {
-    pub const GROUPS: [Self; 3] = [Self::Running, Self::NeedsYou, Self::Done];
-    pub const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsYou, Self::Done];
+    pub const GROUPS: [Self; 3] = [Self::Live, Self::Failed, Self::Done];
+    pub const ALL: [Self; 4] = [Self::All, Self::Live, Self::Failed, Self::Done];
 
     pub fn matches(self, status: Status) -> bool {
         self == Self::All || self == Self::group(status)
@@ -43,8 +45,8 @@ impl StatusFilter {
 
     pub fn group(status: Status) -> Self {
         match status {
-            Status::Working => Self::Running,
-            Status::NeedsYou => Self::NeedsYou,
+            Status::Working | Status::NeedsYou => Self::Live,
+            Status::Failed => Self::Failed,
             _ => Self::Done,
         }
     }
