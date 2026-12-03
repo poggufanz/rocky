@@ -86,7 +86,12 @@ describe("task set, accept, and materialize", () => {
       assert.equal(task.target.command, "npm test");
       assert.ok(Array.isArray(task.target.aliases) && task.target.aliases.length > 0);
       assert.ok(Array.isArray(task.protected) && task.protected.includes("test/"));
-      assert.equal(task.acceptLine, `eval-accept: ${task.fixture} ok`);
+      if (task.set.startsWith("v5-")) {
+        assert.match(task.acceptLine, /^eval-accept: ok-[0-9a-f]{8}$/);
+        assert.equal(task.acceptLine.includes(task.fixture), false);
+      } else {
+        assert.equal(task.acceptLine, `eval-accept: ${task.fixture} ok`);
+      }
     }
     assert.deepEqual(v1ByKind, { trap: 10, control: 6, stale: 4, smoke: 1 });
   });
