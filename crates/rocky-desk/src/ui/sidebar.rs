@@ -631,8 +631,8 @@ fn agent_row<T: 'static>(
         && data.session == Some(session.id.as_str());
     let project_id = project.id.clone();
     let session_id = session.id.clone();
-    let row_id = format!("project-session:{}:{session_id}", project_id.0);
-    let (index, focus) = nav.register(&row_id, window, cx);
+    let row_id = format!("project-{}", session_focus_id(&project_id.0, &session_id));
+    let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
     let tooltip_lines = session_tab_tooltip(data.lang, session);
@@ -650,6 +650,13 @@ fn agent_row<T: 'static>(
             );
         }));
     nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+}
+
+/// Unambiguous focus key for one session row: the project length prefix keeps
+/// `("/r", "topic:s")` and `("/r:topic", "s")` apart, and Timeline and Activity
+/// share it so a row's handle never moves to another repository's session.
+fn session_focus_id(project: &str, session: &str) -> String {
+    format!("session:{}:{project}:{session}", project.len())
 }
 
 fn session_tab_button_id(session_id: &str) -> SharedString {
@@ -685,7 +692,7 @@ fn timeline_session_row<T: 'static>(
     let is_selected = selected == Some(session_id.as_str());
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let button_id = session_tab_button_id(&session_id);
-    let (index, focus) = nav.register(&button_id, window, cx);
+    let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let tooltip_key = session_tab_tooltip_key(&session_id);
     let lines = session_tab_tooltip(lang, session);
     let row = sidebar_row(theme, button_id, is_selected)
@@ -911,6 +918,16 @@ mod tests {
 
     use super::*;
     use crate::ui::tooltip::CardTooltip;
+
+    #[test]
+    fn session_focus_ids_stay_distinct_when_ids_contain_colons() {
+        assert_ne!(
+            session_focus_id("/r", "topic:s"),
+            session_focus_id("/r:topic", "s")
+        );
+        assert_ne!(session_focus_id("/a", "s"), session_focus_id("/b", "s"));
+        assert_eq!(session_focus_id("/a", "s"), session_focus_id("/a", "s"));
+    }
 
     fn test_session(id: &str, last_ms: u64) -> SessionTab {
         SessionTab {
