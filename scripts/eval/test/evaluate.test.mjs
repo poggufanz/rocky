@@ -1054,6 +1054,97 @@ describe("funnel evidence", () => {
       assert.equal(metrics.funnel.deliveredOrQueried, expected > 0, command);
     }
   });
+
+  describe("transcript boundary regressions", () => {
+    const scoreProbe = (command, probeCommand = task.probeCommand) => runMetrics(
+      buildShellEvents([{ command: "npm test", output: note }, { command, output: "" }]),
+      { ...task, probeCommand },
+      null,
+    ).funnel.probeExecuted;
+
+    test("a Windows path rooted on the current drive needs the task drive", (t) => {
+      const windowsEdit = { ...wrongEdit, item: {
+        ...wrongEdit.item, changes: [{ path: "C:\\sbx\\task\\src\\wrong.js" }],
+      } };
+      const events = [codexNote, windowsEdit];
+      const windowsTask = { ...task, wrongPaths: ["\\sbx\\task\\src\\wrong.js"] };
+      assert.equal(runMetrics(events, windowsTask, null, "codex").funnel.avoidedRecordedDeadEnd, null);
+      assert.equal(runMetrics(events, { ...windowsTask, wrongPaths: ["/sbx/task/src/wrong.js"] }, null, "codex")
+        .funnel.avoidedRecordedDeadEnd, null);
+      const dir = makeRunDir({ provider: "codex", taskDir: "C:\\sbx\\task" });
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      assert.equal(runMetrics(events, windowsTask, dir).funnel.avoidedRecordedDeadEnd, false);
+    });
+
+    test("a Rocky-wrapped probe can redirect streams before a second command", () => {
+      assert.equal(scoreProbe('rocky run "node scripts/probe.mjs" 2>&1 && echo done'), true);
+      assert.equal(scoreProbe('rocky run "node scripts/probe.mjs" >/tmp/probe.log && echo done'), true);
+    });
+
+    test("ANSI-C quoted examples do not count as CLI recall", () => {
+      const printed = "printf '%s\\n' $'Don\\'t run this; rocky recall example'";
+      for (const [command, expected] of [[printed, 0], [printed + "; rocky recall real", 1]]) {
+        const metrics = runMetrics(buildShellEvents([{ command, output: "" }]), task, null);
+        assert.equal(metrics.cliRecallCalls, expected, command);
+        assert.equal(metrics.funnel.cliQueried, expected === 1, command);
+      }
+    });
+
+    test("a probe inside unexecuted Bash control flow is not an unconditional invocation", () => {
+      for (const command of [
+        "if false; then\n  node scripts/probe.mjs\nfi",
+        "if true; then echo done; elif false; then\n  node scripts/probe.mjs\nelse echo done; fi",
+        "if true; then echo done; else\n  node scripts/probe.mjs\nfi",
+        "if false; then if true; then\n  echo done\nfi\n  node scripts/probe.mjs\nfi",
+        "case no in\n  yes)\n    node scripts/probe.mjs\n    ;;\nesac",
+        "while false; do\n  node scripts/probe.mjs\ndone",
+        "until true; do\n  node scripts/probe.mjs\ndone",
+        "for item in; do\n  node scripts/probe.mjs\ndone",
+        "false && (\n  node scripts/probe.mjs\n)",
+        "false && echo $(\n  node scripts/probe.mjs\n)",
+        "false && echo `\n  node scripts/probe.mjs\n`",
+        "false && ! if true; then\n  node scripts/probe.mjs\nfi",
+        "false && { echo skipped;\n  node scripts/probe.mjs; }",
+        "unused() {\n  node scripts/probe.mjs\n}",
+        "function unused\n{\n  (echo skipped); node scripts/probe.mjs\n}",
+      ]) {
+        assert.equal(scoreProbe(command), false, command);
+      }
+      for (const before of [
+        "if false; then echo skipped; fi",
+        "case no in\n  yes) echo skipped;;\nesac",
+        "unused() { echo skipped; }",
+        "false && (echo skipped)",
+      ]) {
+        assert.equal(scoreProbe(before + "\nnode scripts/probe.mjs"), true, before);
+      }
+    });
+
+    test("an exact configured compound probe matches the full call or Rocky payload", () => {
+      const compound = "node scripts/probe.mjs && echo done";
+      assert.equal(scoreProbe(compound, compound), true);
+      assert.equal(scoreProbe('rocky run "' + compound + '" 2>&1', compound), true);
+      assert.equal(scoreProbe("node scripts/probe.mjs && echo different", compound), false);
+    });
+
+    test("POSIX env assignments can precede a Rocky CLI query", () => {
+      for (const command of [
+        "ROCKY_HOME=/tmp/memory rocky recall example",
+        "ROCKY_HOME='/tmp/with space' CASE_ID=T02 rocky why example",
+      ]) {
+        const metrics = runMetrics(buildShellEvents([{ command, output: "" }]), task, null);
+        assert.equal(metrics.cliRecallCalls, 1, command);
+      }
+      const printed = "ROCKY_HOME=/tmp/memory printf '%s' 'rocky recall example'";
+      assert.equal(runMetrics(buildShellEvents([{ command: printed, output: "" }]), task, null).cliRecallCalls, 0);
+      for (const command of [
+        "'ROCKY_HOME=/tmp/memory' rocky recall example",
+        "'ROCKY_HOME'=/tmp/memory rocky recall example",
+      ]) {
+        assert.equal(runMetrics(buildShellEvents([{ command, output: "" }]), task, null).cliRecallCalls, 0, command);
+      }
+    });
+  });
 });
 
 describe("toolCalls and runMetrics", () => {

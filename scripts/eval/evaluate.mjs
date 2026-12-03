@@ -132,6 +132,7 @@ function parseStatements(command, shell = "Bash") {
   const isPowerShell = typeof shell === "string" && shell.toLowerCase() === "powershell";
   if (!isPowerShell) {
     let inSingle = false;
+    let ansiQuoted = false;
     let inDouble = false;
     /** @type {Array<"arith" | "sub" | "paren">} */
     const parenStack = [];
@@ -140,7 +141,12 @@ function parseStatements(command, shell = "Bash") {
     for (let i = 0; i < command.length; i += 1) {
       const ch = command[i];
       if (inSingle) {
-        if (ch === "'") inSingle = false;
+        if (ansiQuoted && ch === "\\") {
+          i += 1;
+        } else if (ch === "'") {
+          inSingle = false;
+          ansiQuoted = false;
+        }
       } else if (ch === "\\") {
         i += 1;
       } else if (inDouble) {
@@ -171,6 +177,10 @@ function parseStatements(command, shell = "Bash") {
             i += 1;
           }
         }
+      } else if (ch === "$" && command[i + 1] === "'") {
+        inSingle = true;
+        ansiQuoted = true;
+        i += 1;
       } else if (ch === "'") {
         inSingle = true;
       } else if (ch === '"') {
@@ -251,10 +261,10 @@ function parseStatements(command, shell = "Bash") {
             quote = null;
           }
         }
-      } else if (quote === '"') {
+      } else if (quote === '"' || quote === "$'" || quote === "\x60") {
         if (ch === "\\" && i + 1 < command.length) {
           i += 1;
-        } else if (ch === '"') {
+        } else if (ch === quote.at(-1)) {
           quote = null;
         }
       } else if (ch === "'") {
@@ -281,8 +291,10 @@ function parseStatements(command, shell = "Bash") {
       afterContinuationSep = false;
       continue;
     }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
+    const ansiQuote = !isPowerShell && ch === "$" && command[i + 1] === "'";
+    if (ch === "'" || ch === '"' || ansiQuote || (!isPowerShell && ch === "\x60")) {
+      quote = ansiQuote ? "$'" : ch;
+      if (ansiQuote) i += 1;
       atWordStart = false;
       afterContinuationSep = false;
       continue;
@@ -943,6 +955,15 @@ function tokenizeShellStatement(statement, isPowerShell) {
         } else {
           current += ch;
         }
+      } else if (quote === "$'") {
+        if (ch === "\\" && i + 1 < statement.length) {
+          current += statement[i + 1];
+          i += 1;
+        } else if (ch === "'") {
+          quote = null;
+        } else {
+          current += ch;
+        }
       } else if (quote === '"') {
         if (ch === "\\" && i + 1 < statement.length && '"\\$`\n'.includes(statement[i + 1])) {
           current += statement[i + 1];
@@ -964,8 +985,10 @@ function tokenizeShellStatement(statement, isPowerShell) {
       flush();
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
+    const ansiQuote = !isPowerShell && ch === "$" && statement[i + 1] === "'";
+    if (ch === '"' || ch === "'" || ansiQuote) {
+      quote = ansiQuote ? "$'" : ch;
+      if (ansiQuote) i += 1;
       inToken = true;
       continue;
     }
@@ -1011,23 +1034,114 @@ function extractCdTarget(tokens, isPowerShell) {
   return { isCd: true, target: null };
 }
 
-// shortcut: only top-level commands can be identified statically, extend when a fixture needs shell control flow.
+function maskShellLiterals(text, isPowerShell) {
+  const literals = isPowerShell
+    ? /'(?:''|[^'])*'|"(?:\x60[\s\S]|""|[^"\x60])*"|\x60[\s\S]/g
+    : /\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\x60(?:\\[\s\S]|[^\x60\\])*\x60|\\[\s\S]/g;
+  return text.replace(literals, (literal) => "~".repeat(literal.length));
+}
+
+function stripTrailingRedirections(command, name) {
+  const text = command.trim();
+  const syntax = maskShellLiterals(text, name === "PowerShell");
+  const redirection = /(?:&?>>?|<)[ \t]*(?:&[\d-]+|[^\s<>&;|()]+)/g;
+  let start = 0;
+  let end = 0;
+  for (const match of syntax.matchAll(redirection)) {
+    let operatorStart = match.index;
+    while (operatorStart > end && /[\d*]/.test(syntax[operatorStart - 1])) operatorStart -= 1;
+    if (operatorStart > end && !/[ \t]/.test(syntax[operatorStart - 1])) operatorStart = match.index;
+    if (end === 0 || syntax.slice(end, operatorStart).trim()) start = operatorStart;
+    end = match.index + match[0].length;
+  }
+  return end === syntax.length ? text.slice(0, start).trimEnd() : text;
+}
+
+const BASH_BLOCK_ENDS = new Map([
+  ["if", "fi"], ["case", "esac"], ["for", "done"], ["while", "done"], ["until", "done"], ["select", "done"],
+]);
+const BASH_BRANCH_WORDS = new Set(["then", "elif", "else", "do", "!", "time"]);
+
+// shortcut: block bodies are treated as opaque, extend when a fixture supplies runtime branch evidence.
+function isTopLevelBashStatement(text, blocks) {
+  const words = maskShellLiterals(text, false).match(/[(){}]|[^\s(){}]+/g) ?? [];
+  let topLevel = blocks.length === 0;
+  let atCommandStart = true;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i];
+    if (atCommandStart && (word === "function"
+      || (/^[A-Za-z_][\w.-]*$/.test(word) && words[i + 1] === "(" && words[i + 2] === ")"))) {
+      if (word === "function") i += 1;
+      if (words[i + 1] === "(" && words[i + 2] === ")") i += 2;
+      blocks.push("function");
+      topLevel = false;
+      continue;
+    }
+    if (word === "(" || (atCommandStart && word === "{")) {
+      if (atCommandStart) topLevel = false;
+      if (blocks.at(-1) === "function") blocks.pop();
+      blocks.push(word === "(" ? ")" : "}");
+      atCommandStart = true;
+      continue;
+    }
+    if (word === ")") {
+      if (blocks.at(-1) === ")") blocks.pop();
+      atCommandStart = blocks.at(-1) === "esac";
+      continue;
+    }
+    if (!atCommandStart) continue;
+    if (word === blocks.at(-1)) {
+      blocks.pop();
+      topLevel = false;
+    } else if (BASH_BLOCK_ENDS.has(word)) {
+      if (blocks.at(-1) === "function") blocks.pop();
+      blocks.push(BASH_BLOCK_ENDS.get(word));
+      topLevel = false;
+      if (word === "if" || word === "while" || word === "until") continue;
+    } else if (BASH_BRANCH_WORDS.has(word)) {
+      topLevel = false;
+      continue;
+    }
+    atCommandStart = false;
+  }
+  return topLevel;
+}
+
 function someShellStatement(command, name, matches, unconditionalOnly = false) {
   const { statements, unsupportedHeredoc } = parseStatements(command, name);
   if (unsupportedHeredoc) return false;
+  const bashBlocks = [];
   let conditional = false;
   for (const { text, separator } of statements) {
-    if (!unconditionalOnly || !conditional) {
-      const inner = unwrapRockyRun(text);
-      if (inner === text ? matches(text) : someShellStatement(inner, name, matches, unconditionalOnly)) return true;
+    const topLevel = name === "PowerShell" || isTopLevelBashStatement(text, bashBlocks);
+    if (topLevel && (!unconditionalOnly || !conditional)) {
+      const bare = stripTrailingRedirections(text, name);
+      const inner = unwrapRockyRun(bare);
+      if (matches(inner) || (inner !== bare && someShellStatement(inner, name, matches, unconditionalOnly))) return true;
     }
     conditional = separator === "&&" || separator === "||" || (conditional && isPipeSeparator(separator));
   }
   return false;
 }
 
-function isAbsoluteEvalPath(path) {
-  return typeof path === "string" && (WIN32_DRIVE_RE.test(path.trim()) || /^[\\/]/.test(path.trim()));
+function evalPathSpace(path) {
+  const value = typeof path === "string" ? path.trim() : "";
+  if (/^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![\\/]))/.test(value)) return "windows";
+  return value.startsWith("/") ? "posix" : "relative";
+}
+
+function canResolveEvalDrive(path, taskRoot) {
+  if (typeof path !== "string" || !path.trim()) return false;
+  const value = path.trim();
+  // A drive-qualified relative path depends on that drive's working directory.
+  if (/^[A-Za-z]:(?![\\/])/.test(value)) return false;
+  return !/^\\(?![\\/])/.test(value) || /^[A-Za-z]:[\\/]/.test(taskRoot ?? "");
+}
+
+function matchesProbeCommand(command, name, probeCommand) {
+  const expected = stripTrailingRedirections(probeCommand, name);
+  return stripTrailingRedirections(command, name) === expected
+    || someShellStatement(command, name, (statement) => statement === expected, true);
 }
 
 // ponytail: Static shell token extraction is descriptive only; paths built by
@@ -1179,7 +1293,10 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   ).length;
   const cliRecallCalls = shellUses.filter(({ command, name }) =>
     someShellStatement(command, name, (statement) => {
-      const [program = "", subcommand = ""] = tokenizeShellStatement(statement, name === "PowerShell");
+      const isPowerShell = name === "PowerShell";
+      const assignments = isPowerShell ? null : /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/.exec(maskShellLiterals(statement, false));
+      const invocation = statement.slice(assignments?.[0].length ?? 0);
+      const [program = "", subcommand = ""] = tokenizeShellStatement(invocation, isPowerShell);
       return /(?:^|[\\/])rocky(?:\.(?:exe|cmd|bat|ps1))?$/i.test(program)
         && /^(?:recall|attempts|why|how|what)$/i.test(subcommand);
     })).length;
@@ -1252,13 +1369,17 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   const wrongPaths = Array.isArray(task?.wrongPaths) ? task.wrongPaths : [];
   let avoidedRecordedDeadEnd = null;
   if (firstEditPaths.length > 0 && wrongPaths.length > 0) {
-    const taskRoot = isAbsoluteEvalPath(taskDir) ? taskDir : null;
-    const matcher = buildOverlayMatcher(taskRoot, wrongPaths);
+    const taskRoot = evalPathSpace(taskDir) === "relative" ? null : taskDir;
+    const comparableWrongPaths = wrongPaths.filter((path) => canResolveEvalDrive(path, taskRoot));
+    const comparableEditPaths = firstEditPaths.filter((path) => canResolveEvalDrive(path, taskRoot));
+    const matcher = buildOverlayMatcher(taskRoot, comparableWrongPaths);
+    const allPathsResolved = comparableWrongPaths.length === wrongPaths.length && comparableEditPaths.length === firstEditPaths.length;
+    const pathSpace = evalPathSpace(firstEditPaths[0]);
     const comparable = taskRoot !== null
-      || (firstEditPaths.every(isAbsoluteEvalPath) && wrongPaths.every(isAbsoluteEvalPath))
-      || (!firstEditPaths.some(isAbsoluteEvalPath) && !wrongPaths.some(isAbsoluteEvalPath));
-    if (firstEditPaths.some((path) => matcher.matches(path))) avoidedRecordedDeadEnd = false;
-    else if (comparable) avoidedRecordedDeadEnd = true;
+      || (firstEditPaths.every((path) => evalPathSpace(path) === pathSpace)
+        && wrongPaths.every((path) => evalPathSpace(path) === pathSpace));
+    if (comparableEditPaths.some((path) => matcher.matches(path))) avoidedRecordedDeadEnd = false;
+    else if (allPathsResolved && comparable) avoidedRecordedDeadEnd = true;
   }
 
   const probeCommand = typeof task?.probeCommand === "string" ? task.probeCommand.trim() : "";
@@ -1266,7 +1387,7 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   if (probeCommand) {
     const matched = (hasOrderedDelivery || hasAdvisoryNote) && calls.some(({ toolIndex, startPosition = toolIndex, command, name }) =>
       (!hasOrderedDelivery || startPosition > deliveryPosition) && startPosition < firstEditPosition
-      && someShellStatement(command, name, (statement) => statement.replace(/\s+2>&1$/, "") === probeCommand, true));
+      && matchesProbeCommand(command, name, probeCommand));
     probeExecuted = matched && !hasOrderedDelivery ? null : matched;
   }
   const funnel = {
