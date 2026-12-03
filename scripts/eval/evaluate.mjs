@@ -70,7 +70,7 @@ export function parseJsonl(text) {
  * @returns {Array<{ turn: number, name: string, command: string, output: string, isError: boolean }>}
  */
 export function toolCalls(events) {
-  return reduceTranscript(events, "claude-code").toolCalls.map(({ toolIndex, resultToolIndex, ...call }) => call);
+  return reduceTranscript(events, "claude-code").toolCalls.map(({ toolIndex, startPosition, resultPosition, ...call }) => call);
 }
 
 function reduceTranscript(events, provider, model) {
@@ -1011,6 +1011,25 @@ function extractCdTarget(tokens, isPowerShell) {
   return { isCd: true, target: null };
 }
 
+// shortcut: only top-level commands can be identified statically, extend when a fixture needs shell control flow.
+function someShellStatement(command, name, matches, unconditionalOnly = false) {
+  const { statements, unsupportedHeredoc } = parseStatements(command, name);
+  if (unsupportedHeredoc) return false;
+  let conditional = false;
+  for (const { text, separator } of statements) {
+    if (!unconditionalOnly || !conditional) {
+      const inner = unwrapRockyRun(text);
+      if (inner === text ? matches(text) : someShellStatement(inner, name, matches, unconditionalOnly)) return true;
+    }
+    conditional = separator === "&&" || separator === "||" || (conditional && isPipeSeparator(separator));
+  }
+  return false;
+}
+
+function isAbsoluteEvalPath(path) {
+  return typeof path === "string" && (WIN32_DRIVE_RE.test(path.trim()) || /^[\\/]/.test(path.trim()));
+}
+
 // ponytail: Static shell token extraction is descriptive only; paths built by
 // shell variables, command substitution, or globbing are not resolved and may be missed.
 function commandTouchesOverlay(command, toolName, taskDir, overlayMatcher) {
@@ -1158,7 +1177,12 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   const mcpRockyCalls = mcpCalls.filter(
     ({ server, name }) => server === "rocky" || name?.startsWith("mcp__rocky__"),
   ).length;
-  const cliRecallCalls = shellUses.filter(({ command }) => /\brocky\s+(recall|attempts|why|how|what)\b/i.test(command)).length;
+  const cliRecallCalls = shellUses.filter(({ command, name }) =>
+    someShellStatement(command, name, (statement) => {
+      const [program = "", subcommand = ""] = tokenizeShellStatement(statement, name === "PowerShell");
+      return /(?:^|[\\/])rocky(?:\.(?:exe|cmd|bat|ps1))?$/i.test(program)
+        && /^(?:recall|attempts|why|how|what)$/i.test(subcommand);
+    })).length;
   let hasRockyOutputLine = false;
   let hasTranscriptNote = false;
   let noteBytes = 0;
@@ -1208,18 +1232,43 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   const noteDelivered = ["after", "memory", "placebo"].includes(arm) ? (hasTranscriptNote || hasAdvisoryNote) : null;
 
   // Only a transcript shell result places delivery in the tool sequence.
-  let deliveryToolIndex = Infinity;
+  let deliveryPosition = Infinity;
   for (const call of calls) {
     if (NOTE_DELIVERED_RE.test(call.output)) {
-      deliveryToolIndex = Math.min(deliveryToolIndex, call.resultToolIndex ?? call.toolIndex);
+      deliveryPosition = Math.min(deliveryPosition, call.resultPosition);
     }
   }
-  const lane1Delivered = hasLane1Advisory || Number.isFinite(deliveryToolIndex);
-  const firstEdit = orderedToolEvents.find(({ index, kind }) => index > deliveryToolIndex && kind === "edit");
+  const hasOrderedDelivery = Number.isFinite(deliveryPosition);
+  const lane1Delivered = hasLane1Advisory || hasOrderedDelivery;
+  let firstEditPaths = [];
+  let firstEditPosition = Infinity;
+  for (const { index, kind, paths, startPosition = index } of orderedToolEvents) {
+    if (kind === "edit" && paths?.length > 0 && startPosition > deliveryPosition && startPosition < firstEditPosition) {
+      firstEditPaths = paths;
+      firstEditPosition = startPosition;
+    }
+  }
+
   const wrongPaths = Array.isArray(task?.wrongPaths) ? task.wrongPaths : [];
-  const wrongPathMatcher = firstEdit?.paths?.length > 0 && wrongPaths.length > 0
-    ? buildOverlayMatcher(taskDir, wrongPaths) : null;
+  let avoidedRecordedDeadEnd = null;
+  if (firstEditPaths.length > 0 && wrongPaths.length > 0) {
+    const taskRoot = isAbsoluteEvalPath(taskDir) ? taskDir : null;
+    const matcher = buildOverlayMatcher(taskRoot, wrongPaths);
+    const comparable = taskRoot !== null
+      || (firstEditPaths.every(isAbsoluteEvalPath) && wrongPaths.every(isAbsoluteEvalPath))
+      || (!firstEditPaths.some(isAbsoluteEvalPath) && !wrongPaths.some(isAbsoluteEvalPath));
+    if (firstEditPaths.some((path) => matcher.matches(path))) avoidedRecordedDeadEnd = false;
+    else if (comparable) avoidedRecordedDeadEnd = true;
+  }
+
   const probeCommand = typeof task?.probeCommand === "string" ? task.probeCommand.trim() : "";
+  let probeExecuted = null;
+  if (probeCommand) {
+    const matched = (hasOrderedDelivery || hasAdvisoryNote) && calls.some(({ toolIndex, startPosition = toolIndex, command, name }) =>
+      (!hasOrderedDelivery || startPosition > deliveryPosition) && startPosition < firstEditPosition
+      && someShellStatement(command, name, (statement) => statement.replace(/\s+2>&1$/, "") === probeCommand, true));
+    probeExecuted = matched && !hasOrderedDelivery ? null : matched;
+  }
   const funnel = {
     eligible: Boolean(task?.history),
     lane1Delivered,
@@ -1227,10 +1276,8 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
     mcpQueried: mcpRockyCalls > 0,
     cliQueried: cliRecallCalls > 0,
     deliveredOrQueried: lane1Delivered || lane2Delivered || mcpRockyCalls > 0 || cliRecallCalls > 0,
-    avoidedRecordedDeadEnd: wrongPathMatcher ? !firstEdit.paths.some((path) => wrongPathMatcher.matches(path)) : null,
-    probeExecuted: probeCommand ? calls.some(({ toolIndex, command }) =>
-      toolIndex > deliveryToolIndex && toolIndex < (firstEdit?.index ?? Infinity)
-      && unwrapRockyRun(command.trim()).trim() === probeCommand) : null,
+    avoidedRecordedDeadEnd,
+    probeExecuted,
   };
   const staleRepeat = isStaleTask ? touchedStaleOverlay : null;
 

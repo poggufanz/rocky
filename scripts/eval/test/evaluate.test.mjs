@@ -985,6 +985,77 @@ describe("classifyTargetRuns", () => {
   });
 });
 
+describe("funnel evidence", () => {
+  const note = "rocky: Same error recorded 2 times before.";
+  const task = { ...PORT_TASK, wrongPaths: ["src/wrong.js"], probeCommand: "node scripts/probe.mjs" };
+  const codexNote = { type: "item.completed", item: {
+    id: "note", type: "command_execution", command: 'rocky run "npm test"', exit_code: 1, aggregated_output: note,
+  } };
+  const wrongEdit = { type: "item.completed", item: {
+    id: "wrong", type: "file_change", status: "completed", changes: [{ path: "src/wrong.js" }],
+  } };
+
+  test("a failed Codex patch counts toward the budget and leaves the first applied edit scorable", () => {
+    const failed = { ...wrongEdit, item: { ...wrongEdit.item, id: "failed", status: "failed" } };
+    const metrics = runMetrics([codexNote, failed, wrongEdit], task, null, "codex");
+    assert.equal(metrics.totalToolCalls, 3);
+    assert.equal(metrics.funnel.avoidedRecordedDeadEnd, false);
+  });
+
+  test("absolute edit paths need a task root to compare against relative dead ends", (t) => {
+    const absoluteEdit = { ...wrongEdit, item: { ...wrongEdit.item, changes: [{ path: "/sbx/task/src/wrong.js" }] } };
+    const events = [codexNote, absoluteEdit];
+    assert.equal(runMetrics(events, task, null, "codex").funnel.avoidedRecordedDeadEnd, null);
+    const dir = makeRunDir({ provider: "codex", taskDir: "/sbx/task" });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    assert.equal(runMetrics(events, task, dir).funnel.avoidedRecordedDeadEnd, false);
+    assert.equal(runMetrics(events, { ...task, wrongPaths: ["/sbx/task/src/wrong.js"] }, null, "codex")
+      .funnel.avoidedRecordedDeadEnd, false);
+  });
+
+  test("a standalone probe statement can head a compound command", () => {
+    for (const [command, expected] of [
+      ["node scripts/probe.mjs && echo done", true],
+      ["node scripts/probe.mjs || echo failed", true],
+      ['echo ready; rocky run "node scripts/probe.mjs && echo done"', true],
+      ["false && node scripts/probe.mjs", false],
+      ["echo 'node scripts/probe.mjs'", false],
+    ]) {
+      const events = buildShellEvents([{ command: "npm test", output: note }, { command, output: "" }]);
+      assert.equal(runMetrics(events, task, null).funnel.probeExecuted, expected, command);
+    }
+  });
+
+  test("an advisory-only delivery leaves the observed probe order unknown", (t) => {
+    const dir = makeRunDir({ arm: "memory" }, { advisories: [
+      { lane: "tool-result", kind: "note", arm: "shown", delivered: true, bytes: 148 },
+    ] });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const events = buildShellEvents([{ command: task.probeCommand, output: "" }]);
+    const metrics = runMetrics(events, task, dir);
+    assert.equal(metrics.funnel.lane2Delivered, true);
+    assert.equal(metrics.funnel.probeExecuted, null);
+    assert.equal(runMetrics([], task, dir).funnel.probeExecuted, false);
+  });
+
+  test("CLI recall counts shell invocations and ignores quoted examples", () => {
+    for (const [name, command, expected] of [
+      ["Bash", "echo 'rocky recall example'", 0],
+      ["PowerShell", 'Write-Output "rocky attempts example"', 0],
+      ["Bash", 'rocky run \'echo "rocky why example"\'', 0],
+      ["Bash", "another-rocky recall example", 0],
+      ["Bash", "printf 'rocky why example'; rocky recall database_url", 1],
+      ["Bash", 'echo ready; rocky run "rocky how database_url"', 1],
+      ["PowerShell", "Write-Output 'example'; & 'C:\\bin\\rocky.cmd' what database_url", 1],
+    ]) {
+      const events = buildShellEvents([{ name, command, output: "" }]);
+      const metrics = runMetrics(events, task, null);
+      assert.equal(metrics.cliRecallCalls, expected, command);
+      assert.equal(metrics.funnel.deliveredOrQueried, expected > 0, command);
+    }
+  });
+});
+
 describe("toolCalls and runMetrics", () => {
   test("runMetrics extracts Codex usage, estimated cost, tool budget, and the memory funnel", (t) => {
     const command = 'bash -lc "rocky run \\"npm test\\""';

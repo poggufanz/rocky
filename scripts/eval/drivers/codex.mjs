@@ -225,6 +225,8 @@ export const codexDriver = Object.freeze({
     const toolOutputs = [];
     const orderedToolEvents = [];
     const completedIds = new Set();
+    const editStarts = new Map();
+    let eventPosition = 0;
     let numTurns = 0;
     let resultEvent = null;
 
@@ -238,26 +240,37 @@ export const codexDriver = Object.freeze({
         const completed = event?.type === "item.completed";
         const item = event?.item;
         if ((!started && !completed) || typeof item?.id !== "string" || !item.id) return;
-        if (completed && completedIds.has(item.id)) return;
+        if (completedIds.has(item.id)) return;
 
+        const position = ++eventPosition;
         const index = orderedToolEvents.length + 1;
         let toolEvent;
         if (item.type === "command_execution") {
           const previous = commands.get(item.id);
-          if (previous?.completed) return;
           const shell = typeof item.command === "string"
             ? decodeCommand(item.command)
             : previous?.shell;
           if (!shell) return;
           const turn = previous?.turn ?? numTurns;
+          const startPosition = previous?.startPosition ?? position;
           const output = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
           const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
-          commands.set(item.id, { turn, shell, completed, output, exitCode, toolIndex: completed ? index : null });
+          commands.set(item.id, {
+            turn, shell, completed, output, exitCode, toolIndex: completed ? index : null,
+            startPosition, resultPosition: position,
+          });
           if (completed) {
             toolOutputs.push(output);
-            toolEvent = { index, turn, kind: "shell", ...shell };
+            toolEvent = { index, turn, kind: "shell", ...shell, startPosition };
           }
-        } else if (item.type === "file_change" && completed) {
+        } else if (item.type === "file_change") {
+          // Completion is the only observed position in transcripts without start events.
+          const startPosition = editStarts.get(item.id) ?? position;
+          if (started) {
+            editStarts.set(item.id, startPosition);
+            return;
+          }
+          editStarts.delete(item.id);
           const paths = [];
           if (item.status === "completed" && Array.isArray(item.changes)) {
             for (const change of item.changes) {
@@ -267,7 +280,7 @@ export const codexDriver = Object.freeze({
               }
             }
           }
-          toolEvent = { index, turn: numTurns, kind: "edit", name: item.type, paths };
+          toolEvent = { index, turn: numTurns, kind: "edit", name: item.type, paths, startPosition };
         } else if (item.type === "mcp_tool_call") {
           const previous = mcpCalls.get(item.id);
           const server = typeof item.server === "string" ? item.server : previous?.server;
@@ -288,10 +301,13 @@ export const codexDriver = Object.freeze({
       finish() {
         const shellUses = [];
         const toolCalls = [];
-        for (const { turn, shell, completed, output, exitCode, toolIndex } of commands.values()) {
+        for (const { turn, shell, completed, output, exitCode, toolIndex, startPosition, resultPosition } of commands.values()) {
           shellUses.push(shell);
           if (completed) {
-            toolCalls.push({ turn, ...shell, output, exitCode, isError: exitCode === null ? null : exitCode !== 0, toolIndex });
+            toolCalls.push({
+              turn, ...shell, output, exitCode, isError: exitCode === null ? null : exitCode !== 0,
+              toolIndex, startPosition, resultPosition,
+            });
           }
         }
         return {

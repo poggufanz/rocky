@@ -192,7 +192,7 @@ export const claudeCodeDriver = Object.freeze({
             if (!resultsById.has(block.tool_use_id)) {
               // Tools issued in the same assistant message precede every result in the batch.
               resultsById.set(block.tool_use_id, {
-                output, isError: Boolean(block.is_error), resultToolIndex: orderedToolEvents.length,
+                output, isError: Boolean(block.is_error), resultPosition: orderedToolEvents.length,
               });
             }
           }

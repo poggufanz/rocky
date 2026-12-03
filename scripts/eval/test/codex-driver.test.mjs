@@ -42,7 +42,7 @@ test("Codex indexes completed tools once and uses the final cumulative usage", (
   } });
   const reduced = reducer.finish();
   assert.equal(reduced.totalToolCalls, 4);
-  assert.deepEqual(reduced.orderedToolEvents, [
+  assert.deepEqual(reduced.orderedToolEvents.map(({ startPosition, ...event }) => event), [
     { index: 1, turn: 1, kind: "edit", name: "file_change", paths: ["/sbx/task/probe-marker.txt"] },
     { index: 2, turn: 1, kind: "mcp", name: "mcp__rocky__stats" },
     { index: 3, turn: 1, kind: "shell", name: "Bash", command: "npm test" },
@@ -66,6 +66,40 @@ test("Codex toolCallsToGreen uses the first completion when target calls overlap
     { type: "item.completed", item: { ...first, exit_code: 0 } },
   ], { target: { aliases: ["^npm test$"] } }, null, "codex");
   assert.equal(metrics.toolCallsToGreen, 1);
+});
+
+test("Codex funnel excludes overlapping pre-delivery work and finds the first applied edit by start order", () => {
+  const probe = { id: "probe", type: "command_execution", command: "node scripts/probe.mjs", exit_code: 0 };
+  const note = {
+    id: "note", type: "command_execution", command: "npm test", exit_code: 1,
+    aggregated_output: "rocky: Same error recorded 2 times before.",
+  };
+  const edit = (id, path) => ({
+    id, type: "file_change", status: "completed", changes: [{ path }],
+  });
+  const earlyEdit = edit("early", "src/early.js");
+  const wrongEdit = edit("wrong", "src/wrong.js");
+  const laterEdit = edit("later", "src/later.js");
+  const metrics = runMetrics([
+    { type: "turn.started" },
+    { type: "item.started", item: note },
+    { type: "item.started", item: probe },
+    { type: "item.started", item: earlyEdit },
+    { type: "item.completed", item: note },
+    { type: "item.completed", item: probe },
+    { type: "item.completed", item: earlyEdit },
+    { type: "item.started", item: wrongEdit },
+    { type: "item.started", item: laterEdit },
+    { type: "item.completed", item: laterEdit },
+    { type: "item.completed", item: wrongEdit },
+  ], {
+    history: { fix: "fix" }, wrongPaths: ["src/wrong.js"], probeCommand: probe.command,
+  }, null, "codex");
+  assert.equal(metrics.totalToolCalls, 5);
+  assert.deepEqual(
+    [metrics.funnel.lane1Delivered, metrics.funnel.probeExecuted, metrics.funnel.avoidedRecordedDeadEnd],
+    [true, false, false],
+  );
 });
 
 test("Codex reduces the captured tool pairs and prompt-level turns", () => {

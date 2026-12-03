@@ -4,8 +4,8 @@ import { codexDriver } from "./codex.mjs";
 /** @typedef {"claude-code" | "codex"} EvalProvider */
 /** @typedef {Record<string, string | undefined>} Env */
 /** @typedef {{ name: string, command: string }} ShellUse */
-/** @typedef {ShellUse & { turn: number, output: string, isError: boolean | null, exitCode?: number | null, toolIndex: number, resultToolIndex?: number }} ShellCall */
-/** @typedef {{ index: number, turn: number, kind: "shell" | "edit" | "mcp" | "other", name: string, command?: string, paths?: string[] }} OrderedToolEvent */
+/** @typedef {ShellUse & { turn: number, output: string, isError: boolean | null, exitCode?: number | null, toolIndex: number, startPosition?: number, resultPosition: number }} ShellCall */
+/** @typedef {{ index: number, turn: number, kind: "shell" | "edit" | "mcp" | "other", name: string, command?: string, paths?: string[], startPosition?: number }} OrderedToolEvent */
 /** @typedef {{
  *   inputTokens: number | null,
  *   cacheReadTokens: number | null,
