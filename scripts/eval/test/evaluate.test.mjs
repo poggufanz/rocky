@@ -1061,6 +1061,11 @@ describe("funnel evidence", () => {
       { ...task, probeCommand },
       null,
     ).funnel.probeExecuted;
+    const scoreBash = (command) => {
+      const events = buildShellEvents([{ command: "npm test", output: note }, { command, output: "" }]);
+      const metrics = runMetrics(events, task, null);
+      return [metrics.cliRecallCalls, metrics.funnel.probeExecuted];
+    };
 
     test("a Windows path rooted on the current drive needs the task drive", (t) => {
       const windowsEdit = { ...wrongEdit, item: {
@@ -1101,9 +1106,7 @@ describe("funnel evidence", () => {
     test("unconditional Bash brace groups expose their CLI queries and probes", () => {
       const group = "{\n  rocky recall example\n  node scripts/probe.mjs\n}";
       const scoreGroup = (command, expected) => {
-        const events = buildShellEvents([{ command: "npm test", output: note }, { command, output: "" }]);
-        const metrics = runMetrics(events, task, null);
-        assert.deepEqual([metrics.cliRecallCalls, metrics.funnel.probeExecuted], [Number(expected), expected], command);
+        assert.deepEqual(scoreBash(command), [Number(expected), expected], command);
       };
       scoreGroup(group, true);
       scoreGroup("{ rocky recall example; node scripts/probe.mjs; } && echo done", true);
@@ -1114,6 +1117,75 @@ describe("funnel evidence", () => {
       scoreGroup("false && { echo skipped; } | " + group, false);
       scoreGroup("if false; then\n" + group + "\nfi", false);
       scoreGroup("f() " + group + "\n" + group, true);
+    });
+
+    test("function bodies with Bash word names do not count as invocations", () => {
+      const group = "{ rocky recall example; node scripts/probe.mjs; }";
+      for (const header of ["task:probe()", "my-fn()", "a.b()", "task{probe()", "function task:probe", "function task:probe ()"]) {
+        for (const gap of [" ", "\n"]) {
+          const definition = header + gap + group;
+          assert.deepEqual(scoreBash(definition), [0, false], definition);
+          assert.deepEqual(scoreBash(definition + "\n" + group), [1, true], definition);
+        }
+      }
+    });
+
+    test("probe matching ignores output redirections throughout a statement", () => {
+      const fileProbe = "node < scripts/probe.mjs";
+      for (const command of [
+        "node 2>/dev/null < scripts/probe.mjs",
+        "node 2>/dev/null<scripts/probe.mjs",
+        "2>/dev/null node < scripts/probe.mjs",
+        "node 2>> 'file with spaces' 1>&2 < scripts/probe.mjs",
+        "node &>all.log < scripts/probe.mjs",
+        "node &>>all.log < scripts/probe.mjs",
+        'rocky 2>/dev/null run "node 2>&1 < scripts/probe.mjs"',
+      ]) {
+        assert.equal(scoreProbe(command, fileProbe), true, command);
+      }
+      assert.equal(scoreProbe("node 2>log 0< scripts/probe.mjs", "node 0< scripts/probe.mjs"), true);
+      assert.equal(scoreProbe("node 2>log <> scripts/probe.mjs", "node <> scripts/probe.mjs"), true);
+      assert.equal(scoreProbe("node 2>log <<< input", "node <<< input"), true);
+      assert.equal(scoreProbe("node 2>log <<EOF\nprobe >input\nEOF", "node <<EOF\nprobe >input\nEOF"), true);
+      assert.equal(scoreProbe("node <<EOF\nprobe >input\nEOF", "node <<EOF\nprobe\nEOF"), false);
+      assert.equal(scoreProbe("node 0>&1 < scripts/probe.mjs", fileProbe), false);
+      assert.equal(scoreProbe("node '2>log' < scripts/probe.mjs", fileProbe), false);
+      assert.equal(scoreProbe("node 2>log < scripts/other.mjs", fileProbe), false);
+      assert.equal(scoreProbe("node 2>log < scripts/probe.mjs --other", fileProbe), false);
+      const argumentProbe = "node scripts/probe.mjs $((1>0))";
+      assert.equal(scoreProbe("node 2>log scripts/probe.mjs $((1>0))", argumentProbe), true);
+      assert.equal(scoreProbe("node scripts/probe.mjs $((1>1))", argumentProbe), false);
+    });
+
+    test("unreachable Bash statements after a shell terminator do not count", () => {
+      const calls = "rocky recall example; node scripts/probe.mjs";
+      for (const command of [
+        "exit 0; " + calls,
+        "{ exit 0; " + calls + "; }",
+        "{ { exit 0; }; }; " + calls,
+        "exit 0 || " + calls,
+        "exec node other.mjs; " + calls,
+        "return 0; " + calls,
+        'rocky run "exit 0; ' + calls + '"',
+      ]) {
+        assert.deepEqual(scoreBash(command), [0, false], command);
+      }
+      for (const before of [
+        "false && exit 0",
+        "(exit 0)",
+        "{ exit 0; } | cat",
+        "{ { exit 0; rocky recall unreachable; } | cat; }",
+        "printf x | exit 0",
+        "printf x | { exit 0; }",
+        "exit 0 &",
+        "exec >log",
+        "exec -a alias 0<input",
+        "exec node other.mjs || echo fallback",
+        'rocky run "exit 0"',
+      ]) {
+        const command = before + "\n" + calls;
+        assert.deepEqual(scoreBash(command), [1, true], command);
+      }
     });
 
     test("ANSI-C quoted examples do not count as CLI recall", () => {

@@ -1041,22 +1041,70 @@ function maskShellLiterals(text, isPowerShell) {
   return text.replace(literals, (literal) => "~".repeat(literal.length));
 }
 
-function stripTrailingOutputRedirections(command, name) {
-  const text = command.trim();
-  const syntax = maskShellLiterals(text, name === "PowerShell");
-  const redirection = /&?>>?[ \t]*(?:&[\d-]+|[^\s<>&;|()]+)/g;
+function maskBashExpansions(syntax) {
+  const endings = [];
+  let result = "";
   let start = 0;
   let end = 0;
-  for (const match of syntax.matchAll(redirection)) {
-    let operatorStart = match.index;
-    while (operatorStart > end && /[\d*]/.test(syntax[operatorStart - 1])) operatorStart -= 1;
-    if (operatorStart > end && !/[ \t]/.test(syntax[operatorStart - 1])) operatorStart = match.index;
-    // A read/write redirect or a redirect of fd 0 still determines stdin.
-    if (syntax[match.index - 1] === "<" || /^0+$/.test(syntax.slice(operatorStart, match.index))) continue;
-    if (end === 0 || syntax.slice(end, operatorStart).trim()) start = operatorStart;
-    end = match.index + match[0].length;
+  for (const { 0: token, index } of syntax.matchAll(/\$\{|[$<>]?\(|[)}]/g)) {
+    if (token.endsWith("(") || token === "${") {
+      if (endings.length === 0) start = index;
+      endings.push(token === "${" ? "}" : ")");
+    } else if (token === endings.at(-1)) {
+      endings.pop();
+      if (endings.length === 0) {
+        result += syntax.slice(end, start) + "~".repeat(index + 1 - start);
+        end = index + 1;
+      }
+    }
   }
-  return end === syntax.length ? text.slice(0, start).trimEnd() : text;
+  return result + syntax.slice(end);
+}
+
+function stripShellRedirections(command, name, keepInput = true) {
+  const text = command.trim();
+  const isPowerShell = name === "PowerShell";
+  const literalsMasked = maskShellLiterals(text, isPowerShell);
+  const syntax = isPowerShell ? literalsMasked : maskBashExpansions(literalsMasked);
+  const redirection = /((?<![^\s;|&()<>])(?:\d+|\*))?(<<<|<<-?|<>|<&|<|&>>?|>&|>>?)[ \t]*([^\s<>&;|()]+)/g;
+  let result = "";
+  let end = 0;
+  let headerEnd = null;
+  for (const match of syntax.matchAll(redirection)) {
+    if (headerEnd !== null && match.index >= headerEnd) break;
+    const [, fd, operator, operand] = match;
+    // shortcut: keep all lines after a here-document header literal until full shell lexing is needed.
+    if (headerEnd === null && (operator === "<<" || operator === "<<-")) {
+      const newline = text.slice(match.index).search(/[\r\n]/);
+      headerEnd = newline === -1 ? text.length : match.index + newline;
+    }
+    let start = match.index;
+    while (start > end && /[ \t]/.test(syntax[start - 1])) start -= 1;
+    result += text.slice(end, start);
+    end = match.index + match[0].length;
+    if (keepInput && (operator.startsWith("<") || /^0+$/.test(fd ?? ""))) {
+      result += " " + (fd ?? "") + operator + " " + text.slice(end - operand.length, end);
+    }
+  }
+  return (result + text.slice(end)).trim();
+}
+
+function withoutBashAssignments(statement) {
+  const assignments = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/.exec(maskShellLiterals(statement, false));
+  return statement.slice(assignments?.[0].length ?? 0);
+}
+
+function terminatesBashList(statement, separator) {
+  const invocation = withoutBashAssignments(stripShellRedirections(statement, "Bash", false));
+  const [program, ...args] = tokenizeShellStatement(invocation, false);
+  if (program === "exit" || program === "return") return true;
+  if (program !== "exec" || separator === "||") return false;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--") return i + 1 < args.length;
+    if (!/^-[acl]+$/.test(args[i])) return !args[i].startsWith("-") || args[i] === "-";
+    if (args[i].includes("a")) i += 1;
+  }
+  return false;
 }
 
 const BASH_BLOCK_ENDS = new Map([
@@ -1076,12 +1124,12 @@ function topLevelBashStatement(text, blocks, conditional) {
     blocks.push(BASH_UNCONDITIONAL_BRACE);
     text = text.slice(1).trimStart();
   }
-  const words = maskShellLiterals(text, false).match(/[(){}]|[^\s(){}]+/g) ?? [];
+  const words = maskShellLiterals(text, false).match(/[()]|[^\s()]+/g) ?? [];
   let atCommandStart = true;
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i];
     if (atCommandStart && (word === "function"
-      || (/^[A-Za-z_][\w.-]*$/.test(word) && words[i + 1] === "(" && words[i + 2] === ")"))) {
+      || (/^[^\s();|&<>]+$/.test(word) && words[i + 1] === "(" && words[i + 2] === ")"))) {
       if (word === "function") i += 1;
       if (words[i + 1] === "(" && words[i + 2] === ")") i += 2;
       blocks.push("function");
@@ -1121,15 +1169,42 @@ function topLevelBashStatement(text, blocks, conditional) {
 function someShellStatement(command, name, matches, unconditionalOnly = false) {
   const { statements, unsupportedHeredoc } = parseStatements(command, name);
   if (unsupportedHeredoc) return false;
+  const isPowerShell = name === "PowerShell";
   const bashBlocks = [];
+  const pipedBraces = new Set();
   let conditional = false;
+  let prevSeparator = null;
+  let terminatedDepth = 0;
   for (const { text, separator } of statements) {
-    const statement = name === "PowerShell" ? text : topLevelBashStatement(text, bashBlocks, conditional);
-    if (statement && (!unconditionalOnly || !conditional)) {
-      const bare = stripTrailingOutputRedirections(statement, name);
-      const inner = unwrapRockyRun(bare);
-      if (matches(inner) || (inner !== bare && someShellStatement(inner, name, matches, unconditionalOnly))) return true;
+    const previousDepth = bashBlocks.length;
+    const statement = isPowerShell ? text : topLevelBashStatement(text, bashBlocks, conditional);
+    const depth = bashBlocks.length;
+    const pipedIn = isPipeSeparator(prevSeparator);
+    const detached = isPipeSeparator(separator) || separator === "&";
+    if (pipedIn && bashBlocks[previousDepth] === BASH_UNCONDITIONAL_BRACE) {
+      pipedBraces.add(previousDepth + 1);
     }
+    if (depth < previousDepth) {
+      // A terminating brace group only affects its parent when it runs in the same shell.
+      if (terminatedDepth > depth) {
+        if (detached || pipedBraces.has(previousDepth)) terminatedDepth = 0;
+        else if (depth === 0) break;
+        else terminatedDepth = depth;
+      }
+      pipedBraces.delete(previousDepth);
+    }
+    if (!terminatedDepth && statement && (!unconditionalOnly || !conditional)) {
+      const bare = stripShellRedirections(statement, name);
+      const payload = unwrapRockyRun(bare);
+      const inner = payload === bare ? bare : stripShellRedirections(payload, name);
+      if (matches(inner) || (payload !== bare && someShellStatement(payload, name, matches, unconditionalOnly))) return true;
+      if (!isPowerShell && !conditional && !detached && (!pipedIn || depth > previousDepth)
+        && terminatesBashList(bare, separator)) {
+        if (depth === 0) break;
+        terminatedDepth = depth;
+      }
+    }
+    prevSeparator = separator;
     // Separators inside an opaque body cannot end the outer conditional chain.
     if (bashScopeAllowsScoring(bashBlocks)) {
       conditional = separator === "&&" || separator === "||" || (conditional && isPipeSeparator(separator));
@@ -1153,8 +1228,8 @@ function canResolveEvalDrive(path, taskRoot) {
 }
 
 function matchesProbeCommand(command, name, probeCommand) {
-  const expected = stripTrailingOutputRedirections(probeCommand, name);
-  return stripTrailingOutputRedirections(command, name) === expected
+  const expected = stripShellRedirections(probeCommand, name);
+  return stripShellRedirections(command, name) === expected
     || someShellStatement(command, name, (statement) => statement === expected, true);
 }
 
@@ -1308,8 +1383,7 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   const cliRecallCalls = shellUses.filter(({ command, name }) =>
     someShellStatement(command, name, (statement) => {
       const isPowerShell = name === "PowerShell";
-      const assignments = isPowerShell ? null : /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/.exec(maskShellLiterals(statement, false));
-      const invocation = statement.slice(assignments?.[0].length ?? 0);
+      const invocation = isPowerShell ? statement : withoutBashAssignments(statement);
       const [program = "", subcommand = ""] = tokenizeShellStatement(invocation, isPowerShell);
       return /(?:^|[\\/])rocky(?:\.(?:exe|cmd|bat|ps1))?$/i.test(program)
         && /^(?:recall|attempts|why|how|what)$/i.test(subcommand);
