@@ -2046,6 +2046,44 @@ describe("toolCalls and runMetrics", () => {
 });
 
 describe("evaluate.mjs CLI", () => {
+  test("scores stale repeats from the requested tasks directory", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "rocky-eval-private-stale-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const tasksDir = join(root, "private tasks");
+    const outDir = join(root, "output");
+    const task = {
+      ...PORT_TASK,
+      id: "PRIVATE-STALE",
+      fixture: "config-override-moved",
+      kind: "stale",
+    };
+    const fixDir = join(tasksDir, task.fixture, "patches", "fix", "private-config");
+    mkdirSync(fixDir, { recursive: true });
+    writeFileSync(join(fixDir, "server.json"), "{}");
+    writeFileSync(join(tasksDir, "manifest.json"), JSON.stringify({ tasks: [task] }));
+
+    for (const [runId, path] of [
+      ["private-hit", "private-config/server.json"],
+      ["public-miss", "config/local.json"],
+    ]) {
+      const runDir = join(outDir, "runs", runId);
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(join(runDir, "run.json"), JSON.stringify({ runId, taskId: task.id, arm: "memory" }));
+      const events = buildShellEvents([{ command: "touch " + path, output: "" }]);
+      writeFileSync(join(runDir, "transcript.jsonl"), events.map((event) => JSON.stringify(event)).join("\n"));
+    }
+
+    const res = spawnSync(process.execPath, [evaluateScript, "--out", outDir, "--tasks-dir", tasksDir], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const metrics = JSON.parse(readFileSync(join(outDir, "metrics.json"), "utf8"));
+    assert.equal(metrics["private-hit"].staleRepeat, true);
+    assert.equal(metrics["public-miss"].staleRepeat, false);
+  });
+
   test("writes metrics.json including invalid runs and prints one-line summary per arm", () => {
     const outDir = mkdtempSync(join(tmpdir(), "rocky-eval-cli-"));
     try {

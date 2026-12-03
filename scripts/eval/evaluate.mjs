@@ -17,7 +17,6 @@ import { getEvalDriver, savedEvalProvider } from "./drivers/index.mjs";
 
 const EVAL_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
 const TASKS_DIR = join(EVAL_DIR, "tasks");
-const MANIFEST_PATH = join(TASKS_DIR, "manifest.json");
 
 
 const ROCKY_LINE_RE = /^\s*rocky:/;
@@ -30,11 +29,12 @@ const HEREDOC_SHAPED_RE = /^<<-?[ \t]*['"]?[A-Za-z0-9_]/;
 const ARM_ORDER = ["none", "before", "after"];
 
 const USAGE = [
-  "Usage: node scripts/eval/evaluate.mjs --out <dir>",
+  "Usage: node scripts/eval/evaluate.mjs --out <dir> [--tasks-dir <dir>]",
   "",
   "Options:",
-  "  --out <dir>   Batch output directory containing runs/<runId>/",
-  "  -h, --help    Show this help message and exit",
+  "  --out <dir>        Batch output directory containing runs/<runId>/",
+  "  --tasks-dir <dir>  Task manifest and fixture directory (default: scripts/eval/tasks)",
+  "  -h, --help        Show this help message and exit",
 ].join("\n");
 
 
@@ -770,13 +770,13 @@ function hasNonEmptyRockyHomeDir(runDir) {
   }
 }
 
-function listFixOverlayPaths(task) {
+function listFixOverlayPaths(task, tasksDir) {
   if (task?.kind !== "stale") return [];
   const fixture = task.fixture;
   const fixName = task.history?.fix;
   if (typeof fixture !== "string" || typeof fixName !== "string") return [];
 
-  const overlayDir = join(TASKS_DIR, fixture, "patches", fixName);
+  const overlayDir = join(tasksDir, fixture, "patches", fixName);
   if (!existsSync(overlayDir)) return [];
 
   const relPaths = [];
@@ -1310,6 +1310,7 @@ function commandTouchesOverlay(command, toolName, taskDir, overlayMatcher) {
  * @param {any} task
  * @param {string | null | undefined} runDir
  * @param {import("./drivers/index.mjs").EvalProvider} [batchProvider]
+ * @param {string} [tasksDir]
  * @returns {{
  *   repeatFailures: number | "no_attempt",
  *   turnsToPass: number | null,
@@ -1338,16 +1339,16 @@ function commandTouchesOverlay(command, toolName, taskDir, overlayMatcher) {
  *   },
  * }}
  */
-export function runMetrics(events, task, runDir, batchProvider) {
+export function runMetrics(events, task, runDir, batchProvider, tasksDir = TASKS_DIR) {
   const runMeta = runDir ? readJsonOrNull(join(runDir, "run.json")) : null;
   const provider = runMeta ? savedEvalProvider(runMeta) : (batchProvider ?? "claude-code");
   if (batchProvider !== undefined && provider !== batchProvider) {
     throw new Error(`Run provider mismatch in ${runDir}: expected ${batchProvider}`);
   }
-  return scoreRun(events, task, runDir, runMeta, provider);
+  return scoreRun(events, task, runDir, runMeta, provider, tasksDir);
 }
 
-function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.model) {
+function scoreRun(events, task, runDir, runMeta, provider, tasksDir, model = runMeta?.model) {
   const enabledLanes = getEvalDriver(provider).lanes;
   const {
     toolCalls: calls, fileEdits, mcpCalls, numTurns, wallMs, shellUses, toolOutputs,
@@ -1403,7 +1404,7 @@ function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.mode
   const isStaleTask = task?.kind === "stale";
   const savedTaskDir = typeof runMeta?.taskDir === "string" ? runMeta.taskDir.trim() : "";
   const taskDir = extractTaskDir(Array.isArray(events) ? events : []) ?? (savedTaskDir || null);
-  const overlayPaths = isStaleTask ? listFixOverlayPaths(task) : [];
+  const overlayPaths = isStaleTask ? listFixOverlayPaths(task, tasksDir) : [];
   const overlayMatcher = overlayPaths.length > 0 ? buildOverlayMatcher(taskDir, overlayPaths) : null;
   const touchedStaleOverlay = overlayMatcher !== null && (
     fileEdits.some((path) => overlayMatcher.matches(path, taskDir))
@@ -1594,7 +1595,7 @@ export function formatArmSummary(metricsByRunId) {
  * Evaluate all runs under `<outDir>/runs/`, write `<outDir>/metrics.json`,
  * and return the scored metrics and per-arm summary lines.
  * @param {string} outDir
- * @param {{ manifest?: any }} [options]
+ * @param {{ manifest?: any, tasksDir?: string }} [options]
  */
 export function evaluateBatch(outDir, options = {}) {
   const resolvedOut = resolve(outDir);
@@ -1607,7 +1608,8 @@ export function evaluateBatch(outDir, options = {}) {
     throw new Error(`Runs directory not found: ${runsDir}`);
   }
 
-  const manifest = options.manifest ?? JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+  const tasksDir = options.tasksDir ?? TASKS_DIR;
+  const manifest = options.manifest ?? JSON.parse(readFileSync(join(tasksDir, "manifest.json"), "utf8"));
   const taskById = new Map(
     (Array.isArray(manifest.tasks) ? manifest.tasks : []).map((task) => [task.id, task]),
   );
@@ -1640,7 +1642,7 @@ export function evaluateBatch(outDir, options = {}) {
       ? parseJsonl(readFileSync(transcriptPath, "utf8"))
       : [];
 
-    const scored = scoreRun(events, task, runDir, runMeta, batchProvider, batch?.model);
+    const scored = scoreRun(events, task, runDir, runMeta, batchProvider, tasksDir, batch?.model);
     metrics[runId] = {
       taskId: runMeta.taskId ?? null,
       arm: runMeta.arm ?? null,
@@ -1664,20 +1666,21 @@ function usageError(message) {
 }
 
 function parseArgs(argv) {
-  const opts = { help: false, out: undefined };
+  const opts = { help: false, out: undefined, tasksDir: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "-h" || arg === "--help") {
       opts.help = true;
       return opts;
     }
-    if (arg === "--out") {
+    if (arg === "--out" || arg === "--tasks-dir") {
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) {
-        usageError("--out requires a value");
+      if (!next || next.startsWith("--")) {
+        usageError(`${arg} requires a value`);
       }
       i += 1;
-      opts.out = next;
+      if (arg === "--out") opts.out = next;
+      else opts.tasksDir = next;
     } else {
       usageError(`Unknown option: ${arg}`);
     }
@@ -1694,7 +1697,7 @@ function main() {
   if (!opts.out) {
     usageError("--out <dir> is required");
   }
-  const { summaryLines } = evaluateBatch(opts.out);
+  const { summaryLines } = evaluateBatch(opts.out, { tasksDir: opts.tasksDir });
   for (const line of summaryLines) {
     process.stdout.write(`${line}\n`);
   }
