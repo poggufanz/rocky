@@ -131,13 +131,12 @@ pub(crate) struct SidebarNavigation {
 }
 
 impl SidebarNavigation {
-    fn register<T: 'static>(
+    pub(crate) fn register_keyed(
         &mut self,
-        id: &str,
+        key: SharedString,
         window: &mut Window,
-        cx: &mut Context<T>,
+        cx: &mut gpui::App,
     ) -> (usize, FocusHandle) {
-        let key = SharedString::from(format!("sidebar-focus:{id}"));
         let focus = window.use_keyed_state(key, cx, |_, cx| {
             cx.focus_handle().tab_index(0).tab_stop(true)
         });
@@ -148,11 +147,32 @@ impl SidebarNavigation {
         (index, handle)
     }
 
-    fn capture_row(&self, index: usize, child: impl IntoElement) -> Div {
+    fn register<T: 'static>(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) -> (usize, FocusHandle) {
+        self.register_keyed(
+            SharedString::from(format!("sidebar-focus:{id}")),
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn capture_item(
+        &self,
+        index: usize,
+        full_width: bool,
+        child: impl IntoElement,
+    ) -> Div {
         let bounds = Rc::clone(&self.bounds);
-        div()
-            .w_full()
-            .min_w_0()
+        let wrapper = if full_width {
+            div().w_full().min_w_0()
+        } else {
+            div().flex_none()
+        };
+        wrapper
             .on_children_prepainted(move |children, window, _| {
                 if let Some(mut row) = children.into_iter().next() {
                     row.origin -= window.element_offset();
@@ -162,6 +182,10 @@ impl SidebarNavigation {
                 }
             })
             .child(child)
+    }
+
+    fn capture_row(&self, index: usize, child: impl IntoElement) -> Div {
+        self.capture_item(index, true, child)
     }
 
     /// Scrolls the sidebar minimally so whichever sidebar row currently has focus stays visible.

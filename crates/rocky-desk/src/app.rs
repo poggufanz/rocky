@@ -272,6 +272,7 @@ struct DeskView {
     search_focus: FocusHandle,
     activity_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
+    consent_scroll: ScrollHandle,
     /// When the final screen gives up waiting for the daemon's quit broadcast.
     removed_quit_at: Option<u64>,
     /// User home directory resolved once at startup for atlas step paths.

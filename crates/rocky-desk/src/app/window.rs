@@ -282,6 +282,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 search_focus: search_focus_handle(cx),
                 activity_scroll: Default::default(),
                 sidebar_scroll: Default::default(),
+                consent_scroll: Default::default(),
                 workspace_state: Default::default(),
                 flow_project: None,
                 activity_filter: Default::default(),

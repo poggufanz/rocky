@@ -1029,6 +1029,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         search_focus: window::search_focus_handle(cx),
         activity_scroll: Default::default(),
         sidebar_scroll: Default::default(),
+        consent_scroll: Default::default(),
         workspace_state: Default::default(),
         flow_project: None,
         activity_filter: Default::default(),
@@ -1363,13 +1364,11 @@ fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
 
 #[test]
 fn shows_backdrop_follows_consent_split_width() {
-    use crate::ui::consent::CONSENT_SPLIT_BELOW;
-
     with_test_desk_view(|desk| {
         desk.ctl.view = View::Consent;
         assert!(desk.shows_backdrop(1120.0));
-        assert!(desk.shows_backdrop(CONSENT_SPLIT_BELOW));
-        assert!(!desk.shows_backdrop(CONSENT_SPLIT_BELOW - 1.0));
+        assert!(desk.shows_backdrop(820.0));
+        assert!(!desk.shows_backdrop(819.0));
         assert!(!desk.shows_backdrop(480.0));
 
         desk.ctl.view = View::Removed;
@@ -1378,5 +1377,60 @@ fn shows_backdrop_follows_consent_split_width() {
         desk.ctl.view = View::Agents;
         assert!(desk.shows_backdrop(480.0));
         assert!(desk.shows_backdrop(1120.0));
+    });
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn consent_actions_dispatch_distinct_handlers() {
+    use crate::consent_view::{PlanFailure, Stage};
+    use crate::requests::{Outcome, RequestKind};
+    use crate::ui::consent::ConsentAction;
+    use rocky_proto::pipe::{SetupTarget, TargetState};
+
+    with_test_desk_window(|desk, _window, cx| {
+        desk.ctl.view = View::Consent;
+        desk.consent.open();
+        desk.consent.on_plan(&[SetupTarget {
+            harness: "claude-code".into(),
+            kind: "hooks".into(),
+            path: "/home/user/.claude/settings.json".into(),
+            state: TargetState::Missing,
+            detail: None,
+        }]);
+
+        // ToggleAutostart flips autostart without answering consent.
+        assert!(desk.consent.autostart);
+        desk.on_consent_action(ConsentAction::ToggleAutostart, cx);
+        assert!(!desk.consent.autostart);
+        assert!(!desk.consent.answered());
+
+        // Agree with no daemon marks NotConnected and stays on View::Consent.
+        desk.on_consent_action(ConsentAction::Agree, cx);
+        assert_eq!(desk.consent.plan_failure, Some(PlanFailure::NotConnected));
+        assert_eq!(desk.ctl.view, View::Consent);
+        assert!(!desk.consent.answered());
+
+        // Retry clears TimedOut and re-issues request_plan (NotConnected with no daemon outbox).
+        desk.consent
+            .route(RequestKind::Plan, Outcome::Expired, "late");
+        assert_eq!(desk.consent.plan_failure, Some(PlanFailure::TimedOut));
+        desk.on_consent_action(ConsentAction::Retry, cx);
+        assert_eq!(desk.consent.plan_failure, Some(PlanFailure::NotConnected));
+        assert_eq!(desk.consent.stage, Stage::Ready);
+
+        // Later marks consent answered and closes View::Consent to View::Agents.
+        desk.on_consent_action(ConsentAction::Later, cx);
+        assert!(desk.consent.answered());
+        assert_eq!(desk.ctl.view, View::Agents);
+
+        // Done closes View::Consent back to the workspace.
+        desk.ctl.view = View::Consent;
+        desk.on_consent_action(ConsentAction::Done, cx);
+        assert_eq!(desk.ctl.view, View::Agents);
     });
 }

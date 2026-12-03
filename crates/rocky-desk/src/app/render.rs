@@ -22,7 +22,7 @@ use crate::theme_pref::ThemePreference;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
-use crate::ui::consent::{consent_screen, consent_split};
+use crate::ui::consent::{ConsentAction, ConsentNavigation, consent_screen, consent_split};
 use crate::ui::dither_bg::{DitherMode, dither_backdrop};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
@@ -344,27 +344,22 @@ impl Render for DeskView {
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
-        let (body, activity, sidebar_nav) = match view {
-            View::Consent => (
-                consent_screen(
+        let (body, activity, sidebar_nav, consent_nav) = match view {
+            View::Consent => {
+                let (el, nav) = consent_screen(
                     theme,
                     &self.consent,
                     lang,
                     width,
                     self.dither.phase(),
-                    cx.listener(|this, _, _, cx| {
-                        this.consent.autostart = !this.consent.autostart;
-                        cx.notify();
-                    }),
-                    cx.listener(|this, _, _, cx| this.agree_consent(cx)),
-                    cx.listener(|this, _, _, cx| this.later_consent(cx)),
-                    cx.listener(|this, _, _, cx| this.toggle_view(cx)),
-                    cx.listener(|this, _, _, cx| this.retry_consent_plan(cx)),
-                )
-                .into_any_element(),
-                None,
-                None,
-            ),
+                    self.home_dir.as_deref(),
+                    &self.consent_scroll,
+                    window,
+                    cx,
+                    Self::on_consent_action,
+                );
+                (el.into_any_element(), None, None, Some(nav))
+            }
             View::Removed => (
                 removed_screen(
                     theme,
@@ -380,8 +375,13 @@ impl Render for DeskView {
                 .into_any_element(),
                 None,
                 None,
+                None,
             ),
-            _ => self.workspace(width, height, placement, now, window, cx),
+            _ => {
+                let (body, activity, sidebar_nav) =
+                    self.workspace(width, height, placement, now, window, cx);
+                (body, activity, sidebar_nav, None)
+            }
         };
         let page = div()
             .id("desk-page")
@@ -411,7 +411,14 @@ impl Render for DeskView {
             }))
             .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                this.on_root_key(ev, activity.as_ref(), sidebar_nav.as_ref(), window, cx);
+                this.on_root_key(
+                    ev,
+                    activity.as_ref(),
+                    sidebar_nav.as_ref(),
+                    consent_nav.as_ref(),
+                    window,
+                    cx,
+                );
             }))
             .child(title_bar(
                 theme,
@@ -502,11 +509,25 @@ impl DeskView {
         self.modal_focus.focus(window);
     }
 
+    pub(super) fn on_consent_action(&mut self, action: ConsentAction, cx: &mut Context<Self>) {
+        match action {
+            ConsentAction::ToggleAutostart => {
+                self.consent.autostart = !self.consent.autostart;
+                cx.notify();
+            }
+            ConsentAction::Agree => self.agree_consent(cx),
+            ConsentAction::Later => self.later_consent(cx),
+            ConsentAction::Done => self.toggle_view(cx),
+            ConsentAction::Retry => self.retry_consent_plan(cx),
+        }
+    }
+
     fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
         activity: Option<&ActivityNavigation>,
         sidebar: Option<&SidebarNavigation>,
+        consent: Option<&ConsentNavigation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -528,6 +549,9 @@ impl DeskView {
                     }
                     if let Some(sidebar) = sidebar {
                         sidebar.reveal_focused(&this.sidebar_scroll, window);
+                    }
+                    if let Some(consent) = consent {
+                        consent.reveal_focused(&this.consent_scroll, window);
                     }
                     this.search_focus.is_focused(window)
                 }
