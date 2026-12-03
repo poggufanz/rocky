@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{DeskView, now_ms};
 use crate::card_detail_model::DetailState;
-use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for, pulse};
+use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::workspace_projects;
@@ -38,25 +38,51 @@ use crate::ui::sidebar::{
     SIDEBAR_WIDTH, Sidebar, SidebarNavigation, SidebarPlacement, WorkspaceAction, sidebar,
     sidebar_placement, timeline_project_for_scope,
 };
-use crate::ui::subbar::{activity_controls, subbar, subbar_title};
+use crate::ui::subbar::{activity_controls, activity_controls_fit_subbar, subbar, subbar_title};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
 use crate::ui::tooltip::back_button;
 
 const PAGE_PADDING: f32 = 12.0;
+const PULSE_BAR_GAP: f32 = 4.0;
 const SHELL_INSET: f32 = 10.0;
 const SHELL_BORDER: f32 = 1.0;
 const SHELL_RADIUS: f32 = 10.0;
 const SHELL_CHROME_W: f32 = RAIL_W + SHELL_INSET + 2.0 * SHELL_BORDER;
 const MAX_CENTER_WIDTH: f32 = 1200.0;
 
-pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
+pub(super) fn workspace_canvas_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
     (width
         - SHELL_CHROME_W
         - if compact { 0.0 } else { SIDEBAR_WIDTH }
-        - if side_inspector { INSPECTOR_WIDTH } else { 0.0 }
-        - 2.0 * PAGE_PADDING)
+        - if side_inspector { INSPECTOR_WIDTH } else { 0.0 })
+    .max(0.0)
+}
+
+pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
+    (workspace_canvas_width(width, compact, side_inspector) - 2.0 * PAGE_PADDING)
         .clamp(0.0, MAX_CENTER_WIDTH)
+}
+
+#[cfg(test)]
+pub(super) fn activity_feed_min_height(window_height: f32, stacked_sidebar: bool) -> f32 {
+    use crate::ui::pulse_bar::PULSE_BAR_H;
+    use crate::ui::sidebar::STACKED_SIDEBAR_MAX_H;
+    use crate::ui::subbar::SUBBAR_H;
+    use crate::ui::title_bar::TITLE_BAR_H;
+
+    let sidebar = if stacked_sidebar {
+        STACKED_SIDEBAR_MAX_H
+    } else {
+        0.0
+    };
+    window_height
+        - TITLE_BAR_H
+        - SHELL_INSET
+        - 2.0 * SHELL_BORDER
+        - sidebar
+        - SUBBAR_H
+        - (PULSE_BAR_H + PULSE_BAR_GAP)
 }
 
 struct ShellFrameGeometry {
@@ -496,7 +522,9 @@ impl DeskView {
         let docked = sidebar_layout == Some(SidebarPlacement::Docked);
         let stacked = sidebar_layout == Some(SidebarPlacement::Stacked);
         let side_inspector = placement == Some(InspectorPlacement::Side);
+        let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
         let content_width = workspace_content_width(width, !docked, side_inspector);
+        let controls_in_subbar = tab == Tab::Agents && activity_controls_fit_subbar(canvas_width);
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -528,18 +556,14 @@ impl DeskView {
             now,
         ));
         let activity_pulse = (tab == Tab::Agents).then(|| {
-            if self.cards.search.is_some() {
-                let unfiltered = self.cards.history.activity(
-                    lang,
-                    (scope.as_ref(), session),
-                    self.ctl.model.agents(),
-                    &self.linger,
-                    now,
-                );
-                pulse(unfiltered.iter(), now)
-            } else {
-                pulse(groups.rows(), now)
-            }
+            self.pulse_cache.pulse(
+                &self.cards.history,
+                (scope.as_ref(), session),
+                self.ctl.model.agents(),
+                self.ctl.model.agents_revision(),
+                &self.linger,
+                now,
+            )
         });
         let selected = self.selected_activity(now);
         let warnings = self.ctl.model.warnings(&clock::local_hhmm);
@@ -596,6 +620,21 @@ impl DeskView {
                     Self::on_card_action,
                 );
                 activity = Some(navigation);
+                if !controls_in_subbar {
+                    page = page.child(activity_controls(
+                        theme,
+                        lang,
+                        &groups,
+                        self.activity_filter,
+                        &self.search,
+                        &self.search_focus,
+                        true,
+                        cx,
+                        Self::on_card_action,
+                        Self::on_search_key,
+                        Self::on_workspace_action,
+                    ));
+                }
                 page.child(section)
             }
         };
@@ -614,7 +653,7 @@ impl DeskView {
         if tab == Tab::Agents {
             scroller = scroller.track_scroll(&self.activity_scroll);
         }
-        let controls = if tab == Tab::Agents {
+        let controls = if controls_in_subbar {
             activity_controls(
                 theme,
                 lang,
@@ -622,6 +661,7 @@ impl DeskView {
                 self.activity_filter,
                 &self.search,
                 &self.search_focus,
+                false,
                 cx,
                 Self::on_card_action,
                 Self::on_search_key,
@@ -663,7 +703,7 @@ impl DeskView {
                     .justify_center()
                     .w_full()
                     .px(px(PAGE_PADDING))
-                    .pb(px(4.0))
+                    .pb(px(PULSE_BAR_GAP))
                     .child(pulse_bar(theme, lang, &activity_pulse).max_w(max_width)),
             );
         }
@@ -1127,6 +1167,49 @@ mod tests {
                 SHELL_RADIUS
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn activity_controls_move_to_feed_at_480_and_1020_with_side_inspector() {
+        // 480 px minimum viewport (stacked sidebar, overlay inspector).
+        let at_480 = workspace_canvas_width(480.0, true, false);
+        assert_eq!(at_480, 480.0 - SHELL_CHROME_W);
+        assert!(!crate::ui::subbar::activity_controls_fit_subbar(at_480));
+
+        // 1020 px with the side inspector open, both with sidebar docked and closed.
+        let at_1020_docked = workspace_canvas_width(1020.0, false, true);
+        assert_eq!(
+            at_1020_docked,
+            1020.0 - SHELL_CHROME_W - SIDEBAR_WIDTH - INSPECTOR_WIDTH
+        );
+        assert!(!crate::ui::subbar::activity_controls_fit_subbar(
+            at_1020_docked
+        ));
+
+        let at_1020_sidebar_closed = workspace_canvas_width(1020.0, true, true);
+        assert_eq!(
+            at_1020_sidebar_closed,
+            1020.0 - SHELL_CHROME_W - INSPECTOR_WIDTH
+        );
+        assert!(!crate::ui::subbar::activity_controls_fit_subbar(
+            at_1020_sidebar_closed
+        ));
+
+        // 1120 px default window with sidebar docked and inspector closed keeps controls in subbar.
+        let at_1120_default = workspace_canvas_width(1120.0, false, false);
+        assert_eq!(at_1120_default, 1120.0 - SHELL_CHROME_W - SIDEBAR_WIDTH);
+        assert!(crate::ui::subbar::activity_controls_fit_subbar(
+            at_1120_default
+        ));
+    }
+
+    #[test]
+    fn activity_feed_keeps_positive_height_at_minimum_window_with_stacked_sidebar() {
+        let remaining = activity_feed_min_height(super::super::window::WINDOW_MIN_H, true);
+        assert!(
+            remaining > 0.0,
+            "expected positive feed height at 480x420 with stacked sidebar expanded, got {remaining}"
         );
     }
 }

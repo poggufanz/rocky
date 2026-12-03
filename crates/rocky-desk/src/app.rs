@@ -18,7 +18,7 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::{StatusFilter, WorkspaceCards};
+use crate::cards_model::{PulseCache, StatusFilter, WorkspaceCards};
 use crate::cards_nav;
 use crate::client::Outbox;
 use crate::conn::{Action, ConnState, ConnectOutcome};
@@ -252,6 +252,8 @@ struct DeskView {
     last_target: Option<QuoteLang>,
     /// Paginated, searchable change cards list state.
     cards: WorkspaceCards,
+    /// Cached scoped timestamps/statuses driving the two-hour Pulse bar.
+    pulse_cache: PulseCache,
     linger: SessionLinger,
     /// The one live syntax note shown in Activity, and its frame acks.
     syntax_notes: SyntaxNoteModel,

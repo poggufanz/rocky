@@ -28,6 +28,7 @@ use crate::view::Conn;
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const COMPACT_BELOW: f32 = 640.0;
+pub const STACKED_SIDEBAR_MAX_H: f32 = 260.0;
 pub const SIDEBAR_AGENTS_MAX: usize = 8;
 const ROW_TEXT_SIZE: f32 = 13.5;
 
@@ -315,7 +316,7 @@ pub(crate) fn sidebar<T: 'static>(
         .bg(rgb(theme.bg_sidebar))
         .border_color(rgb(theme.border_subtle));
     panel = if data.compact {
-        panel.w_full().max_h(px(260.0)).border_b_1()
+        panel.w_full().max_h(px(STACKED_SIDEBAR_MAX_H)).border_b_1()
     } else {
         panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
     };

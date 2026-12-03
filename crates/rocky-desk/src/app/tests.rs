@@ -993,3 +993,56 @@ fn theme_pref_keeps_in_memory_choice_and_logs_once_when_save_fails() {
     assert_eq!(lines.len(), 1, "{log_text}");
     assert!(lines[0].starts_with("theme_save: "), "{log_text}");
 }
+
+#[test]
+fn search_focus_handle_is_a_tab_stop() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let seen = Rc::new(Cell::new(None));
+    let capture = Rc::clone(&seen);
+    gpui::Application::headless().run(move |cx| {
+        let handle = window::search_focus_handle(cx);
+        capture.set(Some((handle.tab_stop, handle.tab_index)));
+        cx.quit();
+    });
+    assert_eq!(seen.get(), Some((true, 0)));
+}
+
+#[test]
+fn focus_search_preserves_activity_scroll_offset() {
+    let mut workspace = WorkspaceState::default();
+    let scroll = ScrollHandle::new();
+    let saved = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+    scroll.set_offset(saved);
+
+    let mut closed = false;
+    let mut focused = false;
+    cards_wiring::run_focus_search(
+        &workspace,
+        View::Agents,
+        1120.0,
+        &scroll,
+        || closed = true,
+        || focused = true,
+    );
+    assert!(!closed);
+    assert!(focused);
+    assert_eq!(scroll.offset(), saved);
+
+    // Narrow window with overlay inspector open still closes the overlay while keeping scroll.
+    workspace.set_inspector_open(true);
+    closed = false;
+    focused = false;
+    cards_wiring::run_focus_search(
+        &workspace,
+        View::CardDetail,
+        800.0,
+        &scroll,
+        || closed = true,
+        || focused = true,
+    );
+    assert!(closed);
+    assert!(focused);
+    assert_eq!(scroll.offset(), saved);
+}

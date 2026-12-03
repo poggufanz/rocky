@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui::WindowHandle;
 use gpui::prelude::*;
 use gpui::{
-    App, Application, Bounds, Entity, MenuItem, SharedString, TitlebarOptions, Window,
+    App, Application, Bounds, Entity, FocusHandle, MenuItem, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, px, size,
 };
 use gpui_tray::Tray;
@@ -184,6 +184,15 @@ fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, 
     .detach();
 }
 
+/// Minimum supported desk window width in pixels.
+pub(crate) const WINDOW_MIN_W: f32 = 480.0;
+/// Minimum supported desk window height in pixels.
+pub(crate) const WINDOW_MIN_H: f32 = 420.0;
+
+pub(crate) fn search_focus_handle(cx: &App) -> FocusHandle {
+    cx.focus_handle().tab_index(0).tab_stop(true)
+}
+
 pub fn run(rocky_home: PathBuf, opts: RunOptions) {
     Application::new()
         .with_assets(crate::assets::DeskAssets)
@@ -261,6 +270,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 translate: TranslateFlow::default(),
                 last_target: None,
                 cards: Default::default(),
+                pulse_cache: Default::default(),
                 linger: Default::default(),
                 syntax_notes: SyntaxNoteModel::new(),
                 syntax_glossary: SyntaxGlossaryModel::new(),
@@ -269,7 +279,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 block_diff: None,
                 search: SearchInput::default(),
                 search_debounce: Debounce::default(),
-                search_focus: cx.focus_handle(),
+                search_focus: search_focus_handle(cx),
                 activity_scroll: Default::default(),
                 sidebar_scroll: Default::default(),
                 workspace_state: Default::default(),
@@ -321,7 +331,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                             size(px(1120.), px(720.)),
                             cx,
                         ))),
-                        window_min_size: Some(size(px(480.0), px(420.0))),
+                        window_min_size: Some(size(px(WINDOW_MIN_W), px(WINDOW_MIN_H))),
                         ..Default::default()
                     },
                     |_, _| view.clone(),

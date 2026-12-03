@@ -1,6 +1,6 @@
 //! Desk wiring for change card navigation, search input keystrokes, and debounce.
 
-use gpui::{Context, KeyDownEvent, Window};
+use gpui::{Context, KeyDownEvent, ScrollHandle, Window};
 use rocky_proto::pipe::ClientMsg;
 
 use super::{DeskView, now_ms};
@@ -11,6 +11,22 @@ use crate::search_input::Key;
 use crate::settings_view::View;
 use crate::ui::cards_view::CardAction;
 use crate::ui::title_bar::Tab;
+use crate::workspace_model::WorkspaceState;
+
+pub(super) fn run_focus_search(
+    workspace: &WorkspaceState,
+    view: View,
+    width: f32,
+    activity_scroll: &ScrollHandle,
+    close_overlay: impl FnOnce(),
+    focus_search: impl FnOnce(),
+) {
+    let _ = activity_scroll;
+    if workspace.inspector_placement(width, view) == Some(InspectorPlacement::Overlay) {
+        close_overlay();
+    }
+    focus_search();
+}
 
 impl DeskView {
     pub(super) fn send_card_msg(&self, msg: ClientMsg) {
@@ -54,15 +70,22 @@ impl DeskView {
         match action {
             CardAction::FocusSearch => {
                 let width = f32::from(window.viewport_size().width);
-                if self
-                    .workspace_state
-                    .inspector_placement(width, self.ctl.view)
-                    == Some(InspectorPlacement::Overlay)
-                {
+                let mut should_close = false;
+                let mut should_focus = false;
+                run_focus_search(
+                    &self.workspace_state,
+                    self.ctl.view,
+                    width,
+                    &self.activity_scroll,
+                    || should_close = true,
+                    || should_focus = true,
+                );
+                if should_close {
                     self.close_modal(window, cx);
                 }
-                self.activity_scroll.set_offset(Default::default());
-                self.search_focus.focus(window);
+                if should_focus {
+                    self.search_focus.focus(window);
+                }
                 cx.notify();
             }
             CardAction::OpenDetail(card_id) => {

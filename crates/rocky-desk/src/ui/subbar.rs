@@ -15,12 +15,24 @@ use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::live_tooltip;
 
-/// Minimum height of the workspace canvas subbar.
+/// Fixed height of the single-row workspace canvas subbar.
 pub const SUBBAR_H: f32 = 48.0;
+
+/// Minimum canvas width required to fit the Activity filter pills and search box
+/// beside the subbar title and toggles on a single row.
+pub const ACTIVITY_CONTROLS_MIN_W: f32 = 760.0;
 
 const ICON_BTN_SIZE: f32 = 28.0;
 const ICON_SIZE: f32 = 16.0;
 const TITLE_SIZE: f32 = 15.0;
+
+/// Returns true when the Activity filter pills and search box fit on the single-row subbar.
+///
+/// When false, callers render the controls inside the scrollable feed so the subbar
+/// stays one fixed-height row and never wraps.
+pub fn activity_controls_fit_subbar(available_width: f32) -> bool {
+    available_width.is_finite() && available_width >= ACTIVITY_CONTROLS_MIN_W
+}
 
 /// Resolves the subbar title for the active tab and repository scope.
 ///
@@ -116,7 +128,20 @@ fn subbar_icon_button<T: 'static>(
     )
 }
 
-/// Renders the transparent 48 px subbar above the workspace canvas.
+fn subbar_shell() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .h(px(SUBBAR_H))
+        .px(px(12.0))
+        .py(px(6.0))
+}
+
+/// Renders the transparent 48 px single-row subbar above the workspace canvas.
 ///
 /// `sidebar` is `None` on pages without a sidebar (Settings). `inspector` is
 /// `None` when the active page has no inspector placement.
@@ -131,13 +156,7 @@ pub fn subbar<T: 'static>(
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
-    let mut left = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .flex_1()
-        .min_w(px(120.0))
-        .max_w_full();
+    let mut left = div().flex().items_center().gap_2().flex_1().min_w_0();
     if let Some(open) = sidebar {
         left = left.child(subbar_icon_button(
             theme,
@@ -159,19 +178,7 @@ pub fn subbar<T: 'static>(
             .child(kit::one_line(title, title_style(theme))),
     );
 
-    let mut bar = div()
-        .flex()
-        .flex_wrap()
-        .flex_none()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .w_full()
-        .min_h(px(SUBBAR_H))
-        .px(px(12.0))
-        .py(px(6.0))
-        .child(left)
-        .child(controls);
+    let mut bar = subbar_shell().child(left).child(controls);
 
     if let Some(open) = inspector {
         bar = bar.child(subbar_icon_button(
@@ -190,7 +197,10 @@ pub fn subbar<T: 'static>(
     bar
 }
 
-/// Builds the Activity subbar controls slot: the four status filter pills and the search box.
+/// Builds the Activity controls: the four status filter pills and the search box.
+///
+/// Pass `wrap = false` when hosted on the single-row subbar and `wrap = true`
+/// when placed inside the scrollable feed at narrow widths.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn activity_controls<T: 'static>(
     theme: &'static ThemePalette,
@@ -199,18 +209,17 @@ pub(crate) fn activity_controls<T: 'static>(
     filter: StatusFilter,
     search: &SearchInput,
     search_focus: &FocusHandle,
+    wrap: bool,
     cx: &mut Context<T>,
     on_card: OnCardAction<T>,
     on_search: OnSearchKey<T>,
     on_workspace: OnWorkspaceAction<T>,
 ) -> AnyElement {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .max_w_full()
-        .child(div().id("activity-filters").child(status_filters(
+    let filters = div()
+        .id("activity-filters")
+        .when(wrap, |el| el.min_w_0().max_w_full())
+        .when(!wrap, |el| el.flex_none())
+        .child(status_filters(
             theme,
             lang,
             groups,
@@ -218,7 +227,16 @@ pub(crate) fn activity_controls<T: 'static>(
             false,
             cx,
             on_workspace,
-        )))
+        ));
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(wrap, |el| {
+            el.flex_wrap().justify_between().w_full().max_w_full()
+        })
+        .when(!wrap, |el| el.flex_none())
+        .child(filters)
         .child(search_box(
             theme,
             lang,
@@ -302,5 +320,24 @@ mod tests {
         let text = style.style().text.as_ref().expect("text style");
         assert_eq!(text.font_size, Some(px(15.0).into()));
         assert_eq!(text.font_weight, Some(FontWeight::MEDIUM));
+    }
+
+    #[test]
+    fn activity_controls_fit_subbar_depends_on_available_width() {
+        assert!(!activity_controls_fit_subbar(f32::NAN));
+        assert!(!activity_controls_fit_subbar(0.0));
+        assert!(!activity_controls_fit_subbar(414.0));
+        assert!(!activity_controls_fit_subbar(574.0));
+        assert!(!activity_controls_fit_subbar(ACTIVITY_CONTROLS_MIN_W - 1.0));
+        assert!(activity_controls_fit_subbar(ACTIVITY_CONTROLS_MIN_W));
+        assert!(activity_controls_fit_subbar(834.0));
+    }
+
+    #[test]
+    fn subbar_shell_is_fixed_height_single_row() {
+        let mut bar = subbar_shell();
+        let style = bar.style();
+        assert_eq!(style.size.height, Some(px(SUBBAR_H).into()));
+        assert_ne!(style.flex_wrap, Some(gpui::FlexWrap::Wrap));
     }
 }

@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 use gpui::prelude::*;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Stateful, Window, div, point, px, rgb, rgba, svg,
+    SharedString, Stateful, StyleRefinement, Window, div, point, px, rgb, rgba, svg,
 };
 
 use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
@@ -280,6 +280,21 @@ pub(crate) fn activity_status(
         })
 }
 
+fn activity_row_hover_style(theme: &ThemePalette, selected: bool) -> Option<StyleRefinement> {
+    (!selected).then(|| StyleRefinement::default().bg(rgb(theme.bg_surface_hover)))
+}
+
+fn activity_row_focus_style(theme: &ThemePalette, selected: bool) -> StyleRefinement {
+    let shadows = if selected {
+        vec![theme.float_shadow(), theme.focus_ring()]
+    } else {
+        vec![theme.focus_ring()]
+    };
+    StyleRefinement::default()
+        .border_color(rgb(theme.accent))
+        .shadow(shadows)
+}
+
 fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Stateful<Div> {
     div()
         .id(SharedString::from(format!("activity:{row_id}")))
@@ -295,10 +310,15 @@ fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Sta
                 .shadow(vec![theme.float_shadow()])
         })
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
+        .when_some(activity_row_hover_style(theme, selected), |el, hover| {
+            el.hover(move |mut s| {
+                s.refine(&hover);
+                s
+            })
+        })
+        .focus(move |mut s| {
+            s.refine(&activity_row_focus_style(theme, selected));
+            s
         })
 }
 
@@ -516,6 +536,67 @@ mod tests {
             assert_eq!(
                 selected_style.box_shadow.as_deref(),
                 Some(&[theme.float_shadow()][..])
+            );
+        }
+    }
+
+    #[test]
+    fn activity_row_preserves_selection_on_hover_and_focus() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+
+            let mut unselected = activity_row_shell(theme, "idle", false);
+            let mut unselected_hover = gpui::Style::default();
+            unselected_hover.refine(unselected.style());
+            if let Some(hover) = activity_row_hover_style(theme, false) {
+                unselected_hover.refine(&hover);
+            }
+            assert_eq!(
+                unselected_hover.background,
+                Some(Fill::from(Hsla::from(rgb(theme.bg_surface_hover))))
+            );
+
+            let mut unselected_focus = gpui::Style::default();
+            unselected_focus.refine(unselected.style());
+            unselected_focus.refine(&activity_row_focus_style(theme, false));
+            assert_eq!(
+                unselected_focus.border_color,
+                Some(Hsla::from(rgb(theme.accent)))
+            );
+            assert_eq!(
+                unselected_focus.box_shadow.as_slice(),
+                &[theme.focus_ring()]
+            );
+
+            let mut selected = activity_row_shell(theme, "selected", true);
+            let mut selected_hover = gpui::Style::default();
+            selected_hover.refine(selected.style());
+            if let Some(hover) = activity_row_hover_style(theme, true) {
+                selected_hover.refine(&hover);
+            }
+            assert_eq!(
+                selected_hover.background,
+                Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
+            );
+            assert_eq!(
+                selected_hover.box_shadow.as_slice(),
+                &[theme.float_shadow()]
+            );
+
+            let mut selected_focus = gpui::Style::default();
+            selected_focus.refine(selected.style());
+            selected_focus.refine(&activity_row_focus_style(theme, true));
+            assert_eq!(
+                selected_focus.border_color,
+                Some(Hsla::from(rgb(theme.accent)))
+            );
+            assert_eq!(
+                selected_focus.background,
+                Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
+            );
+            assert_eq!(
+                selected_focus.box_shadow.as_slice(),
+                &[theme.float_shadow(), theme.focus_ring()]
             );
         }
     }

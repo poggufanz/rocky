@@ -64,6 +64,7 @@ pub struct RepoGroup {
 #[derive(Debug, Default)]
 pub struct Model {
     agents: BTreeMap<AgentKey, AgentStatus>,
+    agents_revision: u64,
     health: Health,
     conn: Conn,
     settings: Option<Settings>,
@@ -99,6 +100,7 @@ impl Model {
                 ..
             } => {
                 self.agents = agents.into_iter().map(|a| (a.key.clone(), a)).collect();
+                self.agents_revision = self.agents_revision.wrapping_add(1);
                 self.sync_prompts(settings.cards);
                 self.health = health;
                 self.settings = Some(settings);
@@ -130,6 +132,7 @@ impl Model {
                     let key = agent.key.clone();
                     let idle = !is_active_status(agent.status);
                     self.agents.insert(key.clone(), agent);
+                    self.agents_revision = self.agents_revision.wrapping_add(1);
                     self.retain_timelines();
                     // Active rows ask through the debounced fetch scheduler.
                     if idle && self.wants_timeline(&key) {
@@ -140,6 +143,7 @@ impl Model {
                 }
                 StatusOp::Remove => {
                     self.agents.remove(&agent.key);
+                    self.agents_revision = self.agents_revision.wrapping_add(1);
                     self.timelines.remove(&agent.key);
                     self.retain_timelines();
                     Vec::new()
@@ -256,6 +260,11 @@ impl Model {
 
     pub fn agents(&self) -> &BTreeMap<AgentKey, AgentStatus> {
         &self.agents
+    }
+
+    /// Monotonic counter incremented whenever live agent state changes.
+    pub(crate) fn agents_revision(&self) -> u64 {
+        self.agents_revision
     }
 
     pub(crate) fn timeline(&self, key: &AgentKey) -> Option<&[TimelineEntry]> {
