@@ -26,7 +26,7 @@ use crate::ui::consent::consent_screen;
 use crate::ui::dither_bg::{DitherMode, dither_backdrop};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
-    INSPECTOR_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
+    INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
 };
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::notices::setup_diagnostics;
@@ -76,7 +76,11 @@ pub(super) fn workspace_canvas_width(width: f32, compact: bool, side_inspector: 
     (width
         - SHELL_CHROME_W
         - if compact { 0.0 } else { SIDEBAR_WIDTH }
-        - if side_inspector { INSPECTOR_WIDTH } else { 0.0 })
+        - if side_inspector {
+            INSPECTOR_SLOT_WIDTH
+        } else {
+            0.0
+        })
     .max(0.0)
 }
 
@@ -1026,7 +1030,7 @@ impl DeskView {
             )))
     }
 
-    fn selected_activity(&self, now: u64) -> Option<ActivityId> {
+    pub(super) fn selected_activity(&self, now: u64) -> Option<ActivityId> {
         if !matches!(self.ctl.view, View::CardDetail | View::BlockDiff) {
             return None;
         }
@@ -1260,7 +1264,7 @@ mod tests {
         let at_1020_docked = workspace_canvas_width(1020.0, false, true);
         assert_eq!(
             at_1020_docked,
-            1020.0 - SHELL_CHROME_W - SIDEBAR_WIDTH - INSPECTOR_WIDTH
+            1020.0 - SHELL_CHROME_W - SIDEBAR_WIDTH - INSPECTOR_SLOT_WIDTH
         );
         assert!(!crate::ui::subbar::activity_controls_fit_subbar(
             at_1020_docked
@@ -1269,7 +1273,7 @@ mod tests {
         let at_1020_sidebar_closed = workspace_canvas_width(1020.0, true, true);
         assert_eq!(
             at_1020_sidebar_closed,
-            1020.0 - SHELL_CHROME_W - INSPECTOR_WIDTH
+            1020.0 - SHELL_CHROME_W - INSPECTOR_SLOT_WIDTH
         );
         assert!(!crate::ui::subbar::activity_controls_fit_subbar(
             at_1020_sidebar_closed

@@ -350,12 +350,30 @@ pub struct DetailView {
 pub struct FooterSummary {
     pub files: usize,
     pub events: usize,
+    pub partial_files: bool,
     pub tooltip: String,
 }
 
 /// Formats the evidence card footer tooltip for `files` and recorded `events`.
 pub fn footer_tooltip(files: usize, events: usize, lang: UiLang) -> String {
-    card_text(lang, &CardMsg::EvidenceFooter { files, events })
+    footer_tooltip_for(files, events, false, lang)
+}
+
+/// Formats the evidence card footer tooltip, qualifying `files` as shown when edits were omitted.
+pub fn footer_tooltip_for(
+    files: usize,
+    events: usize,
+    partial_files: bool,
+    lang: UiLang,
+) -> String {
+    card_text(
+        lang,
+        &CardMsg::EvidenceFooter {
+            files,
+            events,
+            partial_files,
+        },
+    )
 }
 
 impl DetailView {
@@ -374,10 +392,12 @@ impl DetailView {
     pub fn footer_summary(&self, lang: UiLang) -> FooterSummary {
         let files = self.file_count();
         let events = self.event_count;
+        let partial_files = self.omitted_edits > 0;
         FooterSummary {
             files,
             events,
-            tooltip: footer_tooltip(files, events, lang),
+            partial_files,
+            tooltip: footer_tooltip_for(files, events, partial_files, lang),
         }
     }
 

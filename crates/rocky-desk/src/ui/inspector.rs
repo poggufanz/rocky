@@ -1,9 +1,11 @@
 //! Activity properties and recorded evidence in the right workspace column.
 
+use std::collections::HashMap;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Svg, div, px, rgb, svg};
 
-use crate::card_detail_model::{DetailModel, DetailState, FooterSummary};
+use crate::card_detail_model::{DetailModel, DetailState, DetailView, FooterSummary};
 use crate::cards_model::{ActivitySummary, TooltipLine};
 use crate::clock::{local_hhmmss, relative_time};
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
@@ -19,7 +21,112 @@ use crate::ui::tooltip::{live_tooltip, mono_font, via_cmd_badge};
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
 const CARD_INSET: f32 = 12.0;
+pub(crate) const INSPECTOR_SLOT_WIDTH: f32 = INSPECTOR_WIDTH + 2.0 * CARD_INSET;
 const CARD_RADIUS: f32 = 9.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileDiffLink {
+    pub seq: u32,
+    pub label: String,
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileRow {
+    pub path: String,
+    pub tooltip: String,
+    pub via_cmd: bool,
+    pub diffs: Vec<FileDiffLink>,
+}
+
+/// Groups edit blocks by file path (first-seen order) while keeping every diffable block reachable.
+pub(crate) fn file_rows(view: &DetailView, stale: bool, lang: UiLang) -> Vec<FileRow> {
+    struct Entry {
+        path: String,
+        first_head: String,
+        block_count: usize,
+        via_cmd: bool,
+        diffs: Vec<(u32, String)>,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut index_by_path: HashMap<&str, usize> = HashMap::new();
+
+    for block in view.blocks() {
+        let idx = if let Some(&idx) = index_by_path.get(block.path.as_str()) {
+            idx
+        } else {
+            let idx = entries.len();
+            index_by_path.insert(block.path.as_str(), idx);
+            entries.push(Entry {
+                path: block.path.clone(),
+                first_head: block.head.clone(),
+                block_count: 0,
+                via_cmd: false,
+                diffs: Vec::new(),
+            });
+            idx
+        };
+        let entry = &mut entries[idx];
+        entry.block_count += 1;
+        entry.via_cmd |= block.via_cmd;
+        if block.diffable && !stale {
+            entry.diffs.push((block.seq, block.head.clone()));
+        }
+    }
+
+    let diff_word = workspace_text(lang, "Diff", "Diff");
+    entries
+        .into_iter()
+        .map(|entry| {
+            let tooltip = if entry.block_count == 1 {
+                entry.first_head
+            } else {
+                entry.path.clone()
+            };
+            let multi = entry.diffs.len() > 1;
+            let diffs = entry
+                .diffs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (seq, head))| FileDiffLink {
+                    seq,
+                    label: if multi {
+                        format!("{diff_word} {}", i + 1)
+                    } else {
+                        diff_word.to_string()
+                    },
+                    tooltip: head,
+                })
+                .collect();
+            FileRow {
+                path: entry.path,
+                tooltip,
+                via_cmd: entry.via_cmd,
+                diffs,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FooterIconCount {
+    pub icon: &'static str,
+    pub count: usize,
+}
+
+pub(crate) fn footer_icon_counts(summary: &FooterSummary) -> [FooterIconCount; 2] {
+    [
+        FooterIconCount {
+            icon: "icons/file.svg",
+            count: summary.files,
+        },
+        FooterIconCount {
+            icon: "icons/event.svg",
+            count: summary.events,
+        },
+    ]
+}
 
 pub(crate) struct Selection<'a> {
     pub detail: Option<&'a DetailModel>,
@@ -34,7 +141,7 @@ fn side_slot() -> Div {
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(INSPECTOR_WIDTH))
+        .w(px(INSPECTOR_SLOT_WIDTH))
         .h_full()
         .min_h_0()
         .p(px(CARD_INSET))
@@ -45,6 +152,7 @@ fn evidence_card_shell(theme: &ThemePalette) -> Div {
         .flex()
         .flex_col()
         .flex_1()
+        .w(px(INSPECTOR_WIDTH))
         .min_h_0()
         .min_w_0()
         .bg(rgb(theme.bg_elevated))
@@ -239,29 +347,32 @@ pub(crate) fn inspector<T: 'static>(
             ));
         }
 
-        // 5. Files: one row each with file.svg, mono path via one_line, and Diff button when diffable.
-        let mut file_rows = div().flex().flex_col().gap(px(6.0));
-        for block in view.blocks() {
-            let seq = block.seq;
-            let path_tip = TooltipLine::text(&block.head);
+        // 5. Files: one row per path with file.svg, mono path via one_line, and Diff button(s) when diffable.
+        let mut file_list = div().flex().flex_col().gap(px(6.0));
+        for (row_idx, file) in file_rows(view, model.revision_is_stale(), lang)
+            .into_iter()
+            .enumerate()
+        {
+            let path_tip = TooltipLine::text(&file.tooltip);
             let path_cell = live_tooltip(
-                format!("inspector-file-path:{seq}:tooltip"),
+                format!("inspector-file-path:{row_idx}:tooltip"),
                 theme,
                 vec![path_tip],
                 div()
-                    .id(SharedString::from(format!("inspector-file-path:{seq}")))
+                    .id(SharedString::from(format!("inspector-file-path:{row_idx}")))
                     .w_full()
                     .min_w_0()
                     .child(kit::one_line(
-                        block.path.clone(),
+                        file.path,
                         div()
                             .font_family(mono_font())
                             .text_size(px(11.5))
                             .text_color(rgb(theme.text_primary)),
                     )),
             );
-            let row = div()
+            let mut row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -276,30 +387,45 @@ pub(crate) fn inspector<T: 'static>(
                     div()
                         .flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(120.0))
                         .items_center()
                         .gap(px(6.0))
                         .child(icon("icons/file.svg", 14.0, theme.text_secondary))
                         .child(div().flex_1().min_w_0().child(path_cell))
-                        .when(block.via_cmd, |left| left.child(via_cmd_badge(theme, lang))),
-                )
-                .when(block.diffable && !model.revision_is_stale(), |row| {
-                    row.child(
-                        kit::button(
-                            theme,
-                            SharedString::from(format!("inspector-file:{seq}")),
-                            workspace_text(lang, "Diff", "Diff").into(),
-                            kit::Weight::Normal,
-                            true,
-                            cx.listener(move |this, _, window, cx| {
-                                on(this, CardAction::OpenDiff(seq), window, cx);
-                            }),
-                        )
-                        .min_h(px(24.0))
-                        .min_w(px(24.0)),
+                        .when(file.via_cmd, |left| left.child(via_cmd_badge(theme, lang))),
+                );
+            if !file.diffs.is_empty() {
+                let mut actions = div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.0));
+                for diff_link in file.diffs {
+                    let seq = diff_link.seq;
+                    let tip = TooltipLine::text(diff_link.tooltip);
+                    let btn = kit::button(
+                        theme,
+                        SharedString::from(format!("inspector-file:{seq}")),
+                        diff_link.label,
+                        kit::Weight::Normal,
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            on(this, CardAction::OpenDiff(seq), window, cx);
+                        }),
                     )
-                });
-            file_rows = file_rows.child(row);
+                    .min_h(px(24.0))
+                    .min_w(px(24.0));
+                    actions = actions.child(live_tooltip(
+                        format!("inspector-file:{seq}:tooltip"),
+                        theme,
+                        vec![tip],
+                        btn,
+                    ));
+                }
+                row = row.child(actions);
+            }
+            file_list = file_list.child(row);
         }
         let files = section(
             theme,
@@ -308,7 +434,7 @@ pub(crate) fn inspector<T: 'static>(
         .child(if let Some(empty) = view.file_empty_text(lang) {
             empty_text(theme, empty)
         } else {
-            file_rows
+            file_list
         });
         content = content.child(files);
 
@@ -438,40 +564,28 @@ fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Opt
 }
 
 fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div {
-    let counts = div()
+    let mut counts = div()
         .id("inspector-footer-counts")
         .flex()
         .items_center()
         .gap(px(12.0))
-        .min_h(px(24.0))
-        .child(
+        .min_h(px(24.0));
+    for item in footer_icon_counts(&summary) {
+        counts = counts.child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .child(icon("icons/file.svg", 12.5, theme.text_secondary))
+                .child(icon(item.icon, 12.5, theme.text_secondary))
                 .child(
                     div()
                         .font_family(mono_font())
                         .text_size(px(11.5))
                         .text_color(rgb(theme.text_secondary))
-                        .child(summary.files.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(icon("icons/event.svg", 12.5, theme.text_secondary))
-                .child(
-                    div()
-                        .font_family(mono_font())
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.text_secondary))
-                        .child(summary.events.to_string()),
+                        .child(item.count.to_string()),
                 ),
         );
+    }
     div()
         .flex()
         .flex_none()
@@ -710,8 +824,8 @@ mod tests {
     use gpui::{AlignItems, Display, Fill, Styled, div, px, rgb, rgba};
 
     use super::{
-        CARD_INSET, CARD_RADIUS, INSPECTOR_WIDTH, evidence_card_shell, live_files_notice,
-        side_slot, summary_value_cell,
+        CARD_INSET, CARD_RADIUS, INSPECTOR_SLOT_WIDTH, INSPECTOR_WIDTH, evidence_card_shell,
+        live_files_notice, side_slot, summary_value_cell,
     };
     use crate::i18n::UiLang;
     use crate::now_model::GraceState;
@@ -745,9 +859,10 @@ mod tests {
     #[test]
     fn side_evidence_card_is_solid_elevated_with_shadow_radius_and_inset() {
         assert_eq!(INSPECTOR_WIDTH, 390.0);
+        assert_eq!(INSPECTOR_SLOT_WIDTH, INSPECTOR_WIDTH + 2.0 * CARD_INSET);
         let mut slot = side_slot();
         let slot_style = slot.style();
-        assert_eq!(slot_style.size.width, Some(px(390.0).into()));
+        assert_eq!(slot_style.size.width, Some(px(INSPECTOR_SLOT_WIDTH).into()));
         assert_eq!(slot_style.padding.top, Some(px(CARD_INSET).into()));
         assert_eq!(slot_style.padding.right, Some(px(CARD_INSET).into()));
         assert_eq!(slot_style.padding.bottom, Some(px(CARD_INSET).into()));
@@ -757,6 +872,7 @@ mod tests {
             let theme = mode.palette();
             let mut card = evidence_card_shell(theme);
             let style = card.style();
+            assert_eq!(style.size.width, Some(px(INSPECTOR_WIDTH).into()));
             assert_eq!(style.background, Some(Fill::from(rgb(theme.bg_elevated))));
             assert_ne!(style.background, Some(Fill::from(rgba(theme.bg_frost))));
             assert_eq!(style.corner_radii.top_left, Some(px(CARD_RADIUS).into()));

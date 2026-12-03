@@ -587,7 +587,7 @@ fn apply_os_appearance(
 mod tests;
 
 /// Overlay close/backdrop action: block diff steps back to the card, while card detail closes.
-pub(super) fn overlay_close_action(view: View) -> CardAction {
+fn overlay_close_action(view: View) -> CardAction {
     if view == View::BlockDiff {
         CardAction::BackFromDiff
     } else {

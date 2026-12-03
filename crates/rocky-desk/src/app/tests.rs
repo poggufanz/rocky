@@ -605,10 +605,10 @@ fn sky_plot_fits_the_card_in_a_narrow_window() {
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: 66 px rail/shell chrome, 220 px sidebar, and 390 px inspector.
+    // Wide: 66 px rail/shell chrome, 220 px sidebar, and 414 px inspector slot (390 px card + 24 px inset).
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
-        1400.0 - 66.0 - 220.0 - 390.0 - 24.0 - 30.0
+        1400.0 - 66.0 - 220.0 - 414.0 - 24.0 - 30.0
     );
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),
@@ -994,8 +994,69 @@ fn theme_pref_keeps_in_memory_choice_and_logs_once_when_save_fails() {
     assert!(lines[0].starts_with("theme_save: "), "{log_text}");
 }
 
+static HEADLESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView {
+    let (ctl, _rx) = test_controller();
+    let (click_tx, clicks) = mpsc::channel();
+    DeskView {
+        ctl,
+        window: None,
+        tray: None,
+        log: LogOnce::new(dir.path().join("rocky-desk.log")),
+        notices: OsNotices::new(dir.path()),
+        click_tx,
+        clicks,
+        show_requested: false,
+        notices_ready: false,
+        notified: NotifiedStore::default(),
+        notified_path: dir.path().join("notified.json"),
+        requests: Requests::default(),
+        consent: ConsentModel::default(),
+        setup: SetupSettings::default(),
+        translate: TranslateFlow::default(),
+        last_target: None,
+        cards: Default::default(),
+        pulse_cache: Default::default(),
+        linger: Default::default(),
+        syntax_notes: SyntaxNoteModel::new(),
+        syntax_glossary: SyntaxGlossaryModel::new(),
+        card_detail: None,
+        live_detail: None,
+        block_diff: None,
+        search: SearchInput::default(),
+        search_debounce: Debounce::default(),
+        search_focus: window::search_focus_handle(cx),
+        activity_scroll: Default::default(),
+        sidebar_scroll: Default::default(),
+        workspace_state: Default::default(),
+        flow_project: None,
+        activity_filter: Default::default(),
+        sidebar_open: true,
+        compact_projects_open: false,
+        earlier_open: false,
+        harness_modal: Default::default(),
+        last_clock_minute: 0,
+        theme_pref: ThemePreference::Auto,
+        os_theme: ThemeMode::Dark,
+        theme_mode: ThemeMode::Dark,
+        theme_path: dir.path().join("theme"),
+        flow_hover: None,
+        atlas: Default::default(),
+        atlas_copied_until: None,
+        removed_copied_until: None,
+        modal_focus: cx.focus_handle().tab_stop(false),
+        root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+        dither: DitherClock::default(),
+        removed_quit_at: None,
+        home_dir: None,
+        menu_stale: false,
+        #[cfg(not(windows))]
+        user_shown: false,
+    }
+}
+
 fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
-    static HEADLESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let done = std::rc::Rc::new(std::cell::Cell::new(false));
     let done_inner = std::rc::Rc::clone(&done);
@@ -1005,63 +1066,7 @@ fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
     let mut f = Some(f);
     gpui::Application::headless().run(move |cx| {
         let dir = tempfile::TempDir::new().unwrap();
-        let (ctl, _rx) = test_controller();
-        let (click_tx, clicks) = mpsc::channel();
-        let mut desk = DeskView {
-            ctl,
-            window: None,
-            tray: None,
-            log: LogOnce::new(dir.path().join("rocky-desk.log")),
-            notices: OsNotices::new(dir.path()),
-            click_tx,
-            clicks,
-            show_requested: false,
-            notices_ready: false,
-            notified: NotifiedStore::default(),
-            notified_path: dir.path().join("notified.json"),
-            requests: Requests::default(),
-            consent: ConsentModel::default(),
-            setup: SetupSettings::default(),
-            translate: TranslateFlow::default(),
-            last_target: None,
-            cards: Default::default(),
-            pulse_cache: Default::default(),
-            linger: Default::default(),
-            syntax_notes: SyntaxNoteModel::new(),
-            syntax_glossary: SyntaxGlossaryModel::new(),
-            card_detail: None,
-            live_detail: None,
-            block_diff: None,
-            search: SearchInput::default(),
-            search_debounce: Debounce::default(),
-            search_focus: window::search_focus_handle(cx),
-            activity_scroll: Default::default(),
-            sidebar_scroll: Default::default(),
-            workspace_state: Default::default(),
-            flow_project: None,
-            activity_filter: Default::default(),
-            sidebar_open: true,
-            compact_projects_open: false,
-            earlier_open: false,
-            harness_modal: Default::default(),
-            last_clock_minute: 0,
-            theme_pref: ThemePreference::Auto,
-            os_theme: ThemeMode::Dark,
-            theme_mode: ThemeMode::Dark,
-            theme_path: dir.path().join("theme"),
-            flow_hover: None,
-            atlas: Default::default(),
-            atlas_copied_until: None,
-            removed_copied_until: None,
-            modal_focus: cx.focus_handle().tab_stop(false),
-            root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
-            dither: DitherClock::default(),
-            removed_quit_at: None,
-            home_dir: None,
-            menu_stale: false,
-            #[cfg(not(windows))]
-            user_shown: false,
-        };
+        let mut desk = build_test_desk_view(&dir, cx);
         if let Some(f) = f.take() {
             f(&mut desk);
         }
@@ -1085,6 +1090,55 @@ fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
     assert!(
         quit_ran.get(),
         "headless GPUI app did not quit from the running event loop"
+    );
+}
+
+fn with_test_desk_window(
+    f: impl FnOnce(&mut DeskView, &mut gpui::Window, &mut gpui::Context<DeskView>) + 'static,
+) {
+    use gpui::AppContext;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    let quit_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let quit_flag = std::rc::Rc::clone(&quit_ran);
+    let quit_check = std::rc::Rc::clone(&quit_ran);
+    let mut f = Some(f);
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        let handle = cx
+            .open_window(options, |_window, cx| {
+                cx.new(|cx| build_test_desk_view(&dir, cx))
+            })
+            .unwrap();
+        if let Some(f) = f.take() {
+            handle
+                .update(cx, |desk, window, cx| f(desk, window, cx))
+                .unwrap();
+        }
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| {
+                quit_flag.set(true);
+                cx.quit();
+            });
+        })
+        .detach();
+        assert!(
+            !quit_check.get(),
+            "quit task must execute from the running event loop, not synchronously at startup"
+        );
+    });
+    assert!(done.get(), "headless GPUI window did not run callback");
+    assert!(
+        quit_ran.get(),
+        "headless GPUI window did not quit from the running event loop"
     );
 }
 
@@ -1239,79 +1293,65 @@ fn tab_navigation_to_search_scrolls_feed_only_when_controls_live_in_feed() {
 
 #[test]
 fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
-    use crate::cards_model::InspectorPlacement;
-    use crate::cards_nav::{self, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
-    use crate::workspace_model::WorkspaceState;
+    use crate::cards_model::{ActivityId, InspectorPlacement};
 
-    let mut workspace = WorkspaceState::default();
-    let mut view = View::Agents;
-    let mut detail = None;
-    let mut diff = None;
+    with_test_desk_window(|desk, window, cx| {
+        // Open a card and then open its block diff through DeskView's real handlers.
+        desk.on_card_action(CardAction::OpenDetail("c1".into()), window, cx);
+        desk.on_card_action(CardAction::OpenDiff(1), window, cx);
+        assert_eq!(desk.ctl.view, View::BlockDiff);
+        assert_eq!(
+            desk.selected_activity(0),
+            Some(ActivityId::Card("c1".into()))
+        );
+        assert!(desk.block_diff.is_some());
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1019.0, desk.ctl.view),
+            Some(InspectorPlacement::Overlay)
+        );
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1020.0, desk.ctl.view),
+            Some(InspectorPlacement::Overlay)
+        );
 
-    // Open a card and then open its block diff.
-    let _ = cards_nav::open_detail(&mut view, &mut detail, &mut diff, "c1".into(), 1, None);
-    workspace.set_inspector_open(true);
-    let _ = cards_nav::open_diff(&mut view, detail.as_ref(), &mut diff, 1, 2);
-    assert_eq!(view, View::BlockDiff);
-    assert!(diff.is_some());
+        // First close_modal from BlockDiff steps back to CardDetail, preserving selection.
+        desk.close_modal(window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert_eq!(
+            desk.selected_activity(0),
+            Some(ActivityId::Card("c1".into()))
+        );
+        assert!(desk.block_diff.is_none());
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1019.0, desk.ctl.view),
+            Some(InspectorPlacement::Overlay)
+        );
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1020.0, desk.ctl.view),
+            Some(InspectorPlacement::Side)
+        );
 
-    // Side placement applies at >= 1020 px for CardDetail, while BlockDiff always uses Overlay.
-    assert_eq!(
-        workspace.inspector_placement(1019.0, view),
-        Some(InspectorPlacement::Overlay)
-    );
-    assert_eq!(
-        workspace.inspector_placement(1020.0, view),
-        Some(InspectorPlacement::Overlay)
-    );
-
-    // Closing the overlay (or pressing Escape) in BlockDiff steps back to CardDetail, not closed.
-    assert_eq!(overlay_close_action(view), CardAction::BackFromDiff);
-    assert_eq!(
-        map_workspace_key(
-            "escape",
-            false,
-            false,
-            WorkspaceKeyState {
-                view,
-                inspector_open: true,
-                ..Default::default()
-            }
-        ),
-        Some(WorkspaceKeyAction::Card(CardAction::BackFromDiff))
-    );
-    cards_nav::back_from_diff(&mut view, &mut diff);
-    assert_eq!(view, View::CardDetail);
-    assert!(detail.is_some());
-    assert!(diff.is_none());
-
-    // After stepping back from diff, narrow windows keep Overlay while wide windows show Side.
-    assert_eq!(
-        workspace.inspector_placement(1019.0, view),
-        Some(InspectorPlacement::Overlay)
-    );
-    assert_eq!(
-        workspace.inspector_placement(1020.0, view),
-        Some(InspectorPlacement::Side)
-    );
-
-    // Closing the overlay (or pressing Escape) in CardDetail closes the overlay and keeps selection.
-    assert_eq!(overlay_close_action(view), CardAction::BackFromDetail);
-    assert_eq!(
-        map_workspace_key(
-            "escape",
-            false,
-            false,
-            WorkspaceKeyState {
-                view,
-                inspector_open: true,
-                ..Default::default()
-            }
-        ),
-        Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
-    );
-    workspace.set_inspector_open(false);
-    assert_eq!(workspace.inspector_placement(1019.0, view), None);
-    assert_eq!(workspace.inspector_placement(1020.0, view), None);
-    assert!(detail.is_some());
+        // Second close_modal from CardDetail closes the overlay/side placement while keeping selection.
+        desk.close_modal(window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert_eq!(
+            desk.selected_activity(0),
+            Some(ActivityId::Card("c1".into()))
+        );
+        assert!(desk.card_detail.is_some());
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1019.0, desk.ctl.view),
+            None
+        );
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1020.0, desk.ctl.view),
+            None
+        );
+    });
 }

@@ -1301,7 +1301,8 @@ fn evidence_footer_formats_counts_in_both_languages() {
             UiLang::En,
             &CardMsg::EvidenceFooter {
                 files: 2,
-                events: 5
+                events: 5,
+                partial_files: false,
             }
         ),
         "2 files \u{00b7} 5 recorded events"
@@ -1311,7 +1312,8 @@ fn evidence_footer_formats_counts_in_both_languages() {
             UiLang::En,
             &CardMsg::EvidenceFooter {
                 files: 1,
-                events: 1
+                events: 1,
+                partial_files: false,
             }
         ),
         "1 file \u{00b7} 1 recorded event"
@@ -1321,9 +1323,43 @@ fn evidence_footer_formats_counts_in_both_languages() {
             UiLang::Id,
             &CardMsg::EvidenceFooter {
                 files: 2,
-                events: 5
+                events: 5,
+                partial_files: false,
             }
         ),
         "2 file \u{00b7} 5 kejadian terekam"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5,
+                partial_files: true,
+            }
+        ),
+        "2 files shown \u{00b7} 5 recorded events"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: true,
+            }
+        ),
+        "1 file shown \u{00b7} 1 recorded event"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5,
+                partial_files: true,
+            }
+        ),
+        "2 file ditampilkan \u{00b7} 5 kejadian terekam"
     );
 }
