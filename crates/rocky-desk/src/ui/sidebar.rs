@@ -1,4 +1,4 @@
-//! Workspace navigation, project disclosure, and connection entry point.
+//! Workspace project disclosure and status filters.
 
 use std::collections::BTreeSet;
 
@@ -10,19 +10,18 @@ use crate::atlas_model::ProjectId;
 use crate::cards_model::{ActivityGroups, StatusFilter, TooltipLine};
 use crate::clock::relative_time;
 use crate::flow_model::{SessionTab, WorkspaceProject};
-use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
+use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
-use crate::ui::notices::setup_status_chip;
 use crate::ui::theme::{StatusColors, ThemeMode, ThemePalette};
-use crate::ui::title_bar::{Tab, brand, theme_toggle};
+use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::tooltip_view;
 use crate::workspace_model::project_harness_preview;
 
 pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
 
 #[derive(Clone)]
-pub(crate) enum WorkspaceAction {
+pub enum WorkspaceAction {
     Navigate(Tab),
     Filter(StatusFilter),
     Project(Option<ProjectId>),
@@ -36,7 +35,7 @@ pub(crate) enum WorkspaceAction {
     Connections,
 }
 
-pub(crate) type OnWorkspaceAction<T> = fn(&mut T, WorkspaceAction, &mut Window, &mut Context<T>);
+pub type OnWorkspaceAction<T> = fn(&mut T, WorkspaceAction, &mut Window, &mut Context<T>);
 
 pub(crate) struct Sidebar<'a> {
     pub mode: ThemeMode,
@@ -50,9 +49,6 @@ pub(crate) struct Sidebar<'a> {
     pub expanded: &'a BTreeSet<ProjectId>,
     pub compact: bool,
     pub show_projects: bool,
-    pub connections: String,
-    pub notices: usize,
-    pub conn_error: bool,
     pub now_ms: u64,
 }
 
@@ -62,11 +58,6 @@ pub(crate) fn sidebar<T: 'static>(
     on: OnWorkspaceAction<T>,
 ) -> Div {
     let theme = data.mode.palette();
-    let settings = control(theme, "workspace-settings", data.active == Tab::Settings)
-        .child(Tab::Settings.label(data.lang))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, WorkspaceAction::Navigate(Tab::Settings), window, cx);
-        }));
 
     let projects_label = workspace_text(data.lang, "Projects", "Proyek");
     let mut projects = div().flex().flex_col().gap(px(6.0));
@@ -112,80 +103,30 @@ pub(crate) fn sidebar<T: 'static>(
     } else {
         panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
     };
-    panel
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_2()
-                .child(brand(theme))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(settings)
-                        .child(theme_toggle(
-                            data.lang,
-                            data.mode,
-                            cx.listener(move |this, _, window, cx| {
-                                on(this, WorkspaceAction::ToggleTheme, window, cx);
-                            }),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .id("workspace-sidebar-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(status_filters(
-                            theme,
-                            data.lang,
-                            data.groups,
-                            (data.active == Tab::Agents).then_some(data.filter),
-                            !data.compact,
-                            cx,
-                            on,
-                        ))
-                        .child(projects),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap_1()
-                .border_t_1()
-                .border_color(rgb(theme.border_subtle))
-                .p_2()
-                .when(!data.compact, |el| {
-                    el.child(heading(
+    panel.child(
+        div()
+            .id("workspace-sidebar-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(status_filters(
                         theme,
-                        tr(data.lang, &Msg::Setup(SetupMsg::Connections)),
+                        data.lang,
+                        data.groups,
+                        (data.active == Tab::Agents).then_some(data.filter),
+                        !data.compact,
+                        cx,
+                        on,
                     ))
-                })
-                .child(setup_status_chip(
-                    theme,
-                    data.lang,
-                    data.connections,
-                    data.notices,
-                    data.conn_error,
-                    cx.listener(move |this, _, window, cx| {
-                        on(this, WorkspaceAction::Connections, window, cx);
-                    }),
-                )),
-        )
+                    .child(projects),
+            ),
+    )
 }
 
 pub(crate) fn filter_label(lang: UiLang, filter: StatusFilter) -> &'static str {

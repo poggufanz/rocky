@@ -1,4 +1,4 @@
-//! Window caption controls and the brand controls shared with the sidebar.
+//! Top shell bar with the brand mark, theme toggle, and window caption controls.
 
 use std::sync::{Arc, OnceLock};
 
@@ -15,9 +15,11 @@ use crate::ui::theme::{ThemeMode, ThemePalette};
 use crate::ui::tooltip::tooltip_view;
 pub use crate::workspace_model::Tab;
 
-/// Bar height; also the caption button height, as in the system bar.
-pub const TITLE_BAR_H: f32 = 34.0;
+/// Bar height; also the caption button height.
+pub const TITLE_BAR_H: f32 = 44.0;
 
+const BRAND_SLOT_W: f32 = 40.0;
+const BRAND_MARK_SIZE: f32 = 26.0;
 const CAPTION_W: f32 = 46.0;
 /// Windows' own close-hover red; white glyph on it is 5.7:1.
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
@@ -49,7 +51,13 @@ fn mark() -> Arc<Image> {
     .clone()
 }
 
-pub fn title_bar(theme: &ThemePalette, show_brand: bool, window: &Window) -> Div {
+pub fn title_bar(
+    theme: &ThemePalette,
+    lang: UiLang,
+    theme_mode: ThemeMode,
+    window: &Window,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
     let caption = custom_caption();
     let mut bar = div()
         .flex()
@@ -57,33 +65,38 @@ pub fn title_bar(theme: &ThemePalette, show_brand: bool, window: &Window) -> Div
         .items_center()
         .w_full()
         .h(px(TITLE_BAR_H))
-        .bg(rgb(theme.bg_sidebar))
-        .border_b_1()
-        .border_color(rgb(theme.border_subtle));
-
-    if show_brand {
-        bar = bar.child(drag(
-            brand(theme).id("title-brand").h_full().px_3(),
+        .bg(rgb(theme.bg_shell))
+        .child(drag(
+            brand(theme).id("title-brand").h_full().pl(px(7.0)).pr_3(),
             caption,
-        ));
-    }
-    bar = bar.child(drag(div().id("title-drag").flex_1().h_full(), caption));
+        ))
+        .child(drag(div().id("title-drag").flex_1().h_full(), caption))
+        .child(theme_toggle(lang, theme_mode, on_toggle));
     if caption {
         bar = bar.child(caption_buttons(theme, window));
     }
     bar
 }
 
-pub(crate) fn brand(theme: &ThemePalette) -> Div {
+fn brand(theme: &ThemePalette) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(7.0))
-        .child(img(mark()).size(px(16.0)).flex_none())
+        .gap(px(4.0))
         .child(
             div()
-                .text_size(px(13.0))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(BRAND_SLOT_W))
+                .h_full()
+                .child(img(mark()).size(px(BRAND_MARK_SIZE)).flex_none()),
+        )
+        .child(
+            div()
+                .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
                 .child("rocky"),
@@ -104,7 +117,7 @@ fn theme_toggle_id(mode: ThemeMode) -> SharedString {
     })
 }
 
-pub(crate) fn theme_toggle(
+fn theme_toggle(
     lang: UiLang,
     mode: ThemeMode,
     on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -143,9 +156,8 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeTo
         )
         .tab_index(0)
         .track_focus(focus.read(cx))
-        .w(px(28.0))
-        .min_h(px(24.0))
-        .mx_1()
+        .size(px(28.0))
+        .mr(px(8.0))
         .px_0()
         .flex()
         .items_center()

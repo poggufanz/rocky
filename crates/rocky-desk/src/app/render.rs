@@ -29,6 +29,7 @@ use crate::ui::inspector::{
 };
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::notices::setup_diagnostics;
+use crate::ui::rail::{RAIL_W, connections_badge, rail};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar};
@@ -38,6 +39,8 @@ use crate::ui::tooltip::back_button;
 
 const COMPACT_BELOW: f32 = 640.0;
 const PAGE_PADDING: f32 = 12.0;
+const SHELL_INSET: f32 = 10.0;
+const SHELL_RADIUS: f32 = 10.0;
 const MAX_CENTER_WIDTH: f32 = 1200.0;
 
 pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
@@ -123,12 +126,24 @@ impl Render for DeskView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme.bg_canvas))
+            .bg(rgb(if workspace {
+                theme.bg_shell
+            } else {
+                theme.bg_canvas
+            }))
             .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 this.on_root_key(ev, activity.as_ref(), window, cx);
             }))
-            .child(title_bar(theme, !workspace, window))
+            .child(title_bar(
+                theme,
+                lang,
+                self.theme_mode,
+                window,
+                cx.listener(|this, _, window, cx| {
+                    this.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
+                }),
+            ))
             // A focusable ancestor would claim mouse-down from the Windows caption area.
             .child(page);
 
@@ -267,7 +282,9 @@ impl DeskView {
         let settings = tab == Tab::Settings;
         let compact = width < COMPACT_BELOW;
         let side_inspector = placement == Some(InspectorPlacement::Side);
-        let content_width = workspace_content_width(width, compact, side_inspector);
+        let inner_width = (width - RAIL_W - SHELL_INSET - 2.0).max(0.0);
+        let content_width =
+            workspace_content_width(inner_width, compact || settings, side_inspector);
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -387,13 +404,14 @@ impl DeskView {
         if tab == Tab::Agents {
             scroller = scroller.track_scroll(&self.activity_scroll);
         }
-        let center = div()
+        let canvas = div()
             .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .bg(rgb(theme.bg_canvas))
             .child(dither_backdrop(
                 DitherMode::Workspace,
                 self.theme_mode,
@@ -411,36 +429,46 @@ impl DeskView {
                     .child(self.workspace_header(title, tab, cx).max_w(max_width)),
             )
             .child(scroller);
-        let side = sidebar(
-            Sidebar {
-                mode: self.theme_mode,
-                lang,
-                active: tab,
-                filter: self.activity_filter,
-                groups: &groups,
-                projects: &projects,
-                project: scope.as_ref(),
-                session: self.workspace_state.session.as_deref(),
-                expanded: &self.expanded_projects,
-                compact,
-                show_projects: self.compact_projects_open,
-                connections,
-                notices: warnings.len(),
-                conn_error: conn.is_inactive(),
-                now_ms: now,
-            },
-            cx,
-            Self::on_workspace_action,
-        );
-        let mut shell = div().flex().flex_1().min_h_0().min_w_0().w_full();
+        let mut inner_shell = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .rounded(px(SHELL_RADIUS))
+            .border_1()
+            .border_color(rgb(theme.border_subtle))
+            .overflow_hidden()
+            .bg(rgb(theme.bg_canvas));
         if compact {
-            shell = shell.flex_col();
+            inner_shell = inner_shell.flex_col();
         }
-        shell = shell.child(side).child(center);
+        if !settings {
+            let side = sidebar(
+                Sidebar {
+                    mode: self.theme_mode,
+                    lang,
+                    active: tab,
+                    filter: self.activity_filter,
+                    groups: &groups,
+                    projects: &projects,
+                    project: scope.as_ref(),
+                    session: self.workspace_state.session.as_deref(),
+                    expanded: &self.expanded_projects,
+                    compact,
+                    show_projects: self.compact_projects_open,
+                    now_ms: now,
+                },
+                cx,
+                Self::on_workspace_action,
+            );
+            inner_shell = inner_shell.child(side);
+        }
+        inner_shell = inner_shell.child(canvas);
         if side_inspector {
             let body = (self.ctl.view == View::CardDetail)
                 .then(|| self.selected_inspector(theme, &groups, selected.as_ref(), now, cx));
-            shell = shell.child(inspector_column(
+            inner_shell = inner_shell.child(inspector_column(
                 theme,
                 lang,
                 body,
@@ -448,6 +476,33 @@ impl DeskView {
                 Self::on_card_action,
             ));
         }
+        let nav_rail = rail(
+            theme,
+            lang,
+            tab,
+            connections_badge(warnings.len(), conn.is_inactive()),
+            connections,
+            cx,
+            Self::on_workspace_action,
+        );
+        let shell = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .bg(rgb(theme.bg_shell))
+            .child(nav_rail)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .pr(px(SHELL_INSET))
+                    .pb(px(SHELL_INSET))
+                    .child(inner_shell),
+            );
         (shell.into_any_element(), activity)
     }
 
