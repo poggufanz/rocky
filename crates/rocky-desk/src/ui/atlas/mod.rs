@@ -451,7 +451,9 @@ pub(crate) fn timeline_legend_control<T: 'static>(
                 && anchor_bounds.get() != Some(bounds)
             {
                 anchor_bounds.set(Some(bounds));
-                window.refresh();
+                // `refresh()` is ignored while drawing; schedule the redraw for the next frame.
+                // The equality guard stops further requests once the bounds settle.
+                window.on_next_frame(|window, _| window.refresh());
             }
         })
         .child(tip);
