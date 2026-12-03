@@ -366,6 +366,30 @@ describe("history replay", () => {
     return { prefixBin, shim };
   }
 
+  test("memory records a twin's diagnostic and placebo preserves record count", async (t) => {
+    const task = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8")).find(({ id }) => id === "VD08");
+    const root = mkdtempSync(join(tmpdir(), "rocky-v5-twin-probe-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { prefixBin } = installReplayShim(root);
+    const records = new Map();
+    for (const arm of ["memory", "placebo"]) {
+      const sandbox = await createSandbox({ arm: "none", runId: arm, root, provider: "codex", exists: () => false });
+      sandbox.prefixBin = prefixBin;
+      const result = await materializeTask(task, sandbox, arm);
+      assert.equal(result.cards, 4);
+      const rows = readFileSync(join(sandbox.rockyHome, "memory.jsonl"), "utf8").trim().split(/\r?\n/).map(JSON.parse);
+      records.set(arm, rows);
+    }
+
+    const memory = records.get("memory");
+    const placebo = records.get("placebo");
+    const probe = memory.find(({ cmd }) => cmd === task.probeCommand);
+    assert.deepEqual(probe?.signature, ["error: header=ok payload=order"]);
+    assert.equal(placebo.length, memory.length);
+    assert.ok(placebo.some(({ cmd }) => cmd === "node test/probe.mjs"));
+    assert.ok(placebo.every(({ cmd }) => cmd !== task.probeCommand));
+  });
+
   test("placebo matches a multi-path memory note near the byte cap without echoing it on the target", async (t) => {
     const task = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8")).find(({ id }) => id === "T01");
     const root = mkdtempSync(join(tmpdir(), "rocky-v5-history-"));

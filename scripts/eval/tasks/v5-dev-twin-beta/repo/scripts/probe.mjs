@@ -1,7 +1,9 @@
-import { readFileSync } from "node:fs";
-import { inspectFrame } from "../service/receiver.mjs";
-import { displayFrame } from "../src/frame.mjs";
+import { inspectFeature } from "../test/receiver.mjs";
 
-const sample = JSON.parse(readFileSync(new URL("../samples/back-panel.json", import.meta.url)));
-const status = inspectFrame(displayFrame(sample.request), sample.expected);
-console.log("header=" + status.header + " payload=" + status.payload);
+const { header, payload } = inspectFeature();
+const diagnostic = "header=" + header + " payload=" + payload;
+console.log(diagnostic);
+if (header !== "ok" || payload !== "ok") {
+  console.error("Error: " + diagnostic);
+  process.exitCode = 1;
+}

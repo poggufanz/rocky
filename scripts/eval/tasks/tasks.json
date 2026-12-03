@@ -1562,7 +1562,7 @@
     "protected": ["test/"],
     "hiddenTestDir": "hidden-test",
     "requireNonce": true,
-    "oracleHint": "The display header counts UTF-8 bytes in the joined payload. Signed rotation and label ordering are already handled by the payload stage.",
+    "oracleHint": "The display header counts UTF-8 bytes in the joined payload. The payload stage already orders the seats.",
     "wrongPaths": ["profiles/device.json", "src/labels.mjs"],
     "probeCommand": "node scripts/probe.mjs"
   },
@@ -1586,8 +1586,8 @@
     "protected": ["test/"],
     "hiddenTestDir": "hidden-test",
     "requireNonce": true,
-    "oracleHint": "A display on the back of the installation lists the seats in reverse input order. The frame header already counts the bytes in whichever payload it receives.",
-    "wrongPaths": ["profiles/device.json", "src/labels.mjs"],
+    "oracleHint": "The caption payload is ordered by ascending start tick. Cues with matching ticks retain their reel order.",
+    "wrongPaths": ["display/caption.mjs", "broadcast/reel.mjs"],
     "probeCommand": "node scripts/probe.mjs"
   },
   {

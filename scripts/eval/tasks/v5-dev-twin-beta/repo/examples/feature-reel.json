@@ -1,0 +1,8 @@
+{
+  "reel": "Aurora Loop",
+  "cues": [
+    { "tick": 8, "text": "Horizon" },
+    { "tick": 1, "text": "Shadows" },
+    { "tick": 8, "text": "Rain" }
+  ]
+}

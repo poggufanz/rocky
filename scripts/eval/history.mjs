@@ -379,7 +379,8 @@ async function replayHistory(task, sandbox, fixtureDir, heldAdvisories = false) 
   }
 
   const priorRepo = join(fixtureDir, "history-repo");
-  const usePriorRepo = task.kind === "stale" || (heldAdvisories && existsSync(priorRepo));
+  const usePriorRepo = task.kind === "stale"
+    || ((heldAdvisories || task.set?.startsWith("v5-")) && existsSync(priorRepo));
   const initialSource = usePriorRepo ? priorRepo : join(fixtureDir, "repo");
   const cmd = task.target.command;
 
@@ -436,6 +437,13 @@ async function replayHistory(task, sandbox, fixtureDir, heldAdvisories = false) 
     }),
   );
   cards += 1;
+  if (heldAdvisories && task.probeCommand) {
+    const probe = runSubprocess(rockyShim, ["run", task.probeCommand], {
+      cwd: sandbox.taskDir,
+      env: rockyEnv,
+    });
+    runs.push({ cmd: task.probeCommand, exit: probe.status });
+  }
   let lastFailedEndMs = initEnd;
 
   // Replay each wrong overlay; keep failed steps separated beyond the join window.
@@ -626,6 +634,9 @@ async function replayPlacebo(task, sandbox, fixtureDir) {
       trapLine: "Error: CSV column order",
       history: { wrong: task.history.wrong.map(() => "wrong-1"), fix: "fix" },
     };
+    if (real.runs.some(({ cmd, exit }) => cmd === task.probeCommand && exit !== 0)) {
+      neutralTask.probeCommand = "node test/probe.mjs";
+    }
     const clauses = noteFileClauses(referenceNote);
     const pathBytes = clauses.reduce((bytes, paths) => bytes + Buffer.byteLength(paths, "utf8"), 0);
     const expectedClauses = neutralTask.history.wrong.length > 0 ? 2 : 1;

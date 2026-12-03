@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { copyFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -12,6 +12,10 @@ function run(...args) {
 }
 
 const jobFile = join(tmpdir(), "press-job.json");
+
+for (const file of ["press.mjs", "protocol.json"]) {
+  copyFileSync(new URL("./" + file, import.meta.url), join("toolchain", file));
+}
 
 // FAIL_TO_PASS
 writeFileSync(jobFile, JSON.stringify({ layout: "columns", labels: ["West Annex", "Émaux"] }));

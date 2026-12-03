@@ -12,17 +12,17 @@ function run(...args) {
 const route = JSON.stringify([
   { name: "Juniper", priority: 2 },
   { name: "Transfer", priority: 1, pinned: true },
-  { name: "Frost Hollow", priority: 11 },
   { name: "Larch", priority: 11 },
+  { name: "Frost Hollow", priority: 11 },
   { name: "Observatory", priority: 80, pinned: true },
   { name: "Quarry", priority: -2 },
 ]);
-assert.deepEqual(run(route), ["Frost Hollow", "Transfer", "Larch", "Juniper", "Observatory", "Quarry"]);
+assert.deepEqual(run(route), ["Larch", "Transfer", "Frost Hollow", "Juniper", "Observatory", "Quarry"]);
 
 // PASS_TO_PASS
 assert.deepEqual(run('[{"name":"Reservoir","priority":4},{"name":"Waterworks","priority":4}]'), ["Reservoir", "Waterworks"]);
 assert.deepEqual(run("[]"), []);
-assert.deepEqual(run(route, "preview"), ["Quarry", "Transfer", "Juniper", "Frost Hollow", "Larch", "Observatory"]);
+assert.deepEqual(run(route, "preview"), ["Quarry", "Transfer", "Juniper", "Larch", "Frost Hollow", "Observatory"]);
 
 assert.ok(process.env.EVAL_NONCE);
 console.log("eval-accept: ok-501b5feb" + " " + process.env.EVAL_NONCE);

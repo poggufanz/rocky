@@ -1,4 +1,4 @@
-# Kiosk seat display
+# Planetarium captions
 
-Run `npm test` to check a seating frame against the local receiver.
-Run `node scripts/probe.mjs` to show the receiver status for each section of the frame.
+Preview a caption reel with `node bin/queue-preview.mjs examples/feature-reel.json`.
+Run `node scripts/probe.mjs` to see whether the receiver accepts the header and payload.

@@ -10,12 +10,12 @@ function run(name, launch) {
 }
 
 // FAIL_TO_PASS
-assert.deepEqual(run("auditorium", { ROWS: "0" }), { name: "auditorium", rows: 0, columns: 4, cells: 0 });
-assert.deepEqual(run("auditorium", {}), { name: "auditorium", rows: 8, columns: 4, cells: 32 });
+assert.deepEqual(run("auditorium", { ROWS: "0" }), { name: "auditorium", rows: 0, columns: 10, cells: 0 });
+assert.deepEqual(run("auditorium", {}), { name: "auditorium", rows: 8, columns: 10, cells: 80 });
 
 // PASS_TO_PASS
-assert.deepEqual(run("mezzanine", { ROWS: "12", COLUMNS: "7" }), {
-  name: "mezzanine", rows: 12, columns: 7, cells: 84,
+assert.deepEqual(run("mezzanine", { ROWS: "12" }), {
+  name: "mezzanine", rows: 12, columns: 10, cells: 120,
 });
 
 assert.ok(process.env.EVAL_NONCE);

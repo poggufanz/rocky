@@ -1,4 +1,0 @@
-{
-  "request": { "rotation": "back", "labels": ["Lé", "B"] },
-  "expected": { "bytes": 5, "payload": ["B", "Lé"] }
-}

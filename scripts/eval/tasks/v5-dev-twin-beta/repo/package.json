@@ -1,5 +1,5 @@
 {
-  "name": "kiosk-seat-display",
+  "name": "planetarium-caption-display",
   "private": true,
   "type": "module",
   "scripts": {
