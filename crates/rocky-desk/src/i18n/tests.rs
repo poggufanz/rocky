@@ -1238,3 +1238,57 @@ fn translated_from_names_the_source_language() {
         "Menerjemahkan\u{2026}"
     );
 }
+
+#[test]
+fn pulse_summary_formats_counts_in_both_languages() {
+    assert_eq!(
+        tr(
+            UiLang::En,
+            &Msg::PulseSummary {
+                total: 0,
+                failed: 0
+            }
+        ),
+        "0 updates \u{00b7} 0 failed"
+    );
+    assert_eq!(
+        tr(
+            UiLang::En,
+            &Msg::PulseSummary {
+                total: 1,
+                failed: 0
+            }
+        ),
+        "1 update \u{00b7} 0 failed"
+    );
+    assert_eq!(
+        tr(
+            UiLang::En,
+            &Msg::PulseSummary {
+                total: 5,
+                failed: 2
+            }
+        ),
+        "5 updates \u{00b7} 2 failed"
+    );
+    assert_eq!(
+        tr(
+            UiLang::Id,
+            &Msg::PulseSummary {
+                total: 1,
+                failed: 0
+            }
+        ),
+        "1 pembaruan \u{00b7} 0 gagal"
+    );
+    assert_eq!(
+        tr(
+            UiLang::Id,
+            &Msg::PulseSummary {
+                total: 5,
+                failed: 2
+            }
+        ),
+        "5 pembaruan \u{00b7} 2 gagal"
+    );
+}

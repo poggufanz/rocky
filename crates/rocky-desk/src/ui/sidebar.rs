@@ -871,7 +871,8 @@ pub(crate) fn count_badge(theme: &ThemePalette, color: u32, count: usize) -> Div
         .px(px(6.0))
         .rounded_full()
         .bg(rgb(theme.bg_surface_hover))
-        .text_size(px(11.0))
+        .font_family(mono_font())
+        .text_size(px(11.5))
         .text_color(rgb(color))
         .child(count.to_string())
 }
@@ -888,6 +889,7 @@ pub(crate) fn control(
         .items_center()
         .gap(px(6.0))
         .min_w_0()
+        .min_h(px(24.0))
         .px_2()
         .py_1()
         .rounded(px(6.0))

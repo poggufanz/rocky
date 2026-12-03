@@ -11,8 +11,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, div,
-    point, px, rgb,
+    AnyElement, Bounds, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, Svg,
+    div, point, px, rgb, svg,
 };
 use rocky_proto::syntax::{
     ItemKind, NoteMode, RelatedItem, RelationOutcome, SyntaxNote, SyntaxRelation,
@@ -24,6 +24,7 @@ use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::{FrameSlot, note_pack};
 use crate::ui::cards_view::OnCardAction;
+use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{mono_font, tooltip_view};
 
@@ -302,6 +303,14 @@ fn relation_row(
     )
 }
 
+fn pack_book_icon(theme: &ThemePalette) -> Svg {
+    svg()
+        .path("icons/book.svg")
+        .size(px(14.0))
+        .flex_shrink_0()
+        .text_color(rgb(theme.brand))
+}
+
 /// One note on its live row: the pack label, the file and line, the code line, the concepts,
 /// and Close. A recall note asks its question before the explanation and replaces the
 /// **Show answer** control with the concept and relation rows once the reader reveals it.
@@ -396,15 +405,15 @@ pub(crate) fn live_syntax_note<T: 'static>(
                 .flex()
                 .items_center()
                 .gap_2()
+                .child(pack_book_icon(theme))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme.text_secondary))
-                        .child(card_text(lang, &label)),
+                    div().flex_1().min_w_0().child(kit::one_line(
+                        card_text(lang, &label),
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary)),
+                    )),
                 )
                 .child(close_button(theme, lang, note_id.clone(), cx, on_action)),
         )
@@ -1062,5 +1071,25 @@ mod tests {
         assert!(!panel_on_screen(panel, bounds(0.0, 174.0, 320.0, 400.0)));
         // The closest clip wins: the scroller can be narrower than the viewport.
         assert!(!panel_on_screen(panel, bounds(0.0, 0.0, 20.0, 600.0)));
+    }
+
+    #[test]
+    fn pack_book_icon_uses_14px_brand_tint() {
+        use gpui::{Hsla, Styled, rgb};
+
+        use super::pack_book_icon;
+        use crate::ui::theme::ThemeMode;
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut icon = pack_book_icon(theme);
+            let style = icon.style();
+            assert_eq!(style.size.width, Some(px(14.0).into()));
+            assert_eq!(style.size.height, Some(px(14.0).into()));
+            assert_eq!(
+                style.text.as_ref().and_then(|t| t.color),
+                Some(Hsla::from(rgb(theme.brand)))
+            );
+        }
     }
 }

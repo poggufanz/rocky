@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 use gpui::prelude::*;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Stateful, Window, div, point, px, rgb,
+    SharedString, Stateful, Window, div, point, px, rgb, rgba, svg,
 };
 
 use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
@@ -19,9 +19,7 @@ use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
-use crate::ui::sidebar::{
-    OnWorkspaceAction, count_badge, filter_label, group_colors, status_filters,
-};
+use crate::ui::sidebar::{count_badge, filter_label, group_colors};
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
 use crate::ui::theme::ThemePalette;
@@ -35,8 +33,7 @@ pub(crate) struct Activity<'a> {
     pub groups: &'a ActivityGroups,
     pub selected: Option<&'a ActivityId>,
     pub filter: StatusFilter,
-    pub search: &'a SearchInput,
-    pub search_focus: &'a FocusHandle,
+    pub search_empty: bool,
     /// Live syntax notes: at most one is drawn, inside its live row.
     pub syntax_note: &'a SyntaxNoteModel,
     /// The installed dictionary the panel explains concepts from.
@@ -93,28 +90,9 @@ pub(crate) fn cards_section<T: 'static>(
     window: &mut Window,
     cx: &mut Context<T>,
     on_card: OnCardAction<T>,
-    on_search: OnSearchKey<T>,
-    on_workspace: OnWorkspaceAction<T>,
 ) -> (Div, ActivityNavigation) {
     let lang = data.lang;
-    let mut section = div().flex().flex_col().gap(px(16.0)).child(
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(div().id("activity-filters").child(status_filters(
-                theme,
-                lang,
-                data.groups,
-                Some(data.filter),
-                false,
-                cx,
-                on_workspace,
-            )))
-            .child(search_box(theme, &data, cx, on_card, on_search)),
-    );
+    let mut section = div().flex().flex_col().gap(px(16.0));
 
     let mut navigation = ActivityNavigation::default();
     for (group, rows) in data.groups.visible(data.filter) {
@@ -138,7 +116,7 @@ pub(crate) fn cards_section<T: 'static>(
             .id(SharedString::from(format!("activity-group:{group:?}")))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(
                 div()
                     .flex()
@@ -147,8 +125,9 @@ pub(crate) fn cards_section<T: 'static>(
                     .child(dot_el(colors.dot))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary))
                             .child(filter_label(lang, group)),
                     )
                     .child(count_badge(theme, colors.fg, rows.len())),
@@ -175,7 +154,7 @@ pub(crate) fn cards_section<T: 'static>(
         let copy = empty_activity_copy(
             lang,
             data.loading,
-            data.search.text.is_empty(),
+            data.search_empty,
             data.filter,
             &data.empty,
         );
@@ -210,32 +189,35 @@ pub(crate) fn cards_section<T: 'static>(
     (section, navigation)
 }
 
-fn search_box<T: 'static>(
+pub(crate) fn search_box<T: 'static>(
     theme: &ThemePalette,
-    data: &Activity<'_>,
+    lang: UiLang,
+    search: &SearchInput,
+    search_focus: &FocusHandle,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
     on_search_key: OnSearchKey<T>,
 ) -> Stateful<Div> {
-    let (display, color) = if data.search.text.is_empty() {
+    let (display, color) = if search.text.is_empty() {
         (
-            card_text(data.lang, &CardMsg::SearchPlaceholder),
+            card_text(lang, &CardMsg::SearchPlaceholder),
             theme.text_secondary,
         )
     } else {
-        (data.search.text.clone(), theme.text_primary)
+        (search.text.clone(), theme.text_primary)
     };
     div()
         .id("cards-search")
-        .track_focus(data.search_focus)
+        .track_focus(search_focus)
         .tab_index(0)
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(6.0))
         .w(px(190.0))
         .max_w_full()
-        .py(px(5.0))
-        .px(px(10.0))
+        .min_h(px(26.0))
+        .py(px(3.0))
+        .px(px(8.0))
         .rounded(px(6.0))
         .bg(rgb(theme.bg_surface))
         .border_1()
@@ -244,26 +226,30 @@ fn search_box<T: 'static>(
             s.border_color(rgb(theme.accent))
                 .shadow(vec![theme.focus_ring()])
         })
-        .text_size(px(12.5))
         .cursor_text()
         .on_click(cx.listener(move |this, _, window, cx| {
             on_action(this, CardAction::FocusSearch, window, cx)
         }))
         .on_key_down(cx.listener(move |this, ev, _, cx| on_search_key(this, ev, cx)))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(rgb(color))
-                .child(display),
+            svg()
+                .path("icons/search.svg")
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(rgb(theme.text_secondary)),
         )
+        .child(div().flex_1().min_w_0().child(kit::one_line(
+            display,
+            div().text_size(px(12.0)).text_color(rgb(color)),
+        )))
         .child(
             div()
                 .flex_none()
                 .px_1()
                 .rounded_sm()
                 .bg(rgb(theme.bg_surface_hover))
+                .font_family(mono_font())
+                .text_size(px(11.5))
                 .text_color(rgb(theme.text_secondary))
                 .child("/"),
         )
@@ -294,6 +280,28 @@ pub(crate) fn activity_status(
         })
 }
 
+fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(format!("activity:{row_id}")))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p_3()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .when(selected, |el| {
+            el.bg(rgba(theme.bg_frost))
+                .shadow(vec![theme.float_shadow()])
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
+}
+
 fn activity_card<T: 'static>(
     theme: &'static ThemePalette,
     data: &Activity<'_>,
@@ -307,31 +315,8 @@ fn activity_card<T: 'static>(
     let lang = data.lang;
     let summary = &row.summary;
     let action = CardAction::open_activity(&row.id);
-    let mut card = div()
-        .id(SharedString::from(format!("activity:{row_id}")))
+    let mut card = activity_row_shell(theme, row_id, selected)
         .track_focus(focus)
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p_3()
-        .rounded(px(10.0))
-        .bg(rgb(if selected {
-            theme.bg_selected
-        } else {
-            theme.bg_surface
-        }))
-        .border_1()
-        .border_color(rgb(if selected {
-            theme.border_control
-        } else {
-            theme.border_subtle
-        }))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
         .on_click(
             cx.listener(move |this, _, window, cx| on_action(this, action.clone(), window, cx)),
         )
@@ -351,15 +336,16 @@ fn activity_card<T: 'static>(
                 .child(
                     div()
                         .flex_none()
-                        .text_xs()
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
                         .text_color(rgb(theme.text_secondary))
                         .child(relative_time(lang, data.now_ms, summary.updated_ms)),
                 ),
         )
         .child(
             div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(13.5))
                 .text_color(rgb(if row.grace.is_some() {
                     theme.text_secondary
                 } else {
@@ -504,7 +490,52 @@ fn empty_activity_copy(
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Fill, Hsla, Styled, rgba};
+    use rocky_proto::pipe::Status;
+
     use super::*;
+    use crate::ui::theme::ThemeMode;
+
+    #[test]
+    fn activity_row_drops_border_and_selected_uses_frost_with_shadow() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut idle = activity_row_shell(theme, "idle", false);
+            let idle_style = idle.style();
+            assert_eq!(idle_style.border_color, Some(gpui::transparent_black()));
+            assert_eq!(idle_style.background, None);
+            assert!(idle_style.box_shadow.is_none());
+
+            let mut selected = activity_row_shell(theme, "selected", true);
+            let selected_style = selected.style();
+            assert_eq!(selected_style.border_color, Some(gpui::transparent_black()));
+            assert_eq!(
+                selected_style.background,
+                Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
+            );
+            assert_eq!(
+                selected_style.box_shadow.as_deref(),
+                Some(&[theme.float_shadow()][..])
+            );
+        }
+    }
+
+    #[test]
+    fn needs_you_row_keeps_attention_pill() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut pill = activity_status(theme, UiLang::En, Status::NeedsYou, None);
+            let style = pill.style();
+            assert_eq!(
+                style.background,
+                Some(Fill::from(Hsla::from(rgb(theme.status_attention.bg))))
+            );
+            assert_eq!(
+                style.text.as_ref().and_then(|t| t.color),
+                Some(Hsla::from(rgb(theme.status_attention.fg)))
+            );
+        }
+    }
 
     #[test]
     fn failed_filter_uses_dedicated_empty_copy() {
