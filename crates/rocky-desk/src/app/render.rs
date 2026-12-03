@@ -3,8 +3,8 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, px, quad,
-    rgb, size,
+    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, fill, point, px,
+    quad, rgb, size,
 };
 
 use super::{DeskView, now_ms};
@@ -61,6 +61,10 @@ struct ShellFrameGeometry {
     cutout_radius: f32,
     cutout_border: f32,
     corner_masks: [Bounds<Pixels>; 4],
+    /// 2r x 2r ring quads, one per corner, painted under `corner_masks`.
+    border_corners: [Bounds<Pixels>; 4],
+    /// 1 px straight edges between the corner squares: top, right, bottom, left.
+    border_edges: [Bounds<Pixels>; 4],
 }
 
 fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFrameGeometry> {
@@ -117,12 +121,34 @@ fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFram
             corner_size,
         ),
     ];
+    let ring = |cx: Pixels, cy: Pixels| {
+        Bounds::new(
+            point(cx - px(r), cy - px(r)),
+            size(px(2.0 * r), px(2.0 * r)),
+        )
+    };
+    let border_corners = [ring(x0, y0), ring(x1, y0), ring(x0, y1), ring(x1, y1)];
+    let b = px(SHELL_BORDER);
+    let border_edges = [
+        Bounds::from_corners(point(x0, bounds.origin.y), point(x1, bounds.origin.y + b)),
+        Bounds::from_corners(
+            point(bounds.bottom_right().x - b, y0),
+            point(bounds.bottom_right().x, y1),
+        ),
+        Bounds::from_corners(
+            point(x0, bounds.bottom_right().y - b),
+            point(x1, bounds.bottom_right().y),
+        ),
+        Bounds::from_corners(point(bounds.origin.x, y0), point(bounds.origin.x + b, y1)),
+    ];
     Some(ShellFrameGeometry {
         radius: r,
         cutout_bounds,
         cutout_radius,
         cutout_border,
         corner_masks,
+        border_corners,
+        border_edges,
     })
 }
 
@@ -156,16 +182,25 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
             let border_hsla = Hsla::from(rgb(border_color));
             let mut border_clear = border_hsla;
             border_clear.a = 0.0;
-            let border = quad(
-                bounds,
-                Corners::all(px(geom.radius)),
-                border_clear,
-                Edges::all(px(SHELL_BORDER)),
-                border_hsla,
-                BorderStyle::Solid,
-            );
-            // One unmasked quad: the border only paints its own 1 px ring.
-            window.paint_quad(border);
+            // Border corners: an r-radius ring per corner, masked to that corner.
+            for (ring_bounds, mask) in geom.border_corners.into_iter().zip(geom.corner_masks) {
+                let ring = quad(
+                    ring_bounds,
+                    Corners::all(px(geom.radius)),
+                    border_clear,
+                    Edges::all(px(SHELL_BORDER)),
+                    border_hsla,
+                    BorderStyle::Solid,
+                );
+                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                    window.paint_quad(ring);
+                });
+            }
+            // Straight edges between the corners: plain 1 px fills, so no draw
+            // covers the shell interior.
+            for edge in geom.border_edges {
+                window.paint_quad(fill(edge, border_hsla));
+            }
         },
     )
     .absolute()
@@ -1018,6 +1053,23 @@ mod tests {
         {
             assert_eq!(a.size, b.size);
             assert!(f32::from(a.size.width) <= 4.0 * SHELL_RADIUS);
+        }
+        // Border draws stay local too: corner rings keep their size, and each
+        // straight edge is 1 px thick, so no border draw covers the interior.
+        for (a, b) in geom
+            .border_corners
+            .iter()
+            .zip(huge_geom.border_corners.iter())
+        {
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.size, size(px(2.0 * SHELL_RADIUS), px(2.0 * SHELL_RADIUS)));
+        }
+        for edge in huge_geom.border_edges {
+            let thin = f32::from(edge.size.width).min(f32::from(edge.size.height));
+            assert_eq!(thin, SHELL_BORDER);
+            for mask in huge_geom.corner_masks {
+                assert!(!edge.intersects(&mask), "edge overlaps a corner mask");
+            }
         }
         // Cutout inner arc sits at `r - 0.5`: transparent inside `r - 1.0`, opaque outside `r`.
         assert_eq!(geom.cutout_radius - geom.cutout_border, SHELL_RADIUS - 0.5);
