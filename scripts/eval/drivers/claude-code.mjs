@@ -135,6 +135,7 @@ export const claudeCodeDriver = Object.freeze({
     const fileEdits = [];
     const mcpCalls = [];
     const toolOutputs = [];
+    const orderedToolEvents = [];
     let assistantTurn = 0;
     let resultEvent = null;
 
@@ -156,18 +157,29 @@ export const claudeCodeDriver = Object.freeze({
           if (!Array.isArray(content)) return;
           for (const block of content) {
             if (!block || typeof block !== "object" || block.type !== "tool_use") continue;
+            const index = orderedToolEvents.length + 1;
+            const name = typeof block.name === "string" ? block.name : "tool_use";
+            /** @type {import("./index.mjs").OrderedToolEvent} */
+            const toolEvent = { index, turn: assistantTurn, kind: "other", name };
             if (SHELL_TOOLS.has(block.name)) {
               const command = typeof block.input?.command === "string" ? block.input.command : "";
               const shell = { name: block.name, command };
               shellUses.push(shell);
               if (typeof block.id === "string" && block.id.length > 0) {
-                uses.push({ id: block.id, turn: assistantTurn, ...shell });
+                uses.push({ id: block.id, turn: assistantTurn, ...shell, toolIndex: index });
               }
+              toolEvent.kind = "shell";
+              toolEvent.command = command;
             } else if (EDIT_TOOLS.has(block.name)) {
-              for (const path of extractEditFilePaths(block)) fileEdits.push(path);
+              const paths = extractEditFilePaths(block);
+              for (const path of paths) fileEdits.push(path);
+              toolEvent.kind = "edit";
+              toolEvent.paths = paths;
             } else if (typeof block.name === "string" && block.name.startsWith("mcp__")) {
               mcpCalls.push({ name: block.name });
+              toolEvent.kind = "mcp";
             }
+            orderedToolEvents.push(toolEvent);
           }
         } else if (event.type === "user") {
           const content = event.message?.content;
@@ -178,7 +190,10 @@ export const claudeCodeDriver = Object.freeze({
             toolOutputs.push(output);
             if (typeof block.tool_use_id !== "string" || block.tool_use_id.length === 0) continue;
             if (!resultsById.has(block.tool_use_id)) {
-              resultsById.set(block.tool_use_id, { output, isError: Boolean(block.is_error) });
+              // Tools issued in the same assistant message precede every result in the batch.
+              resultsById.set(block.tool_use_id, {
+                output, isError: Boolean(block.is_error), resultToolIndex: orderedToolEvents.length,
+              });
             }
           }
         }
@@ -192,7 +207,21 @@ export const claudeCodeDriver = Object.freeze({
         }
         const numTurns = typeof resultEvent?.num_turns === "number" ? resultEvent.num_turns : 0;
         const wallMs = typeof resultEvent?.duration_ms === "number" ? resultEvent.duration_ms : 0;
-        return { toolCalls, fileEdits, mcpCalls, numTurns, wallMs, resultEvent, shellUses, toolOutputs };
+        const rawUsage = resultEvent?.usage && typeof resultEvent.usage === "object" ? resultEvent.usage : null;
+        const numOrNull = (value) => Number.isFinite(value) ? value : null;
+        const usage = {
+          inputTokens: numOrNull(rawUsage?.input_tokens),
+          cacheReadTokens: numOrNull(rawUsage?.cache_read_input_tokens),
+          cacheWriteTokens: numOrNull(rawUsage?.cache_creation_input_tokens),
+          outputTokens: numOrNull(rawUsage?.output_tokens),
+          reasoningOutputTokens: null,
+          totalCostUsd: numOrNull(resultEvent?.total_cost_usd),
+          costSource: "provider_reported",
+        };
+        return {
+          toolCalls, fileEdits, mcpCalls, numTurns, wallMs, resultEvent, shellUses, toolOutputs,
+          usage, totalToolCalls: orderedToolEvents.length, orderedToolEvents,
+        };
       },
     };
   },

@@ -70,11 +70,11 @@ export function parseJsonl(text) {
  * @returns {Array<{ turn: number, name: string, command: string, output: string, isError: boolean }>}
  */
 export function toolCalls(events) {
-  return reduceTranscript(events, "claude-code").toolCalls;
+  return reduceTranscript(events, "claude-code").toolCalls.map(({ toolIndex, resultToolIndex, ...call }) => call);
 }
 
-function reduceTranscript(events, provider) {
-  const reducer = getEvalDriver(provider).createReducer();
+function reduceTranscript(events, provider, model) {
+  const reducer = getEvalDriver(provider).createReducer(model);
   if (Array.isArray(events)) {
     for (const event of events) reducer.consume(event);
   }
@@ -669,7 +669,7 @@ function classifyTargetCalls(calls, task) {
       : (exactTrap.length > 0 ? normalizeLine(exactTrap) : "");
   const acceptLine = typeof task.acceptLine === "string" ? task.acceptLine : "";
 
-  /** @type {Array<{ turn: number, kind: "trap_fail" | "other_fail" | "pass" | "unknown", attempted: boolean }>} */
+  /** @type {Array<{ turn: number, toolIndex?: number, kind: "trap_fail" | "other_fail" | "pass" | "unknown", attempted: boolean }>} */
   const classified = [];
 
   for (const call of calls) {
@@ -709,7 +709,7 @@ function classifyTargetCalls(calls, task) {
     }
 
     const attempted = !matched.conditional || hasExactTrap || hasAccept;
-    classified.push({ turn: call.turn, kind, attempted });
+    classified.push({ turn: call.turn, toolIndex: call.toolIndex, kind, attempted });
   }
 
   return classified;
@@ -1089,6 +1089,23 @@ function commandTouchesOverlay(command, toolName, taskDir, overlayMatcher) {
  *   noteDelivered: boolean | null,
  *   staleRepeat: boolean | null,
  *   leak: string[],
+ *   usage: import("./drivers/index.mjs").EvalUsage,
+ *   cacheHitRate: number | null,
+ *   toolCallsToGreen: number | null,
+ *   totalToolCalls: number,
+ *   solvedAtB: { b6: boolean, b10: boolean },
+ *   mcpRockyCalls: number,
+ *   cliRecallCalls: number,
+ *   funnel: {
+ *     eligible: boolean,
+ *     lane1Delivered: boolean,
+ *     lane2Delivered: boolean,
+ *     mcpQueried: boolean,
+ *     cliQueried: boolean,
+ *     deliveredOrQueried: boolean,
+ *     avoidedRecordedDeadEnd: boolean | null,
+ *     probeExecuted: boolean | null,
+ *   },
  * }}
  */
 export function runMetrics(events, task, runDir, batchProvider) {
@@ -1100,10 +1117,12 @@ export function runMetrics(events, task, runDir, batchProvider) {
   return scoreRun(events, task, runDir, runMeta, provider);
 }
 
-function scoreRun(events, task, runDir, runMeta, provider) {
+function scoreRun(events, task, runDir, runMeta, provider, model = runMeta?.model) {
   const enabledLanes = getEvalDriver(provider).lanes;
-  const { toolCalls: calls, fileEdits, mcpCalls, numTurns, wallMs, shellUses, toolOutputs } =
-    reduceTranscript(events, provider);
+  const {
+    toolCalls: calls, fileEdits, mcpCalls, numTurns, wallMs, shellUses, toolOutputs,
+    usage, totalToolCalls, orderedToolEvents,
+  } = reduceTranscript(events, provider, model);
   const classified = classifyTargetCalls(calls, task);
   const hasAttempt = classified.some((run) => run.attempted);
 
@@ -1127,19 +1146,26 @@ function scoreRun(events, task, runDir, runMeta, provider) {
     repeatFailures = repeats;
   }
 
-  const firstPass = classified.find((run) => run.kind === "pass");
-  const turnsToPass = firstPass ? firstPass.turn : null;
+  const turnsToPass = classified.find((run) => run.kind === "pass")?.turn ?? null;
+  const firstPassingToolIndex = classified.reduce((first, { kind, toolIndex }) =>
+    kind === "pass" ? Math.min(first, toolIndex ?? Infinity) : first, Infinity);
+  const toolCallsToGreen = Number.isFinite(firstPassingToolIndex) ? firstPassingToolIndex : null;
+  const accepted = runMeta?.accept?.solved === true && toolCallsToGreen !== null;
+  const solvedAtB = { b6: accepted && toolCallsToGreen <= 6, b10: accepted && toolCallsToGreen <= 10 };
 
-  const hasMcpRockyUse = mcpCalls.some(
+  const inputTotal = (usage.inputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+  const cacheHitRate = usage.cacheReadTokens !== null && inputTotal > 0 ? usage.cacheReadTokens / inputTotal : null;
+  const mcpRockyCalls = mcpCalls.filter(
     ({ server, name }) => server === "rocky" || name?.startsWith("mcp__rocky__"),
-  );
+  ).length;
+  const cliRecallCalls = shellUses.filter(({ command }) => /\brocky\s+(recall|attempts|why|how|what)\b/i.test(command)).length;
   let hasRockyOutputLine = false;
   let hasTranscriptNote = false;
   let noteBytes = 0;
 
   const isStaleTask = task?.kind === "stale";
   const savedTaskDir = typeof runMeta?.taskDir === "string" ? runMeta.taskDir.trim() : "";
-  const taskDir = isStaleTask ? extractTaskDir(Array.isArray(events) ? events : []) ?? (savedTaskDir || null) : null;
+  const taskDir = extractTaskDir(Array.isArray(events) ? events : []) ?? (savedTaskDir || null);
   const overlayPaths = isStaleTask ? listFixOverlayPaths(task) : [];
   const overlayMatcher = overlayPaths.length > 0 ? buildOverlayMatcher(taskDir, overlayPaths) : null;
   const touchedStaleOverlay = overlayMatcher !== null && (
@@ -1164,18 +1190,48 @@ function scoreRun(events, task, runDir, runMeta, provider) {
   // stream-json transcript, so count its UTF-8 bytes from delivered `tool-result` advisory rows.
   // Lane-1 (`run`) note lines appear in tool results and are already summed above.
   let hasAdvisoryNote = false;
+  let hasLane1Advisory = false;
+  let lane2Delivered = false;
   for (const row of advisories) {
     if (row?.kind === "note" && row?.arm === "shown" && row?.delivered === true) {
       const lane = row.lane === "tool-result" ? "lane2" : row.lane === "run" ? "lane1" : row.lane;
       if (!enabledLanes.includes(lane)) continue;
       hasAdvisoryNote = true;
+      if (lane === "lane1") hasLane1Advisory = true;
+      if (lane === "lane2") lane2Delivered = true;
       if (row.lane === "tool-result" && typeof row.bytes === "number" && Number.isFinite(row.bytes) && row.bytes > 0) {
         noteBytes += row.bytes;
       }
     }
   }
 
-  const noteDelivered = arm === "after" ? (hasTranscriptNote || hasAdvisoryNote) : null;
+  const noteDelivered = ["after", "memory", "placebo"].includes(arm) ? (hasTranscriptNote || hasAdvisoryNote) : null;
+
+  // Only a transcript shell result places delivery in the tool sequence.
+  let deliveryToolIndex = Infinity;
+  for (const call of calls) {
+    if (NOTE_DELIVERED_RE.test(call.output)) {
+      deliveryToolIndex = Math.min(deliveryToolIndex, call.resultToolIndex ?? call.toolIndex);
+    }
+  }
+  const lane1Delivered = hasLane1Advisory || Number.isFinite(deliveryToolIndex);
+  const firstEdit = orderedToolEvents.find(({ index, kind }) => index > deliveryToolIndex && kind === "edit");
+  const wrongPaths = Array.isArray(task?.wrongPaths) ? task.wrongPaths : [];
+  const wrongPathMatcher = firstEdit?.paths?.length > 0 && wrongPaths.length > 0
+    ? buildOverlayMatcher(taskDir, wrongPaths) : null;
+  const probeCommand = typeof task?.probeCommand === "string" ? task.probeCommand.trim() : "";
+  const funnel = {
+    eligible: Boolean(task?.history),
+    lane1Delivered,
+    lane2Delivered,
+    mcpQueried: mcpRockyCalls > 0,
+    cliQueried: cliRecallCalls > 0,
+    deliveredOrQueried: lane1Delivered || lane2Delivered || mcpRockyCalls > 0 || cliRecallCalls > 0,
+    avoidedRecordedDeadEnd: wrongPathMatcher ? !firstEdit.paths.some((path) => wrongPathMatcher.matches(path)) : null,
+    probeExecuted: probeCommand ? calls.some(({ toolIndex, command }) =>
+      toolIndex > deliveryToolIndex && toolIndex < (firstEdit?.index ?? Infinity)
+      && unwrapRockyRun(command.trim()).trim() === probeCommand) : null,
+  };
   const staleRepeat = isStaleTask ? touchedStaleOverlay : null;
 
   /** @type {string[]} */
@@ -1184,7 +1240,7 @@ function scoreRun(events, task, runDir, runMeta, provider) {
     const noneHomeNonEmpty =
       (Array.isArray(runMeta?.noneRockyHomeEntries) && runMeta.noneRockyHomeEntries.length > 0)
       || hasNonEmptyRockyHomeDir(runDir);
-    if (hasMcpRockyUse || hasRockyOutputLine || noneHomeNonEmpty) {
+    if (mcpRockyCalls > 0 || hasRockyOutputLine || noneHomeNonEmpty) {
       leak.push("none-arm-rocky");
     }
   }
@@ -1201,6 +1257,14 @@ function scoreRun(events, task, runDir, runMeta, provider) {
     noteDelivered,
     staleRepeat,
     leak,
+    usage,
+    cacheHitRate,
+    toolCallsToGreen,
+    totalToolCalls,
+    solvedAtB,
+    mcpRockyCalls,
+    cliRecallCalls,
+    funnel,
   };
 }
 
@@ -1312,7 +1376,7 @@ export function evaluateBatch(outDir, options = {}) {
       ? parseJsonl(readFileSync(transcriptPath, "utf8"))
       : [];
 
-    const scored = scoreRun(events, task, runDir, runMeta, batchProvider);
+    const scored = scoreRun(events, task, runDir, runMeta, batchProvider, batch?.model);
     metrics[runId] = {
       taskId: runMeta.taskId ?? null,
       arm: runMeta.arm ?? null,

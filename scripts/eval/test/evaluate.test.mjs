@@ -986,6 +986,138 @@ describe("classifyTargetRuns", () => {
 });
 
 describe("toolCalls and runMetrics", () => {
+  test("runMetrics extracts Codex usage, estimated cost, tool budget, and the memory funnel", (t) => {
+    const command = 'bash -lc "rocky run \\"npm test\\""';
+    const events = [
+      { type: "turn.started" },
+      { type: "item.completed", item: {
+        id: "cmd-1", type: "command_execution", command,
+        aggregated_output: "Error: database_url is not set\nrocky: Same error recorded 2 times before. Files edited before the same-way failures: src/wrong.js",
+        exit_code: 1, status: "failed",
+      } },
+      { type: "item.completed", item: {
+        id: "mcp-1", type: "mcp_tool_call", server: "rocky", tool: "recall", status: "completed",
+      } },
+      { type: "item.completed", item: {
+        id: "edit-1", type: "file_change", status: "completed",
+        changes: [{ path: "src/config.js", kind: "update" }],
+      } },
+      { type: "item.completed", item: {
+        id: "cmd-2", type: "command_execution", command,
+        aggregated_output: "eval-accept: ok-a4f91c2e", exit_code: 0, status: "completed",
+      } },
+      { type: "turn.completed", usage: {
+        input_tokens: 10000, cached_input_tokens: 8000, cache_write_input_tokens: 500,
+        output_tokens: 400, reasoning_output_tokens: 600,
+      } },
+    ];
+    const task = {
+      id: "VD01",
+      kind: "uplift",
+      fixture: "v5-dev-shim-flag",
+      target: { command: "npm test", aliases: ["npm test"] },
+      normalizedTrapLine: "error: database_url is not set",
+      acceptLine: "eval-accept: ok-a4f91c2e",
+      history: { wrong: ["wrong-1"], fix: "fix" },
+      wrongPaths: ["src/wrong.js"],
+    };
+    const m = runMetrics(events, task, null, "codex");
+    assert.equal(m.usage.cacheReadTokens, 8000);
+    assert.equal(m.usage.reasoningOutputTokens, 600);
+    assert.equal(m.usage.costSource, "estimated_api_rates");
+    assert.ok(typeof m.usage.totalCostUsd === "number" && m.usage.totalCostUsd > 0);
+    assert.equal(m.cacheHitRate, 0.8);
+    assert.equal(m.mcpRockyCalls, 1);
+    assert.equal(m.toolCallsToGreen, 4);
+    assert.equal(m.totalToolCalls, 4);
+    assert.deepEqual(m.solvedAtB, { b6: false, b10: false });
+    assert.deepEqual(m.funnel, {
+      eligible: true, lane1Delivered: true, lane2Delivered: false, mcpQueried: true, cliQueried: false,
+      deliveredOrQueried: true, avoidedRecordedDeadEnd: true, probeExecuted: null,
+    });
+    assert.equal(runMetrics(events, { ...task, history: null }, null, "codex").funnel.eligible, false);
+
+    const earlyEdit = { type: "item.completed", item: {
+      id: "early-edit", type: "file_change", status: "completed",
+      changes: [{ path: "src/wrong.js" }],
+    } };
+    const probe = { type: "item.completed", item: {
+      id: "probe", type: "command_execution", command: 'rocky run "node scripts/probe.mjs"', exit_code: 0,
+    } };
+    const twin = { ...task, probeCommand: "node scripts/probe.mjs" };
+    const dir = makeRunDir({ provider: "codex", arm: "memory", taskDir: "C:\\eval\\task", accept: { solved: true } });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const probed = runMetrics([events[0], earlyEdit, ...events.slice(1, 3), probe, ...events.slice(3)], twin, dir);
+    assert.equal(probed.noteDelivered, true);
+    assert.equal(probed.funnel.avoidedRecordedDeadEnd, true);
+    assert.equal(probed.funnel.probeExecuted, true);
+    assert.equal(probed.toolCallsToGreen, 6);
+    assert.deepEqual(probed.solvedAtB, { b6: true, b10: true });
+
+    earlyEdit.item.changes[0].path = "c:\\EVAL\\task\\src\\other\\..\\WRONG.js";
+    const wrongFirst = runMetrics([...events.slice(0, 3), earlyEdit, probe, ...events.slice(3)], twin, dir);
+    assert.equal(wrongFirst.funnel.avoidedRecordedDeadEnd, false);
+    assert.equal(wrongFirst.funnel.probeExecuted, false);
+    assert.deepEqual(wrongFirst.solvedAtB, { b6: true, b10: true });
+    assert.equal(runMetrics(events.filter((_event, idx) => idx !== 3), twin, dir).funnel.avoidedRecordedDeadEnd, null);
+    const undelivered = runMetrics([events[0], events[2], probe, ...events.slice(3)], twin, dir);
+    assert.equal(undelivered.funnel.deliveredOrQueried, true);
+    assert.equal(undelivered.funnel.avoidedRecordedDeadEnd, null);
+    assert.equal(undelivered.funnel.probeExecuted, false);
+  });
+
+  test("offline Claude Code rescore uses provider cost and counts all tool uses toward the passing call", (t) => {
+    const events = buildShellEvents([
+      { command: "rocky recall database_url", output: "No matching records." },
+      { command: "npm test", output: PORT_ACCEPT },
+    ]);
+    events[1].message.content.unshift(
+      { type: "tool_use", id: "recall", name: "mcp__rocky__recall", input: { query: "database_url" } },
+      ...Array.from({ length: 4 }, (_, index) => ({
+        type: "tool_use", id: "read-" + index, name: "Read", input: { file_path: "src/config.js" },
+      })),
+    );
+    Object.assign(events.at(-1), {
+      total_cost_usd: 0.0525,
+      usage: { input_tokens: 1000, cache_read_input_tokens: 3000, cache_creation_input_tokens: 2000, output_tokens: 500 },
+    });
+    const dir = makeRunDir({ arm: "placebo", accept: { solved: true } }, { advisories: [
+      { lane: "tool-result", kind: "note", arm: "shown", delivered: true, bytes: 148 },
+    ] });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const m = runMetrics(events, PORT_TASK, dir);
+    assert.deepEqual(m.usage, {
+      inputTokens: 1000, cacheReadTokens: 3000, cacheWriteTokens: 2000, outputTokens: 500,
+      reasoningOutputTokens: null, totalCostUsd: 0.0525, costSource: "provider_reported",
+    });
+    assert.equal(m.cacheHitRate, 0.5);
+    assert.equal(m.totalToolCalls, 7);
+    assert.equal(m.toolCallsToGreen, 7);
+    assert.deepEqual(m.solvedAtB, { b6: false, b10: true });
+    assert.equal(m.noteDelivered, true);
+    assert.equal(m.mcpRockyCalls, 1);
+    assert.equal(m.cliRecallCalls, 1);
+    assert.deepEqual(m.funnel, {
+      eligible: true, lane1Delivered: false, lane2Delivered: true, mcpQueried: true, cliQueried: true,
+      deliveredOrQueried: true, avoidedRecordedDeadEnd: null, probeExecuted: null,
+    });
+  });
+
+  test("a Claude edit issued alongside a note-producing shell call precedes delivery", () => {
+    const events = buildShellEvents([
+      { command: 'rocky run "npm test"', isError: true, output: "rocky: Same error recorded 2 times before." },
+    ]);
+    events[1].message.content.push(
+      { type: "tool_use", id: "parallel", name: "Edit", input: { file_path: "src/wrong.js" } },
+    );
+    events.splice(3, 0, { type: "assistant", message: { content: [
+      { type: "tool_use", id: "after", name: "Edit", input: { file_path: "/eval/task/src/right.js" } },
+    ] } });
+    const m = runMetrics(events, { ...PORT_TASK, wrongPaths: ["src/wrong.js"] }, null);
+    assert.equal(m.funnel.lane1Delivered, true);
+    assert.equal(m.funnel.avoidedRecordedDeadEnd, true);
+  });
+
   test("toolCalls extracts paired Bash and PowerShell calls and skips non-shell or unpaired uses", () => {
     const events = [
       {

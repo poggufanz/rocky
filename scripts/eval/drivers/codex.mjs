@@ -4,6 +4,39 @@ import { join, resolve } from "node:path";
 
 export const CODEX_MODEL = "gpt-6.2-sol";
 
+// Standard short-context rates, with 30-minute cache writes.
+// https://developers.openai.com/api/docs/models/gpt-6.2-sol
+export const CODEX_API_RATES_USD_PER_1M = Object.freeze({
+  [CODEX_MODEL]: Object.freeze({ input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 }),
+});
+
+function codexUsage(rawUsage, model) {
+  const tokensOrNull = (value) => Number.isFinite(value) && value >= 0 ? value : null;
+  const totalInput = tokensOrNull(rawUsage?.input_tokens);
+  const cacheReadTokens = tokensOrNull(rawUsage?.cached_input_tokens);
+  const cacheWriteTokens = tokensOrNull(rawUsage?.cache_write_input_tokens);
+  const outputTokens = tokensOrNull(rawUsage?.output_tokens);
+  const reasoningOutputTokens = tokensOrNull(rawUsage?.reasoning_output_tokens);
+  const cacheRead = cacheReadTokens ?? 0;
+  const cacheWrite = cacheWriteTokens ?? 0;
+  // The Responses API includes both cache buckets in total input.
+  const inputTokens = totalInput === null ? null : Math.max(0, totalInput - cacheRead - cacheWrite);
+  const rates = Object.hasOwn(CODEX_API_RATES_USD_PER_1M, model) ? CODEX_API_RATES_USD_PER_1M[model] : null;
+  // Codex carries Responses API totals, so output already includes reasoning.
+  const billableOutput = Math.max(outputTokens ?? 0, reasoningOutputTokens ?? 0);
+  const totalCostUsd = inputTokens === null || outputTokens === null || rates === null ? null : (
+    inputTokens * rates.input + cacheRead * rates.cacheRead + cacheWrite * rates.cacheWrite + billableOutput * rates.output
+  ) / 1_000_000;
+  return {
+    inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, reasoningOutputTokens,
+    totalCostUsd, costSource: "estimated_api_rates",
+  };
+}
+
+export function estimateCodexCostUsd(rawUsage, model = CODEX_MODEL) {
+  return codexUsage(rawUsage, model).totalCostUsd;
+}
+
 // Keep in sync with the frozen Codex harness capture in README.md.
 function codexFlags(taskDir, model, platform) {
   const flags = [
@@ -47,6 +80,9 @@ function decodeCommand(command) {
     // The shell's display form escapes literal single quotes between quoted spans.
     if (inner?.startsWith("'") && inner.endsWith("'")) {
       return { name: "Bash", command: inner.slice(1, -1).replaceAll("'\\''", "'") };
+    }
+    if (inner?.startsWith('"') && inner.endsWith('"')) {
+      return { name: "Bash", command: inner.slice(1, -1).replace(/\\(["\\$`])/g, "$1") };
     }
   }
   if (inner && ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'")))) {
@@ -182,11 +218,13 @@ export const codexDriver = Object.freeze({
     return null;
   },
 
-  createReducer() {
+  createReducer(model = CODEX_MODEL) {
     const commands = new Map();
     const fileEdits = [];
     const mcpCalls = new Map();
     const toolOutputs = [];
+    const orderedToolEvents = [];
+    const completedIds = new Set();
     let numTurns = 0;
     let resultEvent = null;
 
@@ -200,7 +238,10 @@ export const codexDriver = Object.freeze({
         const completed = event?.type === "item.completed";
         const item = event?.item;
         if ((!started && !completed) || typeof item?.id !== "string" || !item.id) return;
+        if (completed && completedIds.has(item.id)) return;
 
+        const index = orderedToolEvents.length + 1;
+        let toolEvent;
         if (item.type === "command_execution") {
           const previous = commands.get(item.id);
           if (previous?.completed) return;
@@ -208,30 +249,57 @@ export const codexDriver = Object.freeze({
             ? decodeCommand(item.command)
             : previous?.shell;
           if (!shell) return;
+          const turn = previous?.turn ?? numTurns;
           const output = typeof item.aggregated_output === "string" ? item.aggregated_output : "";
           const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
-          commands.set(item.id, { turn: previous?.turn ?? numTurns, shell, completed, output, exitCode });
-          if (completed) toolOutputs.push(output);
-        } else if (item.type === "file_change" && completed && item.status === "completed") {
-          if (!Array.isArray(item.changes)) return;
-          for (const change of item.changes) {
-            if (typeof change?.path === "string") fileEdits.push(change.path);
+          commands.set(item.id, { turn, shell, completed, output, exitCode, toolIndex: completed ? index : null });
+          if (completed) {
+            toolOutputs.push(output);
+            toolEvent = { index, turn, kind: "shell", ...shell };
           }
-        } else if (item.type === "mcp_tool_call" && typeof item.server === "string") {
-          mcpCalls.set(item.id, { server: item.server, tool: item.tool });
+        } else if (item.type === "file_change" && completed) {
+          const paths = [];
+          if (item.status === "completed" && Array.isArray(item.changes)) {
+            for (const change of item.changes) {
+              if (typeof change?.path === "string") {
+                paths.push(change.path);
+                fileEdits.push(change.path);
+              }
+            }
+          }
+          toolEvent = { index, turn: numTurns, kind: "edit", name: item.type, paths };
+        } else if (item.type === "mcp_tool_call") {
+          const previous = mcpCalls.get(item.id);
+          const server = typeof item.server === "string" ? item.server : previous?.server;
+          const tool = item.tool ?? previous?.tool;
+          if (server === undefined) return;
+          mcpCalls.set(item.id, { server, tool });
+          if (completed) {
+            const name = typeof tool === "string" ? `mcp__${server}__${tool}` : item.type;
+            toolEvent = { index, turn: numTurns, kind: "mcp", name };
+          }
+        }
+        if (toolEvent) {
+          completedIds.add(item.id);
+          orderedToolEvents.push(toolEvent);
         }
       },
 
       finish() {
         const shellUses = [];
         const toolCalls = [];
-        for (const { turn, shell, completed, output, exitCode } of commands.values()) {
+        for (const { turn, shell, completed, output, exitCode, toolIndex } of commands.values()) {
           shellUses.push(shell);
           if (completed) {
-            toolCalls.push({ turn, ...shell, output, exitCode, isError: exitCode === null ? null : exitCode !== 0 });
+            toolCalls.push({ turn, ...shell, output, exitCode, isError: exitCode === null ? null : exitCode !== 0, toolIndex });
           }
         }
-        return { toolCalls, fileEdits, mcpCalls: [...mcpCalls.values()], numTurns, wallMs: null, resultEvent, shellUses, toolOutputs };
+        return {
+          toolCalls, fileEdits, mcpCalls: [...mcpCalls.values()], numTurns, wallMs: null, resultEvent, shellUses, toolOutputs,
+          usage: codexUsage(resultEvent?.usage, model),
+          totalToolCalls: orderedToolEvents.length,
+          orderedToolEvents,
+        };
       },
     };
   },

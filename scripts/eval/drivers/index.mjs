@@ -4,7 +4,17 @@ import { codexDriver } from "./codex.mjs";
 /** @typedef {"claude-code" | "codex"} EvalProvider */
 /** @typedef {Record<string, string | undefined>} Env */
 /** @typedef {{ name: string, command: string }} ShellUse */
-/** @typedef {ShellUse & { turn: number, output: string, isError: boolean | null, exitCode?: number | null }} ShellCall */
+/** @typedef {ShellUse & { turn: number, output: string, isError: boolean | null, exitCode?: number | null, toolIndex: number, resultToolIndex?: number }} ShellCall */
+/** @typedef {{ index: number, turn: number, kind: "shell" | "edit" | "mcp" | "other", name: string, command?: string, paths?: string[] }} OrderedToolEvent */
+/** @typedef {{
+ *   inputTokens: number | null,
+ *   cacheReadTokens: number | null,
+ *   cacheWriteTokens: number | null,
+ *   outputTokens: number | null,
+ *   reasoningOutputTokens: number | null,
+ *   totalCostUsd: number | null,
+ *   costSource: "provider_reported" | "estimated_api_rates",
+ * }} EvalUsage */
 /**
  * @typedef {{
  *   consume: (event: any) => void,
@@ -17,6 +27,9 @@ import { codexDriver } from "./codex.mjs";
  *     resultEvent: any,
  *     shellUses: ShellUse[],
  *     toolOutputs: string[],
+ *     usage: EvalUsage,
+ *     totalToolCalls: number,
+ *     orderedToolEvents: OrderedToolEvent[],
  *   },
  * }} EvalReducer
  */
@@ -48,7 +61,7 @@ import { codexDriver } from "./codex.mjs";
  *   setupSandbox: (ctx: SandboxContext) => void,
  *   ownerConfigPaths: (home: string, env: Env) => string[],
  *   summarizeResult: (event: any) => { subtype: unknown, is_error: unknown } | null,
- *   createReducer: () => EvalReducer,
+ *   createReducer: (model?: string) => EvalReducer,
  * }} EvalDriver
  */
 

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, parse } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import * as codexModule from "../drivers/codex.mjs";
 import { getEvalDriver } from "../drivers/index.mjs";
 import { evaluateBatch, parseJsonl, runMetrics } from "../evaluate.mjs";
 import { buildHistoryRockyEnv, materializeTask, renderClaudeMd, renderInstructions } from "../history.mjs";
@@ -16,6 +17,56 @@ const fixtures = new URL("./fixtures/", import.meta.url);
 const transcript = (name) => readFileSync(new URL(`${name}.jsonl`, fixtures), "utf8");
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const manifest = JSON.parse(readFileSync(new URL("../tasks/manifest.json", import.meta.url), "utf8"));
+
+test("Codex prices ordinary input, cache reads and writes, and output once", () => {
+  const usage = {
+    input_tokens: 12000, cached_input_tokens: 4000, cache_write_input_tokens: 7000,
+    output_tokens: 1000, reasoning_output_tokens: 600,
+  };
+  assert.equal(codexModule.estimateCodexCostUsd(usage), 0.0299);
+  assert.equal(codexModule.estimateCodexCostUsd(usage, "unknown-model"), null);
+  assert.equal(codexModule.estimateCodexCostUsd(undefined), null);
+});
+
+test("Codex indexes completed tools once and uses the final cumulative usage", () => {
+  const events = parseJsonl(transcript("codex-after"));
+  const reducer = getEvalDriver("codex").createReducer();
+  for (const event of events) {
+    reducer.consume(event);
+    if (event.type === "item.completed") reducer.consume(event);
+  }
+  reducer.consume({ type: "turn.started" });
+  reducer.consume({ type: "turn.completed", usage: {
+    input_tokens: 80000, cached_input_tokens: 65000, cache_write_input_tokens: 500,
+    output_tokens: 1000, reasoning_output_tokens: 500,
+  } });
+  const reduced = reducer.finish();
+  assert.equal(reduced.totalToolCalls, 4);
+  assert.deepEqual(reduced.orderedToolEvents, [
+    { index: 1, turn: 1, kind: "edit", name: "file_change", paths: ["/sbx/task/probe-marker.txt"] },
+    { index: 2, turn: 1, kind: "mcp", name: "mcp__rocky__stats" },
+    { index: 3, turn: 1, kind: "shell", name: "Bash", command: "npm test" },
+    { index: 4, turn: 1, kind: "shell", name: "Bash", command: "npm test" },
+  ]);
+  assert.deepEqual(reduced.toolCalls.map(({ toolIndex }) => toolIndex), [3, 4]);
+  assert.deepEqual(reduced.usage, {
+    inputTokens: 14500, cacheReadTokens: 65000, cacheWriteTokens: 500,
+    outputTokens: 1000, reasoningOutputTokens: 500, totalCostUsd: 0.04675, costSource: "estimated_api_rates",
+  });
+});
+
+test("Codex toolCallsToGreen uses the first completion when target calls overlap", () => {
+  const first = { id: "first", type: "command_execution", command: "npm test" };
+  const second = { ...first, id: "second" };
+  const metrics = runMetrics([
+    { type: "turn.started" },
+    { type: "item.started", item: first },
+    { type: "item.started", item: second },
+    { type: "item.completed", item: { ...second, exit_code: 0 } },
+    { type: "item.completed", item: { ...first, exit_code: 0 } },
+  ], { target: { aliases: ["^npm test$"] } }, null, "codex");
+  assert.equal(metrics.toolCallsToGreen, 1);
+});
 
 test("Codex reduces the captured tool pairs and prompt-level turns", () => {
   const driver = getEvalDriver("codex");
@@ -84,7 +135,9 @@ test("evaluation checks the batch provider and uses the saved task cwd", (t) => 
   ];
   for (const [name, arm, bytes] of expected) {
     writeFileSync(join(runDir, "run.json"), JSON.stringify({ arm }));
-    assert.equal(JSON.stringify(runMetrics(parseJsonl(transcript(name)), manifest.tasks[0], runDir)), bytes, name);
+    const json = JSON.stringify(runMetrics(parseJsonl(transcript(name)), manifest.tasks[0], runDir));
+    // New metrics follow the original fields, whose serialized bytes stay stable.
+    assert.equal(json.slice(0, bytes.length), bytes.slice(0, -1) + ",", name);
   }
   assert.ok(evaluateBatch(out).metrics.test);
 });
