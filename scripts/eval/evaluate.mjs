@@ -1041,16 +1041,18 @@ function maskShellLiterals(text, isPowerShell) {
   return text.replace(literals, (literal) => "~".repeat(literal.length));
 }
 
-function stripTrailingRedirections(command, name) {
+function stripTrailingOutputRedirections(command, name) {
   const text = command.trim();
   const syntax = maskShellLiterals(text, name === "PowerShell");
-  const redirection = /(?:&?>>?|<)[ \t]*(?:&[\d-]+|[^\s<>&;|()]+)/g;
+  const redirection = /&?>>?[ \t]*(?:&[\d-]+|[^\s<>&;|()]+)/g;
   let start = 0;
   let end = 0;
   for (const match of syntax.matchAll(redirection)) {
     let operatorStart = match.index;
     while (operatorStart > end && /[\d*]/.test(syntax[operatorStart - 1])) operatorStart -= 1;
     if (operatorStart > end && !/[ \t]/.test(syntax[operatorStart - 1])) operatorStart = match.index;
+    // A read/write redirect or a redirect of fd 0 still determines stdin.
+    if (syntax[match.index - 1] === "<" || /^0+$/.test(syntax.slice(operatorStart, match.index))) continue;
     if (end === 0 || syntax.slice(end, operatorStart).trim()) start = operatorStart;
     end = match.index + match[0].length;
   }
@@ -1061,11 +1063,20 @@ const BASH_BLOCK_ENDS = new Map([
   ["if", "fi"], ["case", "esac"], ["for", "done"], ["while", "done"], ["until", "done"], ["select", "done"],
 ]);
 const BASH_BRANCH_WORDS = new Set(["then", "elif", "else", "do", "!", "time"]);
+const BASH_UNCONDITIONAL_BRACE = Symbol("unconditional Bash brace");
 
-// shortcut: block bodies are treated as opaque, extend when a fixture supplies runtime branch evidence.
-function isTopLevelBashStatement(text, blocks) {
+function bashScopeAllowsScoring(blocks) {
+  return blocks.length === 0 || blocks.at(-1) === BASH_UNCONDITIONAL_BRACE;
+}
+
+// shortcut: conditional blocks and function bodies are opaque, extend when a fixture supplies runtime branch evidence.
+function topLevelBashStatement(text, blocks, conditional) {
+  let topLevel = bashScopeAllowsScoring(blocks);
+  while (topLevel && !conditional && /^\{(?:\s|$)/.test(text)) {
+    blocks.push(BASH_UNCONDITIONAL_BRACE);
+    text = text.slice(1).trimStart();
+  }
   const words = maskShellLiterals(text, false).match(/[(){}]|[^\s(){}]+/g) ?? [];
-  let topLevel = blocks.length === 0;
   let atCommandStart = true;
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i];
@@ -1090,7 +1101,7 @@ function isTopLevelBashStatement(text, blocks) {
       continue;
     }
     if (!atCommandStart) continue;
-    if (word === blocks.at(-1)) {
+    if (word === blocks.at(-1) || (word === "}" && blocks.at(-1) === BASH_UNCONDITIONAL_BRACE)) {
       blocks.pop();
       topLevel = false;
     } else if (BASH_BLOCK_ENDS.has(word)) {
@@ -1104,7 +1115,7 @@ function isTopLevelBashStatement(text, blocks) {
     }
     atCommandStart = false;
   }
-  return topLevel;
+  return topLevel ? text : null;
 }
 
 function someShellStatement(command, name, matches, unconditionalOnly = false) {
@@ -1113,13 +1124,16 @@ function someShellStatement(command, name, matches, unconditionalOnly = false) {
   const bashBlocks = [];
   let conditional = false;
   for (const { text, separator } of statements) {
-    const topLevel = name === "PowerShell" || isTopLevelBashStatement(text, bashBlocks);
-    if (topLevel && (!unconditionalOnly || !conditional)) {
-      const bare = stripTrailingRedirections(text, name);
+    const statement = name === "PowerShell" ? text : topLevelBashStatement(text, bashBlocks, conditional);
+    if (statement && (!unconditionalOnly || !conditional)) {
+      const bare = stripTrailingOutputRedirections(statement, name);
       const inner = unwrapRockyRun(bare);
       if (matches(inner) || (inner !== bare && someShellStatement(inner, name, matches, unconditionalOnly))) return true;
     }
-    conditional = separator === "&&" || separator === "||" || (conditional && isPipeSeparator(separator));
+    // Separators inside an opaque body cannot end the outer conditional chain.
+    if (bashScopeAllowsScoring(bashBlocks)) {
+      conditional = separator === "&&" || separator === "||" || (conditional && isPipeSeparator(separator));
+    }
   }
   return false;
 }
@@ -1139,8 +1153,8 @@ function canResolveEvalDrive(path, taskRoot) {
 }
 
 function matchesProbeCommand(command, name, probeCommand) {
-  const expected = stripTrailingRedirections(probeCommand, name);
-  return stripTrailingRedirections(command, name) === expected
+  const expected = stripTrailingOutputRedirections(probeCommand, name);
+  return stripTrailingOutputRedirections(command, name) === expected
     || someShellStatement(command, name, (statement) => statement === expected, true);
 }
 

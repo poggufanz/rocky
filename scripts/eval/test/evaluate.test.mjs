@@ -1081,6 +1081,41 @@ describe("funnel evidence", () => {
       assert.equal(scoreProbe('rocky run "node scripts/probe.mjs" >/tmp/probe.log && echo done'), true);
     });
 
+    test("probe matching preserves configured stdin redirections", () => {
+      const fileProbe = "node < scripts/probe.mjs";
+      assert.equal(scoreProbe("node", fileProbe), false);
+      assert.equal(scoreProbe("node < scripts/other.mjs", fileProbe), false);
+      assert.equal(scoreProbe(fileProbe + " 2>/dev/null", fileProbe), true);
+      assert.equal(scoreProbe('rocky run "' + fileProbe + '" 2>&1 && echo done', fileProbe), true);
+      for (const probe of [
+        "node <<< 'probe input'",
+        "node <<'EOF'\nprobe input\nEOF",
+        "node <> scripts/probe.mjs",
+        "node 0>&1",
+      ]) {
+        assert.equal(scoreProbe("node", probe), false, probe);
+        assert.equal(scoreProbe(probe, probe), true, probe);
+      }
+    });
+
+    test("unconditional Bash brace groups expose their CLI queries and probes", () => {
+      const group = "{\n  rocky recall example\n  node scripts/probe.mjs\n}";
+      const scoreGroup = (command, expected) => {
+        const events = buildShellEvents([{ command: "npm test", output: note }, { command, output: "" }]);
+        const metrics = runMetrics(events, task, null);
+        assert.deepEqual([metrics.cliRecallCalls, metrics.funnel.probeExecuted], [Number(expected), expected], command);
+      };
+      scoreGroup(group, true);
+      scoreGroup("{ rocky recall example; node scripts/probe.mjs; } && echo done", true);
+      scoreGroup("{\n" + group + "\n}", true);
+      scoreGroup("f() " + group, false);
+      scoreGroup("function f\n" + group, false);
+      scoreGroup("false && " + group, false);
+      scoreGroup("false && { echo skipped; } | " + group, false);
+      scoreGroup("if false; then\n" + group + "\nfi", false);
+      scoreGroup("f() " + group + "\n" + group, true);
+    });
+
     test("ANSI-C quoted examples do not count as CLI recall", () => {
       const printed = "printf '%s\\n' $'Don\\'t run this; rocky recall example'";
       for (const [command, expected] of [[printed, 0], [printed + "; rocky recall real", 1]]) {
