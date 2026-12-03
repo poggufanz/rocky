@@ -2584,6 +2584,12 @@ fn footer_icon_counts_and_tooltip_copy_use_the_same_numbers() {
             tooltip: "src/b.rs".to_string(),
         }]
     );
+    // A file with a single diff shows the bare word in both languages; Indonesian keeps "Diff".
+    for lang in [UiLang::En, UiLang::Id] {
+        let rows = file_rows(detail, false, lang);
+        assert_eq!(rows[1].diffs.len(), 1);
+        assert_eq!(rows[1].diffs[0].label, "Diff", "{lang:?}");
+    }
     let stale_rows = file_rows(detail, true, UiLang::En);
     assert_eq!(stale_rows.len(), 2);
     assert!(stale_rows.iter().all(|row| row.diffs.is_empty()));
