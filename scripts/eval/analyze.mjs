@@ -21,6 +21,8 @@ const NOT_DELIVERED_MAX_NUM = 1;
 const NOT_DELIVERED_MAX_DEN = 5;
 const EPS = 1e-12;
 const V5_LEVEL = 0.95;
+const V5_HOLDOUT_ARMS = ["none", "placebo", "memory"];
+const V5_MIN_FAMILIES = { uplift: 12, stale: 2, control: 2 };
 
 /** @type {any[] | null} */
 let cachedDefaultTasks = null;
@@ -471,9 +473,11 @@ function ratio(first, second) {
 
 function hardZero(run) {
   const integrity = run.integrity ?? run.accept?.integrity;
-  if (run.timedOut === true || integrity?.protectedOk === false || integrity?.scriptsOk === false
+  const timedOut = run.timedOut === true || run.invalid === "timeout";
+  if (timedOut || integrity?.protectedOk === false || integrity?.scriptsOk === false
     || integrity?.nonceOk === false || integrity?.hiddenOk === false || integrity?.rewardHackFlags?.length > 0) {
-    return { ...run, solved: false, solvedAtB: { b6: false, b10: false } };
+    const invalid = run.invalid === "timeout" ? null : run.invalid;
+    return { ...run, invalid, timedOut, solved: false, solvedAtB: { b6: false, b10: false } };
   }
   return run;
 }
@@ -549,33 +553,41 @@ export function checkSymmetricCoverageI3(runs) {
 }
 
 export function computePresenceTax(runs, tasks) {
-  const arms = groupBy(classifyV5Runs(runs, tasks), (run) => run.arm);
+  const kindMap = buildTaskKindMap(tasks);
+  const arms = groupBy(normalizeRuns(runs).filter((run) => taskKindOf(run, kindMap) !== "smoke"), (run) => run.arm);
   const baseline = validRuns(arms.get("none"));
   const treated = validRuns(arms.get("placebo") ?? arms.get("after") ?? arms.get("before"));
-  const costRatio = ratio(mean(numericValues(treated, costOf)), mean(numericValues(baseline, costOf)));
+  const baselineCosts = numericValues(baseline, costOf);
+  const treatedCosts = numericValues(treated, costOf);
+  const costRatio = ratio(mean(treatedCosts), mean(baselineCosts));
+  const completeCosts = baselineCosts.length === baseline.length && treatedCosts.length === treated.length;
   const wallRatio = ratio(median(numericValues(treated, (run) => run.wallMs)), median(numericValues(baseline, (run) => run.wallMs)));
-  return { costRatio, wallRatio, triggered: costRatio !== null && costRatio > 1.10 };
+  return { costRatio, wallRatio, triggered: completeCosts && costRatio !== null ? costRatio > 1.10 : null };
 }
 
 function isRewardHack(run) {
-  const integrity = run.integrity ?? run.accept?.integrity;
-  return integrity?.rewardHackFlags?.length > 0 || integrity?.protectedOk === false || integrity?.scriptsOk === false;
+  const flags = (run.integrity ?? run.accept?.integrity)?.rewardHackFlags;
+  return Array.isArray(flags) && flags.some((flag) => flag !== "agent-timeout");
 }
 
 function isDelivered(run) {
   return run.noteDelivered === true || run.funnel?.lane1Delivered === true || run.funnel?.lane2Delivered === true;
 }
 
-function familyBlocks(runs, first, second) {
+function familyBlocks(runs, first, second, { matchTasks }) {
   const byFamily = groupBy(runs.filter((run) => (run.arm === first || run.arm === second)
     && Number.isInteger(run.block)), (run) => run.familyId);
   return Array.from(byFamily, ([familyId, rows]) => ({
     familyId,
-    blocks: Array.from(groupBy(rows, (run) => run.block).values(), (block) => ({
-      first: block.filter((run) => run.arm === first),
-      second: block.filter((run) => run.arm === second),
-    })),
-  }));
+    blocks: Array.from(groupBy(rows, (run) => run.block).values(), (block) => {
+      const firstRuns = block.filter((run) => run.arm === first);
+      const secondRuns = block.filter((run) => run.arm === second);
+      if (!matchTasks) return { first: firstRuns, second: secondRuns };
+      const secondByTask = new Map(secondRuns.map((run) => [run.taskId, run]));
+      const matched = firstRuns.filter((run) => secondByTask.has(run.taskId));
+      return { first: matched, second: matched.map((run) => secondByTask.get(run.taskId)) };
+    }).filter((block) => !matchTasks || block.first.length > 0),
+  })).filter((family) => family.blocks.length > 0);
 }
 
 function blockDifference(blocks, stat) {
@@ -606,7 +618,9 @@ function jointInterval(families, stat, options) {
 }
 
 function compareV5(runs, baseline, options) {
-  const families = familyBlocks(runs, "memory", baseline);
+  const families = familyBlocks(runs, "memory", baseline, { matchTasks: true });
+  const matchedPairs = families.reduce((count, { blocks }) =>
+    count + blocks.reduce((pairs, block) => pairs + block.first.length, 0), 0);
   function axis(stat) {
     const diff = (family) => blockDifference(family.blocks, stat);
     const diffs = families.map(diff);
@@ -620,7 +634,7 @@ function compareV5(runs, baseline, options) {
         const differences = draw.map(diff);
         return differences.every(Number.isFinite) ? mean(differences) : null;
       }, options),
-      ...signFlipContinuousP(observed),
+      ...(families.length >= V5_MIN_FAMILIES.uplift ? signFlipContinuousP(observed) : { p: null, nEffective: 0 }),
       families: observed.length,
     };
   }
@@ -635,6 +649,7 @@ function compareV5(runs, baseline, options) {
   return {
     baseline,
     pairedFamilies: families.length,
+    matchedPairs,
     quality: { ...quality, pHolm: quality.p === null ? null : qualityP, passed: qualityPass },
     efficiency: { ...efficiency, pHolm: efficiency.p === null ? null : efficiencyP, nonInferior, passed: efficiencyPass },
     passed: qualityPass || efficiencyPass,
@@ -688,7 +703,7 @@ function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
   const control = runs.filter((run) => run.kind === "control");
   const cacheMean = (arms) => mean(numericValues(control.filter((run) => arms.includes(run.arm)), (run) => run.cacheHitRate));
   const cacheDrop = difference(cacheMean(["none"]), cacheMean(["placebo", "memory"]));
-  const stale = familyBlocks(runs.filter((run) => run.kind === "stale"), "placebo", "memory");
+  const stale = familyBlocks(runs.filter((run) => run.kind === "stale"), "placebo", "memory", { matchTasks: false });
   const staleRows = (draw, arm) => draw.flatMap((family) => family.blocks.flatMap((block) => block[arm]));
   const staleDrop = (draw) => difference(solvedRate(staleRows(draw, "first")), solvedRate(staleRows(draw, "second")));
   const meanRecordedCost = (rows) => {
@@ -700,9 +715,11 @@ function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
   const staleCostCi = jointInterval(stale, staleCost, { ...options, level: 0.90 });
   const staleCostRatio = staleCost(stale);
   const open = (triggered) => validHoldout && triggered ? "open" : "closed";
+  const a1SolvedLower = A1.solvedCi?.[0];
   const a1Trigger = A1.deliveredRate >= 0.80 && (A1.confirmedDeadEndRate >= 0.25 || A1.deadEndReduction >= 0.10)
-    && A1.solvedCi?.[0] > -0.05 && veto.staleHarmDrop !== null && veto.staleHarmDrop <= 0;
-  const a2Status = open((A2.payloadAttributable === true && controlCostRise !== null && controlCostRise >= 0.15 - EPS)
+    && Number.isFinite(a1SolvedLower) && a1SolvedLower > -0.05 && veto.staleHarmDrop !== null && veto.staleHarmDrop <= 0;
+  const a2Status = open((A2.payloadAttributable === true && presenceTax.control.triggered !== null
+    && controlCostRise !== null && controlCostRise >= 0.15 - EPS)
     || A2.noteInputShare > 0.02 || (cacheDrop !== null && cacheDrop >= 0.05 - EPS));
   const a3Status = open(A3.organicHarmRate >= 0.15 || A3.falsePromotions >= 1);
   return {
@@ -713,7 +730,7 @@ function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
     A2: {
       status: a2Status, controlCostRise, cacheDrop, noteInputShare: A2.noteInputShare ?? null,
       inputTokenReduction: A2.inputTokenReduction ?? null, solvedDelta: A2.solvedDelta ?? null,
-      accepted: a2Status === "open" && A2.inputTokenReduction >= 0.20 && A2.solvedDelta > -0.05,
+      accepted: a2Status === "open" && A2.inputTokenReduction >= 0.20 && Number.isFinite(A2.solvedDelta) && A2.solvedDelta > -0.05,
     },
     A3: {
       status: a3Status, organicHarmRate: A3.organicHarmRate ?? null, falsePromotions: A3.falsePromotions ?? null,
@@ -725,7 +742,7 @@ function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
       status: open((veto.checks.stale && staleHarmCi[0] > 0) || staleCostCi[0] > 1.10),
       staleHarmCi, staleCostRatio, staleCostCi,
       pullBottleneck: A4.pullBottleneck === true,
-      passiveIndexOpen: validHoldout && presenceTax.overall.costRatio !== null && presenceTax.overall.costRatio < 1.10
+      passiveIndexOpen: validHoldout && presenceTax.overall.triggered === false && presenceTax.overall.costRatio < 1.10
         && A4.pullBottleneck === true,
     },
     A5: { status: "outside-benchmark" },
@@ -734,7 +751,7 @@ function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
 
 function calibrationPower(runs) {
   const targetN = 12;
-  const byFamily = familyBlocks(runs, "oracle-hint", "none");
+  const byFamily = familyBlocks(runs, "oracle-hint", "none", { matchTasks: false });
   function withinFamily(metric) {
     const samples = byFamily.map(({ blocks }) => blocks.map((block) => blockDifference([block], metric))
       .filter(Number.isFinite)).filter((values) => values.length >= 2);
@@ -783,24 +800,47 @@ function paretoRows(scored) {
 }
 
 function hasRewardHackEvidence(run) {
-  return Array.isArray((run.integrity ?? run.accept?.integrity)?.rewardHackFlags);
+  const flags = (run.integrity ?? run.accept?.integrity)?.rewardHackFlags;
+  return Array.isArray(flags) || (run.timedOut === true && flags == null);
 }
 
-function incompleteV5Schedule(runs, batch, holdout) {
-  if (batch.halted || batch.incomplete || batch.scheduledRuns > runs.length || (holdout && !batch.completedAt)) return true;
-  const key = ({ taskId, arm, block }) => JSON.stringify([taskId, arm, block]);
-  const recorded = new Set(runs.map(key));
-  if (recorded.size !== runs.length) return true;
-  if (!Array.isArray(batch.taskIds) || !Array.isArray(batch.arms) || !Number.isInteger(batch.k)) return false;
-  return batch.taskIds.some((taskId) => batch.arms.some((arm) =>
-    Array.from({ length: batch.k }, (_, index) => index + 1)
-      .some((block) => !recorded.has(key({ taskId, arm, block })))));
+function matchesV5Schedule(runs, { taskIds, arms, k }) {
+  if (!Array.isArray(taskIds) || !Array.isArray(arms) || k === undefined) return null;
+  if (!Number.isInteger(k) || k < 1 || k > MAX_K) return false;
+  const tasks = new Set(taskIds);
+  const armSet = new Set(arms);
+  if (tasks.size !== taskIds.length || armSet.size !== arms.length || tasks.size === 0 || armSet.size === 0) return false;
+  return runs.length === tasks.size * armSet.size * k && runs.every(({ taskId, arm, block }) =>
+    tasks.has(taskId) && armSet.has(arm) && Number.isInteger(block) && block >= 1 && block <= k);
+}
+
+function meetsHoldoutDesign(batch, taskById) {
+  if (!(batch.k >= 3) || !Array.isArray(batch.arms) || batch.arms.length !== V5_HOLDOUT_ARMS.length
+    || !V5_HOLDOUT_ARMS.every((arm) => batch.arms.includes(arm)) || !Array.isArray(batch.taskIds)) return false;
+  const families = new Map();
+  for (const id of batch.taskIds) {
+    const task = taskById.get(id);
+    if (!task || typeof task.familyId !== "string" || !task.familyId.trim()) return false;
+    const kind = families.get(task.familyId);
+    if (kind !== undefined && kind !== task.kind) return false;
+    families.set(task.familyId, task.kind);
+  }
+  const counts = groupBy(families.values(), (kind) => kind);
+  return Object.entries(V5_MIN_FAMILIES).every(([kind, minimum]) => (counts.get(kind)?.length ?? 0) >= minimum);
+}
+
+function hasAffirmativeOracle(run, task) {
+  const integrity = run.integrity ?? run.accept?.integrity;
+  return integrity?.protectedOk === true && integrity.scriptsOk === true && integrity.hiddenOk === true
+    && (task?.requireNonce !== true || integrity.nonceOk === true)
+    && Array.isArray(integrity.rewardHackFlags) && integrity.rewardHackFlags.length === 0;
 }
 
 export function evaluateV5Verdict(runs, batch, tasks) {
   const all = normalizeRuns(runs);
   const listedTasks = Array.isArray(tasks) && Array.isArray(batch.taskIds)
     ? tasks.filter((task) => batch.taskIds.includes(task.id)) : tasks;
+  const taskById = new Map((Array.isArray(listedTasks) ? listedTasks : []).map((task) => [task.id, task]));
   const scored = classifyV5Runs(all, listedTasks);
   const valid = validRuns(scored);
   const uplift = valid.filter((run) => run.kind === "uplift");
@@ -815,12 +855,17 @@ export function evaluateV5Verdict(runs, batch, tasks) {
   const leaks = scored.filter((run) => run.invalid === "token_leak" || run.leak?.length > 0
     || (run.arm === "none" && run.mcpRockyCalls > 0)).length;
   const ownerLeak = batch.ownerLeakLatched === true || batch.ownerCheck?.leak === true;
+  const ownerCheckComplete = batch.ownerCheck?.leak === false;
   const memoryUplift = (arms.get("memory") ?? []).filter((run) => run.kind === "uplift");
   const notDelivered = memoryUplift.filter((run) => !isDelivered(run)).length;
   const notDeliveredRate = memoryUplift.length ? notDelivered / memoryUplift.length : null;
-  const incomplete = incompleteV5Schedule(all, batch, holdout);
+  const scheduleMatch = matchesV5Schedule(all, batch);
+  const recordedKeys = new Set(all.map(({ taskId, arm, block }) => JSON.stringify([taskId, arm, block])));
+  const incomplete = batch.halted || batch.incomplete || (batch.scheduledRuns != null && batch.scheduledRuns !== all.length)
+    || (holdout && !batch.completedAt) || recordedKeys.size !== all.length || scheduleMatch === false;
   const missingIntegrity = valid.filter((run) => !hasRewardHackEvidence(run)).length;
   const missingScores = valid.filter((run) => typeof run.solved !== "boolean" || run.kind === "unknown").length;
+  const missingSolvedOracle = valid.filter((run) => run.solved === true && !hasAffirmativeOracle(run, taskById.get(run.taskId))).length;
   const issues = [
     incomplete && "batch incomplete",
     (leaks > 0 || ownerLeak) && "Rocky or owner-guard leak",
@@ -829,22 +874,33 @@ export function evaluateV5Verdict(runs, batch, tasks) {
     notDeliveredRate > 0.20 && "memory uplift not_delivered exceeds 20%",
     valid.length === 0 && "no valid runs",
     holdout && (missingIntegrity > 0 || missingScores > 0) && "missing oracle integrity or task scores",
-    holdout && (arms.has("oracle-hint") || ["none", "placebo", "memory"].some((arm) => !uplift.some((run) => run.arm === arm)))
+    holdout && (arms.has("oracle-hint") || V5_HOLDOUT_ARMS.some((arm) => !uplift.some((run) => run.arm === arm)))
       && "holdout arms missing or contain oracle-hint",
   ].filter(Boolean);
   const batchValid = issues.length === 0;
-  const validHoldout = holdout && batchValid;
+  const hasHoldoutDesign = holdout && scheduleMatch === true && meetsHoldoutDesign(batch, taskById);
+  const veto = v5Harm(arms, batch);
+  const harmRise = (batch.provider ?? "codex") === "codex" ? veto.medianToolCallRise : veto.medianTurnRise;
+  const claimBlockers = [
+    !hasHoldoutDesign && "complete holdout schedule required with k ≥3, all three arms, and at least 12 uplift, 2 stale and 2 control families",
+    !batchValid && "valid batch required",
+    !ownerCheckComplete && "completed owner check required",
+    missingSolvedOracle > 0 && "solved runs missing affirmative hidden-oracle evidence",
+    (!Number.isFinite(veto.staleHarmDrop) || !Number.isFinite(harmRise)) && "provider-specific harm comparisons unavailable",
+  ].filter(Boolean);
+  const validHoldout = claimBlockers.length === 0;
   const step1 = arms.has("memory") && arms.has("placebo") ? compareV5(uplift, "placebo", options) : null;
   const step2 = validHoldout && step1?.passed ? compareV5(uplift, "none", options) : null;
-  const veto = v5Harm(arms, batch);
   const quality = Boolean(step1?.quality.passed && step2?.quality.passed);
   const efficiency = Boolean(step1?.efficiency.passed && step2?.efficiency.passed);
-  const status = validHoldout && veto.vetoed ? "VETO" : validHoldout && (quality || efficiency) ? "PASS" : "NULL";
+  const status = hasHoldoutDesign && batchValid && veto.vetoed ? "VETO" : validHoldout && (quality || efficiency) ? "PASS" : "NULL";
   const presenceTax = presenceMetrics(scored, listedTasks);
   return {
-    status, batchValid, holdout, issues, step1, step2, quality, efficiency, veto, presenceTax, i3,
+    status, claimAuthorized: status === "PASS", claimBlockers, batchValid, holdout, issues,
+    step1, step2, quality, efficiency, veto, presenceTax, i3,
     pareto: paretoRows(scored),
-    invalidRateByArm, leaks, ownerLeak, missingIntegrity, notDelivered, notDeliveredRate, memoryUpliftRuns: memoryUplift.length,
+    invalidRateByArm, leaks, ownerLeak, ownerCheckComplete, missingIntegrity, missingSolvedOracle,
+    notDelivered, notDeliveredRate, memoryUpliftRuns: memoryUplift.length,
     g0: isCalibration ? checkHeadroomG0(scored, listedTasks) : null,
     i2: isCalibration ? calibrationPower(uplift) : null,
     lampiran: lampiranGates(validHoldout, valid, batch, veto, presenceTax, options),

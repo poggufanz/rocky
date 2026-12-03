@@ -79,6 +79,9 @@ test("v5 CLI auto-detects the batch set and writes its axes, funnel, coverage, a
     assert.match(md, /## Fixed-Sequence.*Holm/);
     assert.match(md, /Step 2.*skipped/);
     assert.match(md, /\*\*Batch valid\*\* \| yes/);
+    assert.match(md, /\*\*Claim authorized\*\* \| no/);
+    assert.match(md, /Claim evidence issues \| complete holdout schedule required/);
+    assert.match(md, /\*\*Verdict\*\* \| NULL/);
     assert.match(md, /## Lampiran A1.A5/);
     for (let i = 1; i <= 5; i++) assert.match(md, new RegExp(`\\| A${i} \\|`));
 
@@ -112,5 +115,19 @@ test("v5 applies oracle hard zeros to eligible reached runs in the funnel", () =
     const { markdown } = generateReport(dir, { label: "calibration", manifest: { tasks: [task] } });
     const funnel = markdown.split("## Memory Utilization Funnel")[1].split("## I3")[0];
     assert.match(funnel, /\| uplift \| memory \| 1\/1 .* \| 0\/1 \| n\/a \| 0\.200000 \|/);
+  });
+});
+
+test("v5 reports a presence cost estimate with an unavailable threshold when pricing is incomplete", () => {
+  const task = { id: "U", familyId: "F", kind: "uplift" };
+  const entries = {
+    none: { ...base, taskId: "U", arm: "none" },
+    placebo: { ...base, taskId: "U", arm: "placebo", usage: { ...usage, totalCostUsd: 0.28 } },
+    unpriced: { ...base, taskId: "U", arm: "placebo", block: 2, usage: { ...usage, totalCostUsd: null } },
+  };
+  withBatch({ set: "v5-holdout", provider: "codex" }, entries, (dir) => {
+    const { markdown } = generateReport(dir, { label: "v5-holdout", manifest: { tasks: [task] } });
+    assert.match(markdown, /\| placebo\/none \| 1\.400 \| 1\.000 \| n\/a \| n\/a \|/);
+    assert.doesNotMatch(markdown, /Presence Overhead Regression triggered/);
   });
 });

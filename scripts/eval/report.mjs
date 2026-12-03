@@ -252,9 +252,9 @@ function renderLegacyDescriptive(lines, runs) {
   renderUsage(lines, descriptiveGroups(runs, false), ["Arm"]);
   lines.push("### Presence Overhead", "");
   const arms = ["before", "after"].filter((arm) => runs.some((run) => run.arm === arm));
-  table(lines, ["Comparison", "Mean cost ratio", "Median wall ratio", "Presence Overhead Regression"], arms.map((arm) => {
+  table(lines, ["Comparison", "Observed mean cost ratio", "Median wall ratio", "Presence Overhead Regression"], arms.map((arm) => {
     const tax = computePresenceTax(runs.filter((run) => run.arm === "none" || run.arm === arm));
-    return [`${arm}/none`, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), tax.costRatio === null ? "n/a" : yesNo(tax.triggered)];
+    return [`${arm}/none`, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), tax.triggered === null ? "n/a" : yesNo(tax.triggered)];
   }));
   renderFunnel(lines, descriptiveGroups(runs, false), ["Arm"], "### Memory Utilization Funnel");
   renderI3(lines, checkSymmetricCoverageI3(runs), "### I3 Coverage", runs);
@@ -273,11 +273,12 @@ function renderV5Sections(lines, runs, v) {
   const groups = descriptiveGroups(runs, true);
   renderUsage(lines, groups, ["Kind", "Arm"]);
 
-  lines.push("## Axis 6 — Presence Tax", "");
-  table(lines, ["Comparison", "Mean cost ratio", "Median wall ratio", "Median tool-call ratio", "Presence Overhead Regression"],
+  lines.push("## Axis 6 — Presence Tax", "",
+    "Cost ratios summarize recorded prices. The regression threshold requires prices for all valid runs in both arms.", "");
+  table(lines, ["Comparison", "Observed mean cost ratio", "Median wall ratio", "Median tool-call ratio", "Presence Overhead Regression"],
     [["placebo/none", v.presenceTax.overall], ["control presence/none", v.presenceTax.control]].map(([label, tax]) => [
       label, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), fmtFloat(tax.toolRatio),
-      tax.costRatio === null ? "n/a" : yesNo(tax.triggered),
+      tax.triggered === null ? "n/a" : yesNo(tax.triggered),
     ]));
   if (v.presenceTax.overall.triggered || v.presenceTax.control.triggered) {
     lines.push("Presence Overhead Regression triggered at a cost ratio above 1.10. Track overhead reduction for instructions, wrappers, or hooks.", "");
@@ -295,27 +296,30 @@ function renderV5Sections(lines, runs, v) {
   }
 
   lines.push("## Fixed-Sequence + Holm Verdict", "",
-    "Two-sided exact sign-flip tests use per-family differences. Holm adjusts two primary tests per step. "
+    "Two-sided exact sign-flip tests require at least 12 uplift families with valid pairs from the same task and block. Holm adjusts two primary tests per step. "
     + "Quality requires ≥15 pp uplift. Efficiency requires ≥15% cost reduction, nonnegative solved uplift, and a lower solved CI bound >−5 pp. "
     + "The same axis must pass both steps. A zero-solve arm or missing cost in a family makes the efficiency test unavailable, and undefined bootstrap draws make its finite CI unavailable.", "");
   const comparisons = [];
   for (const [step, comparison, baseline] of [[1, v.step1, "placebo"], [2, v.step2, "none"]]) {
     if (!comparison) {
-      comparisons.push([`Step ${step} memory − ${baseline}`, "skipped", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"]);
+      comparisons.push([`Step ${step} memory − ${baseline}`, "skipped", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"]);
       continue;
     }
     for (const [name, axis] of [["Quality Δpass@1", comparison.quality], ["Efficiency Δlog(USD / solved)", comparison.efficiency]]) {
-      comparisons.push([`Step ${step} memory − ${baseline}`, name, `${axis.families}/${comparison.pairedFamilies}`,
+      comparisons.push([`Step ${step} memory − ${baseline}`, name, `${axis.families}/${comparison.pairedFamilies}`, comparison.matchedPairs,
         fmtFloat(axis.delta), fmtCi(axis.ci), fmtFloat(axis.p, 6), fmtFloat(axis.pHolm, 6), yesNo(axis.passed)]);
     }
   }
-  table(lines, ["Comparison", "Axis", "Observed / paired families", "Effect", "95% CI", "Exact p", "Holm p", "Pass"], comparisons);
+  table(lines, ["Comparison", "Axis", "Observed / paired families", "Matched task blocks", "Effect", "95% CI", "Exact p", "Holm p", "Pass"], comparisons);
   table(lines, ["Validity check", "Value"], [
     ["**Batch valid**", yesNo(v.batchValid)], ["Issues", v.issues.join(", ") || "none"],
+    ["**Claim authorized**", yesNo(v.claimAuthorized)], ["Claim evidence issues", v.claimBlockers.join(", ") || "none"],
     ["Per-arm invalid rate (limit 10%)", Object.entries(v.invalidRateByArm).map(([arm, rate]) => `${arm} ${fmtPercent(rate)}`).join(", ") || "n/a"],
     ["Run leaks / owner-guard leak (limit zero)", `${v.leaks} / ${yesNo(v.ownerLeak)}`],
+    ["Completed owner check with leak=false", yesNo(v.ownerCheckComplete)],
     ["Memory uplift not delivered (limit 20%)", `${v.notDelivered}/${v.memoryUpliftRuns} (${fmtPercent(v.notDeliveredRate)})`],
     ["Valid runs missing oracle integrity", v.missingIntegrity],
+    ["Solved runs missing affirmative oracle evidence", v.missingSolvedOracle],
   ]);
   table(lines, ["Veto check", "Value", "Triggered"], [
     ["Stale solved drop (placebo − memory, ≥10 pp)", fmtPercent(v.veto.staleHarmDrop), yesNo(v.veto.checks.stale)],

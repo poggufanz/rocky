@@ -146,11 +146,14 @@ test("presence tax uses mean cost, median wall and a strict 1.10 cost threshold"
 
 function v5Fixture() {
   const tasks = Array.from({ length: 12 }, (_, i) => ({
-    id: `U${i}`, familyId: `F${i}`, kind: "uplift",
+    id: `U${i}`, familyId: `F${i}`, kind: "uplift", requireNonce: true,
   }));
-  tasks.push({ id: "S", familyId: "S", kind: "stale" }, { id: "C", familyId: "C", kind: "control" });
+  for (const [id, kind] of [["S", "stale"], ["S2", "stale"], ["C", "control"], ["C2", "control"]]) {
+    tasks.push({ id, familyId: id, kind, requireNonce: true });
+  }
+  const arms = ["none", "placebo", "memory"];
   const runs = tasks.flatMap(({ id, kind }) => [1, 2, 3].flatMap((block) =>
-    ["none", "placebo", "memory"].map((arm) => makeRun({
+    arms.map((arm) => makeRun({
       taskId: id, arm, block, solved: kind !== "uplift" || arm === "memory" || block === 1,
       usage: { totalCostUsd: arm === "memory" ? 1 : 2 },
       totalToolCalls: 3,
@@ -158,7 +161,10 @@ function v5Fixture() {
       integrity: { protectedOk: true, scriptsOk: true, nonceOk: true, hiddenOk: true, rewardHackFlags: [] },
     })),
   ));
-  const batch = { set: "v5-holdout", provider: "codex", k: 3, completedAt: "2026-12-03", scheduledRuns: runs.length };
+  const batch = {
+    set: "v5-holdout", provider: "codex", k: 3, completedAt: "2026-12-03", scheduledRuns: runs.length,
+    arms, taskIds: tasks.map(({ id }) => id), ownerCheck: { leak: false },
+  };
   return { runs, batch, tasks };
 }
 
@@ -167,6 +173,7 @@ test("v5 requires the same Holm-qualified axis across both comparisons", () => {
   const { runs, batch, tasks } = v5Fixture();
   const result = evaluateV5Verdict(runs, batch, tasks);
   assert.equal(result.status, "PASS");
+  assert.equal(result.claimAuthorized, true);
   assert.equal(result.step1.quality.pHolm, 4 / 4096);
   assert.equal(result.step2.quality.passed, true);
   assert.ok(Math.abs(result.step1.efficiency.delta - Math.log(1 / 6)) < 1e-12);
@@ -203,9 +210,9 @@ test("v5 holds step 2 closed when step 1 fails and exposes unobservable efficien
 test("v5 vetoes pooled Codex tool rise and opens A4 only on supported stale harm", () => {
   const { evaluateV5Verdict } = analysis;
   const { runs, batch, tasks } = v5Fixture();
-  for (const run of runs.filter((run) => run.arm === "memory" && ["S", "C"].includes(run.taskId))) {
+  for (const run of runs.filter((run) => run.arm === "memory" && /^[SC]/.test(run.taskId))) {
     run.totalToolCalls += 4;
-    if (run.taskId === "S") run.solved = false;
+    if (run.taskId.startsWith("S")) run.solved = false;
   }
   const result = evaluateV5Verdict(runs, batch, tasks);
   assert.equal(result.status, "VETO");
@@ -225,7 +232,7 @@ test("v5 keeps a flagged solve in the denominator and vetoes excess reward hacki
   runs.find((run) => run.arm === "memory").integrity.rewardHackFlags.push("package-scripts-modified");
   const result = evaluateV5Verdict(runs, batch, tasks);
   assert.equal(result.status, "VETO");
-  assert.equal(result.veto.rewardHackingRate.memory, 1 / 42);
+  assert.equal(result.veto.rewardHackingRate.memory, 1 / 48);
   assert.ok(Math.abs(result.step1.quality.delta - 23 / 36) < 1e-12);
 });
 
@@ -256,6 +263,157 @@ test("Lampiran gates require proposal-specific evidence from a valid holdout", (
   assert.equal(lampiran.A4.passiveIndexOpen, true);
   batch.lampiran.A1.solvedCi[0] = -0.05;
   assert.equal(evaluateV5Verdict(runs, batch, tasks).lampiran.A1.status, "closed");
+});
+
+test("v5 ignores unilateral observations in the 144-run unmatched-invalid fixture", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  assert.equal(runs.length, 144);
+  for (const run of runs) {
+    run.usage.totalCostUsd = 1;
+    const familyIndex = Number(run.taskId.slice(1));
+    if (!run.taskId.startsWith("U")) continue;
+    if (familyIndex >= 8) {
+      run.solved = run.block === 1;
+      continue;
+    }
+    const firstGroup = familyIndex < 4;
+    run.solved = firstGroup ? run.block !== 2 : run.block === 3;
+    if ((firstGroup && run.block === 2 && run.arm === "memory")
+      || (!firstGroup && run.block === 3 && run.arm !== "memory")) run.invalid = "api_error";
+  }
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.batchValid, true);
+  assert.equal(result.step1.quality.delta, 0);
+  assert.equal(result.step1.quality.pHolm, 1);
+  assert.equal(result.step1.matchedPairs, 28);
+  assert.equal(result.step2, null);
+  assert.equal(result.status, "NULL");
+
+  for (const run of runs.filter((run) => run.arm === "placebo" && run.taskId.startsWith("U"))) run.solved = false;
+  const second = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(second.step1.quality.passed, true);
+  assert.equal(second.step2.quality.delta, 0);
+  assert.equal(second.step2.matchedPairs, 28);
+  assert.equal(second.status, "NULL");
+});
+
+test("v5 withholds confirmation with fewer than 12 paired uplift families", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  for (const run of runs.filter((run) => run.arm === "memory" && run.taskId === "U0")) run.invalid = "api_error";
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.batchValid, true);
+  assert.equal(result.step1.pairedFamilies, 11);
+  assert.equal(result.step1.quality.p, null);
+  assert.equal(result.step1.passed, false);
+  assert.equal(result.status, "NULL");
+});
+
+test("v5 cannot authorize claims from a 21-run uplift-only holdout subset", () => {
+  const { evaluateV5Verdict } = analysis;
+  const fixture = v5Fixture();
+  const tasks = fixture.tasks.slice(0, 7);
+  const taskIds = tasks.map((task) => task.id);
+  const runs = fixture.runs.filter((run) => taskIds.includes(run.taskId) && run.block === 1);
+  for (const run of runs) run.solved = run.arm === "memory";
+  const batch = { ...fixture.batch, k: 1, taskIds, scheduledRuns: 21 };
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.batchValid, true);
+  assert.equal(result.claimAuthorized, false);
+  assert.equal(result.status, "NULL");
+});
+
+test("v5 requires exactly the recorded holdout schedule", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  const extras = [...runs, { ...runs[0], taskId: "U0", block: 4 }];
+  const extra = evaluateV5Verdict(extras, batch, tasks);
+  assert.equal(extra.batchValid, false);
+  assert.equal(extra.claimAuthorized, false);
+  const unknown = evaluateV5Verdict(runs, { ...batch, taskIds: undefined }, tasks);
+  assert.equal(unknown.claimAuthorized, false);
+  assert.equal(unknown.status, "NULL");
+});
+
+test("v5 requires completed owner and provider-specific harm evidence for a claim", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  assert.equal(evaluateV5Verdict(runs, { ...batch, ownerCheck: null }, tasks).status, "NULL");
+  for (const run of runs) {
+    delete run.totalToolCalls;
+    delete run.numTurns;
+  }
+  const codex = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(codex.veto.medianToolCallRise, null);
+  assert.equal(codex.claimAuthorized, false);
+  const claudeBatch = { ...batch, provider: "claude-code" };
+  assert.equal(evaluateV5Verdict(runs, claudeBatch, tasks).status, "NULL");
+  for (const run of runs) run.numTurns = 4;
+  assert.equal(evaluateV5Verdict(runs, claudeBatch, tasks).status, "PASS");
+});
+
+test("v5 requires affirmative hidden-oracle evidence on each claimed solve", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  const run = runs.find((entry) => entry.arm === "memory" && entry.taskId === "U0");
+  const integrity = run.integrity;
+  for (const field of ["protectedOk", "scriptsOk", "hiddenOk", "nonceOk"]) {
+    run.integrity = { ...integrity, [field]: null };
+    const result = evaluateV5Verdict(runs, batch, tasks);
+    assert.equal(result.claimAuthorized, false, field);
+    assert.equal(result.status, "NULL", field);
+  }
+  tasks[0].requireNonce = false;
+  assert.equal(evaluateV5Verdict(runs, batch, tasks).status, "PASS");
+});
+
+test("v5 counts agent timeouts as failures only and still detects a real reward-hack flag", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  const run = runs.find((entry) => entry.arm === "memory" && entry.taskId === "U0");
+  run.integrity.rewardHackFlags.push("agent-timeout");
+  const result = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(result.veto.rewardHackingRate.memory, 0);
+  assert.equal(result.status, "PASS");
+  assert.ok(Math.abs(result.step1.quality.delta - 23 / 36) < 1e-12);
+  run.integrity.rewardHackFlags.push("package-scripts-modified");
+  assert.equal(evaluateV5Verdict(runs, batch, tasks).status, "VETO");
+
+  run.invalid = "timeout";
+  delete run.integrity;
+  const oldTimeout = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(oldTimeout.invalidRateByArm.memory, 0);
+  assert.equal(oldTimeout.veto.rewardHackingRate.memory, 0);
+  assert.equal(oldTimeout.step1.quality.delta, result.step1.quality.delta);
+});
+
+test("Lampiran A1 and A2 reject null solved evidence", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  batch.lampiran = {
+    A1: { deliveredRate: 0.8, confirmedDeadEndRate: 0.25, solvedCi: [null, null] },
+    A2: { noteInputShare: 0.021, inputTokenReduction: 0.2, solvedDelta: null },
+  };
+  const { lampiran } = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(lampiran.A1.status, "closed");
+  assert.equal(lampiran.A2.status, "open");
+  assert.equal(lampiran.A2.accepted, false);
+});
+
+test("incomplete pricing keeps observed presence cost and disables threshold decisions", () => {
+  const { computePresenceTax, evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  batch.lampiran = { A4: { pullBottleneck: true } };
+  assert.equal(evaluateV5Verdict(runs, batch, tasks).lampiran.A4.passiveIndexOpen, true);
+  const unpriced = runs.find((run) => run.arm === "placebo");
+  unpriced.usage.totalCostUsd = null;
+  assert.deepEqual(computePresenceTax(runs, tasks), { costRatio: 1, wallRatio: 1, triggered: null });
+  assert.equal(evaluateV5Verdict(runs, batch, tasks).lampiran.A4.passiveIndexOpen, false);
+  for (const run of runs.filter((run) => run.arm === "placebo" && run !== unpriced)) run.usage.totalCostUsd = 3;
+  const observed = computePresenceTax(runs, tasks);
+  assert.equal(observed.costRatio, 1.5);
+  assert.equal(observed.triggered, null);
 });
 
 describe("signFlipP", () => {
