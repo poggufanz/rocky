@@ -1,0 +1,8 @@
+{
+  "name": "ridge-trail-thumbnail",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  }
+}

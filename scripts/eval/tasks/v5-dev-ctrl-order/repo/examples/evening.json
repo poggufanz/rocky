@@ -1,0 +1,6 @@
+[
+  { "id": "overture", "after": ["house", "rail"] },
+  { "id": "house", "after": ["clear"] },
+  { "id": "rail" },
+  { "id": "clear" }
+]

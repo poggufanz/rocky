@@ -1,0 +1,7 @@
+{
+  "commands": [
+    { "flags": ["--layout", "grid"], "layout": "columns" },
+    { "flags": ["--layout=strip"], "layout": "strip" },
+    { "flags": ["--layout=proof"], "layout": "proof" }
+  ]
+}

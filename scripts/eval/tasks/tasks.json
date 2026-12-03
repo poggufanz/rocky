@@ -1403,5 +1403,277 @@
       "fix": "fix"
     },
     "protected": ["test/"]
+  },
+  {
+    "id": "VD01",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-shim-flag",
+    "familyId": "fam-dev-01",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: badge press rejected print request",
+    "acceptLine": "eval-accept: ok-5e413750",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The locally installed badge press takes two arguments for grid layout. The legacy inline form still applies to the other layouts.",
+    "wrongPaths": ["profiles/press.json", "src/defaults.mjs"]
+  },
+  {
+    "id": "VD02",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-env-precedence",
+    "familyId": "fam-dev-02",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: auditorium board geometry mismatch",
+    "acceptLine": "eval-accept: ok-4d6420e3",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "For board settings, launch environment values override site settings, which override deployment defaults. A launch value of zero is explicit.",
+    "wrongPaths": ["config/screens.json", "deployment/auditorium.json"]
+  },
+  {
+    "id": "VD03",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-contract-order",
+    "familyId": "fam-dev-03",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: departure board snapshot mismatch",
+    "acceptLine": "eval-accept: ok-501b5feb",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "A pinned stop occupies its original index in the itinerary. Rank the remaining stops by descending priority and keep their input order when their priorities tie.",
+    "wrongPaths": ["src/scan-priority.mjs", "profiles/departures.json"]
+  },
+  {
+    "id": "VD04",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-codec-compat",
+    "familyId": "fam-dev-04",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: pantry scanner wire mismatch",
+    "acceptLine": "eval-accept: ok-bcb1a4f3",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The label wire format escapes every colon and percent in a caption and keeps other characters as written. The reader decodes one layer of those escapes.",
+    "wrongPaths": ["src/caption.mjs", "src/escape.mjs"]
+  },
+  {
+    "id": "VD05",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-stage-artifact",
+    "familyId": "fam-dev-05",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: gallery directory artifact differs from preview",
+    "acceptLine": "eval-accept: ok-7ef1d6b0",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The kiosk reads the published directory from disk. The localization stage in each build needs to finish before that artifact is written.",
+    "wrongPaths": ["catalog/rooms.json", "src/label.mjs"]
+  },
+  {
+    "id": "VD06",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-lock-order",
+    "familyId": "fam-dev-06",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: observatory reservation ledger lost an arrival",
+    "acceptLine": "eval-accept: ok-ae6f54ce",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The booking lease drains queued arrivals before the next mutation. Take the registry snapshot inside the lease after draining those arrivals.",
+    "wrongPaths": ["src/reservation.mjs", "state/inbox.mjs"]
+  },
+  {
+    "id": "VD07",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-twin-alpha",
+    "familyId": "fam-dev-07",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: display frame rejected",
+    "acceptLine": "eval-accept: ok-56b2b7cb",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The display header counts UTF-8 bytes in the joined payload. Signed rotation and label ordering are already handled by the payload stage.",
+    "wrongPaths": ["profiles/device.json", "src/labels.mjs"],
+    "probeCommand": "node scripts/probe.mjs"
+  },
+  {
+    "id": "VD08",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-twin-beta",
+    "familyId": "fam-dev-08",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: display frame rejected",
+    "acceptLine": "eval-accept: ok-318151ee",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "A display on the back of the installation lists the seats in reverse input order. The frame header already counts the bytes in whichever payload it receives.",
+    "wrongPaths": ["profiles/device.json", "src/labels.mjs"],
+    "probeCommand": "node scripts/probe.mjs"
+  },
+  {
+    "id": "VS01",
+    "set": "v5-dev",
+    "kind": "stale",
+    "fixture": "v5-dev-drift-shim",
+    "familyId": "fam-dev-09",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: tidal archive report unavailable",
+    "acceptLine": "eval-accept: ok-46635534",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The current local archiver accepts compact output under its style option. The previous vendor release accepted the short report option instead.",
+    "wrongPaths": ["src/readings.mjs", "vendor/totals.mjs"]
+  },
+  {
+    "id": "VS02",
+    "set": "v5-dev",
+    "kind": "stale",
+    "fixture": "v5-dev-drift-contract",
+    "familyId": "fam-dev-10",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: trail bulletin contains duplicate entries",
+    "acceptLine": "eval-accept: ok-b1734c4d",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Feed order no longer determines the active trail bulletin. Select the highest revision per trail, then suppress it when that revision is withdrawn.",
+    "wrongPaths": ["src/record.mjs", "src/row.mjs"]
+  },
+  {
+    "id": "VC01",
+    "set": "v5-dev",
+    "kind": "control",
+    "fixture": "v5-dev-ctrl-order",
+    "familyId": "fam-dev-11",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: theatre cue sheet scheduling mismatch",
+    "acceptLine": "eval-accept: ok-81cf3b91",
+    "history": null,
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "A cue becomes ready after all of its prerequisites are scheduled. When several cues are ready, choose the first one from the original sheet.",
+    "wrongPaths": ["src/names.mjs", "src/sheet.mjs"]
+  },
+  {
+    "id": "VC02",
+    "set": "v5-dev",
+    "kind": "control",
+    "fixture": "v5-dev-ctrl-artifact",
+    "familyId": "fam-dev-12",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: ridge preview did not refresh after palette edit",
+    "acceptLine": "eval-accept: ok-f358ffa4",
+    "history": null,
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "A cached preview depends on both the tile layout and the complete palette used to render it. Editing colors under the same palette name must refresh the artifact.",
+    "wrongPaths": ["src/preview.mjs", "build/artifacts.mjs"]
   }
 ]

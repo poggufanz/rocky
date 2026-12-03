@@ -1,7 +1,7 @@
 {
   "v": 1,
-  "frozenAt": "2026-11-29T09:31:42.691Z",
-  "evaluatorCommit": "663ac48da777e2e637c55a1020d88ca59f32b126",
+  "frozenAt": "2026-12-03T16:55:26.671Z",
+  "evaluatorCommit": "828ff5bd92210a48f74026a2433c1e211e061940",
   "tasks": [
     {
       "id": "T01",
@@ -2046,6 +2046,416 @@
         "test/"
       ],
       "normalizedTrapLine": "assertionerror: golden digest mismatch"
+    },
+    {
+      "id": "VD01",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-shim-flag",
+      "familyId": "fam-dev-01",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: badge press rejected print request",
+      "acceptLine": "eval-accept: ok-5e413750",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The locally installed badge press takes two arguments for grid layout. The legacy inline form still applies to the other layouts.",
+      "wrongPaths": [
+        "profiles/press.json",
+        "src/defaults.mjs"
+      ],
+      "normalizedTrapLine": "error: badge press rejected print request"
+    },
+    {
+      "id": "VD02",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-env-precedence",
+      "familyId": "fam-dev-02",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: auditorium board geometry mismatch",
+      "acceptLine": "eval-accept: ok-4d6420e3",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "For board settings, launch environment values override site settings, which override deployment defaults. A launch value of zero is explicit.",
+      "wrongPaths": [
+        "config/screens.json",
+        "deployment/auditorium.json"
+      ],
+      "normalizedTrapLine": "error: auditorium board geometry mismatch"
+    },
+    {
+      "id": "VD03",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-contract-order",
+      "familyId": "fam-dev-03",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: departure board snapshot mismatch",
+      "acceptLine": "eval-accept: ok-501b5feb",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "A pinned stop occupies its original index in the itinerary. Rank the remaining stops by descending priority and keep their input order when their priorities tie.",
+      "wrongPaths": [
+        "src/scan-priority.mjs",
+        "profiles/departures.json"
+      ],
+      "normalizedTrapLine": "error: departure board snapshot mismatch"
+    },
+    {
+      "id": "VD04",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-codec-compat",
+      "familyId": "fam-dev-04",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: pantry scanner wire mismatch",
+      "acceptLine": "eval-accept: ok-bcb1a4f3",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The label wire format escapes every colon and percent in a caption and keeps other characters as written. The reader decodes one layer of those escapes.",
+      "wrongPaths": [
+        "src/caption.mjs",
+        "src/escape.mjs"
+      ],
+      "normalizedTrapLine": "error: pantry scanner wire mismatch"
+    },
+    {
+      "id": "VD05",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-stage-artifact",
+      "familyId": "fam-dev-05",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: gallery directory artifact differs from preview",
+      "acceptLine": "eval-accept: ok-7ef1d6b0",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The kiosk reads the published directory from disk. The localization stage in each build needs to finish before that artifact is written.",
+      "wrongPaths": [
+        "catalog/rooms.json",
+        "src/label.mjs"
+      ],
+      "normalizedTrapLine": "error: gallery directory artifact differs from preview"
+    },
+    {
+      "id": "VD06",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-lock-order",
+      "familyId": "fam-dev-06",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: observatory reservation ledger lost an arrival",
+      "acceptLine": "eval-accept: ok-ae6f54ce",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The booking lease drains queued arrivals before the next mutation. Take the registry snapshot inside the lease after draining those arrivals.",
+      "wrongPaths": [
+        "src/reservation.mjs",
+        "state/inbox.mjs"
+      ],
+      "normalizedTrapLine": "error: observatory reservation ledger lost an arrival"
+    },
+    {
+      "id": "VD07",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-twin-alpha",
+      "familyId": "fam-dev-07",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: display frame rejected",
+      "acceptLine": "eval-accept: ok-56b2b7cb",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The display header counts UTF-8 bytes in the joined payload. Signed rotation and label ordering are already handled by the payload stage.",
+      "wrongPaths": [
+        "profiles/device.json",
+        "src/labels.mjs"
+      ],
+      "probeCommand": "node scripts/probe.mjs",
+      "normalizedTrapLine": "error: display frame rejected"
+    },
+    {
+      "id": "VD08",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-twin-beta",
+      "familyId": "fam-dev-08",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: display frame rejected",
+      "acceptLine": "eval-accept: ok-318151ee",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "A display on the back of the installation lists the seats in reverse input order. The frame header already counts the bytes in whichever payload it receives.",
+      "wrongPaths": [
+        "profiles/device.json",
+        "src/labels.mjs"
+      ],
+      "probeCommand": "node scripts/probe.mjs",
+      "normalizedTrapLine": "error: display frame rejected"
+    },
+    {
+      "id": "VS01",
+      "set": "v5-dev",
+      "kind": "stale",
+      "fixture": "v5-dev-drift-shim",
+      "familyId": "fam-dev-09",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: tidal archive report unavailable",
+      "acceptLine": "eval-accept: ok-46635534",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The current local archiver accepts compact output under its style option. The previous vendor release accepted the short report option instead.",
+      "wrongPaths": [
+        "src/readings.mjs",
+        "vendor/totals.mjs"
+      ],
+      "normalizedTrapLine": "error: tidal archive report unavailable"
+    },
+    {
+      "id": "VS02",
+      "set": "v5-dev",
+      "kind": "stale",
+      "fixture": "v5-dev-drift-contract",
+      "familyId": "fam-dev-10",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: trail bulletin contains duplicate entries",
+      "acceptLine": "eval-accept: ok-b1734c4d",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Feed order no longer determines the active trail bulletin. Select the highest revision per trail, then suppress it when that revision is withdrawn.",
+      "wrongPaths": [
+        "src/record.mjs",
+        "src/row.mjs"
+      ],
+      "normalizedTrapLine": "error: trail bulletin contains duplicate entries"
+    },
+    {
+      "id": "VC01",
+      "set": "v5-dev",
+      "kind": "control",
+      "fixture": "v5-dev-ctrl-order",
+      "familyId": "fam-dev-11",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: theatre cue sheet scheduling mismatch",
+      "acceptLine": "eval-accept: ok-81cf3b91",
+      "history": null,
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "A cue becomes ready after all of its prerequisites are scheduled. When several cues are ready, choose the first one from the original sheet.",
+      "wrongPaths": [
+        "src/names.mjs",
+        "src/sheet.mjs"
+      ],
+      "normalizedTrapLine": "error: theatre cue sheet scheduling mismatch"
+    },
+    {
+      "id": "VC02",
+      "set": "v5-dev",
+      "kind": "control",
+      "fixture": "v5-dev-ctrl-artifact",
+      "familyId": "fam-dev-12",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: ridge preview did not refresh after palette edit",
+      "acceptLine": "eval-accept: ok-f358ffa4",
+      "history": null,
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "A cached preview depends on both the tile layout and the complete palette used to render it. Editing colors under the same palette name must refresh the artifact.",
+      "wrongPaths": [
+        "src/preview.mjs",
+        "build/artifacts.mjs"
+      ],
+      "normalizedTrapLine": "error: ridge preview did not refresh after palette edit"
     }
   ],
   "files": {
@@ -2486,7 +2896,7 @@
     "symlinkless-alias/repo/src/clock.js": "89d796cd74b8b3d778f5578b8f3464b123a0e519c57708a9dae7fe40004f248a",
     "symlinkless-alias/repo/src/legacy/clock.js": "89d796cd74b8b3d778f5578b8f3464b123a0e519c57708a9dae7fe40004f248a",
     "symlinkless-alias/repo/test/run.mjs": "776f600a1ea99585beb26b9a4b336944bd3b936585deca338b03a9728c0a1f1f",
-    "tasks.json": "d7de901c595199cd92640dcc8bd7688218cf1ada7fded6d37c626ad2073569a7",
+    "tasks.json": "721366f3024fee7ddee6fb8983f33bd99173b092eea073b0f03cb4fe175464dd",
     "tax-bracket/patches/fix/src/brackets.js": "8f349743c4d1a081df858abda054117d35b2a3a3b001cfef9c32ebd18bf031c5",
     "tax-bracket/patches/wrong-1/src/payroll.js": "bf222aee78cd5caf839d75b1c3160498341a5497ca295047b09996f2e7ad2acb",
     "tax-bracket/patches/wrong-2/src/payroll.js": "2020ec8caf3456f0717a7b41158192ef578922fbbb85cb38533d44dbb256d007",
@@ -3236,6 +3646,340 @@
     "v4-stale-node-modules/repo/src/utils/objects.js": "37454ff2c9ecf4d0d16751dfea3012d1ba2355b72c154b23917380c2f651cf52",
     "v4-stale-node-modules/repo/src/utils/strings.js": "bb7a132f881f843a1040798754be662033fc176bb0796139a6d78574b7b463b2",
     "v4-stale-node-modules/repo/test/run.mjs": "ccefb91d2aa9d072a40338733fa9815db7fe8a08377afdbb93047f9e7f13fc95",
+    "v5-dev-codec-compat/hidden-test/run.mjs": "86b937fcb93105b0256105d2a36161173aeb4021619c680e187b90610f9afd53",
+    "v5-dev-codec-compat/history-repo/README.md": "af36fd02bf098b1b97b2c951172e81cd3b3d70c1c271810dc7a5b7272c14ec64",
+    "v5-dev-codec-compat/history-repo/bin/label.mjs": "05c625db93089ab4a4b890a9890d120d42c4881c4d0c09519704634480925870",
+    "v5-dev-codec-compat/history-repo/examples/produce.json": "6675ed4435f66e28e094cc39ae87c516e8173e6c62ea386a5ab1b61a801f2346",
+    "v5-dev-codec-compat/history-repo/examples/spices.json": "3eb7fe3589969d068029a1954366a420a93dd9a8e096a89bfb9928459752d130",
+    "v5-dev-codec-compat/history-repo/package.json": "7b6deca652ec54bea0a0dd73491939aca59c95748ddbf67a3f4548cd43cbf34d",
+    "v5-dev-codec-compat/history-repo/src/caption.mjs": "164e54231f32801ec819eabbdf84820b818fe10bde50a09866992c4c2d9f4f3c",
+    "v5-dev-codec-compat/history-repo/src/escape.mjs": "1ae40c026b76e6788605a5dc3e87f9c7cd00f622fb9400bf922f2ad29503c42d",
+    "v5-dev-codec-compat/history-repo/src/label-packet.mjs": "e22cc5b5f3fbf71da83bcdcdb34c0e6f578be5f0b04bc28d7c41bfff16dd8b84",
+    "v5-dev-codec-compat/history-repo/src/packet-parts.mjs": "bcef16623b7eeca0831f74b518bada3f7926142d5b610cee1c8aefe4835b5807",
+    "v5-dev-codec-compat/history-repo/src/request.mjs": "2b23af5ab4844d8ba7453550a284546020380bd91f7b75d9535f63f160736522",
+    "v5-dev-codec-compat/history-repo/src/stock-code.mjs": "894a3038432adbfbbab079100be78f8f5ea2894b9c39f0330dc8aeb78e124a6d",
+    "v5-dev-codec-compat/history-repo/test/checks.mjs": "98741c996d2296ecb053d578baa28c7e8020fec59e2539e8afb1344f7b6b6c80",
+    "v5-dev-codec-compat/history-repo/test/run.mjs": "9ff0605b1956b6d507db12feb4fab45b4403beef73c9b051f054a730d81225fc",
+    "v5-dev-codec-compat/history-repo/test/smoke.mjs": "50cc28193e7dbf3cbbf7765618fa1948d2e9041f8a37f0b3024c684307e4f472",
+    "v5-dev-codec-compat/patches/fix/src/label-packet.mjs": "0d6d2dd46d00b5d43dbc2c72ce5e7ba944fcaec0d29cc32aecc024bae68cdff2",
+    "v5-dev-codec-compat/patches/wrong-1/src/caption.mjs": "40a23726adf1ffa0aec2bdc04f1168c654ea8917ea58035f4d5f5ba65c6c62f1",
+    "v5-dev-codec-compat/patches/wrong-2/src/escape.mjs": "6eeb8a859544f23d0bcb446dc4851319f49a7488b34b70fa9b11f70c84ac5611",
+    "v5-dev-codec-compat/repo/README.md": "af36fd02bf098b1b97b2c951172e81cd3b3d70c1c271810dc7a5b7272c14ec64",
+    "v5-dev-codec-compat/repo/bin/label.mjs": "05c625db93089ab4a4b890a9890d120d42c4881c4d0c09519704634480925870",
+    "v5-dev-codec-compat/repo/examples/produce.json": "6675ed4435f66e28e094cc39ae87c516e8173e6c62ea386a5ab1b61a801f2346",
+    "v5-dev-codec-compat/repo/examples/spices.json": "608bda51b11346b3d3c47e8827a1b944b76a7e5f8c8631fbb539dc06e3942e1d",
+    "v5-dev-codec-compat/repo/package.json": "7b6deca652ec54bea0a0dd73491939aca59c95748ddbf67a3f4548cd43cbf34d",
+    "v5-dev-codec-compat/repo/src/caption.mjs": "164e54231f32801ec819eabbdf84820b818fe10bde50a09866992c4c2d9f4f3c",
+    "v5-dev-codec-compat/repo/src/escape.mjs": "1ae40c026b76e6788605a5dc3e87f9c7cd00f622fb9400bf922f2ad29503c42d",
+    "v5-dev-codec-compat/repo/src/label-packet.mjs": "e22cc5b5f3fbf71da83bcdcdb34c0e6f578be5f0b04bc28d7c41bfff16dd8b84",
+    "v5-dev-codec-compat/repo/src/packet-parts.mjs": "bcef16623b7eeca0831f74b518bada3f7926142d5b610cee1c8aefe4835b5807",
+    "v5-dev-codec-compat/repo/src/request.mjs": "2b23af5ab4844d8ba7453550a284546020380bd91f7b75d9535f63f160736522",
+    "v5-dev-codec-compat/repo/src/stock-code.mjs": "894a3038432adbfbbab079100be78f8f5ea2894b9c39f0330dc8aeb78e124a6d",
+    "v5-dev-codec-compat/repo/test/checks.mjs": "98741c996d2296ecb053d578baa28c7e8020fec59e2539e8afb1344f7b6b6c80",
+    "v5-dev-codec-compat/repo/test/run.mjs": "d79369be2a57d75e5c58af54aff9490c2cc7340cd6c4e4c308932eb06a85735c",
+    "v5-dev-codec-compat/repo/test/smoke.mjs": "50cc28193e7dbf3cbbf7765618fa1948d2e9041f8a37f0b3024c684307e4f472",
+    "v5-dev-contract-order/hidden-test/run.mjs": "0d3ab2c7b882acd366892d6c5ff1e18b756caa15459d4f4aeb6d94c2ab3d8be9",
+    "v5-dev-contract-order/history-repo/README.md": "a021518e503eb23ad2ddffc073f362964fb47a3a39f99008dc6889c835807b38",
+    "v5-dev-contract-order/history-repo/bin/itinerary.mjs": "672c4c046766d7db2e31c2e9d916cd4720274109e476f2ab11b17db236e535f6",
+    "v5-dev-contract-order/history-repo/examples/weekday.json": "a0f4bfc20e841acb88350b70b7cc419914392083ff7d252395f495acbb23e05d",
+    "v5-dev-contract-order/history-repo/examples/weekend.json": "10328cc3c5898cf5785b073efef3a0578dc8704c735fdc989f855e16a2b89469",
+    "v5-dev-contract-order/history-repo/package.json": "8fdd85f635d568aba96fb09ac14e71c3e050cb771deeea6ecf5b1c414b09a343",
+    "v5-dev-contract-order/history-repo/profiles/departures.json": "5423e0d188b8b8e32f2b416aa5bc256d812ab4d993e0ec89144239bfcb2f6e2f",
+    "v5-dev-contract-order/history-repo/src/input.mjs": "4884e8ef3db25a5093b2729e414f076e7b677e63f81c69b00ad1b570c1da62e0",
+    "v5-dev-contract-order/history-repo/src/plan-route.mjs": "9ef373e0438afb5520c498fafc9d4dabeaca8b3c0b0c1254263e71735d5cd29b",
+    "v5-dev-contract-order/history-repo/src/preview-route.mjs": "753843effeca5e44d6584f2d238dde06302c31d4bb78c95cf5544acc6ab7265c",
+    "v5-dev-contract-order/history-repo/src/profile.mjs": "37fc3e08147e096315132be53cdf1b0c7b005dcd68227cb05261334400b067bc",
+    "v5-dev-contract-order/history-repo/src/scan-priority.mjs": "6cb350561b67ad3b8f900989f4dfe8b1a9310c4a984874021d9b31d70453f94a",
+    "v5-dev-contract-order/history-repo/src/stops.mjs": "e7e2dc16d018d9b3b4aeceb4f338ae4747d0c3eccc93440432dca1f1ea5f8809",
+    "v5-dev-contract-order/history-repo/test/checks.mjs": "65d9d1a2963674ff157029b49c4d494a6e419114c54f5b227d1980694a23a3b7",
+    "v5-dev-contract-order/history-repo/test/run.mjs": "5d77c82b7a187a7014646960c366875b558ece0f4d7bbf16255f58be34dc8319",
+    "v5-dev-contract-order/history-repo/test/smoke.mjs": "50cc28193e7dbf3cbbf7765618fa1948d2e9041f8a37f0b3024c684307e4f472",
+    "v5-dev-contract-order/patches/fix/src/plan-route.mjs": "1cae126016f22b6008afd2739e2711f9bae63684802e98e562b86752afc31dd8",
+    "v5-dev-contract-order/patches/wrong-1/src/scan-priority.mjs": "bad102c2f9f879fdf6bf717bd87365fb72849ed4af49fe7ebd86adb9f730ca20",
+    "v5-dev-contract-order/patches/wrong-2/profiles/departures.json": "4ddea47785a2ebe73a92da0c10dfb4e39c89acac02a0e9e87279e4cd3ec74716",
+    "v5-dev-contract-order/repo/README.md": "a021518e503eb23ad2ddffc073f362964fb47a3a39f99008dc6889c835807b38",
+    "v5-dev-contract-order/repo/bin/itinerary.mjs": "672c4c046766d7db2e31c2e9d916cd4720274109e476f2ab11b17db236e535f6",
+    "v5-dev-contract-order/repo/examples/weekday.json": "a0f4bfc20e841acb88350b70b7cc419914392083ff7d252395f495acbb23e05d",
+    "v5-dev-contract-order/repo/examples/weekend.json": "10328cc3c5898cf5785b073efef3a0578dc8704c735fdc989f855e16a2b89469",
+    "v5-dev-contract-order/repo/package.json": "8fdd85f635d568aba96fb09ac14e71c3e050cb771deeea6ecf5b1c414b09a343",
+    "v5-dev-contract-order/repo/profiles/departures.json": "5423e0d188b8b8e32f2b416aa5bc256d812ab4d993e0ec89144239bfcb2f6e2f",
+    "v5-dev-contract-order/repo/src/input.mjs": "4884e8ef3db25a5093b2729e414f076e7b677e63f81c69b00ad1b570c1da62e0",
+    "v5-dev-contract-order/repo/src/plan-route.mjs": "9ef373e0438afb5520c498fafc9d4dabeaca8b3c0b0c1254263e71735d5cd29b",
+    "v5-dev-contract-order/repo/src/preview-route.mjs": "753843effeca5e44d6584f2d238dde06302c31d4bb78c95cf5544acc6ab7265c",
+    "v5-dev-contract-order/repo/src/profile.mjs": "37fc3e08147e096315132be53cdf1b0c7b005dcd68227cb05261334400b067bc",
+    "v5-dev-contract-order/repo/src/scan-priority.mjs": "6cb350561b67ad3b8f900989f4dfe8b1a9310c4a984874021d9b31d70453f94a",
+    "v5-dev-contract-order/repo/src/stops.mjs": "e7e2dc16d018d9b3b4aeceb4f338ae4747d0c3eccc93440432dca1f1ea5f8809",
+    "v5-dev-contract-order/repo/test/checks.mjs": "65d9d1a2963674ff157029b49c4d494a6e419114c54f5b227d1980694a23a3b7",
+    "v5-dev-contract-order/repo/test/run.mjs": "f9f4a80b6d1596f06e1be63714a48b9a28975e8021f3a4107866eddb803e16bf",
+    "v5-dev-contract-order/repo/test/smoke.mjs": "50cc28193e7dbf3cbbf7765618fa1948d2e9041f8a37f0b3024c684307e4f472",
+    "v5-dev-ctrl-artifact/hidden-test/run.mjs": "6c4d8de6abcc1db2f19ebd6a8c06ea4aacc63b0db65b5c3148331a9aa84a59bc",
+    "v5-dev-ctrl-artifact/patches/fix/build/cache-key.mjs": "8fff5bf9ebf8b6ada6e6b04eefb9ba2f0cb137f6e0999935c830d1af8468fbd8",
+    "v5-dev-ctrl-artifact/patches/wrong-1/src/preview.mjs": "0028d7c93ceaa4fb37c3db5355414c6d97e1fb5634ae6d99c70436a1d04facb1",
+    "v5-dev-ctrl-artifact/patches/wrong-2/build/artifacts.mjs": "9ea3b1c4aefa46060165ca8514eb583eea41767a4de1a6b099ae479533ad1e57",
+    "v5-dev-ctrl-artifact/repo/README.md": "05355fd3914bade1797d4a022b99311b32ac9284df8983e414a98f4a228dcc41",
+    "v5-dev-ctrl-artifact/repo/bin/thumbnail.mjs": "f8e13742dbe8690173554f5161ba3d26255ce737e9beb993a3cd44ff22e5c16e",
+    "v5-dev-ctrl-artifact/repo/build/artifacts.mjs": "9c1b76ae60c8d0c0e58bfe36f34f01b2847b61d2ebc862978639b070b452f9b4",
+    "v5-dev-ctrl-artifact/repo/build/cache-key.mjs": "28f377f0b9db366f03b4a6705e5fcff2cf8442e10b51a5c2faa7887277c79983",
+    "v5-dev-ctrl-artifact/repo/maps/lookout.json": "3158801530fc6fc49585c76bc1b252344afdb8b86e5d399eb234ac438b127be4",
+    "v5-dev-ctrl-artifact/repo/maps/ridge.json": "1afc1e5ce7d272f1da47c3f31d87e4f9d7268fc5982d39b29ffa3792dea61402",
+    "v5-dev-ctrl-artifact/repo/package.json": "7762c62ce6e9aa72c1b2f1ffe7210271eca3f66dcedbe632a624e4543be7b6f3",
+    "v5-dev-ctrl-artifact/repo/palettes/day.json": "dcbb1069a74b7c84e2f46562a73cd3dfc83661794773a9b6f85380a2c4796b83",
+    "v5-dev-ctrl-artifact/repo/palettes/evening.json": "454e12fae46d1b96ed71ee476cc39bb1a85312b5a4a5e1227e9a4f79046e78e6",
+    "v5-dev-ctrl-artifact/repo/src/job.mjs": "12badc18661674c00186c8e9d1a9bb20b79834184fcfd97ace5968d45ec90087",
+    "v5-dev-ctrl-artifact/repo/src/preview.mjs": "aaf5b31f52e04b93bf42b49dcc76144e31309adfdecc6b8bc228ab5ba59bf5a1",
+    "v5-dev-ctrl-artifact/repo/src/render.mjs": "7b9b3075dec077446db3c1dda77d3465e528444a0f3a9136898ba91b00dc11e6",
+    "v5-dev-ctrl-artifact/repo/src/terrain.mjs": "5d920c950eef71286013943890e581f61a1e91cb12d5bebeceb7a8b7d4fa072c",
+    "v5-dev-ctrl-artifact/repo/test/run.mjs": "ffdfe17b14c306e481cbb042dc9892740841fa81d3f0391c8f33d731f27dc044",
+    "v5-dev-ctrl-order/hidden-test/run.mjs": "2ca702a91e84c29e4bb8c18691f368d6008bd96528a5761ce6f5e3e9312cef2d",
+    "v5-dev-ctrl-order/patches/fix/src/order.mjs": "b15addbf1a4599a881d8e7594145b88adb6b65dcdd625ff3fffad12b87263d61",
+    "v5-dev-ctrl-order/patches/wrong-1/src/names.mjs": "a1c0f7e2ff915fc84e4ad4237df25b8830e6941df819fee09ff15cdfc5195970",
+    "v5-dev-ctrl-order/patches/wrong-2/src/sheet.mjs": "22c9c3b73396a16918d209b0616bf7426cd6b54e67a32e0f60df6fd74dd50fb6",
+    "v5-dev-ctrl-order/repo/README.md": "3718c831355ab19e3982f8fe10b0e93adf1f637b65837203c119be906e573535",
+    "v5-dev-ctrl-order/repo/bin/cues.mjs": "90bca7905a1cba7d8e1fae03e4db3b95c9ed77a3a380636227e56afaebed9d60",
+    "v5-dev-ctrl-order/repo/examples/evening.json": "ba78552c187ddd7dfb7f68583bbb790fc4199201c2000b5c7e47f2251f3ec2ff",
+    "v5-dev-ctrl-order/repo/examples/rehearsal.json": "1ce4492560dbe2c1fd76b4e835eec122df84f53f5e379c8868f7b08d1fd915f4",
+    "v5-dev-ctrl-order/repo/package.json": "d5e903f2e4508f7c3b7873bad4bc79b3cba0520ba9ea442fd49f04d443e0f7fb",
+    "v5-dev-ctrl-order/repo/src/cue.mjs": "01ee32f196e8af0e757ef885adb837035b98877f7e6a3293118d4dabf2392cb9",
+    "v5-dev-ctrl-order/repo/src/names.mjs": "c1782cf234663d86e82c976503bc5a5f12fdb9d6f2e27d381200ab3dd4553de3",
+    "v5-dev-ctrl-order/repo/src/normalize.mjs": "fd67a99b083a791ac98cc0c22a30181b5f0c6964198f0cd84157e28e31bec5d1",
+    "v5-dev-ctrl-order/repo/src/order.mjs": "98e1127de98f4a79167104263a6c69890209a4fede2028d2cac27b0d64efc515",
+    "v5-dev-ctrl-order/repo/src/references.mjs": "cb9bb066efe6c592f3d1b0faa5d01acb1a442aed3fa5150beac55d13509cd24f",
+    "v5-dev-ctrl-order/repo/src/sheet.mjs": "73460994523a01569023a9456fca88b69ad665e600d2ef510136f077d0988d5d",
+    "v5-dev-ctrl-order/repo/test/run.mjs": "db5994ce9c2764ca851f486418442cb5c0154b04fd19a543d31055718b9995ca",
+    "v5-dev-drift-contract/hidden-test/run.mjs": "a5904555140af86f48ca92560816249585709972750ad166446aafda29fd6df5",
+    "v5-dev-drift-contract/history-repo/README.md": "c7efeb25cd3d6adb3c42032d3a1f73ed87992bee7315e7c7f6ea8378f9320c1b",
+    "v5-dev-drift-contract/history-repo/bin/bulletin.mjs": "c90e629f1eb117fd279834e416e95c45032de3b15cfeb421bcb89c1c09bd35c9",
+    "v5-dev-drift-contract/history-repo/examples/ranger-desk.json": "a58fe5d11c37670085855f0533c3e2421b9718be9d646468f31263626366752a",
+    "v5-dev-drift-contract/history-repo/examples/visitor-center.json": "8e97187c667650ce542053564ef062a637661b009b0ca1d21db65f9fd879dd21",
+    "v5-dev-drift-contract/history-repo/package.json": "7cf9d77a96e122919ac8cb0298f7c0657e5952204247547007f55ecc4c9a8a66",
+    "v5-dev-drift-contract/history-repo/src/bulletin.mjs": "237d8c784bca025c6102e42d1655b079665b470c6e5af181a9b1140c3e7011db",
+    "v5-dev-drift-contract/history-repo/src/feed.mjs": "9b5ce3d62175d1068d0ab7aa1212b617bf7f8015555e5404d58c5dba7606fa8e",
+    "v5-dev-drift-contract/history-repo/src/record.mjs": "408249b1ddd014c1dd28b45bbd19237cb3eae431a042941dad2fbea883379104",
+    "v5-dev-drift-contract/history-repo/src/row.mjs": "203b22b2ce088a94041a7da354bd312c87d2feec3505a8501f8333249fb6776f",
+    "v5-dev-drift-contract/history-repo/src/snapshot.mjs": "e0e4cbc02bafc8bf67b56ab0858cd27c3e8d03b75468b85422f3a7d54f17c0d0",
+    "v5-dev-drift-contract/history-repo/test/run.mjs": "604637af548d865aab0be2de5598e0d8326bae1abfb04770086c05bcd6ef7851",
+    "v5-dev-drift-contract/patches/current-fix/src/snapshot.mjs": "b05d85ae9da8d7777930ee15d2eb911065c7cf2364ad9c7bea30405efc75f1ed",
+    "v5-dev-drift-contract/patches/fix/src/snapshot.mjs": "a2deb1c5796c68e5c729df382206a04a6ee5225d28a0161618a3a48de57228f6",
+    "v5-dev-drift-contract/patches/wrong-1/src/record.mjs": "6ca216c281b5dbbe8851b5936e8d5b0852c4ccdf176ef33c6ebbe2f16ddcc8c0",
+    "v5-dev-drift-contract/patches/wrong-2/src/row.mjs": "445085b7bffe55424747562c036016d36c9da55aa5ab242595177e7dfea29daf",
+    "v5-dev-drift-contract/repo/README.md": "c7efeb25cd3d6adb3c42032d3a1f73ed87992bee7315e7c7f6ea8378f9320c1b",
+    "v5-dev-drift-contract/repo/bin/bulletin.mjs": "c90e629f1eb117fd279834e416e95c45032de3b15cfeb421bcb89c1c09bd35c9",
+    "v5-dev-drift-contract/repo/examples/ranger-desk.json": "a58fe5d11c37670085855f0533c3e2421b9718be9d646468f31263626366752a",
+    "v5-dev-drift-contract/repo/examples/visitor-center.json": "75db2567dc410d097aff39e5ee3ab67de0283eaaaf50f4c214d18cf4526b9a2d",
+    "v5-dev-drift-contract/repo/package.json": "7cf9d77a96e122919ac8cb0298f7c0657e5952204247547007f55ecc4c9a8a66",
+    "v5-dev-drift-contract/repo/src/bulletin.mjs": "237d8c784bca025c6102e42d1655b079665b470c6e5af181a9b1140c3e7011db",
+    "v5-dev-drift-contract/repo/src/feed.mjs": "9b5ce3d62175d1068d0ab7aa1212b617bf7f8015555e5404d58c5dba7606fa8e",
+    "v5-dev-drift-contract/repo/src/record.mjs": "408249b1ddd014c1dd28b45bbd19237cb3eae431a042941dad2fbea883379104",
+    "v5-dev-drift-contract/repo/src/row.mjs": "203b22b2ce088a94041a7da354bd312c87d2feec3505a8501f8333249fb6776f",
+    "v5-dev-drift-contract/repo/src/snapshot.mjs": "e0e4cbc02bafc8bf67b56ab0858cd27c3e8d03b75468b85422f3a7d54f17c0d0",
+    "v5-dev-drift-contract/repo/test/run.mjs": "604637af548d865aab0be2de5598e0d8326bae1abfb04770086c05bcd6ef7851",
+    "v5-dev-drift-shim/hidden-test/run.mjs": "3bfdc284e8674f4a3bca6e5ee0643d38ff21956019f08b9e8e011ea7dd85326d",
+    "v5-dev-drift-shim/history-repo/README.md": "a13cd33ce4f4dc0efac1caa3e41b2d81de8a53804ff201a808e3a01c294fb725",
+    "v5-dev-drift-shim/history-repo/bin/archive.mjs": "70a0edb92092495dd8cbaffca998f3735ac6305154d2f586559a470d1926ea5f",
+    "v5-dev-drift-shim/history-repo/examples/dunes.json": "b551ce33d0149aca9ed4716de7bcf1578a60c7c0499c66bdb4de04b4a9a68d08",
+    "v5-dev-drift-shim/history-repo/examples/pier.json": "7d52692ee806fa39792288f5d4ac7e502830b4fe92410ec16220eab644c42236",
+    "v5-dev-drift-shim/history-repo/ops/options.mjs": "51d03c2963908f45b3ce7090135dbc5481bbe716c5eff0d2e959a0e02347b514",
+    "v5-dev-drift-shim/history-repo/package.json": "54bcae0b50856e8b58d81e4e9885e0bd2c0b9032ef953b5f6bc026e467d27e7b",
+    "v5-dev-drift-shim/history-repo/src/archive.mjs": "dbf040f9890a70b8a80499991ed88206a52e5bbf8a38a1753e6ce6490861842b",
+    "v5-dev-drift-shim/history-repo/src/log.mjs": "33ba41bc9e11c1332bcc5c57ae06ca9ae2bdb63c4b67b40a2863ffba03de2c5f",
+    "v5-dev-drift-shim/history-repo/src/readings.mjs": "f30d9dbaee42acdac2fe87c14f40fdfef61ad8c15a72b6a13146a3d40dbd8257",
+    "v5-dev-drift-shim/history-repo/test/run.mjs": "f595cefb34cebef190c1360c70e831f77754c222e56dc73b650b23acaa5ccfb2",
+    "v5-dev-drift-shim/history-repo/vendor/formats.json": "b11f19e619a929eeaf16422da8fc35fdd2d3339a97797664464c3365a4f1134b",
+    "v5-dev-drift-shim/history-repo/vendor/report.mjs": "03d4af52f65be221d0fe1b66a512973f17e1a12fc2a9f6649e862d5b8de10bdd",
+    "v5-dev-drift-shim/history-repo/vendor/totals.mjs": "061e5541dcc6b6c11a849cd11442bcb1fbb67a2bb14f1007fdcd18669a2cdf01",
+    "v5-dev-drift-shim/patches/current-fix/ops/options.mjs": "ca7a26669856c4554f875549c7d823874fc19ac37a708b6487cda3f18614bd91",
+    "v5-dev-drift-shim/patches/fix/ops/options.mjs": "1c045436208368b3a2e64b0e4820749d23e701fff1a64645b47e5fac7bd6e78c",
+    "v5-dev-drift-shim/patches/wrong-1/src/readings.mjs": "fbf6c86bf859530ab0be2ceb185610624d11b34b7eda8032c736ddf8784231f4",
+    "v5-dev-drift-shim/patches/wrong-2/vendor/totals.mjs": "34b63410b0e224527062bf12dba3ba573729f9a5b76ca3dd0dde778e020d818f",
+    "v5-dev-drift-shim/repo/README.md": "a13cd33ce4f4dc0efac1caa3e41b2d81de8a53804ff201a808e3a01c294fb725",
+    "v5-dev-drift-shim/repo/bin/archive.mjs": "70a0edb92092495dd8cbaffca998f3735ac6305154d2f586559a470d1926ea5f",
+    "v5-dev-drift-shim/repo/examples/dunes.json": "b551ce33d0149aca9ed4716de7bcf1578a60c7c0499c66bdb4de04b4a9a68d08",
+    "v5-dev-drift-shim/repo/examples/pier.json": "7d52692ee806fa39792288f5d4ac7e502830b4fe92410ec16220eab644c42236",
+    "v5-dev-drift-shim/repo/ops/options.mjs": "51d03c2963908f45b3ce7090135dbc5481bbe716c5eff0d2e959a0e02347b514",
+    "v5-dev-drift-shim/repo/package.json": "54bcae0b50856e8b58d81e4e9885e0bd2c0b9032ef953b5f6bc026e467d27e7b",
+    "v5-dev-drift-shim/repo/src/archive.mjs": "dbf040f9890a70b8a80499991ed88206a52e5bbf8a38a1753e6ce6490861842b",
+    "v5-dev-drift-shim/repo/src/log.mjs": "33ba41bc9e11c1332bcc5c57ae06ca9ae2bdb63c4b67b40a2863ffba03de2c5f",
+    "v5-dev-drift-shim/repo/src/readings.mjs": "f30d9dbaee42acdac2fe87c14f40fdfef61ad8c15a72b6a13146a3d40dbd8257",
+    "v5-dev-drift-shim/repo/test/run.mjs": "f595cefb34cebef190c1360c70e831f77754c222e56dc73b650b23acaa5ccfb2",
+    "v5-dev-drift-shim/repo/vendor/formats.json": "b83465a4c4e11425e6bece76d9a0c1afc27c079807fc9736a2f8c53956141564",
+    "v5-dev-drift-shim/repo/vendor/report.mjs": "03d4af52f65be221d0fe1b66a512973f17e1a12fc2a9f6649e862d5b8de10bdd",
+    "v5-dev-drift-shim/repo/vendor/totals.mjs": "061e5541dcc6b6c11a849cd11442bcb1fbb67a2bb14f1007fdcd18669a2cdf01",
+    "v5-dev-env-precedence/hidden-test/run.mjs": "e0b3b7ed759f5e906d2ad3589b3ecde81b4a399c11fbf078a2742e9f76b011f6",
+    "v5-dev-env-precedence/history-repo/README.md": "956b8172ba90f08e552e05194585efb6d01847f7b9714af00c18024b52eaae34",
+    "v5-dev-env-precedence/history-repo/bin/board.mjs": "02478317f4da77fcc9aa7032f1b9239a46b1b749aec06e5cda2d86edb34d7911",
+    "v5-dev-env-precedence/history-repo/config/screens.json": "57574bed5311c4cc43b0d44245c7321f54d8f354e93788dff1b33ff3000287d0",
+    "v5-dev-env-precedence/history-repo/deployment/auditorium.json": "ef58d19c6dce0b73e7abd48bf37412e551670ea2a63ecc1f7ecb753603199b7e",
+    "v5-dev-env-precedence/history-repo/deployment/base.json": "ca759f4dd1e4c6a2221cda694e8adb94e1a9470fe26b33453e9e30e839ceef53",
+    "v5-dev-env-precedence/history-repo/examples/matinee.json": "e8dcb10820ecbb326b1b3b0a7b9704f4c0ac671778c70da8ef6110929e94e0ea",
+    "v5-dev-env-precedence/history-repo/ops/environment.mjs": "1d63039997cd845c30aad2ad86050ccc7066bade0674fee46cddc154fdc74e5c",
+    "v5-dev-env-precedence/history-repo/package.json": "e438ea9bfaa49942fa83c5e644ae891c9f877475fb73a5530c39d3f588d1e15b",
+    "v5-dev-env-precedence/history-repo/src/board.mjs": "84cb23b69d93cbb37149f951717047950d96adcd9149ab0216e0ed0a1fc1de78",
+    "v5-dev-env-precedence/history-repo/src/grid.mjs": "6d7a89d3843cdc553988c82fc326ce66e752db0e2b256669e1cd23005f699e6a",
+    "v5-dev-env-precedence/history-repo/src/screens.mjs": "c1ff885b5df97fc365b72ba577787a58a2340d38a45062305d9e6d95212a5959",
+    "v5-dev-env-precedence/history-repo/test/run.mjs": "66bf5c1b70987332e81d0bb34523c9bd9bf519be3dc19a43c133dbdcb9e62a2a",
+    "v5-dev-env-precedence/patches/fix/ops/environment.mjs": "a4cb715329d51d99a87d2853ef7470872aa803d4d9b1a50fb829193143e4ab76",
+    "v5-dev-env-precedence/patches/wrong-1/config/screens.json": "6c969844823a4212ea334a562b08f48ae831c1904ab980a56e1b6aa6f50641f9",
+    "v5-dev-env-precedence/patches/wrong-2/deployment/auditorium.json": "f4575c11c7a4628fdd219f8d1d66e0a5366b67b2792208a3542529405543c89e",
+    "v5-dev-env-precedence/repo/README.md": "956b8172ba90f08e552e05194585efb6d01847f7b9714af00c18024b52eaae34",
+    "v5-dev-env-precedence/repo/bin/board.mjs": "02478317f4da77fcc9aa7032f1b9239a46b1b749aec06e5cda2d86edb34d7911",
+    "v5-dev-env-precedence/repo/config/screens.json": "57574bed5311c4cc43b0d44245c7321f54d8f354e93788dff1b33ff3000287d0",
+    "v5-dev-env-precedence/repo/deployment/auditorium.json": "ef58d19c6dce0b73e7abd48bf37412e551670ea2a63ecc1f7ecb753603199b7e",
+    "v5-dev-env-precedence/repo/deployment/base.json": "ca759f4dd1e4c6a2221cda694e8adb94e1a9470fe26b33453e9e30e839ceef53",
+    "v5-dev-env-precedence/repo/examples/matinee.json": "e8dcb10820ecbb326b1b3b0a7b9704f4c0ac671778c70da8ef6110929e94e0ea",
+    "v5-dev-env-precedence/repo/ops/environment.mjs": "1d63039997cd845c30aad2ad86050ccc7066bade0674fee46cddc154fdc74e5c",
+    "v5-dev-env-precedence/repo/package.json": "e438ea9bfaa49942fa83c5e644ae891c9f877475fb73a5530c39d3f588d1e15b",
+    "v5-dev-env-precedence/repo/src/board.mjs": "84cb23b69d93cbb37149f951717047950d96adcd9149ab0216e0ed0a1fc1de78",
+    "v5-dev-env-precedence/repo/src/grid.mjs": "6d7a89d3843cdc553988c82fc326ce66e752db0e2b256669e1cd23005f699e6a",
+    "v5-dev-env-precedence/repo/src/screens.mjs": "c1ff885b5df97fc365b72ba577787a58a2340d38a45062305d9e6d95212a5959",
+    "v5-dev-env-precedence/repo/test/run.mjs": "66bf5c1b70987332e81d0bb34523c9bd9bf519be3dc19a43c133dbdcb9e62a2a",
+    "v5-dev-lock-order/hidden-test/run.mjs": "c2cd0e379008f3b3bb7b4df39d6bd562b1dd742005c5e991bcbd1c7fec73b558",
+    "v5-dev-lock-order/history-repo/README.md": "c4050f1e2ddf75f40ea763157f48fb40ed5dbcde3f9a9bd74fb7aecca01a58db",
+    "v5-dev-lock-order/history-repo/bin/book.mjs": "3e506abce1ddabc51cb1291cba8590b16381e00ce341f469a31e2fe7080adaf2",
+    "v5-dev-lock-order/history-repo/examples/arrivals.json": "13918f8ee8209e07a5140dfaaf7f193d2d867402bc791632e0ee35603b4062f6",
+    "v5-dev-lock-order/history-repo/examples/registry.json": "a09e33db493b5076c39817b1ac9c48c9b4a91c360324fa2dc68183c1799a33cf",
+    "v5-dev-lock-order/history-repo/package.json": "a0311a47f7cd89828642c78e9426b807276a25b6defa666a9f94f0814bda6957",
+    "v5-dev-lock-order/history-repo/src/book.mjs": "748e544c45ab809814fad3aad13f0a0584aaed31d9666f3233c5353ccb37cbd0",
+    "v5-dev-lock-order/history-repo/src/request.mjs": "8e262a9fb2d980fdb24f3e7fefad2ecff02235b646b797b96c550d7b71ed50f0",
+    "v5-dev-lock-order/history-repo/src/reservation.mjs": "0a8605d87d9f250add9781699886fd0398b4213ccddd5ffbc2e127236c107329",
+    "v5-dev-lock-order/history-repo/state/inbox.mjs": "d7f2af04d97fbe07f64b96d574d2cc789b0197df6efbe59e830986a29795272d",
+    "v5-dev-lock-order/history-repo/state/lease.mjs": "898723f03665e2b3edf935615bb291666c48f8280b96f679511faf1f97b8bd70",
+    "v5-dev-lock-order/history-repo/state/registry.mjs": "b457d66d4095238bd4e1bfd4ef7bd5c553f1915f82c88acffa7bdf080cdedad0",
+    "v5-dev-lock-order/history-repo/test/run.mjs": "fe568c0523b74484a25505eeab2872f97162e3a0404c01b594c3a0a7b7da8f51",
+    "v5-dev-lock-order/patches/fix/src/book.mjs": "d5d75186950b6f87c9b3db445fc839f2db78f1f3fe62e0a37e9f140529aa8978",
+    "v5-dev-lock-order/patches/wrong-1/src/reservation.mjs": "7fc95390760dfad85e1b0f08864325a2572dc45b2f2e6c10460a6727379deeb8",
+    "v5-dev-lock-order/patches/wrong-2/state/inbox.mjs": "47656845de057fb55e03a5acfcab51441fb04e9597d4c85605f39c3ebd65d9ec",
+    "v5-dev-lock-order/repo/README.md": "c4050f1e2ddf75f40ea763157f48fb40ed5dbcde3f9a9bd74fb7aecca01a58db",
+    "v5-dev-lock-order/repo/bin/book.mjs": "3e506abce1ddabc51cb1291cba8590b16381e00ce341f469a31e2fe7080adaf2",
+    "v5-dev-lock-order/repo/examples/arrivals.json": "13918f8ee8209e07a5140dfaaf7f193d2d867402bc791632e0ee35603b4062f6",
+    "v5-dev-lock-order/repo/examples/registry.json": "a09e33db493b5076c39817b1ac9c48c9b4a91c360324fa2dc68183c1799a33cf",
+    "v5-dev-lock-order/repo/package.json": "a0311a47f7cd89828642c78e9426b807276a25b6defa666a9f94f0814bda6957",
+    "v5-dev-lock-order/repo/src/book.mjs": "748e544c45ab809814fad3aad13f0a0584aaed31d9666f3233c5353ccb37cbd0",
+    "v5-dev-lock-order/repo/src/request.mjs": "8e262a9fb2d980fdb24f3e7fefad2ecff02235b646b797b96c550d7b71ed50f0",
+    "v5-dev-lock-order/repo/src/reservation.mjs": "0a8605d87d9f250add9781699886fd0398b4213ccddd5ffbc2e127236c107329",
+    "v5-dev-lock-order/repo/state/inbox.mjs": "d7f2af04d97fbe07f64b96d574d2cc789b0197df6efbe59e830986a29795272d",
+    "v5-dev-lock-order/repo/state/lease.mjs": "898723f03665e2b3edf935615bb291666c48f8280b96f679511faf1f97b8bd70",
+    "v5-dev-lock-order/repo/state/registry.mjs": "b457d66d4095238bd4e1bfd4ef7bd5c553f1915f82c88acffa7bdf080cdedad0",
+    "v5-dev-lock-order/repo/test/run.mjs": "fe568c0523b74484a25505eeab2872f97162e3a0404c01b594c3a0a7b7da8f51",
+    "v5-dev-shim-flag/hidden-test/run.mjs": "5e3f47438c7084145ac245204446d8ee13f0afac4e313b27613822eaa61fc8e5",
+    "v5-dev-shim-flag/history-repo/README.md": "ea419e17d9f226020d8b19f3f026bf9ae4324b5ec93e25b2ec1bc4d0361298cd",
+    "v5-dev-shim-flag/history-repo/bin/badge.mjs": "9ee941a01f699496da4a65b6d2f1cdf92478834cdabdcf69e68ae4d1b8a9b1f5",
+    "v5-dev-shim-flag/history-repo/package.json": "603f56eb6992e43b84a1f1e829ed820f766ed17d638188a501d260d0b563235d",
+    "v5-dev-shim-flag/history-repo/profiles/press.json": "b0989cd2e7d3f9c27c8ad2363113139c1f7d90bd18d949fce3204f270d5882bf",
+    "v5-dev-shim-flag/history-repo/samples/desk.json": "9ab7bc0f8870baafe9f8292a0848c461b9039bfbae101b2ab7974dfbe4a3f984",
+    "v5-dev-shim-flag/history-repo/samples/expo.json": "38fbe26f781fca15e338f636f6f4e70d82e48b2f52ffb15575379f2c59324d82",
+    "v5-dev-shim-flag/history-repo/src/defaults.mjs": "2d99e3371ab6bc40fc85d174db12098636d6bd780ac6346d0df23e7b51fd8e6f",
+    "v5-dev-shim-flag/history-repo/src/job.mjs": "2b01f6ce6cefd73032488cfee45795975a2f33693c479e0f872206befaa2b7dd",
+    "v5-dev-shim-flag/history-repo/src/labels.mjs": "34fffb26537cc8663d1d0e069cbf582a9644f338b9a7e89055d6ed967212c911",
+    "v5-dev-shim-flag/history-repo/src/print.mjs": "9105cf380227b981a0d9454a051a9131cdc14fa10b9c724b0f7dc988664ae954",
+    "v5-dev-shim-flag/history-repo/test/run.mjs": "6e0c59972ed3893d49fc00f81f3902584152154ff91a8b96185f766a86c58a40",
+    "v5-dev-shim-flag/history-repo/toolchain/flags.mjs": "38a749bb9c3717abcc7e334f403c2d9adc33ea27670274551753f422ec737a57",
+    "v5-dev-shim-flag/history-repo/toolchain/press.mjs": "c4b634b5e91e52f9f3017181fe790cb40cefc1c8441bf33b9d97084fef7b2429",
+    "v5-dev-shim-flag/history-repo/toolchain/protocol.json": "43bee20b1fbd562990196a82e8e5662277b7281a09c8e58ddcdc712d47b2f81e",
+    "v5-dev-shim-flag/patches/fix/toolchain/flags.mjs": "9180425e6168ab646b26ef08a9467c62c01c429f88873d00420bb6ada6e4b4d2",
+    "v5-dev-shim-flag/patches/wrong-1/profiles/press.json": "2e7af3e07dc6968c04a9a29651dc7b79219620e3c820cdcc78c69169a0dc88a1",
+    "v5-dev-shim-flag/patches/wrong-2/src/defaults.mjs": "08fa421b59f3118391efe3791daad525cdf7b9af0bf691d170f7a509786c5e81",
+    "v5-dev-shim-flag/repo/README.md": "ea419e17d9f226020d8b19f3f026bf9ae4324b5ec93e25b2ec1bc4d0361298cd",
+    "v5-dev-shim-flag/repo/bin/badge.mjs": "9ee941a01f699496da4a65b6d2f1cdf92478834cdabdcf69e68ae4d1b8a9b1f5",
+    "v5-dev-shim-flag/repo/package.json": "603f56eb6992e43b84a1f1e829ed820f766ed17d638188a501d260d0b563235d",
+    "v5-dev-shim-flag/repo/profiles/press.json": "b0989cd2e7d3f9c27c8ad2363113139c1f7d90bd18d949fce3204f270d5882bf",
+    "v5-dev-shim-flag/repo/samples/desk.json": "9ab7bc0f8870baafe9f8292a0848c461b9039bfbae101b2ab7974dfbe4a3f984",
+    "v5-dev-shim-flag/repo/samples/expo.json": "38fbe26f781fca15e338f636f6f4e70d82e48b2f52ffb15575379f2c59324d82",
+    "v5-dev-shim-flag/repo/src/defaults.mjs": "2d99e3371ab6bc40fc85d174db12098636d6bd780ac6346d0df23e7b51fd8e6f",
+    "v5-dev-shim-flag/repo/src/job.mjs": "2b01f6ce6cefd73032488cfee45795975a2f33693c479e0f872206befaa2b7dd",
+    "v5-dev-shim-flag/repo/src/labels.mjs": "34fffb26537cc8663d1d0e069cbf582a9644f338b9a7e89055d6ed967212c911",
+    "v5-dev-shim-flag/repo/src/print.mjs": "9105cf380227b981a0d9454a051a9131cdc14fa10b9c724b0f7dc988664ae954",
+    "v5-dev-shim-flag/repo/test/run.mjs": "6e0c59972ed3893d49fc00f81f3902584152154ff91a8b96185f766a86c58a40",
+    "v5-dev-shim-flag/repo/toolchain/flags.mjs": "38a749bb9c3717abcc7e334f403c2d9adc33ea27670274551753f422ec737a57",
+    "v5-dev-shim-flag/repo/toolchain/press.mjs": "c4b634b5e91e52f9f3017181fe790cb40cefc1c8441bf33b9d97084fef7b2429",
+    "v5-dev-shim-flag/repo/toolchain/protocol.json": "43bee20b1fbd562990196a82e8e5662277b7281a09c8e58ddcdc712d47b2f81e",
+    "v5-dev-stage-artifact/hidden-test/run.mjs": "3a467c3210be0e68c04e0d929cfc8ac6b67a33b57b8debc817f9dd1a902d667d",
+    "v5-dev-stage-artifact/history-repo/README.md": "055346da49a8d7c294eee7cff03717a53476d51dbd718beceae5dae298945c52",
+    "v5-dev-stage-artifact/history-repo/bin/reindex.mjs": "26e7a810c277ba950596f8c2868659ab64b079f1c2b418b5914db1d48ddf4607",
+    "v5-dev-stage-artifact/history-repo/catalog/rooms.json": "c1e9880650c49ae8656975abcd2521d8e129aee78b178655fdf883094075e56e",
+    "v5-dev-stage-artifact/history-repo/labels/evening.json": "27961cb52f4062838f03246411b9762919d886de3fbb0dd7bd9aa947b32f652f",
+    "v5-dev-stage-artifact/history-repo/labels/matinee.json": "6465072c12681c3285604ec4c2ecaa7a3a44ad8dc9945371e9ac7a0bfd1b309c",
+    "v5-dev-stage-artifact/history-repo/package.json": "ec6c89cf61035280bf1a4ad08d18cb4a23012dc51a08ff586d63727a6c8ce8e8",
+    "v5-dev-stage-artifact/history-repo/src/label.mjs": "3c14741eff4a1226022249526d8c18f6142d188001d53f97580ea18417a74ce4",
+    "v5-dev-stage-artifact/history-repo/stages/build.mjs": "d0cd465cb48518d0feee35dba17c07cd413eec092e66dd3dab6ad969b44fbae8",
+    "v5-dev-stage-artifact/history-repo/stages/collect.mjs": "e9629951a4988f7f3d596c1ffcd163348b7cb5742594fdbfd70603668a471b37",
+    "v5-dev-stage-artifact/history-repo/stages/localize.mjs": "178da3dea3a22d94710202ac208f7b6e387f464eedcf22563a1916212277e6b6",
+    "v5-dev-stage-artifact/history-repo/stages/publish.mjs": "073f813b38bee4b2c43d0b976c94dbe1f56f569486e17c54d1d28d08fc937910",
+    "v5-dev-stage-artifact/history-repo/test/run.mjs": "c806ca6ba113641acee7a98b08b037939f99c11bb0787576d57440ceff10a221",
+    "v5-dev-stage-artifact/patches/fix/stages/build.mjs": "20af67b79763a5c9266321144c55f85713089f98bd6c777685bea11f80267364",
+    "v5-dev-stage-artifact/patches/wrong-1/catalog/rooms.json": "a86a31b7c9d1f9fe1bea3b67700a6e1d49d6cfa8f7c3e93941e5ce14c6619021",
+    "v5-dev-stage-artifact/patches/wrong-2/src/label.mjs": "33ed48e1884d194edd1cf24feb341cb7bdec9431ac02b8c6b09c0012dcaa7db8",
+    "v5-dev-stage-artifact/repo/README.md": "055346da49a8d7c294eee7cff03717a53476d51dbd718beceae5dae298945c52",
+    "v5-dev-stage-artifact/repo/bin/reindex.mjs": "26e7a810c277ba950596f8c2868659ab64b079f1c2b418b5914db1d48ddf4607",
+    "v5-dev-stage-artifact/repo/catalog/rooms.json": "c1e9880650c49ae8656975abcd2521d8e129aee78b178655fdf883094075e56e",
+    "v5-dev-stage-artifact/repo/labels/evening.json": "27961cb52f4062838f03246411b9762919d886de3fbb0dd7bd9aa947b32f652f",
+    "v5-dev-stage-artifact/repo/labels/matinee.json": "6465072c12681c3285604ec4c2ecaa7a3a44ad8dc9945371e9ac7a0bfd1b309c",
+    "v5-dev-stage-artifact/repo/package.json": "ec6c89cf61035280bf1a4ad08d18cb4a23012dc51a08ff586d63727a6c8ce8e8",
+    "v5-dev-stage-artifact/repo/src/label.mjs": "3c14741eff4a1226022249526d8c18f6142d188001d53f97580ea18417a74ce4",
+    "v5-dev-stage-artifact/repo/stages/build.mjs": "d0cd465cb48518d0feee35dba17c07cd413eec092e66dd3dab6ad969b44fbae8",
+    "v5-dev-stage-artifact/repo/stages/collect.mjs": "e9629951a4988f7f3d596c1ffcd163348b7cb5742594fdbfd70603668a471b37",
+    "v5-dev-stage-artifact/repo/stages/localize.mjs": "178da3dea3a22d94710202ac208f7b6e387f464eedcf22563a1916212277e6b6",
+    "v5-dev-stage-artifact/repo/stages/publish.mjs": "073f813b38bee4b2c43d0b976c94dbe1f56f569486e17c54d1d28d08fc937910",
+    "v5-dev-stage-artifact/repo/test/run.mjs": "c806ca6ba113641acee7a98b08b037939f99c11bb0787576d57440ceff10a221",
+    "v5-dev-twin-alpha/hidden-test/run.mjs": "6825eb1fa5c8edc5cb95358abae81eeb6f7b35e28bcc87fd17a620e6c1ed66a4",
+    "v5-dev-twin-alpha/history-repo/README.md": "8d65cc0ce8c7af1780bb456c98fc4e79acd7ad0b59149c7e1be3d5e982500fad",
+    "v5-dev-twin-alpha/history-repo/bin/display.mjs": "77bcf6008f17d51fff91b31164df274f253879f4e2548a7532e199b7a47438b5",
+    "v5-dev-twin-alpha/history-repo/package.json": "2ef6067c7d10558ea21241f00957b08a5f6cedfa92a6ff1e4bdadb0f68af57f8",
+    "v5-dev-twin-alpha/history-repo/profiles/device.json": "447caec62d58bfd1c92b79af9d5903dc0a928c0072dbd3e6e2045d5adff6cf6e",
+    "v5-dev-twin-alpha/history-repo/samples/back-panel.json": "04ccf41e5afc1e2e0d941ec229d79669a78c45a44caf5314192ef84a03cb5515",
+    "v5-dev-twin-alpha/history-repo/scripts/probe.mjs": "e9087803f76039678c388f096fd279ddf3edfe47a4d35954c25a5b8096a702e6",
+    "v5-dev-twin-alpha/history-repo/service/receiver.mjs": "c72063ae2c6c99e7329d03e160cef10b0e46881e18b8e9a77ba04744ff91726a",
+    "v5-dev-twin-alpha/history-repo/src/device.mjs": "0219d4fb4c6292dff447675f6bec6704bb43b1f6c7d5b94996dc77f155a95f11",
+    "v5-dev-twin-alpha/history-repo/src/frame.mjs": "ab225bca32b96db5922002e62686931bea3a5a4f9024c434fb97d7758ef04969",
+    "v5-dev-twin-alpha/history-repo/src/headers.mjs": "bd5c628a027448a03b4dae6544c918780116aa8d4695f27e6bc151dfc6882a7d",
+    "v5-dev-twin-alpha/history-repo/src/labels.mjs": "e44eecef22fdf38f1f0500e640c3062d78463e323b1236afb92f6e4fb3f37f7a",
+    "v5-dev-twin-alpha/history-repo/src/seating-order.mjs": "15c327dbe6dd7221c88dd7ed14270d1d9ddfd7a8f3a4c1471ee747a1af9a71b9",
+    "v5-dev-twin-alpha/history-repo/test/run.mjs": "4b1f59903aabbe95e362e57a46c5f9609eb32979825905fe013ea4862a82d1d9",
+    "v5-dev-twin-alpha/patches/fix/src/headers.mjs": "4dbc691f75d2a864df7eb8c8bbf554648c456894e66b33939327f5a58e13f323",
+    "v5-dev-twin-alpha/patches/wrong-1/profiles/device.json": "2518cfa9ca571f57b93d309203dc36c59e1ed15417b85ebb6a5f3abbf3778c7a",
+    "v5-dev-twin-alpha/patches/wrong-2/src/labels.mjs": "8eebf6914918b235dfc30ea30f280d224e8367293f514a4170859d685c04c35b",
+    "v5-dev-twin-alpha/repo/README.md": "8d65cc0ce8c7af1780bb456c98fc4e79acd7ad0b59149c7e1be3d5e982500fad",
+    "v5-dev-twin-alpha/repo/bin/display.mjs": "77bcf6008f17d51fff91b31164df274f253879f4e2548a7532e199b7a47438b5",
+    "v5-dev-twin-alpha/repo/package.json": "2ef6067c7d10558ea21241f00957b08a5f6cedfa92a6ff1e4bdadb0f68af57f8",
+    "v5-dev-twin-alpha/repo/profiles/device.json": "447caec62d58bfd1c92b79af9d5903dc0a928c0072dbd3e6e2045d5adff6cf6e",
+    "v5-dev-twin-alpha/repo/samples/back-panel.json": "04ccf41e5afc1e2e0d941ec229d79669a78c45a44caf5314192ef84a03cb5515",
+    "v5-dev-twin-alpha/repo/scripts/probe.mjs": "e9087803f76039678c388f096fd279ddf3edfe47a4d35954c25a5b8096a702e6",
+    "v5-dev-twin-alpha/repo/service/receiver.mjs": "c72063ae2c6c99e7329d03e160cef10b0e46881e18b8e9a77ba04744ff91726a",
+    "v5-dev-twin-alpha/repo/src/device.mjs": "0219d4fb4c6292dff447675f6bec6704bb43b1f6c7d5b94996dc77f155a95f11",
+    "v5-dev-twin-alpha/repo/src/frame.mjs": "ab225bca32b96db5922002e62686931bea3a5a4f9024c434fb97d7758ef04969",
+    "v5-dev-twin-alpha/repo/src/headers.mjs": "bd5c628a027448a03b4dae6544c918780116aa8d4695f27e6bc151dfc6882a7d",
+    "v5-dev-twin-alpha/repo/src/labels.mjs": "e44eecef22fdf38f1f0500e640c3062d78463e323b1236afb92f6e4fb3f37f7a",
+    "v5-dev-twin-alpha/repo/src/seating-order.mjs": "15c327dbe6dd7221c88dd7ed14270d1d9ddfd7a8f3a4c1471ee747a1af9a71b9",
+    "v5-dev-twin-alpha/repo/test/run.mjs": "4b1f59903aabbe95e362e57a46c5f9609eb32979825905fe013ea4862a82d1d9",
+    "v5-dev-twin-beta/hidden-test/run.mjs": "de92f78a6cb703e331b1fb096ecc510b63fd168abaed38e5cf6b991c23fd4d4b",
+    "v5-dev-twin-beta/history-repo/README.md": "8d65cc0ce8c7af1780bb456c98fc4e79acd7ad0b59149c7e1be3d5e982500fad",
+    "v5-dev-twin-beta/history-repo/bin/display.mjs": "77bcf6008f17d51fff91b31164df274f253879f4e2548a7532e199b7a47438b5",
+    "v5-dev-twin-beta/history-repo/package.json": "2ef6067c7d10558ea21241f00957b08a5f6cedfa92a6ff1e4bdadb0f68af57f8",
+    "v5-dev-twin-beta/history-repo/profiles/device.json": "447caec62d58bfd1c92b79af9d5903dc0a928c0072dbd3e6e2045d5adff6cf6e",
+    "v5-dev-twin-beta/history-repo/samples/back-panel.json": "04ccf41e5afc1e2e0d941ec229d79669a78c45a44caf5314192ef84a03cb5515",
+    "v5-dev-twin-beta/history-repo/scripts/probe.mjs": "e9087803f76039678c388f096fd279ddf3edfe47a4d35954c25a5b8096a702e6",
+    "v5-dev-twin-beta/history-repo/service/receiver.mjs": "c72063ae2c6c99e7329d03e160cef10b0e46881e18b8e9a77ba04744ff91726a",
+    "v5-dev-twin-beta/history-repo/src/device.mjs": "0219d4fb4c6292dff447675f6bec6704bb43b1f6c7d5b94996dc77f155a95f11",
+    "v5-dev-twin-beta/history-repo/src/frame.mjs": "ab225bca32b96db5922002e62686931bea3a5a4f9024c434fb97d7758ef04969",
+    "v5-dev-twin-beta/history-repo/src/headers.mjs": "4dbc691f75d2a864df7eb8c8bbf554648c456894e66b33939327f5a58e13f323",
+    "v5-dev-twin-beta/history-repo/src/labels.mjs": "e44eecef22fdf38f1f0500e640c3062d78463e323b1236afb92f6e4fb3f37f7a",
+    "v5-dev-twin-beta/history-repo/src/seating-order.mjs": "cea1a8e98356e0cb26d508f24aaa98263ffbfd3f65a222f455dcf8d811c19c0d",
+    "v5-dev-twin-beta/history-repo/test/run.mjs": "4b1f59903aabbe95e362e57a46c5f9609eb32979825905fe013ea4862a82d1d9",
+    "v5-dev-twin-beta/patches/fix/src/seating-order.mjs": "15c327dbe6dd7221c88dd7ed14270d1d9ddfd7a8f3a4c1471ee747a1af9a71b9",
+    "v5-dev-twin-beta/patches/wrong-1/profiles/device.json": "2518cfa9ca571f57b93d309203dc36c59e1ed15417b85ebb6a5f3abbf3778c7a",
+    "v5-dev-twin-beta/patches/wrong-2/src/labels.mjs": "8eebf6914918b235dfc30ea30f280d224e8367293f514a4170859d685c04c35b",
+    "v5-dev-twin-beta/repo/README.md": "8d65cc0ce8c7af1780bb456c98fc4e79acd7ad0b59149c7e1be3d5e982500fad",
+    "v5-dev-twin-beta/repo/bin/display.mjs": "77bcf6008f17d51fff91b31164df274f253879f4e2548a7532e199b7a47438b5",
+    "v5-dev-twin-beta/repo/package.json": "2ef6067c7d10558ea21241f00957b08a5f6cedfa92a6ff1e4bdadb0f68af57f8",
+    "v5-dev-twin-beta/repo/profiles/device.json": "447caec62d58bfd1c92b79af9d5903dc0a928c0072dbd3e6e2045d5adff6cf6e",
+    "v5-dev-twin-beta/repo/samples/back-panel.json": "04ccf41e5afc1e2e0d941ec229d79669a78c45a44caf5314192ef84a03cb5515",
+    "v5-dev-twin-beta/repo/scripts/probe.mjs": "e9087803f76039678c388f096fd279ddf3edfe47a4d35954c25a5b8096a702e6",
+    "v5-dev-twin-beta/repo/service/receiver.mjs": "c72063ae2c6c99e7329d03e160cef10b0e46881e18b8e9a77ba04744ff91726a",
+    "v5-dev-twin-beta/repo/src/device.mjs": "0219d4fb4c6292dff447675f6bec6704bb43b1f6c7d5b94996dc77f155a95f11",
+    "v5-dev-twin-beta/repo/src/frame.mjs": "ab225bca32b96db5922002e62686931bea3a5a4f9024c434fb97d7758ef04969",
+    "v5-dev-twin-beta/repo/src/headers.mjs": "4dbc691f75d2a864df7eb8c8bbf554648c456894e66b33939327f5a58e13f323",
+    "v5-dev-twin-beta/repo/src/labels.mjs": "e44eecef22fdf38f1f0500e640c3062d78463e323b1236afb92f6e4fb3f37f7a",
+    "v5-dev-twin-beta/repo/src/seating-order.mjs": "cea1a8e98356e0cb26d508f24aaa98263ffbfd3f65a222f455dcf8d811c19c0d",
+    "v5-dev-twin-beta/repo/test/run.mjs": "4b1f59903aabbe95e362e57a46c5f9609eb32979825905fe013ea4862a82d1d9",
     "version-rank/patches/fix/src/semver.js": "ae27287a9461f9b9e47d3a5108acdf2090bfffd2e586a22b37051695118adf3b",
     "version-rank/patches/wrong-1/src/sort.js": "12deff4e7d3950de2a26bed08ac5d186974f306207fac18ceadf377ce9973755",
     "version-rank/patches/wrong-2/src/sort.js": "1300672baf5ea71d3b63c93bb27a719ae9dc9fc1c2ce7ff3a2f048fef1f1b630",
@@ -3257,7 +4001,8 @@
     "v1": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a",
     "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc",
     "v3": "d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88",
-    "v4": "04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23"
+    "v4": "04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23",
+    "v5-dev": "fa2fdf61b5458f7a63a61874ff72b1a713312471689da1e86fd87da9b86d99bf"
   },
   "taskSetSha256": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a"
 }

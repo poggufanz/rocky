@@ -1,0 +1,8 @@
+{
+  "name": "auditorium-board",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/run.mjs"
+  }
+}

@@ -1,0 +1,5 @@
+[
+  { "id": "arch", "label": "Arches", "listed": true },
+  { "id": "light", "label": "Light Lab", "listed": true },
+  { "id": "lift", "label": "Service Lift", "listed": false }
+]
