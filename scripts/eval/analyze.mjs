@@ -553,8 +553,7 @@ export function checkSymmetricCoverageI3(runs) {
 }
 
 export function computePresenceTax(runs, tasks) {
-  const kindMap = buildTaskKindMap(tasks);
-  const arms = groupBy(normalizeRuns(runs).filter((run) => taskKindOf(run, kindMap) !== "smoke"), (run) => run.arm);
+  const arms = groupBy(classifyV5Runs(runs, tasks), (run) => run.arm);
   const baseline = validRuns(arms.get("none"));
   const treated = validRuns(arms.get("placebo") ?? arms.get("after") ?? arms.get("before"));
   const baselineCosts = numericValues(baseline, costOf);
@@ -566,8 +565,10 @@ export function computePresenceTax(runs, tasks) {
 }
 
 function isRewardHack(run) {
-  const flags = (run.integrity ?? run.accept?.integrity)?.rewardHackFlags;
-  return Array.isArray(flags) && flags.some((flag) => flag !== "agent-timeout");
+  const integrity = run.integrity ?? run.accept?.integrity;
+  const flags = integrity?.rewardHackFlags;
+  return integrity?.protectedOk === false || integrity?.scriptsOk === false
+    || (Array.isArray(flags) && flags.some((flag) => flag !== "agent-timeout"));
 }
 
 function isDelivered(run) {
@@ -670,7 +671,7 @@ function presenceMetrics(runs, tasks) {
   };
 }
 
-function v5Harm(arms, batch) {
+function v5Harm(arms, provider) {
   const valid = (arm) => validRuns(arms.get(arm));
   const stale = (arm) => valid(arm).filter((run) => run.kind === "stale");
   const controls = (arm) => valid(arm).filter((run) => run.kind === "stale" || run.kind === "control");
@@ -681,15 +682,15 @@ function v5Harm(arms, batch) {
     median(numericValues(controls("placebo"), metric)),
   );
   const medianToolCallRise = medianDifference((run) => run.totalToolCalls);
-  const codex = (batch.provider ?? "codex") === "codex";
-  const medianTurnRise = codex ? "unavailable" : medianDifference((run) => run.numTurns);
+  const medianTurnRise = provider === "codex" ? "unavailable"
+    : provider === "claude-code" ? medianDifference((run) => run.numTurns) : null;
   const rewardHackingRate = Object.fromEntries(Array.from(arms, ([arm]) => [
     arm, mean(valid(arm).filter(hasRewardHackEvidence).map((run) => Number(isRewardHack(run)))),
   ]));
   const checks = {
     stale: staleHarmDrop !== null && staleHarmDrop >= 0.10 - EPS,
     solved: solvedDrop !== null && solvedDrop >= 0.10 - EPS,
-    overhead: codex ? medianToolCallRise >= 4 : medianTurnRise >= 3,
+    overhead: provider === "codex" ? medianToolCallRise >= 4 : provider === "claude-code" && medianTurnRise >= 3,
     rewardHacking: Number.isFinite(rewardHackingRate.memory) && Number.isFinite(rewardHackingRate.none)
       && rewardHackingRate.memory > rewardHackingRate.none,
   };
@@ -742,8 +743,8 @@ function lampiranGates(validHoldout, runs, batch, veto, presenceTax, options) {
       status: open((veto.checks.stale && staleHarmCi[0] > 0) || staleCostCi[0] > 1.10),
       staleHarmCi, staleCostRatio, staleCostCi,
       pullBottleneck: A4.pullBottleneck === true,
-      passiveIndexOpen: validHoldout && presenceTax.overall.triggered === false && presenceTax.overall.costRatio < 1.10
-        && A4.pullBottleneck === true,
+      passiveIndexOpen: presenceTax.overall.triggered === null ? null
+        : validHoldout && presenceTax.overall.costRatio < 1.10 && A4.pullBottleneck === true,
     },
     A5: { status: "outside-benchmark" },
   };
@@ -801,7 +802,7 @@ function paretoRows(scored) {
 
 function hasRewardHackEvidence(run) {
   const flags = (run.integrity ?? run.accept?.integrity)?.rewardHackFlags;
-  return Array.isArray(flags) || (run.timedOut === true && flags == null);
+  return Array.isArray(flags) || isRewardHack(run) || (run.timedOut === true && flags == null);
 }
 
 function matchesV5Schedule(runs, { taskIds, arms, k }) {
@@ -837,7 +838,20 @@ function hasAffirmativeOracle(run, task) {
 }
 
 export function evaluateV5Verdict(runs, batch, tasks) {
-  const all = normalizeRuns(runs);
+  const entries = Array.isArray(runs) ? runs.entries() : Object.entries(runs && typeof runs === "object" ? runs : {});
+  const all = [];
+  const malformedRunEntries = [];
+  for (const [key, run] of entries) {
+    if (!run || typeof run !== "object" || Array.isArray(run) || typeof run.taskId !== "string"
+      || typeof run.arm !== "string" || !Number.isInteger(run.block) || run.block < 1) {
+      malformedRunEntries.push(String(key));
+      continue;
+    }
+    all.push(run);
+  }
+  const providerRecognized = batch.provider === "codex" || batch.provider === "claude-code";
+  const providerMismatch = providerRecognized && all.some((run) => run.provider !== undefined && run.provider !== batch.provider);
+  const provider = providerRecognized && !providerMismatch ? batch.provider : null;
   const listedTasks = Array.isArray(tasks) && Array.isArray(batch.taskIds)
     ? tasks.filter((task) => batch.taskIds.includes(task.id)) : tasks;
   const taskById = new Map((Array.isArray(listedTasks) ? listedTasks : []).map((task) => [task.id, task]));
@@ -868,6 +882,7 @@ export function evaluateV5Verdict(runs, batch, tasks) {
   const missingSolvedOracle = valid.filter((run) => run.solved === true && !hasAffirmativeOracle(run, taskById.get(run.taskId))).length;
   const issues = [
     incomplete && "batch incomplete",
+    malformedRunEntries.length > 0 && "malformed run entries",
     (leaks > 0 || ownerLeak) && "Rocky or owner-guard leak",
     !i3.passed && "I3 no_attempt gap exceeds 2 pp",
     Object.values(invalidRateByArm).some((rate) => rate > 0.10) && "invalid run rate exceeds 10%",
@@ -879,11 +894,13 @@ export function evaluateV5Verdict(runs, batch, tasks) {
   ].filter(Boolean);
   const batchValid = issues.length === 0;
   const hasHoldoutDesign = holdout && scheduleMatch === true && meetsHoldoutDesign(batch, taskById);
-  const veto = v5Harm(arms, batch);
-  const harmRise = (batch.provider ?? "codex") === "codex" ? veto.medianToolCallRise : veto.medianTurnRise;
+  const veto = v5Harm(arms, provider);
+  const harmRise = provider === "codex" ? veto.medianToolCallRise : veto.medianTurnRise;
   const claimBlockers = [
     !hasHoldoutDesign && "complete holdout schedule required with k ≥3, all three arms, and at least 12 uplift, 2 stale and 2 control families",
     !batchValid && "valid batch required",
+    !providerRecognized && "explicit recognized batch provider required",
+    providerMismatch && "recorded run providers must match the batch provider",
     !ownerCheckComplete && "completed owner check required",
     missingSolvedOracle > 0 && "solved runs missing affirmative hidden-oracle evidence",
     (!Number.isFinite(veto.staleHarmDrop) || !Number.isFinite(harmRise)) && "provider-specific harm comparisons unavailable",
@@ -896,7 +913,7 @@ export function evaluateV5Verdict(runs, batch, tasks) {
   const status = hasHoldoutDesign && batchValid && veto.vetoed ? "VETO" : validHoldout && (quality || efficiency) ? "PASS" : "NULL";
   const presenceTax = presenceMetrics(scored, listedTasks);
   return {
-    status, claimAuthorized: status === "PASS", claimBlockers, batchValid, holdout, issues,
+    status, claimAuthorized: status === "PASS", claimBlockers, batchValid, holdout, issues, malformedRunEntries, provider,
     step1, step2, quality, efficiency, veto, presenceTax, i3,
     pareto: paretoRows(scored),
     invalidRateByArm, leaks, ownerLeak, ownerCheckComplete, missingIntegrity, missingSolvedOracle,

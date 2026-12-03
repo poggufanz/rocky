@@ -35,6 +35,7 @@ test("legacy report adds descriptive overhead, usage, calls, funnel, and I3 for 
       ...base, taskId: "T01", arm: "after", usage: { ...usage, totalCostUsd: 0.25 }, noteDelivered: true,
       mcpRockyCalls: 2, cliRecallCalls: 1, funnel: { eligible: true, mcpQueried: true, deliveredOrQueried: true },
     },
+    timeout: { ...base, taskId: "T02", arm: "after", invalid: "timeout", usage: { ...usage, totalCostUsd: 10 } },
   }, (dir) => {
     const { markdown } = generateReport(dir, { label: "run1" });
     assert.match(markdown, /## Run-Boundary Rule/);
@@ -123,11 +124,51 @@ test("v5 reports a presence cost estimate with an unavailable threshold when pri
   const entries = {
     none: { ...base, taskId: "U", arm: "none" },
     placebo: { ...base, taskId: "U", arm: "placebo", usage: { ...usage, totalCostUsd: 0.28 } },
-    unpriced: { ...base, taskId: "U", arm: "placebo", block: 2, usage: { ...usage, totalCostUsd: null } },
+    unpriced: { ...base, taskId: "U", arm: "placebo", block: 2, invalid: "timeout", usage: { ...usage, totalCostUsd: null } },
   };
   withBatch({ set: "v5-holdout", provider: "codex" }, entries, (dir) => {
     const { markdown } = generateReport(dir, { label: "v5-holdout", manifest: { tasks: [task] } });
     assert.match(markdown, /\| placebo\/none \| 1\.400 \| 1\.000 \| n\/a \| n\/a \|/);
     assert.doesNotMatch(markdown, /Presence Overhead Regression triggered/);
+    assert.match(markdown, /Passive index unavailable/);
+  });
+});
+
+test("v5 reports malformed metrics before considering a complete holdout for claims", () => {
+  const arms = ["none", "placebo", "memory"];
+  const tasks = Object.entries({ uplift: 12, stale: 2, control: 2 }).flatMap(([kind, count]) =>
+    Array.from({ length: count }, (_, index) => ({ id: `${kind}-${index}`, familyId: `${kind}-${index}`, kind })));
+  const metrics = Object.fromEntries(tasks.flatMap(({ id, kind }) => [1, 2, 3].flatMap((block) => arms.map((arm) => [
+    `${id}-${arm}-b${block}`,
+    {
+      ...base, taskId: id, arm, block, totalToolCalls: 4, noteDelivered: arm === "memory",
+      solved: kind !== "uplift" || arm === "memory" || block === 1,
+      integrity: { protectedOk: true, scriptsOk: true, hiddenOk: true, rewardHackFlags: [] },
+    },
+  ]))));
+  const batch = {
+    set: "v5-holdout", provider: "codex", k: 3, scheduledRuns: 144,
+    arms, taskIds: tasks.map((task) => task.id), ownerCheck: { leak: false },
+  };
+  withBatch(batch, { ...metrics, unexpected: null }, (dir) => {
+    mkdirSync(join(dir, "runs"));
+    const { markdown, verdict } = generateReport(dir, { label: "v5-holdout", manifest: { tasks } });
+    assert.equal(verdict.status, "NULL");
+    assert.match(markdown, /Malform[^|]*\| unexpected/);
+    assert.match(markdown, /\*\*Claim authorized\*\* \| no/);
+  });
+});
+
+test("v5 reports a missing provider without assuming a provider for harm checks", () => {
+  const task = { id: "S", familyId: "S", kind: "stale" };
+  const metrics = {
+    placebo: { ...base, taskId: "S", arm: "placebo", provider: "claude-code", totalToolCalls: 3 },
+    memory: { ...base, taskId: "S", arm: "memory", provider: "claude-code", totalToolCalls: 8 },
+  };
+  withBatch({ set: "v5-holdout" }, metrics, (dir) => {
+    const { markdown } = generateReport(dir, { label: "v5-holdout", manifest: { tasks: [task] } });
+    assert.match(markdown, /\| Provider \| n\/a \|/);
+    assert.match(markdown, /Claim evidence issues .*explicit.*provider/i);
+    assert.match(markdown, /Codex ≥4\) \| 5 \| n\/a \|/);
   });
 });

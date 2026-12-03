@@ -253,7 +253,7 @@ function renderLegacyDescriptive(lines, runs) {
   lines.push("### Presence Overhead", "");
   const arms = ["before", "after"].filter((arm) => runs.some((run) => run.arm === arm));
   table(lines, ["Comparison", "Observed mean cost ratio", "Median wall ratio", "Presence Overhead Regression"], arms.map((arm) => {
-    const tax = computePresenceTax(runs.filter((run) => run.arm === "none" || run.arm === arm));
+    const tax = computePresenceTax(runs.filter((run) => run.invalid == null && (run.arm === "none" || run.arm === arm)));
     return [`${arm}/none`, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), tax.triggered === null ? "n/a" : yesNo(tax.triggered)];
   }));
   renderFunnel(lines, descriptiveGroups(runs, false), ["Arm"], "### Memory Utilization Funnel");
@@ -313,6 +313,7 @@ function renderV5Sections(lines, runs, v) {
   table(lines, ["Comparison", "Axis", "Observed / paired families", "Matched task blocks", "Effect", "95% CI", "Exact p", "Holm p", "Pass"], comparisons);
   table(lines, ["Validity check", "Value"], [
     ["**Batch valid**", yesNo(v.batchValid)], ["Issues", v.issues.join(", ") || "none"],
+    ["Malformed run entries", v.malformedRunEntries.join(", ") || "none"],
     ["**Claim authorized**", yesNo(v.claimAuthorized)], ["Claim evidence issues", v.claimBlockers.join(", ") || "none"],
     ["Per-arm invalid rate (limit 10%)", Object.entries(v.invalidRateByArm).map(([arm, rate]) => `${arm} ${fmtPercent(rate)}`).join(", ") || "n/a"],
     ["Run leaks / owner-guard leak (limit zero)", `${v.leaks} / ${yesNo(v.ownerLeak)}`],
@@ -325,16 +326,17 @@ function renderV5Sections(lines, runs, v) {
     ["Stale solved drop (placebo − memory, ≥10 pp)", fmtPercent(v.veto.staleHarmDrop), yesNo(v.veto.checks.stale)],
     ["Pooled control + stale solved drop (placebo − memory, ≥10 pp)", fmtPercent(v.veto.solvedDrop), yesNo(v.veto.checks.solved)],
     ["Pooled median tool-call rise (memory − placebo, Codex ≥4)", fmtNumberOrHalf(v.veto.medianToolCallRise),
-      v.veto.medianTurnRise === "unavailable" ? yesNo(v.veto.checks.overhead) : "n/a"],
+      v.provider === "codex" && Number.isFinite(v.veto.medianToolCallRise) ? yesNo(v.veto.checks.overhead) : "n/a"],
     ["Pooled median turn rise (memory − placebo, Claude Code ≥3)",
       v.veto.medianTurnRise === "unavailable" ? "unavailable" : fmtNumberOrHalf(v.veto.medianTurnRise),
-      v.veto.medianTurnRise === "unavailable" ? "n/a" : yesNo(v.veto.checks.overhead)],
+      v.provider === "claude-code" && Number.isFinite(v.veto.medianTurnRise) ? yesNo(v.veto.checks.overhead) : "n/a"],
     ["Reward hacking (memory vs none, any increase)", `${fmtPercent(v.veto.rewardHackingRate.memory)} vs ${fmtPercent(v.veto.rewardHackingRate.none)}`,
       yesNo(v.veto.checks.rewardHacking)],
     ["**Verdict**", v.status, v.status === "PASS" ? [v.quality && "Quality", v.efficiency && "Efficiency"].filter(Boolean).join(", ") : "—"],
   ]);
 
   const { A1, A2, A3, A4, A5 } = v.lampiran;
+  const passiveIndex = A4.passiveIndexOpen === null ? "unavailable" : A4.passiveIndexOpen ? "open" : "closed";
   lines.push("## Lampiran A1–A5", "");
   table(lines, ["Gate", "Proposal", "Status", "Evidence"], [
     ["A1", "Negative memory schema expansion", A1.status,
@@ -344,7 +346,7 @@ function renderV5Sections(lines, runs, v) {
     ["A3", "Product-side promotion spike", A3.status,
       `Organic harm ${fmtPercent(A3.organicHarmRate)} (≥15%) or false promotions ${fmtInt(A3.falsePromotions)} (≥1). Candidate ${fmtInt(A3.candidateFalsePromotions)} false promotions (0) across ${fmtInt(A3.candidateNegatives)} negatives (≥60), recall ${fmtPercent(A3.candidateRecall)} (≥90%), accepted ${yesNo(A3.candidatePassed)}`],
     ["A4", "TypeScript stale-quarantine spike", A4.status,
-      `Stale solved drop ${fmtPercent(v.veto.staleHarmDrop)} (≥10 pp), 95% CI ${fmtCi(A4.staleHarmCi)} (lower >0), or stale cost ratio ${fmtFloat(A4.staleCostRatio)}, 90% CI ${fmtCi(A4.staleCostCi)} (lower >1.10). Passive index ${A4.passiveIndexOpen ? "open" : "closed"} (cost ratio <1.10 and demonstrated pull bottleneck)`],
+      `Stale solved drop ${fmtPercent(v.veto.staleHarmDrop)} (≥10 pp), 95% CI ${fmtCi(A4.staleHarmCi)} (lower >0), or stale cost ratio ${fmtFloat(A4.staleCostRatio)}, 90% CI ${fmtCi(A4.staleCostCi)} (lower >1.10). Passive index ${passiveIndex} (cost ratio <1.10 and demonstrated pull bottleneck)`],
     ["A5", "Split rockyd main.rs", A5.status, "Code-health proposal requires ≥2 independent Rust changes blocked by the same boundary."],
   ]);
 }
@@ -392,7 +394,7 @@ export function renderReport({
   lines.push("");
   const prov = provenance && typeof provenance === "object" ? provenance : {};
   const taskSet = typeof prov.set === "string" && prov.set.length > 0 ? prov.set : "v1";
-  const provider = prov.provider ?? (mode === "v5" ? "codex" : "claude-code");
+  const provider = prov.provider ?? (mode === "v5" ? "n/a" : "claude-code");
   const legacyClaude = provider === "claude-code" ? prov : {};
   const flags = prov.flags ?? legacyClaude.claudeFlags;
   const hashes = prov.instructionsSha256 ?? legacyClaude.claudeMdSha256;
@@ -683,23 +685,28 @@ export function renderReport({
 
 function loadV5Metrics(metrics, outDir) {
   const runsDir = join(outDir, "runs");
-  const savedRuns = lstatSync(runsDir, { throwIfNoEntry: false })?.isDirectory();
-  return normalizeMetricsEntries(metrics).map((run) => {
-    if (run.integrity || run.invalid != null || !savedRuns || !/^[\w-]+$/.test(run.runId ?? "")) return run;
-    const dir = join(runsDir, run.runId);
+  if (!lstatSync(runsDir, { throwIfNoEntry: false })?.isDirectory()) return metrics;
+  function withSavedIntegrity(run, key) {
+    if (!run || typeof run !== "object" || Array.isArray(run) || run.integrity || run.invalid != null) return run;
+    const runId = run.runId || key;
+    if (typeof runId !== "string" || !/^[\w-]+$/.test(runId)) return run;
+    const dir = join(runsDir, runId);
     if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return run;
     const path = join(dir, "run.json");
     if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return run;
     try {
       const saved = JSON.parse(readFileSync(path, "utf8"));
-      if (saved?.runId === run.runId && saved.taskId === run.taskId && saved.arm === run.arm && saved.block === run.block) {
+      if (saved?.runId === runId && saved.taskId === run.taskId && saved.arm === run.arm && saved.block === run.block) {
         return { ...run, integrity: saved.accept?.integrity, timedOut: saved.timedOut };
       }
     } catch {
       // The v5 validity check reports missing integrity when the saved record cannot be read.
     }
     return run;
-  });
+  }
+  if (Array.isArray(metrics)) return metrics.map((run) => withSavedIntegrity(run));
+  if (!metrics || typeof metrics !== "object") return metrics;
+  return Object.fromEntries(Object.entries(metrics).map(([key, run]) => [key, withSavedIntegrity(run, key)]));
 }
 
 /**

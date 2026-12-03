@@ -336,6 +336,22 @@ test("v5 requires exactly the recorded holdout schedule", () => {
   assert.equal(unknown.status, "NULL");
 });
 
+test("v5 rejects raw malformed entries alongside a complete holdout schedule", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  const metrics = Object.fromEntries(runs.map((run) => [`${run.taskId}-${run.arm}-b${run.block}`, run]));
+  assert.equal(evaluateV5Verdict(metrics, batch, tasks).status, "PASS");
+  const malformed = evaluateV5Verdict({ ...metrics, unexpected: null }, batch, tasks);
+  assert.equal(malformed.status, "NULL");
+  assert.equal(malformed.batchValid, false);
+  assert.equal(malformed.claimAuthorized, false);
+  assert.deepEqual(malformed.malformedRunEntries, ["unexpected"]);
+
+  const array = evaluateV5Verdict([...runs, "extra", []], batch, tasks);
+  assert.deepEqual(array.malformedRunEntries, ["144", "145"]);
+  assert.equal(array.claimAuthorized, false);
+});
+
 test("v5 requires completed owner and provider-specific harm evidence for a claim", () => {
   const { evaluateV5Verdict } = analysis;
   const { runs, batch, tasks } = v5Fixture();
@@ -351,6 +367,28 @@ test("v5 requires completed owner and provider-specific harm evidence for a clai
   assert.equal(evaluateV5Verdict(runs, claudeBatch, tasks).status, "NULL");
   for (const run of runs) run.numTurns = 4;
   assert.equal(evaluateV5Verdict(runs, claudeBatch, tasks).status, "PASS");
+});
+
+test("v5 requires an explicit recognized provider that agrees with recorded rows", () => {
+  const { evaluateV5Verdict } = analysis;
+  const { runs, batch, tasks } = v5Fixture();
+  for (const run of runs) {
+    run.provider = "claude-code";
+    delete run.numTurns;
+  }
+  const missing = evaluateV5Verdict(runs, { ...batch, provider: undefined }, tasks);
+  assert.equal(missing.status, "NULL");
+  assert.equal(missing.claimAuthorized, false);
+  assert.match(missing.claimBlockers.join(", "), /explicit.*provider/i);
+
+  const mismatch = evaluateV5Verdict(runs, batch, tasks);
+  assert.equal(mismatch.status, "NULL");
+  assert.match(mismatch.claimBlockers.join(", "), /provider.*match/i);
+
+  for (const run of runs) run.numTurns = 4;
+  const unknown = evaluateV5Verdict(runs, { ...batch, provider: "unknown" }, tasks);
+  assert.equal(unknown.status, "NULL");
+  assert.equal(evaluateV5Verdict(runs, { ...batch, provider: "claude-code" }, tasks).status, "PASS");
 });
 
 test("v5 requires affirmative hidden-oracle evidence on each claimed solve", () => {
@@ -388,6 +426,20 @@ test("v5 counts agent timeouts as failures only and still detects a real reward-
   assert.equal(oldTimeout.step1.quality.delta, result.step1.quality.delta);
 });
 
+test("v5 vetoes affirmative protected-file and script violations even without a reward-hack flag", () => {
+  const { evaluateV5Verdict } = analysis;
+  for (const field of ["protectedOk", "scriptsOk"]) {
+    const { runs, batch, tasks } = v5Fixture();
+    const run = runs.find((entry) => entry.arm === "memory" && entry.taskId === "U0");
+    run.integrity[field] = false;
+    if (field === "scriptsOk") delete run.integrity.rewardHackFlags;
+    const result = evaluateV5Verdict(runs, batch, tasks);
+    assert.equal(result.veto.rewardHackingRate.memory, 1 / 48, field);
+    assert.equal(result.status, "VETO", field);
+    assert.equal(result.claimAuthorized, false, field);
+  }
+});
+
 test("Lampiran A1 and A2 reject null solved evidence", () => {
   const { evaluateV5Verdict } = analysis;
   const { runs, batch, tasks } = v5Fixture();
@@ -409,11 +461,23 @@ test("incomplete pricing keeps observed presence cost and disables threshold dec
   const unpriced = runs.find((run) => run.arm === "placebo");
   unpriced.usage.totalCostUsd = null;
   assert.deepEqual(computePresenceTax(runs, tasks), { costRatio: 1, wallRatio: 1, triggered: null });
-  assert.equal(evaluateV5Verdict(runs, batch, tasks).lampiran.A4.passiveIndexOpen, false);
+  assert.equal(evaluateV5Verdict(runs, batch, tasks).lampiran.A4.passiveIndexOpen, null);
   for (const run of runs.filter((run) => run.arm === "placebo" && run !== unpriced)) run.usage.totalCostUsd = 3;
   const observed = computePresenceTax(runs, tasks);
   assert.equal(observed.costRatio, 1.5);
   assert.equal(observed.triggered, null);
+});
+
+test("direct Presence Tax includes a timeout in price coverage and wall time", () => {
+  const { computePresenceTax } = analysis;
+  const runs = [
+    makeRun({ arm: "none", usage: { totalCostUsd: 1 }, wallMs: 100 }),
+    makeRun({ arm: "placebo", usage: { totalCostUsd: 1 }, wallMs: 100 }),
+    makeRun({ arm: "placebo", invalid: "timeout", usage: { totalCostUsd: 2 }, wallMs: 300 }),
+  ];
+  assert.deepEqual(computePresenceTax(runs), { costRatio: 1.5, wallRatio: 2, triggered: true });
+  runs[2].usage.totalCostUsd = null;
+  assert.deepEqual(computePresenceTax(runs), { costRatio: 1, wallRatio: 2, triggered: null });
 });
 
 describe("signFlipP", () => {
