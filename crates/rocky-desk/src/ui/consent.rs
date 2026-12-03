@@ -186,11 +186,29 @@ pub(crate) fn plan_path_budget(window_width: f32) -> usize {
     ((avail_w / MONO_CHAR_ADVANCE_PX).floor() as usize).max(PLAN_PATH_MIN_CHARS)
 }
 
-/// Middle-truncates `name` to at most `budget` characters, keeping the extension and trailing stem
+/// Monospace cells one character occupies in the plan row. ASCII and `…` take one advance
+/// (`MONO_CHAR_ADVANCE_PX`); every other character counts as two, which covers an 11.5 px
+/// full-width (CJK or fallback) glyph.
+// ponytail: non-ASCII Latin (é, ü) is also counted as two cells, so such paths truncate a little
+// early; measure with the text system if that ever matters.
+fn cell_width(c: char) -> usize {
+    if c.is_ascii() || c == '\u{2026}' {
+        1
+    } else {
+        2
+    }
+}
+
+fn text_cells(s: &str) -> usize {
+    s.chars().map(cell_width).sum()
+}
+
+/// Middle-truncates `name` to at most `budget` cells, keeping the extension and trailing stem
 /// characters (e.g. `very-long-na…tail.json`).
 fn middle_truncate_filename(name: &str, budget: usize) -> String {
     let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= budget {
+    let cells = text_cells(name);
+    if cells <= budget {
         return name.to_string();
     }
     if budget == 0 {
@@ -200,23 +218,41 @@ fn middle_truncate_filename(name: &str, budget: usize) -> String {
         return "\u{2026}".to_string();
     }
 
-    let available = budget - 1; // reserve 1 char for '…'
-    let ext_len = chars
+    let available = budget - 1; // reserve 1 cell for '…'
+    let ext_cells = chars
         .iter()
         .rposition(|&c| c == '.')
         .filter(|&dot| dot > 0 && dot + 1 < chars.len())
-        .map(|dot| chars.len() - dot)
+        .map(|dot| chars[dot..].iter().copied().map(cell_width).sum())
         .unwrap_or(0);
 
-    let tail_len = if ext_len > 0 && ext_len <= available {
-        let min_head = (available - ext_len).min(FILENAME_TAIL_STEM_CHARS);
-        (ext_len + FILENAME_TAIL_STEM_CHARS).min(available - min_head)
-    } else if ext_len > available {
+    let tail_target = if ext_cells > 0 && ext_cells <= available {
+        let min_head = (available - ext_cells).min(FILENAME_TAIL_STEM_CHARS);
+        (ext_cells + FILENAME_TAIL_STEM_CHARS).min(available - min_head)
+    } else if ext_cells > available {
         available
     } else {
         (available / 3).max(FILENAME_TAIL_STEM_CHARS).min(available)
     };
-    let head_len = available - tail_len;
+
+    let mut tail_len = 0;
+    let mut tail_used = 0;
+    for &c in chars.iter().rev() {
+        if tail_used + cell_width(c) > tail_target {
+            break;
+        }
+        tail_used += cell_width(c);
+        tail_len += 1;
+    }
+    let mut head_len = 0;
+    let mut head_used = 0;
+    for &c in &chars[..chars.len() - tail_len] {
+        if head_used + cell_width(c) > available - tail_used {
+            break;
+        }
+        head_used += cell_width(c);
+        head_len += 1;
+    }
 
     let mut out = String::with_capacity(name.len());
     out.extend(&chars[..head_len]);
@@ -239,7 +275,7 @@ pub(crate) fn format_plan_path(
 ) -> ConsentPathDisplay {
     let tooltip = path.to_string();
     let short = home_short(path, home);
-    if short.chars().count() <= budget {
+    if text_cells(&short) <= budget {
         return ConsentPathDisplay {
             display: short,
             tooltip,
@@ -263,7 +299,7 @@ pub(crate) fn format_plan_path(
 
     let filename = *segments.last().unwrap();
     let prefix_len = 2; // '…' + separator
-    if prefix_len + filename.chars().count() > budget {
+    if prefix_len + text_cells(filename) > budget {
         let display = if budget > prefix_len + 2 {
             let truncated = middle_truncate_filename(filename, budget - prefix_len);
             format!("\u{2026}{sep}{truncated}")
@@ -275,9 +311,9 @@ pub(crate) fn format_plan_path(
 
     // Include the filename; add parent segments from the right while within budget.
     let mut kept = vec![filename];
-    let mut used = prefix_len + filename.chars().count();
+    let mut used = prefix_len + text_cells(filename);
     for segment in segments[..segments.len() - 1].iter().rev() {
-        let added = 1 + segment.chars().count();
+        let added = 1 + text_cells(segment);
         if used + added > budget {
             break;
         }
@@ -1514,7 +1550,7 @@ mod tests {
         assert_eq!(unix_display.tooltip, long_unix);
         assert!(unix_display.display.starts_with("\u{2026}/"));
         assert!(unix_display.display.ends_with("/settings.json"));
-        assert!(unix_display.display.chars().count() <= budget_820);
+        assert!(text_cells(&unix_display.display) <= budget_820);
 
         // 65-char filename (both standalone and nested) always fits the budget and keeps its extension + tail.
         let name_65 = "very-long-configuration-filename-for-local-agent-hooks-v2-tail.json";
@@ -1527,7 +1563,7 @@ mod tests {
                 let res = format_plan_path(&candidate, None, budget);
                 assert_eq!(res.tooltip, candidate);
                 assert!(
-                    res.display.chars().count() <= budget,
+                    text_cells(&res.display) <= budget,
                     "display {:?} exceeded budget {budget}",
                     res.display
                 );
@@ -1548,7 +1584,7 @@ mod tests {
             let res = format_plan_path(&candidate, None, budget_820);
             assert_eq!(res.tooltip, candidate);
             assert!(
-                res.display.chars().count() <= budget_820,
+                text_cells(&res.display) <= budget_820,
                 "display {:?} exceeded budget {budget_820}",
                 res.display
             );
@@ -1558,6 +1594,25 @@ mod tests {
                 res.display
             );
             assert!(res.display.contains('\u{2026}'));
+            // Painted width: ASCII at the mono advance, full-width glyphs at the 11.5 px font
+            // size (measured in Consolas and DejaVu Sans Mono) must fit the row the budget
+            // was derived from, so paint-time clipping never reaches the extension.
+            let painted: f32 = res
+                .display
+                .chars()
+                .map(|c| {
+                    if c.is_ascii() || c == '\u{2026}' {
+                        MONO_CHAR_ADVANCE_PX
+                    } else {
+                        11.5
+                    }
+                })
+                .sum();
+            assert!(
+                painted <= budget_820 as f32 * MONO_CHAR_ADVANCE_PX,
+                "display {:?} paints {painted} px, over the {budget_820}-cell row",
+                res.display
+            );
         }
 
         // Windows backslash path (both normal and overlong filename) keeps backslash, extension, and budget.
@@ -1566,14 +1621,14 @@ mod tests {
         assert_eq!(win_display.tooltip, long_win);
         assert!(win_display.display.starts_with("\u{2026}\\"));
         assert!(win_display.display.ends_with(r"\config.toml"));
-        assert!(win_display.display.chars().count() <= budget_820);
+        assert!(text_cells(&win_display.display) <= budget_820);
 
         let long_win_name = r"C:\Users\developer\AppData\Roaming\Codex\very-long-windows-hook-configuration-filename-for-local-agents-tail.toml";
         let win_long_display = format_plan_path(long_win_name, None, budget_820);
         assert_eq!(win_long_display.tooltip, long_win_name);
         assert!(win_long_display.display.starts_with("\u{2026}\\"));
         assert!(win_long_display.display.ends_with("tail.toml"));
-        assert!(win_long_display.display.chars().count() <= budget_820);
+        assert!(text_cells(&win_long_display.display) <= budget_820);
     }
 
     #[test]
