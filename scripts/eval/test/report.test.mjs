@@ -35,7 +35,6 @@ test("legacy report adds descriptive overhead, usage, calls, funnel, and I3 for 
       ...base, taskId: "T01", arm: "after", usage: { ...usage, totalCostUsd: 0.25 }, noteDelivered: true,
       mcpRockyCalls: 2, cliRecallCalls: 1, funnel: { eligible: true, mcpQueried: true, deliveredOrQueried: true },
     },
-    timeout: { ...base, taskId: "T02", arm: "after", invalid: "timeout", usage: { ...usage, totalCostUsd: 10 } },
   }, (dir) => {
     const { markdown } = generateReport(dir, { label: "run1" });
     assert.match(markdown, /## Run-Boundary Rule/);
@@ -46,6 +45,22 @@ test("legacy report adds descriptive overhead, usage, calls, funnel, and I3 for 
     assert.match(markdown, /\| after \| 2 \| 1 \|/);
     assert.match(markdown, /###+ I3 Coverage/);
     assert.doesNotMatch(markdown, /^## Fixed-Sequence/m);
+  });
+});
+
+test("legacy Presence Tax includes timed-out runs", () => {
+  const common = { ...base, taskId: "T01", usage: { ...usage, totalCostUsd: 1 } };
+  withBatch({ set: "v1", k: 2 }, {
+    none: { ...common, arm: "none" },
+    after: { ...common, arm: "after", noteDelivered: true },
+    timeout: {
+      ...common, arm: "after", block: 2, invalid: "timeout", wallMs: 300,
+      usage: { ...usage, totalCostUsd: 2 },
+    },
+  }, (dir) => {
+    const { markdown } = generateReport(dir, { label: "run1" });
+    const row = markdown.split("\n").find((line) => line.startsWith("| after/none |"));
+    assert.equal(row, "| after/none | 1.500 | 2.000 | yes |");
   });
 });
 

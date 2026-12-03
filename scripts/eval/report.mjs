@@ -253,7 +253,7 @@ function renderLegacyDescriptive(lines, runs) {
   lines.push("### Presence Overhead", "");
   const arms = ["before", "after"].filter((arm) => runs.some((run) => run.arm === arm));
   table(lines, ["Comparison", "Observed mean cost ratio", "Median wall ratio", "Presence Overhead Regression"], arms.map((arm) => {
-    const tax = computePresenceTax(runs.filter((run) => run.invalid == null && (run.arm === "none" || run.arm === arm)));
+    const tax = computePresenceTax(runs.filter((run) => run.arm === "none" || run.arm === arm));
     return [`${arm}/none`, fmtFloat(tax.costRatio), fmtFloat(tax.wallRatio), tax.triggered === null ? "n/a" : yesNo(tax.triggered)];
   }));
   renderFunnel(lines, descriptiveGroups(runs, false), ["Arm"], "### Memory Utilization Funnel");
