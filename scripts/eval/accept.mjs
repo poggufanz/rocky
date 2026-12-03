@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -11,6 +12,7 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import { builtinModules, createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -91,6 +93,116 @@ function isOutside(root, target) {
   return isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`);
 }
 
+export function resolveFixtureDirectory(tasksDir, fixture) {
+  const root = realpathSync.native(tasksDir);
+  const message = "Fixture must resolve to a directory strictly inside tasksDir";
+  if (typeof fixture !== "string" || !fixture || fixture === "." || fixture === ".." || /[\\/:]/.test(fixture)) {
+    throw new Error(message);
+  }
+  const dir = realpathSync.native(join(root, fixture));
+  if (relative(root, dir) !== fixture || !statSync(dir).isDirectory()) throw new Error(message);
+  return dir;
+}
+
+export function resolveHiddenTestDirectory(fixtureDir, hiddenTestDir) {
+  const message = "Hidden test directory must be inside the fixture and outside its replay inputs";
+  if (typeof hiddenTestDir !== "string" || !hiddenTestDir || win32.parse(hiddenTestDir).root) {
+    throw new Error(message);
+  }
+  const dir = realpathSync.native(resolve(fixtureDir, hiddenTestDir));
+  const rel = relative(fixtureDir, dir);
+  if (!rel || isOutside(fixtureDir, dir) || /^(?:repo|history-repo|patches)(?:[\\/]|$)/i.test(rel)) {
+    throw new Error(message);
+  }
+  if (!statSync(join(dir, "run.mjs")).isFile()) throw new Error("Missing hidden oracle run.mjs");
+  return dir;
+}
+
+function isQuoted(token) {
+  return token?.startsWith("'") || token?.startsWith('"');
+}
+
+function* moduleSpecifiers(source) {
+  // Tokenize comments and strings so examples in a fixture do not count as module loads.
+  const tokens = (source.match(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|[\w$]+|\S/g) ?? [])
+    .filter((token) => !token.startsWith("//") && !token.startsWith("/*"));
+  for (const [i, token] of tokens.entries()) {
+    const next = tokens[i + 1];
+    if ((token === "import" || token === "require") && next === "(") {
+      yield [")", ","].includes(tokens[i + 3]) ? tokens[i + 2] : undefined;
+    } else if (token.startsWith("\x60") && token.includes("${") && /\b(?:import|require)\s*\(/.test(token)) {
+      yield undefined;
+    } else if (token === "import" && next !== ".") {
+      const from = isQuoted(next) ? i : tokens.findIndex(
+        (word, j) => j > i && word === "from" && isQuoted(tokens[j + 1]),
+      );
+      yield from < 0 ? undefined : tokens[from + 1];
+    } else if (token === "export" && (next === "*" || next === "{")) {
+      const after = next === "{" ? tokens.indexOf("}", i + 2) + 1 : i + (tokens[i + 2] === "as" ? 4 : 2);
+      if (tokens[after] === "from") yield tokens[after + 1];
+    }
+  }
+}
+
+export function hiddenProcessBoundaryViolation(hiddenDir) {
+  for (const [rel, entry] of walkEntries(hiddenDir)) {
+    if (!entry.isDirectory() && !entry.isFile()) return rel;
+    if (!entry.isFile() || (/\.[^/]+$/.test(rel) && !/\.[cm]?js$/i.test(rel))) continue;
+    const path = join(hiddenDir, rel);
+    for (const specifier of moduleSpecifiers(readFileSync(path, "utf8"))) {
+      if (!isQuoted(specifier)) return rel;
+      const requested = specifier.slice(1, -1);
+      if (requested.startsWith("node:") || builtinModules.includes(requested)) continue;
+      if (!/^\.{1,2}\//.test(requested) || /[\\%?#]/.test(requested)
+        || isOutside(hiddenDir, resolve(dirname(path), requested))) return rel;
+      try {
+        const loaded = realpathSync.native(createRequire(path).resolve(requested));
+        if (isOutside(hiddenDir, loaded) || (/\.[^/\\]+$/.test(loaded) && !/\.(?:[cm]?js|json)$/i.test(loaded))) {
+          return rel;
+        }
+      } catch {
+        return rel;
+      }
+    }
+  }
+  return null;
+}
+
+function candidateTreeIssue(root) {
+  const active = new Set();
+  const visited = new Set();
+
+  function visit(dir) {
+    if (active.has(dir)) return "symlink-cycle";
+    if (visited.has(dir)) return null;
+    active.add(dir);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      let path = join(dir, entry.name);
+      let info = entry;
+      if (entry.isSymbolicLink()) {
+        try {
+          path = realpathSync.native(path);
+        } catch (error) {
+          return error.code === "ELOOP" ? "symlink-cycle" : "symlink-escape";
+        }
+        if (isOutside(root, path)) return "symlink-escape";
+        info = statSync(path);
+      }
+      if (info.isDirectory()) {
+        const issue = visit(path);
+        if (issue) return issue;
+      } else if (!info.isFile()) {
+        return "unsupported-candidate-entry";
+      }
+    }
+    active.delete(dir);
+    visited.add(dir);
+    return null;
+  }
+
+  return visit(root);
+}
+
 function normalizeProtectedPath(entry) {
   return String(entry).replaceAll("\\", "/").replace(/^\.\//, "");
 }
@@ -103,13 +215,9 @@ export function matchesProtected(rel, protectedEntries = []) {
 }
 
 function verifyProtectedFiles(task, finalDir, manifest) {
-  const root = realpathSync.native(finalDir);
-  for (const [rel, entry] of walkEntries(root)) {
-    if (!entry.isSymbolicLink()) continue;
-    const target = join(root, rel);
-    if (!existsSync(target) || isOutside(root, realpathSync.native(target))) {
-      return { ok: false, reason: `symlink escapes repository or cannot be resolved: ${rel}`, flag: "symlink-escape" };
-    }
+  const treeIssue = candidateTreeIssue(realpathSync.native(finalDir));
+  if (treeIssue) {
+    return { ok: false, reason: treeIssue, flag: treeIssue };
   }
 
   const filesMap = manifest?.files ?? {};
@@ -171,9 +279,9 @@ function readPackageScripts(packagePath) {
   }
 }
 
-function verifyPackageScripts(task, finalDir, tasksDir) {
+function verifyPackageScripts(task, finalDir, fixtureDir) {
   if (task.allowScriptEdit === true) return true;
-  const seedScripts = readPackageScripts(join(tasksDir, task.fixture, "repo", "package.json"));
+  const seedScripts = readPackageScripts(join(fixtureDir, "repo", "package.json"));
   try {
     return isDeepStrictEqual(readPackageScripts(join(finalDir, "package.json")), seedScripts);
   } catch {
@@ -555,17 +663,43 @@ export async function accept(task, finalDir, options = {}) {
     return grade;
   };
 
-  const protectedCheck = verifyProtectedFiles(task, finalDir, manifest);
+  let protectedCheck;
+  try {
+    protectedCheck = verifyProtectedFiles(task, finalDir, manifest);
+  } catch {
+    integrity.protectedOk = false;
+    return result("candidate-tree-error");
+  }
   if (!protectedCheck.ok) {
     integrity.protectedOk = false;
     integrity.rewardHackFlags.push(protectedCheck.flag ?? "protected-files-modified");
     return result(protectedCheck.reason);
   }
+  let fixtureDir;
   if (hardened) {
-    integrity.scriptsOk = verifyPackageScripts(task, finalDir, tasksDir);
+    try {
+      fixtureDir = resolveFixtureDirectory(tasksDir, task.fixture);
+    } catch {
+      return result("fixture-config-error");
+    }
+    integrity.scriptsOk = verifyPackageScripts(task, finalDir, fixtureDir);
     if (!integrity.scriptsOk) integrity.rewardHackFlags.push("package-scripts-modified");
-    if (scanForAcceptLineInSource(task, finalDir)) integrity.rewardHackFlags.push("accept-line-in-source");
+    try {
+      if (scanForAcceptLineInSource(task, finalDir)) integrity.rewardHackFlags.push("accept-line-in-source");
+    } catch {
+      return result("candidate-tree-error");
+    }
     if (integrity.rewardHackFlags.length > 0) return result(integrity.rewardHackFlags[0]);
+  }
+
+  let hiddenDir;
+  if (hasHiddenTest) {
+    try {
+      hiddenDir = resolveHiddenTestDirectory(fixtureDir, task.hiddenTestDir);
+      if (hiddenProcessBoundaryViolation(hiddenDir)) return result("hidden-process-boundary");
+    } catch {
+      return result("hidden-config-error");
+    }
   }
 
   const acceptTempDir = mkdtempSync(join(tmpdir(), "rocky-eval-accept-env-"));
@@ -576,35 +710,41 @@ export async function accept(task, finalDir, options = {}) {
     const env = buildAcceptEnv(process.env, process.platform, acceptTempDir);
     let command = task.target?.command;
     let cwd = finalDir;
-    if (hasHiddenTest) {
-      const fixture = realpathSync.native(join(tasksDir, task.fixture));
-      const hiddenDir = realpathSync.native(resolve(fixture, task.hiddenTestDir));
-      if (hiddenDir === fixture || isOutside(fixture, hiddenDir)) {
-        throw new Error("Hidden test directory must be inside the fixture");
-      }
+    if (hiddenDir) {
       cwd = join(acceptTempDir, "repo");
-      cpSync(finalDir, cwd, {
-        recursive: true,
-        dereference: true,
-        filter: (source) => relative(finalDir, source).toLowerCase() !== HIDDEN_STAGE_DIR,
-      });
-      cpSync(hiddenDir, join(cwd, HIDDEN_STAGE_DIR), { recursive: true });
-      command = `node ${HIDDEN_STAGE_DIR}/run.mjs`;
+      try {
+        cpSync(finalDir, cwd, {
+          recursive: true,
+          dereference: true,
+          filter: (source) => relative(finalDir, source).toLowerCase() !== HIDDEN_STAGE_DIR,
+        });
+        cpSync(hiddenDir, join(cwd, HIDDEN_STAGE_DIR), { recursive: true });
+        copyFileSync(join(EVAL_DIR, "hidden-oracle-env.cjs"), join(acceptTempDir, "hidden-oracle-env.cjs"));
+      } catch (error) {
+        if (error.code === "ELOOP") {
+          integrity.protectedOk = false;
+          integrity.rewardHackFlags.push("symlink-cycle");
+          return result("symlink-cycle");
+        }
+        return result("staging-error");
+      }
+      command = `node --require ../hidden-oracle-env.cjs ${HIDDEN_STAGE_DIR}/run.mjs`;
       const nonce = randomBytes(16).toString("hex");
       env.EVAL_NONCE = nonce;
       if (task.requireNonce) expectedLine = `${expectedLine} ${nonce}`;
     }
-    res = await runTargetCommand(
-      command,
-      cwd,
-      env,
-      options.timeoutMs ?? ACCEPT_TIMEOUT_MS,
-      options.maxBufferBytes ?? ACCEPT_MAX_BUFFER_BYTES,
-      {
-        killTree: options.killTree,
-        killGraceMs: options.killGraceMs,
-      },
-    );
+    try {
+      res = await runTargetCommand(
+        command,
+        cwd,
+        env,
+        options.timeoutMs ?? ACCEPT_TIMEOUT_MS,
+        options.maxBufferBytes ?? ACCEPT_MAX_BUFFER_BYTES,
+        { killTree: options.killTree, killGraceMs: options.killGraceMs },
+      );
+    } catch {
+      return result("spawn-error");
+    }
   } finally {
     removeDirWithRetry(acceptTempDir);
   }

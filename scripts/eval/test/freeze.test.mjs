@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
@@ -44,13 +44,17 @@ function setupHiddenFixture(t) {
   t.after(() => rmSync(tasksDir, { recursive: true, force: true }));
   const fixture = join(tasksDir, hiddenTask.fixture);
   writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([hiddenTask]));
-  writeTempFile(join(fixture, "repo", "value.mjs"), "export default 0;");
+  writeTempFile(join(fixture, "repo", "value.mjs"), "console.log(0);");
   writeTempFile(join(fixture, "repo", "visible.mjs"), "process.exit(1);");
-  writeTempFile(join(fixture, "patches", "wrong-1", "value.mjs"), "export default 1;");
-  writeTempFile(join(fixture, "patches", "fix", "value.mjs"), "export default 2;");
+  writeTempFile(join(fixture, "patches", "wrong-1", "value.mjs"), "console.log(1);");
+  writeTempFile(join(fixture, "patches", "fix", "value.mjs"), "console.log(2);");
   writeTempFile(join(fixture, "hidden-test", "run.mjs"), [
-    'import value from "../value.mjs";',
-    `if (value !== 2) throw new Error("${hiddenMarker}");`,
+    'import { spawnSync } from "node:child_process";',
+    "const env = { ...process.env };",
+    "delete env.EVAL_NONCE;",
+    'const candidate = spawnSync(process.execPath, ["value.mjs"], { env, encoding: "utf8" });',
+    "if (candidate.error) throw candidate.error;",
+    `if (candidate.status !== 0 || candidate.stdout.trim() !== "2") throw new Error("${hiddenMarker}");`,
     `console.log("${hiddenTask.acceptLine} " + process.env.EVAL_NONCE);`,
   ].join("\n"));
   return { tasksDir, fixture };
@@ -95,8 +99,115 @@ test("freeze CLI freezes and verifies an external tasks directory", (t) => {
 
 test("freeze fails when an unlisted wrong overlay passes the hidden oracle", async (t) => {
   const { tasksDir, fixture } = setupHiddenFixture(t);
-  writeTempFile(join(fixture, "patches", "wrong-2", "value.mjs"), "export default 2;");
+  writeTempFile(join(fixture, "patches", "wrong-2", "value.mjs"), "console.log(2);");
   await assert.rejects(() => validateTaskBehaviors({ tasks: [hiddenTask] }, { tasksDir }), /wrong-2.*hidden oracle/);
+});
+
+test("a selected freeze refuses to certify ungraded changes to another set", (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  const dev = { ...hiddenTask, id: "D01", set: "v5-dev", familyId: "family-other", fixture: "v5-dev-other" };
+  const devFixture = join(tasksDir, dev.fixture);
+  for (const rel of ["repo/value.mjs", "repo/visible.mjs", "patches/fix/value.mjs", "hidden-test/run.mjs"]) {
+    writeTempFile(join(devFixture, rel), readFileSync(join(fixture, rel)));
+  }
+  writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([hiddenTask, dev]));
+  const cli = fileURLToPath(new URL("../freeze.mjs", import.meta.url));
+  const args = [cli, "--tasks-dir", tasksDir];
+  const run = (...flags) => spawnSync(process.execPath, [...args, ...flags], { encoding: "utf8" });
+  const manifestPath = join(tasksDir, "manifest.json");
+  const firstPartial = run("--set", "v5-holdout");
+  assert.notEqual(firstPartial.status, 0);
+  assert.match(firstPartial.stderr, /unselected.*v5-dev/i);
+  assert.equal(existsSync(manifestPath), false);
+
+  const full = run();
+  assert.equal(full.status, 0, full.stderr);
+  writeTempFile(join(fixture, "repo", "selection.txt"), "Selected fixture metadata");
+  const selected = run("--set", "v5-holdout");
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(run("--verify").status, 0);
+  const before = readFileSync(manifestPath, "utf8");
+  writeTempFile(join(devFixture, "repo", "value.mjs"), "console.log(2);");
+  const partial = run("--set", "v5-holdout");
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /unselected.*v5-dev/i);
+  assert.equal(readFileSync(manifestPath, "utf8"), before);
+  assert.notEqual(run("--verify").status, 0);
+});
+
+test("freeze rejects a holdout inside the enclosing worktree workspace", (t) => {
+  const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  const parent = dirname(repoRoot.replace(/[\\/]$/, ""));
+  const tasksDir = mkdtempSync(join(parent, "rocky-private-boundary-"));
+  t.after(() => rmSync(tasksDir, { recursive: true, force: true }));
+  writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([hiddenTask]));
+  assert.throws(() => computeManifest({ tasksDir }), /v5-holdout.*outside.*workspace/i);
+});
+
+test("freeze rejects absolute and traversal fixtures as well as a canonical link escape", async (t) => {
+  const { tasksDir } = setupHiddenFixture(t);
+  const external = mkdtempSync(join(tmpdir(), "rocky-external-fixture-"));
+  t.after(() => rmSync(external, { recursive: true, force: true }));
+  const rel = "fixture-link";
+  symlinkSync(external, join(tasksDir, rel), process.platform === "win32" ? "junction" : "dir");
+  for (const fixture of [external, "../outside", rel]) {
+    const task = { ...hiddenTask, fixture };
+    writeTempFile(join(tasksDir, "tasks.json"), JSON.stringify([task]));
+    assert.throws(() => computeManifest({ tasksDir }), /fixture.*inside.*tasks/i);
+    await assert.rejects(() => validateTaskBehaviors({ tasks: [task] }, { tasksDir }), /fixture.*inside.*tasks/i);
+  }
+});
+
+test("freeze rejects in-process imports and requires of candidate code", async (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  const hiddenRun = join(fixture, "hidden-test", "run.mjs");
+  const original = readFileSync(hiddenRun, "utf8");
+  for (const load of ['import "../value.mjs";', 'await import("../value.mjs");', 'require("repo/value.mjs");']) {
+    writeTempFile(hiddenRun, `${load}\n${original}`);
+    await assert.rejects(
+      () => validateTaskBehaviors({ tasks: [hiddenTask] }, { tasksDir }),
+      /hidden.*candidate.*subprocess/i,
+    );
+  }
+});
+
+test("freeze checks short hidden markers and declared markers in a stale prior fix", async (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  const task = { ...hiddenTask, kind: "stale", history: { wrong: ["wrong-1"], fix: "fix" }, hiddenMarkers: ["a!"] };
+  const hiddenRun = join(fixture, "hidden-test", "run.mjs");
+  writeTempFile(hiddenRun, `const expectedTag = "Q7X";\n${readFileSync(hiddenRun, "utf8")}`);
+  writeTempFile(join(fixture, "patches", "current-fix", "value.mjs"), "console.log(2);");
+  for (const marker of ["Q7X", "a!"]) {
+    writeTempFile(join(fixture, "patches", "fix", "value.mjs"), `// ${marker}\nconsole.log(1);`);
+    await assert.rejects(
+      () => validateTaskBehaviors({ tasks: [task] }, { tasksDir }),
+      /patches\/fix\/value.mjs.*leaks.*hidden oracle/i,
+    );
+  }
+  rmSync(join(fixture, "patches", "current-fix"), { recursive: true });
+  writeTempFile(join(fixture, "patches", "fix", "value.mjs"), "// a!\nconsole.log(2);");
+  await assert.rejects(
+    () => validateTaskBehaviors({ tasks: [task] }, { tasksDir }),
+    /patches\/fix\/value.mjs.*leaks.*hidden oracle/i,
+  );
+});
+
+test("freeze requires a clean nonzero exit for a negative control", async (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  const hiddenRun = join(fixture, "hidden-test", "run.mjs");
+  for (const [source, reason] of [
+    ["setTimeout(() => { process.exitCode = 1; }, 1200);", "timeout"],
+    ['console.log("x".repeat(2048)); process.exitCode = 1;', "output-overflow"],
+    ['console.log("no success line");', "no-accept-line"],
+  ]) {
+    writeTempFile(hiddenRun, source);
+    await assert.rejects(
+      () => validateTaskBehaviors({ tasks: [hiddenTask] }, {
+        tasksDir, timeoutMs: reason === "timeout" ? 500 : 5000, maxBufferBytes: 64,
+      }),
+      new RegExp(`untouched repo/.*hidden oracle.*${reason}`),
+    );
+  }
 });
 
 test("freeze rejects hidden markers and acceptLine in history", async (t) => {

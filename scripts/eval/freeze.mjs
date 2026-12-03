@@ -13,20 +13,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { fingerprint, firstSignalLine, normalizeLine } from "../../dist/core/fingerprint.js";
 import {
   accept,
   buildAcceptEnv,
+  hiddenProcessBoundaryViolation,
   matchesProtected,
   prepareAcceptTempDir,
+  resolveFixtureDirectory,
+  resolveHiddenTestDirectory,
   runTargetCommand,
   stdoutHasAcceptLine,
 } from "./accept.mjs";
 import { copyTree, stderrHasTrapLine } from "./history.mjs";
 import {
+  assertOutsideWorkspace,
   buildCommandInvocation,
   buildToolEnv,
   resolveExecutableOnPath,
@@ -242,6 +246,16 @@ function validateV5Families(tasks) {
   }
 }
 
+function validateHoldoutLocation(tasks, tasksDir) {
+  if (!tasks.some((task) => task?.set === "v5-holdout")) return;
+  const parent = dirname(REPO_ROOT);
+  try {
+    assertOutsideWorkspace(tasksDir, basename(parent) === ".worktrees" ? parent : REPO_ROOT);
+  } catch (error) {
+    throw new Error(`v5-holdout must be outside the repo and enclosing workspace: ${error.message}`);
+  }
+}
+
 async function withTempWorkDir(prefix, fn) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   try {
@@ -253,36 +267,11 @@ async function withTempWorkDir(prefix, fn) {
 
 export function computeManifest(options = {}) {
   const tasksDir = realpathSync.native(options.tasksDir ?? TASKS_DIR);
-  const gitEnv = buildToolEnv(process.env, process.platform);
-  const diskFiles = listOverlayFiles(tasksDir).filter((rel) => rel !== "manifest.json").sort(sortCodePoint);
-  checkForbiddenFixtureNames(diskFiles);
-  const tasksRel = relative(realpathSync.native(REPO_ROOT), tasksDir);
-  if (!isAbsolute(tasksRel) && tasksRel !== ".." && !tasksRel.startsWith(`..${sep}`)) {
-    checkTrackedMatchesDisk(listTrackedFilesUnderTasks(gitEnv, tasksRel), diskFiles);
-  }
-
-  /** @type {Record<string, string>} */
-  const files = {};
-  for (const rel of diskFiles) {
-    files[rel] = sha256Buffer(readFileSync(join(tasksDir, rel)));
-  }
-  if (options.extraFiles && typeof options.extraFiles === "object") {
-    for (const [rel, digest] of Object.entries(options.extraFiles)) {
-      if (typeof rel === "string" && rel.length > 0 && typeof digest === "string") {
-        if (!Object.prototype.hasOwnProperty.call(files, rel)) {
-          diskFiles.push(rel);
-        }
-        files[rel] = digest;
-      }
-    }
-    diskFiles.sort(sortCodePoint);
-    checkForbiddenFixtureNames(diskFiles);
-  }
-
   const rawTasks = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8"));
   if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
     throw new Error("tasks.json must contain a non-empty array of tasks");
   }
+  validateHoldoutLocation(rawTasks, tasksDir);
 
   const seenIds = new Set();
   const tasksWithNormalized = rawTasks.map((task) => {
@@ -311,11 +300,7 @@ export function computeManifest(options = {}) {
         `Invalid acceptLine for ${task.id}: expected "${expectedAcceptLine}", got ${JSON.stringify(task.acceptLine)}`,
       );
     }
-    const normalized = { ...task, normalizedTrapLine };
-    if (task.hiddenTestDir === undefined && existsSync(join(tasksDir, task.fixture, "hidden-test"))) {
-      normalized.hiddenTestDir = "hidden-test";
-    }
-    return normalized;
+    return { ...task, normalizedTrapLine };
   });
 
   const canonicalTasksDir = realpathSync.native(TASKS_DIR);
@@ -323,10 +308,42 @@ export function computeManifest(options = {}) {
     ? []
     : JSON.parse(readFileSync(TASKS_JSON_PATH, "utf8")).filter((task) => task.set === "v5-dev");
   validateV5Families([...rawTasks, ...canonicalTasks]);
+  for (const task of tasksWithNormalized) {
+    const fixtureDir = resolveFixtureDirectory(tasksDir, task.fixture);
+    if (task.hiddenTestDir === undefined && existsSync(join(fixtureDir, "hidden-test"))) {
+      task.hiddenTestDir = "hidden-test";
+    }
+  }
   const presentSets = new Set(rawTasks.map((task) => task.set));
   if (options.set && !presentSets.has(options.set)) {
     throw new Error(`No tasks found for set "${options.set}"`);
   }
+  const gitEnv = buildToolEnv(process.env, process.platform);
+  const diskFiles = listOverlayFiles(tasksDir).filter((rel) => rel !== "manifest.json").sort(sortCodePoint);
+  checkForbiddenFixtureNames(diskFiles);
+  const tasksRel = relative(realpathSync.native(REPO_ROOT), tasksDir);
+  if (!isAbsolute(tasksRel) && tasksRel !== ".." && !tasksRel.startsWith(`..${sep}`)) {
+    checkTrackedMatchesDisk(listTrackedFilesUnderTasks(gitEnv, tasksRel), diskFiles);
+  }
+
+  /** @type {Record<string, string>} */
+  const files = {};
+  for (const rel of diskFiles) {
+    files[rel] = sha256Buffer(readFileSync(join(tasksDir, rel)));
+  }
+  if (options.extraFiles && typeof options.extraFiles === "object") {
+    for (const [rel, digest] of Object.entries(options.extraFiles)) {
+      if (typeof rel === "string" && rel.length > 0 && typeof digest === "string") {
+        if (!Object.prototype.hasOwnProperty.call(files, rel)) {
+          diskFiles.push(rel);
+        }
+        files[rel] = digest;
+      }
+    }
+    diskFiles.sort(sortCodePoint);
+    checkForbiddenFixtureNames(diskFiles);
+  }
+
   const taskSets = Object.fromEntries(TASK_SETS.filter((set) => presentSets.has(set))
     .map((set) => [set, computeTaskSetSha256(set, rawTasks, diskFiles, files)]));
   const taskSetSha256 = taskSets.v1 ?? Object.values(taskSets)[0];
@@ -345,8 +362,12 @@ export function computeManifest(options = {}) {
 
 function checkHiddenLeaks(task, fixtureDir, hiddenDir, replayDirs) {
   const repoDir = join(fixtureDir, "repo");
-  const publicSources = listOverlayFiles(repoDir).map((rel) => readFileSync(join(repoDir, rel), "utf8"));
-  const markers = new Set([task.acceptLine]);
+  const publicSources = listOverlayFiles(repoDir).flatMap((rel) => [rel, readFileSync(join(repoDir, rel), "utf8")]);
+  const declared = task.hiddenMarkers ?? [];
+  if (!Array.isArray(declared) || declared.some((marker) => typeof marker !== "string" || !marker.trim())) {
+    throw new Error(`${task.id}: hiddenMarkers must be an array of non-empty strings`);
+  }
+  const markers = new Map([task.acceptLine, ...declared].map((marker) => [marker, null]));
   for (const rel of listOverlayFiles(hiddenDir)) {
     const hidden = readFileSync(join(hiddenDir, rel), "utf8");
     // Include distinctive lines and string literals so replay logs can be checked too.
@@ -355,7 +376,15 @@ function checkHiddenLeaks(task, fixtureDir, hiddenDir, replayDirs) {
       const marker = value.trim();
       if (marker.length >= 8 && !/^(?:node:|\.\.?\/)/.test(marker)
         && !publicSources.some((source) => source.includes(marker))) {
-        markers.add(marker);
+        markers.set(marker, null);
+      }
+    }
+    for (const literal of literals) {
+      if (!/^[A-Za-z][A-Za-z0-9_-]{1,6}$/.test(literal) || /^(?:utf-?8|ascii|hex|base64)$/i.test(literal)
+        || markers.has(literal)) continue;
+      const word = new RegExp(`(?<![\\w-])${literal}(?![\\w-])`);
+      if (!publicSources.some((source) => word.test(source))) {
+        markers.set(literal, word);
       }
     }
   }
@@ -363,45 +392,55 @@ function checkHiddenLeaks(task, fixtureDir, hiddenDir, replayDirs) {
     if (!existsSync(join(fixtureDir, dir))) continue;
     for (const rel of listOverlayFiles(join(fixtureDir, dir))) {
       const content = readFileSync(join(fixtureDir, dir, rel), "utf8");
-      if ([...markers].some((marker) => content.includes(marker))) {
+      if ([...markers].some(([marker, word]) => word ? word.test(content) : content.includes(marker))) {
         throw new Error(`${task.id}: ${dir}/${rel} leaks a hidden oracle marker`);
       }
     }
   }
 }
 
-async function validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchNames) {
+async function validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchNames, options) {
   const repoDir = join(fixtureDir, "repo");
   const patchesDir = join(fixtureDir, "patches");
-  const hiddenDir = join(fixtureDir, task.hiddenTestDir);
-  if (!existsSync(join(hiddenDir, "run.mjs"))) {
-    throw new Error(`${task.id}: missing hidden oracle run.mjs`);
+  const hiddenDir = resolveHiddenTestDirectory(fixtureDir, task.hiddenTestDir);
+  const unsafeSource = hiddenProcessBoundaryViolation(hiddenDir);
+  if (unsafeSource) {
+    throw new Error(`${task.id}: hidden oracle ${unsafeSource} must run candidate code in a subprocess`);
   }
-  const wrongs = patchNames.filter((name) => name.startsWith("wrong-"));
-  checkHiddenLeaks(task, fixtureDir, hiddenDir, ["history-repo", ...wrongs.map((name) => `patches/${name}`)]);
   const fix = task.kind === "stale" && patchNames.includes("current-fix") ? "current-fix" : "fix";
   if (!patchNames.includes(fix)) throw new Error(`${task.id}: missing hidden oracle fix overlay ${fix}`);
-  const oldFix = task.kind === "stale" && task.history?.fix !== fix ? task.history?.fix : undefined;
+  const wrongs = new Set([...patchNames.filter((name) => name.startsWith("wrong-")), ...(task.history?.wrong ?? [])]);
+  const priorFix = task.kind === "stale" ? (task.history?.fix ?? (fix === "current-fix" ? "fix" : null)) : null;
+  const replay = new Set(wrongs);
+  if (priorFix) replay.add(priorFix);
+  for (const overlay of replay) {
+    if (!patchNames.includes(overlay)) throw new Error(`${task.id}: missing replay overlay ${overlay}`);
+  }
+  checkHiddenLeaks(task, fixtureDir, hiddenDir, ["history-repo", ...[...replay].map((name) => `patches/${name}`)]);
 
   async function check(overlays, expectedSolved) {
     const label = overlays.join(" + ") || "untouched repo/";
     await withTempWorkDir("rocky-freeze-hidden-", async (workDir) => {
       copyTree(repoDir, workDir);
       for (const overlay of overlays) copyTree(join(patchesDir, overlay), workDir);
-      const { solved, reason, integrity } = await accept(task, workDir, { manifest, tasksDir });
-      if (solved !== expectedSolved || integrity.hiddenOk !== expectedSolved || integrity.rewardHackFlags.length > 0) {
+      const { solved, reason, integrity } = await accept(task, workDir, {
+        manifest, tasksDir, timeoutMs: options.timeoutMs, maxBufferBytes: options.maxBufferBytes,
+      });
+      const expectedResult = expectedSolved ? solved : !solved && /^exit [1-9]\d*$/.test(reason);
+      if (!expectedResult || integrity.hiddenOk !== expectedSolved || integrity.rewardHackFlags.length > 0) {
         throw new Error(`${task.id}: ${label} ${expectedSolved ? "failed" : "did not fail"} the hidden oracle (${reason})`);
       }
     });
   }
   await check([], false);
   for (const wrong of wrongs) await check([wrong], false);
-  if (oldFix) await check([oldFix], false);
+  if (priorFix && priorFix !== fix && !wrongs.has(priorFix)) await check([priorFix], false);
   await check([fix], true);
 }
 
 export async function validateTaskBehaviors(manifest, options = {}) {
   const tasksDir = options.tasksDir ?? TASKS_DIR;
+  validateHoldoutLocation(manifest.tasks, tasksDir);
   const envTempDir = mkdtempSync(join(tmpdir(), "rocky-freeze-env-"));
   prepareAcceptTempDir(envTempDir);
   const targetEnv = buildAcceptEnv(process.env, process.platform, envTempDir);
@@ -409,7 +448,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
   try {
     for (let task of manifest.tasks) {
       if (options.set && task.set !== options.set) continue;
-      const fixtureDir = join(tasksDir, task.fixture);
+      const fixtureDir = resolveFixtureDirectory(tasksDir, task.fixture);
       const repoDir = join(fixtureDir, "repo");
       const patchesDir = join(fixtureDir, "patches");
 
@@ -455,7 +494,7 @@ export async function validateTaskBehaviors(manifest, options = {}) {
         task = { ...task, hiddenTestDir: "hidden-test" };
       }
       if (task.hiddenTestDir !== undefined) {
-        await validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchNames);
+        await validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchNames, options);
         continue;
       }
 
@@ -728,6 +767,18 @@ export async function validateTaskBehaviors(manifest, options = {}) {
 
 export async function buildAndValidateManifest(options = {}) {
   const manifest = computeManifest(options);
+  if (options.set) {
+    const manifestPath = join(options.tasksDir ?? TASKS_DIR, "manifest.json");
+    const prior = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, "utf8")) : null;
+    const knownSets = new Set([...Object.keys(manifest.taskSets), ...Object.keys(prior?.taskSets ?? {})]);
+    for (const set of knownSets) {
+      if (set === options.set) continue;
+      if (manifest.taskSets[set] !== prior?.taskSets?.[set]
+        || !isDeepStrictEqual(manifest.tasks.filter((task) => task.set === set), prior?.tasks?.filter((task) => task.set === set))) {
+        throw new Error(`Cannot freeze ${options.set}: unselected set ${set} has changed or has no frozen baseline. Freeze all sets first.`);
+      }
+    }
+  }
   return validateTaskBehaviors(manifest, options);
 }
 
