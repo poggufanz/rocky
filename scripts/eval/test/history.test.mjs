@@ -349,7 +349,19 @@ describe("task set, accept, and materialize", () => {
 });
 
 describe("history replay", () => {
-  test("placebo matches the emitted memory note on a neutral failure without echoing it on the target", async (t) => {
+  function installReplayShim(root) {
+    const prefixBin = join(root, "bin");
+    mkdirSync(prefixBin);
+    const cli = join(evalDir, "..", "..", "dist", "index.js");
+    const win = process.platform === "win32";
+    const shim = join(prefixBin, win ? "rocky.cmd" : "rocky");
+    writeFileSync(shim, win
+      ? `@"${process.execPath}" "${cli}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`, { mode: 0o755 });
+    return { prefixBin, shim };
+  }
+
+  test("placebo matches a multi-path memory note near the byte cap without echoing it on the target", async (t) => {
     const task = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8")).find(({ id }) => id === "T01");
     const root = mkdtempSync(join(tmpdir(), "rocky-v5-history-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -358,19 +370,16 @@ describe("history replay", () => {
     for (const patch of [...task.history.wrong, task.history.fix]) {
       const src = join(privateTasks, task.fixture, "patches", patch, "src");
       mkdirSync(src, { recursive: true });
-      for (const name of ["fixture-marker-for-validating-path-lengths", "a-second-fixture-path-recorded-in-history"]) {
+      for (const name of [
+        "fixture-marker-for-validating-path-lengths-near-max-now",
+        "a-second-fixture-path-recorded-in-history-near-max-now",
+      ]) {
         writeFileSync(join(src, name + ".js"), `export default "${patch}";\n`);
       }
     }
     const uniqueFile = join(privateTasks, task.fixture, "repo", "private-marker.txt");
     writeFileSync(uniqueFile, "external fixture\n");
-    const prefixBin = join(root, "bin");
-    mkdirSync(prefixBin);
-    const cli = join(evalDir, "..", "..", "dist", "index.js");
-    const win = process.platform === "win32";
-    writeFileSync(join(prefixBin, win ? "rocky.cmd" : "rocky"), win
-      ? `@"${process.execPath}" "${cli}" %*\r\n`
-      : `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`, { mode: 0o755 });
+    const { prefixBin, shim } = installReplayShim(root);
     const results = new Map();
     for (const arm of ["memory", "placebo", "oracle-hint"]) {
       const sandbox = await createSandbox({ arm: "none", runId: arm, root, provider: "codex", exists: () => false });
@@ -391,7 +400,6 @@ describe("history replay", () => {
       assert.equal(readFileSync(join(sandbox.taskDir, "private-marker.txt"), "utf8"), "external fixture\n");
       assert.equal(existsSync(join(sandbox.taskDir, "src", "noop.js")), false);
       if (arm === "oracle-hint") continue;
-      const shim = join(prefixBin, win ? "rocky.cmd" : "rocky");
       const env = {
         ...buildHistoryRockyEnv(sandbox),
         ROCKY_ATTEMPT_ADVISORY: "on",
@@ -404,6 +412,11 @@ describe("history replay", () => {
         return result.stderr.split(/\r?\n/).find((line) => /^rocky: Same error recorded \d+ times? before/.test(line)) ?? "";
       };
       recorded.targetNote = runFailure(task.target.command);
+      if (arm === "memory") {
+        const bytes = Buffer.byteLength(recorded.targetNote, "utf8");
+        assert.ok(bytes >= 590 && bytes <= 600, `expected a near-cap reference note, got ${bytes} bytes`);
+        assert.match(recorded.targetNote, /Files edited before the passing rerun: [^,]+, [^,]+, [^,]+\. Files edited before/);
+      }
       if (arm === "placebo") {
         for (const name of readdirSync(sandbox.taskDir)) {
           if (name !== ".git") rmSync(join(sandbox.taskDir, name), { recursive: true, force: true });
@@ -435,6 +448,26 @@ describe("history replay", () => {
     assert.ok(placebo.advisories.every(({ arm, delivered }) => arm === "held" && !delivered));
     assert.match(oracle.instructions, /## Verified Environment Facts\nThe initial run uses a local fixture\./);
     assert.equal(oracle.memory.length, 0);
+  });
+
+  test("placebo materialization rejects a target failure that matches the neutral notes", async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "rocky-v5-probe-collision-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const tasksDir = join(root, "private");
+    const task = {
+      id: "COLLISION",
+      fixture: "diagnostic-overlap",
+      prompt: "Check the formatter's output.",
+      target: { command: "npm test" },
+      trapLine: "Error: CSV column order",
+      history: { wrong: ["wrong-1"], fix: "fix" },
+    };
+    copyTree(join(evalDir, "fixtures", "placebo-history"), join(tasksDir, task.fixture));
+    const sandbox = await createSandbox({
+      arm: "none", runId: "collision", root, provider: "codex", exists: () => false,
+    });
+    sandbox.prefixBin = installReplayShim(root).prefixBin;
+    await assert.rejects(materializeTask(task, sandbox, "placebo", { tasksDir }), /placebo.*emitted.*target.*COLLISION/i);
   });
 
   test("history replay leaves a three-failure, one-pass entry the after arm can read", async (t) => {

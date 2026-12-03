@@ -2735,20 +2735,24 @@ export async function runBatch(options, overrides = {}) {
 
         assertAuthUnchanged();
         const providerStartedAt = Date.now();
-        const result = await deps.runProvider({
-          driver,
-          executable: providerExecutable,
-          platform,
-          runId: item.runId,
-          task,
-          sandbox,
-          timeoutMs,
-          stdoutPath: providerStdout,
-          stderrPath: providerStderr,
-          secrets,
-          onLeak: latchTokenLeak,
-        });
-        providerWallMs = Math.max(0, Date.now() - providerStartedAt);
+        let result;
+        try {
+          result = await deps.runProvider({
+            driver,
+            executable: providerExecutable,
+            platform,
+            runId: item.runId,
+            task,
+            sandbox,
+            timeoutMs,
+            stdoutPath: providerStdout,
+            stderrPath: providerStderr,
+            secrets,
+            onLeak: latchTokenLeak,
+          });
+        } finally {
+          if (isV5 || result !== undefined) providerWallMs = Math.max(0, Date.now() - providerStartedAt);
+        }
         exitCode = result.exitCode ?? null;
         timedOut = Boolean(result.timedOut);
         killFailed = Boolean(result.killFailed);

@@ -327,6 +327,43 @@ test("v5 batches use the frozen external fixtures and preserve agent timeouts as
   }
 });
 
+test("a rejecting v5 Claude provider publishes only its elapsed time, with legacy timing preserved", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-v5-provider-rejection-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const tasksDir = join(base, "tasks");
+  const task = {
+    ...manifest.tasks.find(({ id }) => id === "T01"),
+    id: "V5REJECT",
+    set: "v5-dev",
+    familyId: "provider-rejection-test",
+    acceptLine: "eval-accept: ok-1a2b3c4d",
+  };
+  cpSync(join(evalDir, "tasks", task.fixture), join(tasksDir, task.fixture), { recursive: true });
+  writeFileSync(join(tasksDir, "tasks.json"), JSON.stringify([task]));
+  writeFileSync(join(tasksDir, "manifest.json"), JSON.stringify(computeManifest({ tasksDir })));
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const deps = makeFakeDeps({
+    materializeTask: async () => { clock += 60_000; },
+    runClaude: async () => {
+      clock += 123;
+      throw new Error("provider rejected");
+    },
+  });
+  const v5 = singleRunOptions(base, { set: task.set, tasksDir, arms: ["placebo"], only: [task.id] });
+  const legacy = singleRunOptions(base, { outDir: join(base, "legacy-out") });
+  for (const [options, runId, wallMs] of [
+    [v5, "V5REJECT-placebo-b1", 123],
+    [legacy, "SMOKE-before-b1", 60_123],
+  ]) {
+    await runBatch(options, deps);
+    const run = JSON.parse(readFileSync(join(options.outDir, "runs", runId, "run.json"), "utf8"));
+    assert.equal(run.invalid, "harness_crash");
+    assert.equal(run.error, "provider rejected");
+    assert.equal(run.wallMs, wallMs);
+  }
+});
+
 test("resume rejects a run restored from another provider and accepts legacy Claude records", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "rocky-restored-provider-"));
   t.after(() => rmSync(base, { recursive: true, force: true }));

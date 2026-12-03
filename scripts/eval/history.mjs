@@ -547,24 +547,25 @@ function probeReplayNote(task, sandbox, fixtureDir) {
         ROCKY_ATTEMPT_ADVISORY: "on",
       },
     });
-    const note = result.stderr.split(/\r?\n/).find((line) => /^rocky: Same error recorded \d+ times? before/.test(line));
-    if (result.status === 0 || !note) {
-      throw new Error(`Rocky did not emit an attempt note on the ${task.id} trap failure`);
+    if (result.status === 0 || !stderrHasTrapLine(result.stderr, task.trapLine)) {
+      throw new Error(`Expected the ${task.id} trap failure while probing Rocky's attempt note`);
     }
-    return note;
+    return result.stderr.split(/\r?\n/).find((line) => /^rocky: Same error recorded \d+ times? before/.test(line)) ?? "";
   } finally {
     removeEntryWithRetry(probeStore);
   }
 }
 
-function preparePlaceboFixture(dir, referenceNote) {
-  // Set the actual formatter path length using the file clauses Rocky emitted.
-  const clauses = [...referenceNote.matchAll(/Files edited before [^:]+: (.*?)\.(?= Files edited before| Rocky records order)/g)];
-  const pathBytes = clauses.reduce((bytes, clause) => bytes + Buffer.byteLength(clause[1], "utf8"), 0);
-  const nameBytes = Math.max(3, Math.round(pathBytes / Math.max(1, clauses.length)) - "src/.js".length);
+function noteFileClauses(note) {
+  return [...note.matchAll(/Files edited before [^:]+: (.*?)\.(?= Files edited before| Rocky records order)/g)]
+    .map(([, paths]) => paths);
+}
+
+function preparePlaceboFixture(dir, nameBytes) {
   const words = "csv-columns-for-sample-color-rows-";
   const stem = words.repeat(Math.ceil(nameBytes / words.length)).slice(0, nameBytes);
   const neutralPath = `src/${stem.match(/.{1,100}/g).join("/")}.js`;
+  wipeDirContents(dir);
   copyTree(PLACEBO_DIR, dir);
   for (const overlay of ["wrong-1", "fix"]) {
     const patch = join(dir, "patches", overlay);
@@ -606,9 +607,12 @@ async function replayPlacebo(task, sandbox, fixtureDir) {
     };
     const real = await replayHistory(task, referenceSandbox, fixtureDir, true);
     const referenceNote = probeReplayNote(task, referenceSandbox, fixtureDir);
+    if (!referenceNote) throw new Error(`Rocky did not emit an attempt note on the ${task.id} trap failure`);
     const referenceBytes = Buffer.byteLength(referenceNote, "utf8");
+    const referenceRecords = memoryRecordCount(referenceStore);
     const neutralFixture = join(reference, "placebo-history");
-    preparePlaceboFixture(neutralFixture, referenceNote);
+    const neutralStore = join(reference, "neutral-home");
+    const neutralSandbox = { ...referenceSandbox, taskDir: sandbox.taskDir, rockyHome: neutralStore };
     const neutralTask = {
       id: "placebo",
       prompt: "Check the output column order for a CSV row.",
@@ -616,16 +620,41 @@ async function replayPlacebo(task, sandbox, fixtureDir) {
       trapLine: "Error: CSV column order",
       history: { wrong: task.history.wrong.map(() => "wrong-1"), fix: "fix" },
     };
-    const result = await replayHistory(neutralTask, sandbox, neutralFixture, true);
-    const neutralNote = probeReplayNote(neutralTask, sandbox, neutralFixture);
-    const neutralBytes = Buffer.byteLength(neutralNote, "utf8");
-    if (real.cards !== result.cards || memoryRecordCount(referenceStore) !== memoryRecordCount(sandbox.rockyHome)) {
-      throw new Error(`Placebo record count differs from the reference for ${task.id}`);
+    const clauses = noteFileClauses(referenceNote);
+    const pathBytes = clauses.reduce((bytes, paths) => bytes + Buffer.byteLength(paths, "utf8"), 0);
+    const expectedClauses = neutralTask.history.wrong.length > 0 ? 2 : 1;
+    let minNameBytes = 3;
+    let maxNameBytes = referenceBytes;
+    let nameBytes = Math.max(minNameBytes, Math.round(pathBytes / Math.max(1, clauses.length)) - "src/.js".length);
+    let neutralBytes = 0;
+    for (let attempt = 0; attempt < 5 && minNameBytes <= maxNameBytes; attempt += 1) {
+      preparePlaceboFixture(neutralFixture, nameBytes);
+      wipeDirContents(neutralStore);
+      copyTree(sandbox.rockyHome, neutralStore);
+      const result = await replayHistory(neutralTask, neutralSandbox, neutralFixture, true);
+      if (real.cards !== result.cards || referenceRecords !== memoryRecordCount(neutralStore)) {
+        throw new Error(`Placebo record count differs from the reference for ${task.id}`);
+      }
+      const neutralNote = probeReplayNote(neutralTask, neutralSandbox, neutralFixture);
+      neutralBytes = Buffer.byteLength(neutralNote, "utf8");
+      if (!neutralNote) throw new Error(`Rocky did not emit an attempt note on the neutral trap failure for ${task.id}`);
+      if (Math.abs(neutralBytes / referenceBytes - 1) <= 0.15) {
+        const targetNote = probeReplayNote(task, neutralSandbox, fixtureDir);
+        if (targetNote) throw new Error(`Placebo emitted a Rocky note on the target failure for ${task.id}`);
+        copyTree(neutralStore, sandbox.rockyHome);
+        return result;
+      }
+
+      // A shorter output with a missing clause can mean the formatter hit its cap.
+      const droppedClause = noteFileClauses(neutralNote).length < expectedClauses;
+      if (droppedClause || neutralBytes > referenceBytes) maxNameBytes = nameBytes - 1;
+      else minNameBytes = nameBytes + 1;
+      const adjustment = droppedClause
+        ? -Math.ceil(referenceBytes * 0.075 / expectedClauses)
+        : Math.round((referenceBytes - neutralBytes) / expectedClauses);
+      nameBytes = Math.max(minNameBytes, Math.min(maxNameBytes, nameBytes + adjustment));
     }
-    if (Math.abs(neutralBytes / referenceBytes - 1) > 0.15) {
-      throw new Error(`Placebo note for ${task.id} is outside the 15% tolerance (${neutralBytes} vs ${referenceBytes} bytes)`);
-    }
-    return result;
+    throw new Error(`Placebo note for ${task.id} is outside the 15% tolerance (${neutralBytes} vs ${referenceBytes} bytes)`);
   } finally {
     removeEntryWithRetry(reference);
   }
