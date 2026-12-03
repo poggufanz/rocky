@@ -367,15 +367,17 @@ describe("history replay", () => {
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const privateTasks = join(root, "private");
     copyTree(join(tasksDir, task.fixture), join(privateTasks, task.fixture));
-    for (const patch of [...task.history.wrong, task.history.fix]) {
-      const src = join(privateTasks, task.fixture, "patches", patch, "src");
-      mkdirSync(src, { recursive: true });
-      for (const name of [
-        "fixture-marker-for-validating-path-lengths-near-max-now",
-        "a-second-fixture-path-recorded-in-history-near-max-now",
-      ]) {
-        writeFileSync(join(src, name + ".js"), `export default "${patch}";\n`);
-      }
+    const fixture = join(privateTasks, task.fixture);
+    const testSource = readFileSync(join(fixture, "repo", "test", "run.mjs"), "utf8");
+    for (const [patch, prefix] of [["wrong-1", 'console.error("Error: additional connection detail");\n'], ["wrong-2", ""]]) {
+      const testDir = join(fixture, "patches", patch, "test");
+      mkdirSync(testDir, { recursive: true });
+      writeFileSync(join(testDir, "run.mjs"), prefix + testSource);
+    }
+    const fixSrc = join(fixture, "patches", task.history.fix, "src");
+    for (const label of ["configuration", "database"]) {
+      const name = `${label}-${"fixture-path-".repeat(12)}`.slice(0, 148);
+      writeFileSync(join(fixSrc, name + ".js"), 'export default "fix";\n');
     }
     const uniqueFile = join(privateTasks, task.fixture, "repo", "private-marker.txt");
     writeFileSync(uniqueFile, "external fixture\n");
@@ -415,7 +417,8 @@ describe("history replay", () => {
       if (arm === "memory") {
         const bytes = Buffer.byteLength(recorded.targetNote, "utf8");
         assert.ok(bytes >= 590 && bytes <= 600, `expected a near-cap reference note, got ${bytes} bytes`);
-        assert.match(recorded.targetNote, /Files edited before the passing rerun: [^,]+, [^,]+, [^,]+\. Files edited before/);
+        assert.match(recorded.targetNote, /Files edited before the passing rerun: [^,]+, [^,]+, [^,]+\. Rocky records order/);
+        assert.doesNotMatch(recorded.targetNote, /Files edited before the same-way/);
       }
       if (arm === "placebo") {
         for (const name of readdirSync(sandbox.taskDir)) {
@@ -439,6 +442,7 @@ describe("history replay", () => {
     assert.doesNotMatch(placebo.memory.toString(), /[ \t]+\r?\n/);
     assert.match(memory.targetNote, /^rocky: Same error recorded/);
     assert.match(placebo.neutralNote, /^rocky: Same error recorded/);
+    assert.match(placebo.neutralNote, /Files edited before the passing rerun: .+\. Files edited before the same-way failures: .+\. Rocky records order/);
     assert.equal(placebo.targetNote, "");
     const memoryBytes = Buffer.byteLength(memory.targetNote, "utf8");
     const placeboBytes = Buffer.byteLength(placebo.neutralNote, "utf8");
@@ -448,6 +452,31 @@ describe("history replay", () => {
     assert.ok(placebo.advisories.every(({ arm, delivered }) => arm === "held" && !delivered));
     assert.match(oracle.instructions, /## Verified Environment Facts\nThe initial run uses a local fixture\./);
     assert.equal(oracle.memory.length, 0);
+  });
+
+  test("placebo verifies a history-free control on a disposable copy of its Rocky store", async (t) => {
+    const task = JSON.parse(readFileSync(join(tasksDir, "tasks.json"), "utf8")).find(({ id }) => id === "C01");
+    assert.equal(task.history, null);
+    const root = mkdtempSync(join(tmpdir(), "rocky-v5-control-probe-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const sandbox = await createSandbox({
+      arm: "none", runId: "control", root, provider: "codex", exists: () => false,
+    });
+    const { prefixBin, shim } = installReplayShim(root);
+    sandbox.prefixBin = prefixBin;
+    const memoryPath = join(sandbox.rockyHome, "memory.jsonl");
+    assert.deepEqual(await materializeTask(task, sandbox, "placebo"), { runs: [], cards: 0 });
+    assert.equal(existsSync(memoryPath), false);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = runChild(shim, ["run", task.target.command], {
+        cwd: sandbox.taskDir, env: buildHistoryRockyEnv(sandbox),
+      });
+      assert.notEqual(result.status, 0);
+    }
+    const seededMemory = readFileSync(memoryPath);
+    await assert.rejects(materializeTask(task, sandbox, "placebo"), /placebo.*emitted.*target.*C01/i);
+    assert.deepEqual(readFileSync(memoryPath), seededMemory);
   });
 
   test("placebo materialization rejects a target failure that matches the neutral notes", async (t) => {

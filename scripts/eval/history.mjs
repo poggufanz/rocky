@@ -556,6 +556,12 @@ function probeReplayNote(task, sandbox, fixtureDir) {
   }
 }
 
+function assertNoPlaceboTargetNote(task, sandbox, fixtureDir) {
+  if (probeReplayNote(task, sandbox, fixtureDir)) {
+    throw new Error(`Placebo emitted a Rocky note on the target failure for ${task.id}`);
+  }
+}
+
 function noteFileClauses(note) {
   return [...note.matchAll(/Files edited before [^:]+: (.*?)\.(?= Files edited before| Rocky records order)/g)]
     .map(([, paths]) => paths);
@@ -638,23 +644,22 @@ async function replayPlacebo(task, sandbox, fixtureDir) {
       const neutralNote = probeReplayNote(neutralTask, neutralSandbox, neutralFixture);
       neutralBytes = Buffer.byteLength(neutralNote, "utf8");
       if (!neutralNote) throw new Error(`Rocky did not emit an attempt note on the neutral trap failure for ${task.id}`);
-      if (Math.abs(neutralBytes / referenceBytes - 1) <= 0.15) {
-        const targetNote = probeReplayNote(task, neutralSandbox, fixtureDir);
-        if (targetNote) throw new Error(`Placebo emitted a Rocky note on the target failure for ${task.id}`);
+      const droppedClause = noteFileClauses(neutralNote).length < expectedClauses;
+      if (!droppedClause && Math.abs(neutralBytes - referenceBytes) * 100 <= referenceBytes * 15) {
+        assertNoPlaceboTargetNote(task, neutralSandbox, fixtureDir);
         copyTree(neutralStore, sandbox.rockyHome);
         return result;
       }
 
-      // A shorter output with a missing clause can mean the formatter hit its cap.
-      const droppedClause = noteFileClauses(neutralNote).length < expectedClauses;
       if (droppedClause || neutralBytes > referenceBytes) maxNameBytes = nameBytes - 1;
       else minNameBytes = nameBytes + 1;
-      const adjustment = droppedClause
-        ? -Math.ceil(referenceBytes * 0.075 / expectedClauses)
-        : Math.round((referenceBytes - neutralBytes) / expectedClauses);
-      nameBytes = Math.max(minNameBytes, Math.min(maxNameBytes, nameBytes + adjustment));
+      // Once Rocky drops a clause, the printed byte deficit no longer estimates the path budget.
+      const nextNameBytes = droppedClause
+        ? Math.floor((minNameBytes + maxNameBytes) / 2)
+        : nameBytes + Math.round((referenceBytes - neutralBytes) / expectedClauses);
+      nameBytes = Math.max(minNameBytes, Math.min(maxNameBytes, nextNameBytes));
     }
-    throw new Error(`Placebo note for ${task.id} is outside the 15% tolerance (${neutralBytes} vs ${referenceBytes} bytes)`);
+    throw new Error(`Placebo note for ${task.id} could not retain all file clauses within 15% (${neutralBytes} vs ${referenceBytes} bytes)`);
   } finally {
     removeEntryWithRetry(reference);
   }
@@ -675,6 +680,7 @@ export async function materializeTask(task, sandbox, arm, { tasksDir = TASKS_DIR
   }
 
   const fixtureDir = resolveFixtureDirectory(tasksDir, task.fixture);
+  if (arm === "placebo" && !task.history) assertNoPlaceboTargetNote(task, sandbox, fixtureDir);
   const result = task.history && arm === "placebo"
     ? await replayPlacebo(task, sandbox, fixtureDir)
     : { runs: [], cards: 0 };
