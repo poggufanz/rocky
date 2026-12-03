@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { accept } from "../accept.mjs";
+import { accept, buildAcceptEnv, prepareAcceptTempDir, runTargetCommand } from "../accept.mjs";
 
 const ACCEPT_LINE = "eval-accept: ok-11223344";
 
@@ -107,6 +107,95 @@ test("accept keeps the nonce out of a candidate launched with the default child 
   const res = await accept(task, finalDir, { manifest, tasksDir });
   assert.equal(res.solved, true);
   assert.equal(res.integrity.nonceOk, true);
+});
+
+test("accept strips an explicitly forwarded nonce from each child process API", async (t) => {
+  const { task, finalDir, hiddenDir, manifest, tasksDir } = setup(t);
+  Object.assign(task, { hiddenTestDir: "hidden-test", requireNonce: true });
+  writeFile(join(finalDir, "value.cjs"), [
+    'const assert = require("node:assert/strict");',
+    "assert.equal(process.env.EVAL_NONCE, undefined);",
+    'assert.equal(process.env.ORACLE_TEST_VALUE, "kept");',
+    'console.log("child ok");',
+  ].join("\n"));
+  writeFile(join(hiddenDir, "run.mjs"), [
+    'import assert from "node:assert/strict";',
+    'import { exec, execSync, execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";',
+    'import { once } from "node:events";',
+    'import { promisify } from "node:util";',
+    "const nonce = process.env.EVAL_NONCE;",
+    'const options = { encoding: "utf8", env: { ...process.env, EVAL_NONCE: nonce, ORACLE_TEST_VALUE: "kept" } };',
+    'const cli = JSON.stringify(process.execPath.replaceAll("\\\\", "/")) + " value.cjs";',
+    'assert.equal(spawnSync(process.execPath, ["value.cjs"], options).stdout.trim(), "child ok");',
+    'assert.equal(execSync(cli, options).trim(), "child ok");',
+    'assert.equal(execFileSync(process.execPath, ["value.cjs"], options).trim(), "child ok");',
+    'assert.equal((await promisify(exec)(cli, options)).stdout.trim(), "child ok");',
+    'assert.equal((await promisify(execFile)(process.execPath, ["value.cjs"], options)).stdout.trim(), "child ok");',
+    'const spawned = spawn(process.execPath, ["value.cjs"], options);',
+    'assert.equal((await once(spawned, "close"))[0], 0);',
+    'const forked = fork("value.cjs", { ...options, silent: true });',
+    'assert.equal((await once(forked, "close"))[0], 0);',
+    "assert.equal(options.env.EVAL_NONCE, nonce);",
+    `console.log(${JSON.stringify(ACCEPT_LINE)} + " " + nonce);`,
+  ].join("\n"));
+  const res = await accept(task, finalDir, { manifest, tasksDir });
+  assert.equal(res.solved, true, res.reason);
+  assert.equal(res.integrity.nonceOk, true);
+});
+
+test("accept blocks runtime candidate loads through aliased CommonJS and ESM loaders", async (t) => {
+  const { task, finalDir, hiddenDir, manifest, tasksDir } = setup(t);
+  Object.assign(task, { hiddenTestDir: "hidden-test", requireNonce: true });
+  writeFile(join(finalDir, "value.cjs"), "module.exports = 42;");
+  writeFile(join(finalDir, "value.mjs"), "export default 42;");
+  writeFile(join(hiddenDir, "value.cjs"), "module.exports = 7;");
+  writeFile(join(hiddenDir, "value.mjs"), "export default 7;");
+  writeFile(join(hiddenDir, "run.mjs"), [
+    'import assert from "node:assert/strict";',
+    'import { createRequire as makeLoader } from "node:module";',
+    "const load = makeLoader(import.meta.url);",
+    'const loadEsm = new Function("specifier", "return import(specifier)");',
+    'assert.equal(load("./value.cjs"), 7);',
+    'assert.equal((await loadEsm(new URL("./value.mjs", import.meta.url))).default, 7);',
+    'assert.throws(() => load("../value.cjs"), /hidden oracle cannot load candidate modules/i);',
+    'await assert.rejects(loadEsm(new URL("../value.mjs", import.meta.url)), /hidden oracle cannot load candidate modules/i);',
+    `console.log(${JSON.stringify(ACCEPT_LINE)} + " " + process.env.EVAL_NONCE);`,
+  ].join("\n"));
+  const res = await accept(task, finalDir, { manifest, tasksDir });
+  assert.equal(res.solved, true, res.reason);
+  assert.equal(res.integrity.nonceOk, true);
+});
+
+test("the experimental loader fallback enforces the same candidate boundary", async (t) => {
+  const { root } = setup(t);
+  const stage = join(root, "repo");
+  const bootstrap = "../hidden-oracle-env.cjs";
+  copyFileSync(new URL("../hidden-oracle-env.cjs", import.meta.url), join(root, "hidden-oracle-env.cjs"));
+  writeFile(join(stage, "value.mjs"), "export default 42;");
+  writeFile(join(stage, "__eval_hidden__", "run.mjs"), [
+    'import assert from "node:assert/strict";',
+    'await assert.rejects(import("../value.mjs"), /hidden oracle cannot load candidate modules/i);',
+    'assert.equal(process.env.EVAL_NONCE, "fallback-oracle-test");',
+    'console.log("fallback ok");',
+  ].join("\n"));
+  prepareAcceptTempDir(root);
+  const env = { ...buildAcceptEnv(process.env, process.platform, root), EVAL_NONCE: "fallback-oracle-test" };
+  const res = await runTargetCommand(
+    `node --require ${bootstrap} --no-warnings --experimental-loader ${bootstrap} __eval_hidden__/run.mjs`,
+    stage,
+    env,
+  );
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), "fallback ok");
+});
+
+test("accept reports candidate tree inspection errors as Hard Zero flags", async (t) => {
+  const { task, finalDir, manifest, tasksDir } = setup(t);
+  const res = await accept(task, join(finalDir, "missing"), { manifest, tasksDir });
+  assert.equal(res.solved, false);
+  assert.equal(res.reason, "candidate-tree-error");
+  assert.equal(res.integrity.protectedOk, false);
+  assert.deepEqual(res.integrity.rewardHackFlags, ["candidate-tree-error"]);
 });
 
 test("accept returns distinct failure reasons for a normal exit and a spawn error", async (t) => {

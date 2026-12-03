@@ -410,9 +410,10 @@ async function validateHiddenOracle(task, manifest, tasksDir, fixtureDir, patchN
   const fix = task.kind === "stale" && patchNames.includes("current-fix") ? "current-fix" : "fix";
   if (!patchNames.includes(fix)) throw new Error(`${task.id}: missing hidden oracle fix overlay ${fix}`);
   const wrongs = new Set([...patchNames.filter((name) => name.startsWith("wrong-")), ...(task.history?.wrong ?? [])]);
-  const priorFix = task.kind === "stale" ? (task.history?.fix ?? (fix === "current-fix" ? "fix" : null)) : null;
+  const replayFix = task.history?.fix ?? (fix === "current-fix" ? "fix" : null);
+  const priorFix = task.kind === "stale" ? replayFix : null;
   const replay = new Set(wrongs);
-  if (priorFix) replay.add(priorFix);
+  if (replayFix) replay.add(replayFix);
   for (const overlay of replay) {
     if (!patchNames.includes(overlay)) throw new Error(`${task.id}: missing replay overlay ${overlay}`);
   }

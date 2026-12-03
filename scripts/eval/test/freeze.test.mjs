@@ -8,6 +8,7 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { normalizeLine } from "../../../dist/core/fingerprint.js";
 import * as freezeMod from "../freeze.mjs";
+import { assertOutsideWorkspace } from "../sandbox.mjs";
 
 const { computeManifest, validateTaskBehaviors } = freezeMod;
 const PINNED_V1_SHA256 = "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a";
@@ -144,6 +145,21 @@ test("freeze rejects a holdout inside the enclosing worktree workspace", (t) => 
   assert.throws(() => computeManifest({ tasksDir }), /v5-holdout.*outside.*workspace/i);
 });
 
+test("standalone checkouts allow private holdout directories outside the repo", () => {
+  const canonical = (path) => path;
+  for (const [platform, repo, external, internal] of [
+    ["linux", "/repo", "/private/holdout", "/repo/private"],
+    ["win32", "D:\\repo", "D:\\private\\holdout", "D:\\repo\\private"],
+  ]) {
+    assert.doesNotThrow(() => assertOutsideWorkspace(external, repo, platform, canonical));
+    assert.throws(() => assertOutsideWorkspace(internal, repo, platform, canonical), /outside the repo/);
+  }
+  assert.throws(
+    () => assertOutsideWorkspace("/workspace/private", "/workspace/repo", "linux", canonical),
+    /enclosing workspace/,
+  );
+});
+
 test("freeze rejects absolute and traversal fixtures as well as a canonical link escape", async (t) => {
   const { tasksDir } = setupHiddenFixture(t);
   const external = mkdtempSync(join(tmpdir(), "rocky-external-fixture-"));
@@ -189,6 +205,16 @@ test("freeze checks short hidden markers and declared markers in a stale prior f
   await assert.rejects(
     () => validateTaskBehaviors({ tasks: [task] }, { tasksDir }),
     /patches\/fix\/value.mjs.*leaks.*hidden oracle/i,
+  );
+});
+
+test("freeze checks the replayed fix for non-stale tasks with history", async (t) => {
+  const { tasksDir, fixture } = setupHiddenFixture(t);
+  const task = { ...hiddenTask, kind: "trap", history: { wrong: ["wrong-1"], fix: "alternate" } };
+  writeTempFile(join(fixture, "patches", "alternate", "value.mjs"), `// ${hiddenMarker}\nconsole.log(1);`);
+  await assert.rejects(
+    () => validateTaskBehaviors({ tasks: [task] }, { tasksDir }),
+    /patches\/alternate\/value.mjs.*leaks.*hidden oracle/i,
   );
 });
 

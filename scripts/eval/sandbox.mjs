@@ -297,14 +297,15 @@ export function assertOutsideWorkspace(
   const effectiveApi = repoResolved ? repoResolved.pathApi : repoApi;
   const caseInsensitive = platform === "win32" || effectiveApi === win32;
 
-  const workspaceDir = effectiveApi.dirname(canonicalRepo);
-  const workspaceResolved = resolveDeepestExisting(workspaceDir, effectiveApi, realpath);
-  const canonicalWorkspace = workspaceResolved ? workspaceResolved.canonical : stripTrailingSep(workspaceDir, effectiveApi);
-
   if (isPathInside(canonicalTarget, canonicalRepo, effectiveApi, caseInsensitive)) {
     throw new Error(`Path must be outside the repo (${canonicalRepo}); got ${targetPath}`);
   }
-  if (isPathInside(canonicalTarget, canonicalWorkspace, effectiveApi, caseInsensitive)) {
+  const workspaceDir = effectiveApi.dirname(canonicalRepo);
+  if (workspaceDir === effectiveApi.parse(workspaceDir).root) return;
+  const workspaceResolved = resolveDeepestExisting(workspaceDir, effectiveApi, realpath);
+  const canonicalWorkspace = workspaceResolved ? workspaceResolved.canonical : stripTrailingSep(workspaceDir, effectiveApi);
+  if (isPathInside(canonicalRepo, canonicalWorkspace, effectiveApi, caseInsensitive)
+    && isPathInside(canonicalTarget, canonicalWorkspace, effectiveApi, caseInsensitive)) {
     throw new Error(`Path must be outside the repo and enclosing workspace (${canonicalWorkspace}); got ${targetPath}`);
   }
 }
