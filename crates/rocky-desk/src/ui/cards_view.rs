@@ -483,7 +483,9 @@ fn empty_activity_copy(
     filter: StatusFilter,
     empty: &CardMsg,
 ) -> String {
-    if loading {
+    // Before the first response, `loading` is still false; the Loading
+    // message must win over filter copy so no filter claims an empty history.
+    if loading || matches!(empty, CardMsg::Loading) {
         return card_text(lang, empty);
     }
     if search_empty && filter == StatusFilter::Failed {
@@ -506,6 +508,16 @@ mod tests {
 
     #[test]
     fn failed_filter_uses_dedicated_empty_copy() {
+        assert_eq!(
+            empty_activity_copy(
+                UiLang::En,
+                false,
+                true,
+                StatusFilter::Failed,
+                &CardMsg::Loading
+            ),
+            card_text(UiLang::En, &CardMsg::Loading)
+        );
         assert_eq!(
             empty_activity_copy(
                 UiLang::En,

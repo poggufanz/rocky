@@ -271,6 +271,8 @@ fn workspace_filters_running_waiting_and_closed_cards() {
         Status::NeedsYou,
         Status::Failed,
         Status::Done,
+        Status::Idle,
+        Status::Ended,
     ];
     let matching = |filter: StatusFilter| {
         statuses
@@ -284,7 +286,10 @@ fn workspace_filters_running_waiting_and_closed_cards() {
         [Status::Working, Status::NeedsYou]
     );
     assert_eq!(matching(StatusFilter::Failed), [Status::Failed]);
-    assert_eq!(matching(StatusFilter::Done), [Status::Done]);
+    assert_eq!(
+        matching(StatusFilter::Done),
+        [Status::Done, Status::Idle, Status::Ended]
+    );
 }
 
 #[test]
