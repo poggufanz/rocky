@@ -37,6 +37,8 @@ use crate::theme_pref;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
+use crate::ui::dither_bg::DitherClock;
+use crate::ui::motion;
 use crate::ui::theme::ThemeMode;
 use crate::view::Model;
 
@@ -289,6 +291,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+                dither: DitherClock::default(),
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
                 menu_stale: false,
@@ -439,7 +442,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             });
 
             // Pump: drain the reader inbox every 100 ms; age text refreshes
-            // every 5 s. notify only fires on real changes or the slow tick.
+            // every 5 s. notify only fires on real changes, the slow tick, or
+            // a live dither step.
             cx.spawn({
                 let view = view.downgrade();
                 async move |cx| {
@@ -482,6 +486,14 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);
                                     show = std::mem::take(&mut v.show_requested);
+                                    // ponytail: notify re-renders the whole view at ~7 fps while focused; move the backdrop into its own cached entity if idle CPU shows it.
+                                    if v.dither.tick(
+                                        super::now_ms(),
+                                        active && surface.visible,
+                                        motion::prefers_reduced_motion(),
+                                    ) {
+                                        cx.notify();
+                                    }
                                     if slow {
                                         cx.notify();
                                     }

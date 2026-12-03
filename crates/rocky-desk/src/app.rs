@@ -41,6 +41,7 @@ use crate::syntax_note_model::SyntaxNoteModel;
 use crate::theme_pref::{self, ThemePreference};
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
+use crate::ui::dither_bg::DitherClock;
 use crate::ui::flow_view::FlowHover;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::sidebar::WorkspaceAction;
@@ -305,6 +306,8 @@ struct DeskView {
     /// Focus on the window root, so Tab and Escape reach the desk's key
     /// handler while no control has focus yet.
     root_focus: FocusHandle,
+    /// Stepped phase clock driving the ordered-dither backdrop.
+    dither: DitherClock,
 }
 
 impl DeskView {

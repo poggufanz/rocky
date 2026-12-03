@@ -22,6 +22,7 @@ use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
 use crate::ui::consent::consent_screen;
+use crate::ui::dither_bg::{DitherMode, dither_backdrop};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
     INSPECTOR_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
@@ -379,11 +380,17 @@ impl DeskView {
             scroller = scroller.track_scroll(&self.activity_scroll);
         }
         let center = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .child(dither_backdrop(
+                DitherMode::Workspace,
+                self.theme_mode,
+                self.dither.phase(),
+            ))
             .child(
                 div()
                     .flex()
