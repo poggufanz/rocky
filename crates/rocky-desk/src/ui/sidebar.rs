@@ -178,6 +178,17 @@ impl SidebarNavigation {
         self.clicks.get(index)?.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn focus_handle_of(&self, key: &str) -> Option<&FocusHandle> {
+        let index = self.keys.iter().position(|k| k.as_ref() == key)?;
+        self.focus.get(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_keys(&self) -> &[SharedString] {
+        &self.keys
+    }
+
     fn register<T: 'static>(
         &mut self,
         id: &str,

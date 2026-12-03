@@ -282,9 +282,14 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 search_focus: search_focus_handle(cx),
                 activity_scroll: Default::default(),
                 sidebar_scroll: Default::default(),
+                timeline_scroll: Default::default(),
                 consent_scroll: Default::default(),
                 #[cfg(test)]
                 last_consent_nav: None,
+                #[cfg(test)]
+                last_timeline_nav: None,
+                #[cfg(test)]
+                last_legend_hooks: None,
                 workspace_state: Default::default(),
                 flow_project: None,
                 activity_filter: Default::default(),
@@ -299,6 +304,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 theme_path,
                 flow_hover: None,
                 atlas: Default::default(),
+                legend_anchor_bounds: Default::default(),
                 legend_closing_click: false,
                 atlas_copied_until: None,
                 removed_copied_until: None,

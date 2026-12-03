@@ -7,10 +7,14 @@
 //! connect/spawn/retry work runs on a background worker thread so the UI never
 //! blocks, and its result comes back through a second channel the pump drains.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
-use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowAppearance, WindowHandle};
+use gpui::{
+    Bounds, Context, FocusHandle, Pixels, ScrollHandle, Window, WindowAppearance, WindowHandle,
+};
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
 use rocky_proto::settings::Lang;
@@ -272,9 +276,14 @@ struct DeskView {
     search_focus: FocusHandle,
     activity_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
+    timeline_scroll: ScrollHandle,
     consent_scroll: ScrollHandle,
     #[cfg(test)]
     last_consent_nav: Option<crate::ui::consent::ConsentNavigation>,
+    #[cfg(test)]
+    last_timeline_nav: Option<crate::ui::atlas::TimelineNavigation>,
+    #[cfg(test)]
+    last_legend_hooks: Option<crate::ui::atlas::LegendTestHooks>,
     /// When the final screen gives up waiting for the daemon's quit broadcast.
     removed_quit_at: Option<u64>,
     /// User home directory resolved once at startup for atlas step paths.
@@ -302,6 +311,8 @@ struct DeskView {
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
     atlas: AtlasState,
+    /// Measured window bounds of the `?` legend button for popover placement.
+    legend_anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// True when the current left mouse-down on `?` started while the legend was open.
     legend_closing_click: bool,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on atlas step copy.

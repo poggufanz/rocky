@@ -365,9 +365,25 @@ impl DeskView {
         now: u64,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.flow_content_into(
+            div().flex().flex_col().gap_3(),
+            project,
+            content_width,
+            now,
+            cx,
+        )
+    }
+
+    pub(super) fn flow_content_into<C: ParentElement>(
+        &mut self,
+        mut page: C,
+        project: Option<&WorkspaceProject>,
+        content_width: f32,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> C {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
-        let mut page = div().flex().flex_col().gap_3();
         let chart_project = project.map(|p| p.id.clone());
         if self.atlas.project != chart_project {
             self.atlas.project = chart_project;
@@ -399,7 +415,7 @@ impl DeskView {
                 let cards =
                     flow_model::session_cards(self.cards.history.items(), &project.id, &session.id);
                 if let Some(chart) = chart {
-                    page = page.child(chart);
+                    page = page.child(chart.id("timeline-chart-panel"));
                 } else if cards.is_empty() {
                     page = page.child(kit::note_line(
                         theme,
@@ -424,25 +440,32 @@ impl DeskView {
                         .collect();
                     let graph = flow_model::build_from(cards.iter().copied(), &working);
                     if !graph.is_empty() {
-                        page = page.child(flow_section(
+                        page = page.child(
+                            flow_section(
+                                theme,
+                                lang,
+                                &graph,
+                                self.cards.history.loading()
+                                    && !self.ctl.model.conn().is_inactive(),
+                                None,
+                                self.flow_hover,
+                                cx,
+                                Self::on_card_action,
+                                Self::on_flow_hover,
+                            )
+                            .id("timeline-flow-panel"),
+                        );
+                    }
+                    page = page.child(
+                        recorded_timeline_section(
                             theme,
                             lang,
-                            &graph,
-                            self.cards.history.loading() && !self.ctl.model.conn().is_inactive(),
-                            None,
-                            self.flow_hover,
+                            &flow_model::recorded_turns(&cards, lang),
                             cx,
                             Self::on_card_action,
-                            Self::on_flow_hover,
-                        ));
-                    }
-                    page = page.child(recorded_timeline_section(
-                        theme,
-                        lang,
-                        &flow_model::recorded_turns(&cards, lang),
-                        cx,
-                        Self::on_card_action,
-                    ));
+                        )
+                        .id("timeline-recorded-panel"),
+                    );
                 }
             }
         } else {

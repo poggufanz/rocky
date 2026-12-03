@@ -1,5 +1,7 @@
 //! Window composition for the workspace and its overlays.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
@@ -19,10 +21,13 @@ use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::setup_settings::unassigned_connection_notices;
 use crate::theme_pref::ThemePreference;
+#[cfg(test)]
+use crate::ui::atlas::LegendTestHooks;
 use crate::ui::atlas::{
-    AtlasAction, TimelineControls, TimelineHandlers, timeline_controls,
-    timeline_controls_fit_subbar, timeline_legend_control, timeline_page_controls,
-    timeline_session_pill_text,
+    AtlasAction, LEGEND_BTN_SIZE, LegendControlSpec, LegendPopoverLayout, TimelineControls,
+    TimelineHandlers, TimelineNavigation, legend_popover_layout, resolve_legend_anchor_vertical,
+    timeline_controls, timeline_controls_fit_subbar, timeline_legend_control,
+    timeline_page_controls, timeline_session_pill_text,
 };
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
@@ -130,6 +135,14 @@ pub(super) fn activity_feed_min_height(window_height: f32, stacked_sidebar: bool
 pub(super) enum TabStep {
     Modal,
     Workspace,
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceNav {
+    pub(super) activity: Option<ActivityNavigation>,
+    pub(super) sidebar: Option<SidebarNavigation>,
+    pub(super) timeline: Option<TimelineNavigation>,
+    pub(super) consent: Option<ConsentNavigation>,
 }
 
 struct ShellFrameGeometry {
@@ -349,7 +362,7 @@ impl Render for DeskView {
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
-        let (body, activity, sidebar_nav, consent_nav) = match view {
+        let (body, nav) = match view {
             View::Consent => {
                 let (el, nav) = consent_screen(
                     theme,
@@ -367,7 +380,13 @@ impl Render for DeskView {
                 {
                     self.last_consent_nav = Some(nav.clone());
                 }
-                (el.into_any_element(), None, None, Some(nav))
+                (
+                    el.into_any_element(),
+                    WorkspaceNav {
+                        consent: Some(nav),
+                        ..Default::default()
+                    },
+                )
             }
             View::Removed => (
                 removed_screen(
@@ -382,15 +401,9 @@ impl Render for DeskView {
                     cx,
                 )
                 .into_any_element(),
-                None,
-                None,
-                None,
+                WorkspaceNav::default(),
             ),
-            _ => {
-                let (body, activity, sidebar_nav) =
-                    self.workspace(width, height, placement, now, window, cx);
-                (body, activity, sidebar_nav, None)
-            }
+            _ => self.workspace(width, height, placement, now, window, cx),
         };
         let page = div()
             .id("desk-page")
@@ -420,14 +433,7 @@ impl Render for DeskView {
             }))
             .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                this.on_root_key(
-                    ev,
-                    activity.as_ref(),
-                    sidebar_nav.as_ref(),
-                    consent_nav.as_ref(),
-                    window,
-                    cx,
-                );
+                this.on_root_key(ev, &nav, window, cx);
             }))
             .child(title_bar(
                 theme,
@@ -481,15 +487,6 @@ impl DeskView {
         }
     }
 
-    fn is_modal_open(&self, window: &Window) -> bool {
-        let view = self.ctl.view;
-        let width = f32::from(window.viewport_size().width);
-        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
-        let inspector_overlay = self.workspace_state.inspector_placement(width, view)
-            == Some(InspectorPlacement::Overlay);
-        harness_open || inspector_overlay
-    }
-
     fn step_modal_focus(&self, backwards: bool, window: &mut Window, cx: &Context<Self>) {
         let step = |window: &mut Window| {
             if backwards {
@@ -531,20 +528,69 @@ impl DeskView {
         }
     }
 
+    /// True when the Timeline legend popover should paint and receive Escape (never over a modal or diff).
+    pub(super) fn legend_popover_visible(&self, width: f32) -> bool {
+        let view = self.ctl.view;
+        let modal_open = (view == View::Settings && self.harness_modal != HarnessModal::Closed)
+            || self.workspace_state.inspector_placement(width, view)
+                == Some(InspectorPlacement::Overlay);
+        self.active_tab() == Tab::Flow
+            && matches!(view, View::Agents | View::CardDetail)
+            && self.atlas.legend_open
+            && !modal_open
+    }
+
+    pub(super) fn timeline_legend_layout(&self, height: f32, stacked: bool) -> LegendPopoverLayout {
+        let bounds_top = TITLE_BAR_H + SHELL_BORDER;
+        let bounds_bottom = (height - SHELL_INSET - SHELL_BORDER).max(bounds_top);
+        let stacked_h = if stacked && self.compact_projects_open {
+            stacked_sidebar_max_height(height, false)
+        } else {
+            0.0
+        };
+        let fallback_top = bounds_top + stacked_h + (SUBBAR_H - LEGEND_BTN_SIZE) / 2.0;
+        let fallback_bottom = fallback_top + LEGEND_BTN_SIZE;
+        let (anchor_top, anchor_bottom) = resolve_legend_anchor_vertical(
+            bounds_top,
+            bounds_bottom,
+            fallback_top,
+            fallback_bottom,
+            self.legend_anchor_bounds.get(),
+        );
+        legend_popover_layout(bounds_top, bounds_bottom, anchor_top, anchor_bottom)
+    }
+
+    fn is_modal_open_at_width(&self, width: f32) -> bool {
+        let view = self.ctl.view;
+        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let inspector_overlay = self.workspace_state.inspector_placement(width, view)
+            == Some(InspectorPlacement::Overlay);
+        harness_open || inspector_overlay
+    }
+
     pub(super) fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
-        activity: Option<&ActivityNavigation>,
-        sidebar: Option<&SidebarNavigation>,
-        consent: Option<&ConsentNavigation>,
+        nav: &WorkspaceNav,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = f32::from(window.viewport_size().width);
+        self.on_root_key_at_width(ev, nav, width, window, cx);
+    }
+
+    pub(super) fn on_root_key_at_width(
+        &mut self,
+        ev: &KeyDownEvent,
+        nav: &WorkspaceNav,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
         if key == "tab" {
-            let width = f32::from(window.viewport_size().width);
-            let modal_open = self.is_modal_open(window);
+            let modal_open = self.is_modal_open_at_width(width);
             self.handle_tab_navigation(width, modal_open, |this, step| match step {
                 TabStep::Modal => {
                     this.step_modal_focus(m.shift, window, cx);
@@ -556,10 +602,13 @@ impl DeskView {
                     } else {
                         window.focus_next();
                     }
-                    if let Some(sidebar) = sidebar {
+                    if let Some(sidebar) = nav.sidebar.as_ref() {
                         sidebar.reveal_focused(&this.sidebar_scroll, window);
                     }
-                    if let Some(consent) = consent {
+                    if let Some(timeline) = nav.timeline.as_ref() {
+                        timeline.reveal_focused(&this.timeline_scroll, window);
+                    }
+                    if let Some(consent) = nav.consent.as_ref() {
                         consent.reveal_focused(&this.consent_scroll, window);
                     }
                     this.search_focus.is_focused(window)
@@ -572,6 +621,7 @@ impl DeskView {
 
         let slash = ev.keystroke.key_char.as_deref() == Some("/");
         let selected = self.selected_activity(now_ms());
+        let activity = nav.activity.as_ref();
         let action = map_workspace_key(
             if slash { "/" } else { key },
             m.control || m.alt || m.platform || m.function || (m.shift && !slash),
@@ -592,12 +642,7 @@ impl DeskView {
                 modal_panel_focused: self.modal_focus.is_focused(window),
                 harness_open: self.harness_modal != HarnessModal::Closed,
                 inspector_open: self.workspace_state.inspector_open,
-                legend_open: self.active_tab() == Tab::Flow
-                    && matches!(
-                        self.ctl.view,
-                        View::Agents | View::CardDetail | View::BlockDiff
-                    )
-                    && self.atlas.legend_open,
+                legend_open: self.legend_popover_visible(width),
             },
         );
         match action {
@@ -639,11 +684,7 @@ impl DeskView {
         now: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        AnyElement,
-        Option<ActivityNavigation>,
-        Option<SidebarNavigation>,
-    ) {
+    ) -> (AnyElement, WorkspaceNav) {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
@@ -712,6 +753,7 @@ impl DeskView {
 
         let conn = self.ctl.model.conn();
         let mut activity = None;
+        let mut timeline_nav = None;
         let timeline_project = (tab == Tab::Flow)
             .then(|| timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project))
             .flatten();
@@ -740,18 +782,22 @@ impl DeskView {
                 Self::on_workspace_action,
             ));
         } else if timeline_controls_in_page {
-            page = page.child(timeline_page_controls(
+            let (controls_el, nav) = timeline_page_controls(
                 theme,
-                TimelineControls {
-                    lang,
-                    session_pill: timeline_pill.as_deref(),
-                    window: self.atlas.window,
-                    layout: self.atlas.layout,
-                    legend_open: self.atlas.legend_open,
-                },
+                lang,
+                timeline_pill.as_deref(),
+                self.atlas.window,
+                self.atlas.layout,
+                window,
                 cx,
                 Self::on_atlas_action,
-            ));
+            );
+            timeline_nav = Some(nav);
+            page = page.child(controls_el);
+        }
+        #[cfg(test)]
+        {
+            self.last_timeline_nav = timeline_nav.clone();
         }
         if let Some(conn_banner) = self.conn_banner(cx) {
             page = page.child(conn_banner);
@@ -806,6 +852,14 @@ impl DeskView {
             .child(page.flex_none().max_w(max_width));
         if tab == Tab::Agents {
             scroller = scroller.track_scroll(&self.activity_scroll);
+        } else if tab == Tab::Flow {
+            scroller = scroller.track_scroll(&self.timeline_scroll);
+        }
+        #[cfg(test)]
+        let legend_hooks = (tab == Tab::Flow).then(LegendTestHooks::default);
+        #[cfg(test)]
+        {
+            self.last_legend_hooks = legend_hooks.clone();
         }
         let controls = if controls_in_subbar {
             activity_controls(
@@ -821,37 +875,38 @@ impl DeskView {
                 Self::on_search_key,
                 Self::on_workspace_action,
             )
-        } else if tab == Tab::Flow && !timeline_controls_in_page {
-            timeline_controls(
-                theme,
-                TimelineControls {
-                    lang,
-                    session_pill: timeline_pill.as_deref(),
-                    window: self.atlas.window,
-                    layout: self.atlas.layout,
-                    legend_open: self.atlas.legend_open,
-                },
-                cx,
-                TimelineHandlers {
-                    on_atlas: Self::on_atlas_action,
-                    on_legend_mouse_down: Self::on_legend_mouse_down,
-                    on_legend_click: Self::on_legend_click,
-                },
-            )
         } else if tab == Tab::Flow {
-            timeline_legend_control(
-                theme,
+            let legend = LegendControlSpec {
                 lang,
-                self.atlas.layout,
-                self.atlas.legend_open,
-                cx,
-                TimelineHandlers {
-                    on_atlas: Self::on_atlas_action,
-                    on_legend_mouse_down: Self::on_legend_mouse_down,
-                    on_legend_click: Self::on_legend_click,
-                },
-            )
-            .into_any_element()
+                layout: self.atlas.layout,
+                legend_open: self.atlas.legend_open,
+                show_popover: self.legend_popover_visible(width),
+                popover_layout: self.timeline_legend_layout(height, stacked),
+                anchor_bounds: Rc::clone(&self.legend_anchor_bounds),
+                #[cfg(test)]
+                test_hooks: legend_hooks,
+            };
+            let handlers = TimelineHandlers {
+                on_atlas: Self::on_atlas_action,
+                on_legend_mouse_down: Self::on_legend_mouse_down,
+                on_legend_click: Self::on_legend_click,
+            };
+            if !timeline_controls_in_page {
+                timeline_controls(
+                    theme,
+                    TimelineControls {
+                        lang,
+                        session_pill: timeline_pill.as_deref(),
+                        window: self.atlas.window,
+                        layout: self.atlas.layout,
+                        legend,
+                    },
+                    cx,
+                    handlers,
+                )
+            } else {
+                timeline_legend_control(theme, legend, cx, handlers).into_any_element()
+            }
         } else {
             div().into_any_element()
         };
@@ -978,7 +1033,15 @@ impl DeskView {
                     .pb(px(SHELL_INSET))
                     .child(inner_shell),
             );
-        (shell.into_any_element(), activity, sidebar_nav)
+        (
+            shell.into_any_element(),
+            WorkspaceNav {
+                activity,
+                sidebar: sidebar_nav,
+                timeline: timeline_nav,
+                consent: None,
+            },
+        )
     }
 
     fn conn_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {

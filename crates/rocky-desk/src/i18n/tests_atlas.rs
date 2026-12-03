@@ -1,5 +1,5 @@
 use super::*;
-use crate::atlas_model::SkyWindow;
+use crate::atlas_model::{AtlasLayout, SkyWindow};
 
 fn s(v: &str) -> String {
     v.to_string()
@@ -16,9 +16,19 @@ fn atlas_copy_renders_en_and_id() {
     check(AtlasMsg::SkyChart, "Timeline", "Lini waktu");
     check(AtlasMsg::Constellation, "Turn steps", "Langkah turn");
     check(
+        AtlasMsg::LayoutShortcut(AtlasLayout::Sky),
+        "Timeline (1)",
+        "Lini waktu (1)",
+    );
+    check(
+        AtlasMsg::LayoutShortcut(AtlasLayout::Constellation),
+        "Turn steps (2)",
+        "Langkah turn (2)",
+    );
+    check(
         AtlasMsg::SkySub { repo: s("rocky") },
         "every agent step in rocky, by time",
-        "setiap langkah agent di rocky, menurut waktu",
+        "setiap langkah agen di rocky, menurut waktu",
     );
     check(AtlasMsg::Window(SkyWindow::Min10), "10 min", "10 mnt");
     check(AtlasMsg::Window(SkyWindow::Min30), "30 min", "30 mnt");
@@ -81,7 +91,7 @@ fn atlas_copy_renders_en_and_id() {
     check(
         AtlasMsg::LegendRows,
         "Rows: what kind of step. Line: the order the agent took them.",
-        "Baris: jenis langkah. Garis: urutan yang diambil agent.",
+        "Baris: jenis langkah. Garis: urutan yang diambil agen.",
     );
     check(
         AtlasMsg::ClickStar,
