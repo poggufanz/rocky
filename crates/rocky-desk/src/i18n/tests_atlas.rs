@@ -168,3 +168,89 @@ fn chart_row_names_and_scale_unit_render_en_and_id() {
     check(AtlasMsg::RowRead, "read", "baca");
     check(AtlasMsg::RowCmd, "cmd", "cmd");
 }
+
+#[test]
+fn atlas_labels_have_no_metaphor_words() {
+    const BANNED: &[&str] = &[
+        "star",
+        "stars",
+        "sky",
+        "constellation",
+        "constellations",
+        "atlas",
+        "strand",
+        "strands",
+        "observatory",
+        "bintang",
+        "langit",
+        "konstelasi",
+    ];
+    let all = [
+        AtlasMsg::Projects,
+        AtlasMsg::SkyChart,
+        AtlasMsg::Constellation,
+        AtlasMsg::LayoutShortcut(AtlasLayout::Sky),
+        AtlasMsg::LayoutShortcut(AtlasLayout::Constellation),
+        AtlasMsg::SkySub { repo: s("rocky") },
+        AtlasMsg::Window(SkyWindow::Min10),
+        AtlasMsg::Window(SkyWindow::Min30),
+        AtlasMsg::Window(SkyWindow::Hours2),
+        AtlasMsg::WindowShort(SkyWindow::Min10),
+        AtlasMsg::WindowShort(SkyWindow::Min30),
+        AtlasMsg::WindowShort(SkyWindow::Hours2),
+        AtlasMsg::Legend,
+        AtlasMsg::Quiet {
+            window: s("10 min"),
+            last: s("4m ago"),
+            action: Some(s("cargo test")),
+        },
+        AtlasMsg::Earlier {
+            at: s("12:01"),
+            edits: 2,
+        },
+        AtlasMsg::LegendSize,
+        AtlasMsg::LegendFailed,
+        AtlasMsg::LegendRunning,
+        AtlasMsg::LegendLines,
+        AtlasMsg::LegendGaps,
+        AtlasMsg::LegendRows,
+        AtlasMsg::ClickStar,
+        AtlasMsg::OpenProject { name: s("rocky") },
+        AtlasMsg::More { n: 4 },
+        AtlasMsg::SelectedStep { n: 2, of: 9 },
+        AtlasMsg::RanAt,
+        AtlasMsg::Session,
+        AtlasMsg::Turn,
+        AtlasMsg::Copy,
+        AtlasMsg::FailedAfter { dur: s("2s") },
+        AtlasMsg::RunningFor { dur: s("2s") },
+        AtlasMsg::NeedsYouFor { dur: s("2s") },
+        AtlasMsg::Took { dur: s("2s") },
+        AtlasMsg::TurnSteps {
+            at: s("12:01"),
+            n: 3,
+        },
+        AtlasMsg::PrevTurn { at: s("12:01") },
+        AtlasMsg::NextTurn,
+        AtlasMsg::LastEvent { at: s("4m ago") },
+        AtlasMsg::KeyStep,
+        AtlasMsg::KeyLayout,
+        AtlasMsg::KeyFind,
+        AtlasMsg::Now,
+        AtlasMsg::RowEdit,
+        AtlasMsg::RowRead,
+        AtlasMsg::RowCmd,
+    ];
+    for msg in all {
+        for lang in [UiLang::En, UiLang::Id] {
+            let text = atlas_text(lang, &msg);
+            let lower = text.to_lowercase();
+            for word in lower.split(|c: char| !c.is_alphanumeric()) {
+                assert!(
+                    !BANNED.contains(&word),
+                    "metaphor word `{word}` in `{text}` ({lang:?} {msg:?})"
+                );
+            }
+        }
+    }
+}

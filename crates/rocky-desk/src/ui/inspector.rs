@@ -534,6 +534,10 @@ pub(crate) fn inspector<T: 'static>(
         .children(footer)
 }
 
+fn recorded_by_rocky_label(lang: UiLang) -> &'static str {
+    workspace_text(lang, "Recorded by Rocky", "Direkam oleh Rocky")
+}
+
 fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Option<&str>) -> Div {
     let mut box_el = div()
         .flex()
@@ -555,11 +559,7 @@ fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Opt
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme.text_primary))
-                        .child(workspace_text(
-                            lang,
-                            "Recorded by Rocky",
-                            "Direkam oleh Rocky",
-                        )),
+                        .child(recorded_by_rocky_label(lang)),
                 ),
         )
         .child(kit::note_line(theme, coverage.to_string()));
@@ -834,7 +834,8 @@ mod tests {
 
     use super::{
         CARD_INSET, CARD_RADIUS, INSPECTOR_SLOT_WIDTH, INSPECTOR_WIDTH, evidence_card_shell,
-        file_diff_actions, file_rows, live_files_notice, side_slot, summary_value_cell,
+        file_diff_actions, file_rows, live_files_notice, recorded_by_rocky_label, side_slot,
+        summary_value_cell,
     };
     use crate::card_detail_model::{DetailModel, DetailState};
     use crate::i18n::{CardMsg, UiLang, card_text};
@@ -978,5 +979,7 @@ mod tests {
                 card_text(lang, &CardMsg::DiffNumbered { n: 30 })
             );
         }
+        assert_eq!(recorded_by_rocky_label(UiLang::En), "Recorded by Rocky");
+        assert_eq!(recorded_by_rocky_label(UiLang::Id), "Direkam oleh Rocky");
     }
 }

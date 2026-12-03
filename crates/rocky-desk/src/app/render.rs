@@ -15,7 +15,7 @@ use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::{session_tabs, workspace_projects};
-use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
+use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
@@ -1130,19 +1130,15 @@ impl DeskView {
     fn appearance_section(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
+        let (section_title, row_title, row_note) = appearance_copy(lang);
         let options: Vec<AnyElement> = [
-            (
-                ThemePreference::Auto,
-                workspace_text(lang, "Auto", "Otomatis"),
-            ),
-            (ThemePreference::Dark, workspace_text(lang, "Dark", "Gelap")),
-            (
-                ThemePreference::Light,
-                workspace_text(lang, "Light", "Terang"),
-            ),
+            ThemePreference::Auto,
+            ThemePreference::Dark,
+            ThemePreference::Light,
         ]
         .into_iter()
-        .map(|(pref, label)| {
+        .map(|pref| {
+            let label = theme_pref_label(lang, pref);
             kit::segment(
                 theme,
                 SharedString::from(format!("theme:{pref:?}")),
@@ -1165,25 +1161,14 @@ impl DeskView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(kit::section(
-                theme,
-                workspace_text(lang, "Appearance", "Tampilan").to_string(),
-                None,
-            ))
+            .child(kit::section(theme, section_title.to_string(), None))
             .child(kit::group(
                 theme,
                 vec![
                     kit::row(
                         theme,
-                        workspace_text(lang, "Theme", "Tema"),
-                        Some(
-                            workspace_text(
-                                lang,
-                                "Auto follows your system appearance.",
-                                "Otomatis mengikuti tampilan sistem Anda.",
-                            )
-                            .to_string(),
-                        ),
+                        row_title,
+                        Some(row_note.to_string()),
                         Some(kit::segments(theme, options).into_any_element()),
                     )
                     .into_any_element(),
@@ -1372,9 +1357,64 @@ impl DeskView {
     }
 }
 
+fn theme_pref_label(lang: UiLang, pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::Auto => workspace_text(lang, "Auto", "Otomatis"),
+        ThemePreference::Dark => workspace_text(lang, "Dark", "Gelap"),
+        ThemePreference::Light => workspace_text(lang, "Light", "Terang"),
+    }
+}
+
+fn appearance_copy(lang: UiLang) -> (&'static str, &'static str, &'static str) {
+    (
+        workspace_text(lang, "Appearance", "Tampilan"),
+        workspace_text(lang, "Theme", "Tema"),
+        workspace_text(
+            lang,
+            "Auto follows your system appearance.",
+            "Otomatis mengikuti tampilan sistem Anda.",
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_settings_copy_renders_en_and_id() {
+        assert_eq!(
+            appearance_copy(UiLang::En),
+            (
+                "Appearance",
+                "Theme",
+                "Auto follows your system appearance.",
+            )
+        );
+        assert_eq!(
+            appearance_copy(UiLang::Id),
+            (
+                "Tampilan",
+                "Tema",
+                "Otomatis mengikuti tampilan sistem Anda.",
+            )
+        );
+        assert_eq!(theme_pref_label(UiLang::En, ThemePreference::Auto), "Auto");
+        assert_eq!(
+            theme_pref_label(UiLang::Id, ThemePreference::Auto),
+            "Otomatis"
+        );
+        assert_eq!(theme_pref_label(UiLang::En, ThemePreference::Dark), "Dark");
+        assert_eq!(theme_pref_label(UiLang::Id, ThemePreference::Dark), "Gelap");
+        assert_eq!(
+            theme_pref_label(UiLang::En, ThemePreference::Light),
+            "Light"
+        );
+        assert_eq!(
+            theme_pref_label(UiLang::Id, ThemePreference::Light),
+            "Terang"
+        );
+    }
 
     #[test]
     fn shell_frame_geometry_aligns_cutout_arc_and_clamps_small_bounds() {

@@ -402,6 +402,30 @@ pub(crate) fn sidebar<T: 'static>(
     (el, nav)
 }
 
+struct SidebarLabels {
+    repositories: &'static str,
+    all_repositories: &'static str,
+    agents: &'static str,
+    sessions: &'static str,
+    earlier: &'static str,
+    earlier_note: &'static str,
+}
+
+fn sidebar_labels(lang: UiLang) -> SidebarLabels {
+    SidebarLabels {
+        repositories: workspace_text(lang, "Repositories", "Repositori"),
+        all_repositories: workspace_text(lang, "All repositories", "Semua repositori"),
+        agents: workspace_text(lang, "Agents", "Agen"),
+        sessions: workspace_text(lang, "Sessions", "Sesi"),
+        earlier: workspace_text(lang, "Earlier", "Sebelumnya"),
+        earlier_note: workspace_text(
+            lang,
+            "No steps in the last 10 min",
+            "Tidak ada langkah dalam 10 menit terakhir",
+        ),
+    }
+}
+
 fn activity_sections<T: 'static>(
     data: &Sidebar<'_>,
     theme: &'static ThemePalette,
@@ -410,7 +434,8 @@ fn activity_sections<T: 'static>(
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
-    let repos_label = workspace_text(data.lang, "Repositories", "Repositori");
+    let labels = sidebar_labels(data.lang);
+    let repos_label = labels.repositories;
     let mut repos = div().flex().flex_col().gap(px(2.0));
     if data.compact {
         let (index, focus) = nav.register("workspace-projects", window, cx);
@@ -433,11 +458,7 @@ fn activity_sections<T: 'static>(
         let (index, focus) = nav.register("workspace-all-projects", window, cx);
         let all_row = sidebar_row(theme, "workspace-all-projects", all_selected)
             .track_focus(&focus)
-            .child(row_text(
-                theme,
-                workspace_text(data.lang, "All repositories", "Semua repositori"),
-                all_selected,
-            ))
+            .child(row_text(theme, labels.all_repositories, all_selected))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on(this, WorkspaceAction::Project(None), window, cx);
             }));
@@ -466,7 +487,7 @@ fn activity_sections<T: 'static>(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(heading(theme, workspace_text(data.lang, "Agents", "Agen")));
+                .child(heading(theme, labels.agents));
             for (project, session) in agents.shown {
                 agent_list = agent_list.child(agent_row(
                     data, theme, project, session, nav, window, cx, on,
@@ -498,7 +519,8 @@ fn timeline_sections<T: 'static>(
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
-    let sessions_label = workspace_text(data.lang, "Sessions", "Sesi");
+    let labels = sidebar_labels(data.lang);
+    let sessions_label = labels.sessions;
     let mut body = div().flex().flex_col().gap(px(12.0));
     if data.compact {
         let (index, focus) = nav.register("workspace-projects", window, cx);
@@ -518,10 +540,11 @@ fn timeline_sections<T: 'static>(
 
     let repo_rows = timeline_repo_rows(data.projects, data.timeline_project);
     if !repo_rows.is_empty() {
-        let mut repos = div().flex().flex_col().gap(px(2.0)).child(heading(
-            theme,
-            workspace_text(data.lang, "Repositories", "Repositori"),
-        ));
+        let mut repos = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(heading(theme, labels.repositories));
         for row in repo_rows {
             repos = repos.child(repo_row(
                 data,
@@ -597,7 +620,7 @@ fn timeline_sections<T: 'static>(
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(workspace_text(data.lang, "Earlier", "Sebelumnya"))
+                    .child(labels.earlier)
                     .child(count_badge(theme, theme.text_secondary, tabs.earlier.len())),
             )
             .child(if data.earlier_open { "▾" } else { "▸" })
@@ -611,15 +634,10 @@ fn timeline_sections<T: 'static>(
             .child(nav.capture_row(index, toggle));
         if data.earlier_open {
             earlier = earlier.child(
-                div().px(px(8.0)).py(px(2.0)).child(kit::note_line(
-                    theme,
-                    workspace_text(
-                        data.lang,
-                        "No steps in the last 10 min",
-                        "Tidak ada langkah dalam 10 menit terakhir",
-                    )
-                    .into(),
-                )),
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .child(kit::note_line(theme, labels.earlier_note.into())),
             );
             for session in &tabs.earlier {
                 earlier = earlier.child(timeline_session_row(
@@ -1272,6 +1290,22 @@ mod tests {
         assert_eq!(filter_label(UiLang::Id, StatusFilter::Failed), "Gagal");
         assert_eq!(filter_label(UiLang::En, StatusFilter::Done), "Done");
         assert_eq!(filter_label(UiLang::Id, StatusFilter::Done), "Selesai");
+
+        let en = sidebar_labels(UiLang::En);
+        assert_eq!(en.repositories, "Repositories");
+        assert_eq!(en.all_repositories, "All repositories");
+        assert_eq!(en.agents, "Agents");
+        assert_eq!(en.sessions, "Sessions");
+        assert_eq!(en.earlier, "Earlier");
+        assert_eq!(en.earlier_note, "No steps in the last 10 min");
+
+        let id = sidebar_labels(UiLang::Id);
+        assert_eq!(id.repositories, "Repositori");
+        assert_eq!(id.all_repositories, "Semua repositori");
+        assert_eq!(id.agents, "Agen");
+        assert_eq!(id.sessions, "Sesi");
+        assert_eq!(id.earlier, "Sebelumnya");
+        assert_eq!(id.earlier_note, "Tidak ada langkah dalam 10 menit terakhir");
 
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let theme = mode.palette();

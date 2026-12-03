@@ -1769,6 +1769,11 @@ mod tests {
                 assert_eq!(preview.steps[1].label, "Test \u{00b7} exit 1");
                 assert_eq!(preview.steps[2].label, "Fix src/pad.js +1 \u{2212}1");
                 assert_eq!(preview.steps[3].label, "Test \u{00b7} pass");
+            } else {
+                assert_eq!(preview.steps[0].label, "Edit src/pad.js");
+                assert_eq!(preview.steps[1].label, "Tes \u{00b7} exit 1");
+                assert_eq!(preview.steps[2].label, "Perbaiki src/pad.js +1 \u{2212}1");
+                assert_eq!(preview.steps[3].label, "Tes \u{00b7} lolos");
             }
             let preview_dump = format!(
                 "{} {:?} {} {} {} {}",

@@ -661,8 +661,22 @@ mod tests {
             "No matching activity"
         );
         assert_eq!(
+            empty_activity_copy(
+                UiLang::Id,
+                false,
+                false,
+                StatusFilter::Failed,
+                &CardMsg::Empty
+            ),
+            "Tidak ada aktivitas yang cocok"
+        );
+        assert_eq!(
             empty_activity_copy(UiLang::En, false, true, StatusFilter::Live, &CardMsg::Empty),
             "No matching activity"
+        );
+        assert_eq!(
+            empty_activity_copy(UiLang::Id, false, true, StatusFilter::Live, &CardMsg::Empty),
+            "Tidak ada aktivitas yang cocok"
         );
         assert_eq!(
             empty_activity_copy(

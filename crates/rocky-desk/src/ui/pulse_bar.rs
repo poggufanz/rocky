@@ -35,6 +35,10 @@ pub fn pulse_points(p: &Pulse, w: f32, h: f32) -> [(f32, f32); PULSE_BUCKETS] {
     })
 }
 
+fn pulse_window_label(lang: UiLang) -> &'static str {
+    workspace_text(lang, "Last 2 hours", "2 jam terakhir")
+}
+
 fn pulse_tooltip(lang: UiLang, pulse: &Pulse) -> String {
     tr(
         lang,
@@ -130,7 +134,7 @@ pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> D
                 .whitespace_nowrap()
                 .text_size(px(12.0))
                 .text_color(rgb(theme.text_secondary))
-                .child(workspace_text(lang, "Last 2 hours", "2 jam terakhir")),
+                .child(pulse_window_label(lang)),
         )
         .child(sparkline)
         .child(
@@ -223,6 +227,8 @@ mod tests {
             failed_total: 2,
             ..Pulse::default()
         };
+        assert_eq!(pulse_window_label(UiLang::En), "Last 2 hours");
+        assert_eq!(pulse_window_label(UiLang::Id), "2 jam terakhir");
         assert_eq!(pulse_tooltip(UiLang::En, &p), "6 updates \u{00b7} 2 failed");
         assert_eq!(
             pulse_tooltip(UiLang::Id, &p),

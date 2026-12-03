@@ -1277,6 +1277,16 @@ fn pulse_summary_formats_counts_in_both_languages() {
         tr(
             UiLang::Id,
             &Msg::PulseSummary {
+                total: 0,
+                failed: 0
+            }
+        ),
+        "0 pembaruan \u{00b7} 0 gagal"
+    );
+    assert_eq!(
+        tr(
+            UiLang::Id,
+            &Msg::PulseSummary {
                 total: 1,
                 failed: 0
             }
@@ -1323,6 +1333,17 @@ fn evidence_footer_formats_counts_in_both_languages() {
         card_text(
             UiLang::Id,
             &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: false,
+            }
+        ),
+        "1 file \u{00b7} 1 kejadian terekam"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
                 files: 2,
                 events: 5,
                 partial_files: false,
@@ -1351,6 +1372,17 @@ fn evidence_footer_formats_counts_in_both_languages() {
             }
         ),
         "1 file shown \u{00b7} 1 recorded event"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: true,
+            }
+        ),
+        "1 file ditampilkan \u{00b7} 1 kejadian terekam"
     );
     assert_eq!(
         card_text(
@@ -1455,4 +1487,33 @@ fn consent_screen_copy_renders_in_both_languages() {
     }
     assert_eq!(card_text(UiLang::En, &CardMsg::AgentSaid), "Agent said");
     assert_eq!(card_text(UiLang::Id, &CardMsg::AgentSaid), "Kata agen");
+}
+
+#[test]
+fn catalog_labels_have_no_metaphor_words() {
+    const BANNED: &[&str] = &[
+        "star",
+        "stars",
+        "sky",
+        "constellation",
+        "constellations",
+        "atlas",
+        "strand",
+        "strands",
+        "observatory",
+        "bintang",
+        "langit",
+        "konstelasi",
+    ];
+    for m in samples() {
+        for text in [en(&m), id(&m)] {
+            let lower = text.to_lowercase();
+            for word in lower.split(|c: char| !c.is_alphanumeric()) {
+                assert!(
+                    !BANNED.contains(&word),
+                    "metaphor word `{word}` in `{text}` ({m:?})"
+                );
+            }
+        }
+    }
 }
