@@ -197,9 +197,36 @@ pub fn subbar<T: 'static>(
     bar
 }
 
+fn build_activity_controls_row<C: ParentElement + Styled>(
+    container: C,
+    filters: impl IntoElement,
+    search: impl IntoElement,
+    in_feed: bool,
+) -> C {
+    if in_feed {
+        container
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .w_full()
+            .max_w_full()
+            .child(search)
+            .child(filters)
+    } else {
+        container
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(filters)
+            .child(search)
+    }
+}
+
 /// Builds the Activity controls: the four status filter pills and the search box.
 ///
-/// Pass `wrap = false` when hosted on the single-row subbar and `wrap = true`
+/// Pass `in_feed = false` when hosted on the single-row subbar and `in_feed = true`
 /// when placed inside the scrollable feed at narrow widths.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn activity_controls<T: 'static>(
@@ -209,7 +236,7 @@ pub(crate) fn activity_controls<T: 'static>(
     filter: StatusFilter,
     search: &SearchInput,
     search_focus: &FocusHandle,
-    wrap: bool,
+    in_feed: bool,
     cx: &mut Context<T>,
     on_card: OnCardAction<T>,
     on_search: OnSearchKey<T>,
@@ -217,8 +244,8 @@ pub(crate) fn activity_controls<T: 'static>(
 ) -> AnyElement {
     let filters = div()
         .id("activity-filters")
-        .when(wrap, |el| el.min_w_0().max_w_full())
-        .when(!wrap, |el| el.flex_none())
+        .when(in_feed, |el| el.w_full().min_w_0().max_w_full())
+        .when(!in_feed, |el| el.flex_none())
         .child(status_filters(
             theme,
             lang,
@@ -228,25 +255,8 @@ pub(crate) fn activity_controls<T: 'static>(
             cx,
             on_workspace,
         ));
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .when(wrap, |el| {
-            el.flex_wrap().justify_between().w_full().max_w_full()
-        })
-        .when(!wrap, |el| el.flex_none())
-        .child(filters)
-        .child(search_box(
-            theme,
-            lang,
-            search,
-            search_focus,
-            cx,
-            on_card,
-            on_search,
-        ))
-        .into_any_element()
+    let search = search_box(theme, lang, search, search_focus, cx, on_card, on_search);
+    build_activity_controls_row(div(), filters, search, in_feed).into_any_element()
 }
 
 #[cfg(test)]
@@ -339,5 +349,63 @@ mod tests {
         let style = bar.style();
         assert_eq!(style.size.height, Some(px(SUBBAR_H).into()));
         assert_ne!(style.flex_wrap, Some(gpui::FlexWrap::Wrap));
+    }
+
+    #[test]
+    fn activity_controls_row_puts_search_first_in_feed_and_keeps_subbar_order() {
+        use gpui::{Element, ElementId, FlexDirection, Stateful, StyleRefinement};
+
+        #[derive(Default)]
+        struct RecordedRow {
+            style: StyleRefinement,
+            child_ids: Vec<Option<ElementId>>,
+        }
+
+        impl Styled for RecordedRow {
+            fn style(&mut self) -> &mut StyleRefinement {
+                &mut self.style
+            }
+        }
+
+        impl ParentElement for RecordedRow {
+            fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+                for mut el in elements {
+                    let id = el
+                        .downcast_mut::<Stateful<Div>>()
+                        .and_then(|d| Element::id(d));
+                    self.child_ids.push(id);
+                }
+            }
+        }
+
+        let in_feed = build_activity_controls_row(
+            RecordedRow::default(),
+            div().id("activity-filters"),
+            div().id("cards-search"),
+            true,
+        );
+        assert_eq!(
+            in_feed.child_ids,
+            vec![
+                Some(ElementId::Name("cards-search".into())),
+                Some(ElementId::Name("activity-filters".into())),
+            ]
+        );
+        assert_eq!(in_feed.style.flex_direction, Some(FlexDirection::Column));
+
+        let in_subbar = build_activity_controls_row(
+            RecordedRow::default(),
+            div().id("activity-filters"),
+            div().id("cards-search"),
+            false,
+        );
+        assert_eq!(
+            in_subbar.child_ids,
+            vec![
+                Some(ElementId::Name("activity-filters".into())),
+                Some(ElementId::Name("cards-search".into())),
+            ]
+        );
+        assert_ne!(in_subbar.style.flex_direction, Some(FlexDirection::Column));
     }
 }

@@ -999,6 +999,9 @@ fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
     let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let done = std::rc::Rc::new(std::cell::Cell::new(false));
     let done_inner = std::rc::Rc::clone(&done);
+    let quit_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let quit_flag = std::rc::Rc::clone(&quit_ran);
+    let quit_check = std::rc::Rc::clone(&quit_ran);
     let mut f = Some(f);
     gpui::Application::headless().run(move |cx| {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1063,9 +1066,26 @@ fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
             f(&mut desk);
         }
         done_inner.set(true);
-        cx.quit();
+        // Schedule quit on the foreground executor so it runs from inside the active
+        // event loop; on Linux, GPUI runs this startup callback before entering calloop,
+        // which resets its stop flag on entry.
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| {
+                quit_flag.set(true);
+                cx.quit();
+            });
+        })
+        .detach();
+        assert!(
+            !quit_check.get(),
+            "quit task must execute from the running event loop, not synchronously at startup"
+        );
     });
     assert!(done.get(), "headless GPUI app did not run callback");
+    assert!(
+        quit_ran.get(),
+        "headless GPUI app did not quit from the running event loop"
+    );
 }
 
 #[test]
