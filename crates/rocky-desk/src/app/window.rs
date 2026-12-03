@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui::WindowHandle;
 use gpui::prelude::*;
 use gpui::{
-    App, Application, Bounds, Entity, MenuItem, SharedString, TitlebarOptions, Window,
+    App, Application, Bounds, Entity, FocusHandle, MenuItem, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, px, size,
 };
 use gpui_tray::Tray;
@@ -33,9 +33,13 @@ use crate::settings_view::View;
 use crate::setup_settings::SetupSettings;
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
+use crate::theme_pref;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
+use crate::ui::dither_bg::DitherClock;
+use crate::ui::motion;
+use crate::ui::theme::ThemeMode;
 use crate::view::Model;
 
 /// Restore and focus the desk window. Call it outside any `view.update`: the
@@ -180,6 +184,15 @@ fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, 
     .detach();
 }
 
+/// Minimum supported desk window width in pixels.
+pub(crate) const WINDOW_MIN_W: f32 = 480.0;
+/// Minimum supported desk window height in pixels.
+pub(crate) const WINDOW_MIN_H: f32 = 420.0;
+
+pub(crate) fn search_focus_handle(cx: &App) -> FocusHandle {
+    cx.focus_handle().tab_index(0).tab_stop(true)
+}
+
 pub fn run(rocky_home: PathBuf, opts: RunOptions) {
     Application::new()
         .with_assets(crate::assets::DeskAssets)
@@ -228,6 +241,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             };
             let notified_path = desk_dir(&ctl.rocky_home).join("notified.json");
             let (notified, notified_unreadable) = NotifiedStore::load(&notified_path);
+            let theme_path = desk_dir(&ctl.rocky_home).join("theme");
+            let theme_pref = theme_pref::load(&theme_path);
+            let os_theme = ThemeMode::Dark;
+            let theme_mode = theme_pref::resolve(theme_pref, os_theme);
             let mut log = log;
             if notified_unreadable {
                 log.once(
@@ -253,6 +270,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 translate: TranslateFlow::default(),
                 last_target: None,
                 cards: Default::default(),
+                pulse_cache: Default::default(),
                 linger: Default::default(),
                 syntax_notes: SyntaxNoteModel::new(),
                 syntax_glossary: SyntaxGlossaryModel::new(),
@@ -261,25 +279,43 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 block_diff: None,
                 search: SearchInput::default(),
                 search_debounce: Debounce::default(),
-                search_focus: cx.focus_handle(),
+                search_focus: search_focus_handle(cx),
                 activity_scroll: Default::default(),
+                sidebar_scroll: Default::default(),
+                timeline_scroll: Default::default(),
+                consent_scroll: Default::default(),
+                #[cfg(test)]
+                last_consent_nav: None,
+                #[cfg(test)]
+                last_timeline_nav: None,
+                #[cfg(test)]
+                last_legend_hooks: None,
                 workspace_state: Default::default(),
                 flow_project: None,
                 activity_filter: Default::default(),
-                expanded_projects: Default::default(),
+                sidebar_open: true,
                 compact_projects_open: false,
                 earlier_open: false,
                 harness_modal: Default::default(),
                 last_clock_minute: super::now_ms() / 60_000,
-                theme_mode: Default::default(),
+                theme_pref,
+                os_theme,
+                theme_mode,
+                theme_path,
                 flow_hover: None,
                 atlas: Default::default(),
+                last_viewport_size: None,
+                #[cfg(test)]
+                viewport_override: None,
+                legend_anchor_bounds: Default::default(),
+                legend_closing_click: false,
                 atlas_copied_until: None,
                 removed_copied_until: None,
                 modal_focus: cx.focus_handle().tab_stop(false),
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+                dither: DitherClock::default(),
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
                 menu_stale: false,
@@ -308,7 +344,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                             size(px(1120.), px(720.)),
                             cx,
                         ))),
-                        window_min_size: Some(size(px(480.0), px(420.0))),
+                        window_min_size: Some(size(px(WINDOW_MIN_W), px(WINDOW_MIN_H))),
                         ..Default::default()
                     },
                     |_, _| view.clone(),
@@ -319,6 +355,19 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 // Open immediately in Conn::Connecting and run the initial connect in the background.
                 v.reconnect(cx);
             });
+            if let Err(e) = window.update(cx, |v, window, cx| {
+                v.sync_os_theme(window.appearance());
+                cx.observe_window_appearance(window, |v, window, cx| {
+                    v.sync_os_theme(window.appearance());
+                    cx.notify();
+                })
+                .detach();
+                cx.notify();
+            }) {
+                view.update(cx, |v, _| {
+                    v.log.once("theme_sync", &e);
+                });
+            }
             // A `--tray` launch stays out of the way: Windows opened it hidden
             // above; elsewhere the window had to be opened first, so minimize it.
             #[cfg(not(windows))]
@@ -417,10 +466,13 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             });
 
             // Pump: drain the reader inbox every 100 ms; age text refreshes
-            // every 5 s. notify only fires on real changes or the slow tick.
+            // every 5 s. notify only fires on real changes, the slow tick, or
+            // a live dither step.
             cx.spawn({
                 let view = view.downgrade();
                 async move |cx| {
+                    // Monotonic: a wall-clock jump backward must not freeze the dither.
+                    let started = std::time::Instant::now();
                     let mut tick = 0u32;
                     loop {
                         cx.background_executor()
@@ -460,6 +512,19 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);
                                     show = std::mem::take(&mut v.show_requested);
+                                    // ponytail: notify re-renders the whole view at ~5 fps while focused (100 ms pump first sees the 140 ms step at 200 ms); move the backdrop into its own cached entity if idle CPU shows it.
+                                    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                    let live = active
+                                        && surface.visible
+                                        && v.shows_backdrop(surface.width);
+                                    if v.dither.tick(
+                                        elapsed_ms,
+                                        live,
+                                        motion::prefers_reduced_motion(),
+                                    ) {
+                                        cx.notify();
+                                    }
                                     if slow {
                                         cx.notify();
                                     }

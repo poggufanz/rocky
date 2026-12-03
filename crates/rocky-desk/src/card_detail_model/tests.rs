@@ -2456,3 +2456,248 @@ fn formatting_only_first_quote_keeps_raw_key_and_dim_fallback() {
         }
     );
 }
+
+#[test]
+fn event_count_includes_steps_past_the_timeline_cap() {
+    let mut card = sample_card("c-events", 1_000, Some(5_000));
+    card.flow = (0..15)
+        .map(|i| FlowStep {
+            kind: FlowKind::Cmd,
+            text: format!("cargo test step-{i}"),
+            ok: true,
+            exit_code: Some(0),
+            dur_ms: 100,
+            error: None,
+            seqs: Vec::new(),
+            start_ms: None,
+            end_ms: None,
+            cwd: None,
+            tool_use_id: None,
+            desc: None,
+        })
+        .collect();
+    card.flow_more = 4;
+
+    let (mut model, _) = DetailModel::open("c-events".to_string(), 1, None);
+    model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), UiLang::En);
+    let DetailState::Ready(detail) = model.state() else {
+        panic!("expected Ready state");
+    };
+    assert_eq!(detail.timeline.len(), MAX_TIMELINE_STEPS);
+    assert_eq!(detail.event_count, 19);
+
+    // Overflow alone (empty flow with flow_more > 0) and under-cap flow are also counted.
+    let mut overflow_only = sample_card("c-overflow", 1_000, Some(2_000));
+    overflow_only.flow_more = 3;
+    let (mut overflow_model, _) = DetailModel::open("c-overflow".to_string(), 2, None);
+    overflow_model.on_detail(
+        2,
+        overflow_only,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        UiLang::En,
+    );
+    let DetailState::Ready(overflow_detail) = overflow_model.state() else {
+        panic!("expected Ready state");
+    };
+    assert_eq!(overflow_detail.event_count, 3);
+}
+
+#[test]
+fn footer_tooltip_counts_files_and_events() {
+    assert_eq!(
+        footer_tooltip(2, 5, UiLang::En),
+        "2 files \u{00b7} 5 recorded events"
+    );
+    assert_eq!(
+        footer_tooltip(1, 1, UiLang::En),
+        "1 file \u{00b7} 1 recorded event"
+    );
+    assert_eq!(
+        footer_tooltip(2, 5, UiLang::Id),
+        "2 file \u{00b7} 5 kejadian terekam"
+    );
+}
+
+#[test]
+fn footer_icon_counts_and_tooltip_copy_use_the_same_numbers() {
+    use crate::ui::inspector::{FileDiffLink, FooterIconCount, file_rows, footer_icon_counts};
+
+    let mut card = sample_card("c-footer", 1_000, Some(5_000));
+    // Three blocks across two distinct file paths: icon count and copy must both report 2 files.
+    card.blocks = vec![
+        sample_block(1, "src/a.rs", Vec::new()),
+        sample_block(2, "src/a.rs", Vec::new()),
+        sample_block(3, "src/b.rs", Vec::new()),
+    ];
+    // 15 flow steps + 4 overflow: icon count and copy must both report 19 recorded events.
+    card.flow = (0..15)
+        .map(|i| FlowStep {
+            kind: FlowKind::Cmd,
+            text: format!("step-{i}"),
+            ok: true,
+            exit_code: Some(0),
+            dur_ms: 50,
+            error: None,
+            seqs: Vec::new(),
+            start_ms: None,
+            end_ms: None,
+            cwd: None,
+            tool_use_id: None,
+            desc: None,
+        })
+        .collect();
+    card.flow_more = 4;
+
+    let (mut model, _) = DetailModel::open("c-footer".to_string(), 1, None);
+    model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), UiLang::En);
+    let DetailState::Ready(detail) = model.state() else {
+        panic!("expected Ready state");
+    };
+
+    // Files section groups the two blocks on src/a.rs into one row while keeping both diffs reachable.
+    let rows = file_rows(detail, false, UiLang::En);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].path, "src/a.rs");
+    assert_eq!(
+        rows[0].diffs,
+        vec![
+            FileDiffLink {
+                seq: 1,
+                label: "Diff 1".to_string(),
+                tooltip: "src/a.rs".to_string(),
+            },
+            FileDiffLink {
+                seq: 2,
+                label: "Diff 2".to_string(),
+                tooltip: "src/a.rs".to_string(),
+            },
+        ]
+    );
+    assert_eq!(rows[1].path, "src/b.rs");
+    assert_eq!(
+        rows[1].diffs,
+        vec![FileDiffLink {
+            seq: 3,
+            label: "Diff".to_string(),
+            tooltip: "src/b.rs".to_string(),
+        }]
+    );
+    // A file with a single diff shows the bare word in both languages; Indonesian keeps "Diff".
+    for lang in [UiLang::En, UiLang::Id] {
+        let rows = file_rows(detail, false, lang);
+        assert_eq!(rows[1].diffs.len(), 1);
+        assert_eq!(rows[1].diffs[0].label, "Diff", "{lang:?}");
+    }
+    let stale_rows = file_rows(detail, true, UiLang::En);
+    assert_eq!(stale_rows.len(), 2);
+    assert!(stale_rows.iter().all(|row| row.diffs.is_empty()));
+
+    for lang in [UiLang::En, UiLang::Id] {
+        let footer = detail.footer_summary(lang);
+        assert_eq!(footer.files, 2);
+        assert_eq!(footer.events, 19);
+        assert!(!footer.partial_files);
+        assert_eq!(
+            footer_icon_counts(&footer),
+            [
+                FooterIconCount {
+                    icon: "icons/file.svg",
+                    count: 2,
+                },
+                FooterIconCount {
+                    icon: "icons/event.svg",
+                    count: 19,
+                },
+            ]
+        );
+        assert_eq!(
+            footer.tooltip,
+            footer_tooltip(footer.files, footer.events, lang)
+        );
+        assert!(detail.file_count_text(lang).starts_with("2 "));
+    }
+
+    // Singular counts match in both icon values and copy.
+    let mut single = sample_card("c-single", 1_000, Some(2_000));
+    single.blocks = vec![sample_block(1, "src/only.rs", Vec::new())];
+    single.flow = vec![FlowStep {
+        kind: FlowKind::Edit,
+        text: "src/only.rs".to_string(),
+        ok: true,
+        exit_code: None,
+        dur_ms: 10,
+        error: None,
+        seqs: vec![1],
+        start_ms: None,
+        end_ms: None,
+        cwd: None,
+        tool_use_id: None,
+        desc: None,
+    }];
+    let (mut single_model, _) = DetailModel::open("c-single".to_string(), 2, None);
+    single_model.on_detail(2, single, Vec::new(), Vec::new(), Vec::new(), UiLang::En);
+    let DetailState::Ready(single_detail) = single_model.state() else {
+        panic!("expected Ready state");
+    };
+    let single_en = single_detail.footer_summary(UiLang::En);
+    assert_eq!(
+        footer_icon_counts(&single_en),
+        [
+            FooterIconCount {
+                icon: "icons/file.svg",
+                count: 1,
+            },
+            FooterIconCount {
+                icon: "icons/event.svg",
+                count: 1,
+            },
+        ]
+    );
+    assert_eq!(single_en.tooltip, "1 file \u{00b7} 1 recorded event");
+}
+
+#[test]
+fn footer_qualifies_file_count_as_shown_when_edits_were_omitted() {
+    let mut card = sample_card("c-partial", 1_000, Some(2_000));
+    card.blocks = vec![
+        sample_block(1, "src/a.rs", Vec::new()),
+        sample_block(2, "src/b.rs", Vec::new()),
+    ];
+    card.more_count = 3;
+    card.flow = (0..5)
+        .map(|i| FlowStep {
+            kind: FlowKind::Cmd,
+            text: format!("step-{i}"),
+            ok: true,
+            exit_code: Some(0),
+            dur_ms: 20,
+            error: None,
+            seqs: Vec::new(),
+            start_ms: None,
+            end_ms: None,
+            cwd: None,
+            tool_use_id: None,
+            desc: None,
+        })
+        .collect();
+
+    let (mut model, _) = DetailModel::open("c-partial".to_string(), 1, None);
+    model.on_detail(1, card, Vec::new(), Vec::new(), Vec::new(), UiLang::En);
+    let DetailState::Ready(detail) = model.state() else {
+        panic!("expected Ready state");
+    };
+
+    let en = detail.footer_summary(UiLang::En);
+    assert!(en.partial_files);
+    assert_eq!(en.files, 2);
+    assert_eq!(en.events, 5);
+    assert_eq!(en.tooltip, "2 files shown \u{00b7} 5 recorded events");
+    assert_eq!(detail.file_count_text(UiLang::En), "2 files shown");
+
+    let id = detail.footer_summary(UiLang::Id);
+    assert!(id.partial_files);
+    assert_eq!(id.tooltip, "2 file ditampilkan \u{00b7} 5 kejadian terekam");
+    assert_eq!(detail.file_count_text(UiLang::Id), "2 file ditampilkan");
+}

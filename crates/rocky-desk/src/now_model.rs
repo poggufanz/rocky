@@ -107,6 +107,7 @@ pub struct SessionLinger {
     capture_tool_text: bool,
     tool_text_off_request_id: u64,
     entries: BTreeMap<AgentKey, GraceEntry>,
+    revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -308,7 +309,22 @@ impl SessionLinger {
             capture_tool_text: true,
             tool_text_off_request_id: 0,
             entries: BTreeMap::new(),
+            revision: 0,
         }
+    }
+
+    /// Monotonic counter incremented whenever linger entries are inserted, removed, or expired.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Earliest linger expiry strictly after `now_ms`, if any entry is still live.
+    pub(crate) fn next_expiry_after(&self, now_ms: u64) -> Option<u64> {
+        self.entries
+            .values()
+            .map(|entry| entry.until)
+            .filter(|&until| until > now_ms)
+            .min()
     }
 
     /// Observe the transition before the live model replaces or drops the row.
@@ -389,7 +405,9 @@ impl SessionLinger {
 
     fn upsert(&mut self, agent: &AgentStatus, old: Option<&AgentStatus>, now_ms: u64) {
         if is_active_status(agent.status) {
-            self.entries.remove(&agent.key);
+            if self.entries.remove(&agent.key).is_some() {
+                self.revision = self.revision.wrapping_add(1);
+            }
         } else if let Some(old) = old {
             let state = if agent.status == Status::Idle {
                 GraceState::Stopped
@@ -432,12 +450,17 @@ impl SessionLinger {
             entry.scrub_tool_text();
         }
         self.entries.insert(entry.agent.key.clone(), entry);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn expire(&mut self, now_ms: u64) -> bool {
         let before = self.entries.len();
         self.entries.retain(|_, entry| now_ms < entry.until);
-        self.entries.len() != before
+        let expired = self.entries.len() != before;
+        if expired {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        expired
     }
 
     pub fn get(&self, key: &AgentKey, now_ms: u64) -> Option<(&AgentStatus, GraceState)> {

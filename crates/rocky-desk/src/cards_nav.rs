@@ -52,6 +52,7 @@ pub(crate) enum WorkspaceKeyAction {
     Card(CardAction),
     FocusActivity(usize),
     CloseHarness,
+    CloseLegend,
     LeaveSearch,
     ToggleTheme,
 }
@@ -68,6 +69,7 @@ pub(crate) struct WorkspaceKeyState<'a> {
     pub modal_panel_focused: bool,
     pub harness_open: bool,
     pub inspector_open: bool,
+    pub legend_open: bool,
 }
 
 pub(crate) fn map_workspace_key(
@@ -76,7 +78,9 @@ pub(crate) fn map_workspace_key(
     held: bool,
     state: WorkspaceKeyState<'_>,
 ) -> Option<WorkspaceKeyAction> {
-    use WorkspaceKeyAction::{Card, CloseHarness, FocusActivity, LeaveSearch, ToggleTheme};
+    use WorkspaceKeyAction::{
+        Card, CloseHarness, CloseLegend, FocusActivity, LeaveSearch, ToggleTheme,
+    };
 
     if modified {
         return None;
@@ -85,6 +89,7 @@ pub(crate) fn map_workspace_key(
         "escape" if !held => match state.view {
             View::Settings if state.harness_open => CloseHarness,
             View::BlockDiff => Card(CardAction::BackFromDiff),
+            _ if state.legend_open => CloseLegend,
             _ if state.search_focused => LeaveSearch,
             _ if state.inspector_open => Card(CardAction::BackFromDetail),
             _ => return None,

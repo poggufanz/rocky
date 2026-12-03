@@ -596,23 +596,31 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
 #[test]
 fn sky_plot_fits_the_card_in_a_narrow_window() {
     use crate::ui::atlas::sky_view::{BAND_LABEL_W, plot_width};
-    // A 455 px window is narrow: no sidebar column, 12 px page padding, 14 px
-    // card padding and a 1 px border on each side.
-    let avail = atlas_wiring::sky_avail_width(render::workspace_content_width(455.0, true, false));
-    assert_eq!(avail, 455.0 - 24.0 - 30.0);
+    // At the 480 px minimum viewport: no sidebar column, 66 px rail/shell
+    // chrome, 24 px page padding, and 30 px card insets leave 360 px.
+    let avail = atlas_wiring::sky_avail_width(render::workspace_content_width(480.0, true, false));
+    assert_eq!(avail, 360.0);
     assert!(plot_width(avail) + BAND_LABEL_W <= avail);
 }
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: the sidebar takes 240 px, with a 380 px inspector beside the center column.
+    // Wide: 66 px rail/shell chrome, 220 px sidebar, and 414 px inspector slot (390 px card + 24 px inset).
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
-        1400.0 - 240.0 - 380.0 - 24.0 - 30.0
+        1400.0 - 66.0 - 220.0 - 414.0 - 24.0 - 30.0
     );
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),
         1200.0 - 30.0
+    );
+}
+
+#[test]
+fn workspace_width_deducts_shell_chrome_from_viewport() {
+    assert_eq!(
+        render::workspace_content_width(480.0, true, false),
+        480.0 - 66.0 - 24.0
     );
 }
 
@@ -741,6 +749,25 @@ fn atlas_show_turn_without_steps_shows_no_detail_and_keys_do_nothing() {
     atlas_wiring::apply_atlas_action(&mut state, &model, &AtlasAction::StepBy(true));
     atlas_wiring::apply_atlas_action(&mut state, &model, &AtlasAction::StepBy(false));
     assert_eq!(state.step, None);
+}
+
+#[test]
+fn legend_open_is_set_not_toggled_and_survives_layout_change() {
+    use crate::atlas_model::{AtlasLayout, AtlasState};
+    use crate::ui::atlas::AtlasAction;
+
+    let (ctl, _rx) = test_controller();
+    let mut s = AtlasState::default();
+    atlas_wiring::apply_atlas_action(&mut s, &ctl.model, &AtlasAction::SetLegend(true));
+    atlas_wiring::apply_atlas_action(
+        &mut s,
+        &ctl.model,
+        &AtlasAction::SetLayout(AtlasLayout::Constellation),
+    );
+    assert!(s.legend_open);
+    atlas_wiring::apply_atlas_action(&mut s, &ctl.model, &AtlasAction::SetLegend(false));
+    atlas_wiring::apply_atlas_action(&mut s, &ctl.model, &AtlasAction::SetLegend(false));
+    assert!(!s.legend_open);
 }
 
 fn translate_snapshot(on: bool, ready: Vec<TranslatePair>) -> ServerMsg {
@@ -897,4 +924,1997 @@ fn translate_target_change_refetches_cards_and_the_open_card_once() {
     assert!(ctl.sync_translate_target(&mut last, &mut cards, None));
     assert_eq!(last, None);
     assert_eq!(drain(&rx).len(), 1);
+}
+
+#[test]
+fn theme_pref_persists_and_ignores_os_changes_once_explicit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("desk").join("theme");
+    let log_path = dir.path().join("desk").join("rocky-desk.log");
+    let mut log = LogOnce::new(log_path.clone());
+    let mut pref = ThemePreference::Auto;
+    let mut os = ThemeMode::Dark;
+    let mut mode = theme_pref::resolve(pref, os);
+
+    // Auto follows OS flips.
+    apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::Light);
+    assert_eq!((os, mode), (ThemeMode::Light, ThemeMode::Light));
+
+    // ToggleTheme turns the active Light into an explicit Dark choice and saves it.
+    let toggled = theme_pref::explicit(mode.toggle());
+    apply_theme_pref(&mut pref, os, &mut mode, toggled, &path, &mut log);
+    assert_eq!((pref, mode), (ThemePreference::Dark, ThemeMode::Dark));
+    assert_eq!(theme_pref::load(&path), ThemePreference::Dark);
+
+    // Explicit choice ignores further OS flips.
+    apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::VibrantLight);
+    assert_eq!((os, mode), (ThemeMode::Light, ThemeMode::Dark));
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Light,
+        &path,
+        &mut log,
+    );
+    apply_os_appearance(pref, &mut os, &mut mode, WindowAppearance::VibrantDark);
+    assert_eq!((os, mode), (ThemeMode::Dark, ThemeMode::Light));
+
+    // Selecting Auto in Settings resumes following the current OS appearance.
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Auto,
+        &path,
+        &mut log,
+    );
+    assert_eq!((pref, mode), (ThemePreference::Auto, ThemeMode::Dark));
+    assert_eq!(theme_pref::load(&path), ThemePreference::Auto);
+    assert!(!log_path.exists());
+}
+
+#[test]
+fn theme_pref_keeps_in_memory_choice_and_logs_once_when_save_fails() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let blocker = dir.path().join("file");
+    std::fs::write(&blocker, "").unwrap();
+    let unwritable = blocker.join("theme");
+    let log_path = dir.path().join("rocky-desk.log");
+    let mut log = LogOnce::new(log_path.clone());
+    let mut pref = ThemePreference::Auto;
+    let os = ThemeMode::Dark;
+    let mut mode = ThemeMode::Dark;
+
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Light,
+        &unwritable,
+        &mut log,
+    );
+    assert_eq!((pref, mode), (ThemePreference::Light, ThemeMode::Light));
+
+    // A second failed save still updates memory and does not duplicate the log line.
+    apply_theme_pref(
+        &mut pref,
+        os,
+        &mut mode,
+        ThemePreference::Dark,
+        &unwritable,
+        &mut log,
+    );
+    assert_eq!((pref, mode), (ThemePreference::Dark, ThemeMode::Dark));
+
+    let log_text = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert_eq!(lines.len(), 1, "{log_text}");
+    assert!(lines[0].starts_with("theme_save: "), "{log_text}");
+}
+
+static HEADLESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView {
+    let (ctl, _rx) = test_controller();
+    let (click_tx, clicks) = mpsc::channel();
+    DeskView {
+        ctl,
+        window: None,
+        tray: None,
+        log: LogOnce::new(dir.path().join("rocky-desk.log")),
+        notices: OsNotices::new(dir.path()),
+        click_tx,
+        clicks,
+        show_requested: false,
+        notices_ready: false,
+        notified: NotifiedStore::default(),
+        notified_path: dir.path().join("notified.json"),
+        requests: Requests::default(),
+        consent: ConsentModel::default(),
+        setup: SetupSettings::default(),
+        translate: TranslateFlow::default(),
+        last_target: None,
+        cards: Default::default(),
+        pulse_cache: Default::default(),
+        linger: Default::default(),
+        syntax_notes: SyntaxNoteModel::new(),
+        syntax_glossary: SyntaxGlossaryModel::new(),
+        card_detail: None,
+        live_detail: None,
+        block_diff: None,
+        search: SearchInput::default(),
+        search_debounce: Debounce::default(),
+        search_focus: window::search_focus_handle(cx),
+        activity_scroll: Default::default(),
+        sidebar_scroll: Default::default(),
+        timeline_scroll: Default::default(),
+        consent_scroll: Default::default(),
+        last_consent_nav: None,
+        last_timeline_nav: None,
+        last_legend_hooks: None,
+        workspace_state: Default::default(),
+        flow_project: None,
+        activity_filter: Default::default(),
+        sidebar_open: true,
+        compact_projects_open: false,
+        earlier_open: false,
+        harness_modal: Default::default(),
+        last_clock_minute: 0,
+        theme_pref: ThemePreference::Auto,
+        os_theme: ThemeMode::Dark,
+        theme_mode: ThemeMode::Dark,
+        theme_path: dir.path().join("theme"),
+        flow_hover: None,
+        atlas: Default::default(),
+        last_viewport_size: None,
+        viewport_override: None,
+        legend_anchor_bounds: Default::default(),
+        legend_closing_click: false,
+        atlas_copied_until: None,
+        removed_copied_until: None,
+        modal_focus: cx.focus_handle().tab_stop(false),
+        root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+        dither: DitherClock::default(),
+        removed_quit_at: None,
+        home_dir: None,
+        menu_stale: false,
+        #[cfg(not(windows))]
+        user_shown: false,
+    }
+}
+
+fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    let quit_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let quit_flag = std::rc::Rc::clone(&quit_ran);
+    let quit_check = std::rc::Rc::clone(&quit_ran);
+    let mut f = Some(f);
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut desk = build_test_desk_view(&dir, cx);
+        if let Some(f) = f.take() {
+            f(&mut desk);
+        }
+        done_inner.set(true);
+        // Schedule quit on the foreground executor so it runs from inside the active
+        // event loop; on Linux, GPUI runs this startup callback before entering calloop,
+        // which resets its stop flag on entry.
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| {
+                quit_flag.set(true);
+                cx.quit();
+            });
+        })
+        .detach();
+        assert!(
+            !quit_check.get(),
+            "quit task must execute from the running event loop, not synchronously at startup"
+        );
+    });
+    assert!(done.get(), "headless GPUI app did not run callback");
+    assert!(
+        quit_ran.get(),
+        "headless GPUI app did not quit from the running event loop"
+    );
+}
+
+fn with_test_desk_window(
+    f: impl FnOnce(&mut DeskView, &mut gpui::Window, &mut gpui::Context<DeskView>) + 'static,
+) {
+    use gpui::AppContext;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    let quit_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let quit_flag = std::rc::Rc::clone(&quit_ran);
+    let quit_check = std::rc::Rc::clone(&quit_ran);
+    let mut f = Some(f);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = gpui::WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            if let Some(f) = f.take() {
+                handle
+                    .update(cx, |desk, window, cx| f(desk, window, cx))
+                    .unwrap();
+            }
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| {
+                    quit_flag.set(true);
+                    cx.quit();
+                });
+            })
+            .detach();
+            assert!(
+                !quit_check.get(),
+                "quit task must execute from the running event loop, not synchronously at startup"
+            );
+        });
+    assert!(done.get(), "headless GPUI window did not run callback");
+    assert!(
+        quit_ran.get(),
+        "headless GPUI window did not quit from the running event loop"
+    );
+}
+
+#[test]
+fn search_focus_handle_is_a_tab_stop() {
+    with_test_desk_view(|desk| {
+        assert!(desk.search_focus.tab_stop);
+        assert_eq!(desk.search_focus.tab_index, 0);
+    });
+}
+
+#[test]
+fn focus_search_scrolls_feed_only_when_controls_live_in_feed() {
+    use cards_wiring::FocusSearchEffect;
+
+    with_test_desk_view(|desk| {
+        let saved = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+
+        // Wide window (controls pinned in subbar): preserve feed scroll offset.
+        desk.activity_scroll.set_offset(saved);
+        let mut closed = false;
+        let mut focused = false;
+        desk.handle_focus_search(1120.0, |_, effect| match effect {
+            FocusSearchEffect::CloseOverlay => closed = true,
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(!closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), saved);
+
+        // Narrow window (480 px, controls inside feed): scroll feed to top so search is visible.
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(480.0, |_, effect| match effect {
+            FocusSearchEffect::CloseOverlay => closed = true,
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(!closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // 1020 px with side inspector open (canvas < 760, controls inside feed): keep side inspector, scroll to top.
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(1020.0, |_, effect| match effect {
+            FocusSearchEffect::CloseOverlay => closed = true,
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(!closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Overlay inspector at 800 px with sidebar open (controls inside feed): close overlay and scroll to top.
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(800.0, |this, effect| match effect {
+            FocusSearchEffect::CloseOverlay => {
+                closed = true;
+                this.workspace_state.set_inspector_open(false);
+                this.ctl.view = View::Agents;
+            }
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Overlay inspector at 1019 px with sidebar closed (canvas 953 >= 760, controls in subbar):
+        // close overlay and preserve feed scroll offset.
+        desk.sidebar_open = false;
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(1019.0, |this, effect| match effect {
+            FocusSearchEffect::CloseOverlay => {
+                closed = true;
+                this.workspace_state.set_inspector_open(false);
+                this.ctl.view = View::Agents;
+            }
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), saved);
+    });
+}
+
+#[test]
+fn tab_navigation_to_search_scrolls_feed_only_when_controls_live_in_feed() {
+    use render::TabStep;
+
+    with_test_desk_view(|desk| {
+        let saved = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+
+        // Narrow window (480 px, controls inside feed): Tab/Shift+Tab onto search scrolls to top.
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(480.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            true
+        });
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Narrow window (480 px): Tab onto a non-search control keeps the feed offset.
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(480.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            false
+        });
+        assert_eq!(desk.activity_scroll.offset(), saved);
+
+        // 1020 px with side inspector open (controls inside feed): Tab onto search scrolls to top.
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(1020.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            true
+        });
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Wide window (1120 px, inspector closed, controls in subbar): Tab onto search preserves offset.
+        desk.ctl.view = View::Agents;
+        desk.workspace_state.set_inspector_open(false);
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(1120.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            true
+        });
+        assert_eq!(desk.activity_scroll.offset(), saved);
+
+        // Modal open: Tab stays inside modal and leaves feed offset untouched.
+        desk.activity_scroll.set_offset(saved);
+        let mut stepped_modal = false;
+        desk.handle_tab_navigation(480.0, true, |_, step| {
+            assert_eq!(step, TabStep::Modal);
+            stepped_modal = true;
+            false
+        });
+        assert!(stepped_modal);
+        assert_eq!(desk.activity_scroll.offset(), saved);
+    });
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
+    use crate::cards_model::{ActivityId, InspectorPlacement};
+
+    with_test_desk_window(|desk, window, cx| {
+        // Open a card and then open its block diff through DeskView's real handlers.
+        desk.on_card_action(CardAction::OpenDetail("c1".into()), window, cx);
+        desk.on_card_action(CardAction::OpenDiff(1), window, cx);
+        assert_eq!(desk.ctl.view, View::BlockDiff);
+        assert_eq!(
+            desk.selected_activity(0),
+            Some(ActivityId::Card("c1".into()))
+        );
+        assert!(desk.block_diff.is_some());
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1019.0, desk.ctl.view),
+            Some(InspectorPlacement::Overlay)
+        );
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1020.0, desk.ctl.view),
+            Some(InspectorPlacement::Overlay)
+        );
+
+        // First close_modal from BlockDiff steps back to CardDetail, preserving selection.
+        desk.close_modal(window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert_eq!(
+            desk.selected_activity(0),
+            Some(ActivityId::Card("c1".into()))
+        );
+        assert!(desk.block_diff.is_none());
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1019.0, desk.ctl.view),
+            Some(InspectorPlacement::Overlay)
+        );
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1020.0, desk.ctl.view),
+            Some(InspectorPlacement::Side)
+        );
+
+        // Second close_modal from CardDetail closes the overlay/side placement while keeping selection.
+        desk.close_modal(window, cx);
+        assert_eq!(desk.ctl.view, View::CardDetail);
+        assert_eq!(
+            desk.selected_activity(0),
+            Some(ActivityId::Card("c1".into()))
+        );
+        assert!(desk.card_detail.is_some());
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1019.0, desk.ctl.view),
+            None
+        );
+        assert_eq!(
+            desk.workspace_state
+                .inspector_placement(1020.0, desk.ctl.view),
+            None
+        );
+    });
+}
+
+#[test]
+fn shows_backdrop_follows_consent_split_width() {
+    with_test_desk_view(|desk| {
+        desk.ctl.view = View::Consent;
+        assert!(desk.shows_backdrop(1120.0));
+        assert!(desk.shows_backdrop(820.0));
+        assert!(!desk.shows_backdrop(819.0));
+        assert!(!desk.shows_backdrop(480.0));
+
+        desk.ctl.view = View::Removed;
+        assert!(!desk.shows_backdrop(1120.0));
+
+        desk.ctl.view = View::Agents;
+        assert!(desk.shows_backdrop(480.0));
+        assert!(desk.shows_backdrop(1120.0));
+    });
+}
+
+#[test]
+fn open_consent_resets_scroll_offset_after_reopen() {
+    use crate::ui::consent::ConsentAction;
+    use gpui::AppContext;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let entity = cx.new(|cx| build_test_desk_view(&dir, cx));
+        entity.update(cx, |desk, cx| {
+            desk.open_consent(cx);
+            assert_eq!(desk.ctl.view, View::Consent);
+
+            // Scroll the editorial panel down, then dismiss via Later.
+            let scrolled = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+            desk.consent_scroll.set_offset(scrolled);
+            assert_eq!(desk.consent_scroll.offset(), scrolled);
+            desk.on_consent_action(ConsentAction::Later, cx);
+            assert_eq!(desk.ctl.view, View::Agents);
+
+            // Reopening consent from Settings resets the editorial scroll offset to zero.
+            desk.open_consent(cx);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert_eq!(desk.consent_scroll.offset(), Default::default());
+        });
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
+    use crate::consent_view::{PlanFailure, Stage};
+    use crate::requests::{Outcome, RequestKind};
+    use gpui::{
+        AnyWindowHandle, AppContext, Bounds, ClickEvent, Modifiers, MouseButton, MouseClickEvent,
+        MouseDownEvent, MouseUpEvent, WindowBounds, WindowOptions, px, size,
+    };
+    use rocky_proto::pipe::{
+        ClientMsg, CmdName, ConsentState, SetupAction, SetupTarget, TargetState,
+    };
+    use std::sync::mpsc;
+
+    fn run_fresh_click(
+        setup: impl FnOnce(&mut DeskView) + 'static,
+        control_key: &'static str,
+        verify: impl FnOnce(&DeskView, Vec<ClientMsg>) + 'static,
+    ) {
+        let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let done_inner = std::rc::Rc::clone(&done);
+        let mut setup = Some(setup);
+        let mut verify = Some(verify);
+        gpui::Application::headless()
+            .with_assets(crate::assets::DeskAssets)
+            .run(move |cx| {
+                let dir = tempfile::TempDir::new().unwrap();
+                let (tx, rx) = mpsc::channel::<ClientMsg>();
+                let options = WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1120.), px(720.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                };
+                let handle = cx
+                    .open_window(options, |_window, cx| {
+                        cx.new(|cx| {
+                            let mut desk = build_test_desk_view(&dir, cx);
+                            desk.ctl.outbox = Some(tx);
+                            desk.ctl.view = View::Consent;
+                            if let Some(setup) = setup.take() {
+                                setup(&mut desk);
+                            }
+                            desk
+                        })
+                    })
+                    .unwrap();
+                let any_window: AnyWindowHandle = handle.into();
+                // Draw once so GPUI runs DeskView::render, lays out, prepaints, and records each
+                // rendered control's bounds and attached click closure in ConsentNavigation.
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+                let (button_bounds, click_handler) = handle
+                    .read_with(cx, |desk, _| {
+                        let nav = desk
+                            .last_consent_nav
+                            .as_ref()
+                            .expect("consent view should record navigation bounds");
+                        let bounds = nav
+                            .bounds_of(control_key)
+                            .unwrap_or_else(|| panic!("missing rendered bounds for {control_key}"));
+                        let handler = nav.click_handler_of(control_key).unwrap_or_else(|| {
+                            panic!("missing rendered click handler for {control_key}")
+                        });
+                        (bounds, handler)
+                    })
+                    .unwrap();
+                // Headless GPUI windows report a 0 px viewport width, so check the rendered height.
+                assert!(
+                    f32::from(button_bounds.size.height) >= 24.0,
+                    "rendered hit height too small for {control_key}: {button_bounds:?}"
+                );
+                let pos = button_bounds.center();
+                // GPUI 0.2.2 without `test-support` cannot call `Window::dispatch_event` from
+                // outside `gpui` because its return type `DispatchEventResult` is `pub(crate)`.
+                // Invoke the exact Rc click closure attached to the rendered button instead.
+                let click = ClickEvent::Mouse(MouseClickEvent {
+                    down: MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    },
+                    up: MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: pos,
+                        modifiers: Modifiers::default(),
+                        click_count: 1,
+                    },
+                });
+                any_window
+                    .update(cx, |_, window, cx| {
+                        click_handler(&click, window, cx);
+                    })
+                    .unwrap();
+                let sent: Vec<ClientMsg> = rx.try_iter().collect();
+                handle
+                    .read_with(cx, |desk, _| {
+                        if let Some(verify) = verify.take() {
+                            verify(desk, sent);
+                        }
+                    })
+                    .unwrap();
+                done_inner.set(true);
+                cx.spawn(async move |cx| {
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        assert!(
+            done.get(),
+            "headless GPUI click scenario for {control_key} did not finish"
+        );
+    }
+
+    let sample_target = |state| SetupTarget {
+        harness: "claude-code".into(),
+        kind: "hooks".into(),
+        path: "/home/user/.claude/settings.json".into(),
+        state,
+        detail: None,
+    };
+
+    // 1. Fresh state: clicking autostart toggles autostart without answering or sending Approve/Later.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+            assert!(desk.consent.autostart);
+        },
+        "consent-focus:consent-autostart",
+        |desk, sent| {
+            assert!(!desk.consent.autostart);
+            assert_eq!(desk.consent.stage, Stage::Ready);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert!(!desk.consent.answered());
+            assert!(sent.is_empty());
+        },
+    );
+
+    // 2. Fresh state: clicking Agree starts applying and sends ConsentApprove.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.autostart = false; // keep OS sign-in registry untouched
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+        },
+        "consent-focus:consent-agree",
+        |desk, sent| {
+            assert_eq!(desk.consent.stage, Stage::Applying);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert!(!desk.consent.answered());
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentApprove,
+                    ..
+                }
+            )));
+            assert!(!sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentLater,
+                    ..
+                }
+            )));
+        },
+    );
+
+    // 3. Fresh state: clicking Later dismisses Consent without applying or approving.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+        },
+        "consent-focus:consent-later",
+        |desk, sent| {
+            assert_eq!(desk.ctl.view, View::Agents);
+            assert_eq!(desk.consent.stage, Stage::Ready);
+            assert_eq!(desk.consent.consent(), ConsentState::None);
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentLater,
+                    ..
+                }
+            )));
+            assert!(!sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ConsentApprove,
+                    ..
+                }
+            )));
+        },
+    );
+
+    // 4. Fresh state in Stage::Result (never clicked Later): clicking Done closes Consent.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent.autostart = false;
+            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+            desk.consent.begin_agree(&mut || Ok(()));
+            desk.consent.route(
+                RequestKind::Approve,
+                Outcome::Done {
+                    ok: true,
+                    error: None,
+                    cleanup_errors: 0,
+                    notes: Vec::new(),
+                },
+                "late",
+            );
+            desk.consent.on_plan(&[sample_target(TargetState::Ok)]);
+            assert_eq!(desk.consent.stage, Stage::Result);
+        },
+        "consent-focus:consent-done",
+        |desk, sent| {
+            assert_eq!(desk.ctl.view, View::Agents);
+            assert_eq!(desk.consent.stage, Stage::Result);
+            assert!(sent.is_empty());
+        },
+    );
+
+    // 5. Fresh state after TimedOut plan failure: clicking Retry clears TimedOut and requests Plan.
+    run_fresh_click(
+        move |desk| {
+            desk.consent.open();
+            desk.consent
+                .route(RequestKind::Plan, Outcome::Expired, "late");
+            assert_eq!(desk.consent.plan_failure, Some(PlanFailure::TimedOut));
+        },
+        "consent-focus:consent-retry",
+        |desk, sent| {
+            assert_eq!(desk.consent.plan_failure, None);
+            assert_eq!(desk.consent.stage, Stage::Loading);
+            assert_eq!(desk.ctl.view, View::Consent);
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::Plan,
+                    ..
+                }
+            )));
+            assert!(!sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Cmd {
+                    name: CmdName::Stop,
+                    ..
+                }
+            )));
+        },
+    );
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn timeline_preserves_session_selection_and_both_panels_across_repositories() {
+    use crate::atlas_model::ProjectId;
+    use crate::flow_model::{self, is_shared_hotspot, workspace_projects};
+    use crate::ui::sidebar::{session_focus_id, timeline_project_for_scope};
+    use rocky_proto::cards::{
+        Block, BlockVia, Card, CardStatus, Coverage, CoverageState, Importance,
+    };
+
+    fn make_agent(repo_root: &str, repo_name: &str, session: &str, ms: u64) -> AgentStatus {
+        let mut a = test_agent(session, Status::Working, ms);
+        a.repo.root = Some(repo_root.into());
+        a.repo.main_root = Some(repo_root.into());
+        a.repo.name = repo_name.into();
+        a
+    }
+
+    fn make_card(
+        card_id: &str,
+        repo_root: &str,
+        session: &str,
+        agent_id: &str,
+        path: &str,
+        ms: u64,
+    ) -> Card {
+        Card {
+            v: 1,
+            card_id: card_id.into(),
+            rev: 1,
+            repo_id: repo_root.into(),
+            root: repo_root.into(),
+            main_root: Some(repo_root.into()),
+            branch: Some("main".into()),
+            session_id: session.into(),
+            agent_id: agent_id.into(),
+            agent_type: if agent_id.is_empty() {
+                String::new()
+            } else {
+                "worker".into()
+            },
+            parent_card_id: None,
+            started_ms: ms,
+            ended_ms: Some(ms + 100),
+            status: CardStatus::Done,
+            prompt: "Update shared module".into(),
+            prompt_truncated: false,
+            importance: Importance::None,
+            blocks: vec![Block {
+                seq: 1,
+                path: path.into(),
+                symbol: None,
+                labels: Vec::new(),
+                importance: Importance::None,
+                via: BlockVia::Edit,
+                tool_use_ids: Vec::new(),
+                bash: None,
+                before: None,
+                after: None,
+                recorded: true,
+                line: None,
+                added: Some(2),
+                removed: Some(1),
+                quote: None,
+            }],
+            more_count: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+            reads: Vec::new(),
+            reads_more: 0,
+            sequence: None,
+        }
+    }
+
+    with_test_desk_window(|desk, window, cx| {
+        let repo_a = ProjectId("/repos/alpha".into());
+        let repo_b = ProjectId("/repos/beta".into());
+        let agent_a = make_agent(&repo_a.0, "alpha", "s-shared", 1_500);
+        let agent_b1 = make_agent(&repo_b.0, "beta", "s-shared", 1_600);
+        let agent_b2 = make_agent(&repo_b.0, "beta", "s-beta-2", 1_900);
+        let key_b2 = agent_b2.key.clone();
+
+        // Cross-repository session focus IDs remain distinct even for identical session IDs.
+        assert_ne!(
+            session_focus_id(&repo_a.0, "s-shared"),
+            session_focus_id(&repo_b.0, "s-shared")
+        );
+
+        desk.ctl.model.apply(ServerMsg::Snapshot {
+            agents: vec![agent_a, agent_b1, agent_b2],
+            aggregate: Status::Working,
+            health: Health::default(),
+            settings: Settings::default(),
+            repo_pending: Vec::new(),
+            translate: TranslateStatus::default(),
+            syntax: Default::default(),
+        });
+        desk.ctl.model.apply(ServerMsg::Timeline {
+            id: 1,
+            key: key_b2,
+            entries: vec![turn_start_entry(1_800), tool_step(1_850), tool_step(1_880)],
+        });
+        desk.cards.history.on_push(make_card(
+            "c-a1",
+            &repo_a.0,
+            "s-shared",
+            "",
+            "src/alpha.rs",
+            1_500,
+        ));
+        desk.cards.history.on_push(make_card(
+            "c-b2-main",
+            &repo_b.0,
+            "s-beta-2",
+            "",
+            "src/shared.rs",
+            1_820,
+        ));
+        desk.cards.history.on_push(make_card(
+            "c-b2-sub",
+            &repo_b.0,
+            "s-beta-2",
+            "sub-1",
+            "src/shared.rs",
+            1_860,
+        ));
+
+        #[derive(Default)]
+        struct RecordedPage {
+            child_ids: Vec<Option<gpui::ElementId>>,
+        }
+
+        impl gpui::ParentElement for RecordedPage {
+            fn extend(&mut self, elements: impl IntoIterator<Item = gpui::AnyElement>) {
+                for mut el in elements {
+                    let id = el
+                        .downcast_mut::<gpui::Stateful<gpui::Div>>()
+                        .and_then(|d| gpui::Element::id(d));
+                    self.child_ids.push(id);
+                }
+            }
+        }
+
+        // Navigate to Timeline and switch across repositories that share a session ID via real handlers.
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        desk.on_workspace_action(
+            WorkspaceAction::Session(repo_a.clone(), "s-shared".into()),
+            window,
+            cx,
+        );
+        let projects = workspace_projects(
+            desk.cards.history.items(),
+            &desk.ctl.model,
+            &desk.linger,
+            2_000,
+            UiLang::En,
+        );
+        let active_a = timeline_project_for_scope(
+            &projects,
+            desk.workspace_state.project.as_ref(),
+            &mut desk.flow_project,
+        )
+        .expect("repo_a selected on Timeline");
+        let _ = desk.flow_content(Some(active_a), 800.0, 2_000, cx);
+        assert_eq!(
+            desk.atlas.session,
+            Some((repo_a.clone(), "s-shared".into()))
+        );
+
+        desk.on_workspace_action(
+            WorkspaceAction::Session(repo_b.clone(), "s-shared".into()),
+            window,
+            cx,
+        );
+        let active_b_shared = timeline_project_for_scope(
+            &projects,
+            desk.workspace_state.project.as_ref(),
+            &mut desk.flow_project,
+        )
+        .expect("repo_b selected on Timeline");
+        let _ = desk.flow_content(Some(active_b_shared), 800.0, 2_000, cx);
+        assert_eq!(
+            desk.atlas.session,
+            Some((repo_b.clone(), "s-shared".into()))
+        );
+
+        // Select a second session in repo_b and confirm selection survives tab switches.
+        desk.on_workspace_action(
+            WorkspaceAction::Session(repo_b.clone(), "s-beta-2".into()),
+            window,
+            cx,
+        );
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Agents), window, cx);
+        desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+        assert_eq!(desk.active_tab(), Tab::Flow);
+        assert_eq!(desk.workspace_state.project.as_ref(), Some(&repo_b));
+        assert_eq!(desk.workspace_state.session.as_deref(), Some("s-beta-2"));
+
+        let active = timeline_project_for_scope(
+            &projects,
+            desk.workspace_state.project.as_ref(),
+            &mut desk.flow_project,
+        )
+        .expect("selected repository on Timeline");
+        assert_eq!(active.id, repo_b);
+
+        // Assert both panels actually appear on the page emitted by `flow_content` (via `flow_content_into`).
+        let page = desk.flow_content_into(RecordedPage::default(), Some(active), 800.0, 2_000, cx);
+        assert_eq!(
+            desk.atlas.session,
+            Some((repo_b.clone(), "s-beta-2".into()))
+        );
+        assert!(
+            page.child_ids
+                .contains(&Some(gpui::ElementId::Name("timeline-chart-panel".into()))),
+            "flow_content page must contain the top timeline chart panel: {:?}",
+            page.child_ids
+        );
+        assert!(
+            page.child_ids
+                .contains(&Some(gpui::ElementId::Name("timeline-flow-panel".into()))),
+            "flow_content page must contain the bottom flow panel: {:?}",
+            page.child_ids
+        );
+        assert!(
+            page.child_ids.contains(&Some(gpui::ElementId::Name(
+                "timeline-recorded-panel".into()
+            ))),
+            "flow_content page must contain the recorded timeline panel: {:?}",
+            page.child_ids
+        );
+
+        let tabs = flow_model::session_tabs(&active.sessions, Some("s-beta-2"), 2_000);
+        let selected_tab = tabs.selected.expect("selected session tab");
+        assert_eq!(
+            crate::ui::atlas::timeline_session_pill_text(UiLang::En, active, Some(selected_tab)),
+            "beta \u{00b7} s-beta-2"
+        );
+        let cards = flow_model::session_cards(desk.cards.history.items(), &active.id, "s-beta-2");
+        let graph = flow_model::build_from(cards.iter().copied(), &[]);
+        assert!(
+            graph.files.iter().any(is_shared_hotspot),
+            "shared hotspot file must be detected in the bottom flow panel"
+        );
+
+        // Layout and step shortcuts (`1`/`2`/`j`/`k`) dispatch through `on_root_key_at_width`
+        // and actually move the selected step across the two steps (1_850 and 1_880).
+        let key_ev = |key: &str| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("valid keystroke"),
+            is_held: false,
+        };
+        let nav = render::WorkspaceNav::default();
+        desk.on_root_key_at_width(&key_ev("2"), &nav, 1120.0, window, cx);
+        assert_eq!(
+            desk.atlas.layout,
+            crate::atlas_model::AtlasLayout::Constellation
+        );
+        desk.on_root_key_at_width(&key_ev("1"), &nav, 1120.0, window, cx);
+        assert_eq!(desk.atlas.layout, crate::atlas_model::AtlasLayout::Sky);
+
+        // Default fallback step is the latest step (1_880); `k` steps back to 1_850, `j` steps forward to 1_880.
+        assert_eq!(desk.atlas.step, None);
+        desk.on_root_key_at_width(&key_ev("k"), &nav, 1120.0, window, cx);
+        assert_eq!(desk.atlas.step.as_ref().map(|s| s.ms), Some(1_850));
+        desk.on_root_key_at_width(&key_ev("j"), &nav, 1120.0, window, cx);
+        assert_eq!(desk.atlas.step.as_ref().map(|s| s.ms), Some(1_880));
+        desk.on_root_key_at_width(&key_ev("k"), &nav, 1120.0, window, cx);
+        assert_eq!(desk.atlas.step.as_ref().map(|s| s.ms), Some(1_850));
+    });
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn legend_close_actions_are_idempotent_and_navigate_clears_legend() {
+    use gpui::{
+        AppContext, ClickEvent, Modifiers, MouseButton, MouseClickEvent, MouseDownEvent,
+        MouseUpEvent, point, px,
+    };
+
+    use crate::atlas_model::AtlasLayout;
+    use crate::ui::atlas::AtlasAction;
+    use crate::ui::harness_modal::HarnessModal;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    fn mouse_down_ev() -> MouseDownEvent {
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(10.0), px(10.0)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }
+    }
+    fn mouse_click_ev() -> ClickEvent {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: mouse_down_ev(),
+            up: MouseUpEvent {
+                button: MouseButton::Left,
+                position: point(px(10.0), px(10.0)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            },
+        })
+    }
+    let esc = || gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("escape").expect("escape keystroke"),
+        is_held: false,
+    };
+
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = gpui::WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            let any_window: gpui::AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+
+            // Navigate to Timeline and render the real tree so `?` bindings are captured.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                    assert_eq!(desk.active_tab(), Tab::Flow);
+                    assert!(!desk.atlas.legend_open);
+                })
+                .unwrap();
+            draw(cx);
+
+            let (open_down, open_click) = handle
+                .read_with(cx, |desk, _| {
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("Timeline render must capture legend hooks");
+                    assert!(!hooks.popover_rendered.get());
+                    assert!(hooks.popover_mouse_down_out.borrow().is_none());
+                    (
+                        hooks
+                            .toggle_mouse_down
+                            .borrow()
+                            .clone()
+                            .expect("toggle mouse_down"),
+                        hooks.toggle_click.borrow().clone().expect("toggle click"),
+                    )
+                })
+                .unwrap();
+
+            // Open legend via the rendered `?` button's real mouse-down + click closures.
+            any_window
+                .update(cx, |_, window, cx| {
+                    open_down(&mouse_down_ev(), window, cx);
+                    open_click(&mouse_click_ev(), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+
+            let (close_out, close_down) = handle
+                .read_with(cx, |desk, _| {
+                    assert!(desk.atlas.legend_open);
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("legend hooks after open");
+                    assert!(hooks.popover_rendered.get());
+                    (
+                        hooks
+                            .popover_mouse_down_out
+                            .borrow()
+                            .clone()
+                            .expect("rendered popover must bind on_mouse_down_out"),
+                        hooks
+                            .toggle_mouse_down
+                            .borrow()
+                            .clone()
+                            .expect("toggle mouse_down"),
+                    )
+                })
+                .unwrap();
+
+            // Clicking `?` while open when outside-click closes and GPUI repaints before mouse-up stays closed.
+            any_window
+                .update(cx, |_, window, cx| {
+                    close_out(&mouse_down_ev(), window, cx);
+                    close_down(&mouse_down_ev(), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            let repainted_click = handle
+                .read_with(cx, |desk, _| {
+                    assert!(!desk.atlas.legend_open);
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("legend hooks after mid-click repaint");
+                    assert!(!hooks.popover_rendered.get());
+                    hooks
+                        .toggle_click
+                        .borrow()
+                        .clone()
+                        .expect("re-rendered toggle click")
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    repainted_click(&mouse_click_ev(), window, cx);
+                })
+                .unwrap();
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(
+                        !desk.atlas.legend_open,
+                        "mouse-up after mid-click repaint must not reopen the legend"
+                    );
+                })
+                .unwrap();
+
+            // Reopen, then fire the rendered popover's real `on_mouse_down_out` twice -> idempotent close.
+            draw(cx);
+            let (reopen_down, reopen_click) = handle
+                .read_with(cx, |desk, _| {
+                    let hooks = desk.last_legend_hooks.as_ref().unwrap();
+                    (
+                        hooks.toggle_mouse_down.borrow().clone().unwrap(),
+                        hooks.toggle_click.borrow().clone().unwrap(),
+                    )
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    reopen_down(&mouse_down_ev(), window, cx);
+                    reopen_click(&mouse_click_ev(), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            let real_outside_click = handle
+                .read_with(cx, |desk, _| {
+                    assert!(desk.atlas.legend_open);
+                    desk.last_legend_hooks
+                        .as_ref()
+                        .unwrap()
+                        .popover_mouse_down_out
+                        .borrow()
+                        .clone()
+                        .expect("popover outside-click handler")
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    real_outside_click(&mouse_down_ev(), window, cx);
+                    real_outside_click(&mouse_down_ev(), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(!desk.atlas.legend_open);
+                    assert!(
+                        !desk
+                            .last_legend_hooks
+                            .as_ref()
+                            .unwrap()
+                            .popover_rendered
+                            .get()
+                    );
+                })
+                .unwrap();
+
+            // Layout survival, Navigate clearing, keyboard toggle, and real Escape precedence.
+            handle
+                .update(cx, |desk, window, cx| {
+                    let nav = render::WorkspaceNav::default();
+
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                    desk.on_atlas_action(
+                        AtlasAction::SetLayout(AtlasLayout::Constellation),
+                        window,
+                        cx,
+                    );
+                    assert!(desk.atlas.legend_open);
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Agents), window, cx);
+                    assert!(!desk.atlas.legend_open);
+
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                    assert!(desk.atlas.legend_open);
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Settings), window, cx);
+                    assert!(!desk.atlas.legend_open);
+
+                    // Keyboard toggle works even if an earlier mouse-down was abandoned.
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                    desk.on_legend_mouse_down(true);
+                    desk.on_legend_click(false, false, window, cx);
+                    assert!(desk.atlas.legend_open);
+                    desk.on_legend_click(true, false, window, cx);
+                    assert!(!desk.atlas.legend_open);
+
+                    // Real Escape handler respects precedence at wide width (Side inspector):
+                    // BlockDiff -> CloseLegend -> BackFromDetail, idempotently.
+                    desk.ctl.view = View::BlockDiff;
+                    desk.workspace_state.set_inspector_open(true);
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.ctl.view, View::CardDetail);
+                    assert!(desk.atlas.legend_open);
+                    assert!(desk.workspace_state.inspector_open);
+
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert!(!desk.atlas.legend_open);
+                    assert_eq!(desk.ctl.view, View::CardDetail);
+                    assert!(desk.workspace_state.inspector_open);
+
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.ctl.view, View::CardDetail);
+                    assert!(!desk.workspace_state.inspector_open);
+
+                    // Extra Escape is an idempotent no-op.
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.ctl.view, View::CardDetail);
+                    assert!(!desk.atlas.legend_open);
+                    assert!(!desk.workspace_state.inspector_open);
+
+                    // CloseLegend beats LeaveSearch when both are active.
+                    desk.ctl.view = View::Agents;
+                    desk.search_focus.focus(window);
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert!(!desk.atlas.legend_open);
+                    assert!(desk.search_focus.is_focused(window));
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert!(!desk.search_focus.is_focused(window));
+
+                    // CloseHarness stays top precedence on Settings and is idempotent on repeat Escape.
+                    desk.on_workspace_action(WorkspaceAction::Connections, window, cx);
+                    assert_eq!(desk.ctl.view, View::Settings);
+                    assert_eq!(desk.harness_modal, HarnessModal::Picker);
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.harness_modal, HarnessModal::Closed);
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.harness_modal, HarnessModal::Closed);
+                })
+                .unwrap();
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get(), "headless GPUI legend scenario did not finish");
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn legend_hides_while_diff_modal_is_open_and_returns_after_back() {
+    use gpui::AppContext;
+    use rocky_proto::cards::{
+        Block, BlockVia, Card, CardStatus, Coverage, CoverageState, Importance,
+    };
+
+    use crate::ui::atlas::AtlasAction;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    let key_ev = |key: &str| gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).expect("valid keystroke"),
+        is_held: false,
+    };
+
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = gpui::WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            let any_window: gpui::AnyWindowHandle = handle.into();
+
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                    desk.on_card_action(CardAction::OpenDetail("c-diff".into()), window, cx);
+                    let detail = desk.card_detail.as_mut().expect("card detail opened");
+                    let req_id = detail.pending_id().expect("pending detail request");
+                    detail.on_detail(
+                        req_id,
+                        Card {
+                            v: 1,
+                            card_id: "c-diff".into(),
+                            rev: 1,
+                            repo_id: "/repos/rocky".into(),
+                            root: "/repos/rocky".into(),
+                            main_root: Some("/repos/rocky".into()),
+                            branch: Some("main".into()),
+                            session_id: "s1".into(),
+                            agent_id: String::new(),
+                            agent_type: String::new(),
+                            parent_card_id: None,
+                            started_ms: 1_000,
+                            ended_ms: Some(1_100),
+                            status: CardStatus::Done,
+                            prompt: "Edit module".into(),
+                            prompt_truncated: false,
+                            importance: Importance::None,
+                            blocks: vec![Block {
+                                seq: 1,
+                                path: "src/lib.rs".into(),
+                                symbol: None,
+                                labels: Vec::new(),
+                                importance: Importance::None,
+                                via: BlockVia::Edit,
+                                tool_use_ids: Vec::new(),
+                                bash: None,
+                                before: Some("old".into()),
+                                after: Some("new".into()),
+                                recorded: true,
+                                line: Some(1),
+                                added: Some(1),
+                                removed: Some(1),
+                                quote: None,
+                            }],
+                            more_count: 0,
+                            flow: Vec::new(),
+                            flow_more: 0,
+                            outside_count: 0,
+                            coverage: Coverage {
+                                state: CoverageState::Full,
+                                reasons: Vec::new(),
+                            },
+                            reads: Vec::new(),
+                            reads_more: 0,
+                            sequence: None,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        UiLang::En,
+                    );
+
+                    // Open `?` while the diff-capable card is selected on Timeline.
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                    assert!(desk.atlas.legend_open);
+                    assert!(desk.legend_popover_visible(1120.0));
+
+                    // Press `d` -> BlockDiff opens, legend_open is preserved, popover stops rendering.
+                    let nav = render::WorkspaceNav::default();
+                    desk.on_root_key_at_width(&key_ev("d"), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.ctl.view, View::BlockDiff);
+                    assert!(desk.atlas.legend_open);
+                    assert!(!desk.legend_popover_visible(1120.0));
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            handle
+                .read_with(cx, |desk, _| {
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("Timeline hooks present behind BlockDiff");
+                    assert!(
+                        !hooks.popover_rendered.get(),
+                        "deferred legend must not paint over the diff modal"
+                    );
+                })
+                .unwrap();
+
+            // Back from Diff restores the legend without reopening it manually.
+            handle
+                .update(cx, |desk, window, cx| {
+                    let nav = render::WorkspaceNav::default();
+                    desk.on_root_key_at_width(&key_ev("escape"), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.ctl.view, View::CardDetail);
+                    assert!(desk.atlas.legend_open);
+                    assert!(desk.legend_popover_visible(1120.0));
+                })
+                .unwrap();
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get(), "headless GPUI diff/legend test did not finish");
+}
+
+#[test]
+fn timeline_legend_fits_480x420_with_populated_stacked_sidebar() {
+    use gpui::{Bounds, point, px, size};
+
+    use crate::ui::atlas::{LEGEND_BTN_SIZE, LEGEND_EDGE_MARGIN, LEGEND_GAP};
+    use crate::ui::sidebar::{SidebarPlacement, sidebar_placement};
+    use crate::ui::subbar::SUBBAR_H;
+    use crate::ui::title_bar::TITLE_BAR_H;
+
+    let min_w = window::WINDOW_MIN_W;
+    let min_h = window::WINDOW_MIN_H;
+    assert_eq!(
+        sidebar_placement(Tab::Flow, min_w, true),
+        Some(SidebarPlacement::Stacked)
+    );
+    let stacked_cap = render::stacked_sidebar_max_height(min_h, false);
+    assert!(stacked_cap > 150.0);
+
+    with_test_desk_view(move |desk| {
+        // Populated stacked Timeline sidebar at cap -> flips upward and stays inside the 480x420 shell.
+        desk.compact_projects_open = true;
+        let layout = desk.timeline_legend_layout(min_h, true);
+        assert!(
+            layout.open_upward,
+            "populated stacked sidebar at 480x420 must flip legend upward: {layout:?}"
+        );
+        let bounds_top = TITLE_BAR_H + 1.0;
+        let anchor_top = bounds_top + stacked_cap + (SUBBAR_H - LEGEND_BTN_SIZE) / 2.0;
+        assert!(
+            anchor_top - LEGEND_GAP - layout.max_height >= bounds_top + LEGEND_EDGE_MARGIN - 0.01
+        );
+        assert!(layout.max_height > 150.0);
+
+        // Measured `?` bounds from a painted populated stacked sidebar produce the same upward fit.
+        desk.legend_anchor_bounds.set(Some(Bounds::new(
+            point(px(340.0), px(anchor_top)),
+            size(px(LEGEND_BTN_SIZE), px(LEGEND_BTN_SIZE)),
+        )));
+        let measured_populated = desk.timeline_legend_layout(min_h, true);
+        assert!(measured_populated.open_upward);
+        assert!((measured_populated.max_height - layout.max_height).abs() < 0.01);
+
+        // Measured `?` bounds when stacked sidebar is collapsed (~68 px) open downward and stay inside bottom.
+        let collapsed_top = bounds_top + 68.0 + (SUBBAR_H - LEGEND_BTN_SIZE) / 2.0;
+        desk.legend_anchor_bounds.set(Some(Bounds::new(
+            point(px(340.0), px(collapsed_top)),
+            size(px(LEGEND_BTN_SIZE), px(LEGEND_BTN_SIZE)),
+        )));
+        let measured_collapsed = desk.timeline_legend_layout(min_h, true);
+        assert!(!measured_collapsed.open_upward);
+        let bounds_bottom = min_h - 10.0 - 1.0;
+        assert!(
+            collapsed_top + LEGEND_BTN_SIZE + LEGEND_GAP + measured_collapsed.max_height
+                <= bounds_bottom - LEGEND_EDGE_MARGIN + 0.01
+        );
+    });
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn legend_closes_and_clears_anchor_when_window_resizes_from_stacked_to_docked() {
+    use gpui::AppContext;
+
+    use crate::ui::atlas::AtlasAction;
+    use crate::ui::sidebar::{SidebarPlacement, sidebar_placement};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = gpui::WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            let any_window: gpui::AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+
+            // Populate enough repositories/sessions that the stacked sidebar reaches its cap at 480x420.
+            handle
+                .update(cx, |desk, window, cx| {
+                    let agents: Vec<_> = (0..8)
+                        .map(|i| {
+                            let mut a = test_agent(&format!("s-{i}"), Status::Working, 2_000 - i);
+                            let root = format!("/repos/proj-{i}");
+                            a.repo.root = Some(root.clone());
+                            a.repo.main_root = Some(root);
+                            a.repo.name = format!("proj-{i}");
+                            a
+                        })
+                        .collect();
+                    desk.ctl.model.apply(ServerMsg::Snapshot {
+                        agents,
+                        aggregate: Status::Working,
+                        health: Health::default(),
+                        settings: Settings::default(),
+                        repo_pending: Vec::new(),
+                        translate: TranslateStatus::default(),
+                        syntax: Default::default(),
+                    });
+                    desk.viewport_override = Some((480.0, 420.0));
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                    desk.compact_projects_open = true;
+                    assert_eq!(
+                        sidebar_placement(Tab::Flow, 480.0, desk.sidebar_open),
+                        Some(SidebarPlacement::Stacked)
+                    );
+                })
+                .unwrap();
+
+            // Paint the 480x420 stacked layout first so `last_viewport_size` and `?` bounds settle,
+            // then open the legend and paint once.
+            draw(cx);
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            let stacked_anchor = handle
+                .read_with(cx, |desk, _| {
+                    assert!(desk.atlas.legend_open);
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("stacked render captures legend hooks");
+                    assert!(hooks.popover_rendered.get());
+                    assert!(
+                        hooks
+                            .popover_layout
+                            .get()
+                            .expect("stacked popover layout")
+                            .open_upward
+                    );
+                    let anchor = desk
+                        .legend_anchor_bounds
+                        .get()
+                        .expect("prepaint measures ? anchor bounds");
+                    assert!(
+                        f32::from(anchor.top()) > 150.0,
+                        "stacked ? button should sit below the populated stacked sidebar: {anchor:?}"
+                    );
+                    anchor
+                })
+                .unwrap();
+
+            // Resize to 760x420 (docked sidebar) and render once: legend closes and no popover mounts.
+            handle
+                .update(cx, |desk, _, _| {
+                    assert_eq!(
+                        sidebar_placement(Tab::Flow, 760.0, desk.sidebar_open),
+                        Some(SidebarPlacement::Docked)
+                    );
+                    desk.viewport_override = Some((760.0, 420.0));
+                })
+                .unwrap();
+            draw(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(
+                        !desk.atlas.legend_open,
+                        "window resize must close the open legend"
+                    );
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("resized render captures legend hooks");
+                    assert!(
+                        !hooks.popover_rendered.get(),
+                        "no legend popover may mount on the resize frame"
+                    );
+                    let new_anchor = desk
+                        .legend_anchor_bounds
+                        .get()
+                        .expect("prepaint measures docked ? anchor");
+                    assert!(
+                        new_anchor.top() < stacked_anchor.top(),
+                        "docked ? anchor must replace stale stacked anchor: old={stacked_anchor:?}, new={new_anchor:?}"
+                    );
+                })
+                .unwrap();
+
+            // Reopening at the stable 760x420 size keeps the legend open and opens downward.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(desk.atlas.legend_open);
+                    let hooks = desk.last_legend_hooks.as_ref().unwrap();
+                    assert!(hooks.popover_rendered.get());
+                    assert!(
+                        !hooks
+                            .popover_layout
+                            .get()
+                            .expect("docked popover layout")
+                            .open_upward
+                    );
+                })
+                .unwrap();
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(
+        done.get(),
+        "headless GPUI legend resize test did not finish"
+    );
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
+    use gpui::{AppContext, KeyDownEvent, Keystroke, point, px};
+    use rocky_proto::cards::{
+        Block, BlockVia, Card, CardStatus, Coverage, CoverageState, Importance,
+    };
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = gpui::WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            let any_window: gpui::AnyWindowHandle = handle.into();
+
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.viewport_override = Some((480.0, 420.0));
+                    // Populate Timeline with a session, steps, and recorded cards so the scroller overflows.
+                    let mut agent = test_agent("s1", Status::Working, 2_000);
+                    agent.repo.root = Some("/repos/rocky".into());
+                    agent.repo.main_root = Some("/repos/rocky".into());
+                    agent.repo.name = "rocky".into();
+                    let key = agent.key.clone();
+                    desk.ctl.model.apply(ServerMsg::Snapshot {
+                        agents: vec![agent],
+                        aggregate: Status::Working,
+                        health: Health::default(),
+                        settings: Settings::default(),
+                        repo_pending: Vec::new(),
+                        translate: TranslateStatus::default(),
+                        syntax: Default::default(),
+                    });
+                    desk.ctl.model.apply(ServerMsg::Timeline {
+                        id: 1,
+                        key,
+                        entries: vec![
+                            turn_start_entry(1_800),
+                            tool_step(1_850),
+                            tool_step(1_880),
+                        ],
+                    });
+                    for idx in 0..8 {
+                        desk.cards.history.on_push(Card {
+                            v: 1,
+                            card_id: format!("c-{idx}"),
+                            rev: 1,
+                            repo_id: "/repos/rocky".into(),
+                            root: "/repos/rocky".into(),
+                            main_root: Some("/repos/rocky".into()),
+                            branch: Some("main".into()),
+                            session_id: "s1".into(),
+                            agent_id: String::new(),
+                            agent_type: String::new(),
+                            parent_card_id: None,
+                            started_ms: 1_500 + idx * 10,
+                            ended_ms: Some(1_505 + idx * 10),
+                            status: CardStatus::Done,
+                            prompt: format!("Edit file {idx}"),
+                            prompt_truncated: false,
+                            importance: Importance::None,
+                            blocks: vec![Block {
+                                seq: 1,
+                                path: format!("src/file_{idx}.rs"),
+                                symbol: None,
+                                labels: Vec::new(),
+                                importance: Importance::None,
+                                via: BlockVia::Edit,
+                                tool_use_ids: Vec::new(),
+                                bash: None,
+                                before: None,
+                                after: None,
+                                recorded: true,
+                                line: None,
+                                added: Some(1),
+                                removed: Some(0),
+                                quote: None,
+                            }],
+                            more_count: 0,
+                            flow: Vec::new(),
+                            flow_more: 0,
+                            outside_count: 0,
+                            coverage: Coverage {
+                                state: CoverageState::Full,
+                                reasons: Vec::new(),
+                            },
+                            reads: Vec::new(),
+                            reads_more: 0,
+                            sequence: None,
+                        });
+                    }
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+
+            handle
+                .update(cx, |desk, window, cx| {
+                    let nav = desk
+                        .last_timeline_nav
+                        .clone()
+                        .expect("narrow Timeline render must produce TimelineNavigation");
+                    let expected_keys = [
+                        "timeline-focus:atlas-window-10",
+                        "timeline-focus:atlas-window-30",
+                        "timeline-focus:atlas-window-120",
+                        "timeline-focus:atlas-layout-1",
+                        "timeline-focus:atlas-layout-2",
+                    ];
+                    let got: Vec<&str> = nav.registered_keys().iter().map(|k| k.as_ref()).collect();
+                    assert_eq!(got, expected_keys);
+                    for key in expected_keys {
+                        assert!(
+                            nav.bounds_of(key).is_some(),
+                            "expected rendered bounds for {key}"
+                        );
+                    }
+
+                    let viewport = desk.timeline_scroll.bounds();
+                    let max_scroll = f32::from(desk.timeline_scroll.max_offset().height);
+                    assert!(
+                        f32::from(viewport.size.height) > 40.0,
+                        "Timeline scroller viewport must have positive height: {viewport:?}"
+                    );
+                    assert!(
+                        max_scroll > 80.0,
+                        "Timeline scroller must overflow so controls can scroll off-screen: max_scroll={max_scroll}"
+                    );
+
+                    let ws_nav = render::WorkspaceNav {
+                        timeline: Some(nav.clone()),
+                        ..Default::default()
+                    };
+                    let tab = KeyDownEvent {
+                        keystroke: Keystroke::parse("tab").unwrap(),
+                        is_held: false,
+                    };
+                    let shift_tab = KeyDownEvent {
+                        keystroke: Keystroke::parse("shift-tab").unwrap(),
+                        is_held: false,
+                    };
+                    let focus_win_10 = nav
+                        .focus_handle_of("timeline-focus:atlas-window-10")
+                        .expect("10m focus handle")
+                        .clone();
+                    let focus_win_30 = nav
+                        .focus_handle_of("timeline-focus:atlas-window-30")
+                        .expect("30m focus handle")
+                        .clone();
+                    let bounds_10 = nav.bounds_of("timeline-focus:atlas-window-10").unwrap();
+                    let bounds_30 = nav.bounds_of("timeline-focus:atlas-window-30").unwrap();
+
+                    // Scroll controls completely off-screen above the viewport, focus 10m, then press Tab.
+                    let offscreen_y = -max_scroll;
+                    desk.timeline_scroll
+                        .set_offset(point(px(0.0), px(offscreen_y)));
+                    focus_win_10.focus(window);
+                    assert!(
+                        f32::from(bounds_30.bottom()) + offscreen_y < f32::from(viewport.top()),
+                        "30m segment must start off-screen above viewport before Tab"
+                    );
+
+                    desk.on_root_key_at_width(&tab, &ws_nav, 480.0, window, cx);
+                    assert!(
+                        focus_win_30.is_focused(window),
+                        "Tab from 10m must focus 30m"
+                    );
+                    let after_tab_y = f32::from(desk.timeline_scroll.offset().y);
+                    assert!(
+                        after_tab_y > offscreen_y,
+                        "Tab must scroll Timeline scroller up to reveal 30m: before={offscreen_y}, after={after_tab_y}"
+                    );
+                    assert!(
+                        f32::from(bounds_30.top()) + after_tab_y >= f32::from(viewport.top()) - 0.5
+                            && f32::from(bounds_30.bottom()) + after_tab_y
+                                <= f32::from(viewport.bottom()) + 0.5,
+                        "focused 30m segment must sit inside viewport after Tab: bounds={bounds_30:?}, offset={after_tab_y}, viewport={viewport:?}"
+                    );
+
+                    // Scroll off-screen again while 30m is focused, then press Shift+Tab back to 10m.
+                    desk.timeline_scroll
+                        .set_offset(point(px(0.0), px(offscreen_y)));
+                    assert!(
+                        f32::from(bounds_10.bottom()) + offscreen_y < f32::from(viewport.top()),
+                        "10m segment must start off-screen above viewport before Shift+Tab"
+                    );
+
+                    desk.on_root_key_at_width(&shift_tab, &ws_nav, 480.0, window, cx);
+                    assert!(
+                        focus_win_10.is_focused(window),
+                        "Shift+Tab from 30m must focus 10m"
+                    );
+                    let after_shift_tab_y = f32::from(desk.timeline_scroll.offset().y);
+                    assert!(
+                        after_shift_tab_y > offscreen_y,
+                        "Shift+Tab must scroll Timeline scroller up to reveal 10m: before={offscreen_y}, after={after_shift_tab_y}"
+                    );
+                    assert!(
+                        f32::from(bounds_10.top()) + after_shift_tab_y
+                            >= f32::from(viewport.top()) - 0.5
+                            && f32::from(bounds_10.bottom()) + after_shift_tab_y
+                                <= f32::from(viewport.bottom()) + 0.5,
+                        "focused 10m segment must sit inside viewport after Shift+Tab: bounds={bounds_10:?}, offset={after_shift_tab_y}, viewport={viewport:?}"
+                    );
+                })
+                .unwrap();
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(
+        done.get(),
+        "headless GPUI narrow Timeline Tab reveal test did not finish"
+    );
 }

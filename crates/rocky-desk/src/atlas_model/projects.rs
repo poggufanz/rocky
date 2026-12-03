@@ -3,8 +3,6 @@ use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-const MAX_BARS: usize = 3;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChip {
     pub key: AgentKey,
@@ -28,15 +26,6 @@ pub struct ProjectRow {
     pub sessions: Vec<SessionChip>,
     pub failures: u32,
     pub last_event_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NeedsYouBar {
-    pub project: ProjectId,
-    pub name: Option<String>,
-    pub harness: Option<String>,
-    pub waiting_secs: u64,
-    pub action: Option<String>,
 }
 
 fn is_primary(a: &AgentStatus) -> bool {
@@ -133,37 +122,4 @@ pub fn default_project(rows: &[ProjectRow]) -> Option<ProjectId> {
         .or_else(|| rows.iter().find(|r| r.state == ProjectState::NeedsYou))
         .or_else(|| rows.first())
         .map(|r| r.id.clone())
-}
-
-pub fn needs_you_bars(
-    agents: &BTreeMap<AgentKey, AgentStatus>,
-    selected: Option<&ProjectId>,
-    now_ms: u64,
-) -> (Vec<NeedsYouBar>, usize) {
-    let mut bars: Vec<NeedsYouBar> = projects(agents, now_ms)
-        .into_iter()
-        .filter(|r| r.state == ProjectState::NeedsYou && selected != Some(&r.id))
-        .filter_map(|row| {
-            let waiting = agents
-                .values()
-                .filter(|a| {
-                    is_primary(a) && a.status == Status::NeedsYou && project_id(&a.repo) == row.id
-                })
-                .min_by_key(|a| a.last_event_ms)?;
-            let action = match waiting.action.as_ref() {
-                Some(act) => crate::view::action_target(act, waiting.repo.root.as_deref()),
-                None => waiting.summary.clone(),
-            };
-            Some(NeedsYouBar {
-                project: row.id,
-                name: row.name,
-                harness: waiting.harness.clone(),
-                waiting_secs: crate::view::age_secs(now_ms, waiting.last_event_ms),
-                action,
-            })
-        })
-        .collect();
-    let rest = bars.len().saturating_sub(MAX_BARS);
-    bars.truncate(MAX_BARS);
-    (bars, rest)
 }

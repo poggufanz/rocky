@@ -102,6 +102,16 @@ pub enum Msg {
     ConnTiedToJob,
     ConnKeepsCrashing,
     ConnUnresponsive,
+    DaemonConnected {
+        active: usize,
+    },
+    SidebarMoreAgents {
+        n: usize,
+    },
+    PulseSummary {
+        total: u32,
+        failed: u32,
+    },
     SettingSubagentTree,
     SettingHistory,
     SettingToolText,
@@ -228,6 +238,17 @@ fn samples() -> Vec<Msg> {
         Msg::ConnTiedToJob,
         Msg::ConnKeepsCrashing,
         Msg::ConnUnresponsive,
+        Msg::DaemonConnected { active: 2 },
+        Msg::DaemonConnected { active: 1 },
+        Msg::SidebarMoreAgents { n: 4 },
+        Msg::PulseSummary {
+            total: 5,
+            failed: 2,
+        },
+        Msg::PulseSummary {
+            total: 1,
+            failed: 0,
+        },
         Msg::SettingSubagentTree,
         Msg::SettingHistory,
         Msg::SettingToolText,
@@ -331,6 +352,15 @@ pub fn en(m: &Msg) -> String {
         Msg::ConnTiedToJob => "daemon tied to launcher job.".to_string(),
         Msg::ConnKeepsCrashing => "daemon keeps crashing.".to_string(),
         Msg::ConnUnresponsive => "rockyd is not responding.".to_string(),
+        Msg::DaemonConnected { active } => format!(
+            "rockyd connected \u{00b7} {active} active {}",
+            plural(*active as u64, "agent", "agents")
+        ),
+        Msg::SidebarMoreAgents { n } => format!("+{n} more"),
+        Msg::PulseSummary { total, failed } => format!(
+            "{total} {} \u{00b7} {failed} failed",
+            plural(u64::from(*total), "update", "updates")
+        ),
         Msg::SettingSubagentTree => "Show subagent rows".to_string(),
         Msg::SettingHistory => "Keep 24-hour history".to_string(),
         Msg::SettingToolText => "Record tool text".to_string(),
@@ -429,6 +459,13 @@ pub fn id(m: &Msg) -> String {
         Msg::ConnTiedToJob => "daemon terikat ke proses peluncur.".to_string(),
         Msg::ConnKeepsCrashing => "daemon terus crash.".to_string(),
         Msg::ConnUnresponsive => "rockyd tidak merespons.".to_string(),
+        Msg::DaemonConnected { active } => {
+            format!("rockyd terhubung \u{00b7} {active} agen aktif")
+        }
+        Msg::SidebarMoreAgents { n } => format!("+{n} lainnya"),
+        Msg::PulseSummary { total, failed } => {
+            format!("{total} pembaruan \u{00b7} {failed} gagal")
+        }
         Msg::SettingSubagentTree => "Tampilkan baris subagen".to_string(),
         Msg::SettingHistory => "Simpan riwayat 24 jam".to_string(),
         Msg::SettingToolText => "Catat teks tool".to_string(),

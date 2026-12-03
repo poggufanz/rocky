@@ -17,9 +17,11 @@ pub(crate) use rows::{
 use rows::{build_card_row, card_matches_query, card_sort_key};
 
 mod activity;
+mod pulse;
 mod rows;
 pub(crate) use activity::{ActivityGroups, card_project, harness_for, workspace_project};
 pub use activity::{ActivityId, ActivityRow, ActivitySummary};
+pub use pulse::{PULSE_BUCKET_MS, PULSE_BUCKETS, Pulse, PulseCache, PulseEntry, pulse};
 
 /// Number of cards requested per page from the daemon.
 pub const PAGE_LIMIT: u32 = 20;
@@ -28,14 +30,14 @@ pub const PAGE_LIMIT: u32 = 20;
 pub enum StatusFilter {
     #[default]
     All,
-    Running,
-    NeedsYou,
+    Live,
+    Failed,
     Done,
 }
 
 impl StatusFilter {
-    pub const GROUPS: [Self; 3] = [Self::Running, Self::NeedsYou, Self::Done];
-    pub const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsYou, Self::Done];
+    pub const GROUPS: [Self; 3] = [Self::Live, Self::Failed, Self::Done];
+    pub const ALL: [Self; 4] = [Self::All, Self::Live, Self::Failed, Self::Done];
 
     pub fn matches(self, status: Status) -> bool {
         self == Self::All || self == Self::group(status)
@@ -43,8 +45,8 @@ impl StatusFilter {
 
     pub fn group(status: Status) -> Self {
         match status {
-            Status::Working => Self::Running,
-            Status::NeedsYou => Self::NeedsYou,
+            Status::Working | Status::NeedsYou => Self::Live,
+            Status::Failed => Self::Failed,
             _ => Self::Done,
         }
     }
@@ -144,6 +146,7 @@ pub struct FileChip {
 #[derive(Debug, Default)]
 pub struct CardsModel {
     items: Vec<Card>,
+    revision: u64,
     query: String,
     next: Option<String>,
     pending_id: Option<u64>,
@@ -275,6 +278,11 @@ impl CardsModel {
         &self.items
     }
 
+    /// Monotonic counter incremented whenever `items` changes.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Requests the first page under the current query.
     pub fn request_first_page(&mut self, id: u64) -> ClientMsg {
         self.pending_id = Some(id);
@@ -303,6 +311,7 @@ impl CardsModel {
         self.query = q;
         self.items.clear();
         self.translations.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.request_first_page(id)
     }
 
@@ -394,16 +403,18 @@ impl CardsModel {
         for pushed in pending_pushes {
             self.apply_push(pushed);
         }
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
     /// Applies a pushed card: updates a known card in place on higher `rev`, or inserts matching new cards.
     pub fn on_push(&mut self, card: Card) {
         let pending_copy = self.pending_replace.then(|| card.clone());
-        if self.apply_push(card)
-            && let Some(pushed) = pending_copy
-        {
-            upsert_by_rev(&mut self.pending_pushes, pushed);
+        if self.apply_push(card) {
+            self.revision = self.revision.wrapping_add(1);
+            if let Some(pushed) = pending_copy {
+                upsert_by_rev(&mut self.pending_pushes, pushed);
+            }
         }
     }
 

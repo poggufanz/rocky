@@ -159,8 +159,10 @@ fn legend_item(swatch: Div, text: String) -> Div {
         .flex()
         .items_center()
         .gap(px(4.0))
-        .child(swatch)
-        .child(div().whitespace_nowrap().child(text))
+        .max_w_full()
+        .min_w_0()
+        .child(swatch.flex_none())
+        .child(div().min_w_0().child(text))
 }
 
 fn size_swatches(theme: &ThemePalette) -> Div {
@@ -177,6 +179,7 @@ pub(crate) fn legend_swatches(theme: &ThemePalette, lang: UiLang) -> Div {
         .flex_wrap()
         .items_center()
         .gap_x(px(14.0))
+        .gap_y(px(4.0))
         .text_size(px(11.5))
         .text_color(rgb(theme.text_secondary))
         .child(legend_item(

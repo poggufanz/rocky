@@ -17,7 +17,7 @@ pub(crate) fn dot_el(color: u32) -> Div {
 }
 
 pub(crate) fn status_pill(theme: &ThemePalette, lang: UiLang, status: Status) -> Div {
-    let StatusColors { bg, fg } = theme.status_colors(status);
+    let StatusColors { bg, fg, .. } = theme.status_colors(status);
     div()
         .py(px(2.0))
         .px(px(7.0))

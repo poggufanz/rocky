@@ -138,6 +138,7 @@ pub struct AtlasState {
     pub window: SkyWindow,
     pub step: Option<StepRef>,
     pub turn: Option<(AgentKey, u64)>,
+    pub legend_open: bool,
 }
 
 impl AtlasState {

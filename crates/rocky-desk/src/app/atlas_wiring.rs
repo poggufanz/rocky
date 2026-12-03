@@ -11,14 +11,14 @@ use crate::atlas_model::sky::sky_chart_from;
 use crate::atlas_model::{AtlasLayout, AtlasState, ProjectId, SkyWindow, StepRef, wanted_keys};
 use crate::cards_model::{InspectorPlacement, workspace_project};
 use crate::flow_model::{self, SessionTab, WorkspaceProject};
-use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
+use crate::i18n::{CardMsg, card_text, workspace_text};
 use crate::settings_view::View;
+use crate::ui::atlas::AtlasAction;
 use crate::ui::atlas::constellation_view::constellation_card;
 use crate::ui::atlas::detail_view::detail_card;
 use crate::ui::atlas::sky_view::{CARD_BORDER, CARD_PAD, sky_card};
-use crate::ui::atlas::{AtlasAction, project_header};
 use crate::ui::cards_view::CardAction;
-use crate::ui::flow_view::{flow_section, recorded_timeline_section, timeline_tabs};
+use crate::ui::flow_view::{flow_section, recorded_timeline_section};
 use crate::ui::settings_kit as kit;
 use crate::ui::title_bar::Tab;
 use crate::view::Model;
@@ -135,6 +135,7 @@ pub(super) fn apply_atlas_action(state: &mut AtlasState, model: &Model, action: 
             }
         }
         AtlasAction::SetWindow(window) => state.window = *window,
+        AtlasAction::SetLegend(open) => state.legend_open = *open,
         AtlasAction::SelectStep(step) => {
             state.step = Some(step.clone());
             if state.layout == AtlasLayout::Constellation {
@@ -216,6 +217,26 @@ impl DeskView {
             self.atlas_copied_until = None;
         }
         cx.notify();
+    }
+
+    pub(crate) fn on_legend_mouse_down(&mut self, was_open: bool) {
+        self.legend_closing_click = was_open;
+    }
+
+    pub(crate) fn on_legend_click(
+        &mut self,
+        was_open: bool,
+        is_mouse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let closing = std::mem::take(&mut self.legend_closing_click);
+        let target = if is_mouse && closing {
+            false
+        } else {
+            !was_open
+        };
+        self.on_atlas_action(AtlasAction::SetLegend(target), window, cx);
     }
 
     /// Handle layout and step shortcuts for the visible Timeline.
@@ -323,14 +344,6 @@ impl DeskView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(project_header(
-                    theme,
-                    lang,
-                    title,
-                    self.atlas.layout,
-                    cx,
-                    Self::on_atlas_action,
-                ))
                 .child(chart)
                 .child(detail_card(
                     theme,
@@ -352,9 +365,25 @@ impl DeskView {
         now: u64,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.flow_content_into(
+            div().flex().flex_col().gap_3(),
+            project,
+            content_width,
+            now,
+            cx,
+        )
+    }
+
+    pub(super) fn flow_content_into<C: ParentElement>(
+        &mut self,
+        mut page: C,
+        project: Option<&WorkspaceProject>,
+        content_width: f32,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) -> C {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
-        let mut page = div().flex().flex_col().gap_3();
         let chart_project = project.map(|p| p.id.clone());
         if self.atlas.project != chart_project {
             self.atlas.project = chart_project;
@@ -379,24 +408,6 @@ impl DeskView {
                 self.atlas.turn = None;
                 self.flow_hover = None;
             }
-            if self.workspace_state.project.is_none() {
-                page = page.child(kit::note_line(
-                    theme,
-                    project
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
-                ));
-            }
-            page = page.child(timeline_tabs(
-                theme,
-                lang,
-                &project.id,
-                &tabs,
-                self.earlier_open,
-                cx,
-                Self::on_workspace_action,
-            ));
             if let Some(session) = tabs.selected {
                 let earlier = tabs.earlier.contains(&session);
                 let chart =
@@ -404,7 +415,7 @@ impl DeskView {
                 let cards =
                     flow_model::session_cards(self.cards.history.items(), &project.id, &session.id);
                 if let Some(chart) = chart {
-                    page = page.child(chart);
+                    page = page.child(chart.id("timeline-chart-panel"));
                 } else if cards.is_empty() {
                     page = page.child(kit::note_line(
                         theme,
@@ -429,25 +440,32 @@ impl DeskView {
                         .collect();
                     let graph = flow_model::build_from(cards.iter().copied(), &working);
                     if !graph.is_empty() {
-                        page = page.child(flow_section(
+                        page = page.child(
+                            flow_section(
+                                theme,
+                                lang,
+                                &graph,
+                                self.cards.history.loading()
+                                    && !self.ctl.model.conn().is_inactive(),
+                                None,
+                                self.flow_hover,
+                                cx,
+                                Self::on_card_action,
+                                Self::on_flow_hover,
+                            )
+                            .id("timeline-flow-panel"),
+                        );
+                    }
+                    page = page.child(
+                        recorded_timeline_section(
                             theme,
                             lang,
-                            &graph,
-                            self.cards.history.loading() && !self.ctl.model.conn().is_inactive(),
-                            None,
-                            self.flow_hover,
+                            &flow_model::recorded_turns(&cards, lang),
                             cx,
                             Self::on_card_action,
-                            Self::on_flow_hover,
-                        ));
-                    }
-                    page = page.child(recorded_timeline_section(
-                        theme,
-                        lang,
-                        &flow_model::recorded_turns(&cards, lang),
-                        cx,
-                        Self::on_card_action,
-                    ));
+                        )
+                        .id("timeline-recorded-panel"),
+                    );
                 }
             }
         } else {

@@ -747,10 +747,12 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::TranslatedFrom { .. }
         | CardMsg::ShowOriginal
         | CardMsg::ShowTranslation
-        | CardMsg::Translating => {}
+        | CardMsg::Translating
+        | CardMsg::EvidenceFooter { .. }
+        | CardMsg::DiffNumbered { .. } => {}
     };
     let _ = check;
-    84
+    86
 }
 
 #[test]
@@ -1237,4 +1239,281 @@ fn translated_from_names_the_source_language() {
         card_text(UiLang::Id, &CardMsg::Translating),
         "Menerjemahkan\u{2026}"
     );
+}
+
+#[test]
+fn pulse_summary_formats_counts_in_both_languages() {
+    assert_eq!(
+        tr(
+            UiLang::En,
+            &Msg::PulseSummary {
+                total: 0,
+                failed: 0
+            }
+        ),
+        "0 updates \u{00b7} 0 failed"
+    );
+    assert_eq!(
+        tr(
+            UiLang::En,
+            &Msg::PulseSummary {
+                total: 1,
+                failed: 0
+            }
+        ),
+        "1 update \u{00b7} 0 failed"
+    );
+    assert_eq!(
+        tr(
+            UiLang::En,
+            &Msg::PulseSummary {
+                total: 5,
+                failed: 2
+            }
+        ),
+        "5 updates \u{00b7} 2 failed"
+    );
+    assert_eq!(
+        tr(
+            UiLang::Id,
+            &Msg::PulseSummary {
+                total: 0,
+                failed: 0
+            }
+        ),
+        "0 pembaruan \u{00b7} 0 gagal"
+    );
+    assert_eq!(
+        tr(
+            UiLang::Id,
+            &Msg::PulseSummary {
+                total: 1,
+                failed: 0
+            }
+        ),
+        "1 pembaruan \u{00b7} 0 gagal"
+    );
+    assert_eq!(
+        tr(
+            UiLang::Id,
+            &Msg::PulseSummary {
+                total: 5,
+                failed: 2
+            }
+        ),
+        "5 pembaruan \u{00b7} 2 gagal"
+    );
+}
+
+#[test]
+fn evidence_footer_formats_counts_in_both_languages() {
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5,
+                partial_files: false,
+            }
+        ),
+        "2 files \u{00b7} 5 recorded events"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: false,
+            }
+        ),
+        "1 file \u{00b7} 1 recorded event"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: false,
+            }
+        ),
+        "1 file \u{00b7} 1 kejadian terekam"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5,
+                partial_files: false,
+            }
+        ),
+        "2 file \u{00b7} 5 kejadian terekam"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5,
+                partial_files: true,
+            }
+        ),
+        "2 files shown \u{00b7} 5 recorded events"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: true,
+            }
+        ),
+        "1 file shown \u{00b7} 1 recorded event"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 1,
+                events: 1,
+                partial_files: true,
+            }
+        ),
+        "1 file ditampilkan \u{00b7} 1 kejadian terekam"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFooter {
+                files: 2,
+                events: 5,
+                partial_files: true,
+            }
+        ),
+        "2 file ditampilkan \u{00b7} 5 kejadian terekam"
+    );
+}
+
+#[test]
+fn numbered_diff_label_renders_in_both_languages() {
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::DiffNumbered { n: 1 }),
+        "Diff 1"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::DiffNumbered { n: 2 }),
+        "Diff 2"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::DiffNumbered { n: 1 }),
+        "Diff 1"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::DiffNumbered { n: 2 }),
+        "Diff 2"
+    );
+}
+
+#[test]
+fn consent_screen_copy_renders_in_both_languages() {
+    let cases = [
+        (
+            SetupMsg::ConsentHeading,
+            "Observe what your agents actually change.",
+            "Amati apa yang benar-benar diubah agen Anda.",
+        ),
+        (SetupMsg::ConsentLocalOnly, "Local only", "Hanya lokal"),
+        (
+            SetupMsg::ConsentSubtitle,
+            "Rocky records agent hook events on this device.",
+            "Rocky merekam event hook agen di perangkat ini.",
+        ),
+        (
+            SetupMsg::ConsentScopeHeading,
+            "Local observation scope",
+            "Cakupan pengamatan lokal",
+        ),
+        (
+            SetupMsg::ConsentAgree,
+            "Enable local hooks",
+            "Aktifkan hook lokal",
+        ),
+        (SetupMsg::ConsentLater, "Skip for now", "Lewati dulu"),
+        (SetupMsg::ConsentExampleTag, "Example", "Contoh"),
+        (
+            SetupMsg::ConsentExampleStepEdit,
+            "Edit src/pad.js",
+            "Edit src/pad.js",
+        ),
+        (
+            SetupMsg::ConsentExampleStepFail,
+            "Test \u{00b7} exit 1",
+            "Tes \u{00b7} exit 1",
+        ),
+        (
+            SetupMsg::ConsentExampleStepFix,
+            "Fix src/pad.js +1 \u{2212}1",
+            "Perbaiki src/pad.js +1 \u{2212}1",
+        ),
+        (
+            SetupMsg::ConsentExampleStepPass,
+            "Test \u{00b7} pass",
+            "Tes \u{00b7} lolos",
+        ),
+        (SetupMsg::ConsentExampleRecordedLabel, "Recorded", "Terekam"),
+        (
+            SetupMsg::ConsentExampleRecordedDetail,
+            "src/pad.js +1 \u{2212}1 \u{00b7} 1 retry before pass",
+            "src/pad.js +1 \u{2212}1 \u{00b7} 1 kali ulang sebelum lolos",
+        ),
+        (
+            SetupMsg::ConsentExampleAgentQuote,
+            "Fixed the off-by-one padding bug and verified the tests.",
+            "Memperbaiki bug padding off-by-one dan memverifikasi tes.",
+        ),
+    ];
+    for (msg, expected_en, expected_id) in cases {
+        let en_text = setup_en(&msg);
+        let id_text = setup_id(&msg);
+        assert_eq!(en_text, expected_en, "{msg:?}");
+        assert_eq!(id_text, expected_id, "{msg:?}");
+        assert!(
+            !id_text.to_lowercase().contains("kamu"),
+            "Indonesian copy must use Anda, never kamu: {id_text}"
+        );
+    }
+    assert_eq!(card_text(UiLang::En, &CardMsg::AgentSaid), "Agent said");
+    assert_eq!(card_text(UiLang::Id, &CardMsg::AgentSaid), "Kata agen");
+}
+
+#[test]
+fn catalog_labels_have_no_metaphor_words() {
+    const BANNED: &[&str] = &[
+        "star",
+        "stars",
+        "sky",
+        "constellation",
+        "constellations",
+        "atlas",
+        "strand",
+        "strands",
+        "observatory",
+        "bintang",
+        "langit",
+        "konstelasi",
+    ];
+    for m in samples() {
+        for text in [en(&m), id(&m)] {
+            let lower = text.to_lowercase();
+            for word in lower.split(|c: char| !c.is_alphanumeric()) {
+                assert!(
+                    !BANNED.contains(&word),
+                    "metaphor word `{word}` in `{text}` ({m:?})"
+                );
+            }
+        }
+    }
 }

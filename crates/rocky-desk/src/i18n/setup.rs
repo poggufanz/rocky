@@ -62,6 +62,17 @@ pub enum SetupMsg {
         harness: String,
     },
     ConsentHeading,
+    ConsentLocalOnly,
+    ConsentSubtitle,
+    ConsentScopeHeading,
+    ConsentExampleTag,
+    ConsentExampleStepEdit,
+    ConsentExampleStepFail,
+    ConsentExampleStepFix,
+    ConsentExampleStepPass,
+    ConsentExampleRecordedLabel,
+    ConsentExampleRecordedDetail,
+    ConsentExampleAgentQuote,
     ConsentJsonNote,
     ConsentBackupNote,
     /// A plan row Rocky already wrote.
@@ -262,6 +273,17 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
             harness: "claude-code".into(),
         },
         SetupMsg::ConsentHeading,
+        SetupMsg::ConsentLocalOnly,
+        SetupMsg::ConsentSubtitle,
+        SetupMsg::ConsentScopeHeading,
+        SetupMsg::ConsentExampleTag,
+        SetupMsg::ConsentExampleStepEdit,
+        SetupMsg::ConsentExampleStepFail,
+        SetupMsg::ConsentExampleStepFix,
+        SetupMsg::ConsentExampleStepPass,
+        SetupMsg::ConsentExampleRecordedLabel,
+        SetupMsg::ConsentExampleRecordedDetail,
+        SetupMsg::ConsentExampleAgentQuote,
         SetupMsg::ConsentJsonNote,
         SetupMsg::ConsentBackupNote,
         SetupMsg::ConsentInstalled,
@@ -446,7 +468,24 @@ pub fn setup_en(m: &SetupMsg) -> String {
             format!("Rocky can record file history for {name}. Open Rocky to answer.")
         }
         SetupMsg::HarnessInstalled { harness } => format!("Rocky is installed in {harness}."),
-        SetupMsg::ConsentHeading => "Rocky wants to set up these agent tools.".to_string(),
+        SetupMsg::ConsentHeading => "Observe what your agents actually change.".to_string(),
+        SetupMsg::ConsentLocalOnly => "Local only".to_string(),
+        SetupMsg::ConsentSubtitle => {
+            "Rocky records agent hook events on this device.".to_string()
+        }
+        SetupMsg::ConsentScopeHeading => "Local observation scope".to_string(),
+        SetupMsg::ConsentExampleTag => "Example".to_string(),
+        SetupMsg::ConsentExampleStepEdit => "Edit src/pad.js".to_string(),
+        SetupMsg::ConsentExampleStepFail => "Test \u{00b7} exit 1".to_string(),
+        SetupMsg::ConsentExampleStepFix => "Fix src/pad.js +1 \u{2212}1".to_string(),
+        SetupMsg::ConsentExampleStepPass => "Test \u{00b7} pass".to_string(),
+        SetupMsg::ConsentExampleRecordedLabel => "Recorded".to_string(),
+        SetupMsg::ConsentExampleRecordedDetail => {
+            "src/pad.js +1 \u{2212}1 \u{00b7} 1 retry before pass".to_string()
+        }
+        SetupMsg::ConsentExampleAgentQuote => {
+            "Fixed the off-by-one padding bug and verified the tests.".to_string()
+        }
         SetupMsg::ConsentJsonNote => {
             "JSON files are saved again with 2-space indentation.".to_string()
         }
@@ -455,8 +494,8 @@ pub fn setup_en(m: &SetupMsg) -> String {
         }
         SetupMsg::ConsentInstalled => "already installed".to_string(),
         SetupMsg::ConsentAutostart => "Start Rocky at sign-in".to_string(),
-        SetupMsg::ConsentAgree => "Agree".to_string(),
-        SetupMsg::ConsentLater => "Later".to_string(),
+        SetupMsg::ConsentAgree => "Enable local hooks".to_string(),
+        SetupMsg::ConsentLater => "Skip for now".to_string(),
         SetupMsg::ConsentDone => "Done".to_string(),
         SetupMsg::ConsentLoading => "Reading the setup plan.".to_string(),
         SetupMsg::ConsentApplying => "Setting up.".to_string(),
@@ -666,7 +705,24 @@ pub fn setup_id(m: &SetupMsg) -> String {
             format!("Rocky bisa merekam riwayat file {name}. Buka Rocky untuk menjawab.")
         }
         SetupMsg::HarnessInstalled { harness } => format!("Rocky sudah terpasang di {harness}."),
-        SetupMsg::ConsentHeading => "Rocky ingin memasang alat agen berikut.".to_string(),
+        SetupMsg::ConsentHeading => "Amati apa yang benar-benar diubah agen Anda.".to_string(),
+        SetupMsg::ConsentLocalOnly => "Hanya lokal".to_string(),
+        SetupMsg::ConsentSubtitle => {
+            "Rocky merekam event hook agen di perangkat ini.".to_string()
+        }
+        SetupMsg::ConsentScopeHeading => "Cakupan pengamatan lokal".to_string(),
+        SetupMsg::ConsentExampleTag => "Contoh".to_string(),
+        SetupMsg::ConsentExampleStepEdit => "Edit src/pad.js".to_string(),
+        SetupMsg::ConsentExampleStepFail => "Tes \u{00b7} exit 1".to_string(),
+        SetupMsg::ConsentExampleStepFix => "Perbaiki src/pad.js +1 \u{2212}1".to_string(),
+        SetupMsg::ConsentExampleStepPass => "Tes \u{00b7} lolos".to_string(),
+        SetupMsg::ConsentExampleRecordedLabel => "Terekam".to_string(),
+        SetupMsg::ConsentExampleRecordedDetail => {
+            "src/pad.js +1 \u{2212}1 \u{00b7} 1 kali ulang sebelum lolos".to_string()
+        }
+        SetupMsg::ConsentExampleAgentQuote => {
+            "Memperbaiki bug padding off-by-one dan memverifikasi tes.".to_string()
+        }
         SetupMsg::ConsentJsonNote => {
             "File JSON disimpan ulang dengan indentasi 2 spasi.".to_string()
         }
@@ -676,8 +732,8 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::ConsentInstalled => "sudah terpasang".to_string(),
         SetupMsg::ConsentAutostart => "Jalankan Rocky saat masuk".to_string(),
-        SetupMsg::ConsentAgree => "Setuju".to_string(),
-        SetupMsg::ConsentLater => "Nanti".to_string(),
+        SetupMsg::ConsentAgree => "Aktifkan hook lokal".to_string(),
+        SetupMsg::ConsentLater => "Lewati dulu".to_string(),
         SetupMsg::ConsentDone => "Selesai".to_string(),
         SetupMsg::ConsentLoading => "Membaca rencana setup.".to_string(),
         SetupMsg::ConsentApplying => "Sedang memasang.".to_string(),

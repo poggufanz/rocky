@@ -1,102 +1,373 @@
-//! Workspace navigation, project disclosure, and connection entry point.
+//! Workspace sidebar: repositories, agents, timeline sessions, and daemon footer.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, px, rgb};
-use rocky_proto::pipe::Status;
+use gpui::{
+    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, SharedString, Stateful,
+    Window, div, point, px, rgb, svg,
+};
 
 use crate::atlas_model::ProjectId;
 use crate::cards_model::{ActivityGroups, StatusFilter, TooltipLine};
+use crate::cards_nav::reveal_row_offset;
 use crate::clock::relative_time;
-use crate::flow_model::{SessionTab, WorkspaceProject};
-use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
-use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
-use crate::ui::notices::setup_status_chip;
-use crate::ui::theme::{ThemeMode, ThemePalette};
-use crate::ui::title_bar::{Tab, brand, theme_toggle};
-use crate::ui::tooltip::tooltip_view;
-use crate::workspace_model::project_harness_preview;
+use crate::flow_model::{SessionTab, WorkspaceProject, remember_flow_project, session_tabs};
+use crate::i18n::{Msg, UiLang, tr, workspace_text};
+use crate::theme_pref::ThemePreference;
+use crate::ui::harness::{HarnessKind, harness_icon_with_theme, session_badge_tooltip};
+use crate::ui::settings_kit as kit;
+use crate::ui::status::dot_el;
+use crate::ui::theme::{StatusColors, ThemeMode, ThemePalette};
+use crate::ui::title_bar::Tab;
+use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::view::Conn;
 
-pub(crate) const SIDEBAR_WIDTH: f32 = 240.0;
+pub const SIDEBAR_WIDTH: f32 = 220.0;
+pub const COMPACT_BELOW: f32 = 640.0;
+pub const STACKED_SIDEBAR_MAX_H: f32 = 260.0;
+pub const SIDEBAR_AGENTS_MAX: usize = 8;
+const ROW_TEXT_SIZE: f32 = 13.5;
 
-#[derive(Clone)]
-pub(crate) enum WorkspaceAction {
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum WorkspaceAction {
     Navigate(Tab),
     Filter(StatusFilter),
     Project(Option<ProjectId>),
     Session(ProjectId, String),
-    ToggleProject(ProjectId),
+    ToggleSidebar,
     ToggleProjects,
     ToggleEarlier,
     ToggleInspector,
     ToggleTheme,
+    SetTheme(ThemePreference),
     Connections,
 }
 
-pub(crate) type OnWorkspaceAction<T> = fn(&mut T, WorkspaceAction, &mut Window, &mut Context<T>);
+pub type OnWorkspaceAction<T> = fn(&mut T, WorkspaceAction, &mut Window, &mut Context<T>);
+
+/// How the sidebar sits inside the inner shell for the current tab, width, and toggle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarPlacement {
+    /// Side column beside the canvas (`width >= COMPACT_BELOW`).
+    Docked,
+    /// Stacked block above the canvas (`width < COMPACT_BELOW`).
+    Stacked,
+}
+
+/// Computes sidebar visibility and placement from the active tab, window width, and open toggle.
+pub fn sidebar_placement(tab: Tab, width: f32, open: bool) -> Option<SidebarPlacement> {
+    if tab == Tab::Settings || !open {
+        return None;
+    }
+    Some(if width >= COMPACT_BELOW {
+        SidebarPlacement::Docked
+    } else {
+        SidebarPlacement::Stacked
+    })
+}
+
+/// True when the sidebar renders as a docked side column beside the canvas.
+pub fn sidebar_docked(tab: Tab, width: f32, open: bool) -> bool {
+    sidebar_placement(tab, width, open) == Some(SidebarPlacement::Docked)
+}
+
+/// Resolves the project shown on Timeline: explicit scope wins, otherwise the remembered project.
+pub(crate) fn timeline_project_for_scope<'a>(
+    projects: &'a [WorkspaceProject],
+    scope: Option<&ProjectId>,
+    remembered: &mut Option<ProjectId>,
+) -> Option<&'a WorkspaceProject> {
+    if let Some(id) = scope {
+        projects.iter().find(|project| &project.id == id)
+    } else {
+        remember_flow_project(remembered, projects);
+        projects
+            .iter()
+            .find(|project| Some(&project.id) == remembered.as_ref())
+    }
+}
+
+struct TimelineRepoRow<'a> {
+    project: &'a WorkspaceProject,
+    selected: bool,
+    action: WorkspaceAction,
+}
+
+fn timeline_repo_rows<'a>(
+    projects: &'a [WorkspaceProject],
+    active: Option<&WorkspaceProject>,
+) -> Vec<TimelineRepoRow<'a>> {
+    projects
+        .iter()
+        .map(|project| TimelineRepoRow {
+            project,
+            selected: active.is_some_and(|current| current.id == project.id),
+            action: WorkspaceAction::Project(Some(project.id.clone())),
+        })
+        .collect()
+}
+
+/// Computes the target vertical scroll offset to reveal the focused sidebar row, if any.
+pub(crate) fn reveal_focused_offset(
+    focused_index: Option<usize>,
+    rows: &[Option<Range<f32>>],
+    viewport: Range<f32>,
+    offset_y: f32,
+    max_offset: f32,
+) -> Option<f32> {
+    let row = rows.get(focused_index?)?.clone()?;
+    Some(reveal_row_offset(row, viewport, offset_y, max_offset))
+}
+
+#[cfg(test)]
+pub(crate) type RecordedClick = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+
+/// Tracks sidebar focus handles and unscrolled row bounds so Tab/Shift+Tab reveals off-screen rows.
+#[derive(Default, Clone)]
+pub(crate) struct SidebarNavigation {
+    focus: Vec<FocusHandle>,
+    bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    #[cfg(test)]
+    keys: Vec<SharedString>,
+    #[cfg(test)]
+    clicks: Vec<Option<RecordedClick>>,
+}
+
+impl SidebarNavigation {
+    pub(crate) fn register_keyed(
+        &mut self,
+        key: SharedString,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (usize, FocusHandle) {
+        let focus = window.use_keyed_state(key.clone(), cx, |_, cx| {
+            cx.focus_handle().tab_index(0).tab_stop(true)
+        });
+        let index = self.focus.len();
+        let handle = focus.read(cx).clone();
+        self.focus.push(handle.clone());
+        self.bounds.borrow_mut().push(None);
+        #[cfg(test)]
+        {
+            self.keys.push(key);
+            self.clicks.push(None);
+        }
+        (index, handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_click(&mut self, index: usize, handler: RecordedClick) {
+        if let Some(slot) = self.clicks.get_mut(index) {
+            *slot = Some(handler);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bounds_of(&self, key: &str) -> Option<Bounds<Pixels>> {
+        let index = self.keys.iter().position(|k| k.as_ref() == key)?;
+        *self.bounds.borrow().get(index)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn click_handler_of(&self, key: &str) -> Option<RecordedClick> {
+        let index = self.keys.iter().position(|k| k.as_ref() == key)?;
+        self.clicks.get(index)?.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_handle_of(&self, key: &str) -> Option<&FocusHandle> {
+        let index = self.keys.iter().position(|k| k.as_ref() == key)?;
+        self.focus.get(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_keys(&self) -> &[SharedString] {
+        &self.keys
+    }
+
+    fn register<T: 'static>(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<T>,
+    ) -> (usize, FocusHandle) {
+        self.register_keyed(
+            SharedString::from(format!("sidebar-focus:{id}")),
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn capture_item(
+        &self,
+        index: usize,
+        full_width: bool,
+        child: impl IntoElement,
+    ) -> Div {
+        let bounds = Rc::clone(&self.bounds);
+        let wrapper = if full_width {
+            div().w_full().min_w_0()
+        } else {
+            div().flex_none()
+        };
+        wrapper
+            .on_children_prepainted(move |children, window, _| {
+                if let Some(mut row) = children.into_iter().next() {
+                    row.origin -= window.element_offset();
+                    if let Some(slot) = bounds.borrow_mut().get_mut(index) {
+                        *slot = Some(row);
+                    }
+                }
+            })
+            .child(child)
+    }
+
+    fn capture_row(&self, index: usize, child: impl IntoElement) -> Div {
+        self.capture_item(index, true, child)
+    }
+
+    /// Scrolls the sidebar minimally so whichever sidebar row currently has focus stays visible.
+    pub(crate) fn reveal_focused(&self, scroll: &ScrollHandle, window: &Window) -> bool {
+        let focused = self
+            .focus
+            .iter()
+            .position(|handle| handle.is_focused(window));
+        let bounds = self.bounds.borrow();
+        let rows: Vec<Option<Range<f32>>> = bounds
+            .iter()
+            .map(|slot| slot.map(|row| f32::from(row.top())..f32::from(row.bottom())))
+            .collect();
+        let viewport = scroll.bounds();
+        let offset = scroll.offset();
+        let Some(y) = reveal_focused_offset(
+            focused,
+            &rows,
+            f32::from(viewport.top())..f32::from(viewport.bottom()),
+            f32::from(offset.y),
+            f32::from(scroll.max_offset().height),
+        ) else {
+            return false;
+        };
+        scroll.set_offset(point(offset.x, px(y)));
+        true
+    }
+}
+
+/// Agents shown in the sidebar Agents section, capped to keep the footer on screen.
+pub struct SidebarAgents<'a> {
+    pub shown: Vec<(&'a WorkspaceProject, &'a SessionTab)>,
+    pub more: usize,
+}
+
+/// Selects sessions for the current project scope, ordered by recency descending and capped.
+pub fn sidebar_agents<'a>(
+    projects: &'a [WorkspaceProject],
+    scope: Option<&ProjectId>,
+) -> SidebarAgents<'a> {
+    let mut rows: Vec<(&'a WorkspaceProject, &'a SessionTab)> = projects
+        .iter()
+        .filter(|project| scope.is_none_or(|id| &project.id == id))
+        .flat_map(|project| {
+            project
+                .sessions
+                .iter()
+                .map(move |session| (project, session))
+        })
+        .collect();
+    rows.sort_by_key(|(_, session)| Reverse(session.last_ms));
+    let more = rows.len().saturating_sub(SIDEBAR_AGENTS_MAX);
+    rows.truncate(SIDEBAR_AGENTS_MAX);
+    SidebarAgents { shown: rows, more }
+}
+
+/// Visual tone for the sidebar daemon indicator dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonTone {
+    Ok,
+    Attention,
+    Failed,
+}
+
+/// Daemon footer state: status dot tone, active agent count, and localized tooltip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonSummary {
+    pub tone: DaemonTone,
+    pub active: usize,
+    pub tooltip: String,
+}
+
+/// Computes the daemon footer tone and tooltip for the current connection and Live count.
+pub fn daemon_summary(conn: &Conn, active: usize, lang: UiLang) -> DaemonSummary {
+    let (tone, tooltip) = match conn {
+        Conn::Connected => (DaemonTone::Ok, tr(lang, &Msg::DaemonConnected { active })),
+        Conn::Connecting => (
+            DaemonTone::Attention,
+            workspace_text(lang, "Connecting to rockyd", "Menghubungkan ke rockyd").into(),
+        ),
+        other => {
+            let tone = if other.is_inactive() {
+                DaemonTone::Failed
+            } else {
+                DaemonTone::Attention
+            };
+            let tooltip = other
+                .banner_msg()
+                .map(|(msg, _)| tr(lang, &msg))
+                .unwrap_or_default();
+            (tone, tooltip)
+        }
+    };
+    DaemonSummary {
+        tone,
+        active,
+        tooltip,
+    }
+}
+
+fn daemon_dot_color(theme: &ThemePalette, tone: DaemonTone) -> u32 {
+    match tone {
+        DaemonTone::Ok => theme.status_done.dot,
+        DaemonTone::Attention => theme.status_attention.dot,
+        DaemonTone::Failed => theme.status_failed.dot,
+    }
+}
 
 pub(crate) struct Sidebar<'a> {
     pub mode: ThemeMode,
     pub lang: UiLang,
     pub active: Tab,
-    pub filter: StatusFilter,
-    pub groups: &'a ActivityGroups,
+    pub conn: Conn,
+    /// Agents the daemon reports as active, independent of the Activity search and scope.
+    pub active_agents: usize,
     pub projects: &'a [WorkspaceProject],
+    pub timeline_project: Option<&'a WorkspaceProject>,
     pub project: Option<&'a ProjectId>,
     pub session: Option<&'a str>,
-    pub expanded: &'a BTreeSet<ProjectId>,
+    pub scroll: &'a ScrollHandle,
     pub compact: bool,
+    pub stacked_max_h: f32,
     pub show_projects: bool,
-    pub connections: String,
-    pub notices: usize,
-    pub conn_error: bool,
+    pub earlier_open: bool,
     pub now_ms: u64,
 }
 
 pub(crate) fn sidebar<T: 'static>(
     data: Sidebar<'_>,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
-) -> Div {
+) -> (Div, SidebarNavigation) {
     let theme = data.mode.palette();
-    let settings = control(theme, "workspace-settings", data.active == Tab::Settings)
-        .child(Tab::Settings.label(data.lang))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, WorkspaceAction::Navigate(Tab::Settings), window, cx);
-        }));
-
-    let projects_label = workspace_text(data.lang, "Projects", "Proyek");
-    let mut projects = div().flex().flex_col().gap(px(6.0));
-    if data.compact {
-        projects = projects.child(
-            control(theme, "workspace-projects", data.show_projects)
-                .justify_between()
-                .child(projects_label)
-                .child(if data.show_projects { "▾" } else { "▸" })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::ToggleProjects, window, cx);
-                })),
-        );
+    let mut nav = SidebarNavigation::default();
+    let content = if data.active == Tab::Flow {
+        timeline_sections(&data, theme, &mut nav, window, cx, on)
     } else {
-        projects = projects.child(heading(theme, projects_label));
-    }
-    if !data.compact || data.show_projects {
-        projects = projects.child(
-            control(
-                theme,
-                "workspace-all-projects",
-                data.active != Tab::Settings && data.project.is_none(),
-            )
-            .child(workspace_text(data.lang, "All projects", "Semua proyek"))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on(this, WorkspaceAction::Project(None), window, cx);
-            })),
-        );
-        for project in data.projects {
-            projects = projects.child(project_card(&data, project, cx, on));
-        }
-    }
+        activity_sections(&data, theme, &mut nav, window, cx, on)
+    };
 
     let mut panel = div()
         .flex()
@@ -106,102 +377,539 @@ pub(crate) fn sidebar<T: 'static>(
         .bg(rgb(theme.bg_sidebar))
         .border_color(rgb(theme.border_subtle));
     panel = if data.compact {
-        panel.w_full().max_h(px(260.0)).border_b_1()
+        panel.w_full().max_h(px(data.stacked_max_h)).border_b_1()
     } else {
         panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
     };
-    panel
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_2()
-                .child(brand(theme))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(settings)
-                        .child(theme_toggle(
-                            data.lang,
-                            data.mode,
-                            cx.listener(move |this, _, window, cx| {
-                                on(this, WorkspaceAction::ToggleTheme, window, cx);
-                            }),
-                        )),
-                ),
-        )
+    let el = panel
         .child(
             div()
                 .id("workspace-sidebar-scroll")
+                .track_scroll(data.scroll)
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p_2()
-                .child(
+                .p(px(12.0))
+                .child(content),
+        )
+        .child(daemon_footer(theme, &data));
+    (el, nav)
+}
+
+struct SidebarLabels {
+    repositories: &'static str,
+    all_repositories: &'static str,
+    agents: &'static str,
+    sessions: &'static str,
+    earlier: &'static str,
+    earlier_note: &'static str,
+}
+
+fn sidebar_labels(lang: UiLang) -> SidebarLabels {
+    SidebarLabels {
+        repositories: workspace_text(lang, "Repositories", "Repositori"),
+        all_repositories: workspace_text(lang, "All repositories", "Semua repositori"),
+        agents: workspace_text(lang, "Agents", "Agen"),
+        sessions: workspace_text(lang, "Sessions", "Sesi"),
+        earlier: workspace_text(lang, "Earlier", "Sebelumnya"),
+        earlier_note: workspace_text(
+            lang,
+            "No steps in the last 10 min",
+            "Tidak ada langkah dalam 10 menit terakhir",
+        ),
+    }
+}
+
+fn activity_sections<T: 'static>(
+    data: &Sidebar<'_>,
+    theme: &'static ThemePalette,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let labels = sidebar_labels(data.lang);
+    let repos_label = labels.repositories;
+    let mut repos = div().flex().flex_col().gap(px(2.0));
+    if data.compact {
+        let (index, focus) = nav.register("workspace-projects", window, cx);
+        let toggle = sidebar_row(theme, "workspace-projects", data.show_projects)
+            .track_focus(&focus)
+            .justify_between()
+            .child(repos_label)
+            .child(if data.show_projects { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleProjects, window, cx);
+            }));
+        repos = repos.child(nav.capture_row(index, toggle));
+    } else {
+        repos = repos.child(heading(theme, repos_label));
+    }
+
+    let mut body = div().flex().flex_col().gap(px(12.0));
+    if !data.compact || data.show_projects {
+        let all_selected = data.active != Tab::Settings && data.project.is_none();
+        let (index, focus) = nav.register("workspace-all-projects", window, cx);
+        let all_row = sidebar_row(theme, "workspace-all-projects", all_selected)
+            .track_focus(&focus)
+            .child(row_text(theme, labels.all_repositories, all_selected))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::Project(None), window, cx);
+            }));
+        repos = repos.child(nav.capture_row(index, all_row));
+        for project in data.projects {
+            let selected = data.active != Tab::Settings
+                && data.project == Some(&project.id)
+                && data.session.is_none();
+            repos = repos.child(repo_row(
+                data,
+                theme,
+                project,
+                selected,
+                WorkspaceAction::Project(Some(project.id.clone())),
+                nav,
+                window,
+                cx,
+                on,
+            ));
+        }
+        body = body.child(repos);
+
+        let agents = sidebar_agents(data.projects, data.project);
+        if !agents.shown.is_empty() {
+            let mut agent_list = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(heading(theme, labels.agents));
+            for (project, session) in agents.shown {
+                agent_list = agent_list.child(agent_row(
+                    data, theme, project, session, nav, window, cx, on,
+                ));
+            }
+            if agents.more > 0 {
+                agent_list = agent_list.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(status_filters(
-                            theme,
-                            data.lang,
-                            data.groups,
-                            (data.active == Tab::Agents).then_some(data.filter),
-                            !data.compact,
-                            cx,
-                            on,
-                        ))
-                        .child(projects),
-                ),
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.text_secondary))
+                        .child(tr(data.lang, &Msg::SidebarMoreAgents { n: agents.more })),
+                );
+            }
+            body = body.child(agent_list);
+        }
+    } else {
+        body = body.child(repos);
+    }
+    body
+}
+
+fn timeline_sections<T: 'static>(
+    data: &Sidebar<'_>,
+    theme: &'static ThemePalette,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let labels = sidebar_labels(data.lang);
+    let sessions_label = labels.sessions;
+    let mut body = div().flex().flex_col().gap(px(12.0));
+    if data.compact {
+        let (index, focus) = nav.register("workspace-projects", window, cx);
+        let toggle = sidebar_row(theme, "workspace-projects", data.show_projects)
+            .track_focus(&focus)
+            .justify_between()
+            .child(sessions_label)
+            .child(if data.show_projects { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleProjects, window, cx);
+            }));
+        body = body.child(nav.capture_row(index, toggle));
+        if !data.show_projects {
+            return body;
+        }
+    }
+
+    let repo_rows = timeline_repo_rows(data.projects, data.timeline_project);
+    if !repo_rows.is_empty() {
+        let mut repos = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(heading(theme, labels.repositories));
+        for row in repo_rows {
+            repos = repos.child(repo_row(
+                data,
+                theme,
+                row.project,
+                row.selected,
+                row.action,
+                nav,
+                window,
+                cx,
+                on,
+            ));
+        }
+        body = body.child(repos);
+    }
+
+    let mut sessions = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(heading(theme, sessions_label));
+    let Some(project) = data.timeline_project else {
+        return body.child(sessions);
+    };
+    let active_session = data.session.filter(|_| data.project == Some(&project.id));
+    let tabs = session_tabs(&project.sessions, active_session, data.now_ms);
+    let selected = tabs.selected.map(|s| s.id.as_str());
+
+    let mut recent = div().flex().flex_col().gap(px(2.0));
+    let mut has_recent = false;
+    for session in &tabs.recent {
+        has_recent = true;
+        recent = recent.child(timeline_session_row(
+            theme,
+            data.lang,
+            &project.id,
+            session,
+            selected,
+            nav,
+            window,
+            cx,
+            on,
+        ));
+    }
+    if let Some(session) = tabs
+        .selected
+        .filter(|s| !data.earlier_open && tabs.earlier.contains(s))
+    {
+        has_recent = true;
+        recent = recent.child(timeline_session_row(
+            theme,
+            data.lang,
+            &project.id,
+            session,
+            selected,
+            nav,
+            window,
+            cx,
+            on,
+        ));
+    }
+    if has_recent {
+        sessions = sessions.child(recent);
+    }
+
+    if !tabs.earlier.is_empty() {
+        let (index, focus) = nav.register("flow-earlier-toggle", window, cx);
+        let toggle = sidebar_row(theme, "flow-earlier-toggle", data.earlier_open)
+            .track_focus(&focus)
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(labels.earlier)
+                    .child(count_badge(theme, theme.text_secondary, tabs.earlier.len())),
+            )
+            .child(if data.earlier_open { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, WorkspaceAction::ToggleEarlier, window, cx);
+            }));
+        let mut earlier = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(nav.capture_row(index, toggle));
+        if data.earlier_open {
+            earlier = earlier.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .child(kit::note_line(theme, labels.earlier_note.into())),
+            );
+            for session in &tabs.earlier {
+                earlier = earlier.child(timeline_session_row(
+                    theme,
+                    data.lang,
+                    &project.id,
+                    session,
+                    selected,
+                    nav,
+                    window,
+                    cx,
+                    on,
+                ));
+            }
+        }
+        sessions = sessions.child(earlier);
+    }
+    body.child(sessions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repo_row<T: 'static>(
+    data: &Sidebar<'_>,
+    theme: &'static ThemePalette,
+    project: &WorkspaceProject,
+    selected: bool,
+    action: WorkspaceAction,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let name = project
+        .name
+        .clone()
+        .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
+    let id = project.id.clone();
+    let row_id = format!("project:{}", id.0);
+    let (index, focus) = nav.register(&row_id, window, cx);
+    let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
+    let tooltip_lines = vec![TooltipLine::text(format!(
+        "{name} \u{00b7} {}",
+        tr(data.lang, &Msg::Status(project.status))
+    ))];
+    let row = sidebar_row(theme, row_id, selected)
+        .track_focus(&focus)
+        .child(dot_el(theme.status_colors(project.status).dot))
+        .child(row_text(theme, name, selected))
+        .child(
+            div()
+                .flex_none()
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary))
+                .whitespace_nowrap()
+                .child(relative_time(data.lang, data.now_ms, project.last_ms)),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(this, action.clone(), window, cx);
+        }));
+    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn agent_row<T: 'static>(
+    data: &Sidebar<'_>,
+    theme: &'static ThemePalette,
+    project: &WorkspaceProject,
+    session: &SessionTab,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let selected = data.active != Tab::Settings
+        && data.project == Some(&project.id)
+        && data.session == Some(session.id.as_str());
+    let project_id = project.id.clone();
+    let session_id = session.id.clone();
+    let row_id = format!("project-{}", session_focus_id(&project_id.0, &session_id));
+    let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
+    let kind = HarnessKind::from_id(session.harness.as_deref());
+    let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
+    let tooltip_lines = session_tab_tooltip(data.lang, session);
+    let row = sidebar_row(theme, row_id, selected)
+        .track_focus(&focus)
+        .child(harness_icon_with_theme(theme, &kind, px(14.0)))
+        .child(row_text(theme, session.title.clone(), selected))
+        .child(dot_el(theme.status_colors(session.status).dot))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(
+                this,
+                WorkspaceAction::Session(project_id.clone(), session_id.clone()),
+                window,
+                cx,
+            );
+        }));
+    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+}
+
+/// Unambiguous focus key for one session row: the project length prefix keeps
+/// `("/r", "topic:s")` and `("/r:topic", "s")` apart, and Timeline and Activity
+/// share it so a row's handle never moves to another repository's session.
+pub(crate) fn session_focus_id(project: &str, session: &str) -> String {
+    format!("session:{}:{project}:{session}", project.len())
+}
+
+fn session_tab_button_id(session_id: &str) -> SharedString {
+    SharedString::from(format!("flow-session:{session_id}"))
+}
+
+fn session_tab_tooltip_key(session_id: &str) -> SharedString {
+    SharedString::from(format!("flow-session:{session_id}:tooltip"))
+}
+
+fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
+    let kind = HarnessKind::from_id(session.harness.as_deref());
+    vec![
+        TooltipLine::text(&session.title),
+        session_badge_tooltip(lang, &kind, session.status),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn timeline_session_row<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    project: &ProjectId,
+    session: &SessionTab,
+    selected: Option<&str>,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let project_id = project.clone();
+    let session_id = session.id.clone();
+    let is_selected = selected == Some(session_id.as_str());
+    let kind = HarnessKind::from_id(session.harness.as_deref());
+    let button_id = session_tab_button_id(&session_id);
+    let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
+    let tooltip_key = session_tab_tooltip_key(&session_id);
+    let lines = session_tab_tooltip(lang, session);
+    let row = sidebar_row(theme, button_id, is_selected)
+        .track_focus(&focus)
+        .child(harness_icon_with_theme(theme, &kind, px(14.0)))
+        .child(row_text(theme, session.title.clone(), is_selected))
+        .child(dot_el(theme.status_colors(session.status).dot))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(
+                this,
+                WorkspaceAction::Session(project_id.clone(), session_id.clone()),
+                window,
+                cx,
+            );
+        }));
+    nav.capture_row(index, live_tooltip(tooltip_key, theme, lines, row))
+}
+
+fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
+    let summary = daemon_summary(&data.conn, data.active_agents, data.lang);
+    let indicator = div()
+        .id("sidebar-daemon-footer")
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .min_h(px(24.0))
+        .child(dot_el(daemon_dot_color(theme, summary.tone)))
+        .child(
+            svg()
+                .path("icons/signal.svg")
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(rgb(theme.text_secondary)),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap_1()
-                .border_t_1()
-                .border_color(rgb(theme.border_subtle))
-                .p_2()
-                .when(!data.compact, |el| {
-                    el.child(heading(
-                        theme,
-                        tr(data.lang, &Msg::Setup(SetupMsg::Connections)),
-                    ))
-                })
-                .child(setup_status_chip(
-                    theme,
-                    data.lang,
-                    data.connections,
-                    data.notices,
-                    data.conn_error,
-                    cx.listener(move |this, _, window, cx| {
-                        on(this, WorkspaceAction::Connections, window, cx);
-                    }),
-                )),
-        )
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(summary.active.to_string()),
+        );
+    div()
+        .flex_none()
+        .border_t_1()
+        .border_color(rgb(theme.border_subtle))
+        .px(px(12.0))
+        .py(px(8.0))
+        .child(live_tooltip(
+            "sidebar-daemon-footer:tooltip",
+            theme,
+            vec![TooltipLine::text(summary.tooltip)],
+            indicator,
+        ))
+}
+
+fn row_text_style(theme: &ThemePalette, selected: bool) -> Div {
+    div()
+        .text_size(px(ROW_TEXT_SIZE))
+        .text_color(rgb(if selected {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        }))
+        .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
+}
+
+fn row_text(theme: &ThemePalette, text: impl Into<SharedString>, selected: bool) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(kit::one_line(text, row_text_style(theme, selected)))
+}
+
+fn heading(theme: &ThemePalette, label: impl IntoElement) -> Div {
+    div()
+        .px(px(8.0))
+        .pb(px(4.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme.text_secondary))
+        .child(label)
+}
+
+fn sidebar_row(theme: &ThemePalette, id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .w_full()
+        .min_w_0()
+        .min_h(px(28.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .when(selected, |el| {
+            el.bg(rgb(theme.bg_selected))
+                .text_color(rgb(theme.text_primary))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!selected, |el| el.text_color(rgb(theme.text_secondary)))
+        .text_size(px(ROW_TEXT_SIZE))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| {
+            s.border_color(rgb(theme.accent))
+                .shadow(vec![theme.focus_ring()])
+        })
 }
 
 pub(crate) fn filter_label(lang: UiLang, filter: StatusFilter) -> &'static str {
     match filter {
         StatusFilter::All => workspace_text(lang, "All", "Semua"),
-        StatusFilter::Running => workspace_text(lang, "Running", "Berjalan"),
-        StatusFilter::NeedsYou => workspace_text(lang, "Needs you", "Butuh Anda"),
+        StatusFilter::Live => workspace_text(lang, "Live", "Berjalan"),
+        StatusFilter::Failed => workspace_text(lang, "Failed", "Gagal"),
         StatusFilter::Done => workspace_text(lang, "Done", "Selesai"),
     }
 }
 
-pub(crate) fn group_color(theme: &ThemePalette, filter: StatusFilter) -> u32 {
+pub(crate) fn group_colors(theme: &ThemePalette, filter: StatusFilter) -> StatusColors {
     match filter {
-        StatusFilter::All => theme.text_secondary,
-        StatusFilter::Running => theme.status_running.fg,
-        StatusFilter::NeedsYou => theme.status_attention.fg,
-        StatusFilter::Done => theme.status_done.fg,
+        StatusFilter::All => StatusColors {
+            bg: theme.bg_surface_hover,
+            fg: theme.text_secondary,
+            dot: theme.text_secondary,
+        },
+        StatusFilter::Live => theme.status_running,
+        StatusFilter::Failed => theme.status_failed,
+        StatusFilter::Done => theme.status_done,
     }
+}
+
+pub(crate) fn group_color(theme: &ThemePalette, filter: StatusFilter) -> u32 {
+    group_colors(theme, filter).fg
 }
 
 pub(crate) fn status_filters<T: 'static>(
@@ -243,218 +951,10 @@ pub(crate) fn count_badge(theme: &ThemePalette, color: u32, count: usize) -> Div
         .px(px(6.0))
         .rounded_full()
         .bg(rgb(theme.bg_surface_hover))
-        .text_size(px(11.0))
+        .font_family(mono_font())
+        .text_size(px(11.5))
         .text_color(rgb(color))
         .child(count.to_string())
-}
-
-fn project_card<T: 'static>(
-    data: &Sidebar<'_>,
-    project: &WorkspaceProject,
-    cx: &mut Context<T>,
-    on: OnWorkspaceAction<T>,
-) -> Div {
-    let theme = data.mode.palette();
-    let name = project
-        .name
-        .clone()
-        .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
-    let is_project = data.active != Tab::Settings && data.project == Some(&project.id);
-    let expanded = data.expanded.contains(&project.id);
-    let initials: String = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter_map(|word| word.chars().next())
-        .take(2)
-        .flat_map(char::to_uppercase)
-        .collect();
-    let id = project.id.clone();
-    let status_label = TooltipLine::text(tr(data.lang, &Msg::Status(project.status)));
-    let status_badge = div()
-        .id(SharedString::from(format!("project-status:{}", id.0)))
-        .flex_none()
-        .w(px(12.0))
-        .text_center()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(theme.status_colors(project.status).fg))
-        .tooltip(move |window, cx| tooltip_view(theme, vec![status_label.clone()], window, cx))
-        .child(status_symbol(project.status));
-    let header = control(
-        theme,
-        format!("project:{}", id.0),
-        is_project && data.session.is_none(),
-    )
-    .child(
-        div()
-            .size(px(24.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .bg(rgb(theme.bg_selected))
-            .text_size(px(10.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(initials),
-    )
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(status_badge),
-            )
-            .child(quiet_time(theme, data.lang, data.now_ms, project.last_ms)),
-    )
-    .on_click(cx.listener(move |this, _, window, cx| {
-        on(this, WorkspaceAction::Project(Some(id.clone())), window, cx);
-    }));
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_1()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
-        .bg(rgb(theme.bg_surface))
-        .child(header);
-    if !project.sessions.is_empty() {
-        let preview = project_harness_preview(&project.sessions);
-        let id = project.id.clone();
-        let label = if expanded {
-            workspace_text(data.lang, "Hide agents", "Sembunyikan agen")
-        } else {
-            workspace_text(data.lang, "Show agents", "Tampilkan agen")
-        };
-        let mut toggle = control(theme, format!("project-agents:{}", id.0), false)
-            .rounded_full()
-            .bg(rgb(theme.bg_surface_hover))
-            .children(
-                preview
-                    .visible_icons
-                    .iter()
-                    .map(|kind| harness_icon_with_theme(theme, kind, px(15.0))),
-            );
-        if preview.overflow_count > 0 {
-            toggle = toggle.child(
-                div()
-                    .px_1()
-                    .rounded_full()
-                    .bg(rgb(theme.bg_selected))
-                    .text_xs()
-                    .child(format!("+{}", preview.overflow_count)),
-            );
-        }
-        toggle = toggle
-            .child(
-                div()
-                    .text_color(rgb(theme.text_secondary))
-                    .child(if expanded { "▾" } else { "▸" }),
-            )
-            .tooltip(move |window, cx| {
-                tooltip_view(theme, vec![TooltipLine::text(label)], window, cx)
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on(this, WorkspaceAction::ToggleProject(id.clone()), window, cx);
-            }));
-        card = card.child(div().flex().pl_2().child(toggle));
-    }
-    if expanded {
-        let mut sessions = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .ml_2()
-            .pl_1()
-            .border_l_1()
-            .border_color(rgb(theme.border_subtle));
-        for session in &project.sessions {
-            sessions = sessions.child(agent_row(data, project, session, cx, on));
-        }
-        card = card.child(sessions);
-    }
-    card
-}
-
-fn status_symbol(status: Status) -> &'static str {
-    match status {
-        Status::Working => "●",
-        Status::NeedsYou => "!",
-        Status::Failed => "×",
-        Status::Done => "✓",
-        Status::Idle | Status::Ended => "○",
-    }
-}
-
-fn agent_row<T: 'static>(
-    data: &Sidebar<'_>,
-    project: &WorkspaceProject,
-    session: &SessionTab,
-    cx: &mut Context<T>,
-    on: OnWorkspaceAction<T>,
-) -> Stateful<Div> {
-    let theme = data.mode.palette();
-    let active = data.active != Tab::Settings
-        && data.project == Some(&project.id)
-        && data.session == Some(&session.id);
-    let icon = status_symbol(session.status);
-    let project = project.id.clone();
-    let id = session.id.clone();
-    control(theme, format!("project-session:{}:{id}", project.0), active)
-        .child(
-            div()
-                .flex_none()
-                .w(px(10.0))
-                .text_center()
-                .text_color(rgb(theme.status_colors(session.status).fg))
-                .child(icon),
-        )
-        .child(harness_icon_with_theme(
-            theme,
-            &HarnessKind::from_id(session.harness.as_deref()),
-            px(15.0),
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().truncate().child(session.title.clone()))
-                .child(quiet_time(theme, data.lang, data.now_ms, session.last_ms)),
-        )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(
-                this,
-                WorkspaceAction::Session(project.clone(), id.clone()),
-                window,
-                cx,
-            );
-        }))
-}
-
-fn quiet_time(theme: &ThemePalette, lang: UiLang, now: u64, at: u64) -> Div {
-    div()
-        .text_xs()
-        .text_color(rgb(theme.text_secondary))
-        .child(relative_time(lang, now, at))
-}
-
-fn heading(theme: &ThemePalette, label: impl IntoElement) -> Div {
-    div()
-        .px_2()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme.text_secondary))
-        .child(label)
 }
 
 pub(crate) fn control(
@@ -469,6 +969,7 @@ pub(crate) fn control(
         .items_center()
         .gap(px(6.0))
         .min_w_0()
+        .min_h(px(24.0))
         .px_2()
         .py_1()
         .rounded(px(6.0))
@@ -491,4 +992,405 @@ pub(crate) fn control(
             s.border_color(rgb(theme.accent))
                 .shadow(vec![theme.focus_ring()])
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use rocky_proto::pipe::Status;
+
+    use super::*;
+    use crate::ui::tooltip::CardTooltip;
+
+    #[test]
+    fn session_focus_ids_stay_distinct_when_ids_contain_colons() {
+        assert_ne!(
+            session_focus_id("/r", "topic:s"),
+            session_focus_id("/r:topic", "s")
+        );
+        assert_ne!(session_focus_id("/a", "s"), session_focus_id("/b", "s"));
+        assert_eq!(session_focus_id("/a", "s"), session_focus_id("/a", "s"));
+    }
+
+    fn test_session(id: &str, last_ms: u64) -> SessionTab {
+        SessionTab {
+            id: id.into(),
+            harness: Some("claude-code".into()),
+            title: format!("Session {id}"),
+            status: Status::Working,
+            last_ms,
+            last_step_ms: Some(last_ms),
+        }
+    }
+
+    fn test_project(id: &str, sessions: Vec<SessionTab>) -> WorkspaceProject {
+        let last_ms = sessions.iter().map(|s| s.last_ms).max().unwrap_or(0);
+        WorkspaceProject {
+            id: ProjectId(id.into()),
+            name: Some(id.into()),
+            status: Status::Working,
+            last_ms,
+            sessions,
+        }
+    }
+
+    #[test]
+    fn sidebar_agents_caps_rows_and_counts_the_rest() {
+        let sessions = (1..=20)
+            .map(|ms| test_session(&format!("s{ms}"), ms))
+            .collect();
+        let projects = vec![test_project("repo-a", sessions)];
+        let a = sidebar_agents(&projects, None);
+        assert_eq!(a.shown.len(), SIDEBAR_AGENTS_MAX);
+        assert_eq!(a.shown[0].1.last_ms, 20);
+        assert_eq!(a.more, 12);
+    }
+
+    #[test]
+    fn sidebar_agents_follow_the_scope() {
+        let first = ProjectId("repo-a".into());
+        let second = ProjectId("repo-b".into());
+        let projects = vec![
+            test_project(
+                &first.0,
+                vec![test_session("a1", 10), test_session("a2", 30)],
+            ),
+            test_project(
+                &second.0,
+                vec![test_session("b1", 20), test_session("b2", 40)],
+            ),
+        ];
+        let scoped = sidebar_agents(&projects, Some(&second));
+        assert_eq!(scoped.shown.len(), 2);
+        assert_eq!(scoped.more, 0);
+        assert!(scoped.shown.iter().all(|(p, _)| p.id == second));
+    }
+
+    #[test]
+    fn daemon_summary_names_state_and_count() {
+        let ok = daemon_summary(&Conn::Connected, 2, UiLang::En);
+        assert_eq!(
+            (ok.tone, ok.tooltip.as_str()),
+            (DaemonTone::Ok, "rockyd connected \u{00b7} 2 active agents")
+        );
+        assert_eq!(
+            daemon_summary(&Conn::Connected, 1, UiLang::En).tooltip,
+            "rockyd connected \u{00b7} 1 active agent"
+        );
+        assert_eq!(
+            daemon_summary(&Conn::Connected, 2, UiLang::Id).tooltip,
+            "rockyd terhubung \u{00b7} 2 agen aktif"
+        );
+        assert_eq!(
+            daemon_summary(&Conn::Connecting, 0, UiLang::En).tone,
+            DaemonTone::Attention
+        );
+        assert_eq!(
+            daemon_summary(&Conn::Disconnected, 0, UiLang::En).tone,
+            DaemonTone::Failed
+        );
+    }
+
+    #[test]
+    fn daemon_summary_covers_connecting_and_banner_states() {
+        assert_eq!(
+            daemon_summary(&Conn::Connecting, 0, UiLang::En).tooltip,
+            "Connecting to rockyd"
+        );
+        assert_eq!(
+            daemon_summary(&Conn::Connecting, 0, UiLang::Id).tooltip,
+            "Menghubungkan ke rockyd"
+        );
+        let tied = daemon_summary(&Conn::TiedToJob, 1, UiLang::En);
+        assert_eq!(tied.tone, DaemonTone::Attention);
+        assert_eq!(tied.active, 1);
+        assert_eq!(tied.tooltip, tr(UiLang::En, &Msg::ConnTiedToJob));
+        for conn in [
+            Conn::Disconnected,
+            Conn::VersionMismatch,
+            Conn::ServerUnverified,
+            Conn::KeepsCrashing,
+            Conn::Unresponsive,
+        ] {
+            let (msg, _) = conn.banner_msg().expect("banner copy");
+            for lang in [UiLang::En, UiLang::Id] {
+                let summary = daemon_summary(&conn, 0, lang);
+                assert_eq!(summary.tone, DaemonTone::Failed, "{conn:?} {lang:?}");
+                assert_eq!(summary.tooltip, tr(lang, &msg), "{conn:?} {lang:?}");
+            }
+        }
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            assert_eq!(
+                daemon_dot_color(theme, DaemonTone::Ok),
+                theme.status_done.dot
+            );
+            assert_eq!(
+                daemon_dot_color(theme, DaemonTone::Attention),
+                theme.status_attention.dot
+            );
+            assert_eq!(
+                daemon_dot_color(theme, DaemonTone::Failed),
+                theme.status_failed.dot
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_docks_only_when_wide_open_and_not_settings() {
+        assert!(sidebar_docked(Tab::Agents, 1120.0, true));
+        assert!(sidebar_docked(Tab::Flow, 1120.0, true));
+        assert!(!sidebar_docked(Tab::Agents, 1120.0, false));
+        assert!(!sidebar_docked(Tab::Agents, 600.0, true));
+        assert!(!sidebar_docked(Tab::Settings, 1120.0, true));
+    }
+
+    #[test]
+    fn sidebar_placement_gates_visibility_on_open_and_splits_stacked_at_breakpoint() {
+        for tab in [Tab::Agents, Tab::Flow] {
+            assert_eq!(
+                sidebar_placement(tab, 639.0, true),
+                Some(SidebarPlacement::Stacked)
+            );
+            assert_eq!(sidebar_placement(tab, 639.0, false), None);
+            assert_eq!(
+                sidebar_placement(tab, 640.0, true),
+                Some(SidebarPlacement::Docked)
+            );
+            assert_eq!(sidebar_placement(tab, 640.0, false), None);
+        }
+        for (width, open) in [(639.0, true), (639.0, false), (640.0, true), (1120.0, true)] {
+            assert_eq!(sidebar_placement(Tab::Settings, width, open), None);
+        }
+    }
+
+    #[test]
+    fn picking_another_repository_on_timeline_keeps_timeline_active_and_switches_sessions() {
+        use crate::settings_view::View;
+        use crate::workspace_model::WorkspaceState;
+
+        let repo_a = ProjectId("repo-a".into());
+        let repo_b = ProjectId("repo-b".into());
+        let projects = vec![
+            test_project(&repo_a.0, vec![test_session("a1", 100)]),
+            test_project(
+                &repo_b.0,
+                vec![test_session("b1", 200), test_session("b2", 250)],
+            ),
+        ];
+
+        let mut state = WorkspaceState::default();
+        let mut view = View::Agents;
+        assert!(state.select_tab(Tab::Flow, &mut view));
+        let mut remembered = None;
+
+        // Initially defaults to repo A while on Timeline.
+        let active_before =
+            timeline_project_for_scope(&projects, state.project.as_ref(), &mut remembered)
+                .expect("initial timeline project");
+        assert_eq!(active_before.id, repo_a);
+        let rows_before = timeline_repo_rows(&projects, Some(active_before));
+        assert_eq!(rows_before.len(), 2);
+        assert!(rows_before[0].selected);
+        assert!(!rows_before[1].selected);
+        assert_eq!(
+            rows_before[1].action,
+            WorkspaceAction::Project(Some(repo_b.clone()))
+        );
+
+        // Picking repo B via WorkspaceAction::Project keeps Timeline active and switches to B's sessions.
+        let WorkspaceAction::Project(next_scope) = rows_before[1].action.clone() else {
+            panic!("expected WorkspaceAction::Project");
+        };
+        state.select_scope(next_scope, None, &mut view);
+        assert_eq!(state.active_tab(view), Tab::Flow);
+        assert_eq!(state.project.as_ref(), Some(&repo_b));
+        assert_eq!(state.session, None);
+
+        let active_after =
+            timeline_project_for_scope(&projects, state.project.as_ref(), &mut remembered)
+                .expect("switched timeline project");
+        assert_eq!(active_after.id, repo_b);
+        let rows_after = timeline_repo_rows(&projects, Some(active_after));
+        assert!(!rows_after[0].selected);
+        assert!(rows_after[1].selected);
+
+        let tabs = session_tabs(&active_after.sessions, None, 260);
+        let ids: Vec<&str> = tabs.recent.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "b2"]);
+    }
+
+    #[test]
+    fn sidebar_reveal_focused_offset_scrolls_minimally_in_both_directions() {
+        let rows = vec![
+            Some(100.0..130.0),
+            Some(132.0..162.0),
+            Some(360.0..390.0),
+            None,
+        ];
+        let viewport = 100.0..300.0;
+
+        // Nothing focused or unmeasured row -> no scroll change.
+        assert_eq!(
+            reveal_focused_offset(None, &rows, viewport.clone(), 0.0, 400.0),
+            None
+        );
+        assert_eq!(
+            reveal_focused_offset(Some(3), &rows, viewport.clone(), 0.0, 400.0),
+            None
+        );
+
+        // Already visible row stays put.
+        assert_eq!(
+            reveal_focused_offset(Some(1), &rows, viewport.clone(), 0.0, 400.0),
+            Some(0.0)
+        );
+
+        // Tab forward to a row below the viewport scrolls down minimally.
+        assert_eq!(
+            reveal_focused_offset(Some(2), &rows, viewport.clone(), 0.0, 400.0),
+            Some(-90.0)
+        );
+
+        // Shift+Tab backward to a row above the viewport scrolls up minimally.
+        assert_eq!(
+            reveal_focused_offset(Some(1), &rows, viewport, -200.0, 400.0),
+            Some(-32.0)
+        );
+    }
+
+    #[test]
+    fn sidebar_row_and_text_use_body_13_5_px() {
+        let theme = ThemeMode::Dark.palette();
+        assert_eq!(ROW_TEXT_SIZE, 13.5);
+        let mut row = sidebar_row(theme, "test-row", false);
+        assert_eq!(
+            row.style().text.as_ref().and_then(|t| t.font_size),
+            Some(px(13.5).into())
+        );
+        let mut text = row_text_style(theme, false);
+        assert_eq!(
+            text.style().text.as_ref().and_then(|t| t.font_size),
+            Some(px(13.5).into())
+        );
+    }
+
+    #[test]
+    fn filter_labels_and_colors_match_live_failed_done_groups() {
+        assert_eq!(filter_label(UiLang::En, StatusFilter::All), "All");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::All), "Semua");
+        assert_eq!(filter_label(UiLang::En, StatusFilter::Live), "Live");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::Live), "Berjalan");
+        assert_eq!(filter_label(UiLang::En, StatusFilter::Failed), "Failed");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::Failed), "Gagal");
+        assert_eq!(filter_label(UiLang::En, StatusFilter::Done), "Done");
+        assert_eq!(filter_label(UiLang::Id, StatusFilter::Done), "Selesai");
+
+        let en = sidebar_labels(UiLang::En);
+        assert_eq!(en.repositories, "Repositories");
+        assert_eq!(en.all_repositories, "All repositories");
+        assert_eq!(en.agents, "Agents");
+        assert_eq!(en.sessions, "Sessions");
+        assert_eq!(en.earlier, "Earlier");
+        assert_eq!(en.earlier_note, "No steps in the last 10 min");
+
+        let id = sidebar_labels(UiLang::Id);
+        assert_eq!(id.repositories, "Repositori");
+        assert_eq!(id.all_repositories, "Semua repositori");
+        assert_eq!(id.agents, "Agen");
+        assert_eq!(id.sessions, "Sesi");
+        assert_eq!(id.earlier, "Sebelumnya");
+        assert_eq!(id.earlier_note, "Tidak ada langkah dalam 10 menit terakhir");
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            assert_eq!(
+                group_color(theme, StatusFilter::Live),
+                theme.status_running.fg
+            );
+            assert_eq!(
+                group_color(theme, StatusFilter::Failed),
+                theme.status_failed.fg
+            );
+            assert_eq!(group_color(theme, StatusFilter::Done), theme.status_done.fg);
+        }
+    }
+
+    #[test]
+    fn session_tab_tooltip_preserves_title_and_names_status_in_both_languages() {
+        let working = SessionTab {
+            id: "s1".into(),
+            harness: Some("claude-code".into()),
+            title: "Fix auth retry loop".into(),
+            status: Status::Working,
+            last_ms: 100,
+            last_step_ms: Some(100),
+        };
+        let failed = SessionTab {
+            id: "s2".into(),
+            harness: None,
+            title: "Check migration".into(),
+            status: Status::Failed,
+            last_ms: 90,
+            last_step_ms: None,
+        };
+        for lang in [UiLang::En, UiLang::Id] {
+            let lines = session_tab_tooltip(lang, &working);
+            assert_eq!(
+                lines,
+                vec![
+                    TooltipLine::text("Fix auth retry loop"),
+                    TooltipLine::text(format!(
+                        "Claude Code \u{00b7} {}",
+                        tr(lang, &Msg::Status(Status::Working))
+                    )),
+                ]
+            );
+            let lines = session_tab_tooltip(lang, &failed);
+            let expected_agent = workspace_text(lang, "Agent", "Agen");
+            assert_eq!(
+                lines,
+                vec![
+                    TooltipLine::text("Check migration"),
+                    TooltipLine::text(format!(
+                        "{expected_agent} \u{00b7} {}",
+                        tr(lang, &Msg::Status(Status::Failed))
+                    )),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn session_tab_keeps_stable_owner_and_syncs_tooltip_across_status_transitions() {
+        let mut session = SessionTab {
+            id: "s1".into(),
+            harness: Some("claude-code".into()),
+            title: "Fix auth retry loop".into(),
+            status: Status::Working,
+            last_ms: 100,
+            last_step_ms: Some(100),
+        };
+        let button_id = session_tab_button_id(&session.id);
+        let tooltip_key = session_tab_tooltip_key(&session.id);
+        assert_eq!(button_id, SharedString::from("flow-session:s1"));
+        assert_eq!(tooltip_key, SharedString::from("flow-session:s1:tooltip"));
+
+        let dark = ThemeMode::Dark.palette();
+        let mut tip = CardTooltip::new(dark, session_tab_tooltip(UiLang::En, &session));
+
+        for (status, title) in [
+            (Status::NeedsYou, "Fix auth retry loop"),
+            (Status::Done, "Fix auth retry loop"),
+            (Status::Failed, "Fix auth retry loop"),
+            (Status::Working, "Updated prompt"),
+        ] {
+            session.status = status;
+            session.title = title.into();
+            assert_eq!(session_tab_button_id(&session.id), button_id);
+            assert_eq!(session_tab_tooltip_key(&session.id), tooltip_key);
+            let lines = session_tab_tooltip(UiLang::En, &session);
+            assert!(tip.sync(dark, &lines));
+            assert!(!tip.sync(dark, &lines));
+        }
+    }
 }

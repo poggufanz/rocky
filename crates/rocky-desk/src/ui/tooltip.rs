@@ -32,6 +32,27 @@ pub struct CardTooltip {
     lines: Vec<TooltipLine>,
 }
 
+impl CardTooltip {
+    pub(crate) fn new(theme: &'static ThemePalette, lines: Vec<TooltipLine>) -> Self {
+        Self {
+            theme: theme.inverse(),
+            lines,
+        }
+    }
+
+    /// Updates the inverted theme and lines in place only when either changed.
+    pub(crate) fn sync(&mut self, theme: &'static ThemePalette, lines: &[TooltipLine]) -> bool {
+        let inverted = theme.inverse();
+        if std::ptr::eq(self.theme, inverted) && self.lines == lines {
+            return false;
+        }
+        self.theme = inverted;
+        self.lines.clear();
+        self.lines.extend_from_slice(lines);
+        true
+    }
+}
+
 impl Render for CardTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
@@ -74,7 +95,47 @@ pub fn tooltip_view(
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
-    cx.new(|_| CardTooltip { theme, lines }).into()
+    cx.new(|_| CardTooltip::new(theme, lines)).into()
+}
+
+/// Attaches a live-updating, theme-aware [`CardTooltip`] to `target` without
+/// changing `target`'s element ID. Keeping the owner stable preserves focus
+/// and avoids GPUI's stale/leaked `ActiveTooltip` cycle across status updates.
+pub(crate) fn live_tooltip(
+    key: impl Into<SharedString>,
+    theme: &'static ThemePalette,
+    lines: Vec<TooltipLine>,
+    target: Stateful<Div>,
+) -> impl IntoElement {
+    LiveTooltip {
+        key: key.into(),
+        theme,
+        lines,
+        target,
+    }
+}
+
+#[derive(gpui::IntoElement)]
+struct LiveTooltip {
+    key: SharedString,
+    theme: &'static ThemePalette,
+    lines: Vec<TooltipLine>,
+    target: Stateful<Div>,
+}
+
+impl RenderOnce for LiveTooltip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = self.theme;
+        let lines = self.lines;
+        let tooltip =
+            window.use_keyed_state(self.key, cx, |_, _| CardTooltip::new(theme, lines.clone()));
+        // Update in place during layout before `Window::prepaint_tooltip` renders
+        // `CardTooltip`; avoiding `cx.notify()` prevents redundant view re-renders.
+        tooltip.update(cx, |tip, _| {
+            tip.sync(theme, &lines);
+        });
+        self.target.tooltip(move |_, _| tooltip.clone().into())
+    }
 }
 
 pub(crate) fn command_edit_tooltip(
@@ -259,5 +320,53 @@ pub(crate) fn diff_code_line(theme: &ThemePalette, tone: DiffLineTone, text: Str
             .text_size(px(11.0))
             .text_color(rgb(theme.text_secondary))
             .child(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemeMode;
+
+    #[test]
+    fn card_tooltip_sync_updates_in_place_only_when_theme_or_lines_change() {
+        let dark = ThemeMode::Dark.palette();
+        let light = ThemeMode::Light.palette();
+        let working = vec![
+            TooltipLine::text("Fix auth"),
+            TooltipLine::text("Claude Code \u{00b7} working"),
+        ];
+        let needs_you = vec![
+            TooltipLine::text("Fix auth"),
+            TooltipLine::text("Claude Code \u{00b7} needs you"),
+        ];
+        let done = vec![
+            TooltipLine::text("Fix auth"),
+            TooltipLine::text("Claude Code \u{00b7} done"),
+        ];
+
+        let mut tip = CardTooltip::new(dark, working.clone());
+        assert!(std::ptr::eq(tip.theme, light));
+        assert_eq!(tip.lines, working);
+
+        // Identical input is a no-op.
+        assert!(!tip.sync(dark, &working));
+
+        // Repeated status transitions reuse and update the same tooltip in place.
+        assert!(tip.sync(dark, &needs_you));
+        assert_eq!(tip.lines, needs_you);
+        assert!(!tip.sync(dark, &needs_you));
+
+        assert!(tip.sync(dark, &done));
+        assert_eq!(tip.lines, done);
+        assert!(!tip.sync(dark, &done));
+
+        assert!(tip.sync(dark, &working));
+        assert_eq!(tip.lines, working);
+
+        // Theme switch updates the inverted palette in place.
+        assert!(tip.sync(light, &working));
+        assert!(std::ptr::eq(tip.theme, dark));
+        assert!(!tip.sync(light, &working));
     }
 }

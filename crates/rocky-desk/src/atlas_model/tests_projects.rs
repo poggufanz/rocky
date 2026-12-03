@@ -1,6 +1,6 @@
 use super::projects::*;
 use super::{ProjectId, SkyWindow, wanted_keys};
-use rocky_proto::pipe::{Action, AgentKey, AgentStatus, RepoInfo, Status};
+use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo, Status};
 use std::collections::BTreeMap;
 
 fn agent(
@@ -138,37 +138,6 @@ fn default_project_is_the_working_one_with_the_newest_event() {
     ]);
     let rows = projects(&a, 10);
     assert_eq!(default_project(&rows), Some(ProjectId("C:/p/b".into())));
-}
-
-#[test]
-fn needs_you_bars_skip_the_selected_project_and_cap_at_three() {
-    let list: Vec<_> = ["a", "b", "c", "d", "e"]
-        .iter()
-        .map(|n| agent(n, "", Status::NeedsYou, Some(&format!("C:/p/{n}")), 1_000))
-        .collect();
-    let agents: BTreeMap<_, _> = list.into_iter().map(|a| (a.key.clone(), a)).collect();
-    let sel = ProjectId("C:/p/a".into());
-    let (bars, rest) = needs_you_bars(&agents, Some(&sel), 6_000);
-    assert_eq!(bars.len(), 3);
-    assert_eq!(rest, 1);
-    assert!(bars.iter().all(|b| b.project != sel));
-    assert_eq!(bars[0].waiting_secs, 5);
-}
-
-#[test]
-fn needs_you_bar_action_falls_back_to_summary() {
-    let mut with_cmd = agent("a", "", Status::NeedsYou, Some("C:/p/a"), 0);
-    with_cmd.action = Some(Action {
-        tool_name: "Bash".into(),
-        target_path: None,
-        tool_use_id: None,
-        command: Some("cargo test".into()),
-    });
-    let mut with_sum = agent("b", "", Status::NeedsYou, Some("C:/p/b"), 0);
-    with_sum.summary = Some("asks a question".into());
-    let (bars, _) = needs_you_bars(&map([with_cmd, with_sum]), None, 0);
-    assert_eq!(bars[0].action.as_deref(), Some("cargo test"));
-    assert_eq!(bars[1].action.as_deref(), Some("asks a question"));
 }
 
 #[test]

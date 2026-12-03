@@ -196,6 +196,15 @@ pub enum CardMsg {
     ShowOriginal,
     ShowTranslation,
     Translating,
+    EvidenceFooter {
+        files: usize,
+        events: usize,
+        partial_files: bool,
+    },
+    /// Numbered diff button label when one file row has multiple diffable edits.
+    DiffNumbered {
+        n: usize,
+    },
 }
 
 /// One definition a sample relation points at.
@@ -372,6 +381,27 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::ShowOriginal,
         CardMsg::ShowTranslation,
         CardMsg::Translating,
+        CardMsg::EvidenceFooter {
+            files: 1,
+            events: 1,
+            partial_files: false,
+        },
+        CardMsg::EvidenceFooter {
+            files: 2,
+            events: 5,
+            partial_files: false,
+        },
+        CardMsg::EvidenceFooter {
+            files: 1,
+            events: 1,
+            partial_files: true,
+        },
+        CardMsg::EvidenceFooter {
+            files: 2,
+            events: 5,
+            partial_files: true,
+        },
+        CardMsg::DiffNumbered { n: 2 },
     ]
 }
 
@@ -572,6 +602,23 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::ShowOriginal => "Show original".to_string(),
         CardMsg::ShowTranslation => "Show translation".to_string(),
         CardMsg::Translating => "Translating\u{2026}".to_string(),
+        CardMsg::EvidenceFooter {
+            files,
+            events,
+            partial_files,
+        } => {
+            let file_word = plural(*files as u64, "file", "files");
+            let file_part = if *partial_files {
+                format!("{files} {file_word} shown")
+            } else {
+                format!("{files} {file_word}")
+            };
+            format!(
+                "{file_part} \u{00b7} {events} recorded {}",
+                plural(*events as u64, "event", "events"),
+            )
+        }
+        CardMsg::DiffNumbered { n } => format!("Diff {n}"),
     }
 }
 
@@ -727,6 +774,19 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::ShowOriginal => "Lihat asli".to_string(),
         CardMsg::ShowTranslation => "Lihat terjemahan".to_string(),
         CardMsg::Translating => "Menerjemahkan\u{2026}".to_string(),
+        CardMsg::EvidenceFooter {
+            files,
+            events,
+            partial_files,
+        } => {
+            let file_part = if *partial_files {
+                format!("{files} file ditampilkan")
+            } else {
+                format!("{files} file")
+            };
+            format!("{file_part} \u{00b7} {events} kejadian terekam")
+        }
+        CardMsg::DiffNumbered { n } => format!("Diff {n}"),
     }
 }
 

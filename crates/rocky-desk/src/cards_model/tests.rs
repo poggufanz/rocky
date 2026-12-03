@@ -199,9 +199,9 @@ fn workspace_review_activity_groups_share_counts_with_every_filter() {
         counts,
         [
             (StatusFilter::All, 4),
-            (StatusFilter::Running, 1),
-            (StatusFilter::NeedsYou, 1),
-            (StatusFilter::Done, 2)
+            (StatusFilter::Live, 2),
+            (StatusFilter::Failed, 1),
+            (StatusFilter::Done, 1)
         ]
     );
     for (filter, count) in counts {
@@ -209,18 +209,18 @@ fn workspace_review_activity_groups_share_counts_with_every_filter() {
         assert_eq!(visible.len(), count);
         assert!(visible.iter().all(|row| filter.matches(row.summary.status)));
     }
+    let failed: Vec<_> = groups
+        .visible(StatusFilter::Failed)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| &row.id)
+        .collect();
+    assert_eq!(failed, [&ActivityId::Card("failed".into())]);
     let done: Vec<_> = groups
         .visible(StatusFilter::Done)
         .flat_map(|(_, rows)| rows)
         .map(|row| &row.id)
         .collect();
-    assert_eq!(
-        done,
-        [
-            &ActivityId::Card("failed".into()),
-            &ActivityId::Card("completed".into())
-        ]
-    );
+    assert_eq!(done, [&ActivityId::Card("completed".into())]);
 }
 
 #[test]
@@ -271,6 +271,8 @@ fn workspace_filters_running_waiting_and_closed_cards() {
         Status::NeedsYou,
         Status::Failed,
         Status::Done,
+        Status::Idle,
+        Status::Ended,
     ];
     let matching = |filter: StatusFilter| {
         statuses
@@ -279,9 +281,15 @@ fn workspace_filters_running_waiting_and_closed_cards() {
             .collect::<Vec<_>>()
     };
     assert_eq!(matching(StatusFilter::All), statuses);
-    assert_eq!(matching(StatusFilter::Running), [Status::Working]);
-    assert_eq!(matching(StatusFilter::NeedsYou), [Status::NeedsYou]);
-    assert_eq!(matching(StatusFilter::Done), [Status::Failed, Status::Done]);
+    assert_eq!(
+        matching(StatusFilter::Live),
+        [Status::Working, Status::NeedsYou]
+    );
+    assert_eq!(matching(StatusFilter::Failed), [Status::Failed]);
+    assert_eq!(
+        matching(StatusFilter::Done),
+        [Status::Done, Status::Idle, Status::Ended]
+    );
 }
 
 #[test]
@@ -298,6 +306,137 @@ fn workspace_inspector_splits_at_1020_and_keeps_full_diff_in_overlay() {
         InspectorPlacement::for_window(1500.0, true),
         InspectorPlacement::Overlay
     );
+}
+
+fn sample_activity_row(id: &str, status: Status, updated_ms: u64) -> ActivityRow {
+    ActivityRow {
+        id: ActivityId::Card(id.into()),
+        summary: ActivitySummary {
+            key: rocky_proto::pipe::AgentKey {
+                session_id: format!("sess-{id}"),
+                agent_id: String::new(),
+            },
+            project_id: ProjectId("/work/rocky".into()),
+            title: format!("Task {id}"),
+            project: Some("rocky".into()),
+            status,
+            updated_ms,
+        },
+        harness: Some("codex".into()),
+        grace: None,
+        files: Vec::new(),
+        files_more: 0,
+    }
+}
+
+#[test]
+fn needs_you_rows_lead_the_live_group() {
+    let groups = ActivityGroups::new(vec![
+        sample_activity_row("working-new", Status::Working, 4_000),
+        sample_activity_row("needs-old", Status::NeedsYou, 3_000),
+        sample_activity_row("failed", Status::Failed, 2_000),
+        sample_activity_row("done", Status::Done, 1_000),
+    ]);
+    let live: Vec<_> = groups
+        .visible(StatusFilter::Live)
+        .flat_map(|(_, rows)| rows)
+        .map(|r| r.summary.status)
+        .collect();
+    assert_eq!(live, [Status::NeedsYou, Status::Working]);
+    assert_eq!(
+        groups
+            .visible(StatusFilter::Failed)
+            .flat_map(|(_, rows)| rows)
+            .count(),
+        1
+    );
+    let counts: Vec<_> = groups.counts().collect();
+    assert_eq!(
+        counts,
+        [
+            (StatusFilter::All, 4),
+            (StatusFilter::Live, 2),
+            (StatusFilter::Failed, 1),
+            (StatusFilter::Done, 1),
+        ]
+    );
+    assert_eq!(groups.rows().count(), 4);
+}
+
+#[test]
+fn pulse_ignores_old_rows_and_clamps_future_rows() {
+    let now = 10_000_000;
+    let rows = [
+        sample_activity_row("now", Status::Done, now),
+        sample_activity_row("bucket23-edge", Status::Done, now - 299_999),
+        sample_activity_row("bucket22", Status::Working, now - 300_000),
+        sample_activity_row("dropped", Status::Done, now - 7_200_000),
+        sample_activity_row("future", Status::NeedsYou, now + 60_000),
+        sample_activity_row("failed21", Status::Failed, now - 600_000),
+    ];
+    let p = pulse(rows.iter(), now);
+    assert_eq!(p.counts[23], 3);
+    assert_eq!(p.counts[22], 1);
+    assert_eq!(p.counts[21], 1);
+    assert_eq!(p.failed[21], 1);
+    assert_eq!((p.total, p.failed_total), (5, 1));
+    assert_eq!(PULSE_BUCKET_MS, 300_000);
+    assert_eq!(PULSE_BUCKETS, 24);
+}
+
+#[test]
+fn pulse_of_no_rows_is_flat() {
+    let p = pulse(std::iter::empty(), 1_000);
+    assert_eq!((p.total, p.counts), (0, [0; 24]));
+    assert_eq!((p.failed_total, p.failed), (0, [0; 24]));
+}
+
+#[test]
+fn live_group_preserves_recency_within_needs_you_and_working() {
+    let groups = ActivityGroups::new(vec![
+        sample_activity_row("work-new", Status::Working, 5_000),
+        sample_activity_row("needs-new", Status::NeedsYou, 4_000),
+        sample_activity_row("work-old", Status::Working, 3_000),
+        sample_activity_row("needs-old", Status::NeedsYou, 2_000),
+    ]);
+    let ids: Vec<_> = groups
+        .visible(StatusFilter::Live)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| &row.id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            &ActivityId::Card("needs-new".into()),
+            &ActivityId::Card("needs-old".into()),
+            &ActivityId::Card("work-new".into()),
+            &ActivityId::Card("work-old".into()),
+        ]
+    );
+}
+
+#[test]
+fn pulse_oldest_boundary_and_single_bucket_do_not_panic() {
+    let now = 10_000_000;
+    let rows = [
+        sample_activity_row("oldest-kept", Status::Failed, now - 7_199_999),
+        sample_activity_row("oldest-drop", Status::Failed, now - 7_200_000),
+        sample_activity_row("ancient", Status::Done, 0),
+    ];
+    let p = pulse(rows.iter(), now);
+    assert_eq!(p.counts[0], 1);
+    assert_eq!(p.failed[0], 1);
+    assert_eq!((p.total, p.failed_total), (1, 1));
+
+    let same_bucket = [
+        sample_activity_row("a", Status::Done, 500),
+        sample_activity_row("b", Status::Failed, 500),
+        sample_activity_row("c", Status::Working, u64::MAX),
+    ];
+    let p2 = pulse(same_bucket.iter(), 0);
+    assert_eq!(p2.counts[23], 3);
+    assert_eq!(p2.failed[23], 1);
+    assert_eq!((p2.total, p2.failed_total), (3, 1));
 }
 use crate::i18n::UiLang;
 
@@ -1956,4 +2095,285 @@ fn page_reply_skips_translations_for_pushed_card_with_trimmed_blocks() {
             .chain(row_b.files.iter().flat_map(|f| f.tooltip.iter()))
             .any(|l| l.text.starts_with("translated from"))
     );
+}
+
+#[test]
+fn pulse_cache_ignores_search_and_status_filter_changes() {
+    use std::collections::BTreeMap;
+
+    let mut cards = WorkspaceCards::default();
+    let now = 10_000_000;
+    let done = sample_card("done-1", now - 60_000, Some(now - 30_000));
+    let mut failed = sample_card("fail-1", now - 400_000, Some(now - 360_000));
+    failed.status = CardStatus::Failed;
+    cards.history.on_push(done);
+    cards.history.on_push(failed);
+
+    let agents = BTreeMap::new();
+    let linger = crate::now_model::SessionLinger::default();
+    let mut cache = PulseCache::default();
+
+    let baseline = cache.pulse(&cards.history, (None, None), &agents, 0, &linger, now);
+    assert_eq!(baseline.total, 2);
+    assert_eq!(baseline.failed_total, 1);
+    assert_eq!(cache.rebuilds(), 1);
+
+    // Changing status filter does not change Pulse or invalidate the cache.
+    for filter in StatusFilter::ALL {
+        let groups =
+            ActivityGroups::new(cards.activity(UiLang::En, (None, None), &agents, &linger, now));
+        let _visible: Vec<_> = groups.visible(filter).collect();
+        let after_filter = cache.pulse(&cards.history, (None, None), &agents, 0, &linger, now);
+        assert_eq!(after_filter, baseline);
+    }
+    assert_eq!(cache.rebuilds(), 1);
+
+    // Starting a search and populating search results leaves Pulse and cache untouched.
+    assert!(cards.search("only-missing".into(), None, 1).is_some());
+    cards
+        .search
+        .as_mut()
+        .unwrap()
+        .on_cards(1, Vec::new(), None, Vec::new());
+    let during_search = cache.pulse(&cards.history, (None, None), &agents, 0, &linger, now);
+    assert_eq!(during_search, baseline);
+    assert_eq!(cache.rebuilds(), 1);
+
+    // Clearing search also hits the cache.
+    assert!(cards.search(String::new(), None, 2).is_none());
+    let after_clear = cache.pulse(&cards.history, (None, None), &agents, 0, &linger, now);
+    assert_eq!(after_clear, baseline);
+    assert_eq!(cache.rebuilds(), 1);
+}
+
+#[test]
+fn pulse_cache_ages_rows_across_bucket_boundaries_without_rebuilding() {
+    use std::collections::BTreeMap;
+
+    let mut history = CardsModel::new();
+    let t0 = 20_000_000;
+    let mut card = sample_card("aging", t0 - 1_000, Some(t0));
+    card.status = CardStatus::Failed;
+    history.on_push(card);
+
+    let agents = BTreeMap::new();
+    let linger = crate::now_model::SessionLinger::default();
+    let mut cache = PulseCache::default();
+
+    let p0 = cache.pulse(&history, (None, None), &agents, 0, &linger, t0);
+    assert_eq!(p0.counts[23], 1);
+    assert_eq!(p0.failed[23], 1);
+    assert_eq!(p0.total, 1);
+    assert_eq!(cache.rebuilds(), 1);
+
+    // Advance by one 5-minute bucket: row moves from bucket 23 to 22 without rebuilding.
+    let p1 = cache.pulse(
+        &history,
+        (None, None),
+        &agents,
+        0,
+        &linger,
+        t0 + PULSE_BUCKET_MS,
+    );
+    assert_eq!(p1.counts[23], 0);
+    assert_eq!(p1.counts[22], 1);
+    assert_eq!(p1.failed[22], 1);
+    assert_eq!(p1.total, 1);
+    assert_eq!(cache.rebuilds(), 1);
+
+    // Advance past the full 2-hour window: row ages out completely without rebuilding.
+    let p2 = cache.pulse(
+        &history,
+        (None, None),
+        &agents,
+        0,
+        &linger,
+        t0 + PULSE_BUCKET_MS * (PULSE_BUCKETS as u64),
+    );
+    assert_eq!(p2, Pulse::default());
+    assert_eq!(cache.rebuilds(), 1);
+}
+
+#[test]
+fn pulse_cache_invalidates_on_history_live_linger_and_scope_changes() {
+    use rocky_proto::pipe::{ServerMsg, StatusOp};
+
+    let now = 30_000_000;
+    let mut history = CardsModel::new();
+    history.on_push(sample_card("c1", now - 2_000, Some(now - 1_000)));
+    let mut model = crate::view::Model::new();
+    let mut linger = crate::now_model::SessionLinger::default();
+    let mut cache = PulseCache::default();
+
+    let p1 = cache.pulse(
+        &history,
+        (None, None),
+        model.agents(),
+        model.agents_revision(),
+        &linger,
+        now,
+    );
+    assert_eq!(p1.total, 1);
+    assert_eq!(cache.rebuilds(), 1);
+
+    // History push invalidates cache.
+    let mut c2 = sample_card("c2", now - 5_000, Some(now - 4_000));
+    c2.root = "/work/other".into();
+    c2.main_root = None;
+    c2.status = CardStatus::Failed;
+    history.on_push(c2);
+    let p2 = cache.pulse(
+        &history,
+        (None, None),
+        model.agents(),
+        model.agents_revision(),
+        &linger,
+        now,
+    );
+    assert_eq!(p2.total, 2);
+    assert_eq!(p2.failed_total, 1);
+    assert_eq!(cache.rebuilds(), 2);
+
+    // Live-state change invalidates cache.
+    let mut live = workspace_agent("/work/rocky");
+    live.key.session_id = "live-sess".into();
+    live.last_event_ms = now - 500;
+    model.apply(ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: live.clone(),
+    });
+    let p3 = cache.pulse(
+        &history,
+        (None, None),
+        model.agents(),
+        model.agents_revision(),
+        &linger,
+        now,
+    );
+    assert_eq!(p3.total, 3);
+    assert_eq!(cache.rebuilds(), 3);
+
+    // Linger transition invalidates cache; expiry at `now + DEAD_HARNESS_LINGER_MS` also invalidates.
+    let mut ended = live.clone();
+    ended.status = Status::Done;
+    ended.last_event_ms = now;
+    let finish_msg = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: ended,
+    };
+    linger.observe(&finish_msg, model.agents(), now);
+    model.apply(finish_msg);
+    let p4 = cache.pulse(
+        &history,
+        (None, None),
+        model.agents(),
+        model.agents_revision(),
+        &linger,
+        now + 100,
+    );
+    assert_eq!(p4.total, 3);
+    assert_eq!(cache.rebuilds(), 4);
+
+    // Once linger expires, the cache invalidates even before `linger.expire()` runs.
+    let p5 = cache.pulse(
+        &history,
+        (None, None),
+        model.agents(),
+        model.agents_revision(),
+        &linger,
+        now + crate::now_model::DEAD_HARNESS_LINGER_MS,
+    );
+    assert_eq!(p5.total, 2);
+    assert_eq!(cache.rebuilds(), 5);
+
+    // Scope change invalidates cache.
+    let other_project = card_project(&history.items()[1]);
+    let p6 = cache.pulse(
+        &history,
+        (Some(&other_project), None),
+        model.agents(),
+        model.agents_revision(),
+        &linger,
+        now + crate::now_model::DEAD_HARNESS_LINGER_MS,
+    );
+    assert_eq!(p6.total, 1);
+    assert_eq!(p6.failed_total, 1);
+    assert_eq!(cache.rebuilds(), 6);
+}
+
+#[test]
+fn pulse_cache_matches_unfiltered_history_activity_across_scopes() {
+    use rocky_proto::pipe::{ServerMsg, StatusOp};
+
+    let now = 40_000_000;
+    let mut history = CardsModel::new();
+    let mut open = sample_card("open-1", now - 60_000, None);
+    open.status = CardStatus::Open;
+    open.session_id = "s-open".into();
+    let mut failed = sample_card("fail-1", now - 350_000, Some(now - 310_000));
+    failed.status = CardStatus::Failed;
+    failed.session_id = "s-fail".into();
+    let mut other = sample_card("other-1", now - 20_000, Some(now - 10_000));
+    other.root = "/work/other".into();
+    other.main_root = None;
+    other.session_id = "s-other".into();
+    let other_project = card_project(&other);
+    let rocky_project = card_project(&open);
+    history.on_push(open);
+    history.on_push(failed);
+    history.on_push(other);
+
+    let mut model = crate::view::Model::new();
+    let mut open_agent = workspace_agent("/work/rocky");
+    open_agent.key.session_id = "s-open".into();
+    open_agent.status = Status::Failed;
+    open_agent.last_event_ms = now - 5_000;
+    let mut live_only = workspace_agent("/work/rocky");
+    live_only.key.session_id = "s-live".into();
+    live_only.last_event_ms = now - 2_000;
+    let mut linger_agent = workspace_agent("/work/other");
+    linger_agent.key.session_id = "s-linger".into();
+    linger_agent.last_event_ms = now - 3_000;
+    for agent in [&open_agent, &live_only, &linger_agent] {
+        model.apply(ServerMsg::Status {
+            op: StatusOp::Upsert,
+            agent: agent.clone(),
+        });
+    }
+
+    let mut linger = crate::now_model::SessionLinger::default();
+    let mut finished = linger_agent.clone();
+    finished.status = Status::Done;
+    finished.last_event_ms = now - 1_000;
+    let finish_msg = ServerMsg::Status {
+        op: StatusOp::Upsert,
+        agent: finished,
+    };
+    linger.observe(&finish_msg, model.agents(), now - 1_000);
+    model.apply(finish_msg);
+
+    let mut cache = PulseCache::default();
+    let scopes: [(Option<&ProjectId>, Option<&str>); 4] = [
+        (None, None),
+        (Some(&rocky_project), None),
+        (Some(&other_project), None),
+        (Some(&rocky_project), Some("s-open")),
+    ];
+    for scope in scopes {
+        let expected = pulse(
+            history
+                .activity(UiLang::En, scope, model.agents(), &linger, now)
+                .iter(),
+            now,
+        );
+        let actual = cache.pulse(
+            &history,
+            scope,
+            model.agents(),
+            model.agents_revision(),
+            &linger,
+            now,
+        );
+        assert_eq!(actual, expected, "scope={scope:?}");
+    }
 }

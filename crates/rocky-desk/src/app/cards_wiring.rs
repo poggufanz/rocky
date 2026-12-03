@@ -12,7 +12,31 @@ use crate::settings_view::View;
 use crate::ui::cards_view::CardAction;
 use crate::ui::title_bar::Tab;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FocusSearchEffect {
+    CloseOverlay,
+    FocusInput,
+}
+
 impl DeskView {
+    pub(super) fn handle_focus_search(
+        &mut self,
+        width: f32,
+        mut effect: impl FnMut(&mut Self, FocusSearchEffect),
+    ) {
+        if self
+            .workspace_state
+            .inspector_placement(width, self.ctl.view)
+            == Some(InspectorPlacement::Overlay)
+        {
+            effect(self, FocusSearchEffect::CloseOverlay);
+        }
+        if self.activity_controls_in_feed(width) {
+            self.activity_scroll.set_offset(Default::default());
+        }
+        effect(self, FocusSearchEffect::FocusInput);
+    }
+
     pub(super) fn send_card_msg(&self, msg: ClientMsg) {
         if let Some(outbox) = self.ctl.outbox.as_ref() {
             let _ = outbox.send(msg);
@@ -54,15 +78,10 @@ impl DeskView {
         match action {
             CardAction::FocusSearch => {
                 let width = f32::from(window.viewport_size().width);
-                if self
-                    .workspace_state
-                    .inspector_placement(width, self.ctl.view)
-                    == Some(InspectorPlacement::Overlay)
-                {
-                    self.close_modal(window, cx);
-                }
-                self.activity_scroll.set_offset(Default::default());
-                self.search_focus.focus(window);
+                self.handle_focus_search(width, |this, effect| match effect {
+                    FocusSearchEffect::CloseOverlay => this.close_modal(window, cx),
+                    FocusSearchEffect::FocusInput => this.search_focus.focus(window),
+                });
                 cx.notify();
             }
             CardAction::OpenDetail(card_id) => {

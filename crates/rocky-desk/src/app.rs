@@ -7,11 +7,14 @@
 //! connect/spawn/retry work runs on a background worker thread so the UI never
 //! blocks, and its result comes back through a second channel the pump drains.
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
-use gpui::{Context, FocusHandle, ScrollHandle, Window, WindowHandle};
+use gpui::{
+    Bounds, Context, FocusHandle, Pixels, ScrollHandle, Window, WindowAppearance, WindowHandle,
+};
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
 use rocky_proto::settings::Lang;
@@ -19,7 +22,7 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::{StatusFilter, WorkspaceCards};
+use crate::cards_model::{PulseCache, StatusFilter, WorkspaceCards};
 use crate::cards_nav;
 use crate::client::Outbox;
 use crate::conn::{Action, ConnState, ConnectOutcome};
@@ -38,8 +41,10 @@ use crate::setup_settings::SetupSettings;
 use crate::spawn::daemon_exe_name;
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::SyntaxNoteModel;
+use crate::theme_pref::{self, ThemePreference};
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
+use crate::ui::dither_bg::DitherClock;
 use crate::ui::flow_view::FlowHover;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::sidebar::WorkspaceAction;
@@ -251,6 +256,8 @@ struct DeskView {
     last_target: Option<QuoteLang>,
     /// Paginated, searchable change cards list state.
     cards: WorkspaceCards,
+    /// Cached scoped timestamps/statuses driving the two-hour Pulse bar.
+    pulse_cache: PulseCache,
     linger: SessionLinger,
     /// The one live syntax note shown in Activity, and its frame acks.
     syntax_notes: SyntaxNoteModel,
@@ -268,6 +275,15 @@ struct DeskView {
     /// Keyboard focus handle for the cards search input.
     search_focus: FocusHandle,
     activity_scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
+    timeline_scroll: ScrollHandle,
+    consent_scroll: ScrollHandle,
+    #[cfg(test)]
+    last_consent_nav: Option<crate::ui::consent::ConsentNavigation>,
+    #[cfg(test)]
+    last_timeline_nav: Option<crate::ui::atlas::TimelineNavigation>,
+    #[cfg(test)]
+    last_legend_hooks: Option<crate::ui::atlas::LegendTestHooks>,
     /// When the final screen gives up waiting for the daemon's quit broadcast.
     removed_quit_at: Option<u64>,
     /// User home directory resolved once at startup for atlas step paths.
@@ -282,16 +298,27 @@ struct DeskView {
     workspace_state: WorkspaceState,
     flow_project: Option<ProjectId>,
     activity_filter: StatusFilter,
-    expanded_projects: BTreeSet<ProjectId>,
+    sidebar_open: bool,
     compact_projects_open: bool,
     earlier_open: bool,
     harness_modal: HarnessModal,
     last_clock_minute: u64,
+    theme_pref: ThemePreference,
+    os_theme: ThemeMode,
     theme_mode: ThemeMode,
+    theme_path: PathBuf,
     /// Flow row under the pointer, whose strands are drawn forward.
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
     atlas: AtlasState,
+    /// Last rendered window viewport size; a resize closes the legend and clears its anchor.
+    last_viewport_size: Option<(f32, f32)>,
+    #[cfg(test)]
+    viewport_override: Option<(f32, f32)>,
+    /// Measured window bounds of the `?` legend button for popover placement.
+    legend_anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// True when the current left mouse-down on `?` started while the legend was open.
+    legend_closing_click: bool,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on atlas step copy.
     atlas_copied_until: Option<u64>,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on removed screen uninstall copy.
@@ -301,6 +328,8 @@ struct DeskView {
     /// Focus on the window root, so Tab and Escape reach the desk's key
     /// handler while no control has focus yet.
     root_focus: FocusHandle,
+    /// Stepped phase clock driving the ordered-dither backdrop.
+    dither: DitherClock,
 }
 
 impl DeskView {
@@ -365,6 +394,8 @@ impl DeskView {
         };
         self.workspace_state.set_inspector_open(false);
         self.harness_modal = HarnessModal::Closed;
+        self.atlas.legend_open = false;
+        self.legend_closing_click = false;
         if self.ctl.view == View::Settings {
             self.read_autostart();
             self.refresh_setup();
@@ -397,6 +428,8 @@ impl DeskView {
         }
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
+        self.atlas.legend_open = false;
+        self.legend_closing_click = false;
         self.flow_hover = None;
         if tab == Tab::Settings {
             self.read_autostart();
@@ -420,20 +453,18 @@ impl DeskView {
             }
             WorkspaceAction::Project(project) => self.select_scope(project, None, window),
             WorkspaceAction::Session(project, session) => {
-                self.expanded_projects.insert(project.clone());
                 self.select_scope(Some(project), Some(session), window);
             }
-            WorkspaceAction::ToggleProject(project) => {
-                if !self.expanded_projects.remove(&project) {
-                    self.expanded_projects.insert(project);
-                }
-            }
+            WorkspaceAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             WorkspaceAction::ToggleProjects => {
                 self.compact_projects_open = !self.compact_projects_open
             }
             WorkspaceAction::ToggleEarlier => self.earlier_open = !self.earlier_open,
             WorkspaceAction::ToggleInspector => self.workspace_state.toggle_inspector(),
-            WorkspaceAction::ToggleTheme => self.theme_mode = self.theme_mode.toggle(),
+            WorkspaceAction::ToggleTheme => {
+                self.set_theme_pref(theme_pref::explicit(self.theme_mode.toggle()));
+            }
+            WorkspaceAction::SetTheme(pref) => self.set_theme_pref(pref),
             WorkspaceAction::Connections => {
                 self.show_harness_modal(HarnessModal::Picker, window, cx)
             }
@@ -466,12 +497,7 @@ impl DeskView {
 
     /// The diff steps back to its card. Closing the inspector keeps selection.
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let action = if self.ctl.view == View::BlockDiff {
-            CardAction::BackFromDiff
-        } else {
-            CardAction::BackFromDetail
-        };
-        self.on_card_action(action, window, cx);
+        self.on_card_action(overlay_close_action(self.ctl.view), window, cx);
     }
 
     fn on_flow_hover(&mut self, row: FlowHover, entered: bool, cx: &mut Context<Self>) {
@@ -519,6 +545,26 @@ impl DeskView {
         self.ctl.translate_target()
     }
 
+    fn set_theme_pref(&mut self, pref: ThemePreference) {
+        apply_theme_pref(
+            &mut self.theme_pref,
+            self.os_theme,
+            &mut self.theme_mode,
+            pref,
+            &self.theme_path,
+            &mut self.log,
+        );
+    }
+
+    pub(super) fn sync_os_theme(&mut self, appearance: WindowAppearance) {
+        apply_os_appearance(
+            self.theme_pref,
+            &mut self.os_theme,
+            &mut self.theme_mode,
+            appearance,
+        );
+    }
+
     /// Re-requests open views if the active translation target language changed.
     fn sync_translate_target(&mut self) -> bool {
         let changed = self.ctl.sync_translate_target(
@@ -536,5 +582,39 @@ impl DeskView {
     }
 }
 
+fn apply_theme_pref(
+    theme_pref: &mut ThemePreference,
+    os_theme: ThemeMode,
+    theme_mode: &mut ThemeMode,
+    pref: ThemePreference,
+    path: &Path,
+    log: &mut LogOnce,
+) {
+    *theme_pref = pref;
+    *theme_mode = theme_pref::resolve(*theme_pref, os_theme);
+    if let Err(e) = theme_pref::save(path, *theme_pref) {
+        log.once("theme_save", &e);
+    }
+}
+
+fn apply_os_appearance(
+    theme_pref: ThemePreference,
+    os_theme: &mut ThemeMode,
+    theme_mode: &mut ThemeMode,
+    appearance: WindowAppearance,
+) {
+    *os_theme = theme_pref::os_mode(appearance);
+    *theme_mode = theme_pref::resolve(theme_pref, *os_theme);
+}
+
 #[cfg(test)]
 mod tests;
+
+/// Overlay close/backdrop action: block diff steps back to the card, while card detail closes.
+fn overlay_close_action(view: View) -> CardAction {
+    if view == View::BlockDiff {
+        CardAction::BackFromDiff
+    } else {
+        CardAction::BackFromDetail
+    }
+}

@@ -18,7 +18,8 @@ use crate::atlas_model::time_scale::{BREAK_W, hidden_text};
 use crate::atlas_model::{SkyWindow, StepRef};
 use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
-use crate::ui::harness::{HarnessKind, session_badge_with_theme};
+use crate::ui::harness::{HarnessKind, session_badge_with_tooltip};
+use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 
@@ -39,11 +40,6 @@ const TICK_STRIP_H: f32 = 20.0;
 const LIVE_GUTTER: f32 = LIVE_RADIUS * 2.0 + 4.0;
 const BADGE_ICON: f32 = 18.0;
 const BRANCH_MAX_W: f32 = 38.0;
-const WINDOWS: [(SkyWindow, &str); 3] = [
-    (SkyWindow::Min10, "10"),
-    (SkyWindow::Min30, "30"),
-    (SkyWindow::Hours2, "120"),
-];
 
 /// The Sky chart card for `chart`; `avail_w` is the card's inner width. `repo` names the project in the subtitle.
 #[allow(clippy::too_many_arguments)]
@@ -58,7 +54,7 @@ pub fn sky_card<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> Div {
     card_shell(theme)
-        .child(header(theme, lang, chart.window, repo, cx, on))
+        .child(header(theme, lang, repo))
         .child(plot_scroller().child(plot_row(
             theme,
             lang,
@@ -68,7 +64,6 @@ pub fn sky_card<T: 'static>(
             cx,
             on,
         )))
-        .child(legend(theme, lang))
 }
 
 /// The padded, bordered card both atlas views sit in.
@@ -84,94 +79,29 @@ pub(super) fn card_shell(theme: &ThemePalette) -> Div {
         .border_color(rgb(theme.border_subtle))
 }
 
-fn header<T: 'static>(
-    theme: &ThemePalette,
-    lang: UiLang,
-    window: SkyWindow,
-    repo: &str,
-    cx: &mut Context<T>,
-    on: OnAtlasAction<T>,
-) -> Div {
-    let titles = div()
-        .flex()
-        .flex_col()
-        .flex_grow()
-        .min_w(px(0.0))
-        .child(
-            div()
-                .truncate()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme.text_primary))
-                .child(atlas_text(lang, &AtlasMsg::SkyChart)),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(rgb(theme.text_secondary))
-                .child(atlas_text(
-                    lang,
-                    &AtlasMsg::SkySub {
-                        repo: repo.to_string(),
-                    },
-                )),
-        );
-    let switch = div()
-        .flex()
-        .flex_shrink_0()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(rgb(theme.bg_sidebar))
-        .children(
-            WINDOWS.map(|(target, key)| window_segment(theme, lang, window, target, key, cx, on)),
-        );
+fn header(theme: &ThemePalette, lang: UiLang, repo: &str) -> Div {
     div()
         .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(titles)
-        .child(switch)
-}
-
-fn window_segment<T: 'static>(
-    theme: &ThemePalette,
-    lang: UiLang,
-    current: SkyWindow,
-    target: SkyWindow,
-    key: &'static str,
-    cx: &mut Context<T>,
-    on: OnAtlasAction<T>,
-) -> Stateful<Div> {
-    let seg = div()
-        .id(SharedString::from(format!("atlas-window-{key}")))
-        .tab_index(0)
-        .py(px(3.0))
-        .px(px(9.0))
-        .rounded(px(6.0))
-        .border_1()
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .text_size(px(12.0))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, AtlasAction::SetWindow(target), window, cx);
-        }));
-    let seg = if current == target {
-        seg.bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_strong))
-            .text_color(rgb(theme.text_primary))
-            .font_weight(FontWeight::SEMIBOLD)
-    } else {
-        seg.border_color(gpui::transparent_black())
-            .text_color(rgb(theme.text_secondary))
-            .hover(|s| s.text_color(rgb(theme.text_primary)))
-    };
-    seg.child(atlas_text(lang, &AtlasMsg::Window(target)))
+        .flex_col()
+        .min_w_0()
+        .child(kit::one_line(
+            atlas_text(lang, &AtlasMsg::SkyChart),
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_primary)),
+        ))
+        .child(kit::one_line(
+            atlas_text(
+                lang,
+                &AtlasMsg::SkySub {
+                    repo: repo.to_string(),
+                },
+            ),
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_secondary)),
+        ))
 }
 
 /// The horizontal scroll container the plot lives in.
@@ -282,6 +212,13 @@ fn label_column(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, height: f3
     div().relative().h(px(height)).children(bands)
 }
 
+fn band_badge_id(band: &SkyBand) -> String {
+    format!(
+        "atlas-sky-session:{}:{}",
+        band.key.session_id, band.key.agent_id
+    )
+}
+
 fn row_name(lang: UiLang, band: &SkyBand, row: RowKind) -> String {
     match row {
         RowKind::Edit => atlas_text(lang, &AtlasMsg::RowEdit),
@@ -309,8 +246,10 @@ fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> D
                 .absolute()
                 .top(px(6.0))
                 .left_0()
-                .child(session_badge_with_theme(
+                .child(session_badge_with_tooltip(
                     theme,
+                    lang,
+                    band_badge_id(band),
                     &kind,
                     band.status,
                     px(BADGE_ICON),
@@ -581,7 +520,7 @@ fn star_button<T: 'static>(
     command_edit_tooltip(theme, lang, star.edited_files, button)
 }
 
-fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
+pub(crate) fn legend(theme: &ThemePalette, lang: UiLang) -> Div {
     let note = |msg: AtlasMsg| {
         div()
             .text_size(px(11.5))
@@ -604,8 +543,8 @@ mod tests {
     use rocky_proto::pipe::{AgentKey, Status};
 
     use super::{
-        PLOT_MIN_W, drawable_width, plot_gutter, plot_scroller, plot_surface, plot_width,
-        star_hit_box,
+        BAND_LABEL_W, PLOT_MIN_W, band_badge_id, band_label, drawable_width, plot_gutter,
+        plot_scroller, plot_surface, plot_width, star_hit_box,
     };
     use crate::atlas_model::SkyWindow;
     use crate::atlas_model::StepRef;
@@ -613,6 +552,7 @@ mod tests {
         LIVE_RADIUS, QuietNote, RowKind, SkyBand, SkyChart, Star, StarKind, SubLane,
     };
     use crate::atlas_model::time_scale::TimeScale;
+    use crate::i18n::UiLang;
     use crate::ui::atlas::sky_paint::{ROW_H, TITLE_H, band_height, plot_height, row_y, title_y};
     use crate::ui::theme::ThemePalette;
 
@@ -721,5 +661,39 @@ mod tests {
         assert_eq!(size.width, size.height);
         assert!(size.width.is_some());
         assert!(hit.style().corner_radii.top_left.is_some());
+    }
+
+    #[test]
+    fn band_badge_ids_are_distinct_and_band_label_keeps_compact_geometry() {
+        use crate::ui::theme::ThemeMode;
+        use std::collections::HashSet;
+
+        let mut b0 = band(false, 0);
+        b0.harness = Some("claude-code".into());
+        b0.status = Status::Working;
+        let mut b1 = band(true, 0);
+        b1.key.agent_id = "sub-1".into();
+        b1.harness = Some("codex".into());
+        b1.status = Status::NeedsYou;
+        let mut b2 = band(false, 1);
+        b2.key.session_id = "s2".into();
+        b2.status = Status::Failed;
+
+        let ids = [band_badge_id(&b0), band_badge_id(&b1), band_badge_id(&b2)];
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+
+        // Same band keeps a stable badge owner ID across status changes and reordering.
+        let mut b0_needs_you = b0.clone();
+        b0_needs_you.status = Status::NeedsYou;
+        assert_eq!(band_badge_id(&b0), band_badge_id(&b0_needs_you));
+
+        for theme in [ThemeMode::Dark.palette(), ThemeMode::Light.palette()] {
+            for lang in [UiLang::En, UiLang::Id] {
+                let mut cell = band_label(theme, lang, &b0, 12.0);
+                let style = cell.style();
+                assert_eq!(style.size.width, Some(px(BAND_LABEL_W - 2.0).into()));
+                assert_eq!(style.size.height, Some(px(band_height(&b0)).into()));
+            }
+        }
     }
 }

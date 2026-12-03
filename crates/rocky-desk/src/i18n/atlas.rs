@@ -4,7 +4,7 @@
 //! build until both English and Indonesian copy exist.
 
 use super::{UiLang, plural};
-use crate::atlas_model::SkyWindow;
+use crate::atlas_model::{AtlasLayout, SkyWindow};
 
 /// One user-visible atlas string, rendered through [`atlas_text`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,10 +12,13 @@ pub enum AtlasMsg {
     Projects,
     SkyChart,
     Constellation,
+    LayoutShortcut(AtlasLayout),
     SkySub {
         repo: String,
     },
     Window(SkyWindow),
+    WindowShort(SkyWindow),
+    Legend,
     Quiet {
         window: String,
         last: String,
@@ -90,10 +93,16 @@ fn atlas_en(msg: &AtlasMsg) -> String {
         AtlasMsg::Projects => "Projects".into(),
         AtlasMsg::SkyChart => "Timeline".into(),
         AtlasMsg::Constellation => "Turn steps".into(),
+        AtlasMsg::LayoutShortcut(AtlasLayout::Sky) => "Timeline (1)".into(),
+        AtlasMsg::LayoutShortcut(AtlasLayout::Constellation) => "Turn steps (2)".into(),
         AtlasMsg::SkySub { repo } => format!("every agent step in {repo}, by time"),
         AtlasMsg::Window(SkyWindow::Min10) => "10 min".into(),
         AtlasMsg::Window(SkyWindow::Min30) => "30 min".into(),
         AtlasMsg::Window(SkyWindow::Hours2) => "2 hours".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min10) => "10m".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min30) => "30m".into(),
+        AtlasMsg::WindowShort(SkyWindow::Hours2) => "2h".into(),
+        AtlasMsg::Legend => "Legend".into(),
         AtlasMsg::Quiet {
             window,
             last,
@@ -152,12 +161,18 @@ fn atlas_en(msg: &AtlasMsg) -> String {
 fn atlas_id(msg: &AtlasMsg) -> String {
     match msg {
         AtlasMsg::Projects => "Proyek".into(),
-        AtlasMsg::SkyChart => "Lini waktu".into(),
+        AtlasMsg::SkyChart => "Linimasa".into(),
         AtlasMsg::Constellation => "Langkah turn".into(),
-        AtlasMsg::SkySub { repo } => format!("setiap langkah agent di {repo}, menurut waktu"),
+        AtlasMsg::LayoutShortcut(AtlasLayout::Sky) => "Linimasa (1)".into(),
+        AtlasMsg::LayoutShortcut(AtlasLayout::Constellation) => "Langkah turn (2)".into(),
+        AtlasMsg::SkySub { repo } => format!("setiap langkah agen di {repo}, menurut waktu"),
         AtlasMsg::Window(SkyWindow::Min10) => "10 mnt".into(),
         AtlasMsg::Window(SkyWindow::Min30) => "30 mnt".into(),
         AtlasMsg::Window(SkyWindow::Hours2) => "2 jam".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min10) => "10 mnt".into(),
+        AtlasMsg::WindowShort(SkyWindow::Min30) => "30 mnt".into(),
+        AtlasMsg::WindowShort(SkyWindow::Hours2) => "2 jam".into(),
+        AtlasMsg::Legend => "Keterangan".into(),
         AtlasMsg::Quiet {
             window,
             last,
@@ -184,7 +199,7 @@ fn atlas_id(msg: &AtlasMsg) -> String {
             "Jeda panjang dipersingkat; tanda // menunjukkan berapa lama waktu yang disembunyikan."
                 .into()
         }
-        AtlasMsg::LegendRows => "Baris: jenis langkah. Garis: urutan yang diambil agent.".into(),
+        AtlasMsg::LegendRows => "Baris: jenis langkah. Garis: urutan yang diambil agen.".into(),
         AtlasMsg::ClickStar => "Klik langkah untuk melihat detailnya.".into(),
         AtlasMsg::OpenProject { name } => format!("Buka {name}"),
         AtlasMsg::More { n } => format!("+{n} lagi"),

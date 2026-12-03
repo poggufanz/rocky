@@ -15,6 +15,10 @@ const SLIDE_RIGHT_RUN_MS: u64 = 200;
 const SLIDE_RIGHT_OFFSET_PX: f32 = 12.0;
 const TIMELINE_DELAY_MS: u32 = 200;
 const TIMELINE_RUN_MS: u32 = 180;
+/// Reduced-motion animations finish at once. gpui divides elapsed time by the
+/// duration, so a zero duration gives 0/0 = NaN on the first frame and trips its
+/// delta assertion; one nanosecond gives a delta of 0 or a clamped 1 instead.
+const REDUCED_DURATION: Duration = Duration::from_nanos(1);
 const TIMELINE_STEP_MS: u32 = 40;
 const PULSE_MS: u64 = 1_200;
 const PULSE_MIN_OPACITY: f32 = 0.45;
@@ -117,7 +121,7 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
 ) -> AnimationElement<E> {
     let reduced = prefers_reduced_motion();
     if reduced {
-        return el.with_animation(id, Animation::new(Duration::ZERO), move |el, delta| {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), move |el, delta| {
             let (opacity, offset) = enter_frame(delta, true);
             el.opacity(opacity).relative().top(px(offset))
         });
@@ -150,7 +154,7 @@ pub(crate) fn slide_from_right<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
 ) -> AnimationElement<E> {
     if prefers_reduced_motion() {
-        return el.with_animation(id, Animation::new(Duration::ZERO), |el, delta| {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, delta| {
             let (opacity, offset) = slide_frame(delta, true);
             el.opacity(opacity).relative().left(px(offset))
         });
@@ -171,7 +175,7 @@ pub(crate) fn pulse<E: Styled + IntoElement + 'static>(
     id: impl Into<ElementId>,
 ) -> AnimationElement<E> {
     if prefers_reduced_motion() {
-        return el.with_animation(id, Animation::new(Duration::ZERO), |el, delta| {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, delta| {
             el.opacity(pulse_opacity(delta, true))
         });
     }

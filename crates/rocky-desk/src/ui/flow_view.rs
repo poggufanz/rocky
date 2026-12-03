@@ -14,117 +14,16 @@ use gpui::{
     canvas, div, point, px, relative, rgb,
 };
 
-use crate::atlas_model::ProjectId;
 use crate::cards_model::TooltipLine;
 use crate::clock::local_hhmmss;
-use crate::flow_model::{EdgeKind, FlowGraph, RecordedTurn, SessionTab, SessionTabs};
+use crate::flow_model::{EdgeKind, FileNode, FlowGraph, RecordedTurn, is_shared_hotspot};
 use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::card_detail::{SectionInset, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction};
-use crate::ui::harness::{HarnessKind, session_badge_with_theme};
 use crate::ui::motion;
-use crate::ui::settings_kit as kit;
-use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction, control, count_badge};
+use crate::ui::sidebar::control;
 use crate::ui::theme::ThemePalette;
 use crate::ui::tooltip::{mono_font, tooltip_view};
-
-pub(crate) fn timeline_tabs<T: 'static>(
-    theme: &'static ThemePalette,
-    lang: UiLang,
-    project: &ProjectId,
-    tabs: &SessionTabs<'_>,
-    earlier_open: bool,
-    cx: &mut Context<T>,
-    on: OnWorkspaceAction<T>,
-) -> Div {
-    let selected = tabs.selected.map(|s| s.id.as_str());
-    let mut recent = div().flex().flex_wrap().items_center().gap_2();
-    for session in &tabs.recent {
-        recent = recent.child(session_tab(theme, project, session, selected, cx, on));
-    }
-    if let Some(session) = tabs
-        .selected
-        .filter(|s| !earlier_open && tabs.earlier.contains(s))
-    {
-        recent = recent.child(session_tab(theme, project, session, selected, cx, on));
-    }
-    if !tabs.earlier.is_empty() {
-        recent = recent.child(
-            control(theme, "flow-earlier-toggle", earlier_open)
-                .child(workspace_text(lang, "Earlier", "Sebelumnya"))
-                .child(count_badge(theme, theme.text_secondary, tabs.earlier.len()))
-                .child(if earlier_open { "▾" } else { "▸" })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on(this, WorkspaceAction::ToggleEarlier, window, cx);
-                })),
-        );
-    }
-    let mut strip = div().flex().flex_col().gap_2().child(recent);
-    if earlier_open && !tabs.earlier.is_empty() {
-        let mut list = div().flex().flex_wrap().gap_2().child(
-            div().w_full().child(kit::note_line(
-                theme,
-                workspace_text(
-                    lang,
-                    "No steps in the last 10 min",
-                    "Tidak ada langkah dalam 10 menit terakhir",
-                )
-                .into(),
-            )),
-        );
-        for session in &tabs.earlier {
-            list = list.child(session_tab(theme, project, session, selected, cx, on));
-        }
-        strip = strip.child(
-            div()
-                .id("flow-earlier-sessions")
-                .max_h(px(158.0))
-                .overflow_y_scroll()
-                .p_2()
-                .rounded(px(8.0))
-                .bg(rgb(theme.bg_sidebar))
-                .child(list),
-        );
-    }
-    strip
-}
-
-fn session_tab<T: 'static>(
-    theme: &'static ThemePalette,
-    project: &ProjectId,
-    session: &SessionTab,
-    selected: Option<&str>,
-    cx: &mut Context<T>,
-    on: OnWorkspaceAction<T>,
-) -> impl IntoElement {
-    let project = project.clone();
-    let id = session.id.clone();
-    let title = TooltipLine::text(&session.title);
-    control(theme, format!("flow-session:{id}"), selected == Some(&id))
-        .max_w_full()
-        .child(session_badge_with_theme(
-            theme,
-            &HarnessKind::from_id(session.harness.as_deref()),
-            session.status,
-            px(15.0),
-        ))
-        .child(
-            div()
-                .max_w(px(160.0))
-                .min_w_0()
-                .truncate()
-                .child(session.title.clone()),
-        )
-        .tooltip(move |window, cx| tooltip_view(theme, vec![title.clone()], window, cx))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(
-                this,
-                WorkspaceAction::Session(project.clone(), id.clone()),
-                window,
-                cx,
-            );
-        }))
-}
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
     theme: &'static ThemePalette,
@@ -492,7 +391,7 @@ fn panel<T: 'static>(
         }
         lines.push(TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest)));
         panel = panel.child(
-            div()
+            file_row_shell(theme, file)
                 .id(SharedString::from(format!("flow-file-{i}")))
                 .tab_index(0)
                 .absolute()
@@ -504,11 +403,12 @@ fn panel<T: 'static>(
                 .items_center()
                 .pl(px(14.0))
                 .pr(px(12.0))
-                .border_1()
-                .border_color(gpui::transparent_black())
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                .focus(|s| s.border_color(rgb(theme.accent)))
+                .focus(|s| {
+                    s.border_color(rgb(theme.accent))
+                        .shadow(vec![theme.focus_ring()])
+                })
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     on_hover(this, FlowHover::File(i), *hovered, cx);
                 }))
@@ -532,6 +432,17 @@ fn panel<T: 'static>(
         );
     }
     panel.children(nodes)
+}
+
+fn file_row_shell(theme: &ThemePalette, file: &FileNode) -> Div {
+    let hotspot = is_shared_hotspot(file);
+    let mut row = div().border_1();
+    row = if hotspot {
+        row.rounded(px(6.0)).border_color(rgb(theme.brand))
+    } else {
+        row.border_color(gpui::transparent_black())
+    };
+    row
 }
 
 #[derive(Clone, Copy)]
@@ -793,5 +704,34 @@ mod tests {
         // Two rows centered among four start one row down.
         assert_eq!(row_y(0, 2, 4), PAD_Y + ROW_H + ROW_H / 2.0);
         assert_eq!(row_y(0, 4, 4), PAD_Y + ROW_H / 2.0);
+    }
+
+    #[test]
+    fn shared_hotspot_file_row_gets_brand_border_in_both_themes() {
+        use crate::flow_model::FileKey;
+        use crate::ui::theme::ThemeMode;
+
+        let file = |changers| FileNode {
+            key: FileKey {
+                repo: "r".into(),
+                path: "src/lib.rs".into(),
+            },
+            label: "src/lib.rs".into(),
+            full: "src/lib.rs".into(),
+            readers: 1,
+            changers,
+            latest_card: "c1".into(),
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut single = file_row_shell(theme, &file(1));
+            assert_eq!(single.style().border_color, Some(gpui::transparent_black()));
+            let mut shared = file_row_shell(theme, &file(2));
+            assert_eq!(
+                shared.style().border_color,
+                Some(Hsla::from(rgb(theme.brand)))
+            );
+            assert_eq!(shared.style().border_widths.top, Some(px(1.0).into()));
+        }
     }
 }

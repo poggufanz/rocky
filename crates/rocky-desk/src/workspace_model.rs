@@ -1,13 +1,8 @@
 //! Project workspace navigation and inspector presentation without GPUI.
 
-use std::cmp::Reverse;
-
 use crate::atlas_model::ProjectId;
 use crate::cards_model::InspectorPlacement;
-use crate::flow_model::SessionTab;
 use crate::settings_view::View;
-use crate::ui::harness::HarnessKind;
-use crate::view::is_active_status;
 
 /// Pages available from the workspace header and Settings utility.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -91,25 +86,6 @@ impl WorkspaceState {
                 .inspector_open
                 .then(|| InspectorPlacement::for_window(width, false)),
         }
-    }
-}
-
-pub(crate) struct HarnessPreview {
-    pub visible_icons: Vec<HarnessKind>,
-    pub overflow_count: usize,
-}
-
-pub(crate) fn project_harness_preview(sessions: &[SessionTab]) -> HarnessPreview {
-    const MAX_ICONS: usize = 3;
-    let mut ranked: Vec<_> = sessions.iter().collect();
-    ranked.sort_by_key(|session| (!is_active_status(session.status), Reverse(session.last_ms)));
-    HarnessPreview {
-        visible_icons: ranked
-            .into_iter()
-            .take(MAX_ICONS)
-            .map(|session| HarnessKind::from_id(session.harness.as_deref()))
-            .collect(),
-        overflow_count: sessions.len().saturating_sub(MAX_ICONS),
     }
 }
 

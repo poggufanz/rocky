@@ -336,6 +336,11 @@ pub struct FileNode {
     pub latest_card: String,
 }
 
+/// True when two or more distinct lanes changed this file.
+pub fn is_shared_hotspot(node: &FileNode) -> bool {
+    node.changers >= 2
+}
+
 /// One lane-to-file link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Edge {
@@ -1205,5 +1210,22 @@ mod tests {
             .map(|l| (l.key.session_id.as_str(), l.working))
             .collect();
         assert_eq!(lit, vec![("s2", false), ("s1", true)]);
+    }
+
+    #[test]
+    fn shared_hotspot_needs_two_changers() {
+        let node = |readers, changers| FileNode {
+            key: FileKey {
+                repo: "r".into(),
+                path: "src/a.rs".into(),
+            },
+            label: "src/a.rs".into(),
+            full: "src/a.rs".into(),
+            readers,
+            changers,
+            latest_card: "c1".into(),
+        };
+        assert!(!is_shared_hotspot(&node(1, 1)));
+        assert!(is_shared_hotspot(&node(0, 2)));
     }
 }

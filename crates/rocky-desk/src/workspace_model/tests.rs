@@ -1,5 +1,3 @@
-use rocky_proto::pipe::Status;
-
 use super::*;
 
 #[test]
@@ -121,46 +119,4 @@ fn selecting_a_project_or_all_projects_leaves_settings() {
         assert_eq!(state.project, project);
         assert_eq!(state.inspector_placement(1400.0, view), None);
     }
-}
-
-fn session(id: &str, harness: &str, status: Status, last_ms: u64) -> SessionTab {
-    SessionTab {
-        id: id.to_string(),
-        harness: Some(harness.to_string()),
-        title: id.to_string(),
-        status,
-        last_ms,
-        last_step_ms: None,
-    }
-}
-
-#[test]
-fn harness_preview_caps_icons_at_three_and_counts_hidden_agents() {
-    for (total, visible, overflow) in [(0, 0, 0), (1, 1, 0), (3, 3, 0), (4, 3, 1), (51, 3, 48)] {
-        let sessions: Vec<_> = (0..total)
-            .map(|i| session(&i.to_string(), "codex", Status::Done, i))
-            .collect();
-        let preview = project_harness_preview(&sessions);
-        assert_eq!(preview.visible_icons, vec![HarnessKind::Codex; visible]);
-        assert_eq!(preview.overflow_count, overflow, "{total} agents");
-    }
-}
-
-#[test]
-fn harness_preview_prioritizes_active_agents_then_recency() {
-    let sessions = [
-        session("old-done", "other", Status::Done, 30),
-        session("waiting", "claude-code", Status::NeedsYou, 10),
-        session("new-done", "gemini", Status::Done, 40),
-        session("running", "codex", Status::Working, 20),
-    ];
-    let preview = project_harness_preview(&sessions);
-    assert_eq!(
-        preview.visible_icons,
-        vec![
-            HarnessKind::Codex,
-            HarnessKind::ClaudeCode,
-            HarnessKind::Other("gemini".into()),
-        ]
-    );
 }

@@ -1,9 +1,12 @@
 //! Window composition for the workspace and its overlays.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, KeyDownEvent, Render, SharedString, Window,
-    div, px, rgb,
+    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, px, quad,
+    rgb, size,
 };
 
 use super::{DeskView, now_ms};
@@ -11,39 +14,339 @@ use crate::card_detail_model::DetailState;
 use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
-use crate::flow_model::{remember_flow_project, workspace_projects};
-use crate::i18n::{CardMsg, Msg, card_text, tr, workspace_text};
+use crate::flow_model::{session_tabs, workspace_projects};
+use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
 use crate::setup_lines::setup_status_summary;
 use crate::setup_settings::unassigned_connection_notices;
+use crate::theme_pref::ThemePreference;
+#[cfg(test)]
+use crate::ui::atlas::LegendTestHooks;
+use crate::ui::atlas::{
+    AtlasAction, LEGEND_BTN_SIZE, LegendControlSpec, LegendPopoverLayout, TimelineControls,
+    TimelineHandlers, TimelineNavigation, legend_popover_layout, resolve_legend_anchor_vertical,
+    timeline_controls, timeline_controls_fit_subbar, timeline_legend_control,
+    timeline_page_controls, timeline_session_pill_text,
+};
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
-use crate::ui::consent::consent_screen;
+use crate::ui::consent::{ConsentAction, ConsentNavigation, consent_screen, consent_split};
+use crate::ui::dither_bg::{DitherMode, dither_backdrop};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
-    INSPECTOR_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
+    INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
 };
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::notices::setup_diagnostics;
+use crate::ui::pulse_bar::{PULSE_BAR_H, pulse_bar};
+use crate::ui::rail::{RAIL_W, connections_badge, rail};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
-use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar};
+use crate::ui::sidebar::{
+    SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, Sidebar, SidebarNavigation, SidebarPlacement,
+    WorkspaceAction, sidebar, sidebar_placement, timeline_project_for_scope,
+};
+use crate::ui::subbar::{
+    SUBBAR_H, activity_controls, activity_controls_fit_subbar, subbar, subbar_title,
+};
 use crate::ui::theme::ThemePalette;
-use crate::ui::title_bar::{Tab, title_bar};
+use crate::ui::title_bar::{TITLE_BAR_H, Tab, title_bar};
 use crate::ui::tooltip::back_button;
 
-const COMPACT_BELOW: f32 = 640.0;
 const PAGE_PADDING: f32 = 12.0;
+const PULSE_BAR_GAP: f32 = 4.0;
+const SHELL_INSET: f32 = 10.0;
+const SHELL_BORDER: f32 = 1.0;
+const SHELL_RADIUS: f32 = 10.0;
+const SHELL_CHROME_W: f32 = RAIL_W + SHELL_INSET + 2.0 * SHELL_BORDER;
 const MAX_CENTER_WIDTH: f32 = 1200.0;
+/// Line box of 12 px control text under GPUI's default line height (phi, 1.618).
+const CONTROL_LINE_H: f32 = 12.0 * 1.618;
+/// Search box: its `min_h(26)` is outgrown by the line box plus 3 px vertical padding
+/// and a 1 px border on each side (cards_view.rs `search_box`).
+const SEARCH_CONTROL_H: f32 = CONTROL_LINE_H + 2.0 * 3.0 + 2.0;
+/// Filter pill: its `min_h(24)` is outgrown by the line box plus `py_1` (4 px) and a
+/// 1 px border on each side (sidebar.rs `control`).
+const PILL_CONTROL_H: f32 = CONTROL_LINE_H + 2.0 * 4.0 + 2.0;
+/// Worst-case height of the in-feed Activity controls at the 480 px minimum width:
+/// 12 px top padding, the search box, 8 px gap, then two wrapped pill rows with a
+/// 4 px row gap (long Indonesian labels with four-digit counts), about 110.3 px.
+pub(super) const IN_FEED_CONTROLS_MAX_H: f32 =
+    12.0 + SEARCH_CONTROL_H + 8.0 + PILL_CONTROL_H + 4.0 + PILL_CONTROL_H;
+/// Minimum vertical space reserved for the scrollable feed when the compact stacked
+/// sidebar is open: room for every in-feed control at offset zero, so Tab onto any
+/// filter pill never lands on a clipped control, plus a sliver of the first row.
+pub(super) const MIN_FEED_H: f32 = IN_FEED_CONTROLS_MAX_H + 14.0;
+// Every in-feed control fits the reserved viewport at offset zero.
+const _: () = assert!(IN_FEED_CONTROLS_MAX_H <= MIN_FEED_H);
+
+pub(super) fn workspace_canvas_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
+    (width
+        - SHELL_CHROME_W
+        - if compact { 0.0 } else { SIDEBAR_WIDTH }
+        - if side_inspector {
+            INSPECTOR_SLOT_WIDTH
+        } else {
+            0.0
+        })
+    .max(0.0)
+}
 
 pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
-    (width
-        - if compact { 0.0 } else { SIDEBAR_WIDTH }
-        - if side_inspector { INSPECTOR_WIDTH } else { 0.0 }
-        - 2.0 * PAGE_PADDING)
-        .min(MAX_CENTER_WIDTH)
+    (workspace_canvas_width(width, compact, side_inspector) - 2.0 * PAGE_PADDING)
+        .clamp(0.0, MAX_CENTER_WIDTH)
+}
+
+/// Fixed vertical chrome outside the stacked sidebar and the scrollable feed.
+pub(super) fn workspace_vertical_chrome(has_pulse: bool) -> f32 {
+    TITLE_BAR_H
+        + SHELL_INSET
+        + 2.0 * SHELL_BORDER
+        + SUBBAR_H
+        + if has_pulse {
+            PULSE_BAR_H + PULSE_BAR_GAP
+        } else {
+            0.0
+        }
+}
+
+/// Maximum height for the compact stacked sidebar so the feed keeps at least `MIN_FEED_H`.
+///
+/// Keeps `STACKED_SIDEBAR_MAX_H` (260 px) whenever the window has room, and shrinks
+/// on short windows so the stacked list scrolls inside its cap instead of squeezing out the feed.
+pub(super) fn stacked_sidebar_max_height(window_height: f32, has_pulse: bool) -> f32 {
+    let available = window_height - workspace_vertical_chrome(has_pulse) - MIN_FEED_H;
+    available.clamp(0.0, STACKED_SIDEBAR_MAX_H)
+}
+
+#[cfg(test)]
+pub(super) fn activity_feed_min_height(window_height: f32, stacked_sidebar: bool) -> f32 {
+    let sidebar = if stacked_sidebar {
+        stacked_sidebar_max_height(window_height, true)
+    } else {
+        0.0
+    };
+    window_height - workspace_vertical_chrome(true) - sidebar
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabStep {
+    Modal,
+    Workspace,
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceNav {
+    pub(super) activity: Option<ActivityNavigation>,
+    pub(super) sidebar: Option<SidebarNavigation>,
+    pub(super) timeline: Option<TimelineNavigation>,
+    pub(super) consent: Option<ConsentNavigation>,
+}
+
+struct ShellFrameGeometry {
+    radius: f32,
+    cutout_bounds: [Bounds<Pixels>; 4],
+    cutout_radius: f32,
+    cutout_border: f32,
+    corner_masks: [Bounds<Pixels>; 4],
+    /// 2r x 2r ring quads, one per corner, painted under `corner_masks`.
+    border_corners: [Bounds<Pixels>; 4],
+    /// r-thick straight strips between the corner squares: top, right, bottom, left.
+    border_edges: [Bounds<Pixels>; 4],
+}
+
+fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFrameGeometry> {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    if r <= 0.0 {
+        return None;
+    }
+    let pad = r;
+    let cutout_radius = r + pad;
+    // One circle per corner, centered on that corner's arc center. Within its
+    // r x r mask it matches a shell-sized rounded rect, but its quad stays
+    // 4r x 4r however large the shell grows, so the fragment cost is constant.
+    let (x0, y0) = (bounds.origin.x + px(r), bounds.origin.y + px(r));
+    let (x1, y1) = (
+        bounds.bottom_right().x - px(r),
+        bounds.bottom_right().y - px(r),
+    );
+    let circle = |cx: Pixels, cy: Pixels| {
+        Bounds::new(
+            point(cx - px(cutout_radius), cy - px(cutout_radius)),
+            size(px(2.0 * cutout_radius), px(2.0 * cutout_radius)),
+        )
+    };
+    let cutout_bounds = [
+        circle(x0, y0),
+        circle(x1, y0),
+        circle(x0, y1),
+        circle(x1, y1),
+    ];
+    // Inner arc at `r - 0.5` stays transparent inside the 1 px border (`r - 1.0`)
+    // and paints opaque `bg_shell` outside the border's outer arc (`r`).
+    let cutout_border = pad + SHELL_BORDER * 0.5;
+    let corner_size = size(px(r), px(r));
+    let corner_masks = [
+        Bounds::new(bounds.origin, corner_size),
+        Bounds::new(
+            point(bounds.top_right().x - px(r), bounds.origin.y),
+            corner_size,
+        ),
+        Bounds::new(
+            point(bounds.origin.x, bounds.bottom_left().y - px(r)),
+            corner_size,
+        ),
+        Bounds::new(
+            point(
+                bounds.bottom_right().x - px(r),
+                bounds.bottom_right().y - px(r),
+            ),
+            corner_size,
+        ),
+    ];
+    let ring = |cx: Pixels, cy: Pixels| {
+        Bounds::new(
+            point(cx - px(r), cy - px(r)),
+            size(px(2.0 * r), px(2.0 * r)),
+        )
+    };
+    let border_corners = [ring(x0, y0), ring(x1, y0), ring(x0, y1), ring(x1, y1)];
+    // Each strip is r thick and carries a 1 px border on its outer side only,
+    // so its edge goes through the same SDF antialiasing as the corner rings
+    // and fractional scales give the same coverage on every side.
+    let b = px(r);
+    let border_edges = [
+        Bounds::from_corners(point(x0, bounds.origin.y), point(x1, bounds.origin.y + b)),
+        Bounds::from_corners(
+            point(bounds.bottom_right().x - b, y0),
+            point(bounds.bottom_right().x, y1),
+        ),
+        Bounds::from_corners(
+            point(x0, bounds.bottom_right().y - b),
+            point(x1, bounds.bottom_right().y),
+        ),
+        Bounds::from_corners(point(bounds.origin.x, y0), point(bounds.origin.x + b, y1)),
+    ];
+    Some(ShellFrameGeometry {
+        radius: r,
+        cutout_bounds,
+        cutout_radius,
+        cutout_border,
+        corner_masks,
+        border_corners,
+        border_edges,
+    })
+}
+
+/// Paints shell-colored corner cutouts and the 1 px rounded border above the
+/// inner shell's children. GPUI 0.2.2 `overflow_hidden()` clips to a rectangle,
+/// so opaque pane fills and the dither canvas otherwise leak past the corner arc.
+fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let Some(geom) = shell_frame_geometry(bounds, radius) else {
+                return;
+            };
+            let shell_hsla = Hsla::from(rgb(bg_shell));
+            let mut shell_clear = shell_hsla;
+            shell_clear.a = 0.0;
+            for (cutout_bounds, mask) in geom.cutout_bounds.into_iter().zip(geom.corner_masks) {
+                let cutout = quad(
+                    cutout_bounds,
+                    Corners::all(px(geom.cutout_radius)),
+                    shell_clear,
+                    Edges::all(px(geom.cutout_border)),
+                    shell_hsla,
+                    BorderStyle::Solid,
+                );
+                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                    window.paint_quad(cutout);
+                });
+            }
+
+            let border_hsla = Hsla::from(rgb(border_color));
+            let mut border_clear = border_hsla;
+            border_clear.a = 0.0;
+            // Border corners: an r-radius ring per corner, masked to that corner.
+            for (ring_bounds, mask) in geom.border_corners.into_iter().zip(geom.corner_masks) {
+                let ring = quad(
+                    ring_bounds,
+                    Corners::all(px(geom.radius)),
+                    border_clear,
+                    Edges::all(px(SHELL_BORDER)),
+                    border_hsla,
+                    BorderStyle::Solid,
+                );
+                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                    window.paint_quad(ring);
+                });
+            }
+            // Straight edges between the corners: r-thick strips bordered on the
+            // outer side, so no draw covers the shell interior.
+            let line = px(SHELL_BORDER);
+            let none = Pixels::ZERO;
+            let sides = [
+                Edges {
+                    top: line,
+                    right: none,
+                    bottom: none,
+                    left: none,
+                },
+                Edges {
+                    top: none,
+                    right: line,
+                    bottom: none,
+                    left: none,
+                },
+                Edges {
+                    top: none,
+                    right: none,
+                    bottom: line,
+                    left: none,
+                },
+                Edges {
+                    top: none,
+                    right: none,
+                    bottom: none,
+                    left: line,
+                },
+            ];
+            for (edge, side) in geom.border_edges.into_iter().zip(sides) {
+                window.paint_quad(quad(
+                    edge,
+                    Corners::all(none),
+                    border_clear,
+                    side,
+                    border_hsla,
+                    BorderStyle::Solid,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+impl DeskView {
+    /// Whether the current view paints the dither backdrop; the pump only
+    /// steps the clock while this holds, so other screens stay idle.
+    pub(super) fn shows_backdrop(&self, width: f32) -> bool {
+        match self.ctl.view {
+            View::Removed => false,
+            View::Consent => consent_split(width),
+            _ => true,
+        }
+    }
 }
 
 impl Render for DeskView {
@@ -52,29 +355,51 @@ impl Render for DeskView {
         let lang = self.ctl.ui_lang;
         let now = now_ms();
         let view = self.ctl.view;
-        let width = f32::from(window.viewport_size().width);
+        let (width, height) = {
+            #[cfg(test)]
+            {
+                self.viewport_override.unwrap_or_else(|| {
+                    let viewport = window.viewport_size();
+                    (f32::from(viewport.width), f32::from(viewport.height))
+                })
+            }
+            #[cfg(not(test))]
+            {
+                let viewport = window.viewport_size();
+                (f32::from(viewport.width), f32::from(viewport.height))
+            }
+        };
+        self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
-        let (body, activity) = match view {
-            View::Consent => (
-                consent_screen(
+        let (body, nav) = match view {
+            View::Consent => {
+                let (el, nav) = consent_screen(
                     theme,
                     &self.consent,
                     lang,
-                    cx.listener(|this, _, _, cx| {
-                        this.consent.autostart = !this.consent.autostart;
-                        cx.notify();
-                    }),
-                    cx.listener(|this, _, _, cx| this.agree_consent(cx)),
-                    cx.listener(|this, _, _, cx| this.later_consent(cx)),
-                    cx.listener(|this, _, _, cx| this.toggle_view(cx)),
-                    cx.listener(|this, _, _, cx| this.retry_consent_plan(cx)),
+                    width,
+                    self.dither.phase(),
+                    self.home_dir.as_deref(),
+                    &self.consent_scroll,
+                    window,
+                    cx,
+                    Self::on_consent_action,
+                );
+                #[cfg(test)]
+                {
+                    self.last_consent_nav = Some(nav.clone());
+                }
+                (
+                    el.into_any_element(),
+                    WorkspaceNav {
+                        consent: Some(nav),
+                        ..Default::default()
+                    },
                 )
-                .into_any_element(),
-                None,
-            ),
+            }
             View::Removed => (
                 removed_screen(
                     theme,
@@ -88,9 +413,9 @@ impl Render for DeskView {
                     cx,
                 )
                 .into_any_element(),
-                None,
+                WorkspaceNav::default(),
             ),
-            _ => self.workspace(width, placement, now, window, cx),
+            _ => self.workspace(width, height, placement, now, window, cx),
         };
         let page = div()
             .id("desk-page")
@@ -108,17 +433,34 @@ impl Render for DeskView {
             self.root_focus.focus(window);
         }
 
-        let mut root = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(theme.bg_canvas))
+        let root_sized = div().relative().flex().flex_col();
+        #[cfg(test)]
+        let root_sized = if let Some((w, h)) = self.viewport_override {
+            root_sized.w(px(w)).h(px(h))
+        } else {
+            root_sized.size_full()
+        };
+        #[cfg(not(test))]
+        let root_sized = root_sized.size_full();
+        let mut root = root_sized
+            .bg(rgb(if workspace {
+                theme.bg_shell
+            } else {
+                theme.bg_canvas
+            }))
             .text_color(rgb(theme.text_primary))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                this.on_root_key(ev, activity.as_ref(), window, cx);
+                this.on_root_key(ev, &nav, window, cx);
             }))
-            .child(title_bar(theme, !workspace, window))
+            .child(title_bar(
+                theme,
+                lang,
+                self.theme_mode,
+                window,
+                cx.listener(|this, _, window, cx| {
+                    this.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
+                }),
+            ))
             // A focusable ancestor would claim mouse-down from the Windows caption area.
             .child(page);
 
@@ -132,13 +474,34 @@ impl Render for DeskView {
 }
 
 impl DeskView {
-    fn is_modal_open(&self, window: &Window) -> bool {
-        let view = self.ctl.view;
-        let width = f32::from(window.viewport_size().width);
-        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
-        let inspector_overlay = self.workspace_state.inspector_placement(width, view)
-            == Some(InspectorPlacement::Overlay);
-        harness_open || inspector_overlay
+    /// True when the Activity filter pills and search box render inside the scrollable feed
+    /// instead of on the single-row subbar.
+    pub(super) fn activity_controls_in_feed(&self, width: f32) -> bool {
+        let tab = self.active_tab();
+        if tab != Tab::Agents {
+            return false;
+        }
+        let docked =
+            sidebar_placement(tab, width, self.sidebar_open) == Some(SidebarPlacement::Docked);
+        let side_inspector = self
+            .workspace_state
+            .inspector_placement(width, self.ctl.view)
+            == Some(InspectorPlacement::Side);
+        let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
+        !activity_controls_fit_subbar(canvas_width)
+    }
+
+    pub(super) fn handle_tab_navigation(
+        &mut self,
+        width: f32,
+        modal_open: bool,
+        step: impl FnOnce(&Self, TabStep) -> bool,
+    ) {
+        if modal_open {
+            let _ = step(self, TabStep::Modal);
+        } else if step(self, TabStep::Workspace) && self.activity_controls_in_feed(width) {
+            self.activity_scroll.set_offset(Default::default());
+        }
     }
 
     fn step_modal_focus(&self, backwards: bool, window: &mut Window, cx: &Context<Self>) {
@@ -169,23 +532,118 @@ impl DeskView {
         self.modal_focus.focus(window);
     }
 
-    fn on_root_key(
+    pub(super) fn on_consent_action(&mut self, action: ConsentAction, cx: &mut Context<Self>) {
+        match action {
+            ConsentAction::ToggleAutostart => {
+                self.consent.autostart = !self.consent.autostart;
+                cx.notify();
+            }
+            ConsentAction::Agree => self.agree_consent(cx),
+            ConsentAction::Later => self.later_consent(cx),
+            ConsentAction::Done => self.toggle_view(cx),
+            ConsentAction::Retry => self.retry_consent_plan(cx),
+        }
+    }
+
+    /// Closes the legend popover and clears its stored anchor whenever the window size changes.
+    pub(super) fn sync_viewport_size(&mut self, width: f32, height: f32) {
+        let current = (width, height);
+        if self.last_viewport_size.is_some_and(|prev| prev != current) {
+            self.legend_anchor_bounds.set(None);
+            if self.atlas.legend_open {
+                self.atlas.legend_open = false;
+                self.legend_closing_click = false;
+            }
+        }
+        self.last_viewport_size = Some(current);
+    }
+
+    /// True when the Timeline legend popover should paint and receive Escape (never over a modal or diff).
+    pub(super) fn legend_popover_visible(&self, width: f32) -> bool {
+        let view = self.ctl.view;
+        let modal_open = (view == View::Settings && self.harness_modal != HarnessModal::Closed)
+            || self.workspace_state.inspector_placement(width, view)
+                == Some(InspectorPlacement::Overlay);
+        self.active_tab() == Tab::Flow
+            && matches!(view, View::Agents | View::CardDetail)
+            && self.atlas.legend_open
+            && !modal_open
+    }
+
+    pub(super) fn timeline_legend_layout(&self, height: f32, stacked: bool) -> LegendPopoverLayout {
+        let bounds_top = TITLE_BAR_H + SHELL_BORDER;
+        let bounds_bottom = (height - SHELL_INSET - SHELL_BORDER).max(bounds_top);
+        let stacked_h = if stacked && self.compact_projects_open {
+            stacked_sidebar_max_height(height, false)
+        } else {
+            0.0
+        };
+        let fallback_top = bounds_top + stacked_h + (SUBBAR_H - LEGEND_BTN_SIZE) / 2.0;
+        let fallback_bottom = fallback_top + LEGEND_BTN_SIZE;
+        let (anchor_top, anchor_bottom) = resolve_legend_anchor_vertical(
+            bounds_top,
+            bounds_bottom,
+            fallback_top,
+            fallback_bottom,
+            self.legend_anchor_bounds.get(),
+        );
+        legend_popover_layout(bounds_top, bounds_bottom, anchor_top, anchor_bottom)
+    }
+
+    fn is_modal_open_at_width(&self, width: f32) -> bool {
+        let view = self.ctl.view;
+        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let inspector_overlay = self.workspace_state.inspector_placement(width, view)
+            == Some(InspectorPlacement::Overlay);
+        harness_open || inspector_overlay
+    }
+
+    pub(super) fn on_root_key(
         &mut self,
         ev: &KeyDownEvent,
-        activity: Option<&ActivityNavigation>,
+        nav: &WorkspaceNav,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = f32::from(window.viewport_size().width);
+        self.on_root_key_at_width(ev, nav, width, window, cx);
+    }
+
+    pub(super) fn on_root_key_at_width(
+        &mut self,
+        ev: &KeyDownEvent,
+        nav: &WorkspaceNav,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
         if key == "tab" {
-            if self.is_modal_open(window) {
-                self.step_modal_focus(m.shift, window, cx);
-            } else if m.shift {
-                window.focus_prev();
-            } else {
-                window.focus_next();
-            }
+            let modal_open = self.is_modal_open_at_width(width);
+            self.handle_tab_navigation(width, modal_open, |this, step| match step {
+                TabStep::Modal => {
+                    this.step_modal_focus(m.shift, window, cx);
+                    false
+                }
+                TabStep::Workspace => {
+                    if m.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    if let Some(sidebar) = nav.sidebar.as_ref() {
+                        sidebar.reveal_focused(&this.sidebar_scroll, window);
+                    }
+                    if let Some(timeline) = nav.timeline.as_ref() {
+                        timeline.reveal_focused(&this.timeline_scroll, window);
+                    }
+                    if let Some(consent) = nav.consent.as_ref() {
+                        consent.reveal_focused(&this.consent_scroll, window);
+                    }
+                    this.search_focus.is_focused(window)
+                }
+            });
             cx.stop_propagation();
             cx.notify();
             return;
@@ -193,6 +651,7 @@ impl DeskView {
 
         let slash = ev.keystroke.key_char.as_deref() == Some("/");
         let selected = self.selected_activity(now_ms());
+        let activity = nav.activity.as_ref();
         let action = map_workspace_key(
             if slash { "/" } else { key },
             m.control || m.alt || m.platform || m.function || (m.shift && !slash),
@@ -213,6 +672,7 @@ impl DeskView {
                 modal_panel_focused: self.modal_focus.is_focused(window),
                 harness_open: self.harness_modal != HarnessModal::Closed,
                 inspector_open: self.workspace_state.inspector_open,
+                legend_open: self.legend_popover_visible(width),
             },
         );
         match action {
@@ -225,6 +685,9 @@ impl DeskView {
             }
             Some(WorkspaceKeyAction::CloseHarness) => {
                 self.show_harness_modal(HarnessModal::Closed, window, cx);
+            }
+            Some(WorkspaceKeyAction::CloseLegend) => {
+                self.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
             }
             Some(WorkspaceKeyAction::LeaveSearch) => {
                 self.root_focus.focus(window);
@@ -243,21 +706,30 @@ impl DeskView {
         cx.stop_propagation();
     }
 
-    fn workspace(
+    pub(super) fn workspace(
         &mut self,
         width: f32,
+        height: f32,
         placement: Option<InspectorPlacement>,
         now: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, Option<ActivityNavigation>) {
+    ) -> (AnyElement, WorkspaceNav) {
+        self.sync_viewport_size(width, height);
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
         let settings = tab == Tab::Settings;
-        let compact = width < COMPACT_BELOW;
+        let sidebar_layout = sidebar_placement(tab, width, self.sidebar_open);
+        let docked = sidebar_layout == Some(SidebarPlacement::Docked);
+        let stacked = sidebar_layout == Some(SidebarPlacement::Stacked);
         let side_inspector = placement == Some(InspectorPlacement::Side);
-        let content_width = workspace_content_width(width, compact, side_inspector);
+        let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
+        let content_width = workspace_content_width(width, !docked, side_inspector);
+        let controls_in_feed = self.activity_controls_in_feed(width);
+        let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
+        let timeline_controls_in_page =
+            tab == Tab::Flow && !timeline_controls_fit_subbar(canvas_width);
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -268,18 +740,10 @@ impl DeskView {
         let scope = self.workspace_state.project.clone();
         let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
         let session = self.workspace_state.session.as_deref();
-        let title = if settings {
-            tab.label(lang)
-        } else if let Some(id) = &scope {
+        let scope_name = scope.as_ref().map(|id| {
             project
-                .and_then(|p| {
-                    p.sessions
-                        .iter()
-                        .find(|s| Some(s.id.as_str()) == session)
-                        .map(|s| s.title.clone())
-                        .or_else(|| p.name.clone())
-                })
-                .filter(|title| !title.is_empty())
+                .and_then(|p| p.name.clone())
+                .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| {
                     if id.0.is_empty() {
                         tr(lang, &Msg::UnknownRepo)
@@ -287,9 +751,8 @@ impl DeskView {
                         crate::cards_model::last_path_segment(&id.0)
                     }
                 })
-        } else {
-            workspace_text(lang, "All projects", "Semua proyek").into()
-        };
+        });
+        let title = subbar_title(tab, lang, scope_name.as_deref());
         let groups = ActivityGroups::new(self.cards.activity(
             lang,
             (scope.as_ref(), session),
@@ -297,6 +760,16 @@ impl DeskView {
             &self.linger,
             now,
         ));
+        let activity_pulse = (tab == Tab::Agents).then(|| {
+            self.pulse_cache.pulse(
+                &self.cards.history,
+                (scope.as_ref(), session),
+                self.ctl.model.agents(),
+                self.ctl.model.agents_revision(),
+                &self.linger,
+                now,
+            )
+        });
         let selected = self.selected_activity(now);
         let warnings = self.ctl.model.warnings(&clock::local_hhmm);
         let connections = setup_status_summary(
@@ -311,7 +784,52 @@ impl DeskView {
 
         let conn = self.ctl.model.conn();
         let mut activity = None;
+        let mut timeline_nav = None;
+        let timeline_project = (tab == Tab::Flow)
+            .then(|| timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project))
+            .flatten();
+        let timeline_pill = timeline_project.map(|project| {
+            let active_session = self
+                .workspace_state
+                .session
+                .as_deref()
+                .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
+            let tabs = session_tabs(&project.sessions, active_session, now);
+            timeline_session_pill_text(lang, project, tabs.selected)
+        });
         let mut page = div().flex().flex_col().gap_3().w_full();
+        if controls_in_feed {
+            page = page.child(activity_controls(
+                theme,
+                lang,
+                &groups,
+                self.activity_filter,
+                &self.search,
+                &self.search_focus,
+                true,
+                cx,
+                Self::on_card_action,
+                Self::on_search_key,
+                Self::on_workspace_action,
+            ));
+        } else if timeline_controls_in_page {
+            let (controls_el, nav) = timeline_page_controls(
+                theme,
+                lang,
+                timeline_pill.as_deref(),
+                self.atlas.window,
+                self.atlas.layout,
+                window,
+                cx,
+                Self::on_atlas_action,
+            );
+            timeline_nav = Some(nav);
+            page = page.child(controls_el);
+        }
+        #[cfg(test)]
+        {
+            self.last_timeline_nav = timeline_nav.clone();
+        }
         if let Some(conn_banner) = self.conn_banner(cx) {
             page = page.child(conn_banner);
         }
@@ -324,15 +842,7 @@ impl DeskView {
             let (banners, _) = self.repo_banners(&[], cx);
             page = page.children(banners);
             if tab == Tab::Flow {
-                let chart_project = if scope.is_some() {
-                    project
-                } else {
-                    remember_flow_project(&mut self.flow_project, &projects);
-                    projects
-                        .iter()
-                        .find(|p| Some(&p.id) == self.flow_project.as_ref())
-                };
-                page.child(self.flow_content(chart_project, content_width, now, cx))
+                page.child(self.flow_content(timeline_project, content_width, now, cx))
             } else {
                 let list = self.cards.activity_list();
                 let (section, navigation) = cards_section(
@@ -342,8 +852,7 @@ impl DeskView {
                         groups: &groups,
                         selected: selected.as_ref(),
                         filter: self.activity_filter,
-                        search: &self.search,
-                        search_focus: &self.search_focus,
+                        search_empty: self.search.text.is_empty(),
                         syntax_note: &self.syntax_notes,
                         syntax_glossary: &self.syntax_glossary,
                         notes_hidden: placement == Some(InspectorPlacement::Overlay),
@@ -355,8 +864,6 @@ impl DeskView {
                     window,
                     cx,
                     Self::on_card_action,
-                    Self::on_search_key,
-                    Self::on_workspace_action,
                 );
                 activity = Some(navigation);
                 page.child(section)
@@ -376,55 +883,148 @@ impl DeskView {
             .child(page.flex_none().max_w(max_width));
         if tab == Tab::Agents {
             scroller = scroller.track_scroll(&self.activity_scroll);
+        } else if tab == Tab::Flow {
+            scroller = scroller.track_scroll(&self.timeline_scroll);
         }
-        let center = div()
+        #[cfg(test)]
+        let legend_hooks = (tab == Tab::Flow).then(LegendTestHooks::default);
+        #[cfg(test)]
+        {
+            self.last_legend_hooks = legend_hooks.clone();
+        }
+        let controls = if controls_in_subbar {
+            activity_controls(
+                theme,
+                lang,
+                &groups,
+                self.activity_filter,
+                &self.search,
+                &self.search_focus,
+                false,
+                cx,
+                Self::on_card_action,
+                Self::on_search_key,
+                Self::on_workspace_action,
+            )
+        } else if tab == Tab::Flow {
+            let legend = LegendControlSpec {
+                lang,
+                layout: self.atlas.layout,
+                legend_open: self.atlas.legend_open,
+                show_popover: self.legend_popover_visible(width),
+                popover_layout: self.timeline_legend_layout(height, stacked),
+                anchor_bounds: Rc::clone(&self.legend_anchor_bounds),
+                #[cfg(test)]
+                test_hooks: legend_hooks,
+            };
+            let handlers = TimelineHandlers {
+                on_atlas: Self::on_atlas_action,
+                on_legend_mouse_down: Self::on_legend_mouse_down,
+                on_legend_click: Self::on_legend_click,
+            };
+            if !timeline_controls_in_page {
+                timeline_controls(
+                    theme,
+                    TimelineControls {
+                        lang,
+                        session_pill: timeline_pill.as_deref(),
+                        window: self.atlas.window,
+                        layout: self.atlas.layout,
+                        legend,
+                    },
+                    cx,
+                    handlers,
+                )
+            } else {
+                timeline_legend_control(theme, legend, cx, handlers).into_any_element()
+            }
+        } else {
+            div().into_any_element()
+        };
+        let sidebar_toggle = (!settings).then_some(self.sidebar_open);
+        let inspector_toggle = (!settings).then_some(self.workspace_state.inspector_open);
+        let mut canvas = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(
+            .bg(rgb(theme.bg_canvas))
+            .child(dither_backdrop(
+                DitherMode::Workspace,
+                self.theme_mode,
+                self.dither.phase(),
+            ))
+            .child(subbar(
+                theme,
+                lang,
+                title,
+                sidebar_toggle,
+                inspector_toggle,
+                controls,
+                cx,
+                Self::on_workspace_action,
+            ));
+        if let Some(activity_pulse) = activity_pulse {
+            canvas = canvas.child(
                 div()
                     .flex()
-                    .flex_col()
                     .flex_none()
-                    .items_center()
-                    .p(px(PAGE_PADDING))
-                    .border_b_1()
-                    .border_color(rgb(theme.border_subtle))
-                    .child(self.workspace_header(title, tab, cx).max_w(max_width)),
-            )
-            .child(scroller);
-        let side = sidebar(
-            Sidebar {
-                mode: self.theme_mode,
-                lang,
-                active: tab,
-                filter: self.activity_filter,
-                groups: &groups,
-                projects: &projects,
-                project: scope.as_ref(),
-                session: self.workspace_state.session.as_deref(),
-                expanded: &self.expanded_projects,
-                compact,
-                show_projects: self.compact_projects_open,
-                connections,
-                notices: warnings.len(),
-                conn_error: conn.is_inactive(),
-                now_ms: now,
-            },
-            cx,
-            Self::on_workspace_action,
-        );
-        let mut shell = div().flex().flex_1().min_h_0().min_w_0().w_full();
-        if compact {
-            shell = shell.flex_col();
+                    .justify_center()
+                    .w_full()
+                    .px(px(PAGE_PADDING))
+                    .pb(px(PULSE_BAR_GAP))
+                    .child(pulse_bar(theme, lang, &activity_pulse).max_w(max_width)),
+            );
         }
-        shell = shell.child(side).child(center);
+        let canvas = canvas.child(scroller);
+        let mut inner_shell = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .rounded(px(SHELL_RADIUS))
+            .p(px(SHELL_BORDER))
+            .overflow_hidden()
+            .bg(rgb(theme.bg_canvas));
+        if stacked {
+            inner_shell = inner_shell.flex_col();
+        }
+        let mut sidebar_nav = None;
+        if let Some(layout) = sidebar_layout {
+            let (side, nav) = sidebar(
+                Sidebar {
+                    mode: self.theme_mode,
+                    lang,
+                    active: tab,
+                    conn,
+                    active_agents: self.ctl.model.active_agent_count(),
+                    projects: &projects,
+                    timeline_project,
+                    project: scope.as_ref(),
+                    session: self.workspace_state.session.as_deref(),
+                    scroll: &self.sidebar_scroll,
+                    compact: layout == SidebarPlacement::Stacked,
+                    stacked_max_h: stacked_sidebar_max_height(height, activity_pulse.is_some()),
+                    show_projects: self.compact_projects_open,
+                    earlier_open: self.earlier_open,
+                    now_ms: now,
+                },
+                window,
+                cx,
+                Self::on_workspace_action,
+            );
+            sidebar_nav = Some(nav);
+            inner_shell = inner_shell.child(side);
+        }
+        inner_shell = inner_shell.child(canvas);
         if side_inspector {
             let body = (self.ctl.view == View::CardDetail)
                 .then(|| self.selected_inspector(theme, &groups, selected.as_ref(), now, cx));
-            shell = shell.child(inspector_column(
+            inner_shell = inner_shell.child(inspector_column(
                 theme,
                 lang,
                 body,
@@ -432,7 +1032,47 @@ impl DeskView {
                 Self::on_card_action,
             ));
         }
-        (shell.into_any_element(), activity)
+        inner_shell = inner_shell.child(shell_frame_overlay(
+            theme.bg_shell,
+            theme.border_subtle,
+            SHELL_RADIUS,
+        ));
+        let nav_rail = rail(
+            theme,
+            lang,
+            tab,
+            connections_badge(warnings.len(), conn.is_inactive()),
+            connections,
+            cx,
+            Self::on_workspace_action,
+        );
+        let shell = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .bg(rgb(theme.bg_shell))
+            .child(nav_rail)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .pr(px(SHELL_INSET))
+                    .pb(px(SHELL_INSET))
+                    .child(inner_shell),
+            );
+        (
+            shell.into_any_element(),
+            WorkspaceNav {
+                activity,
+                sidebar: sidebar_nav,
+                timeline: timeline_nav,
+                consent: None,
+            },
+        )
     }
 
     fn conn_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
@@ -487,60 +1127,53 @@ impl DeskView {
         Some(banner)
     }
 
-    fn workspace_header(&self, title: String, tab: Tab, cx: &mut Context<Self>) -> Div {
+    fn appearance_section(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
-        let mut actions = div().flex().flex_wrap().items_center().gap_2().max_w_full();
-        if tab != Tab::Settings {
-            let mut tabs = div()
-                .flex()
-                .flex_none()
-                .gap_1()
-                .p_1()
-                .rounded(px(8.0))
-                .bg(rgb(theme.bg_sidebar));
-            for page in [Tab::Agents, Tab::Flow] {
-                tabs = tabs.child(
-                    control(theme, format!("workspace-view:{page:?}"), tab == page)
-                        .child(page.label(lang))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.on_workspace_action(WorkspaceAction::Navigate(page), window, cx);
-                        })),
-                );
-            }
-            actions = actions.child(tabs);
-            let inspector_open = self.workspace_state.inspector_open;
-            actions = actions.child(
-                control(theme, "workspace-inspector", inspector_open)
-                    .flex_none()
-                    .child(if inspector_open {
-                        workspace_text(lang, "Hide inspector", "Tutup rincian")
-                    } else {
-                        workspace_text(lang, "Show inspector", "Buka rincian")
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_workspace_action(WorkspaceAction::ToggleInspector, window, cx);
-                    })),
-            );
-        }
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(21.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+        let (section_title, row_title, row_note) = appearance_copy(lang);
+        let options: Vec<AnyElement> = [
+            ThemePreference::Auto,
+            ThemePreference::Dark,
+            ThemePreference::Light,
+        ]
+        .into_iter()
+        .map(|pref| {
+            let label = theme_pref_label(lang, pref);
+            kit::segment(
+                theme,
+                SharedString::from(format!("theme:{pref:?}")),
+                label.to_string(),
+                self.theme_pref == pref,
+                true,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_workspace_action(WorkspaceAction::SetTheme(pref), window, cx);
+                }),
             )
-            .child(actions)
+            .min_w(px(24.0))
+            .min_h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .into_any_element()
+        })
+        .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(kit::section(theme, section_title.to_string(), None))
+            .child(kit::group(
+                theme,
+                vec![
+                    kit::row(
+                        theme,
+                        row_title,
+                        Some(row_note.to_string()),
+                        Some(kit::segments(theme, options).into_any_element()),
+                    )
+                    .into_any_element(),
+                ],
+            ))
     }
 
     fn settings_content(
@@ -557,6 +1190,7 @@ impl DeskView {
             .flex()
             .flex_col()
             .gap_3()
+            .child(self.appearance_section(cx))
             .child(self.connections_panel(summary, cx));
         if !other_warnings.is_empty() {
             page = page.child(setup_diagnostics(
@@ -578,7 +1212,7 @@ impl DeskView {
             )))
     }
 
-    fn selected_activity(&self, now: u64) -> Option<ActivityId> {
+    pub(super) fn selected_activity(&self, now: u64) -> Option<ActivityId> {
         if !matches!(self.ctl.view, View::CardDetail | View::BlockDiff) {
             return None;
         }
@@ -720,5 +1354,209 @@ impl DeskView {
             Self::close_modal,
         )
         .into_any_element()
+    }
+}
+
+fn theme_pref_label(lang: UiLang, pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::Auto => workspace_text(lang, "Auto", "Otomatis"),
+        ThemePreference::Dark => workspace_text(lang, "Dark", "Gelap"),
+        ThemePreference::Light => workspace_text(lang, "Light", "Terang"),
+    }
+}
+
+fn appearance_copy(lang: UiLang) -> (&'static str, &'static str, &'static str) {
+    (
+        workspace_text(lang, "Appearance", "Tampilan"),
+        workspace_text(lang, "Theme", "Tema"),
+        workspace_text(
+            lang,
+            "Auto follows your system appearance.",
+            "Otomatis mengikuti tampilan sistem Anda.",
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_settings_copy_renders_en_and_id() {
+        assert_eq!(
+            appearance_copy(UiLang::En),
+            (
+                "Appearance",
+                "Theme",
+                "Auto follows your system appearance.",
+            )
+        );
+        assert_eq!(
+            appearance_copy(UiLang::Id),
+            (
+                "Tampilan",
+                "Tema",
+                "Otomatis mengikuti tampilan sistem Anda.",
+            )
+        );
+        assert_eq!(theme_pref_label(UiLang::En, ThemePreference::Auto), "Auto");
+        assert_eq!(
+            theme_pref_label(UiLang::Id, ThemePreference::Auto),
+            "Otomatis"
+        );
+        assert_eq!(theme_pref_label(UiLang::En, ThemePreference::Dark), "Dark");
+        assert_eq!(theme_pref_label(UiLang::Id, ThemePreference::Dark), "Gelap");
+        assert_eq!(
+            theme_pref_label(UiLang::En, ThemePreference::Light),
+            "Light"
+        );
+        assert_eq!(
+            theme_pref_label(UiLang::Id, ThemePreference::Light),
+            "Terang"
+        );
+    }
+
+    #[test]
+    fn shell_frame_geometry_aligns_cutout_arc_and_clamps_small_bounds() {
+        let bounds = Bounds::new(point(px(54.0), px(44.0)), size(px(800.0), px(600.0)));
+        let geom = shell_frame_geometry(bounds, SHELL_RADIUS).expect("valid shell bounds");
+        assert_eq!(geom.radius, SHELL_RADIUS);
+        // Each cutout circle shares its corner's arc center with the 1 px outer border.
+        let r = px(SHELL_RADIUS);
+        let arc_centers = [
+            bounds.origin + point(r, r),
+            point(bounds.bottom_right().x - r, bounds.origin.y + r),
+            point(bounds.origin.x + r, bounds.bottom_right().y - r),
+            bounds.bottom_right() - point(r, r),
+        ];
+        for (cutout, center) in geom.cutout_bounds.iter().zip(arc_centers) {
+            assert_eq!(
+                cutout.origin + point(px(geom.cutout_radius), px(geom.cutout_radius)),
+                center
+            );
+        }
+        // Cutout quads stay corner-local: their area does not grow with the shell.
+        let huge = Bounds::new(point(px(54.0), px(44.0)), size(px(3800.0), px(2100.0)));
+        let huge_geom = shell_frame_geometry(huge, SHELL_RADIUS).expect("valid shell bounds");
+        for (a, b) in geom
+            .cutout_bounds
+            .iter()
+            .zip(huge_geom.cutout_bounds.iter())
+        {
+            assert_eq!(a.size, b.size);
+            assert!(f32::from(a.size.width) <= 4.0 * SHELL_RADIUS);
+        }
+        // Border draws stay local too: corner rings keep their size, and each
+        // straight edge is 1 px thick, so no border draw covers the interior.
+        for (a, b) in geom
+            .border_corners
+            .iter()
+            .zip(huge_geom.border_corners.iter())
+        {
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.size, size(px(2.0 * SHELL_RADIUS), px(2.0 * SHELL_RADIUS)));
+        }
+        for edge in huge_geom.border_edges {
+            let thin = f32::from(edge.size.width).min(f32::from(edge.size.height));
+            assert_eq!(thin, SHELL_RADIUS);
+            for mask in huge_geom.corner_masks {
+                assert!(!edge.intersects(&mask), "edge overlaps a corner mask");
+            }
+        }
+        // Cutout inner arc sits at `r - 0.5`: transparent inside `r - 1.0`, opaque outside `r`.
+        assert_eq!(geom.cutout_radius - geom.cutout_border, SHELL_RADIUS - 0.5);
+        // Cutout outer circle encloses the sharp corner vertex at `r * sqrt(2)`.
+        assert!(geom.cutout_radius > SHELL_RADIUS * std::f32::consts::SQRT_2);
+        for mask in geom.corner_masks {
+            assert_eq!(mask.size, size(px(SHELL_RADIUS), px(SHELL_RADIUS)));
+            assert!(mask.origin.x >= bounds.origin.x && mask.origin.y >= bounds.origin.y);
+            assert!(
+                mask.bottom_right().x <= bounds.bottom_right().x
+                    && mask.bottom_right().y <= bounds.bottom_right().y
+            );
+        }
+
+        let small = Bounds::new(point(px(0.0), px(0.0)), size(px(12.0), px(16.0)));
+        assert_eq!(
+            shell_frame_geometry(small, SHELL_RADIUS).unwrap().radius,
+            6.0
+        );
+        assert!(
+            shell_frame_geometry(
+                Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(100.0))),
+                SHELL_RADIUS
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn activity_controls_move_to_feed_at_480_and_1020_with_side_inspector() {
+        // 480 px minimum viewport (stacked sidebar, overlay inspector).
+        let at_480 = workspace_canvas_width(480.0, true, false);
+        assert_eq!(at_480, 480.0 - SHELL_CHROME_W);
+        assert!(!crate::ui::subbar::activity_controls_fit_subbar(at_480));
+
+        // 1020 px with the side inspector open, both with sidebar docked and closed.
+        let at_1020_docked = workspace_canvas_width(1020.0, false, true);
+        assert_eq!(
+            at_1020_docked,
+            1020.0 - SHELL_CHROME_W - SIDEBAR_WIDTH - INSPECTOR_SLOT_WIDTH
+        );
+        assert!(!crate::ui::subbar::activity_controls_fit_subbar(
+            at_1020_docked
+        ));
+
+        let at_1020_sidebar_closed = workspace_canvas_width(1020.0, true, true);
+        assert_eq!(
+            at_1020_sidebar_closed,
+            1020.0 - SHELL_CHROME_W - INSPECTOR_SLOT_WIDTH
+        );
+        assert!(!crate::ui::subbar::activity_controls_fit_subbar(
+            at_1020_sidebar_closed
+        ));
+
+        // 1120 px default window with sidebar docked and inspector closed keeps controls in subbar.
+        let at_1120_default = workspace_canvas_width(1120.0, false, false);
+        assert_eq!(at_1120_default, 1120.0 - SHELL_CHROME_W - SIDEBAR_WIDTH);
+        assert!(crate::ui::subbar::activity_controls_fit_subbar(
+            at_1120_default
+        ));
+    }
+
+    #[test]
+    fn activity_feed_keeps_usable_height_at_minimum_window_with_stacked_sidebar() {
+        let min_h = super::super::window::WINDOW_MIN_H;
+        let cap_at_min = stacked_sidebar_max_height(min_h, true);
+        assert!(cap_at_min > 0.0);
+        assert!(cap_at_min < crate::ui::sidebar::STACKED_SIDEBAR_MAX_H);
+        let remaining = activity_feed_min_height(min_h, true);
+        assert!(
+            remaining >= MIN_FEED_H,
+            "expected at least {MIN_FEED_H} px feed height at 480x420 with stacked sidebar expanded, got {remaining}"
+        );
+
+        // When the window has enough height, the stacked sidebar keeps its full 260 px cap.
+        let full_room_h = workspace_vertical_chrome(true)
+            + MIN_FEED_H
+            + crate::ui::sidebar::STACKED_SIDEBAR_MAX_H;
+        assert_eq!(
+            stacked_sidebar_max_height(full_room_h, true),
+            crate::ui::sidebar::STACKED_SIDEBAR_MAX_H
+        );
+        assert!(
+            stacked_sidebar_max_height(full_room_h - 1.0, true)
+                < crate::ui::sidebar::STACKED_SIDEBAR_MAX_H
+        );
+        assert_eq!(
+            stacked_sidebar_max_height(720.0, true),
+            crate::ui::sidebar::STACKED_SIDEBAR_MAX_H
+        );
+        assert!(activity_feed_min_height(720.0, true) >= MIN_FEED_H);
+
+        // Without the Pulse bar (Timeline), the stacked sidebar gets more room while still preserving MIN_FEED_H.
+        let timeline_cap = stacked_sidebar_max_height(min_h, false);
+        assert!(timeline_cap > cap_at_min);
+        assert!(min_h - workspace_vertical_chrome(false) - timeline_cap >= MIN_FEED_H);
     }
 }
