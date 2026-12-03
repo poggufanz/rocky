@@ -255,12 +255,16 @@ fn middle_truncate_filename(name: &str, budget: usize) -> String {
         head_used += cell_width(c);
         head_len += 1;
     }
-    // Never cut inside a displayed character: the tail must not open with a mark or joiner
-    // (it would attach to the ellipsis), and the head must not end on a joiner.
-    while tail_len > 0 && cell_width(chars[chars.len() - tail_len]) == 0 {
+    // Never cut inside a displayed character: a cut may not sit next to a mark, joiner or
+    // selector, or after a joiner, so a joined emoji (👩‍💻) or a decomposed accent stays whole
+    // or goes whole.
+    let splits = |i: usize| {
+        i > 0 && i < chars.len() && (cell_width(chars[i]) == 0 || chars[i - 1] == '\u{200D}')
+    };
+    while tail_len > 0 && splits(chars.len() - tail_len) {
         tail_len -= 1;
     }
-    while head_len > 0 && chars[head_len - 1] == '\u{200D}' {
+    while head_len > 0 && splits(head_len) {
         head_len -= 1;
     }
 
@@ -1679,8 +1683,22 @@ mod tests {
         let tail = res.display.rsplit('\u{2026}').next().unwrap();
         assert!(!tail.starts_with('\u{0301}'), "{:?}", res.display);
         assert!(res.display.ends_with("xx.json"));
+        // Every retained joined emoji is complete: woman, joiner and laptop counts match.
+        let whole = |s: &str| {
+            let n = |c| s.chars().filter(|&x| x == c).count();
+            n('\u{1F469}') == n('\u{200D}') && n('\u{200D}') == n('\u{1F4BB}')
+        };
+        for path in [
+            "/home/dev/.config/opencode/opencode-workspace-team-developer-profile-\u{1F469}\u{200D}\u{1F4BB}.json",
+            "C:\\Users\\dev\\.config\\opencode\\opencode-workspace-team-developer-profile-\u{1F469}\u{200D}\u{1F4BB}.json",
+        ] {
+            let res = format_plan_path(path, None, budget_820);
+            assert!(whole(&res.display), "{:?}", res.display);
+            assert!(res.display.ends_with(".json"));
+        }
         let joined = format!("/p/{}.json", "\u{1F469}\u{200D}\u{1F4BB}".repeat(12));
         let res = format_plan_path(&joined, None, budget_820);
+        assert!(whole(&res.display), "{:?}", res.display);
         for part in res.display.split('\u{2026}') {
             assert!(
                 !part.starts_with('\u{200D}') && !part.ends_with('\u{200D}'),
