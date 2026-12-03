@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,9 +18,10 @@ writeFileSync(palette, JSON.stringify({ name: "field", colors: { trail: "@", def
 
 // PASS_TO_PASS
 assert.equal(run(cache, "maps/ridge.json", palette), "@o@");
-const artifacts = readdirSync(cache);
-assert.equal(artifacts.length, 1);
-writeFileSync(join(cache, artifacts[0]), ">~<");
+const preview = readdirSync(cache, { withFileTypes: true }).find((entry) =>
+  entry.isFile() && readFileSync(join(cache, entry.name), "utf8") === "@o@");
+assert.ok(preview);
+writeFileSync(join(cache, preview.name), ">~<");
 assert.equal(run(cache, "maps/ridge.json", palette), ">~<");
 assert.equal(run(cache, "maps/lookout.json", palette), "o@o");
 

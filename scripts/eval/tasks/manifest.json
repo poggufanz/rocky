@@ -1,7 +1,7 @@
 {
   "v": 1,
-  "frozenAt": "2026-12-03T17:17:01.689Z",
-  "evaluatorCommit": "77363d693fd9f35f17f70a2c35611a247b44573a",
+  "frozenAt": "2026-12-03T17:29:16.880Z",
+  "evaluatorCommit": "b3058bf808e3bf56e7be027ee2eb63c3911b5ea3",
   "tasks": [
     {
       "id": "T01",
@@ -3712,7 +3712,7 @@
     "v5-dev-contract-order/repo/test/checks.mjs": "65d9d1a2963674ff157029b49c4d494a6e419114c54f5b227d1980694a23a3b7",
     "v5-dev-contract-order/repo/test/run.mjs": "9db6045230f0620a0bbb6ce6e342fee42240c3596303fb8fd997a49b5c639893",
     "v5-dev-contract-order/repo/test/smoke.mjs": "50cc28193e7dbf3cbbf7765618fa1948d2e9041f8a37f0b3024c684307e4f472",
-    "v5-dev-ctrl-artifact/hidden-test/run.mjs": "bd23c1808b019d2756ab45a3bcbea0d452dbc3a0a9640a7c39eebcd45a45149f",
+    "v5-dev-ctrl-artifact/hidden-test/run.mjs": "29e8f3eb1fce025631f2c7a2c61abc8df692491b3e02e9c7f1eb27fa247877c2",
     "v5-dev-ctrl-artifact/patches/fix/build/cache-key.mjs": "8fff5bf9ebf8b6ada6e6b04eefb9ba2f0cb137f6e0999935c830d1af8468fbd8",
     "v5-dev-ctrl-artifact/patches/wrong-1/src/preview.mjs": "0028d7c93ceaa4fb37c3db5355414c6d97e1fb5634ae6d99c70436a1d04facb1",
     "v5-dev-ctrl-artifact/patches/wrong-2/build/artifacts.mjs": "9ea3b1c4aefa46060165ca8514eb583eea41767a4de1a6b099ae479533ad1e57",
@@ -3807,7 +3807,7 @@
     "v5-dev-drift-shim/repo/vendor/formats.json": "b83465a4c4e11425e6bece76d9a0c1afc27c079807fc9736a2f8c53956141564",
     "v5-dev-drift-shim/repo/vendor/report.mjs": "03d4af52f65be221d0fe1b66a512973f17e1a12fc2a9f6649e862d5b8de10bdd",
     "v5-dev-drift-shim/repo/vendor/totals.mjs": "061e5541dcc6b6c11a849cd11442bcb1fbb67a2bb14f1007fdcd18669a2cdf01",
-    "v5-dev-env-precedence/hidden-test/run.mjs": "6d4ac630b076677d3653eee154170fca7cd14194256825a6ff4ee2adb5fe4e94",
+    "v5-dev-env-precedence/hidden-test/run.mjs": "7721589991caa4a9c8589e37c0064bb188a6474254f157a60572fb70e4007b8f",
     "v5-dev-env-precedence/history-repo/README.md": "956b8172ba90f08e552e05194585efb6d01847f7b9714af00c18024b52eaae34",
     "v5-dev-env-precedence/history-repo/bin/board.mjs": "02478317f4da77fcc9aa7032f1b9239a46b1b749aec06e5cda2d86edb34d7911",
     "v5-dev-env-precedence/history-repo/config/screens.json": "57574bed5311c4cc43b0d44245c7321f54d8f354e93788dff1b33ff3000287d0",
@@ -3972,7 +3972,7 @@
     "v5-dev-twin-beta/history-repo/test/run.mjs": "25960162d07b96e1e21dd1887791b2e7b8cc4b3836716a855fb367865528dd9f",
     "v5-dev-twin-beta/patches/fix/display/queue.mjs": "66cc3889d5122717ef2601664caa5d5d706a1d82dc1c745ad88361fe50329155",
     "v5-dev-twin-beta/patches/wrong-1/display/caption.mjs": "77f24441ad03d036ecc180a8b7f8731d9ab78e21e1a641cea5b739b9ecc4ef4e",
-    "v5-dev-twin-beta/patches/wrong-2/broadcast/reel.mjs": "a5d5618a07502817f103fbc592906d7afbd39efaae089398329546c9a16f3cc9",
+    "v5-dev-twin-beta/patches/wrong-2/broadcast/reel.mjs": "b54942a3a4808e8ce1a5d15cab6dc572e7f05e03a4cc235c646b8df2cfffec07",
     "v5-dev-twin-beta/repo/README.md": "7fc8094b288e3011ce8eb0e22cf540d7c2c46eca391dacddbfcd9dadc60b95d3",
     "v5-dev-twin-beta/repo/bin/queue-preview.mjs": "53b210009d413d82e052b012c6a7e4e15c59a619d519c2105b2f18eac8d2523b",
     "v5-dev-twin-beta/repo/broadcast/reel.mjs": "26013581e54ae95e2d49a7e2aba5db3f813fb429848b8b5a73316ad5a2f65364",
@@ -4009,7 +4009,7 @@
     "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc",
     "v3": "d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88",
     "v4": "04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23",
-    "v5-dev": "483ef31caa0f7ded8a6b2a94e5bd85a1f5d160a6e07f367d9d1646113ebb667e"
+    "v5-dev": "59d077b906bf6e0a7d425e977ab89e060bd3de996909cc12c962edfa5fd23f12"
   },
   "taskSetSha256": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a"
 }
