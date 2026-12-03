@@ -40,7 +40,7 @@ pub const fn custom_caption() -> bool {
 }
 
 /// The mark from the app icon, decoded once.
-fn mark() -> Arc<Image> {
+pub(crate) fn mark() -> Arc<Image> {
     static MARK: OnceLock<Arc<Image>> = OnceLock::new();
     MARK.get_or_init(|| {
         Arc::new(Image::from_bytes(

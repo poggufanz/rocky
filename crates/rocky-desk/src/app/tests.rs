@@ -1360,3 +1360,23 @@ fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
         );
     });
 }
+
+#[test]
+fn shows_backdrop_follows_consent_split_width() {
+    use crate::ui::consent::CONSENT_SPLIT_BELOW;
+
+    with_test_desk_view(|desk| {
+        desk.ctl.view = View::Consent;
+        assert!(desk.shows_backdrop(1120.0));
+        assert!(desk.shows_backdrop(CONSENT_SPLIT_BELOW));
+        assert!(!desk.shows_backdrop(CONSENT_SPLIT_BELOW - 1.0));
+        assert!(!desk.shows_backdrop(480.0));
+
+        desk.ctl.view = View::Removed;
+        assert!(!desk.shows_backdrop(1120.0));
+
+        desk.ctl.view = View::Agents;
+        assert!(desk.shows_backdrop(480.0));
+        assert!(desk.shows_backdrop(1120.0));
+    });
+}

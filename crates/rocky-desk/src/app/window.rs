@@ -502,7 +502,9 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     // ponytail: notify re-renders the whole view at ~5 fps while focused (100 ms pump first sees the 140 ms step at 200 ms); move the backdrop into its own cached entity if idle CPU shows it.
                                     let elapsed_ms = u64::try_from(started.elapsed().as_millis())
                                         .unwrap_or(u64::MAX);
-                                    let live = active && surface.visible && v.shows_backdrop();
+                                    let live = active
+                                        && surface.visible
+                                        && v.shows_backdrop(surface.width);
                                     if v.dither.tick(
                                         elapsed_ms,
                                         live,

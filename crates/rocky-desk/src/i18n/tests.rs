@@ -1384,3 +1384,75 @@ fn numbered_diff_label_renders_in_both_languages() {
         "Diff 2"
     );
 }
+
+#[test]
+fn consent_screen_copy_renders_in_both_languages() {
+    let cases = [
+        (
+            SetupMsg::ConsentHeading,
+            "Observe what your agents actually change.",
+            "Amati apa yang benar-benar diubah agen Anda.",
+        ),
+        (SetupMsg::ConsentLocalOnly, "Local only", "Hanya lokal"),
+        (
+            SetupMsg::ConsentSubtitle,
+            "Rocky records agent hook events on this device.",
+            "Rocky merekam event hook agen di perangkat ini.",
+        ),
+        (
+            SetupMsg::ConsentScopeHeading,
+            "Local observation scope",
+            "Cakupan pengamatan lokal",
+        ),
+        (
+            SetupMsg::ConsentAgree,
+            "Enable local hooks",
+            "Aktifkan hook lokal",
+        ),
+        (SetupMsg::ConsentLater, "Skip for now", "Lewati dulu"),
+        (SetupMsg::ConsentExampleTag, "Example", "Contoh"),
+        (
+            SetupMsg::ConsentExampleStepEdit,
+            "Edit src/pad.js",
+            "Edit src/pad.js",
+        ),
+        (
+            SetupMsg::ConsentExampleStepFail,
+            "Test \u{00b7} exit 1",
+            "Tes \u{00b7} exit 1",
+        ),
+        (
+            SetupMsg::ConsentExampleStepFix,
+            "Fix src/pad.js +1 \u{2212}1",
+            "Perbaiki src/pad.js +1 \u{2212}1",
+        ),
+        (
+            SetupMsg::ConsentExampleStepPass,
+            "Test \u{00b7} pass",
+            "Tes \u{00b7} lolos",
+        ),
+        (SetupMsg::ConsentExampleRecordedLabel, "Recorded", "Terekam"),
+        (
+            SetupMsg::ConsentExampleRecordedDetail,
+            "src/pad.js +1 \u{2212}1 \u{00b7} 1 retry before pass",
+            "src/pad.js +1 \u{2212}1 \u{00b7} 1 kali ulang sebelum lolos",
+        ),
+        (
+            SetupMsg::ConsentExampleAgentQuote,
+            "Fixed the off-by-one padding bug and verified the tests.",
+            "Memperbaiki bug padding off-by-one dan memverifikasi tes.",
+        ),
+    ];
+    for (msg, expected_en, expected_id) in cases {
+        let en_text = setup_en(&msg);
+        let id_text = setup_id(&msg);
+        assert_eq!(en_text, expected_en, "{msg:?}");
+        assert_eq!(id_text, expected_id, "{msg:?}");
+        assert!(
+            !id_text.to_lowercase().contains("kamu"),
+            "Indonesian copy must use Anda, never kamu: {id_text}"
+        );
+    }
+    assert_eq!(card_text(UiLang::En, &CardMsg::AgentSaid), "Agent said");
+    assert_eq!(card_text(UiLang::Id, &CardMsg::AgentSaid), "Kata agen");
+}

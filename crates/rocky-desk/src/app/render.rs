@@ -22,7 +22,7 @@ use crate::theme_pref::ThemePreference;
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
-use crate::ui::consent::consent_screen;
+use crate::ui::consent::{consent_screen, consent_split};
 use crate::ui::dither_bg::{DitherMode, dither_backdrop};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
@@ -322,8 +322,12 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
 impl DeskView {
     /// Whether the current view paints the dither backdrop; the pump only
     /// steps the clock while this holds, so other screens stay idle.
-    pub(super) fn shows_backdrop(&self) -> bool {
-        !matches!(self.ctl.view, View::Consent | View::Removed)
+    pub(super) fn shows_backdrop(&self, width: f32) -> bool {
+        match self.ctl.view {
+            View::Removed => false,
+            View::Consent => consent_split(width),
+            _ => true,
+        }
     }
 }
 
@@ -346,6 +350,8 @@ impl Render for DeskView {
                     theme,
                     &self.consent,
                     lang,
+                    width,
+                    self.dither.phase(),
                     cx.listener(|this, _, _, cx| {
                         this.consent.autostart = !this.consent.autostart;
                         cx.notify();
