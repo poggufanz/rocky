@@ -304,6 +304,9 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 theme_path,
                 flow_hover: None,
                 atlas: Default::default(),
+                last_viewport_size: None,
+                #[cfg(test)]
+                viewport_override: None,
                 legend_anchor_bounds: Default::default(),
                 legend_closing_click: false,
                 atlas_copied_until: None,

@@ -1067,6 +1067,8 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         theme_path: dir.path().join("theme"),
         flow_hover: None,
         atlas: Default::default(),
+        last_viewport_size: None,
+        viewport_override: None,
         legend_anchor_bounds: Default::default(),
         legend_closing_click: false,
         atlas_copied_until: None,
@@ -2506,10 +2508,188 @@ fn timeline_legend_fits_480x420_with_populated_stacked_sidebar() {
     target_os = "linux",
     ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
 )]
+fn legend_closes_and_clears_anchor_when_window_resizes_from_stacked_to_docked() {
+    use gpui::AppContext;
+
+    use crate::ui::atlas::AtlasAction;
+    use crate::ui::sidebar::{SidebarPlacement, sidebar_placement};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = gpui::WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            let any_window: gpui::AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+
+            // Populate enough repositories/sessions that the stacked sidebar reaches its cap at 480x420.
+            handle
+                .update(cx, |desk, window, cx| {
+                    let agents: Vec<_> = (0..8)
+                        .map(|i| {
+                            let mut a = test_agent(&format!("s-{i}"), Status::Working, 2_000 - i);
+                            let root = format!("/repos/proj-{i}");
+                            a.repo.root = Some(root.clone());
+                            a.repo.main_root = Some(root);
+                            a.repo.name = format!("proj-{i}");
+                            a
+                        })
+                        .collect();
+                    desk.ctl.model.apply(ServerMsg::Snapshot {
+                        agents,
+                        aggregate: Status::Working,
+                        health: Health::default(),
+                        settings: Settings::default(),
+                        repo_pending: Vec::new(),
+                        translate: TranslateStatus::default(),
+                        syntax: Default::default(),
+                    });
+                    desk.viewport_override = Some((480.0, 420.0));
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
+                    desk.compact_projects_open = true;
+                    assert_eq!(
+                        sidebar_placement(Tab::Flow, 480.0, desk.sidebar_open),
+                        Some(SidebarPlacement::Stacked)
+                    );
+                })
+                .unwrap();
+
+            // Paint the 480x420 stacked layout first so `last_viewport_size` and `?` bounds settle,
+            // then open the legend and paint once.
+            draw(cx);
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            let stacked_anchor = handle
+                .read_with(cx, |desk, _| {
+                    assert!(desk.atlas.legend_open);
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("stacked render captures legend hooks");
+                    assert!(hooks.popover_rendered.get());
+                    assert!(
+                        hooks
+                            .popover_layout
+                            .get()
+                            .expect("stacked popover layout")
+                            .open_upward
+                    );
+                    let anchor = desk
+                        .legend_anchor_bounds
+                        .get()
+                        .expect("prepaint measures ? anchor bounds");
+                    assert!(
+                        f32::from(anchor.top()) > 150.0,
+                        "stacked ? button should sit below the populated stacked sidebar: {anchor:?}"
+                    );
+                    anchor
+                })
+                .unwrap();
+
+            // Resize to 760x420 (docked sidebar) and render once: legend closes and no popover mounts.
+            handle
+                .update(cx, |desk, _, _| {
+                    assert_eq!(
+                        sidebar_placement(Tab::Flow, 760.0, desk.sidebar_open),
+                        Some(SidebarPlacement::Docked)
+                    );
+                    desk.viewport_override = Some((760.0, 420.0));
+                })
+                .unwrap();
+            draw(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(
+                        !desk.atlas.legend_open,
+                        "window resize must close the open legend"
+                    );
+                    let hooks = desk
+                        .last_legend_hooks
+                        .as_ref()
+                        .expect("resized render captures legend hooks");
+                    assert!(
+                        !hooks.popover_rendered.get(),
+                        "no legend popover may mount on the resize frame"
+                    );
+                    let new_anchor = desk
+                        .legend_anchor_bounds
+                        .get()
+                        .expect("prepaint measures docked ? anchor");
+                    assert!(
+                        new_anchor.top() < stacked_anchor.top(),
+                        "docked ? anchor must replace stale stacked anchor: old={stacked_anchor:?}, new={new_anchor:?}"
+                    );
+                })
+                .unwrap();
+
+            // Reopening at the stable 760x420 size keeps the legend open and opens downward.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_atlas_action(AtlasAction::SetLegend(true), window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(desk.atlas.legend_open);
+                    let hooks = desk.last_legend_hooks.as_ref().unwrap();
+                    assert!(hooks.popover_rendered.get());
+                    assert!(
+                        !hooks
+                            .popover_layout
+                            .get()
+                            .expect("docked popover layout")
+                            .open_upward
+                    );
+                })
+                .unwrap();
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(
+        done.get(),
+        "headless GPUI legend resize test did not finish"
+    );
+}
+
+// GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
 fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
     use gpui::{AppContext, KeyDownEvent, Keystroke, point, px};
-
-    use crate::ui::sidebar::reveal_focused_offset;
+    use rocky_proto::cards::{
+        Block, BlockVia, Card, CardStatus, Coverage, CoverageState, Importance,
+    };
 
     let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let done = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -2533,10 +2713,83 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
 
             handle
                 .update(cx, |desk, window, cx| {
+                    desk.viewport_override = Some((480.0, 420.0));
+                    // Populate Timeline with a session, steps, and recorded cards so the scroller overflows.
+                    let mut agent = test_agent("s1", Status::Working, 2_000);
+                    agent.repo.root = Some("/repos/rocky".into());
+                    agent.repo.main_root = Some("/repos/rocky".into());
+                    agent.repo.name = "rocky".into();
+                    let key = agent.key.clone();
+                    desk.ctl.model.apply(ServerMsg::Snapshot {
+                        agents: vec![agent],
+                        aggregate: Status::Working,
+                        health: Health::default(),
+                        settings: Settings::default(),
+                        repo_pending: Vec::new(),
+                        translate: TranslateStatus::default(),
+                        syntax: Default::default(),
+                    });
+                    desk.ctl.model.apply(ServerMsg::Timeline {
+                        id: 1,
+                        key,
+                        entries: vec![
+                            turn_start_entry(1_800),
+                            tool_step(1_850),
+                            tool_step(1_880),
+                        ],
+                    });
+                    for idx in 0..8 {
+                        desk.cards.history.on_push(Card {
+                            v: 1,
+                            card_id: format!("c-{idx}"),
+                            rev: 1,
+                            repo_id: "/repos/rocky".into(),
+                            root: "/repos/rocky".into(),
+                            main_root: Some("/repos/rocky".into()),
+                            branch: Some("main".into()),
+                            session_id: "s1".into(),
+                            agent_id: String::new(),
+                            agent_type: String::new(),
+                            parent_card_id: None,
+                            started_ms: 1_500 + idx * 10,
+                            ended_ms: Some(1_505 + idx * 10),
+                            status: CardStatus::Done,
+                            prompt: format!("Edit file {idx}"),
+                            prompt_truncated: false,
+                            importance: Importance::None,
+                            blocks: vec![Block {
+                                seq: 1,
+                                path: format!("src/file_{idx}.rs"),
+                                symbol: None,
+                                labels: Vec::new(),
+                                importance: Importance::None,
+                                via: BlockVia::Edit,
+                                tool_use_ids: Vec::new(),
+                                bash: None,
+                                before: None,
+                                after: None,
+                                recorded: true,
+                                line: None,
+                                added: Some(1),
+                                removed: Some(0),
+                                quote: None,
+                            }],
+                            more_count: 0,
+                            flow: Vec::new(),
+                            flow_more: 0,
+                            outside_count: 0,
+                            coverage: Coverage {
+                                state: CoverageState::Full,
+                                reasons: Vec::new(),
+                            },
+                            reads: Vec::new(),
+                            reads_more: 0,
+                            sequence: None,
+                        });
+                    }
                     desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
                 })
                 .unwrap();
-            // Headless viewport width is 0 (< 760 px), so Timeline controls render inside the scroller.
             any_window
                 .update(cx, |_, window, cx| {
                     window.draw(cx).clear();
@@ -2565,19 +2818,21 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
                         );
                     }
 
-                    // Scroll Timeline down, then dispatch real Tab / Shift+Tab through `on_root_key_at_width`.
+                    let viewport = desk.timeline_scroll.bounds();
+                    let max_scroll = f32::from(desk.timeline_scroll.max_offset().height);
+                    assert!(
+                        f32::from(viewport.size.height) > 40.0,
+                        "Timeline scroller viewport must have positive height: {viewport:?}"
+                    );
+                    assert!(
+                        max_scroll > 80.0,
+                        "Timeline scroller must overflow so controls can scroll off-screen: max_scroll={max_scroll}"
+                    );
+
                     let ws_nav = render::WorkspaceNav {
                         timeline: Some(nav.clone()),
                         ..Default::default()
                     };
-                    desk.timeline_scroll.set_offset(point(px(0.0), px(-120.0)));
-                    let focus_win_10 = nav
-                        .focus_handle_of("timeline-focus:atlas-window-10")
-                        .expect("focus handle")
-                        .clone();
-                    focus_win_10.focus(window);
-                    assert!(nav.reveal_focused(&desk.timeline_scroll, window));
-
                     let tab = KeyDownEvent {
                         keystroke: Keystroke::parse("tab").unwrap(),
                         is_held: false,
@@ -2586,34 +2841,68 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
                         keystroke: Keystroke::parse("shift-tab").unwrap(),
                         is_held: false,
                     };
-                    desk.on_root_key_at_width(&tab, &ws_nav, 480.0, window, cx);
-                    desk.on_root_key_at_width(&shift_tab, &ws_nav, 480.0, window, cx);
+                    let focus_win_10 = nav
+                        .focus_handle_of("timeline-focus:atlas-window-10")
+                        .expect("10m focus handle")
+                        .clone();
+                    let focus_win_30 = nav
+                        .focus_handle_of("timeline-focus:atlas-window-30")
+                        .expect("30m focus handle")
+                        .clone();
+                    let bounds_10 = nav.bounds_of("timeline-focus:atlas-window-10").unwrap();
+                    let bounds_30 = nav.bounds_of("timeline-focus:atlas-window-30").unwrap();
 
-                    // Pure reveal math confirms both Tab (scrolling down) and Shift+Tab (scrolling up)
-                    // bring off-screen Timeline segments inside a 140 px narrow viewport.
-                    let segments = vec![
-                        Some(12.0..40.0), // 10m
-                        Some(12.0..40.0), // 30m
-                        Some(12.0..40.0), // 2h
-                        Some(48.0..76.0), // Timeline (wrapped row 2)
-                        Some(48.0..76.0), // Turn steps (wrapped row 2)
-                    ];
-                    let viewport = 0.0..140.0;
-                    // Scrolled down past the controls (-200 px): Shift+Tab onto row 2 (48..76) scrolls back up.
-                    assert_eq!(
-                        reveal_focused_offset(Some(4), &segments, viewport.clone(), -200.0, 400.0),
-                        Some(-48.0)
+                    // Scroll controls completely off-screen above the viewport, focus 10m, then press Tab.
+                    let offscreen_y = -max_scroll;
+                    desk.timeline_scroll
+                        .set_offset(point(px(0.0), px(offscreen_y)));
+                    focus_win_10.focus(window);
+                    assert!(
+                        f32::from(bounds_30.bottom()) + offscreen_y < f32::from(viewport.top()),
+                        "30m segment must start off-screen above viewport before Tab"
                     );
-                    // Shift+Tab onto row 1 (12..40) reveals the top row.
-                    assert_eq!(
-                        reveal_focused_offset(Some(0), &segments, viewport.clone(), -48.0, 400.0),
-                        Some(-12.0)
+
+                    desk.on_root_key_at_width(&tab, &ws_nav, 480.0, window, cx);
+                    assert!(
+                        focus_win_30.is_focused(window),
+                        "Tab from 10m must focus 30m"
                     );
-                    // Tab onto a control below the current viewport reveals it downward.
-                    let lower = vec![Some(12.0..40.0), Some(150.0..178.0)];
-                    assert_eq!(
-                        reveal_focused_offset(Some(1), &lower, viewport, 0.0, 400.0),
-                        Some(-38.0)
+                    let after_tab_y = f32::from(desk.timeline_scroll.offset().y);
+                    assert!(
+                        after_tab_y > offscreen_y,
+                        "Tab must scroll Timeline scroller up to reveal 30m: before={offscreen_y}, after={after_tab_y}"
+                    );
+                    assert!(
+                        f32::from(bounds_30.top()) + after_tab_y >= f32::from(viewport.top()) - 0.5
+                            && f32::from(bounds_30.bottom()) + after_tab_y
+                                <= f32::from(viewport.bottom()) + 0.5,
+                        "focused 30m segment must sit inside viewport after Tab: bounds={bounds_30:?}, offset={after_tab_y}, viewport={viewport:?}"
+                    );
+
+                    // Scroll off-screen again while 30m is focused, then press Shift+Tab back to 10m.
+                    desk.timeline_scroll
+                        .set_offset(point(px(0.0), px(offscreen_y)));
+                    assert!(
+                        f32::from(bounds_10.bottom()) + offscreen_y < f32::from(viewport.top()),
+                        "10m segment must start off-screen above viewport before Shift+Tab"
+                    );
+
+                    desk.on_root_key_at_width(&shift_tab, &ws_nav, 480.0, window, cx);
+                    assert!(
+                        focus_win_10.is_focused(window),
+                        "Shift+Tab from 30m must focus 10m"
+                    );
+                    let after_shift_tab_y = f32::from(desk.timeline_scroll.offset().y);
+                    assert!(
+                        after_shift_tab_y > offscreen_y,
+                        "Shift+Tab must scroll Timeline scroller up to reveal 10m: before={offscreen_y}, after={after_shift_tab_y}"
+                    );
+                    assert!(
+                        f32::from(bounds_10.top()) + after_shift_tab_y
+                            >= f32::from(viewport.top()) - 0.5
+                            && f32::from(bounds_10.bottom()) + after_shift_tab_y
+                                <= f32::from(viewport.bottom()) + 0.5,
+                        "focused 10m segment must sit inside viewport after Shift+Tab: bounds={bounds_10:?}, offset={after_shift_tab_y}, viewport={viewport:?}"
                     );
                 })
                 .unwrap();

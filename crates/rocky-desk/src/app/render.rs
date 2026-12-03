@@ -355,9 +355,21 @@ impl Render for DeskView {
         let lang = self.ctl.ui_lang;
         let now = now_ms();
         let view = self.ctl.view;
-        let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
-        let height = f32::from(viewport.height);
+        let (width, height) = {
+            #[cfg(test)]
+            {
+                self.viewport_override.unwrap_or_else(|| {
+                    let viewport = window.viewport_size();
+                    (f32::from(viewport.width), f32::from(viewport.height))
+                })
+            }
+            #[cfg(not(test))]
+            {
+                let viewport = window.viewport_size();
+                (f32::from(viewport.width), f32::from(viewport.height))
+            }
+        };
+        self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
@@ -421,11 +433,16 @@ impl Render for DeskView {
             self.root_focus.focus(window);
         }
 
-        let mut root = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
+        let root_sized = div().relative().flex().flex_col();
+        #[cfg(test)]
+        let root_sized = if let Some((w, h)) = self.viewport_override {
+            root_sized.w(px(w)).h(px(h))
+        } else {
+            root_sized.size_full()
+        };
+        #[cfg(not(test))]
+        let root_sized = root_sized.size_full();
+        let mut root = root_sized
             .bg(rgb(if workspace {
                 theme.bg_shell
             } else {
@@ -526,6 +543,19 @@ impl DeskView {
             ConsentAction::Done => self.toggle_view(cx),
             ConsentAction::Retry => self.retry_consent_plan(cx),
         }
+    }
+
+    /// Closes the legend popover and clears its stored anchor whenever the window size changes.
+    pub(super) fn sync_viewport_size(&mut self, width: f32, height: f32) {
+        let current = (width, height);
+        if self.last_viewport_size.is_some_and(|prev| prev != current) {
+            self.legend_anchor_bounds.set(None);
+            if self.atlas.legend_open {
+                self.atlas.legend_open = false;
+                self.legend_closing_click = false;
+            }
+        }
+        self.last_viewport_size = Some(current);
     }
 
     /// True when the Timeline legend popover should paint and receive Escape (never over a modal or diff).
@@ -676,7 +706,7 @@ impl DeskView {
         cx.stop_propagation();
     }
 
-    fn workspace(
+    pub(super) fn workspace(
         &mut self,
         width: f32,
         height: f32,
@@ -685,6 +715,7 @@ impl DeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, WorkspaceNav) {
+        self.sync_viewport_size(width, height);
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();

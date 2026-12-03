@@ -311,6 +311,10 @@ struct DeskView {
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
     atlas: AtlasState,
+    /// Last rendered window viewport size; a resize closes the legend and clears its anchor.
+    last_viewport_size: Option<(f32, f32)>,
+    #[cfg(test)]
+    viewport_override: Option<(f32, f32)>,
     /// Measured window bounds of the `?` legend button for popover placement.
     legend_anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// True when the current left mouse-down on `?` started while the legend was open.

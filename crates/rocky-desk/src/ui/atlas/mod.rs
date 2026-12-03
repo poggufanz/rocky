@@ -446,9 +446,12 @@ pub(crate) fn timeline_legend_control<T: 'static>(
     let anchor_bounds = Rc::clone(&spec.anchor_bounds);
     let measured_button = div()
         .flex_none()
-        .on_children_prepainted(move |children, _, _| {
-            if let Some(bounds) = children.into_iter().next() {
+        .on_children_prepainted(move |children, window, _| {
+            if let Some(bounds) = children.into_iter().next()
+                && anchor_bounds.get() != Some(bounds)
+            {
                 anchor_bounds.set(Some(bounds));
+                window.refresh();
             }
         })
         .child(tip);
