@@ -57,11 +57,10 @@ pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector:
 
 struct ShellFrameGeometry {
     radius: f32,
-    cutout_bounds: Bounds<Pixels>,
+    cutout_bounds: [Bounds<Pixels>; 4],
     cutout_radius: f32,
     cutout_border: f32,
     corner_masks: [Bounds<Pixels>; 4],
-    edge_masks: [Bounds<Pixels>; 4],
 }
 
 fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFrameGeometry> {
@@ -75,14 +74,27 @@ fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFram
         return None;
     }
     let pad = r;
-    let cutout_bounds = Bounds::new(
-        point(bounds.origin.x - px(pad), bounds.origin.y - px(pad)),
-        size(
-            bounds.size.width + px(2.0 * pad),
-            bounds.size.height + px(2.0 * pad),
-        ),
-    );
     let cutout_radius = r + pad;
+    // One circle per corner, centered on that corner's arc center. Within its
+    // r x r mask it matches a shell-sized rounded rect, but its quad stays
+    // 4r x 4r however large the shell grows, so the fragment cost is constant.
+    let (x0, y0) = (bounds.origin.x + px(r), bounds.origin.y + px(r));
+    let (x1, y1) = (
+        bounds.bottom_right().x - px(r),
+        bounds.bottom_right().y - px(r),
+    );
+    let circle = |cx: Pixels, cy: Pixels| {
+        Bounds::new(
+            point(cx - px(cutout_radius), cy - px(cutout_radius)),
+            size(px(2.0 * cutout_radius), px(2.0 * cutout_radius)),
+        )
+    };
+    let cutout_bounds = [
+        circle(x0, y0),
+        circle(x1, y0),
+        circle(x0, y1),
+        circle(x1, y1),
+    ];
     // Inner arc at `r - 0.5` stays transparent inside the 1 px border (`r - 1.0`)
     // and paints opaque `bg_shell` outside the border's outer arc (`r`).
     let cutout_border = pad + SHELL_BORDER * 0.5;
@@ -105,30 +117,12 @@ fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFram
             corner_size,
         ),
     ];
-    let strip = SHELL_BORDER.max(r);
-    let top = Bounds::from_corners(
-        bounds.origin,
-        bounds.top_right() + point(Pixels::ZERO, px(strip)),
-    );
-    let bottom = Bounds::from_corners(
-        bounds.bottom_left() - point(Pixels::ZERO, px(strip)),
-        bounds.bottom_right(),
-    );
-    let left = Bounds::from_corners(
-        top.bottom_left(),
-        bottom.origin + point(px(SHELL_BORDER), Pixels::ZERO),
-    );
-    let right = Bounds::from_corners(
-        top.bottom_right() - point(px(SHELL_BORDER), Pixels::ZERO),
-        bottom.top_right(),
-    );
     Some(ShellFrameGeometry {
         radius: r,
         cutout_bounds,
         cutout_radius,
         cutout_border,
         corner_masks,
-        edge_masks: [top, right, bottom, left],
     })
 }
 
@@ -145,17 +139,17 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
             let shell_hsla = Hsla::from(rgb(bg_shell));
             let mut shell_clear = shell_hsla;
             shell_clear.a = 0.0;
-            let cutout = quad(
-                geom.cutout_bounds,
-                Corners::all(px(geom.cutout_radius)),
-                shell_clear,
-                Edges::all(px(geom.cutout_border)),
-                shell_hsla,
-                BorderStyle::Solid,
-            );
-            for mask in geom.corner_masks {
+            for (cutout_bounds, mask) in geom.cutout_bounds.into_iter().zip(geom.corner_masks) {
+                let cutout = quad(
+                    cutout_bounds,
+                    Corners::all(px(geom.cutout_radius)),
+                    shell_clear,
+                    Edges::all(px(geom.cutout_border)),
+                    shell_hsla,
+                    BorderStyle::Solid,
+                );
                 window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
-                    window.paint_quad(cutout.clone());
+                    window.paint_quad(cutout);
                 });
             }
 
@@ -170,11 +164,8 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
                 border_hsla,
                 BorderStyle::Solid,
             );
-            for mask in geom.edge_masks {
-                window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
-                    window.paint_quad(border.clone());
-                });
-            }
+            // One unmasked quad: the border only paints its own 1 px ring.
+            window.paint_quad(border);
         },
     )
     .absolute()
@@ -1003,11 +994,31 @@ mod tests {
         let bounds = Bounds::new(point(px(54.0), px(44.0)), size(px(800.0), px(600.0)));
         let geom = shell_frame_geometry(bounds, SHELL_RADIUS).expect("valid shell bounds");
         assert_eq!(geom.radius, SHELL_RADIUS);
-        // Cutout shares the exact corner center as the 1 px outer border.
-        assert_eq!(
-            geom.cutout_bounds.origin + point(px(geom.cutout_radius), px(geom.cutout_radius)),
-            bounds.origin + point(px(SHELL_RADIUS), px(SHELL_RADIUS))
-        );
+        // Each cutout circle shares its corner's arc center with the 1 px outer border.
+        let r = px(SHELL_RADIUS);
+        let arc_centers = [
+            bounds.origin + point(r, r),
+            point(bounds.bottom_right().x - r, bounds.origin.y + r),
+            point(bounds.origin.x + r, bounds.bottom_right().y - r),
+            bounds.bottom_right() - point(r, r),
+        ];
+        for (cutout, center) in geom.cutout_bounds.iter().zip(arc_centers) {
+            assert_eq!(
+                cutout.origin + point(px(geom.cutout_radius), px(geom.cutout_radius)),
+                center
+            );
+        }
+        // Cutout quads stay corner-local: their area does not grow with the shell.
+        let huge = Bounds::new(point(px(54.0), px(44.0)), size(px(3800.0), px(2100.0)));
+        let huge_geom = shell_frame_geometry(huge, SHELL_RADIUS).expect("valid shell bounds");
+        for (a, b) in geom
+            .cutout_bounds
+            .iter()
+            .zip(huge_geom.cutout_bounds.iter())
+        {
+            assert_eq!(a.size, b.size);
+            assert!(f32::from(a.size.width) <= 4.0 * SHELL_RADIUS);
+        }
         // Cutout inner arc sits at `r - 0.5`: transparent inside `r - 1.0`, opaque outside `r`.
         assert_eq!(geom.cutout_radius - geom.cutout_border, SHELL_RADIUS - 0.5);
         // Cutout outer circle encloses the sharp corner vertex at `r * sqrt(2)`.
