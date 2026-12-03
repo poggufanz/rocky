@@ -605,10 +605,10 @@ fn sky_plot_fits_the_card_in_a_narrow_window() {
 
 #[test]
 fn sky_card_width_respects_the_sidebar_and_the_column_cap() {
-    // Wide: 66 px rail/shell chrome, 240 px sidebar, and 380 px inspector.
+    // Wide: 66 px rail/shell chrome, 220 px sidebar, and 380 px inspector.
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(1400.0, false, true)),
-        1400.0 - 66.0 - 240.0 - 380.0 - 24.0 - 30.0
+        1400.0 - 66.0 - 220.0 - 380.0 - 24.0 - 30.0
     );
     assert_eq!(
         atlas_wiring::sky_avail_width(render::workspace_content_width(2400.0, false, true)),

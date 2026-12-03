@@ -33,12 +33,13 @@ use crate::ui::notices::setup_diagnostics;
 use crate::ui::rail::{RAIL_W, connections_badge, rail};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
-use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar};
+use crate::ui::sidebar::{
+    COMPACT_BELOW, SIDEBAR_WIDTH, Sidebar, WorkspaceAction, control, sidebar, sidebar_docked,
+};
 use crate::ui::theme::ThemePalette;
 use crate::ui::title_bar::{Tab, title_bar};
 use crate::ui::tooltip::back_button;
 
-const COMPACT_BELOW: f32 = 640.0;
 const PAGE_PADDING: f32 = 12.0;
 const SHELL_INSET: f32 = 10.0;
 const SHELL_BORDER: f32 = 1.0;
@@ -477,8 +478,9 @@ impl DeskView {
         let tab = self.active_tab();
         let settings = tab == Tab::Settings;
         let compact = width < COMPACT_BELOW;
+        let docked = sidebar_docked(tab, width, self.sidebar_open);
         let side_inspector = placement == Some(InspectorPlacement::Side);
-        let content_width = workspace_content_width(width, compact || settings, side_inspector);
+        let content_width = workspace_content_width(width, !docked, side_inspector);
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -532,6 +534,7 @@ impl DeskView {
 
         let conn = self.ctl.model.conn();
         let mut activity = None;
+        let mut timeline_project = None;
         let mut page = div().flex().flex_col().gap_3().w_full();
         if let Some(conn_banner) = self.conn_banner(cx) {
             page = page.child(conn_banner);
@@ -553,6 +556,7 @@ impl DeskView {
                         .iter()
                         .find(|p| Some(&p.id) == self.flow_project.as_ref())
                 };
+                timeline_project = chart_project;
                 page.child(self.flow_content(chart_project, content_width, now, cx))
             } else {
                 let list = self.cards.activity_list();
@@ -637,20 +641,21 @@ impl DeskView {
         if compact {
             inner_shell = inner_shell.flex_col();
         }
-        if !settings {
+        if docked || (compact && !settings) {
             let side = sidebar(
                 Sidebar {
                     mode: self.theme_mode,
                     lang,
                     active: tab,
-                    filter: self.activity_filter,
+                    conn,
                     groups: &groups,
                     projects: &projects,
+                    timeline_project,
                     project: scope.as_ref(),
                     session: self.workspace_state.session.as_deref(),
-                    expanded: &self.expanded_projects,
                     compact,
                     show_projects: self.compact_projects_open,
+                    earlier_open: self.earlier_open,
                     now_ms: now,
                 },
                 cx,

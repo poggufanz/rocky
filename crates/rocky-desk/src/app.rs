@@ -7,7 +7,6 @@
 //! connect/spawn/retry work runs on a background worker thread so the UI never
 //! blocks, and its result comes back through a second channel the pump drains.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
@@ -284,7 +283,7 @@ struct DeskView {
     workspace_state: WorkspaceState,
     flow_project: Option<ProjectId>,
     activity_filter: StatusFilter,
-    expanded_projects: BTreeSet<ProjectId>,
+    sidebar_open: bool,
     compact_projects_open: bool,
     earlier_open: bool,
     harness_modal: HarnessModal,
@@ -427,14 +426,9 @@ impl DeskView {
             }
             WorkspaceAction::Project(project) => self.select_scope(project, None, window),
             WorkspaceAction::Session(project, session) => {
-                self.expanded_projects.insert(project.clone());
                 self.select_scope(Some(project), Some(session), window);
             }
-            WorkspaceAction::ToggleProject(project) => {
-                if !self.expanded_projects.remove(&project) {
-                    self.expanded_projects.insert(project);
-                }
-            }
+            WorkspaceAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             WorkspaceAction::ToggleProjects => {
                 self.compact_projects_open = !self.compact_projects_open
             }

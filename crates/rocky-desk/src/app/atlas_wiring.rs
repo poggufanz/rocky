@@ -18,7 +18,7 @@ use crate::ui::atlas::detail_view::detail_card;
 use crate::ui::atlas::sky_view::{CARD_BORDER, CARD_PAD, sky_card};
 use crate::ui::atlas::{AtlasAction, project_header};
 use crate::ui::cards_view::CardAction;
-use crate::ui::flow_view::{flow_section, recorded_timeline_section, timeline_tabs};
+use crate::ui::flow_view::{flow_section, recorded_timeline_section};
 use crate::ui::settings_kit as kit;
 use crate::ui::title_bar::Tab;
 use crate::view::Model;
@@ -388,15 +388,6 @@ impl DeskView {
                         .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
                 ));
             }
-            page = page.child(timeline_tabs(
-                theme,
-                lang,
-                &project.id,
-                &tabs,
-                self.earlier_open,
-                cx,
-                Self::on_workspace_action,
-            ));
             if let Some(session) = tabs.selected {
                 let earlier = tabs.earlier.contains(&session);
                 let chart =

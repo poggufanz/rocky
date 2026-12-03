@@ -274,7 +274,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 workspace_state: Default::default(),
                 flow_project: None,
                 activity_filter: Default::default(),
-                expanded_projects: Default::default(),
+                sidebar_open: true,
                 compact_projects_open: false,
                 earlier_open: false,
                 harness_modal: Default::default(),

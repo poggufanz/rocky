@@ -77,3 +77,31 @@ fn now_card_copy_renders_en_and_id_with_plurals() {
         "Pesan dari sesi lain"
     );
 }
+
+#[test]
+fn sidebar_count_copy_renders_en_and_id_with_plurals() {
+    assert_eq!(
+        tr(UiLang::En, &Msg::DaemonConnected { active: 0 }),
+        "rockyd connected \u{00b7} 0 active agents"
+    );
+    assert_eq!(
+        tr(UiLang::En, &Msg::DaemonConnected { active: 1 }),
+        "rockyd connected \u{00b7} 1 active agent"
+    );
+    assert_eq!(
+        tr(UiLang::En, &Msg::DaemonConnected { active: 2 }),
+        "rockyd connected \u{00b7} 2 active agents"
+    );
+    assert_eq!(
+        tr(UiLang::Id, &Msg::DaemonConnected { active: 2 }),
+        "rockyd terhubung \u{00b7} 2 agen aktif"
+    );
+    assert_eq!(
+        tr(UiLang::En, &Msg::SidebarMoreAgents { n: 12 }),
+        "+12 more"
+    );
+    assert_eq!(
+        tr(UiLang::Id, &Msg::SidebarMoreAgents { n: 12 }),
+        "+12 lainnya"
+    );
+}
