@@ -994,55 +994,225 @@ fn theme_pref_keeps_in_memory_choice_and_logs_once_when_save_fails() {
     assert!(lines[0].starts_with("theme_save: "), "{log_text}");
 }
 
-#[test]
-fn search_focus_handle_is_a_tab_stop() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    let seen = Rc::new(Cell::new(None));
-    let capture = Rc::clone(&seen);
+fn with_test_desk_view(f: impl FnOnce(&mut DeskView) + 'static) {
+    static HEADLESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    let mut f = Some(f);
     gpui::Application::headless().run(move |cx| {
-        let handle = window::search_focus_handle(cx);
-        capture.set(Some((handle.tab_stop, handle.tab_index)));
+        let dir = tempfile::TempDir::new().unwrap();
+        let (ctl, _rx) = test_controller();
+        let (click_tx, clicks) = mpsc::channel();
+        let mut desk = DeskView {
+            ctl,
+            window: None,
+            tray: None,
+            log: LogOnce::new(dir.path().join("rocky-desk.log")),
+            notices: OsNotices::new(dir.path()),
+            click_tx,
+            clicks,
+            show_requested: false,
+            notices_ready: false,
+            notified: NotifiedStore::default(),
+            notified_path: dir.path().join("notified.json"),
+            requests: Requests::default(),
+            consent: ConsentModel::default(),
+            setup: SetupSettings::default(),
+            translate: TranslateFlow::default(),
+            last_target: None,
+            cards: Default::default(),
+            pulse_cache: Default::default(),
+            linger: Default::default(),
+            syntax_notes: SyntaxNoteModel::new(),
+            syntax_glossary: SyntaxGlossaryModel::new(),
+            card_detail: None,
+            live_detail: None,
+            block_diff: None,
+            search: SearchInput::default(),
+            search_debounce: Debounce::default(),
+            search_focus: window::search_focus_handle(cx),
+            activity_scroll: Default::default(),
+            sidebar_scroll: Default::default(),
+            workspace_state: Default::default(),
+            flow_project: None,
+            activity_filter: Default::default(),
+            sidebar_open: true,
+            compact_projects_open: false,
+            earlier_open: false,
+            harness_modal: Default::default(),
+            last_clock_minute: 0,
+            theme_pref: ThemePreference::Auto,
+            os_theme: ThemeMode::Dark,
+            theme_mode: ThemeMode::Dark,
+            theme_path: dir.path().join("theme"),
+            flow_hover: None,
+            atlas: Default::default(),
+            atlas_copied_until: None,
+            removed_copied_until: None,
+            modal_focus: cx.focus_handle().tab_stop(false),
+            root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+            dither: DitherClock::default(),
+            removed_quit_at: None,
+            home_dir: None,
+            menu_stale: false,
+            #[cfg(not(windows))]
+            user_shown: false,
+        };
+        if let Some(f) = f.take() {
+            f(&mut desk);
+        }
+        done_inner.set(true);
         cx.quit();
     });
-    assert_eq!(seen.get(), Some((true, 0)));
+    assert!(done.get(), "headless GPUI app did not run callback");
 }
 
 #[test]
-fn focus_search_preserves_activity_scroll_offset() {
-    let mut workspace = WorkspaceState::default();
-    let scroll = ScrollHandle::new();
-    let saved = gpui::point(gpui::px(0.0), gpui::px(-180.0));
-    scroll.set_offset(saved);
+fn search_focus_handle_is_a_tab_stop() {
+    with_test_desk_view(|desk| {
+        assert!(desk.search_focus.tab_stop);
+        assert_eq!(desk.search_focus.tab_index, 0);
+    });
+}
 
-    let mut closed = false;
-    let mut focused = false;
-    cards_wiring::run_focus_search(
-        &workspace,
-        View::Agents,
-        1120.0,
-        &scroll,
-        || closed = true,
-        || focused = true,
-    );
-    assert!(!closed);
-    assert!(focused);
-    assert_eq!(scroll.offset(), saved);
+#[test]
+fn focus_search_scrolls_feed_only_when_controls_live_in_feed() {
+    use cards_wiring::FocusSearchEffect;
 
-    // Narrow window with overlay inspector open still closes the overlay while keeping scroll.
-    workspace.set_inspector_open(true);
-    closed = false;
-    focused = false;
-    cards_wiring::run_focus_search(
-        &workspace,
-        View::CardDetail,
-        800.0,
-        &scroll,
-        || closed = true,
-        || focused = true,
-    );
-    assert!(closed);
-    assert!(focused);
-    assert_eq!(scroll.offset(), saved);
+    with_test_desk_view(|desk| {
+        let saved = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+
+        // Wide window (controls pinned in subbar): preserve feed scroll offset.
+        desk.activity_scroll.set_offset(saved);
+        let mut closed = false;
+        let mut focused = false;
+        desk.handle_focus_search(1120.0, |_, effect| match effect {
+            FocusSearchEffect::CloseOverlay => closed = true,
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(!closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), saved);
+
+        // Narrow window (480 px, controls inside feed): scroll feed to top so search is visible.
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(480.0, |_, effect| match effect {
+            FocusSearchEffect::CloseOverlay => closed = true,
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(!closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // 1020 px with side inspector open (canvas < 760, controls inside feed): keep side inspector, scroll to top.
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(1020.0, |_, effect| match effect {
+            FocusSearchEffect::CloseOverlay => closed = true,
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(!closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Overlay inspector at 800 px with sidebar open (controls inside feed): close overlay and scroll to top.
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(800.0, |this, effect| match effect {
+            FocusSearchEffect::CloseOverlay => {
+                closed = true;
+                this.workspace_state.set_inspector_open(false);
+                this.ctl.view = View::Agents;
+            }
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Overlay inspector at 1019 px with sidebar closed (canvas 953 >= 760, controls in subbar):
+        // close overlay and preserve feed scroll offset.
+        desk.sidebar_open = false;
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        closed = false;
+        focused = false;
+        desk.handle_focus_search(1019.0, |this, effect| match effect {
+            FocusSearchEffect::CloseOverlay => {
+                closed = true;
+                this.workspace_state.set_inspector_open(false);
+                this.ctl.view = View::Agents;
+            }
+            FocusSearchEffect::FocusInput => focused = true,
+        });
+        assert!(closed);
+        assert!(focused);
+        assert_eq!(desk.activity_scroll.offset(), saved);
+    });
+}
+
+#[test]
+fn tab_navigation_to_search_scrolls_feed_only_when_controls_live_in_feed() {
+    use render::TabStep;
+
+    with_test_desk_view(|desk| {
+        let saved = gpui::point(gpui::px(0.0), gpui::px(-180.0));
+
+        // Narrow window (480 px, controls inside feed): Tab/Shift+Tab onto search scrolls to top.
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(480.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            true
+        });
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Narrow window (480 px): Tab onto a non-search control keeps the feed offset.
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(480.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            false
+        });
+        assert_eq!(desk.activity_scroll.offset(), saved);
+
+        // 1020 px with side inspector open (controls inside feed): Tab onto search scrolls to top.
+        desk.ctl.view = View::CardDetail;
+        desk.workspace_state.set_inspector_open(true);
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(1020.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            true
+        });
+        assert_eq!(desk.activity_scroll.offset(), Default::default());
+
+        // Wide window (1120 px, inspector closed, controls in subbar): Tab onto search preserves offset.
+        desk.ctl.view = View::Agents;
+        desk.workspace_state.set_inspector_open(false);
+        desk.activity_scroll.set_offset(saved);
+        desk.handle_tab_navigation(1120.0, false, |_, step| {
+            assert_eq!(step, TabStep::Workspace);
+            true
+        });
+        assert_eq!(desk.activity_scroll.offset(), saved);
+
+        // Modal open: Tab stays inside modal and leaves feed offset untouched.
+        desk.activity_scroll.set_offset(saved);
+        let mut stepped_modal = false;
+        desk.handle_tab_navigation(480.0, true, |_, step| {
+            assert_eq!(step, TabStep::Modal);
+            stepped_modal = true;
+            false
+        });
+        assert!(stepped_modal);
+        assert_eq!(desk.activity_scroll.offset(), saved);
+    });
 }

@@ -289,6 +289,7 @@ pub(crate) struct Sidebar<'a> {
     pub session: Option<&'a str>,
     pub scroll: &'a ScrollHandle,
     pub compact: bool,
+    pub stacked_max_h: f32,
     pub show_projects: bool,
     pub earlier_open: bool,
     pub now_ms: u64,
@@ -316,7 +317,7 @@ pub(crate) fn sidebar<T: 'static>(
         .bg(rgb(theme.bg_sidebar))
         .border_color(rgb(theme.border_subtle));
     panel = if data.compact {
-        panel.w_full().max_h(px(STACKED_SIDEBAR_MAX_H)).border_b_1()
+        panel.w_full().max_h(px(data.stacked_max_h)).border_b_1()
     } else {
         panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
     };

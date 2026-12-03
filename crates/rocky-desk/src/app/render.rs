@@ -30,17 +30,19 @@ use crate::ui::inspector::{
 };
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::notices::setup_diagnostics;
-use crate::ui::pulse_bar::pulse_bar;
+use crate::ui::pulse_bar::{PULSE_BAR_H, pulse_bar};
 use crate::ui::rail::{RAIL_W, connections_badge, rail};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{
-    SIDEBAR_WIDTH, Sidebar, SidebarNavigation, SidebarPlacement, WorkspaceAction, sidebar,
-    sidebar_placement, timeline_project_for_scope,
+    SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, Sidebar, SidebarNavigation, SidebarPlacement,
+    WorkspaceAction, sidebar, sidebar_placement, timeline_project_for_scope,
 };
-use crate::ui::subbar::{activity_controls, activity_controls_fit_subbar, subbar, subbar_title};
+use crate::ui::subbar::{
+    SUBBAR_H, activity_controls, activity_controls_fit_subbar, subbar, subbar_title,
+};
 use crate::ui::theme::ThemePalette;
-use crate::ui::title_bar::{Tab, title_bar};
+use crate::ui::title_bar::{TITLE_BAR_H, Tab, title_bar};
 use crate::ui::tooltip::back_button;
 
 const PAGE_PADDING: f32 = 12.0;
@@ -50,6 +52,8 @@ const SHELL_BORDER: f32 = 1.0;
 const SHELL_RADIUS: f32 = 10.0;
 const SHELL_CHROME_W: f32 = RAIL_W + SHELL_INSET + 2.0 * SHELL_BORDER;
 const MAX_CENTER_WIDTH: f32 = 1200.0;
+/// Minimum vertical space reserved for the scrollable feed when the compact stacked sidebar is open.
+pub(super) const MIN_FEED_H: f32 = 96.0;
 
 pub(super) fn workspace_canvas_width(width: f32, compact: bool, side_inspector: bool) -> f32 {
     (width
@@ -64,25 +68,42 @@ pub(super) fn workspace_content_width(width: f32, compact: bool, side_inspector:
         .clamp(0.0, MAX_CENTER_WIDTH)
 }
 
+/// Fixed vertical chrome outside the stacked sidebar and the scrollable feed.
+pub(super) fn workspace_vertical_chrome(has_pulse: bool) -> f32 {
+    TITLE_BAR_H
+        + SHELL_INSET
+        + 2.0 * SHELL_BORDER
+        + SUBBAR_H
+        + if has_pulse {
+            PULSE_BAR_H + PULSE_BAR_GAP
+        } else {
+            0.0
+        }
+}
+
+/// Maximum height for the compact stacked sidebar so the feed keeps at least `MIN_FEED_H`.
+///
+/// Keeps `STACKED_SIDEBAR_MAX_H` (260 px) whenever the window has room, and shrinks
+/// on short windows so the stacked list scrolls inside its cap instead of squeezing out the feed.
+pub(super) fn stacked_sidebar_max_height(window_height: f32, has_pulse: bool) -> f32 {
+    let available = window_height - workspace_vertical_chrome(has_pulse) - MIN_FEED_H;
+    available.clamp(0.0, STACKED_SIDEBAR_MAX_H)
+}
+
 #[cfg(test)]
 pub(super) fn activity_feed_min_height(window_height: f32, stacked_sidebar: bool) -> f32 {
-    use crate::ui::pulse_bar::PULSE_BAR_H;
-    use crate::ui::sidebar::STACKED_SIDEBAR_MAX_H;
-    use crate::ui::subbar::SUBBAR_H;
-    use crate::ui::title_bar::TITLE_BAR_H;
-
     let sidebar = if stacked_sidebar {
-        STACKED_SIDEBAR_MAX_H
+        stacked_sidebar_max_height(window_height, true)
     } else {
         0.0
     };
-    window_height
-        - TITLE_BAR_H
-        - SHELL_INSET
-        - 2.0 * SHELL_BORDER
-        - sidebar
-        - SUBBAR_H
-        - (PULSE_BAR_H + PULSE_BAR_GAP)
+    window_height - workspace_vertical_chrome(true) - sidebar
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabStep {
+    Modal,
+    Workspace,
 }
 
 struct ShellFrameGeometry {
@@ -291,7 +312,9 @@ impl Render for DeskView {
         let lang = self.ctl.ui_lang;
         let now = now_ms();
         let view = self.ctl.view;
-        let width = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
@@ -331,7 +354,7 @@ impl Render for DeskView {
                 None,
                 None,
             ),
-            _ => self.workspace(width, placement, now, window, cx),
+            _ => self.workspace(width, height, placement, now, window, cx),
         };
         let page = div()
             .id("desk-page")
@@ -385,6 +408,36 @@ impl Render for DeskView {
 }
 
 impl DeskView {
+    /// True when the Activity filter pills and search box render inside the scrollable feed
+    /// instead of on the single-row subbar.
+    pub(super) fn activity_controls_in_feed(&self, width: f32) -> bool {
+        let tab = self.active_tab();
+        if tab != Tab::Agents {
+            return false;
+        }
+        let docked =
+            sidebar_placement(tab, width, self.sidebar_open) == Some(SidebarPlacement::Docked);
+        let side_inspector = self
+            .workspace_state
+            .inspector_placement(width, self.ctl.view)
+            == Some(InspectorPlacement::Side);
+        let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
+        !activity_controls_fit_subbar(canvas_width)
+    }
+
+    pub(super) fn handle_tab_navigation(
+        &mut self,
+        width: f32,
+        modal_open: bool,
+        step: impl FnOnce(&Self, TabStep) -> bool,
+    ) {
+        if modal_open {
+            let _ = step(self, TabStep::Modal);
+        } else if step(self, TabStep::Workspace) && self.activity_controls_in_feed(width) {
+            self.activity_scroll.set_offset(Default::default());
+        }
+    }
+
     fn is_modal_open(&self, window: &Window) -> bool {
         let view = self.ctl.view;
         let width = f32::from(window.viewport_size().width);
@@ -433,18 +486,25 @@ impl DeskView {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
         if key == "tab" {
-            if self.is_modal_open(window) {
-                self.step_modal_focus(m.shift, window, cx);
-            } else {
-                if m.shift {
-                    window.focus_prev();
-                } else {
-                    window.focus_next();
+            let width = f32::from(window.viewport_size().width);
+            let modal_open = self.is_modal_open(window);
+            self.handle_tab_navigation(width, modal_open, |this, step| match step {
+                TabStep::Modal => {
+                    this.step_modal_focus(m.shift, window, cx);
+                    false
                 }
-                if let Some(sidebar) = sidebar {
-                    sidebar.reveal_focused(&self.sidebar_scroll, window);
+                TabStep::Workspace => {
+                    if m.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    if let Some(sidebar) = sidebar {
+                        sidebar.reveal_focused(&this.sidebar_scroll, window);
+                    }
+                    this.search_focus.is_focused(window)
                 }
-            }
+            });
             cx.stop_propagation();
             cx.notify();
             return;
@@ -505,6 +565,7 @@ impl DeskView {
     fn workspace(
         &mut self,
         width: f32,
+        height: f32,
         placement: Option<InspectorPlacement>,
         now: u64,
         window: &mut Window,
@@ -522,9 +583,9 @@ impl DeskView {
         let docked = sidebar_layout == Some(SidebarPlacement::Docked);
         let stacked = sidebar_layout == Some(SidebarPlacement::Stacked);
         let side_inspector = placement == Some(InspectorPlacement::Side);
-        let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
         let content_width = workspace_content_width(width, !docked, side_inspector);
-        let controls_in_subbar = tab == Tab::Agents && activity_controls_fit_subbar(canvas_width);
+        let controls_in_feed = self.activity_controls_in_feed(width);
+        let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
         let projects = workspace_projects(
             self.cards.history.items(),
             &self.ctl.model,
@@ -581,6 +642,21 @@ impl DeskView {
         let mut activity = None;
         let mut timeline_project = None;
         let mut page = div().flex().flex_col().gap_3().w_full();
+        if controls_in_feed {
+            page = page.child(activity_controls(
+                theme,
+                lang,
+                &groups,
+                self.activity_filter,
+                &self.search,
+                &self.search_focus,
+                true,
+                cx,
+                Self::on_card_action,
+                Self::on_search_key,
+                Self::on_workspace_action,
+            ));
+        }
         if let Some(conn_banner) = self.conn_banner(cx) {
             page = page.child(conn_banner);
         }
@@ -620,21 +696,6 @@ impl DeskView {
                     Self::on_card_action,
                 );
                 activity = Some(navigation);
-                if !controls_in_subbar {
-                    page = page.child(activity_controls(
-                        theme,
-                        lang,
-                        &groups,
-                        self.activity_filter,
-                        &self.search,
-                        &self.search_focus,
-                        true,
-                        cx,
-                        Self::on_card_action,
-                        Self::on_search_key,
-                        Self::on_workspace_action,
-                    ));
-                }
                 page.child(section)
             }
         };
@@ -737,6 +798,7 @@ impl DeskView {
                     session: self.workspace_state.session.as_deref(),
                     scroll: &self.sidebar_scroll,
                     compact: layout == SidebarPlacement::Stacked,
+                    stacked_max_h: stacked_sidebar_max_height(height, activity_pulse.is_some()),
                     show_projects: self.compact_projects_open,
                     earlier_open: self.earlier_open,
                     now_ms: now,
@@ -1205,11 +1267,38 @@ mod tests {
     }
 
     #[test]
-    fn activity_feed_keeps_positive_height_at_minimum_window_with_stacked_sidebar() {
-        let remaining = activity_feed_min_height(super::super::window::WINDOW_MIN_H, true);
+    fn activity_feed_keeps_usable_height_at_minimum_window_with_stacked_sidebar() {
+        let min_h = super::super::window::WINDOW_MIN_H;
+        let cap_at_min = stacked_sidebar_max_height(min_h, true);
+        assert!(cap_at_min > 0.0);
+        assert!(cap_at_min < crate::ui::sidebar::STACKED_SIDEBAR_MAX_H);
+        let remaining = activity_feed_min_height(min_h, true);
         assert!(
-            remaining > 0.0,
-            "expected positive feed height at 480x420 with stacked sidebar expanded, got {remaining}"
+            remaining >= MIN_FEED_H,
+            "expected at least {MIN_FEED_H} px feed height at 480x420 with stacked sidebar expanded, got {remaining}"
         );
+
+        // When the window has enough height, the stacked sidebar keeps its full 260 px cap.
+        let full_room_h = workspace_vertical_chrome(true)
+            + MIN_FEED_H
+            + crate::ui::sidebar::STACKED_SIDEBAR_MAX_H;
+        assert_eq!(
+            stacked_sidebar_max_height(full_room_h, true),
+            crate::ui::sidebar::STACKED_SIDEBAR_MAX_H
+        );
+        assert!(
+            stacked_sidebar_max_height(full_room_h - 1.0, true)
+                < crate::ui::sidebar::STACKED_SIDEBAR_MAX_H
+        );
+        assert_eq!(
+            stacked_sidebar_max_height(720.0, true),
+            crate::ui::sidebar::STACKED_SIDEBAR_MAX_H
+        );
+        assert!(activity_feed_min_height(720.0, true) >= MIN_FEED_H);
+
+        // Without the Pulse bar (Timeline), the stacked sidebar gets more room while still preserving MIN_FEED_H.
+        let timeline_cap = stacked_sidebar_max_height(min_h, false);
+        assert!(timeline_cap > cap_at_min);
+        assert!(min_h - workspace_vertical_chrome(false) - timeline_cap >= MIN_FEED_H);
     }
 }
