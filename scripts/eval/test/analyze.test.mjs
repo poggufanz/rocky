@@ -364,18 +364,22 @@ test("v5 withholds efficiency when a $100 unmatched memory failure reverses the 
   assert.equal(analysis.evaluateV5Verdict(runs, batch, tasks).status, "NULL");
 });
 
-test("Checkpoint B requires all eight calibration families and four blocks in each of the three arms", () => {
+test("Checkpoint B requires all eight calibration families and eight blocks in each of the three arms", () => {
   const conventionEvidence = [{ path: "src/a.mjs", contains: "rule" }];
   const tasks = Array.from({ length: 8 }, (_, i) => ({ id: `U${i}`, familyId: `F${i}`, kind: "uplift", conventionEvidence }));
   const arms = ["none", "oracle-hint", "generic-hint"];
-  const runs = tasks.flatMap(({ id }) => [1, 2, 3, 4].flatMap((block) => arms.map((arm) =>
+  const blocks = (k) => Array.from({ length: k }, (_, i) => i + 1);
+  const runsFor = (k) => tasks.flatMap(({ id }) => blocks(k).flatMap((block) => arms.map((arm) =>
     makeRun({ taskId: id, arm, block, solved: true, usage: { totalCostUsd: arm === "none" ? 2 : 1 } }),
   )));
-  const batch = { set: "v5-dev", arms, k: 4, taskIds: tasks.map(({ id }) => id), scheduledRuns: 96 };
+  const runs = runsFor(8);
+  const batch = { set: "v5-dev", arms, k: 8, taskIds: tasks.map(({ id }) => id), scheduledRuns: 192 };
   assert.equal(analysis.evaluateV5Verdict(runs.filter((run) => run.arm !== "generic-hint"),
-    { ...batch, arms: arms.slice(0, 2), scheduledRuns: 64 }, tasks).checkpointB, false, "the generic-hint arm is required");
-  const partialBatch = { ...batch, taskIds: batch.taskIds.slice(0, 4), scheduledRuns: 48 };
-  const partial = analysis.evaluateV5Verdict(runs.slice(0, 48), partialBatch, tasks);
+    { ...batch, arms: arms.slice(0, 2), scheduledRuns: 128 }, tasks).checkpointB, false, "the generic-hint arm is required");
+  assert.equal(analysis.evaluateV5Verdict(runsFor(4), { ...batch, k: 4, scheduledRuns: 96 }, tasks).checkpointB, false,
+    "four blocks no longer authorize Checkpoint B");
+  const partialBatch = { ...batch, taskIds: batch.taskIds.slice(0, 4), scheduledRuns: 96 };
+  const partial = analysis.evaluateV5Verdict(runs.slice(0, 96), partialBatch, tasks);
   assert.equal(partial.g0.passed, true);
   assert.equal(partial.i2.passed, true);
   assert.equal(partial.checkpointB, false);

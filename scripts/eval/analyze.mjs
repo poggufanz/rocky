@@ -23,7 +23,7 @@ const EPS = 1e-12;
 const V5_LEVEL = 0.95;
 const V5_HOLDOUT_ARMS = ["none", "placebo", "memory"];
 const V5_CALIBRATION_ARMS = ["none", "oracle-hint", "generic-hint"];
-const V5_CALIBRATION_K = 4;
+const V5_CALIBRATION_K = 8;
 const V5_CALIBRATION_FAMILIES = 8;
 const V5_MIN_FAMILIES = { uplift: 12, stale: 2, control: 2 };
 

@@ -295,7 +295,7 @@ function renderV5Sections(lines, runs, v) {
       ["I2 Power / MDE", v.i2.passed ? "PASS" : "FAIL",
         `N=${v.i2.targetN}, cost reduction ${fmtPercent(v.i2.cost.mdePct)}, solved ${fmtPercent(v.i2.solvedMde)} absolute (within-family paired calibration blocks)`],
       ["Checkpoint B", v.checkpointB ? "PASS" : v.calibrationComplete ? "FAIL" : "Not authorized",
-        "Requires valid observations for eight uplift families, none, oracle-hint and generic-hint arms, and four blocks per arm (96 runs)."],
+        "Requires valid observations for eight uplift families, none, oracle-hint and generic-hint arms, and eight blocks per arm (192 runs)."],
     ]);
     const rate = fmtPercent;
     table(lines, ["Family", "none", "oracle-hint", "generic-hint", "Cost ratio", "Traceable", "Qualified (A3)", "Qualified (original)"],
