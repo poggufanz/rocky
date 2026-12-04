@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const CODEX_MODEL = "gpt-6.2-sol";
@@ -39,7 +39,7 @@ export function estimateCodexCostUsd(rawUsage, model = CODEX_MODEL) {
 }
 
 // Keep in sync with the frozen Codex harness capture in README.md.
-function codexFlags(taskDir, model, platform) {
+function codexFlags(taskDir, model, platform, rockyHome) {
   const flags = [
     "--json",
     "-C",
@@ -56,7 +56,16 @@ function codexFlags(taskDir, model, platform) {
     "-c",
     "model_reasoning_effort=xhigh",
   ];
-  if (platform === "win32") flags.push("-c", "windows.sandbox=unelevated");
+  if (platform === "win32") {
+    flags.push("-c", "windows.sandbox=unelevated");
+  } else if (platform === "linux") {
+    // Codex Linux workspace-write seccomp blocks getsockname() on pipes in Node 24,
+    // causing child process.stdout/stderr to drop bytes; network_access=true disables that filter.
+    flags.push("-c", "sandbox_workspace_write.network_access=true");
+    if (typeof rockyHome === "string" && rockyHome.length > 0) {
+      flags.push("--add-dir", rockyHome);
+    }
+  }
   flags.push("-m", model);
   return flags;
 }
@@ -155,6 +164,56 @@ function protectWindowsAuthDirectory(source, configDir, env) {
   }
 }
 
+export function normalizeCodexMcpEnvConfig(configPath, rockyHome) {
+  if (!existsSync(configPath) || !lstatSync(configPath).isFile()) return false;
+  const raw = readFileSync(configPath, "utf8");
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  /** @type {Record<string, string>} */
+  const extractedEnv = {};
+  let inRockyServer = false;
+  let seenRockyServer = false;
+  let hasRockyEnvTable = false;
+
+  for (const line of lines) {
+    const section = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+    if (section) {
+      const name = section[1].trim();
+      inRockyServer = name === "mcp_servers.rocky";
+      if (inRockyServer) seenRockyServer = true;
+      if (name === "mcp_servers.rocky.env") hasRockyEnvTable = true;
+      out.push(line);
+      continue;
+    }
+    if (inRockyServer) {
+      const envMatch = /^\s*env_([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$/.exec(line);
+      if (envMatch) {
+        extractedEnv[envMatch[1]] = envMatch[2];
+        continue;
+      }
+    }
+    out.push(line);
+  }
+
+  if (!seenRockyServer) return false;
+
+  if (typeof rockyHome === "string" && rockyHome.length > 0 && !Object.hasOwn(extractedEnv, "ROCKY_HOME")) {
+    extractedEnv.ROCKY_HOME = JSON.stringify(rockyHome);
+  }
+  const envKeys = Object.keys(extractedEnv);
+  if (envKeys.length === 0 || hasRockyEnvTable) {
+    const joined = `${out.join("\n").replace(/\n*$/, "")}\n`;
+    if (joined === raw) return false;
+    writeFileSync(configPath, joined, "utf8");
+    return true;
+  }
+
+  const body = out.join("\n").replace(/\n*$/, "");
+  const envBlock = ["[mcp_servers.rocky.env]", ...envKeys.map((key) => `${key} = ${extractedEnv[key]}`)].join("\n");
+  writeFileSync(configPath, `${body}\n\n${envBlock}\n`, "utf8");
+  return true;
+}
+
 /** @type {import("./index.mjs").EvalDriver} */
 export const codexDriver = Object.freeze({
   id: "codex",
@@ -167,8 +226,8 @@ export const codexDriver = Object.freeze({
   defaultFlags: CODEX_FLAGS,
   pricingTableVersion: PRICING_TABLE_VERSION,
 
-  buildCommand(prompt, model = CODEX_MODEL, { taskDir = ".", platform = process.platform } = {}) {
-    return { file: "codex", args: ["exec", ...codexFlags(taskDir, model, platform), "--", prompt] };
+  buildCommand(prompt, model = CODEX_MODEL, { taskDir = ".", platform = process.platform, rockyHome } = {}) {
+    return { file: "codex", args: ["exec", ...codexFlags(taskDir, model, platform, rockyHome), "--", prompt] };
   },
 
   extractAuthSecrets(auth) {
@@ -187,7 +246,8 @@ export const codexDriver = Object.freeze({
         throw new Error(`Credentials file does not exist or is not a file: ${auth.from}`);
       }
       // Keep credentials out of the package install and MCP registration children.
-      installRocky();
+      const installed = installRocky();
+      if (installed) normalizeCodexMcpEnvConfig(join(configDir, "config.toml"), sandboxEnv.ROCKY_HOME);
       const dest = join(configDir, "auth.json");
       if (platform === "win32") protectWindowsAuthDirectory(auth.from, configDir, sandboxEnv);
       copyFileSync(auth.from, dest);
@@ -203,7 +263,8 @@ export const codexDriver = Object.freeze({
     }
 
     // Keep the key out of the package install and MCP registration children.
-    installRocky();
+    const installed = installRocky();
+    if (installed) normalizeCodexMcpEnvConfig(join(configDir, "config.toml"), sandboxEnv.ROCKY_HOME);
     if (key) sandboxEnv.CODEX_API_KEY = key;
   },
 

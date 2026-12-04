@@ -719,7 +719,7 @@ export async function createSandbox({
       Object.assign(sandboxEnv, profile);
     }
 
-    if (arm === "after") {
+    if (arm === "after" || arm === "memory" || arm === "placebo") {
       sandboxEnv.ROCKY_TEST_SEAMS = "1";
       sandboxEnv.ROCKY_ATTEMPT_ARM = "shown";
     }

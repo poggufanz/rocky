@@ -1954,7 +1954,8 @@ function defaultGetCliVersion(executable, platform) {
 }
 
 async function defaultRunProvider({ driver, executable, platform, task, sandbox, timeoutMs, stdoutPath, stderrPath, secrets, onLeak }) {
-  const { args } = driver.buildCommand(task.prompt, driver.defaultModel, { taskDir: sandbox.taskDir, platform });
+  const rockyHome = sandbox.prefixBin !== null ? sandbox.rockyHome : undefined;
+  const { args } = driver.buildCommand(task.prompt, driver.defaultModel, { taskDir: sandbox.taskDir, platform, rockyHome });
   return spawnProcess({
     file: executable,
     args,

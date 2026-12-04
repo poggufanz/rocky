@@ -703,9 +703,47 @@ test("Codex builds the frozen exec command with Windows settings only on Windows
       "-c", "skills.include_instructions=false",
       "-c", "features.skill_search=false",
       "-c", "model_reasoning_effort=xhigh",
+      "-c", "sandbox_workspace_write.network_access=true",
       "-m", "override", "--", prompt,
     ],
   });
+  assert.deepEqual(codex.buildCommand(prompt, "override", { taskDir, platform: "linux", rockyHome: "/sbx/rocky-home" }), {
+    file: "codex",
+    args: [
+      "exec", "--json", "-C", taskDir, "-s", "workspace-write", "--ephemeral",
+      "-c", "features.skip_host_skill_discovery=true",
+      "-c", "skills.include_instructions=false",
+      "-c", "features.skill_search=false",
+      "-c", "model_reasoning_effort=xhigh",
+      "-c", "sandbox_workspace_write.network_access=true",
+      "--add-dir", "/sbx/rocky-home",
+      "-m", "override", "--", prompt,
+    ],
+  });
+});
+
+test("normalizeCodexMcpEnvConfig rewrites env_ROCKY_* keys into [mcp_servers.rocky.env]", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-codex-toml-"));
+  const configPath = join(dir, "config.toml");
+  writeFileSync(configPath, [
+    "[mcp_servers.rocky]",
+    'command = "node"',
+    'args = ["rocky", "mcp"]',
+    'env_ROCKY_HOME = "/sbx/rocky-home"',
+    'env_ROCKY_MCP_EXPOSURE = "sanitized"',
+    "",
+  ].join("\n"));
+  try {
+    assert.equal(codexModule.normalizeCodexMcpEnvConfig(configPath, "/sbx/rocky-home"), true);
+    const updated = readFileSync(configPath, "utf8");
+    assert.ok(!updated.includes("env_ROCKY_HOME"));
+    assert.ok(!updated.includes("env_ROCKY_MCP_EXPOSURE"));
+    assert.ok(updated.includes("[mcp_servers.rocky.env]"));
+    assert.ok(updated.includes('ROCKY_HOME = "/sbx/rocky-home"'));
+    assert.ok(updated.includes('ROCKY_MCP_EXPOSURE = "sanitized"'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("Codex treats a flag-like prompt as a positional argument", () => {
