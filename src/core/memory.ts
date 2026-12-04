@@ -39,7 +39,7 @@ import {
 } from "./fingerprint.js";
 import { resolveRockyPaths } from "./state-paths.js";
 import type { RockyPaths } from "./state-paths.js";
-import { boundTripleMechanism, getMemoryRecordOffsets, isCompleteMemoryCoverage, isKnownPathPlatform, isSafeNonNegativeInteger, loadMemoryChecked, MAX_MEMORY_FILE_BYTES, MAX_RATIONALE_FILES, MAX_RATIONALE_FILE_CHARS, MAX_MEMORY_LINE_BYTES, MAX_MEMORY_RECORDS, maxSupportedMemoryRecords, MEMORY_FORMAT_VERSION, sameCwd, tailReadable, windowCovered } from "./memory-read.js";
+import { boundTripleMechanism, differentAgentSession, getMemoryRecordOffsets, isCompleteMemoryCoverage, isKnownPathPlatform, isSafeNonNegativeInteger, loadMemoryChecked, MAX_MEMORY_FILE_BYTES, MAX_RATIONALE_FILES, MAX_RATIONALE_FILE_CHARS, MAX_MEMORY_LINE_BYTES, MAX_MEMORY_RECORDS, maxSupportedMemoryRecords, MEMORY_FORMAT_VERSION, sameCwd, tailReadable, windowCovered } from "./memory-read.js";
 import type { AgentStamp, AliasRecord, AssociationRecord, BriefRunRecord, ExplainRecord, FailureRecord, FixRecord, GeminiLifecycleRecord, GuardOutcome, GuardRecord, InvariantTouchRecord, KnownRationaleSource, MemoryCoverage, MemoryLoadResult, MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { MAX_EXPECTED_COMMAND_CODE_POINTS, MAX_GIT_SNAPSHOT_CHARS, MAX_GIT_SNAPSHOT_PRE_REDACT_CHARS, parseExpectedCommand, type GitAnchor } from "./memory-read.js";
 import { flattenControls, redactSecretsAtBoundary } from "./redact.js";
@@ -1263,6 +1263,32 @@ interface WrittenFixRecords {
   association?: AssociationRecord;
 }
 
+function alreadyAssociatedFailureIds(
+  records: readonly MemoryRecord[],
+  storedCmd: string,
+  identity: ReturnType<typeof commandIdentity>,
+  cwd: string,
+  now: number,
+  windowMs: number,
+  agent?: AgentStamp,
+): Set<string> {
+  const cutoff = now - windowMs;
+  const covered = new Set<string>();
+  for (const record of records) {
+    if (record.kind !== "association" || record.ts < cutoff || record.ts > now) continue;
+    if (!sameCwd(record.cwd, cwd, process.platform)) continue;
+    if (differentAgentSession(record.agent, agent)) continue;
+    const sameCmd = record.cmd === storedCmd || (
+      identity.reliable
+      && record.identityReliable === true
+      && record.commandIdentity === identity.value
+    );
+    if (!sameCmd) continue;
+    for (const id of record.candidateFailureIds) covered.add(id);
+  }
+  return covered;
+}
+
 function appendFixRecordsUnlocked(
   transaction: MemoryTransaction,
   cmd: string,
@@ -1270,6 +1296,7 @@ function appendFixRecordsUnlocked(
   cwd: string,
   now: number,
   windowMs: number,
+  dedupeAssociations: boolean,
   agent?: AgentStamp,
 ): WrittenFixRecords {
   // Fix attribution proves absence/resolution across the link window. A
@@ -1284,7 +1311,13 @@ function appendFixRecordsUnlocked(
   const identity = commandIdentity(storedCmd);
   const chosen = links.slice(-MAX_FIX_LINKS);
   const confirmed = chosen.filter((link) => link.confidence === "confirmed");
-  const possible = chosen.filter((link) => link.confidence === "possible");
+  const rawPossible = chosen.filter((link) => link.confidence === "possible");
+  const covered = dedupeAssociations && rawPossible.length > 0
+    ? alreadyAssociatedFailureIds(transaction.records, storedCmd, identity, cwd, now, windowMs, agent)
+    : undefined;
+  const possible = covered === undefined
+    ? rawPossible
+    : rawPossible.filter((link) => !covered.has(link.failure.id));
   const metadata = {
     ts: now, cwd, cmd: storedCmd,
     ...(agent === undefined ? {} : { agent }),
@@ -1323,6 +1356,7 @@ function appendFixRecordsUnlocked(
     ...(fix === undefined ? [] : [fix]),
     ...(association === undefined ? [] : [association]),
   ];
+  if (pending.length === 0) return {};
   // Never append when neither full-snapshot nor covered-window reload holds.
   if (!transaction.canAppendLinked(pending, windowMs)) return {};
   for (const record of pending) transaction.append(record);
@@ -1335,7 +1369,7 @@ function appendFixRecordsUnlocked(
 export function recordFix(cmd: string, links: readonly UnresolvedLink[], cwd = process.cwd()): FixRecord | AssociationRecord {
   return withMemoryTransaction((transaction) => {
     const eligible = links.filter((link) => link.failure.ts <= transaction.now);
-    const written = appendFixRecordsUnlocked(transaction, cmd, eligible, cwd, transaction.now, LINK_WINDOW_MS);
+    const written = appendFixRecordsUnlocked(transaction, cmd, eligible, cwd, transaction.now, LINK_WINDOW_MS, false);
     if (written.fix) return written.fix;
     if (written.association) return written.association;
     throw new Error("Rocky fix attribution requires at least one link");
@@ -1446,7 +1480,7 @@ export function resolveFixOnSuccess(
       return { confirmedResolved: 0, possibleAssociated: 0 };
     }
 
-    const written = appendFixRecordsUnlocked(transaction, cmd, links, cwd, now, windowMs, options.agent);
+    const written = appendFixRecordsUnlocked(transaction, cmd, links, cwd, now, windowMs, true, options.agent);
     if (written.fix) {
       // The append was preflighted against the bounded snapshot. A hostile
       // external replacement can still race the reload; retain pending and
