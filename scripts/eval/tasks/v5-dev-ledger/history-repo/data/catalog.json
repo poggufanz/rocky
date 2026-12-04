@@ -1,0 +1,26 @@
+{
+  "desk-day": {
+    "unitCents": 1999,
+    "label": "Hot desk day"
+  },
+  "locker": {
+    "unitCents": 745,
+    "label": "Locker week"
+  },
+  "coffee": {
+    "unitCents": 335,
+    "label": "Coffee card punch"
+  },
+  "tea": {
+    "unitCents": 333,
+    "label": "Tea pot"
+  },
+  "room-hour": {
+    "unitCents": 2450,
+    "label": "Meeting room hour"
+  },
+  "print": {
+    "unitCents": 15,
+    "label": "Print page"
+  }
+}

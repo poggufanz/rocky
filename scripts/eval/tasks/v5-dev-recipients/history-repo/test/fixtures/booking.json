@@ -1,0 +1,19 @@
+{
+  "room": "attic",
+  "members": [
+    {
+      "id": 7,
+      "name": "Ana",
+      "emails": {
+        "personal": "ana@fastmail.example"
+      }
+    },
+    {
+      "id": 9,
+      "name": "Bo",
+      "emails": {
+        "personal": "bo@posteo.example"
+      }
+    }
+  ]
+}

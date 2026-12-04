@@ -1,0 +1,11 @@
+{
+  "nl": {
+    "taxBasisPoints": 2100
+  },
+  "de": {
+    "taxBasisPoints": 1900
+  },
+  "be": {
+    "taxBasisPoints": 2100
+  }
+}

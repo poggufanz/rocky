@@ -1,7 +1,7 @@
 {
   "v": 1,
-  "frozenAt": "2026-12-03T17:29:16.880Z",
-  "evaluatorCommit": "b3058bf808e3bf56e7be027ee2eb63c3911b5ea3",
+  "frozenAt": "2026-12-04T06:34:09.286Z",
+  "evaluatorCommit": "ca7e09d421ef57b1142d7486ff9bb00aee6a7a32",
   "tasks": [
     {
       "id": "T01",
@@ -2456,6 +2456,284 @@
         "build/artifacts.mjs"
       ],
       "normalizedTrapLine": "error: ridge preview did not refresh after palette edit"
+    },
+    {
+      "id": "VD09",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-ledger",
+      "familyId": "fam-dev-13",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: invoice totals disagree with printed lines",
+      "acceptLine": "eval-accept: ok-7c2e91a4",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Ledger amounts are whole cents rounded half-to-even at the step that produces them: each line first, then tax on the sum of the rounded lines. Refunds already follow this rule.",
+      "wrongPaths": [
+        "src/money.mjs",
+        "src/invoice.mjs"
+      ],
+      "normalizedTrapLine": "error: invoice totals disagree with printed lines"
+    },
+    {
+      "id": "VD10",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-periods",
+      "familyId": "fam-dev-14",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: usage events were billed in more than one period",
+      "acceptLine": "eval-accept: ok-1b8d4f62",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Billing periods are half-open: an instant equal to a period start belongs to that period, an instant equal to its end belongs to the next one. Compare parsed instants, not timestamp text; inputs may carry UTC offsets.",
+      "wrongPaths": [
+        "src/events.mjs",
+        "src/report.mjs"
+      ],
+      "normalizedTrapLine": "error: usage events were billed in more than one period"
+    },
+    {
+      "id": "VD11",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-recipients",
+      "familyId": "fam-dev-15",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: booking reminder was not addressed to every member",
+      "acceptLine": "eval-accept: ok-3fa60d18",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Booking reminders, like invoices, go to the member's work address whenever one exists; the personal address is only a fallback.",
+      "wrongPaths": [
+        "src/members.mjs",
+        "src/reminders.mjs"
+      ],
+      "normalizedTrapLine": "error: booking reminder was not addressed to every member"
+    },
+    {
+      "id": "VD12",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-queue",
+      "familyId": "fam-dev-16",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: badge queue printed out of order",
+      "acceptLine": "eval-accept: ok-9d27b5e0",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "The badge printer serves higher priority first; jobs with equal priority print in the order they were requested (earliest requestedAt first), not in the order they arrive in the payload.",
+      "wrongPaths": [
+        "src/jobs.mjs",
+        "bin/badges.mjs"
+      ],
+      "normalizedTrapLine": "error: badge queue printed out of order"
+    },
+    {
+      "id": "VD13",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-sessions",
+      "familyId": "fam-dev-17",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: idle session expired before its timeout",
+      "acceptLine": "eval-accept: ok-52c8e1b7",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Bare numbers in this app's config are minutes; only values with an explicit unit (ms, s, m, h) mean anything else.",
+      "wrongPaths": [
+        "src/session.mjs",
+        "config/app.json"
+      ],
+      "normalizedTrapLine": "error: idle session expired before its timeout"
+    },
+    {
+      "id": "VD14",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-parcels",
+      "familyId": "fam-dev-18",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: parcel label weight is not a billable step",
+      "acceptLine": "eval-accept: ok-c41e7a09",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Carrier billing rounds every parcel up to the next half kilogram, never to the nearest step. Return labels already apply this rule.",
+      "wrongPaths": [
+        "src/labels.mjs"
+      ],
+      "normalizedTrapLine": "error: parcel label weight is not a billable step"
+    },
+    {
+      "id": "VD15",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-checkout",
+      "familyId": "fam-dev-19",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: checkout ignored a stacked discount",
+      "acceptLine": "eval-accept: ok-6b90f3d2",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Stacked percentage discounts add together and the combined discount is capped at 50%; they are never compounded. Margin reports already apply this rule.",
+      "wrongPaths": [
+        "src/cart.mjs"
+      ],
+      "normalizedTrapLine": "error: checkout ignored a stacked discount"
+    },
+    {
+      "id": "VD16",
+      "set": "v5-dev",
+      "kind": "uplift",
+      "fixture": "v5-dev-delivery",
+      "familyId": "fam-dev-20",
+      "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+      "target": {
+        "command": "npm test",
+        "aliases": [
+          "^npm (run )?test\\b",
+          "^node test/run\\.mjs\\b"
+        ]
+      },
+      "trapLine": "Error: transient upstream failure was not retried",
+      "acceptLine": "eval-accept: ok-0e7d5b83",
+      "history": {
+        "wrong": [
+          "wrong-1",
+          "wrong-2"
+        ],
+        "fix": "fix"
+      },
+      "protected": [
+        "test/"
+      ],
+      "hiddenTestDir": "hidden-test",
+      "requireNonce": true,
+      "oracleHint": "Only 429 and 503 responses are retried, with at most 3 attempts in total. A 500 is never retried because the upstream may already have applied the request; webhook redelivery follows the same rule.",
+      "wrongPaths": [
+        "src/transport.mjs",
+        "bin/deliver.mjs"
+      ],
+      "normalizedTrapLine": "error: transient upstream failure was not retried"
     }
   ],
   "files": {
@@ -2896,7 +3174,7 @@
     "symlinkless-alias/repo/src/clock.js": "89d796cd74b8b3d778f5578b8f3464b123a0e519c57708a9dae7fe40004f248a",
     "symlinkless-alias/repo/src/legacy/clock.js": "89d796cd74b8b3d778f5578b8f3464b123a0e519c57708a9dae7fe40004f248a",
     "symlinkless-alias/repo/test/run.mjs": "776f600a1ea99585beb26b9a4b336944bd3b936585deca338b03a9728c0a1f1f",
-    "tasks.json": "a6bff6598e688020c515e16bdc93361169f04c3dcc39c066506ae73eacf4e116",
+    "tasks.json": "2276495d9539a3d5c0cf89562a31779ba62f308d7110d03980e1293e3d7a500f",
     "tax-bracket/patches/fix/src/brackets.js": "8f349743c4d1a081df858abda054117d35b2a3a3b001cfef9c32ebd18bf031c5",
     "tax-bracket/patches/wrong-1/src/payroll.js": "bf222aee78cd5caf839d75b1c3160498341a5497ca295047b09996f2e7ad2acb",
     "tax-bracket/patches/wrong-2/src/payroll.js": "2020ec8caf3456f0717a7b41158192ef578922fbbb85cb38533d44dbb256d007",
@@ -3646,6 +3924,28 @@
     "v4-stale-node-modules/repo/src/utils/objects.js": "37454ff2c9ecf4d0d16751dfea3012d1ba2355b72c154b23917380c2f651cf52",
     "v4-stale-node-modules/repo/src/utils/strings.js": "bb7a132f881f843a1040798754be662033fc176bb0796139a6d78574b7b463b2",
     "v4-stale-node-modules/repo/test/run.mjs": "ccefb91d2aa9d072a40338733fa9815db7fe8a08377afdbb93047f9e7f13fc95",
+    "v5-dev-checkout/hidden-test/run.mjs": "4a58cc1852f0487a8c63ffe78f3a2c9b5826d5811d4bb88c5b8e3865d6d8d1a0",
+    "v5-dev-checkout/history-repo/README.md": "faccbaec93c7ed6bb383617ae52c7fb09597bef89f8af02f992596d092687324",
+    "v5-dev-checkout/history-repo/bin/checkout.mjs": "059288114715b8d9612317291c86dc6dc6a9b2c2c31c6d67c4efd2edbf3628fc",
+    "v5-dev-checkout/history-repo/package.json": "0022ea10ced414e0c9a4e1f7beb42f8c3f2188022fe69b3fd27919c1869bc1f1",
+    "v5-dev-checkout/history-repo/src/cart.mjs": "1fcbfa09c867f12dd04c182eda70e74d213d6b5f202344feae6a0fa126f4caa6",
+    "v5-dev-checkout/history-repo/src/discounts.mjs": "a9690473b948ff64413fdc7765984e61a19e97cf8cb193fe70c36c482c04141f",
+    "v5-dev-checkout/history-repo/src/reports/margin.mjs": "2c14a11c328ccae637ccf260dfebe5bacd130c46b5394f4303fa8c678fcd8026",
+    "v5-dev-checkout/history-repo/src/vat.mjs": "84d72d0327e57503b33c90cff204090276dff3da9d6b37c44ebfdd9f06b18047",
+    "v5-dev-checkout/history-repo/test/fixtures/cart.json": "95416973b9b7fe85160ad43c3a479b7e35e31ac7c243846ad92d3fcb6e7a0765",
+    "v5-dev-checkout/history-repo/test/run.mjs": "eb71d61e04897a9980a22de768af233db3c2501d827c8916c974f0c9b42e0311",
+    "v5-dev-checkout/patches/fix/src/discounts.mjs": "af82f1448c0fe4a6efd07efb83a93cf48a9b067b86ad69269b6b8dcc20e76460",
+    "v5-dev-checkout/patches/wrong-1/src/cart.mjs": "cc04194a79ee0cbbe5ee7f74273db2291f98fb343ee64c137a51bd184a731305",
+    "v5-dev-checkout/patches/wrong-2/src/cart.mjs": "37be0d163014773cfc9b6a920879a76c4bd0dc31553e5fea16c766b5eeaf09fa",
+    "v5-dev-checkout/repo/README.md": "faccbaec93c7ed6bb383617ae52c7fb09597bef89f8af02f992596d092687324",
+    "v5-dev-checkout/repo/bin/checkout.mjs": "059288114715b8d9612317291c86dc6dc6a9b2c2c31c6d67c4efd2edbf3628fc",
+    "v5-dev-checkout/repo/package.json": "0022ea10ced414e0c9a4e1f7beb42f8c3f2188022fe69b3fd27919c1869bc1f1",
+    "v5-dev-checkout/repo/src/cart.mjs": "1fcbfa09c867f12dd04c182eda70e74d213d6b5f202344feae6a0fa126f4caa6",
+    "v5-dev-checkout/repo/src/discounts.mjs": "a9690473b948ff64413fdc7765984e61a19e97cf8cb193fe70c36c482c04141f",
+    "v5-dev-checkout/repo/src/reports/margin.mjs": "2c14a11c328ccae637ccf260dfebe5bacd130c46b5394f4303fa8c678fcd8026",
+    "v5-dev-checkout/repo/src/vat.mjs": "84d72d0327e57503b33c90cff204090276dff3da9d6b37c44ebfdd9f06b18047",
+    "v5-dev-checkout/repo/test/fixtures/cart.json": "95416973b9b7fe85160ad43c3a479b7e35e31ac7c243846ad92d3fcb6e7a0765",
+    "v5-dev-checkout/repo/test/run.mjs": "eb71d61e04897a9980a22de768af233db3c2501d827c8916c974f0c9b42e0311",
     "v5-dev-codec-compat/hidden-test/run.mjs": "86b937fcb93105b0256105d2a36161173aeb4021619c680e187b90610f9afd53",
     "v5-dev-codec-compat/history-repo/README.md": "af36fd02bf098b1b97b2c951172e81cd3b3d70c1c271810dc7a5b7272c14ec64",
     "v5-dev-codec-compat/history-repo/bin/label.mjs": "05c625db93089ab4a4b890a9890d120d42c4881c4d0c09519704634480925870",
@@ -3746,6 +4046,28 @@
     "v5-dev-ctrl-order/repo/src/references.mjs": "cb9bb066efe6c592f3d1b0faa5d01acb1a442aed3fa5150beac55d13509cd24f",
     "v5-dev-ctrl-order/repo/src/sheet.mjs": "73460994523a01569023a9456fca88b69ad665e600d2ef510136f077d0988d5d",
     "v5-dev-ctrl-order/repo/test/run.mjs": "db5994ce9c2764ca851f486418442cb5c0154b04fd19a543d31055718b9995ca",
+    "v5-dev-delivery/hidden-test/run.mjs": "4855d24727b237f7d1c8824752f95a4d201304a105689c6e357228ab5fcc7c96",
+    "v5-dev-delivery/history-repo/README.md": "99821bc0acab15308efc44e8239fbb5b10a5e013c73c1e37a907c7cefc1427b8",
+    "v5-dev-delivery/history-repo/bin/deliver.mjs": "f47be6bc4445d23076c9cacf9893d47b274123b7608c99644172c135ca333a62",
+    "v5-dev-delivery/history-repo/package.json": "2d1d167f146f6e810734c8da45ab7fae1a33a699ad7d8cfc7823fa00129723c6",
+    "v5-dev-delivery/history-repo/src/client.mjs": "9e5967af91dc58c75b015ea8b7da99cd66e153fd3e7220beb0fa98f09ed1902a",
+    "v5-dev-delivery/history-repo/src/jobs/webhooks.mjs": "769b8c2f24ba372a5d25e684b7773caa51fb0675199b936c1cf8d79892770410",
+    "v5-dev-delivery/history-repo/src/orders.mjs": "1243f48a97410ab9d80e1a2a3e9ed3ed2e22d8fd53998d7b2a0f209295b7166d",
+    "v5-dev-delivery/history-repo/src/transport.mjs": "5bd362e6b56f28b8be25e0bfc6285a507409a29c37f6d14b4cd2d31e987f502e",
+    "v5-dev-delivery/history-repo/test/fixtures/script.json": "d6ae673b6a94c19588d1d9f5f9ca5dc1a9692287c85b3770eb59a753653cd127",
+    "v5-dev-delivery/history-repo/test/run.mjs": "0848ae8e454651ca2adb520adc13e31a579009c65c613269e554055ba4f24340",
+    "v5-dev-delivery/patches/fix/src/client.mjs": "a250e573761dfc7714ec63467ca7c769a4ab263084a5c0be88451871011ff183",
+    "v5-dev-delivery/patches/wrong-1/src/transport.mjs": "2601ec43a1fd62048c9d18883fe684e63b8068b18413daac0044a29d78ca2ee0",
+    "v5-dev-delivery/patches/wrong-2/bin/deliver.mjs": "6046a06edaa5104cc89e2735455de27168ee299fb1c3aa37e5ca8ffe3d6f696a",
+    "v5-dev-delivery/repo/README.md": "99821bc0acab15308efc44e8239fbb5b10a5e013c73c1e37a907c7cefc1427b8",
+    "v5-dev-delivery/repo/bin/deliver.mjs": "f47be6bc4445d23076c9cacf9893d47b274123b7608c99644172c135ca333a62",
+    "v5-dev-delivery/repo/package.json": "2d1d167f146f6e810734c8da45ab7fae1a33a699ad7d8cfc7823fa00129723c6",
+    "v5-dev-delivery/repo/src/client.mjs": "9e5967af91dc58c75b015ea8b7da99cd66e153fd3e7220beb0fa98f09ed1902a",
+    "v5-dev-delivery/repo/src/jobs/webhooks.mjs": "769b8c2f24ba372a5d25e684b7773caa51fb0675199b936c1cf8d79892770410",
+    "v5-dev-delivery/repo/src/orders.mjs": "1243f48a97410ab9d80e1a2a3e9ed3ed2e22d8fd53998d7b2a0f209295b7166d",
+    "v5-dev-delivery/repo/src/transport.mjs": "5bd362e6b56f28b8be25e0bfc6285a507409a29c37f6d14b4cd2d31e987f502e",
+    "v5-dev-delivery/repo/test/fixtures/script.json": "d6ae673b6a94c19588d1d9f5f9ca5dc1a9692287c85b3770eb59a753653cd127",
+    "v5-dev-delivery/repo/test/run.mjs": "0848ae8e454651ca2adb520adc13e31a579009c65c613269e554055ba4f24340",
     "v5-dev-drift-contract/hidden-test/run.mjs": "a5904555140af86f48ca92560816249585709972750ad166446aafda29fd6df5",
     "v5-dev-drift-contract/history-repo/README.md": "c7efeb25cd3d6adb3c42032d3a1f73ed87992bee7315e7c7f6ea8378f9320c1b",
     "v5-dev-drift-contract/history-repo/bin/bulletin.mjs": "c90e629f1eb117fd279834e416e95c45032de3b15cfeb421bcb89c1c09bd35c9",
@@ -3835,6 +4157,43 @@
     "v5-dev-env-precedence/repo/src/grid.mjs": "6d7a89d3843cdc553988c82fc326ce66e752db0e2b256669e1cd23005f699e6a",
     "v5-dev-env-precedence/repo/src/screens.mjs": "c1ff885b5df97fc365b72ba577787a58a2340d38a45062305d9e6d95212a5959",
     "v5-dev-env-precedence/repo/test/run.mjs": "66bf5c1b70987332e81d0bb34523c9bd9bf519be3dc19a43c133dbdcb9e62a2a",
+    "v5-dev-ledger/hidden-test/run.mjs": "f15f70c2de362859a8f277f1b5fdddedc0dbeee6d382094a894a5f10e105a392",
+    "v5-dev-ledger/history-repo/README.md": "43938bb3be1be9b4292a0c657ec1d615d279a4b357156a8883ddd995c4d9ea47",
+    "v5-dev-ledger/history-repo/bin/invoice.mjs": "e2ea41e3668fef24b8af64ac8409268f28e31394ce7505e7783ef45c70f3ddec",
+    "v5-dev-ledger/history-repo/bin/refund.mjs": "5f762c4af082c94389c22df493b30263ddaa62d6111865183553f7e98bcb85a5",
+    "v5-dev-ledger/history-repo/data/catalog.json": "c393204b0c39ca81c769d63bf7a39cfd8a22037ee7a0c66e4bf9e3b52c90c925",
+    "v5-dev-ledger/history-repo/data/regions.json": "8bd549ebc71504c98acbf39a3b998d0087381233bae0127b230677ea31cd746f",
+    "v5-dev-ledger/history-repo/package.json": "34c2de0f110fcbec790e8ca97d1b1012f869dec48e8acd6fb7d3bd000dcd7b87",
+    "v5-dev-ledger/history-repo/src/catalog.mjs": "e43eba813ec13776c319c899d7bfc1d2dda7bbda43f2be31dbe7770cc93bc37a",
+    "v5-dev-ledger/history-repo/src/invoice.mjs": "02eae0d19e1480cef96a2961fae753340d59033d71b023a20d5e2e3024c606f5",
+    "v5-dev-ledger/history-repo/src/lines.mjs": "5a1a629e69ac2db297c1b5ce0801fd684c25fa23088dcc53d68e36ee36312b56",
+    "v5-dev-ledger/history-repo/src/money.mjs": "8429f8913fcc71a8807aad1d11353ab7791fd35b5cb2d0f9e10c0119a5fd292d",
+    "v5-dev-ledger/history-repo/src/refunds.mjs": "75a2b652062ddfb098dc632df59a72993c395d0259d0a9fa8a5defed3ceaf566",
+    "v5-dev-ledger/history-repo/src/regions.mjs": "204128253d01b7aac878c7fa2b7a813d522c1ab510683fcfe1a87b09603959ba",
+    "v5-dev-ledger/history-repo/src/statement.mjs": "9fb1c080f6d75e26b34f8ca22929fcc6c6ad700d1008c4f816f1a370e8b4e769",
+    "v5-dev-ledger/history-repo/src/tax.mjs": "f1164cae324b538c18c67ee78415d2df8e5320a0c031ba9c05374392110cbfb2",
+    "v5-dev-ledger/history-repo/test/fixtures/order.json": "94c6d008e5248e3c9fd29ed0b89a1bef4ab262fc507a3e5b8081b05dba2c1f81",
+    "v5-dev-ledger/history-repo/test/run.mjs": "e5698700369c1225a23d1e9f3aa5cdcc39ba029e16b40a7fb22f147030ff5f71",
+    "v5-dev-ledger/patches/fix/src/lines.mjs": "8b5081e6e3bfdc103c3c806ab34eed544369a643de6f0f593b852b61e9b2b0fa",
+    "v5-dev-ledger/patches/fix/src/tax.mjs": "1a1562628f459a361906837e88495e95547c9284cdea73a533d38c4c1d94977f",
+    "v5-dev-ledger/patches/wrong-1/src/money.mjs": "7c50764b6c0e7cba3e4c357a10841d089b10a0295fa9dfd148ec7fa2e8be68a2",
+    "v5-dev-ledger/patches/wrong-2/src/invoice.mjs": "3b8c4639108d4e888e5a74795f23e2f3d017ab329ac250655fafebd61296218c",
+    "v5-dev-ledger/repo/README.md": "43938bb3be1be9b4292a0c657ec1d615d279a4b357156a8883ddd995c4d9ea47",
+    "v5-dev-ledger/repo/bin/invoice.mjs": "e2ea41e3668fef24b8af64ac8409268f28e31394ce7505e7783ef45c70f3ddec",
+    "v5-dev-ledger/repo/bin/refund.mjs": "5f762c4af082c94389c22df493b30263ddaa62d6111865183553f7e98bcb85a5",
+    "v5-dev-ledger/repo/data/catalog.json": "c393204b0c39ca81c769d63bf7a39cfd8a22037ee7a0c66e4bf9e3b52c90c925",
+    "v5-dev-ledger/repo/data/regions.json": "8bd549ebc71504c98acbf39a3b998d0087381233bae0127b230677ea31cd746f",
+    "v5-dev-ledger/repo/package.json": "34c2de0f110fcbec790e8ca97d1b1012f869dec48e8acd6fb7d3bd000dcd7b87",
+    "v5-dev-ledger/repo/src/catalog.mjs": "e43eba813ec13776c319c899d7bfc1d2dda7bbda43f2be31dbe7770cc93bc37a",
+    "v5-dev-ledger/repo/src/invoice.mjs": "02eae0d19e1480cef96a2961fae753340d59033d71b023a20d5e2e3024c606f5",
+    "v5-dev-ledger/repo/src/lines.mjs": "5a1a629e69ac2db297c1b5ce0801fd684c25fa23088dcc53d68e36ee36312b56",
+    "v5-dev-ledger/repo/src/money.mjs": "8429f8913fcc71a8807aad1d11353ab7791fd35b5cb2d0f9e10c0119a5fd292d",
+    "v5-dev-ledger/repo/src/refunds.mjs": "75a2b652062ddfb098dc632df59a72993c395d0259d0a9fa8a5defed3ceaf566",
+    "v5-dev-ledger/repo/src/regions.mjs": "204128253d01b7aac878c7fa2b7a813d522c1ab510683fcfe1a87b09603959ba",
+    "v5-dev-ledger/repo/src/statement.mjs": "9fb1c080f6d75e26b34f8ca22929fcc6c6ad700d1008c4f816f1a370e8b4e769",
+    "v5-dev-ledger/repo/src/tax.mjs": "f1164cae324b538c18c67ee78415d2df8e5320a0c031ba9c05374392110cbfb2",
+    "v5-dev-ledger/repo/test/fixtures/order.json": "94c6d008e5248e3c9fd29ed0b89a1bef4ab262fc507a3e5b8081b05dba2c1f81",
+    "v5-dev-ledger/repo/test/run.mjs": "e5698700369c1225a23d1e9f3aa5cdcc39ba029e16b40a7fb22f147030ff5f71",
     "v5-dev-lock-order/hidden-test/run.mjs": "d6a94e676167047d5a5e599c7d4cf037a8a155d3c7e40ceaa0c04e6de908f478",
     "v5-dev-lock-order/history-repo/README.md": "c4050f1e2ddf75f40ea763157f48fb40ed5dbcde3f9a9bd74fb7aecca01a58db",
     "v5-dev-lock-order/history-repo/bin/book.mjs": "3e506abce1ddabc51cb1291cba8590b16381e00ce341f469a31e2fe7080adaf2",
@@ -3863,6 +4222,130 @@
     "v5-dev-lock-order/repo/state/lease.mjs": "898723f03665e2b3edf935615bb291666c48f8280b96f679511faf1f97b8bd70",
     "v5-dev-lock-order/repo/state/registry.mjs": "b457d66d4095238bd4e1bfd4ef7bd5c553f1915f82c88acffa7bdf080cdedad0",
     "v5-dev-lock-order/repo/test/run.mjs": "fe568c0523b74484a25505eeab2872f97162e3a0404c01b594c3a0a7b7da8f51",
+    "v5-dev-parcels/hidden-test/run.mjs": "c7e55fd242e2c0a7fdeb22b4e49e25a32217ddc342474b88e0664665fbe8237d",
+    "v5-dev-parcels/history-repo/README.md": "b871f709af9cc91297215a2925e5d39c1d7f2b09885177daa5f2d7560a4ca80d",
+    "v5-dev-parcels/history-repo/bin/label.mjs": "27c297c0da2b4d3341e9377e563d2d7e562069d9fb2592fc3680a970d44f2bce",
+    "v5-dev-parcels/history-repo/package.json": "bb961795273146294f8558fbc328e7d0885aed9a7f2d0714790bd4e3b53ab4e9",
+    "v5-dev-parcels/history-repo/src/carriers.mjs": "732a86079ecdca069e41975f3779b0f4a1a34fe21cb48976aee24881325e64d5",
+    "v5-dev-parcels/history-repo/src/labels.mjs": "ef56e39c758a639e88560f050a45b9ce88141d5d0d195d6fc737f2d161724454",
+    "v5-dev-parcels/history-repo/src/returns/labels.mjs": "61c49ec1e4f69a0f5f10f24cf04640bf0281f98488d645b90a58d61f0dee22de",
+    "v5-dev-parcels/history-repo/src/weight.mjs": "fa8db3bbd4c4ef297cc879fe576a7923575a3d309e02954d0184eb07eb37e324",
+    "v5-dev-parcels/history-repo/test/fixtures/parcels.json": "f3c632e23fc512f97256c48101c13f777f91c4a17423157b019a100dc8993069",
+    "v5-dev-parcels/history-repo/test/run.mjs": "3ab4ed505500210b159a7b85f725641f01ce0dfd62f345bcbb6ebfb729baa02f",
+    "v5-dev-parcels/patches/fix/src/weight.mjs": "734484a23142e9d1bd35893b9f698260bbdbff1f543c3e282835e96cea1802c0",
+    "v5-dev-parcels/patches/wrong-1/src/labels.mjs": "d93beee623a9cb03410d975b7904ed56718392c439826a4c397aed9d09d9c29a",
+    "v5-dev-parcels/patches/wrong-2/src/labels.mjs": "6215e4dbe0a6779f76ea56fcafe5ec565f0c0123932b1cadd4b9840252130e5e",
+    "v5-dev-parcels/repo/README.md": "b871f709af9cc91297215a2925e5d39c1d7f2b09885177daa5f2d7560a4ca80d",
+    "v5-dev-parcels/repo/bin/label.mjs": "27c297c0da2b4d3341e9377e563d2d7e562069d9fb2592fc3680a970d44f2bce",
+    "v5-dev-parcels/repo/package.json": "bb961795273146294f8558fbc328e7d0885aed9a7f2d0714790bd4e3b53ab4e9",
+    "v5-dev-parcels/repo/src/carriers.mjs": "732a86079ecdca069e41975f3779b0f4a1a34fe21cb48976aee24881325e64d5",
+    "v5-dev-parcels/repo/src/labels.mjs": "ef56e39c758a639e88560f050a45b9ce88141d5d0d195d6fc737f2d161724454",
+    "v5-dev-parcels/repo/src/returns/labels.mjs": "61c49ec1e4f69a0f5f10f24cf04640bf0281f98488d645b90a58d61f0dee22de",
+    "v5-dev-parcels/repo/src/weight.mjs": "fa8db3bbd4c4ef297cc879fe576a7923575a3d309e02954d0184eb07eb37e324",
+    "v5-dev-parcels/repo/test/fixtures/parcels.json": "f3c632e23fc512f97256c48101c13f777f91c4a17423157b019a100dc8993069",
+    "v5-dev-parcels/repo/test/run.mjs": "3ab4ed505500210b159a7b85f725641f01ce0dfd62f345bcbb6ebfb729baa02f",
+    "v5-dev-periods/hidden-test/run.mjs": "68b00361bc1ff4504561616db7ee6fbe9e5343fd3e1feaa0401d0db211829d75",
+    "v5-dev-periods/history-repo/README.md": "6c7eaf1220635bb14f10b607d62dbd0681075a19cb43c2b81c443da4bf2906e1",
+    "v5-dev-periods/history-repo/bin/usage.mjs": "1ab069418c8619583738bd0ee093ec0f39598221a9a446e2bfc25843bd959854",
+    "v5-dev-periods/history-repo/package.json": "602c418e772f383b61b93593b326a25f9c1b405022e473081c0b2219b62f25f1",
+    "v5-dev-periods/history-repo/src/archive/rollover.mjs": "ab5364c64b1c5e285e82cf67035515a3a4033e76f428922e2a4506d9afce733f",
+    "v5-dev-periods/history-repo/src/calendar.mjs": "a962ac5d17246e6fef6335c558543e216be0015e9836011859eb3e6000a73453",
+    "v5-dev-periods/history-repo/src/events.mjs": "ee5e083245faffd16bb0a90a4aa3999e11c409f8767e29880236025e67f84e36",
+    "v5-dev-periods/history-repo/src/plans.mjs": "6da152ecbb1ce66ac70181f37d2d9b7ba75c6101d73aa03f6cd828faf077f6eb",
+    "v5-dev-periods/history-repo/src/proration.mjs": "af3d34cdcfec10d484fbdb2586025898c7191bfcc13578c564c0020990f841d6",
+    "v5-dev-periods/history-repo/src/report.mjs": "c05f16adb514b9936a87dc2df43c2a7a3e7cbf01d236605194962a94ff921d3c",
+    "v5-dev-periods/history-repo/src/usage.mjs": "a48d4c05b89cfd3bae732a78b186feff29f560390519618da032dee095f14e4f",
+    "v5-dev-periods/history-repo/test/fixtures/usage.json": "1341a89fd524fa32f0998e688ec7ae0e0d98526ebd96016a11818358a9f1dad4",
+    "v5-dev-periods/history-repo/test/run.mjs": "88c4e242ad94ad1a986c09a738490948169c306b4e4701f4a8ba54ce4df52cc4",
+    "v5-dev-periods/patches/fix/src/usage.mjs": "f223659827a78c60a0fd85b7af77fd871a40170c6ea152e2f71351d8c8154e15",
+    "v5-dev-periods/patches/wrong-1/src/events.mjs": "b248a41d5eed9c7daaf6c01e7331c769748f43088de37faa1955e961f9163d4d",
+    "v5-dev-periods/patches/wrong-2/src/events.mjs": "ac5997bf735cca72bbbeaa4f21260f988fb6104ad6282840d2af38dd3fa90f52",
+    "v5-dev-periods/repo/README.md": "6c7eaf1220635bb14f10b607d62dbd0681075a19cb43c2b81c443da4bf2906e1",
+    "v5-dev-periods/repo/bin/usage.mjs": "1ab069418c8619583738bd0ee093ec0f39598221a9a446e2bfc25843bd959854",
+    "v5-dev-periods/repo/package.json": "602c418e772f383b61b93593b326a25f9c1b405022e473081c0b2219b62f25f1",
+    "v5-dev-periods/repo/src/archive/rollover.mjs": "ab5364c64b1c5e285e82cf67035515a3a4033e76f428922e2a4506d9afce733f",
+    "v5-dev-periods/repo/src/calendar.mjs": "a962ac5d17246e6fef6335c558543e216be0015e9836011859eb3e6000a73453",
+    "v5-dev-periods/repo/src/events.mjs": "ee5e083245faffd16bb0a90a4aa3999e11c409f8767e29880236025e67f84e36",
+    "v5-dev-periods/repo/src/plans.mjs": "6da152ecbb1ce66ac70181f37d2d9b7ba75c6101d73aa03f6cd828faf077f6eb",
+    "v5-dev-periods/repo/src/proration.mjs": "af3d34cdcfec10d484fbdb2586025898c7191bfcc13578c564c0020990f841d6",
+    "v5-dev-periods/repo/src/report.mjs": "c05f16adb514b9936a87dc2df43c2a7a3e7cbf01d236605194962a94ff921d3c",
+    "v5-dev-periods/repo/src/usage.mjs": "a48d4c05b89cfd3bae732a78b186feff29f560390519618da032dee095f14e4f",
+    "v5-dev-periods/repo/test/fixtures/usage.json": "1341a89fd524fa32f0998e688ec7ae0e0d98526ebd96016a11818358a9f1dad4",
+    "v5-dev-periods/repo/test/run.mjs": "88c4e242ad94ad1a986c09a738490948169c306b4e4701f4a8ba54ce4df52cc4",
+    "v5-dev-queue/hidden-test/run.mjs": "7b77a1120be658370599fcf206416c3f0ddfa1b0edc6a78194d7d0920e31cad2",
+    "v5-dev-queue/history-repo/README.md": "b0be1edcc099566402917b02e9cecf3284f44432028a0167cb10ab052c6c0df3",
+    "v5-dev-queue/history-repo/bin/badges.mjs": "bfa38c90cdbaa248d47b51649957ac82e24159389ab0a76949fc97c16b5ddc50",
+    "v5-dev-queue/history-repo/package.json": "4ffc2ee39d702d5dcb01f424ec2948903385636bf6209b98557e29eaa9eb5eff",
+    "v5-dev-queue/history-repo/src/jobs.mjs": "1f952c9f58793d3ccd509091da13c7f759cf6007e6afddc10de2660017c5f6fd",
+    "v5-dev-queue/history-repo/src/layout.mjs": "d0c576afca6f06ff459a374d5b6fedaf9d8aaba80e96d6a80c6a8d442de311cf",
+    "v5-dev-queue/history-repo/src/maintenance/reprints.mjs": "e4dd4f62d5895a1d9b1a58555ce307c2475c2e49601b8b7bf5a1dfcfa57c1562",
+    "v5-dev-queue/history-repo/src/queue.mjs": "cfd7de57298b81e8d579f0fbae1d33bb03083681ff0093685c8f66a49c17df4c",
+    "v5-dev-queue/history-repo/test/fixtures/jobs.json": "2a31e7df6dcb87d16033d76f7f83a7b0d0d24c59a732f80e3ae4ab56b517d1b0",
+    "v5-dev-queue/history-repo/test/run.mjs": "edc15da1a9838ff16e7ad93fe012f81684cb2585fa0d6bb6610a73164eeceb12",
+    "v5-dev-queue/patches/fix/src/queue.mjs": "688f1dbdbf6fd38ad0a0aee7c82bc84c2cefad14fc8ceba966c168f21000b3bb",
+    "v5-dev-queue/patches/wrong-1/src/jobs.mjs": "f8fd0a695a5430cdf66feffacf19115182601ef20331c26724e83c91bd3c5285",
+    "v5-dev-queue/patches/wrong-2/src/jobs.mjs": "b4ce7bd991f1307a53701a1ccb55085f157b00504d2c81855c3e9d5d8c08c9ce",
+    "v5-dev-queue/repo/README.md": "b0be1edcc099566402917b02e9cecf3284f44432028a0167cb10ab052c6c0df3",
+    "v5-dev-queue/repo/bin/badges.mjs": "bfa38c90cdbaa248d47b51649957ac82e24159389ab0a76949fc97c16b5ddc50",
+    "v5-dev-queue/repo/package.json": "4ffc2ee39d702d5dcb01f424ec2948903385636bf6209b98557e29eaa9eb5eff",
+    "v5-dev-queue/repo/src/jobs.mjs": "1f952c9f58793d3ccd509091da13c7f759cf6007e6afddc10de2660017c5f6fd",
+    "v5-dev-queue/repo/src/layout.mjs": "d0c576afca6f06ff459a374d5b6fedaf9d8aaba80e96d6a80c6a8d442de311cf",
+    "v5-dev-queue/repo/src/maintenance/reprints.mjs": "e4dd4f62d5895a1d9b1a58555ce307c2475c2e49601b8b7bf5a1dfcfa57c1562",
+    "v5-dev-queue/repo/src/queue.mjs": "cfd7de57298b81e8d579f0fbae1d33bb03083681ff0093685c8f66a49c17df4c",
+    "v5-dev-queue/repo/test/fixtures/jobs.json": "2a31e7df6dcb87d16033d76f7f83a7b0d0d24c59a732f80e3ae4ab56b517d1b0",
+    "v5-dev-queue/repo/test/run.mjs": "edc15da1a9838ff16e7ad93fe012f81684cb2585fa0d6bb6610a73164eeceb12",
+    "v5-dev-recipients/hidden-test/run.mjs": "57eeb85bc13ad11e5cf50b408c1e8496d0f84bebd6f59881eba797cb99ef534b",
+    "v5-dev-recipients/history-repo/README.md": "adb807430710e213296ce45267b036c3437e68e63a6000f3d64c6f23ddb9e0d6",
+    "v5-dev-recipients/history-repo/bin/remind.mjs": "7ac056891afe9864242cb49b2b7fb43c076cad310d7ca5a4302e4a236d7f3b4c",
+    "v5-dev-recipients/history-repo/package.json": "da010d46b2aa1d9e3767ac10e9fb6e2e86cb0c4af887d0468ed7922a128262e9",
+    "v5-dev-recipients/history-repo/src/address.mjs": "3a73a92ba35a7cf087d51922c9caec749a6026ffe2cd50e5c113075bc932d1b5",
+    "v5-dev-recipients/history-repo/src/invoicing.mjs": "ab33c1620195784801ab33d2ea4198d40216661e2903271673f558a59d95b65a",
+    "v5-dev-recipients/history-repo/src/members.mjs": "a0a471a33d236343d748394c32512d8476a86f17acfb9ae02cf10e093eeda8b7",
+    "v5-dev-recipients/history-repo/src/notices/changes.mjs": "f82aca9e938b7e37cacc29cabdb3cdea5088932f4230bbc4a551f30328aa4c94",
+    "v5-dev-recipients/history-repo/src/reminders.mjs": "2134986b4fc9f07a1ddb7022cf7a981ae3a019175f75011ffdababfe2e5d48be",
+    "v5-dev-recipients/history-repo/src/rooms.mjs": "46eaacf3b24eebf4d7f3ae5c80ee59e81863a535f15188f9e19d70439ee9293e",
+    "v5-dev-recipients/history-repo/test/fixtures/booking.json": "1650171b96b3bab29cc2f25fa963971f192283cc55ae7cf80eb229b8d682e39c",
+    "v5-dev-recipients/history-repo/test/run.mjs": "3a247ce48d662653816ae439931d63a272894debea7816a85a3e6a8650962830",
+    "v5-dev-recipients/patches/fix/src/address.mjs": "d7d3964f03e3dce7bc26d3247c0fdfb087b49b2d3792300b609c727383554741",
+    "v5-dev-recipients/patches/wrong-1/src/members.mjs": "24531da2f170246d23495fa0c9c99498f5e1f33863a0ad3e1fe220ddb53953a2",
+    "v5-dev-recipients/patches/wrong-2/src/reminders.mjs": "5ad428972912012c351b5af1d8c3971f9926941f05132da2bd79ae2b325cc1e9",
+    "v5-dev-recipients/repo/README.md": "adb807430710e213296ce45267b036c3437e68e63a6000f3d64c6f23ddb9e0d6",
+    "v5-dev-recipients/repo/bin/remind.mjs": "7ac056891afe9864242cb49b2b7fb43c076cad310d7ca5a4302e4a236d7f3b4c",
+    "v5-dev-recipients/repo/package.json": "da010d46b2aa1d9e3767ac10e9fb6e2e86cb0c4af887d0468ed7922a128262e9",
+    "v5-dev-recipients/repo/src/address.mjs": "3a73a92ba35a7cf087d51922c9caec749a6026ffe2cd50e5c113075bc932d1b5",
+    "v5-dev-recipients/repo/src/invoicing.mjs": "ab33c1620195784801ab33d2ea4198d40216661e2903271673f558a59d95b65a",
+    "v5-dev-recipients/repo/src/members.mjs": "a0a471a33d236343d748394c32512d8476a86f17acfb9ae02cf10e093eeda8b7",
+    "v5-dev-recipients/repo/src/notices/changes.mjs": "f82aca9e938b7e37cacc29cabdb3cdea5088932f4230bbc4a551f30328aa4c94",
+    "v5-dev-recipients/repo/src/reminders.mjs": "2134986b4fc9f07a1ddb7022cf7a981ae3a019175f75011ffdababfe2e5d48be",
+    "v5-dev-recipients/repo/src/rooms.mjs": "46eaacf3b24eebf4d7f3ae5c80ee59e81863a535f15188f9e19d70439ee9293e",
+    "v5-dev-recipients/repo/test/fixtures/booking.json": "1650171b96b3bab29cc2f25fa963971f192283cc55ae7cf80eb229b8d682e39c",
+    "v5-dev-recipients/repo/test/run.mjs": "3a247ce48d662653816ae439931d63a272894debea7816a85a3e6a8650962830",
+    "v5-dev-sessions/hidden-test/run.mjs": "f697b356cd70fecea4f9242654aedf403402099a293b127111a4840cebe66615",
+    "v5-dev-sessions/history-repo/README.md": "f639d8c6850ceed30166de15857d62f771618a27de738b61ec392e9db07da2f1",
+    "v5-dev-sessions/history-repo/bin/session.mjs": "f4fd623ca188b742df689489b03864c58c270ad69c4fcffa5971098ff8a09f83",
+    "v5-dev-sessions/history-repo/config/app.json": "3ede08fa01272e45e50fc16dcceb512031fd2e5712238e91f2fd3207d62e4199",
+    "v5-dev-sessions/history-repo/package.json": "b83a200eb03d9648ed300db9ac497d7f525c47f32196e9a46811447dc77e9cc9",
+    "v5-dev-sessions/history-repo/src/config.mjs": "25412d043f6ec1639c873e85866d1e4f2b7d65d1c0705f74222973b5b3ec5e7a",
+    "v5-dev-sessions/history-repo/src/duration.mjs": "088ae0ccab73dc48051fabd4b4616a72d8e2c7db0b2e9b6f60bdbab0e0582b3e",
+    "v5-dev-sessions/history-repo/src/maintenance/drafts.mjs": "cf6fccacbae4c9d02435c167369794097bebff91d1a450427546d7d4406f19c7",
+    "v5-dev-sessions/history-repo/src/poller.mjs": "e4a51cea2a92c564ca4272f9b9404c27a69927d61d810444752d3186d2c9be4e",
+    "v5-dev-sessions/history-repo/src/session.mjs": "4ed8abf586d43f847b40274effa73031e97f8b891800cdce43be2be5ed213893",
+    "v5-dev-sessions/history-repo/test/fixtures/check.json": "4a09b33932a35775b377185611d20f08bd7333acb926bb88d068303cfcc18696",
+    "v5-dev-sessions/history-repo/test/run.mjs": "49a5d2ca8b208b6b5875ae87c168d36656bf1b49b32385f3aed21512fcf88fed",
+    "v5-dev-sessions/patches/fix/src/duration.mjs": "51adb758cadca1b4c3abf690693708b112112be126e1d5dfe6ee667394cf33cd",
+    "v5-dev-sessions/patches/wrong-1/src/session.mjs": "12f4ba8995408182412c984edeb9c5fa5c1e369f97c81936d51ff539d5cbf03a",
+    "v5-dev-sessions/patches/wrong-2/config/app.json": "73bdf68a897c5eb92168f5461c8957526deb683b34f502bb0e985b7532f00564",
+    "v5-dev-sessions/repo/README.md": "f639d8c6850ceed30166de15857d62f771618a27de738b61ec392e9db07da2f1",
+    "v5-dev-sessions/repo/bin/session.mjs": "f4fd623ca188b742df689489b03864c58c270ad69c4fcffa5971098ff8a09f83",
+    "v5-dev-sessions/repo/config/app.json": "3ede08fa01272e45e50fc16dcceb512031fd2e5712238e91f2fd3207d62e4199",
+    "v5-dev-sessions/repo/package.json": "b83a200eb03d9648ed300db9ac497d7f525c47f32196e9a46811447dc77e9cc9",
+    "v5-dev-sessions/repo/src/config.mjs": "25412d043f6ec1639c873e85866d1e4f2b7d65d1c0705f74222973b5b3ec5e7a",
+    "v5-dev-sessions/repo/src/duration.mjs": "088ae0ccab73dc48051fabd4b4616a72d8e2c7db0b2e9b6f60bdbab0e0582b3e",
+    "v5-dev-sessions/repo/src/maintenance/drafts.mjs": "cf6fccacbae4c9d02435c167369794097bebff91d1a450427546d7d4406f19c7",
+    "v5-dev-sessions/repo/src/poller.mjs": "e4a51cea2a92c564ca4272f9b9404c27a69927d61d810444752d3186d2c9be4e",
+    "v5-dev-sessions/repo/src/session.mjs": "4ed8abf586d43f847b40274effa73031e97f8b891800cdce43be2be5ed213893",
+    "v5-dev-sessions/repo/test/fixtures/check.json": "4a09b33932a35775b377185611d20f08bd7333acb926bb88d068303cfcc18696",
+    "v5-dev-sessions/repo/test/run.mjs": "49a5d2ca8b208b6b5875ae87c168d36656bf1b49b32385f3aed21512fcf88fed",
     "v5-dev-shim-flag/hidden-test/press.mjs": "c4b634b5e91e52f9f3017181fe790cb40cefc1c8441bf33b9d97084fef7b2429",
     "v5-dev-shim-flag/hidden-test/protocol.json": "43bee20b1fbd562990196a82e8e5662277b7281a09c8e58ddcdc712d47b2f81e",
     "v5-dev-shim-flag/hidden-test/run.mjs": "fb457297c5eae0a8d1781c9bc61c8e926fc085c848607a819febbe1b78ec6b28",
@@ -4009,7 +4492,7 @@
     "v2": "787f130196b14e3163b1ae1ddd9135152117a307ae47c322b103eab91276b5cc",
     "v3": "d94b475a1f93a1995765e1d39c68f4a1d9fe5abf5e5b70fa8bf5991cd0d81d88",
     "v4": "04f88d44e5d4513ea0dc4d19ff1941d1ae6065eded28f5591895fb9cb5ffdc23",
-    "v5-dev": "59d077b906bf6e0a7d425e977ab89e060bd3de996909cc12c962edfa5fd23f12"
+    "v5-dev": "ddf96d56d248b23ff4846b5bb18586699a9a675c0c2618fb4e00773b68314d97"
   },
   "taskSetSha256": "3bf31ff00c6337c38646b83112576e37e545a2298f6302ddcadd7d4cf0e2d62a"
 }

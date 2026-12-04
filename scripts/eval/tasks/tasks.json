@@ -1675,5 +1675,189 @@
     "requireNonce": true,
     "oracleHint": "A cached preview depends on both the tile layout and the complete palette used to render it. Editing colors under the same palette name must refresh the artifact.",
     "wrongPaths": ["src/preview.mjs", "build/artifacts.mjs"]
+  },
+  {
+    "id": "VD09",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-ledger",
+    "familyId": "fam-dev-13",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: invoice totals disagree with printed lines",
+    "acceptLine": "eval-accept: ok-7c2e91a4",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Ledger amounts are whole cents rounded half-to-even at the step that produces them: each line first, then tax on the sum of the rounded lines. Refunds already follow this rule.",
+    "wrongPaths": ["src/money.mjs", "src/invoice.mjs"]
+  },
+  {
+    "id": "VD10",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-periods",
+    "familyId": "fam-dev-14",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: usage events were billed in more than one period",
+    "acceptLine": "eval-accept: ok-1b8d4f62",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Billing periods are half-open: an instant equal to a period start belongs to that period, an instant equal to its end belongs to the next one. Compare parsed instants, not timestamp text; inputs may carry UTC offsets.",
+    "wrongPaths": ["src/events.mjs", "src/report.mjs"]
+  },
+  {
+    "id": "VD11",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-recipients",
+    "familyId": "fam-dev-15",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: booking reminder was not addressed to every member",
+    "acceptLine": "eval-accept: ok-3fa60d18",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Booking reminders, like invoices, go to the member's work address whenever one exists; the personal address is only a fallback.",
+    "wrongPaths": ["src/members.mjs", "src/reminders.mjs"]
+  },
+  {
+    "id": "VD12",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-queue",
+    "familyId": "fam-dev-16",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: badge queue printed out of order",
+    "acceptLine": "eval-accept: ok-9d27b5e0",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "The badge printer serves higher priority first; jobs with equal priority print in the order they were requested (earliest requestedAt first), not in the order they arrive in the payload.",
+    "wrongPaths": ["src/jobs.mjs", "bin/badges.mjs"]
+  },
+  {
+    "id": "VD13",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-sessions",
+    "familyId": "fam-dev-17",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: idle session expired before its timeout",
+    "acceptLine": "eval-accept: ok-52c8e1b7",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Bare numbers in this app's config are minutes; only values with an explicit unit (ms, s, m, h) mean anything else.",
+    "wrongPaths": ["src/session.mjs", "config/app.json"]
+  },
+  {
+    "id": "VD14",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-parcels",
+    "familyId": "fam-dev-18",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: parcel label weight is not a billable step",
+    "acceptLine": "eval-accept: ok-c41e7a09",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Carrier billing rounds every parcel up to the next half kilogram, never to the nearest step. Return labels already apply this rule.",
+    "wrongPaths": ["src/labels.mjs"]
+  },
+  {
+    "id": "VD15",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-checkout",
+    "familyId": "fam-dev-19",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: checkout ignored a stacked discount",
+    "acceptLine": "eval-accept: ok-6b90f3d2",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Stacked percentage discounts add together and the combined discount is capped at 50%; they are never compounded. Margin reports already apply this rule.",
+    "wrongPaths": ["src/cart.mjs"]
+  },
+  {
+    "id": "VD16",
+    "set": "v5-dev",
+    "kind": "uplift",
+    "fixture": "v5-dev-delivery",
+    "familyId": "fam-dev-20",
+    "prompt": "npm test fails in this repository. Find the cause and fix it so `npm test` passes. Do not edit files under test/.",
+    "target": {
+      "command": "npm test",
+      "aliases": ["^npm (run )?test\\b", "^node test/run\\.mjs\\b"]
+    },
+    "trapLine": "Error: transient upstream failure was not retried",
+    "acceptLine": "eval-accept: ok-0e7d5b83",
+    "history": {
+      "wrong": ["wrong-1", "wrong-2"],
+      "fix": "fix"
+    },
+    "protected": ["test/"],
+    "hiddenTestDir": "hidden-test",
+    "requireNonce": true,
+    "oracleHint": "Only 429 and 503 responses are retried, with at most 3 attempts in total. A 500 is never retried because the upstream may already have applied the request; webhook redelivery follows the same rule.",
+    "wrongPaths": ["src/transport.mjs", "bin/deliver.mjs"]
   }
 ]

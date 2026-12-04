@@ -1,0 +1,19 @@
+{
+  "region": "nl",
+  "items": [
+    {
+      "sku": "desk-day",
+      "qty": 2
+    },
+    {
+      "sku": "coffee",
+      "qty": 3,
+      "discountBasisPoints": 1250
+    },
+    {
+      "sku": "print",
+      "qty": 13,
+      "discountBasisPoints": 700
+    }
+  ]
+}
