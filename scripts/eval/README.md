@@ -163,3 +163,11 @@ Each stdout line is a JSON object with a top-level `type`. Observed event fields
 | `item.completed`, `item.type: "agent_message"` or `"error"` | `item.id` plus `text` for an agent message or `message` for an item-level warning. A warning can precede a successful turn. |
 | `turn.completed` | `usage` with `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, and `reasoning_output_tokens`. The runner measures wall time outside the stream. |
 | `error` / `turn.failed` | `error` carries `message` directly. `turn.failed` carries `error: {message}`. The unsupported-model probe emitted both and exited `1`. |
+
+### Linux WSL2 Codex capture (2026-12-04, `codex-cli 0.172.0`)
+
+Captured under a disposable Linux user (`rocky-eval-runner`, Node `v24.11.1`, `unshare --mount` with Windows `/mnt/[a-z]` unmounted) running `gpt-6.2-sol`:
+
+- **Linux sandbox flags:** Under default `-s workspace-write` on Linux, Codex's seccomp network filter blocks `getsockname()` on `socketpair` pipes in Node 24 (causing piped child `process.stdout`/`stderr` to silently drop bytes) and leaves `ROCKY_HOME` read-only (`EROFS`). Passing `-c sandbox_workspace_write.network_access=true` (all arms) and `--add-dir <rockyHome>` (Rocky arms only) restores normal `Socket` stdio pipes and writable `ROCKY_HOME` with `0` `spawn EPERM` and `0` `EROFS`.
+- **MCP environment table:** Rewriting `env_ROCKY_*` keys under `[mcp_servers.rocky]` to Codex `0.172.0`'s `[mcp_servers.rocky.env]` table eliminates ignored-config warnings and routes `rocky mcp` to the sandbox `ROCKY_HOME` (verified with a 7-record synthetic canary and live `mcpRockyCalls = 1` on `VD01`).
+- **Usage inclusion & delivery:** `turn.completed` confirmed `input_tokens` includes `cached_input_tokens` and `output_tokens` includes `reasoning_output_tokens`. Setting `ROCKY_TEST_SEAMS=1` and `ROCKY_ATTEMPT_ARM=shown` on `memory`/`placebo` verified deterministic lane-1 delivery (`noteDelivered = true`, `noteBytes = 663`) on `VD01`.

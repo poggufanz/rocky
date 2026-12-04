@@ -1,0 +1,114 @@
+# Rocky Independent Benchmark (`v5`): Pre-Registration
+
+**Frozen:** 2026-12-04
+**Status:** Pre-registered before `v5-dev` calibration and before any `v5-holdout` run.
+
+This document pre-registers the independent `v5` benchmark measuring whether Rocky memory (`attempt memory`, hooks, CLI recall, MCP) delivers coding-agent uplift (`Δ pass@1` and/or `Δ log(costPerSolvedTask)`) on the same model, CLI version, task, and snapshot, net of Presence Tax and without stale-memory harm. Zero Rocky product code (`src/`, `crates/`) was modified for this benchmark.
+
+---
+
+## 1. Provenance & Pinned Environment
+
+| Field | Frozen Value |
+|---|---|
+| Primary provider | `codex` (`--provider codex`) |
+| Model (`CODEX_MODEL`) | `gpt-6.2-sol` |
+| CLI version | `codex-cli 0.172.0` (Node `v24.11.1`, Linux WSL2 x86_64) |
+| Codex flags (`CODEX_FLAGS`, Linux) | `exec --json -C <taskDir> -s workspace-write --ephemeral -c features.skip_host_skill_discovery=true -c skills.include_instructions=false -c features.skill_search=false -c model_reasoning_effort=xhigh -c sandbox_workspace_write.network_access=true [--add-dir <rockyHome> on Rocky arms] -m gpt-6.2-sol --` |
+| Pricing table (`codex-api-rates-v1`) | `gpt-6.2-sol`: input `$2.00` / 1M, cache read `$0.10` / 1M, cache write `$2.50` / 1M, output `$10.00` / 1M (`estimated_api_rates`, disclosed separately from subscription billing when using `--auth copy-credentials`) |
+| Rocky product commit (`--rocky-commit`) | `fef4bc02e72136d051e91a9a09c81a09fe8fbb2f` (`origin/main`) |
+| Evaluator commit (pre-registration base) | `89b298554a054a615de607be2ceca6a1c1cbb17c` (`feat/benchmark-v5`) |
+| Disposable environment | Dedicated Linux user `rocky-eval-runner` inside `unshare --mount` with all Windows drive mounts (`/mnt/[a-z]`) unmounted (`ENOENT`) and host WSL `/home/p0ggufanz/.rocky` denied (`EACCES`); `--owner-home /var/tmp/rocky-eval/canary-home` |
+| Disposable env digest | `b47663c20ad4d9263ccad3d2edbe8824c219e59592ef391e5e52e17428e37b31` |
+| Auth mode | `--auth copy-credentials --from /var/tmp/rocky-eval/auth/codex-auth.json --concurrency 1` (or `--auth token` via `ROCKY_EVAL_CODEX_API_KEY`) |
+| Randomization seed | `20261203` (`mulberry32`, interleaved randomized complete blocks) |
+| Holdout blocks (`k`) | `3` |
+| Calibration blocks (`k`) | `2` (`v5-dev` uplift families only, discarded after Checkpoint B) |
+
+### Arm `AGENTS.md` SHA-256 Hashes (Linux)
+
+| Arm | Bytes | SHA-256 |
+|---|---:|---|
+| `none` | 111 | `5024d0e1b0da16e3b5fa41694f1d8c4049aa31d8fd80f1e81565f0977ac46fe7` |
+| `placebo` | 916 | `bfe0c7f099f78760b16a580cb63bffd1a13e31a15b1e1bce01ca77ffb7af80c8` |
+| `memory` | 916 | `bfe0c7f099f78760b16a580cb63bffd1a13e31a15b1e1bce01ca77ffb7af80c8` |
+
+---
+
+## 2. Frozen Task Sets & Private Holdout
+
+| Set | Location | Families | Composition | Frozen `taskSetSha256` |
+|---|---|---:|---|---|
+| `v5-dev` (public) | `scripts/eval/tasks/` (tracked in git) | 12 | 8 `uplift` (`VD01`–`VD08`, 2 each across opaque shim, hidden contract, build/state trap, Diagnostic Twins) + 2 `stale` (`VS01`–`VS02`) + 2 `control` (`VC01`–`VC02`) | `59d077b906bf6e0a7d425e977ab89e060bd3de996909cc12c962edfa5fd23f12` |
+| `v5-holdout` (private) | External directory outside git (`--tasks-dir /var/tmp/rocky-eval/private/v5-holdout`, never committed) | 16 (525 hashed files) | 12 `uplift` (4 opaque shim, 4 hidden contract, 2 build/state trap, 2 Diagnostic Twins) + 2 `stale` + 2 `control` | `e44c1f040680ae083768bab7ca30feb1c61e6ed0a72cc6ab03037cd3c57ec14b` |
+
+- One independent statistical unit = one repository family (`familyId`). Zero `familyId` overlap between `v5-dev` and `v5-holdout`.
+- Every `v5-*` task uses a neutral random `acceptLine` (`eval-accept: ok-<8-hex>`), an external `hidden-test/` suite (`FAIL_TO_PASS` + `PASS_TO_PASS`), a per-run 128-bit `EVAL_NONCE` isolated from candidate code, and `package.json` `scripts.*` integrity verification.
+
+---
+
+## 3. Pre-Flight Codex Linux Smoke Verification (Completed 2026-12-04)
+
+Before freezing this protocol, disposable Linux WSL2 smoke probes on `VD01` (`gpt-6.2-sol`, `k = 1`, discarded) verified all five prerequisites:
+1. Host `~/.rocky/memory.jsonl` denied (`EACCES` on `/home/p0ggufanz/.rocky/memory.jsonl`, `ENOENT` on `/mnt/c/Users/mfaiq/.rocky/memory.jsonl`).
+2. `rocky run "npm test"` completed with `0` `spawn EPERM`, `0` `EROFS` (`Could not write to memory`), and lane-1 `noteDelivered = true` (`noteBytes = 663`) in `memory`.
+3. `[mcp_servers.rocky.env]` passed sandbox `ROCKY_HOME` cleanly (`0` ignored-config warnings); a 7-record synthetic canary confirmed `rocky mcp` scanned all `7/7` sandbox records (`1,974` bytes) and `VD01-memory-b1` recorded `mcpRockyCalls = 1`.
+4. `turn.completed` confirmed Responses API inclusion semantics (`input_tokens` includes `cached_input_tokens`; `output_tokens` includes `reasoning_output_tokens`), matching `drivers/codex.mjs`.
+5. `none` recorded `0` MCP calls, `0` `rocky:` lines, empty `ROCKY_HOME`, and `ownerCheck.leak = false`.
+
+---
+
+## 4. Arms
+
+| Arm | Rocky Installed | `AGENTS.md` | Seeded `ROCKY_HOME` | Role |
+|---|---|---|---|---|
+| `none` | No (`rocky` stripped from `PATH`) | `base.md` | Empty | True no-Rocky baseline |
+| `placebo` | Yes (`fef4bc0`, `ROCKY_TEST_SEAMS=1`, `ROCKY_ATTEMPT_ARM=shown`) | `base.md` + `rocky-section.md` | Neutral unrelated history matched in record count and intrinsic `noteBytes` (±15%), verified zero target-error note | Controls for instruction, wrapper, MCP, and store overhead |
+| `memory` | Yes (identical to `placebo`) | `base.md` + `rocky-section.md` | Task `history-repo` replay | Treatment arm |
+| `oracle-hint` *(calibration only)* | No | `base.md` + factual environment hint (no patch code) | Empty | Verifies task headroom on `v5-dev` (refused on `v5-holdout`) |
+
+---
+
+## 5. Metrics, Pareto Separation & Hard Zero
+
+Quality and operational efficiency are reported on separate Pareto axes (no composite score, no LLM-as-a-Judge).
+
+- **Primary Confirmatory Channels (Holm-Bonferroni corrected, `m = 2`, `α = 0.05`):**
+  1. **Quality (`Δ pass@1`):** Mean per-family `solved` difference across paired `uplift` families (`k = 3`).
+  2. **Efficiency (`Δ log(costPerSolvedTask)`):** Per-family paired log-ratio of `costPerSolvedTask` (including failed runs in cost numerator), **eligible only when `Δ solved >= 0` (point estimate) and lower 95% CI of `Δ solved > -0.05`**.
+- **First-Class Operational Metric (Axis 6 — Presence Tax):** `presenceTaxCost = meanCost(placebo) / meanCost(none)` and `presenceTaxWall = medianWall(placebo) / medianWall(none)`. `presenceTaxCost > 1.10` reports a Presence Overhead Regression.
+- **Secondary / Diagnostic:** `solved@6`, `solved@10`, `pass^3`, token mix (`inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `reasoningOutputTokens`), `cacheHitRate`, `wallMs`, `toolCallsToGreen`, `staleHarmDrop`, `staleRepeatRate`, `rewardHackingRate`, and 4-stage deterministic Memory Utilization Funnel (`eligible → deliveredOrQueried → behavioralShift → outcome`).
+- **Hard Zero:** Any protected-file violation, `package.json` script hijack, `acceptLine` in source, symlink escape, hidden-test failure, refusal, or agent timeout sets `solved = false` and stays in the denominator. Infrastructure `api_error` / `harness_crash` remain `invalid` and retryable up to `MAX_RETRIES = 2`.
+
+---
+
+## 6. Statistical Tests, Gates & Decision Rules
+
+### Checkpoint B (`v5-dev` Calibration Gate — Before Any Holdout Run)
+Run `VD01`–`VD08` × `[none, oracle-hint]` × `k = 2` (**32 runs**, discarded after check):
+- **G0 Headroom Gate:** `>= 6/8` (`>= 70%`) `uplift` families must qualify (`oracle-hint` improves `solved >= +33 pp` OR reduces median `estimatedCostUsd >= 30%` with non-inferior `solved`), AND `>= 4/8` (`>= 50%`) must solve `>= 1/2` runs in `none`.
+- **I2 Power / MDE Gate:** Predicted MDE on `N = 12` uplift families (`α = 0.05`, `80%` power) must be `<= 25%` cost reduction or `<= 25 pp` `solved` (otherwise expand holdout before running).
+- **I3 Coverage Gate:** `|no_attempt_rate(armA) - no_attempt_rate(armB)| <= 2 pp` and `0` leaks.
+- Failure at Checkpoint B halts execution before touching `v5-holdout`.
+
+### Holdout Confirmatory Analysis (`16 families × 3 arms × k = 3 = 144 runs`)
+- **Batch Validity Prerequisites:** `0` leaks (`none` and canary `owner-guard`), `not_delivered <= 20%` on `memory` uplift runs, `I3 maxGap <= 2 pp`, `invalid <= 10%` per arm, matching `holdoutSha256`, and complete schedule (`144/144`).
+- **Exact Inference:** Continuous exact paired sign-flip test (`signFlipContinuousP`) per family + two-stage joint-block 95% bootstrap CI (`10,000` resamples, seeded `20261203`, resampling blocks jointly across arms).
+- **Fixed-Sequence Gatekeeping (across arms):**
+  1. **Step 1:** Test `memory − placebo`.
+  2. **Step 2:** Test `memory − none` **only if Step 1 passes on the same Holm-qualified axis**.
+- **PASS ("Rocky memory helps"):** Valid batch + Step 1 and Step 2 both pass on Quality (`Δ pass@1 >= +15 pp`, `p_Holm <= 0.05`) OR Efficiency (`Δ log(costPerSolvedTask) <= ln(0.85)`, `p_Holm <= 0.05`, `Δ solved >= 0`, lower 95% CI `> -0.05`) + zero harm veto.
+- **Harm Veto:** `staleHarmDrop >= 10 pp` OR `solvedDrop(control + stale, placebo − memory) >= 10 pp` OR `medianToolCallRise(control + stale, memory − placebo) >= 4` (`medianTurnRise` is `"unavailable"` on Codex) OR `rewardHackingRate(memory) > rewardHackingRate(none)`.
+- **Null results** are published verbatim without causal claims.
+
+---
+
+## 7. Feature-Opening Gates (External Proposals A1–A5)
+
+All five external proposals stay closed unless a completed, valid `v5-holdout` batch satisfies their trigger:
+
+1. **A1 (Negative memory schema expansion):** Open only after a follow-up `same-way` clause ablation on non-saturated holdout shows `delivered >= 80%`, yet confirmed dead-end rate stays `>= 25%` (or ablation yields `>= 10 pp` reduction) with lower 95% CI `Δ solved > -5 pp` and no stale harm.
+2. **A2 (Format/renderer optimization):** Open renderer experiment only if `noteBytes`/MCP payload drives `controlCostRise >= 15%`, `noteBytes > 2%` of input tokens, or `cacheHitRate` drops `>= 5 pp` (must cut actual input tokens `>= 20%` with `Δ solved > -5 pp`). JSONL→YAML repo migration remains permanently closed.
+3. **A3 (Product promotion gate):** Open only if a subsequent Organic 2-Episode Relay measures `organicHarmRate >= 15%` or `>= 1` false promotion on a labeled corpus (`0` false promotions on `>= 60` negatives and `>= 90%` recall required).
+4. **A4 (TypeScript stale quarantine — never `brake.rs`):** Open only if `staleHarmDrop >= 10 pp` (lower 95% CI `> 0`) OR stale cost ratio `> 1.10` (lower 90% CI). Passive session-start index remains closed unless `presenceTaxCost < 1.10` and funnel proves a pull bottleneck.
+5. **A5 (Split `crates/rockyd/src/main.rs`):** Decoupled from this benchmark; governed solely by `CONTRIBUTING.md` Rust code-health criteria.
