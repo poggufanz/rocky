@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{CardMsg, UiLang, card_text};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 
 /// Monospace family name for diffs, code snippets, symbols, and timeline numbers.
 pub(crate) fn mono_font() -> &'static str {
@@ -66,7 +66,7 @@ impl Render for CardTooltip {
             .rounded_sm()
             .bg(rgb(theme.bg_elevated))
             .text_color(rgb(theme.text_primary))
-            .border_1()
+            .border_hairline()
             .border_color(rgb(theme.border_strong))
             .shadow_sm();
         for line in &self.lines {
@@ -168,16 +168,18 @@ pub(crate) fn back_button<T: 'static>(
         .px_1()
         .py(px(2.0))
         .rounded(px(4.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(rgb(theme.text_secondary))
         .hover(|s| s.text_color(rgb(theme.text_primary)))
         .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .text_color(rgb(theme.text_primary))
-                .shadow(vec![theme.focus_ring()])
+            if keyboard_focus_visible() {
+                theme.focus_style(s).text_color(rgb(theme.text_primary))
+            } else {
+                s
+            }
         })
         .cursor_pointer()
         .child(label)
@@ -212,7 +214,7 @@ pub(crate) fn chip_badge(theme: &ThemePalette, text: String, high: bool) -> Div 
 pub(crate) fn via_cmd_badge(theme: &ThemePalette, lang: UiLang) -> Div {
     chip_badge(theme, card_text(lang, &CardMsg::ViaCmd), false)
         .rounded_full()
-        .border_1()
+        .border_hairline()
         .border_color(rgb(theme.border_strong))
         .px(px(4.0))
         .py_0()
@@ -238,8 +240,8 @@ pub(crate) fn card_container(theme: &ThemePalette) -> Div {
         .rounded(px(10.0))
         .overflow_hidden()
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
 }
 
 /// Shared card header container with 10 px top, 12 px side, and 8 px bottom padding.

@@ -51,7 +51,7 @@ use crate::ui::sidebar::{
 use crate::ui::subbar::{
     SUBBAR_H, activity_controls, activity_controls_fit_subbar, subbar, subbar_title,
 };
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette, enter_frame_chrome, hairline};
 use crate::ui::title_bar::{TITLE_BAR_H, Tab, title_bar};
 use crate::ui::tooltip::back_button;
 
@@ -245,16 +245,17 @@ fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFram
     })
 }
 
-/// Paints shell-colored corner cutouts and the 1 px rounded border above the
+/// Paints shell-colored corner cutouts and the 1 physical px rounded border above the
 /// inner shell's children. GPUI 0.2.2 `overflow_hidden()` clips to a rectangle,
 /// so opaque pane fills and the dither canvas otherwise leak past the corner arc.
-fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl IntoElement {
+fn shell_frame_overlay(bg_shell: u32, border_color: gpui::Rgba, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let Some(geom) = shell_frame_geometry(bounds, radius) else {
                 return;
             };
+            let line = hairline(window);
             let shell_hsla = Hsla::from(rgb(bg_shell));
             let mut shell_clear = shell_hsla;
             shell_clear.a = 0.0;
@@ -272,7 +273,7 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
                 });
             }
 
-            let border_hsla = Hsla::from(rgb(border_color));
+            let border_hsla = Hsla::from(border_color);
             let mut border_clear = border_hsla;
             border_clear.a = 0.0;
             // Border corners: an r-radius ring per corner, masked to that corner.
@@ -281,7 +282,7 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
                     ring_bounds,
                     Corners::all(px(geom.radius)),
                     border_clear,
-                    Edges::all(px(SHELL_BORDER)),
+                    Edges::all(line),
                     border_hsla,
                     BorderStyle::Solid,
                 );
@@ -291,7 +292,6 @@ fn shell_frame_overlay(bg_shell: u32, border_color: u32, radius: f32) -> impl In
             }
             // Straight edges between the corners: r-thick strips bordered on the
             // outer side, so no draw covers the shell interior.
-            let line = px(SHELL_BORDER);
             let none = Pixels::ZERO;
             let sides = [
                 Edges {
@@ -351,6 +351,7 @@ impl DeskView {
 
 impl Render for DeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _chrome = enter_frame_chrome(self.keyboard_nav, window);
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let now = now_ms();
@@ -449,6 +450,9 @@ impl Render for DeskView {
                 theme.bg_canvas
             }))
             .text_color(rgb(theme.text_primary))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.on_pointer_down(cx);
+            }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 this.on_root_key(ev, &nav, window, cx);
             }))
@@ -456,6 +460,7 @@ impl Render for DeskView {
                 theme,
                 lang,
                 self.theme_mode,
+                self.keyboard_nav,
                 window,
                 cx.listener(|this, _, window, cx| {
                     this.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
@@ -474,6 +479,13 @@ impl Render for DeskView {
 }
 
 impl DeskView {
+    pub(super) fn on_pointer_down(&mut self, cx: &mut Context<Self>) {
+        if self.keyboard_nav {
+            self.keyboard_nav = false;
+            cx.notify();
+        }
+    }
+
     /// True when the Activity filter pills and search box render inside the scrollable feed
     /// instead of on the single-row subbar.
     pub(super) fn activity_controls_in_feed(&self, width: f32) -> bool {
@@ -619,6 +631,9 @@ impl DeskView {
     ) {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
+        if matches!(key, "tab" | "up" | "down" | "left" | "right") {
+            self.keyboard_nav = true;
+        }
         if key == "tab" {
             let modal_open = self.is_modal_open_at_width(width);
             self.handle_tab_navigation(width, modal_open, |this, step| match step {
@@ -676,29 +691,40 @@ impl DeskView {
             },
         );
         match action {
-            Some(WorkspaceKeyAction::Card(action)) => self.on_card_action(action, window, cx),
+            Some(WorkspaceKeyAction::Card(action)) => {
+                self.keyboard_nav = true;
+                self.on_card_action(action, window, cx);
+            }
             Some(WorkspaceKeyAction::FocusActivity(row)) => {
+                self.keyboard_nav = true;
                 if let Some(activity) = activity {
                     activity.focus_and_reveal(row, &self.activity_scroll, window);
                     self.on_card_action(CardAction::open_activity(&activity.rows[row]), window, cx);
                 }
             }
             Some(WorkspaceKeyAction::CloseHarness) => {
+                self.keyboard_nav = true;
                 self.show_harness_modal(HarnessModal::Closed, window, cx);
             }
             Some(WorkspaceKeyAction::CloseLegend) => {
+                self.keyboard_nav = true;
                 self.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
             }
             Some(WorkspaceKeyAction::LeaveSearch) => {
+                self.keyboard_nav = true;
                 self.root_focus.focus(window);
                 cx.notify();
             }
             Some(WorkspaceKeyAction::ToggleTheme) => {
+                self.keyboard_nav = true;
                 self.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
             }
             None => {
                 if self.on_atlas_key(ev, window, cx) {
+                    self.keyboard_nav = true;
                     cx.stop_propagation();
+                } else if self.keyboard_nav && matches!(key, "up" | "down" | "left" | "right") {
+                    cx.notify();
                 }
                 return;
             }
@@ -1082,14 +1108,14 @@ impl DeskView {
         let lang = self.ctl.ui_lang;
         let (bg, border, fg) = if conn.is_inactive() {
             (
-                theme.status_failed.bg,
-                theme.border_danger,
+                theme.banner_danger_bg,
+                theme.banner_danger_border,
                 theme.status_failed.fg,
             )
         } else {
             (
-                theme.status_attention.bg,
-                theme.status_attention.fg,
+                theme.banner_attention_bg,
+                theme.banner_attention_border,
                 theme.status_attention.fg,
             )
         };
@@ -1103,9 +1129,9 @@ impl DeskView {
             .px_3()
             .py_2()
             .rounded(px(8.0))
-            .bg(rgb(bg))
-            .border_1()
-            .border_color(rgb(border))
+            .bg(bg)
+            .border_hairline()
+            .border_color(border)
             .child(
                 div()
                     .flex_1()

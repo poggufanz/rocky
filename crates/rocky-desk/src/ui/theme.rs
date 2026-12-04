@@ -1,6 +1,107 @@
-//! Semantic RGB colors for the desk's two appearance modes.
+//! Semantic colors, translucent hairlines, and keyboard-focus styling for the desk.
 
+use std::cell::Cell;
+
+use gpui::{Pixels, Rgba, StyleRefinement, Styled, Window, px};
 use rocky_proto::pipe::Status;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrameChrome {
+    pub keyboard_nav: bool,
+    pub hairline: Pixels,
+}
+
+impl Default for FrameChrome {
+    fn default() -> Self {
+        Self {
+            keyboard_nav: true,
+            hairline: px(1.0),
+        }
+    }
+}
+
+thread_local! {
+    static FRAME_CHROME: Cell<FrameChrome> = Cell::new(FrameChrome::default());
+}
+
+/// RAII scope restoring previous frame chrome settings on drop.
+pub(crate) struct FrameChromeGuard(FrameChrome);
+
+impl Drop for FrameChromeGuard {
+    fn drop(&mut self) {
+        FRAME_CHROME.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Physical 1 px hairline in logical pixels so fractional DPI (e.g. Windows 150%)
+/// rasterizes uniform 1-pixel borders on all four sides.
+pub fn hairline(window: &Window) -> Pixels {
+    hairline_for_scale(window.scale_factor())
+}
+
+/// Pure scale-factor calculation behind [`hairline`].
+pub fn hairline_for_scale(scale_factor: f32) -> Pixels {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return px(1.0);
+    }
+    px((1.0 / scale_factor).max(0.5))
+}
+
+pub(crate) fn enter_frame_chrome(keyboard_nav: bool, window: &Window) -> FrameChromeGuard {
+    enter_frame_chrome_values(keyboard_nav, hairline(window))
+}
+
+pub(crate) fn enter_frame_chrome_values(keyboard_nav: bool, hairline: Pixels) -> FrameChromeGuard {
+    let prev = FRAME_CHROME.with(|cell| {
+        cell.replace(FrameChrome {
+            keyboard_nav,
+            hairline,
+        })
+    });
+    FrameChromeGuard(prev)
+}
+
+pub(crate) fn current_hairline() -> Pixels {
+    FRAME_CHROME.with(|cell| cell.get().hairline)
+}
+
+pub(crate) fn keyboard_focus_visible() -> bool {
+    FRAME_CHROME.with(|cell| cell.get().keyboard_nav)
+}
+
+/// Border-width helpers that snap to 1 physical pixel at the current window scale.
+pub(crate) trait HairlineExt: Styled + Sized {
+    fn border_hairline(self) -> Self {
+        self.border(current_hairline())
+    }
+
+    fn border_t_hairline(self) -> Self {
+        self.border_t(current_hairline())
+    }
+
+    fn border_b_hairline(self) -> Self {
+        self.border_b(current_hairline())
+    }
+
+    fn border_l_hairline(self) -> Self {
+        self.border_l(current_hairline())
+    }
+
+    fn border_r_hairline(self) -> Self {
+        self.border_r(current_hairline())
+    }
+}
+
+impl<T: Styled + Sized> HairlineExt for T {}
+
+const fn rgba_const(r: u8, g: u8, b: u8, a: f32) -> Rgba {
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -44,12 +145,28 @@ pub struct ThemePalette {
     pub bg_elevated: u32,
     /// Translucent RGBA surface (`gpui::rgba`). Use only behind short text.
     pub bg_frost: u32,
-    pub border_subtle: u32,
+    /// Translucent hairline divider for containers, cards, and separators.
+    pub border_subtle: Rgba,
+    /// Translucent resting border for tonal interactive controls.
+    pub border_control_rest: Rgba,
+    /// Translucent hover border for tonal interactive controls.
+    pub border_control_hover: Rgba,
+    /// Stronger divider/rail color for floating layers and timeline connectors.
     pub border_strong: u32,
-    /// Non-text border for outlined controls and inputs (WCAG 1.4.11 >= 3:1).
+    /// High-contrast non-text border for focused text inputs and outlined controls (WCAG 1.4.11 >= 3:1).
     pub border_control: u32,
     /// Non-text border for danger controls and cards (WCAG 1.4.11 >= 3:1).
     pub border_danger: u32,
+    /// Calm high-contrast border color for keyboard-visible focus.
+    pub focus_border: Rgba,
+    /// Soft outer halo color for keyboard-visible focus rings.
+    pub focus_ring_color: Rgba,
+    /// Soft tinted fill and border for attention connection banners.
+    pub banner_attention_bg: Rgba,
+    pub banner_attention_border: Rgba,
+    /// Soft tinted fill and border for inactive/error connection banners.
+    pub banner_danger_bg: Rgba,
+    pub banner_danger_border: Rgba,
     pub text_primary: u32,
     pub text_secondary: u32,
     /// Disabled controls and decorative marks. Use secondary for readable small text.
@@ -80,10 +197,18 @@ impl ThemePalette {
             bg_selected: 0x212836,
             bg_elevated: 0x11141C,
             bg_frost: 0x11141CE6,
-            border_subtle: 0x22252A,
+            border_subtle: rgba_const(255, 255, 255, 0.07),
+            border_control_rest: rgba_const(255, 255, 255, 0.12),
+            border_control_hover: rgba_const(255, 255, 255, 0.22),
             border_strong: 0x2C3341,
             border_control: 0x606F85,
             border_danger: 0xF55A75,
+            focus_border: rgba_const(244, 247, 251, 0.78),
+            focus_ring_color: rgba_const(244, 247, 251, 0.45),
+            banner_attention_bg: rgba_const(245, 208, 107, 0.09),
+            banner_attention_border: rgba_const(245, 208, 107, 0.28),
+            banner_danger_bg: rgba_const(245, 90, 117, 0.10),
+            banner_danger_border: rgba_const(245, 90, 117, 0.34),
             text_primary: 0xF4F7FB,
             text_secondary: 0x8E9EB2,
             text_muted: 0x647489,
@@ -128,10 +253,18 @@ impl ThemePalette {
             bg_selected: 0xEEF3F9,
             bg_elevated: 0xF8FAFD,
             bg_frost: 0xF8FAFDD6,
-            border_subtle: 0xE2EBF4,
+            border_subtle: rgba_const(10, 37, 64, 0.08),
+            border_control_rest: rgba_const(10, 37, 64, 0.15),
+            border_control_hover: rgba_const(10, 37, 64, 0.28),
             border_strong: 0xCBD5E1,
             border_control: 0x76869A,
             border_danger: 0xC01537,
+            focus_border: rgba_const(10, 37, 64, 0.82),
+            focus_ring_color: rgba_const(10, 37, 64, 0.45),
+            banner_attention_bg: rgba_const(138, 97, 0, 0.07),
+            banner_attention_border: rgba_const(138, 97, 0, 0.26),
+            banner_danger_bg: rgba_const(192, 21, 55, 0.07),
+            banner_danger_border: rgba_const(192, 21, 55, 0.28),
             text_primary: 0x0A2540,
             text_secondary: 0x52657A,
             text_muted: 0x7F8B9B,
@@ -237,15 +370,70 @@ impl ThemePalette {
         }
     }
 
-    /// Crisp outer focus ring that stays visible on both selected and unselected items.
+    /// Antialiased outer focus ring that stays visible on both selected and unselected items.
+    ///
+    /// Uses a non-zero `blur_radius` so GPUI 0.2.2's Direct3D11 Gaussian shadow shader
+    /// never divides by zero or clips the outer corners.
     pub(crate) fn focus_ring(&self) -> gpui::BoxShadow {
         gpui::BoxShadow {
-            color: gpui::rgb(self.accent).into(),
+            color: self.focus_ring_color.into(),
             offset: gpui::point(gpui::px(0.0), gpui::px(0.0)),
-            blur_radius: gpui::px(0.0),
-            spread_radius: gpui::px(1.5),
+            blur_radius: gpui::px(1.5),
+            spread_radius: gpui::px(1.0),
         }
     }
+
+    /// Applies keyboard-visible focus border and halo; a no-op during pointer interaction.
+    pub(crate) fn focus_style(&self, s: StyleRefinement) -> StyleRefinement {
+        if !keyboard_focus_visible() {
+            return s;
+        }
+        s.border_color(self.focus_border)
+            .shadow(vec![self.focus_ring()])
+    }
+
+    /// Applies keyboard-visible focus border and halo while preserving existing shadows.
+    pub(crate) fn focus_style_with_shadows(
+        &self,
+        s: StyleRefinement,
+        mut shadows: Vec<gpui::BoxShadow>,
+    ) -> StyleRefinement {
+        if !keyboard_focus_visible() {
+            return s;
+        }
+        shadows.push(self.focus_ring());
+        s.border_color(self.focus_border).shadow(shadows)
+    }
+
+    /// Applies keyboard-visible focus styling for text inputs (keeps >= 3:1 input border
+    /// on pointer focus too so the active input boundary stays WCAG 1.4.11 compliant).
+    pub(crate) fn input_focus_style(&self, s: StyleRefinement) -> StyleRefinement {
+        if keyboard_focus_visible() {
+            s.border_color(self.focus_border)
+                .shadow(vec![self.focus_ring()])
+        } else {
+            s.border_color(gpui::rgb(self.border_control))
+        }
+    }
+
+    /// Opaque fallback for canvas stroke APIs that take a 24-bit RGB hex value.
+    pub(crate) fn subtle_line_rgb(&self) -> u32 {
+        composite_rgb(self.border_subtle, self.bg_canvas)
+    }
+}
+
+pub(crate) fn composite_rgb(fg: Rgba, bg: u32) -> u32 {
+    let blend = |f: f32, b: u8, a: f32| -> u32 {
+        let out = (f * 255.0 * a + f32::from(b) * (1.0 - a))
+            .round()
+            .clamp(0.0, 255.0);
+        out as u32
+    };
+    let a = fg.a.clamp(0.0, 1.0);
+    let r = blend(fg.r, ((bg >> 16) & 0xFF) as u8, a);
+    let g = blend(fg.g, ((bg >> 8) & 0xFF) as u8, a);
+    let b = blend(fg.b, (bg & 0xFF) as u8, a);
+    (r << 16) | (g << 8) | b
 }
 
 #[cfg(test)]
@@ -428,5 +616,58 @@ mod tests {
             ThemeMode::Light.palette().bg_canvas,
             ThemePalette::light().bg_canvas
         );
+    }
+
+    #[test]
+    fn hairline_snaps_to_one_physical_pixel_at_fractional_dpi() {
+        assert_eq!(hairline_for_scale(1.0), px(1.0));
+        assert!((f32::from(hairline_for_scale(1.5)) * 1.5 - 1.0).abs() < 1e-5);
+        assert!((f32::from(hairline_for_scale(1.25)) * 1.25 - 1.0).abs() < 1e-5);
+        assert_eq!(hairline_for_scale(2.0), px(0.5));
+        assert_eq!(hairline_for_scale(3.0), px(0.5));
+        assert_eq!(hairline_for_scale(0.0), px(1.0));
+        assert_eq!(hairline_for_scale(f32::NAN), px(1.0));
+    }
+
+    #[test]
+    fn focus_ring_uses_non_zero_blur_and_focus_border_meets_contrast() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = mode.palette();
+            assert!(
+                t.focus_ring().blur_radius > px(0.0),
+                "{mode:?} focus_ring blur_radius must be > 0 to avoid D3D11 NaN"
+            );
+            for bg in [t.bg_shell, t.bg_canvas, t.bg_surface, t.bg_selected] {
+                let blended = composite_rgb(t.focus_border, bg);
+                assert_contrast(blended, bg, 3.0);
+            }
+            let attn_bg = composite_rgb(t.banner_attention_bg, t.bg_canvas);
+            assert_contrast(t.status_attention.fg, attn_bg, 4.5);
+            let danger_bg = composite_rgb(t.banner_danger_bg, t.bg_canvas);
+            assert_contrast(t.status_failed.fg, danger_bg, 4.5);
+        }
+    }
+
+    #[test]
+    fn focus_style_applies_only_during_keyboard_navigation() {
+        let theme = ThemeMode::Dark.palette();
+        {
+            let _guard = enter_frame_chrome_values(false, px(1.0));
+            let s = theme.focus_style(StyleRefinement::default());
+            assert!(s.border_color.is_none());
+            assert!(s.box_shadow.is_none());
+            let input_s = theme.input_focus_style(StyleRefinement::default());
+            assert_eq!(
+                input_s.border_color,
+                Some(gpui::rgb(theme.border_control).into())
+            );
+            assert!(input_s.box_shadow.is_none());
+        }
+        {
+            let _guard = enter_frame_chrome_values(true, px(1.0));
+            let s = theme.focus_style(StyleRefinement::default());
+            assert_eq!(s.border_color, Some(theme.focus_border.into()));
+            assert_eq!(s.box_shadow.as_deref(), Some(&[theme.focus_ring()][..]));
+        }
     }
 }

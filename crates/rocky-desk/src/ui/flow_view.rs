@@ -22,7 +22,7 @@ use crate::ui::card_detail::{SectionInset, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::sidebar::control;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{mono_font, tooltip_view};
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
@@ -47,8 +47,8 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
         let mut card = div()
             .rounded(px(8.0))
             .bg(rgb(theme.bg_surface))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_hairline()
+            .border_color(theme.border_subtle)
             .p_2()
             .child(
                 control(theme, format!("flow-turn:{card_id}"), false)
@@ -133,8 +133,8 @@ pub fn flow_section<T: 'static>(
             .py(px(18.0))
             .rounded(px(8.0))
             .bg(rgb(theme.bg_surface))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_hairline()
+            .border_color(theme.border_subtle)
             .text_size(px(12.5))
             .text_color(rgb(theme.text_secondary))
             .child(card_text(lang, &copy));
@@ -257,8 +257,8 @@ fn panel<T: 'static>(
         .w_full()
         .h(px(height))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .rounded(px(8.0))
         .overflow_hidden()
         .child(
@@ -309,11 +309,11 @@ fn panel<T: 'static>(
             .gap(px(6.0))
             .pl(px(12.0 + indent))
             .pr(px(12.0))
-            .border_1()
+            .border_hairline()
             .border_color(gpui::transparent_black())
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-            .focus(|s| s.border_color(rgb(theme.accent)))
+            .focus(|s| theme.focus_style(s))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 on_hover(this, FlowHover::Lane(i), *hovered, cx);
             }))
@@ -405,10 +405,7 @@ fn panel<T: 'static>(
                 .pr(px(12.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                .focus(|s| {
-                    s.border_color(rgb(theme.accent))
-                        .shadow(vec![theme.focus_ring()])
-                })
+                .focus(|s| theme.focus_style(s))
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     on_hover(this, FlowHover::File(i), *hovered, cx);
                 }))
@@ -436,7 +433,7 @@ fn panel<T: 'static>(
 
 fn file_row_shell(theme: &ThemePalette, file: &FileNode) -> Div {
     let hotspot = is_shared_hotspot(file);
-    let mut row = div().border_1();
+    let mut row = div().border_hairline();
     row = if hotspot {
         row.rounded(px(6.0)).border_color(rgb(theme.brand))
     } else {
@@ -454,7 +451,7 @@ enum NodeSide {
 /// A node dot on the strand edge. Filled for agents and changed files,
 /// a ring for files only read.
 fn node(theme: &ThemePalette, side: NodeSide, y: f32, color: u32, filled: bool, lit: bool) -> Div {
-    let color = if lit { color } else { theme.border_subtle };
+    let color = if lit { color } else { theme.subtle_line_rgb() };
     let el = div()
         .absolute()
         .top(px(y - NODE / 2.0))
@@ -524,7 +521,7 @@ fn strand_specs(
                 color: if lit {
                     theme.text_muted
                 } else {
-                    theme.border_subtle
+                    theme.subtle_line_rgb()
                 },
                 branch: true,
             });
@@ -545,7 +542,7 @@ fn strand_specs(
             EdgeKind::Change => (1.6, theme.text_primary),
         };
         let color = match (lit, lane.working) {
-            (false, _) => theme.border_subtle,
+            (false, _) => theme.subtle_line_rgb(),
             (true, true) => theme.status_running.fg,
             (true, false) => base,
         };

@@ -21,7 +21,7 @@ use crate::clock::{local_hhmm, local_hhmmss};
 use crate::i18n::{AtlasMsg, CardMsg, Msg, UiLang, atlas_text, card_text, tr};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::status::{failures_chip, status_pill};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 use crate::view::{age_secs, short8};
 
@@ -189,20 +189,18 @@ fn constellation_segments(
     width: f32,
     height: f32,
 ) -> Vec<Seg> {
+    let grid_color = theme.subtle_line_rgb();
     let mut out: Vec<Seg> = view
         .stars
         .iter()
         .map(|s| {
             let x = step_x(s.n);
-            faint(
-                line((x, 0.0), (x, height), LINE_W, theme.border_subtle),
-                0.6,
-            )
+            faint(line((x, 0.0), (x, height), LINE_W, grid_color), 0.6)
         })
         .collect();
     out.extend((0..PRIMARY_ROWS + view.subs.len()).map(|i| {
         let y = row_y_at(i);
-        dashed(line((0.0, y), (width, y), LINE_W, theme.border_subtle))
+        dashed(line((0.0, y), (width, y), LINE_W, grid_color))
     }));
     let (main_w, main_color) = if is_live(view) {
         (LIVE_LINE_W, polyline_color(theme, view))
@@ -361,8 +359,8 @@ fn button_chrome<E: Styled>(theme: &ThemePalette, el: E) -> E {
         .py(px(3.0))
         .px(px(9.0))
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_strong))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .whitespace_nowrap()
         .text_size(px(12.0))
 }
@@ -386,11 +384,11 @@ fn turn_button<T: 'static>(
         .tab_index(0)
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
+        .hover(|s| {
+            s.bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
         })
+        .focus(|s| theme.focus_style(s))
         .on_click(cx.listener(move |this, _, window, cx| {
             let (key, start) = target.clone();
             on(this, AtlasAction::ShowTurn(key, start), window, cx);
@@ -693,11 +691,11 @@ fn star_button<T: 'static>(
     .top(px(y - side / 2.0))
     .id(id)
     .tab_index(0)
-    .border_1()
+    .border_hairline()
     .border_color(gpui::transparent_black())
     .cursor_pointer()
     .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-    .focus(|s| s.border_color(rgb(theme.accent)))
+    .focus(|s| theme.focus_style(s))
     .on_click(cx.listener(move |this, _, window, cx| {
         on(this, AtlasAction::SelectStep(step.clone()), window, cx);
     }));

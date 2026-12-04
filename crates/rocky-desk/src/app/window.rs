@@ -315,6 +315,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+                keyboard_nav: false,
                 dither: DitherClock::default(),
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),

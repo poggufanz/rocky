@@ -13,7 +13,7 @@ use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::settings_kit::one_line;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 use crate::ui::tooltip::{
     DiffLineTone, card_container, card_header, chip_badge, code_block_container,
     command_edit_tooltip, diff_code_line, mono_font, path_symbol_text, seq_badge, via_cmd_badge,
@@ -143,8 +143,8 @@ fn ready_card<T: 'static>(
         .justify_between()
         .items_start()
         .gap_2()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .py(px(8.0))
         .px(px(12.0))
         .text_size(px(12.0))
@@ -177,8 +177,8 @@ fn quote_group_view<T: 'static>(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .pt(px(9.0))
         .px(px(12.0))
         .pb(px(10.0));
@@ -255,7 +255,7 @@ pub(super) fn quote_label_row<T: 'static>(
                     .tab_index(0)
                     .px_1()
                     .rounded(px(4.0))
-                    .border_1()
+                    .border_hairline()
                     .border_color(gpui::transparent_black())
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -263,7 +263,13 @@ pub(super) fn quote_label_row<T: 'static>(
                     .underline()
                     .cursor_pointer()
                     .hover(|s| s.underline())
-                    .focus(|s| s.border_color(rgb(theme.accent)).underline())
+                    .focus(|s| {
+                        if keyboard_focus_visible() {
+                            theme.focus_style(s).underline()
+                        } else {
+                            s
+                        }
+                    })
                     .child(card_text(lang, link_msg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_action(this, CardAction::ToggleOriginal(key.clone()), window, cx);
@@ -340,7 +346,7 @@ fn block_view<T: 'static>(
                     .tab_index(0)
                     .px_1()
                     .rounded(px(4.0))
-                    .border_1()
+                    .border_hairline()
                     .border_color(gpui::transparent_black())
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -348,7 +354,13 @@ fn block_view<T: 'static>(
                     .underline()
                     .cursor_pointer()
                     .hover(|s| s.underline())
-                    .focus(|s| s.border_color(rgb(theme.accent)).underline())
+                    .focus(|s| {
+                        if keyboard_focus_visible() {
+                            theme.focus_style(s).underline()
+                        } else {
+                            s
+                        }
+                    })
                     .child(card_text(lang, &CardMsg::ViewFullDiff))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_action(this, CardAction::OpenDiff(seq), window, cx);
@@ -406,8 +418,8 @@ pub(super) fn timeline_section(
     let mut section = div()
         .flex()
         .flex_col()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .pt(px(8.0))
         .px(px(section_pad_x(inset)))
         .pb(px(10.0));
@@ -501,8 +513,8 @@ pub(super) fn related_section(
         .flex()
         .flex_col()
         .gap_1()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .pt(px(8.0))
         .px(px(section_pad_x(inset)))
         .pb(px(10.0))
@@ -623,8 +635,8 @@ fn timeline_step_row(
     if step.edited_files > 0 {
         let badge = chip_badge(theme, "cmd".into(), false)
             .rounded_full()
-            .border_1()
-            .border_color(rgb(theme.accent))
+            .border_hairline()
+            .border_color(theme.border_control_rest)
             .py_0()
             .id(SharedString::from(format!("timeline-cmd:{card_id}:{idx}")));
         meta = meta.child(command_edit_tooltip(theme, lang, step.edited_files, badge));

@@ -16,7 +16,7 @@ use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::modal::modal_title;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{live_tooltip, mono_font, via_cmd_badge};
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
@@ -166,8 +166,8 @@ fn evidence_card_shell(theme: &ThemePalette) -> Div {
         .min_h_0()
         .min_w_0()
         .bg(rgb(theme.bg_elevated))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .rounded(px(CARD_RADIUS))
         .shadow(vec![theme.float_shadow()])
         .overflow_hidden()
@@ -276,8 +276,8 @@ pub(crate) fn inspector<T: 'static>(
         .flex_none()
         .gap_2()
         .p_3()
-        .border_b_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_b_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -392,8 +392,8 @@ pub(crate) fn inspector<T: 'static>(
                 .py(px(6.0))
                 .rounded(px(6.0))
                 .bg(rgb(theme.bg_surface))
-                .border_1()
-                .border_color(rgb(theme.border_subtle))
+                .border_hairline()
+                .border_color(theme.border_subtle)
                 .child(
                     div()
                         .flex()
@@ -546,8 +546,8 @@ fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Opt
         .p(px(10.0))
         .rounded(px(8.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -596,8 +596,8 @@ fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div 
         .flex()
         .flex_none()
         .items_center()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .px_3()
         .py(px(6.0))
         .child(live_tooltip(
@@ -666,8 +666,8 @@ fn properties(
         .p_2()
         .rounded(px(8.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .text_size(px(12.0))
         .children(rows.into_iter().map(|(label, value)| {
             div()
@@ -770,8 +770,8 @@ fn section(theme: &ThemePalette, label: &str) -> Div {
         .flex_col()
         .gap_1()
         .pt_2()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .text_size(px(12.0))
@@ -787,8 +787,8 @@ fn section_with_icon(theme: &ThemePalette, icon_path: &'static str, label: &str)
         .flex_col()
         .gap_1()
         .pt_2()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()

@@ -13,7 +13,7 @@ use crate::setup_settings::{
     Control, RemoveFlow, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, home_short, repo_rows,
 };
 use crate::ui::settings_kit::{self as kit, Weight};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::mono_font;
 
 const REMOVED_MAX_W: f32 = 640.0;
@@ -485,8 +485,8 @@ pub fn removed_screen<T: 'static>(
                     .py_2()
                     .rounded(px(6.0))
                     .bg(rgb(theme.bg_surface))
-                    .border_1()
-                    .border_color(rgb(theme.border_subtle))
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
                     .child(
                         div()
                             .flex_1()
@@ -521,16 +521,16 @@ pub fn removed_screen<T: 'static>(
                 .px_3()
                 .py_1()
                 .rounded(px(6.0))
-                .border_1()
-                .border_color(rgb(theme.border_control))
+                .border_hairline()
+                .border_color(theme.border_control_rest)
                 .text_sm()
                 .bg(rgb(theme.bg_selected))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                .focus(|s| {
-                    s.border_color(rgb(theme.accent))
-                        .shadow(vec![theme.focus_ring()])
+                .hover(|s| {
+                    s.bg(rgb(theme.bg_surface_hover))
+                        .border_color(theme.border_control_hover)
                 })
+                .focus(|s| theme.focus_style(s))
                 .child(text(lang, SetupMsg::RemovedClose))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_close(this, cx))),
         ),

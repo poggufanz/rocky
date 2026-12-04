@@ -18,7 +18,7 @@ use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::SidebarNavigation;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{live_tooltip, mono_font};
 use crate::view::short8;
 
@@ -199,8 +199,8 @@ fn session_pill(theme: &ThemePalette, label: &str) -> Stateful<Div> {
         .py(px(3.0))
         .rounded(px(6.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(kit::one_line(
             label.to_string(),
             div()
@@ -328,8 +328,8 @@ fn legend_panel_shell(theme: &ThemePalette, layout: LegendPopoverLayout) -> Stat
         .p(px(12.0))
         .rounded(px(8.0))
         .bg(rgb(theme.bg_elevated))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .shadow(vec![theme.float_shadow()]);
     if layout.open_upward {
         panel.bottom_full().mb(px(LEGEND_GAP))
@@ -417,15 +417,12 @@ pub(crate) fn timeline_legend_control<T: 'static>(
         .justify_center()
         .size(px(LEGEND_BTN_SIZE))
         .rounded(px(6.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(legend_open, |el| el.bg(rgb(theme.bg_surface_hover)))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(
             svg()
                 .path("icons/help.svg")

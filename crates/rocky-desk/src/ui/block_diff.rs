@@ -10,7 +10,7 @@ use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
     DiffLineTone, card_container, card_header, code_block_container, diff_code_line,
     path_symbol_text, tooltip_view,
@@ -93,7 +93,7 @@ fn diff_card<T: 'static>(
 
     let mut code = code_block_container(theme);
     if block.is_some() {
-        code = code.border_t_1().border_color(rgb(theme.border_subtle));
+        code = code.border_t_hairline().border_color(theme.border_subtle);
     }
     for (row, line) in lines.iter().enumerate() {
         code = code.child(diff_line_view(theme, line));
@@ -112,8 +112,8 @@ fn diff_card<T: 'static>(
             .flex()
             .justify_end()
             .items_center()
-            .border_t_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_t_hairline()
+            .border_color(theme.border_subtle)
             .py(px(8.0))
             .px(px(12.0))
             .child(pager(theme, page, pages, lang, cx, on_action)),
@@ -211,7 +211,7 @@ fn page_arrow<T: 'static>(
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(4.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
@@ -220,7 +220,7 @@ fn page_arrow<T: 'static>(
         } else {
             theme.text_muted
         }))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| theme.focus_style(s))
         .tooltip(move |window, cx| tooltip_view(theme, vec![tip_line.clone()], window, cx))
         .child(symbol);
     if enabled {
@@ -275,8 +275,8 @@ fn syntax_note_row<T: 'static>(
                 .tab_index(0)
                 .px_2()
                 .rounded_full()
-                .border_1()
-                .border_color(rgb(theme.border_subtle))
+                .border_hairline()
+                .border_color(theme.border_subtle)
                 .bg(rgb(if open {
                     theme.bg_selected
                 } else {
@@ -285,7 +285,7 @@ fn syntax_note_row<T: 'static>(
                 .text_color(rgb(theme.text_secondary))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-                .focus(|style| style.border_color(rgb(theme.accent)))
+                .focus(|style| theme.focus_style(style))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
                 }))
@@ -303,8 +303,8 @@ fn syntax_note_row<T: 'static>(
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme.border_subtle))
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
                     .bg(rgb(theme.bg_elevated))
                     .text_color(rgb(theme.text_primary))
                     .child(

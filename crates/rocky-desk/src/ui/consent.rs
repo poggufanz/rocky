@@ -19,7 +19,7 @@ use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit::{self as kit, toggle_row};
 use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::status::dot_el;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::mark;
 use crate::ui::tooltip::{live_tooltip, mono_font};
 
@@ -522,17 +522,14 @@ fn cta_button(
         .min_w(px(24.0))
         .px(px(16.0))
         .rounded(px(CTA_RADIUS))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .bg(rgb(theme.cta_bg))
         .text_color(rgb(theme.cta_fg))
         .text_size(px(13.5))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if enabled {
         b = b
@@ -563,23 +560,23 @@ fn secondary_button(
         .min_w(px(24.0))
         .px(px(14.0))
         .rounded(px(CTA_RADIUS))
-        .border_1()
-        .border_color(rgb(theme.border_control))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_color(rgb(theme.text_primary))
         .text_size(px(13.5))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if enabled {
         b = b
             .tab_index(0)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .hover(|s| {
+                s.bg(rgb(theme.bg_surface_hover))
+                    .border_color(theme.border_control_hover)
+            })
             .on_click(handler);
     } else {
         b = b.opacity(0.5);
@@ -652,8 +649,8 @@ fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
         .py(px(2.0))
         .rounded_full()
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(dot_el(theme.status_done.dot).size(px(6.0)))
         .child(
             div()
@@ -944,7 +941,7 @@ fn step_marker(theme: &ThemePalette, kind: ExampleStepKind) -> Div {
             .justify_center()
             .flex_none()
             .bg(rgb(theme.bg_surface))
-            .border_1()
+            .border_hairline()
             .border_color(rgb(theme.border_strong))
             .child(
                 div()
@@ -992,7 +989,7 @@ fn step_marker(theme: &ThemePalette, kind: ExampleStepKind) -> Div {
             .justify_center()
             .flex_none()
             .bg(rgb(theme.status_done.bg))
-            .border_1()
+            .border_hairline()
             .border_color(rgb(theme.status_done.dot))
             .text_size(px(9.0))
             .line_height(relative(1.0))
@@ -1010,8 +1007,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
             .py(px(2.0))
             .rounded(px(6.0))
             .bg(rgb(theme.bg_surface_hover))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_hairline()
+            .border_color(theme.border_subtle)
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_secondary))
@@ -1062,8 +1059,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .flex_col()
         .gap(px(4.0))
         .pt(px(10.0))
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -1097,8 +1094,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .flex_col()
         .gap(px(4.0))
         .pt(px(10.0))
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -1140,8 +1137,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .p(px(16.0))
         .rounded(px(9.0))
         .bg(rgb(theme.bg_elevated))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .shadow(vec![theme.float_shadow()])
         .child(tag)
         .child(steps)
@@ -1162,8 +1159,8 @@ fn example_panel(theme: &ThemePalette, example: &ExampleEvidence, dither_phase: 
         .min_w_0()
         .p(px(24.0))
         .overflow_hidden()
-        .border_l_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_l_hairline()
+        .border_color(theme.border_subtle)
         .bg(rgb(theme.bg_canvas))
         .child(dither_backdrop(
             DitherMode::SplitStrata,

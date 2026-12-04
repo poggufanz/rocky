@@ -328,6 +328,9 @@ struct DeskView {
     /// Focus on the window root, so Tab and Escape reach the desk's key
     /// handler while no control has focus yet.
     root_focus: FocusHandle,
+    /// True after keyboard navigation (Tab/arrows/shortcuts), cleared on pointer down.
+    /// Emulates CSS `:focus-visible` so mouse clicks never leave focus outlines stuck.
+    keyboard_nav: bool,
     /// Stepped phase clock driving the ordered-dither backdrop.
     dither: DitherClock,
 }

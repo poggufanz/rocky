@@ -7,7 +7,7 @@ use rocky_proto::pipe::Status;
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::ui::status::dot_el;
-use crate::ui::theme::{ThemeMode, ThemePalette};
+use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
 use crate::ui::tooltip::live_tooltip;
 
 const CLAUDE_COLOR: u32 = 0xD97757;
@@ -105,7 +105,7 @@ pub fn harness_icon_with_theme(
             .items_center()
             .justify_center()
             .rounded_full()
-            .border_1()
+            .border_hairline()
             .border_color(rgb(theme.border_strong))
             .text_color(rgb(theme.text_secondary))
             .text_size(size * 0.55)

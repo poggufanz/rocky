@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::setup_settings::Tone;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 use crate::ui::tooltip::mono_font;
 
 /// Narrowest a row's text gets before its controls wrap below it.
@@ -49,22 +49,22 @@ pub fn group(theme: &ThemePalette, rows: Vec<AnyElement>) -> Div {
 
 /// The card that holds Remove: same shape, red border.
 pub fn danger_group(theme: &ThemePalette, rows: Vec<AnyElement>) -> Div {
-    group_with_border(theme, rows, theme.border_danger)
+    group_with_border(theme, rows, rgb(theme.border_danger))
 }
 
-fn group_with_border(theme: &ThemePalette, rows: Vec<AnyElement>, border: u32) -> Div {
+fn group_with_border(theme: &ThemePalette, rows: Vec<AnyElement>, border: gpui::Rgba) -> Div {
     let mut card = div()
         .flex()
         .flex_col()
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(border));
+        .border_hairline()
+        .border_color(border);
     for (i, row) in rows.into_iter().enumerate() {
         let mut cell = div();
         if i > 0 {
-            cell = cell.border_t_1().border_color(rgb(theme.border_subtle));
+            cell = cell.border_t_hairline().border_color(theme.border_subtle);
         }
         card = card.child(cell.child(row));
     }
@@ -301,11 +301,14 @@ pub fn toggle_row(
         Some(switch(theme, on, enabled).into_any_element()),
     )
     .id(id)
-    .border_1()
+    .border_hairline()
     .border_color(gpui::transparent_black())
     .focus(|s| {
-        s.border_color(rgb(theme.accent))
-            .bg(rgb(theme.bg_surface_hover))
+        if keyboard_focus_visible() {
+            theme.focus_style(s).bg(rgb(theme.bg_surface_hover))
+        } else {
+            s
+        }
     });
     if enabled {
         out = out
@@ -357,11 +360,19 @@ pub fn button(
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let (fg, border) = match weight {
-        Weight::Normal => (theme.text_primary, Some(theme.border_control)),
-        Weight::Quiet => (theme.text_secondary, None),
-        Weight::QuietDanger => (theme.status_failed.fg, None),
-        Weight::Danger => (theme.status_failed.fg, Some(theme.border_danger)),
+    let (fg, border, hover_border) = match weight {
+        Weight::Normal => (
+            theme.text_primary,
+            Some(theme.border_control_rest),
+            Some(theme.border_control_hover),
+        ),
+        Weight::Quiet => (theme.text_secondary, None, None),
+        Weight::QuietDanger => (theme.status_failed.fg, None, None),
+        Weight::Danger => (
+            theme.status_failed.fg,
+            Some(rgb(theme.border_danger)),
+            Some(rgb(theme.border_danger)),
+        ),
     };
     let mut b = div()
         .id(id)
@@ -369,24 +380,28 @@ pub fn button(
         .px(px(10.0))
         .py(px(3.0))
         .rounded(px(6.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .text_size(px(12.5))
         .whitespace_nowrap()
         .text_color(rgb(fg))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if let Some(border) = border {
-        b = b.bg(rgb(theme.bg_surface)).border_color(rgb(border));
+        b = b.bg(rgb(theme.bg_surface)).border_color(border);
     }
     if enabled {
         b = b
             .tab_index(0)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .hover(move |s| {
+                let s = s.bg(rgb(theme.bg_surface_hover));
+                if let Some(hb) = hover_border {
+                    s.border_color(hb)
+                } else {
+                    s
+                }
+            })
             .on_click(handler);
     } else {
         b = b.opacity(0.5);
@@ -408,17 +423,14 @@ pub fn segment(
         .px(px(10.0))
         .py(px(2.0))
         .rounded(px(5.0))
-        .border_1()
+        .border_hairline()
         .text_size(px(12.5))
         .whitespace_nowrap()
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     s = if selected {
         s.bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_control))
+            .border_color(theme.border_control_rest)
             .text_color(rgb(theme.text_primary))
     } else {
         s.border_color(gpui::transparent_black())

@@ -11,7 +11,7 @@ use gpui::{
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr};
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::{ThemeMode, ThemePalette};
+use crate::ui::theme::{ThemeMode, ThemePalette, enter_frame_chrome};
 use crate::ui::tooltip::tooltip_view;
 pub use crate::workspace_model::Tab;
 
@@ -55,6 +55,7 @@ pub fn title_bar(
     theme: &ThemePalette,
     lang: UiLang,
     theme_mode: ThemeMode,
+    keyboard_nav: bool,
     window: &Window,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -71,7 +72,7 @@ pub fn title_bar(
             caption,
         ))
         .child(drag(div().id("title-drag").flex_1().h_full(), caption))
-        .child(theme_toggle(lang, theme_mode, on_toggle));
+        .child(theme_toggle(lang, theme_mode, keyboard_nav, on_toggle));
     if caption {
         bar = bar.child(caption_buttons(theme, window));
     }
@@ -120,11 +121,13 @@ fn theme_toggle_id(mode: ThemeMode) -> SharedString {
 fn theme_toggle(
     lang: UiLang,
     mode: ThemeMode,
+    keyboard_nav: bool,
     on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     ThemeToggle {
         lang,
         mode,
+        keyboard_nav,
         on_theme_toggle,
     }
 }
@@ -133,11 +136,13 @@ fn theme_toggle(
 struct ThemeToggle<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
     lang: UiLang,
     mode: ThemeMode,
+    keyboard_nav: bool,
     on_theme_toggle: F,
 }
 
 impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeToggle<F> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let _chrome = enter_frame_chrome(self.keyboard_nav, window);
         let theme = self.mode.palette();
         let label = match self.mode {
             ThemeMode::Dark => Msg::UseLightTheme,

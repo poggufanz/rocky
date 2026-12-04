@@ -13,7 +13,7 @@ use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit::one_line;
 use crate::ui::status::status_pill;
-use crate::ui::theme::{StatusColors, ThemePalette};
+use crate::ui::theme::{HairlineExt, StatusColors, ThemePalette};
 use crate::ui::tooltip::{mono_font, tooltip_view};
 use crate::view::{age_secs, short8};
 use rocky_proto::pipe::{Outcome, Status};
@@ -109,21 +109,21 @@ fn small_button(
         .py(px(3.0))
         .px(px(9.0))
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_control))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if enabled {
         btn = btn
             .tab_index(0)
             .text_color(rgb(theme.text_primary))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)));
+            .hover(|s| {
+                s.bg(rgb(theme.bg_surface_hover))
+                    .border_color(theme.border_control_hover)
+            });
     } else {
         btn = btn
             .text_color(rgb(theme.text_muted))

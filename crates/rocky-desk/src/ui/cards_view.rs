@@ -22,7 +22,7 @@ use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{count_badge, filter_label, group_colors};
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{mono_font, tooltip_view, via_cmd_badge};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
@@ -162,8 +162,8 @@ pub(crate) fn cards_section<T: 'static>(
             div()
                 .p_3()
                 .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(theme.border_subtle))
+                .border_hairline()
+                .border_color(theme.border_subtle)
                 .bg(rgb(theme.bg_surface))
                 .text_sm()
                 .text_color(rgb(theme.text_secondary))
@@ -220,12 +220,10 @@ pub(crate) fn search_box<T: 'static>(
         .px(px(8.0))
         .rounded(px(6.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_control))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .border_hairline()
+        .border_color(theme.border_control_rest)
+        .hover(|s| s.border_color(theme.border_control_hover))
+        .focus(|s| theme.input_focus_style(s))
         .cursor_text()
         .on_click(cx.listener(move |this, _, window, cx| {
             on_action(this, CardAction::FocusSearch, window, cx)
@@ -285,14 +283,11 @@ fn activity_row_hover_style(theme: &ThemePalette, selected: bool) -> Option<Styl
 }
 
 fn activity_row_focus_style(theme: &ThemePalette, selected: bool) -> StyleRefinement {
-    let shadows = if selected {
-        vec![theme.float_shadow(), theme.focus_ring()]
+    if selected {
+        theme.focus_style_with_shadows(StyleRefinement::default(), vec![theme.float_shadow()])
     } else {
-        vec![theme.focus_ring()]
-    };
-    StyleRefinement::default()
-        .border_color(rgb(theme.accent))
-        .shadow(shadows)
+        theme.focus_style(StyleRefinement::default())
+    }
 }
 
 fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Stateful<Div> {
@@ -303,10 +298,11 @@ fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Sta
         .gap(px(8.0))
         .p_3()
         .rounded(px(8.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(selected, |el| {
             el.bg(rgba(theme.bg_frost))
+                .border_color(theme.border_subtle)
                 .shadow(vec![theme.float_shadow()])
         })
         .cursor_pointer()
@@ -528,7 +524,10 @@ mod tests {
 
             let mut selected = activity_row_shell(theme, "selected", true);
             let selected_style = selected.style();
-            assert_eq!(selected_style.border_color, Some(gpui::transparent_black()));
+            assert_eq!(
+                selected_style.border_color,
+                Some(Hsla::from(theme.border_subtle))
+            );
             assert_eq!(
                 selected_style.background,
                 Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
@@ -561,7 +560,7 @@ mod tests {
             unselected_focus.refine(&activity_row_focus_style(theme, false));
             assert_eq!(
                 unselected_focus.border_color,
-                Some(Hsla::from(rgb(theme.accent)))
+                Some(Hsla::from(theme.focus_border))
             );
             assert_eq!(
                 unselected_focus.box_shadow.as_slice(),
@@ -588,7 +587,7 @@ mod tests {
             selected_focus.refine(&activity_row_focus_style(theme, true));
             assert_eq!(
                 selected_focus.border_color,
-                Some(Hsla::from(rgb(theme.accent)))
+                Some(Hsla::from(theme.focus_border))
             );
             assert_eq!(
                 selected_focus.background,

@@ -25,7 +25,7 @@ use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::{FrameSlot, note_pack};
 use crate::ui::cards_view::OnCardAction;
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{mono_font, tooltip_view};
 
 /// Wire ids of the Rust path and import concepts (`rocky-facts` `SyntaxConceptId` 35 to 37).
@@ -397,8 +397,8 @@ pub(crate) fn live_syntax_note<T: 'static>(
         .gap_1()
         .p_2()
         .rounded(px(8.0))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .bg(rgb(theme.bg_elevated))
         .child(
             div()
@@ -552,11 +552,11 @@ fn concept_row<T: 'static>(
         .px_1()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-        .focus(|style| style.border_color(rgb(theme.accent)))
+        .focus(|style| theme.focus_style(style))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
@@ -596,8 +596,8 @@ fn show_answer_button<T: 'static>(
         .px_2()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
@@ -639,19 +639,19 @@ fn close_button<T: 'static>(
         .px_2()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_control))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-        .focus(|style| {
+        .hover(|style| {
             style
-                .border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
+                .bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
         })
+        .focus(|style| theme.focus_style(style))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();

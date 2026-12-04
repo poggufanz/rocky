@@ -1075,6 +1075,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         removed_copied_until: None,
         modal_focus: cx.focus_handle().tab_stop(false),
         root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
+        keyboard_nav: false,
         dither: DitherClock::default(),
         removed_quit_at: None,
         home_dir: None,
@@ -2917,4 +2918,49 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
         done.get(),
         "headless GPUI narrow Timeline Tab reveal test did not finish"
     );
+}
+
+#[test]
+fn keyboard_nav_flag_enables_on_tab_and_clears_on_mouse_down() {
+    use gpui::AppContext as _;
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::TempDir::new().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let win = cx
+                .open_window(gpui::WindowOptions::default(), |_, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            win.update(cx, |desk, window, cx| {
+                assert!(!desk.keyboard_nav);
+                let tab = gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("tab").unwrap(),
+                    is_held: false,
+                };
+                desk.on_root_key_at_width(
+                    &tab,
+                    &super::render::WorkspaceNav::default(),
+                    1120.0,
+                    window,
+                    cx,
+                );
+                assert!(desk.keyboard_nav, "Tab must enable keyboard_nav");
+                desk.on_pointer_down(cx);
+                assert!(
+                    !desk.keyboard_nav,
+                    "Pointer down must clear keyboard_nav so mouse clicks do not leave focus rings"
+                );
+            })
+            .unwrap();
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get(), "headless keyboard_nav test did not finish");
 }

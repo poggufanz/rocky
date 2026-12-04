@@ -124,31 +124,22 @@ fn grid_segs(
     tops: &[f32],
     (d, height): (f32, f32),
 ) -> Vec<Seg> {
+    let grid_color = theme.subtle_line_rgb();
     let mut out: Vec<Seg> = chart
         .scale
         .ticks(d)
         .iter()
-        .map(|t| {
-            faint(
-                seg(pt(t.x, 0.0), pt(t.x, height), 1.0, theme.border_subtle),
-                0.5,
-            )
-        })
+        .map(|t| faint(seg(pt(t.x, 0.0), pt(t.x, height), 1.0, grid_color), 0.5))
         .collect();
     for (band, top) in chart.bands.iter().zip(tops) {
         if band.quiet.is_none() {
             for i in 0..PRIMARY_ROWS + band.subs.len() {
                 let y = top + TITLE_H + (i as f32 + 0.5) * ROW_H;
-                out.push(dashed(seg(pt(0.0, y), pt(d, y), 1.0, theme.border_subtle)));
+                out.push(dashed(seg(pt(0.0, y), pt(d, y), 1.0, grid_color)));
             }
         }
         let bottom = top + band_height(band);
-        out.push(seg(
-            pt(0.0, bottom),
-            pt(d, bottom),
-            1.0,
-            theme.border_subtle,
-        ));
+        out.push(seg(pt(0.0, bottom), pt(d, bottom), 1.0, grid_color));
     }
     out
 }

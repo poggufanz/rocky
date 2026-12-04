@@ -7,7 +7,7 @@ use rocky_proto::pipe::Status;
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::live_tooltip;
 
@@ -146,15 +146,12 @@ fn rail_button<T: 'static>(
         .justify_center()
         .size(px(ITEM_SIZE))
         .rounded(px(8.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(spec.active, |el| el.bg(rgb(theme.bg_surface_hover)))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(
             svg()
                 .path(rail_icon(spec.item))

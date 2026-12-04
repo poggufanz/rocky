@@ -20,7 +20,7 @@ use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
 use crate::ui::harness::{HarnessKind, session_badge_with_tooltip};
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 
 pub const BAND_LABEL_W: f32 = 64.0;
@@ -75,8 +75,8 @@ pub(super) fn card_shell(theme: &ThemePalette) -> Div {
         .p(px(CARD_PAD))
         .rounded(px(10.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
 }
 
 fn header(theme: &ThemePalette, lang: UiLang, repo: &str) -> Div {
@@ -509,11 +509,11 @@ fn star_button<T: 'static>(
             "atlas-star-{band_idx}-{star_idx}"
         )))
         .tab_index(0)
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| theme.focus_style(s))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectStep(step.clone()), window, cx);
         }));

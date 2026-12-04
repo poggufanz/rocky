@@ -17,7 +17,7 @@ use crate::ui::setup_settings::{
     OnAction, SettingsAction, action_button, error_line, weighted_button,
 };
 use crate::ui::sidebar::control;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::tooltip_view;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -220,8 +220,8 @@ fn harness_detail<T: 'static>(
         .p_3()
         .rounded(px(8.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(harness_header(theme, lang, row))
         .child(
             kit::toggle_row(

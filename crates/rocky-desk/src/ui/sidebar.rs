@@ -21,7 +21,7 @@ use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme, session_badge_tooltip};
 use crate::ui::settings_kit as kit;
 use crate::ui::status::dot_el;
-use crate::ui::theme::{StatusColors, ThemeMode, ThemePalette};
+use crate::ui::theme::{HairlineExt, StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::{live_tooltip, mono_font};
 use crate::view::Conn;
@@ -375,11 +375,14 @@ pub(crate) fn sidebar<T: 'static>(
         .flex_none()
         .min_h_0()
         .bg(rgb(theme.bg_sidebar))
-        .border_color(rgb(theme.border_subtle));
+        .border_color(theme.border_subtle);
     panel = if data.compact {
-        panel.w_full().max_h(px(data.stacked_max_h)).border_b_1()
+        panel
+            .w_full()
+            .max_h(px(data.stacked_max_h))
+            .border_b_hairline()
     } else {
-        panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
+        panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_hairline()
     };
     let el = panel
         .child(
@@ -816,8 +819,8 @@ fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
         );
     div()
         .flex_none()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .px(px(12.0))
         .py(px(8.0))
         .child(live_tooltip(
@@ -869,7 +872,7 @@ fn sidebar_row(theme: &ThemePalette, id: impl Into<SharedString>, selected: bool
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(8.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(selected, |el| {
             el.bg(rgb(theme.bg_selected))
@@ -880,10 +883,7 @@ fn sidebar_row(theme: &ThemePalette, id: impl Into<SharedString>, selected: bool
         .text_size(px(ROW_TEXT_SIZE))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
 }
 
 pub(crate) fn filter_label(lang: UiLang, filter: StatusFilter) -> &'static str {
@@ -973,12 +973,12 @@ pub(crate) fn control(
         .px_2()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(if selected {
-            theme.border_control
+        .border_hairline()
+        .border_color(if selected {
+            theme.border_control_rest
         } else {
             theme.border_subtle
-        }))
+        })
         .bg(rgb(if selected {
             theme.bg_selected
         } else {
@@ -987,11 +987,11 @@ pub(crate) fn control(
         .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
         .text_size(px(12.0))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
+        .hover(|s| {
+            s.bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
         })
+        .focus(|s| theme.focus_style(s))
 }
 
 #[cfg(test)]
