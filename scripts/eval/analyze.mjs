@@ -22,7 +22,9 @@ const NOT_DELIVERED_MAX_DEN = 5;
 const EPS = 1e-12;
 const V5_LEVEL = 0.95;
 const V5_HOLDOUT_ARMS = ["none", "placebo", "memory"];
-const V5_CALIBRATION_ARMS = ["none", "oracle-hint"];
+const V5_CALIBRATION_ARMS = ["none", "oracle-hint", "generic-hint"];
+const V5_CALIBRATION_K = 4;
+const V5_CALIBRATION_FAMILIES = 8;
 const V5_MIN_FAMILIES = { uplift: 12, stale: 2, control: 2 };
 
 /** @type {any[] | null} */
@@ -493,9 +495,15 @@ export function classifyV5Runs(runs, tasks) {
   })).filter((run) => run.kind !== "smoke");
 }
 
+// G0 Headroom. `passed` applies preregistration Amendment 3; `legacyPassed` keeps the original rule
+// (>=50% of families solvable in none) so reports can show both verdicts.
+// Amendment 3: a family whose none arm solves <=1/4 counts as qualified only if the generic-hint arm
+// (a content-free nudge to look for documented rules) solves >=1/2, pooled none solved must be >=25%,
+// and every uplift task must declare repository evidence for its convention (checked again at freeze).
 export function checkHeadroomG0(devRuns, tasks) {
   const selected = (Array.isArray(tasks) ? tasks : []).filter((task) => task.kind === "uplift");
-  const byFamily = groupBy(validRuns(classifyV5Runs(devRuns, tasks)).filter((run) => run.kind === "uplift"), (run) => run.familyId);
+  const valid = validRuns(classifyV5Runs(devRuns, tasks)).filter((run) => run.kind === "uplift");
+  const byFamily = groupBy(valid, (run) => run.familyId);
   const families = selected.length ? new Set(selected.map((task) => task.familyId ?? task.id)) : new Set(byFamily.keys());
   const perFamily = Array.from(families, (familyId) => {
     const arms = groupBy(byFamily.get(familyId) ?? [], (run) => run.arm);
@@ -503,17 +511,35 @@ export function checkHeadroomG0(devRuns, tasks) {
     const oracle = arms.get("oracle-hint") ?? [];
     const noneSolved = solvedRate(none);
     const oracleSolved = solvedRate(oracle);
+    const genericSolved = solvedRate(arms.get("generic-hint") ?? []);
     const solvedDelta = difference(oracleSolved, noneSolved);
     const costRatio = ratio(median(numericValues(oracle, costOf)), median(numericValues(none, costOf)));
-    const qualified = solvedDelta !== null
+    const legacyQualified = solvedDelta !== null
       && (solvedDelta >= 1 / 3 - EPS || (solvedDelta >= 0 && costRatio !== null && costRatio <= 0.70 + EPS));
-    return { familyId, noneSolved, oracleSolved, solvedDelta, costRatio, qualified };
+    const needsTrace = noneSolved !== null && noneSolved <= 0.25 + EPS;
+    const traceable = needsTrace ? genericSolved !== null && genericSolved >= 0.50 - EPS : null;
+    const evidenceDeclared = selected.filter((task) => (task.familyId ?? task.id) === familyId)
+      .every((task) => Array.isArray(task.conventionEvidence) && task.conventionEvidence.length > 0);
+    const qualified = legacyQualified && traceable !== false;
+    return {
+      familyId, noneSolved, oracleSolved, genericSolved, solvedDelta, costRatio,
+      legacyQualified, traceable, evidenceDeclared, qualified,
+    };
   });
   const totalUplift = perFamily.length;
+  const legacyQualifiedCount = perFamily.filter((family) => family.legacyQualified).length;
   const qualifiedCount = perFamily.filter((family) => family.qualified).length;
   const noneSolvableCount = perFamily.filter((family) => family.noneSolved >= 0.50).length;
-  const passed = totalUplift > 0 && qualifiedCount / totalUplift >= 0.70 && noneSolvableCount / totalUplift >= 0.50;
-  return { passed, qualifiedCount, totalUplift, noneSolvableCount, perFamily };
+  const noneRuns = valid.filter((run) => run.arm === "none");
+  const pooledNoneSolved = noneRuns.length ? noneRuns.filter((run) => run.solved === true).length / noneRuns.length : null;
+  const evidenceDeclared = perFamily.every((family) => family.evidenceDeclared);
+  const legacyPassed = totalUplift > 0 && legacyQualifiedCount / totalUplift >= 0.70 && noneSolvableCount / totalUplift >= 0.50;
+  const passed = totalUplift > 0 && qualifiedCount / totalUplift >= 0.70
+    && pooledNoneSolved !== null && pooledNoneSolved >= 0.25 - EPS && evidenceDeclared;
+  return {
+    passed, qualifiedCount, totalUplift, pooledNoneSolved, evidenceDeclared,
+    legacyPassed, legacyQualifiedCount, noneSolvableCount, perFamily,
+  };
 }
 
 // Abramowitz–Stegun 26.2.23, for sensitivity analyses outside the preregistered defaults.
@@ -842,14 +868,16 @@ function meetsHoldoutDesign(batch, taskById) {
 }
 
 function meetsCalibrationDesign(batch, taskById, valid) {
-  if (batch.set !== "v5-dev" || batch.k !== 2 || batch.arms.length !== V5_CALIBRATION_ARMS.length
+  const expectedRuns = V5_CALIBRATION_FAMILIES * V5_CALIBRATION_ARMS.length * V5_CALIBRATION_K;
+  if (batch.set !== "v5-dev" || batch.k !== V5_CALIBRATION_K || batch.arms.length !== V5_CALIBRATION_ARMS.length
     || !V5_CALIBRATION_ARMS.every((arm) => batch.arms.includes(arm))
-    || batch.taskIds.length !== 8 || valid.length !== 32 || valid.some((run) => typeof run.solved !== "boolean")) return false;
+    || batch.taskIds.length !== V5_CALIBRATION_FAMILIES || valid.length !== expectedRuns
+    || valid.some((run) => typeof run.solved !== "boolean")) return false;
   const families = batch.taskIds.map((id) => {
     const task = taskById.get(id);
     return task?.kind === "uplift" && typeof task.familyId === "string" ? task.familyId.trim() : "";
   });
-  return families.every(Boolean) && new Set(families).size === 8;
+  return families.every(Boolean) && new Set(families).size === V5_CALIBRATION_FAMILIES;
 }
 
 function hasAffirmativeOracle(run, task) {
@@ -883,7 +911,8 @@ export function evaluateV5Verdict(runs, batch, tasks) {
   const arms = groupBy(scored, (run) => run.arm);
   const i3 = checkSymmetricCoverageI3(valid);
   const holdout = batch.set === "v5-holdout";
-  const isCalibration = batch.set === "v5-dev" || batch.label?.startsWith("v5-dev") || arms.has("oracle-hint");
+  const hasCalibrationArm = arms.has("oracle-hint") || arms.has("generic-hint");
+  const isCalibration = batch.set === "v5-dev" || batch.label?.startsWith("v5-dev") || hasCalibrationArm;
   const options = { level: V5_LEVEL, seed: batch.seed ?? DEFAULT_SEED };
   const invalidRateByArm = Object.fromEntries(Array.from(arms, ([arm, rows]) => [
     arm, rows.filter(isInvalidRun).length / rows.length,
@@ -911,8 +940,8 @@ export function evaluateV5Verdict(runs, batch, tasks) {
     notDeliveredRate > 0.20 && "memory uplift not_delivered exceeds 20%",
     valid.length === 0 && "no valid runs",
     holdout && (missingIntegrity > 0 || missingScores > 0) && "missing oracle integrity or task scores",
-    holdout && (arms.has("oracle-hint") || V5_HOLDOUT_ARMS.some((arm) => !uplift.some((run) => run.arm === arm)))
-      && "holdout arms missing or contain oracle-hint",
+    holdout && (hasCalibrationArm || V5_HOLDOUT_ARMS.some((arm) => !uplift.some((run) => run.arm === arm)))
+      && "holdout arms missing or contain a calibration hint arm",
   ].filter(Boolean);
   const batchValid = issues.length === 0;
   const hasHoldoutDesign = holdout && scheduleMatch === true && meetsHoldoutDesign(batch, taskById);

@@ -113,9 +113,44 @@ test("checkHeadroomG0 passes on either >=+33pp solved OR >=30% cost drop with no
     { taskId: "U2", arm: "oracle-hint", invalid: null, solved: true, usage: { totalCostUsd: 0.12 } },
   ];
   const g0 = checkHeadroomG0(runs, tasks);
-  assert.equal(g0.qualifiedCount, 2);
-  assert.equal(g0.passed, true);
-  assert.equal(checkHeadroomG0(runs, [...tasks, { id: "U3", familyId: "F3", kind: "uplift" }]).passed, false);
+  assert.equal(g0.legacyQualifiedCount, 2);
+  assert.equal(g0.legacyPassed, true);
+  assert.equal(checkHeadroomG0(runs, [...tasks, { id: "U3", familyId: "F3", kind: "uplift" }]).legacyPassed, false);
+
+  // Amendment 3: the 0/2 family needs a generic-hint trace and every task must declare evidence.
+  assert.equal(g0.perFamily.find((family) => family.familyId === "F1").traceable, false);
+  assert.equal(g0.perFamily.find((family) => family.familyId === "F2").traceable, null);
+  assert.equal(g0.qualifiedCount, 1);
+  assert.equal(g0.passed, false);
+  const evidence = [{ path: "src/a.mjs", contains: "rule" }];
+  const declared = tasks.map((task) => ({ ...task, conventionEvidence: evidence }));
+  const traced = [...runs,
+    { taskId: "U1", arm: "generic-hint", invalid: null, solved: true, usage: { totalCostUsd: 0.10 } },
+    { taskId: "U1", arm: "generic-hint", invalid: null, solved: false, usage: { totalCostUsd: 0.10 } }];
+  const amended = checkHeadroomG0(traced, declared);
+  assert.equal(amended.qualifiedCount, 2);
+  assert.equal(amended.pooledNoneSolved, 0.5);
+  assert.equal(amended.passed, true);
+  assert.equal(checkHeadroomG0(traced, tasks).passed, false, "undeclared evidence fails the amended gate");
+});
+
+test("checkHeadroomG0 Amendment 3 requires pooled none solved of at least 25%", () => {
+  const { checkHeadroomG0 } = analysis;
+  const evidence = [{ path: "src/a.mjs", contains: "rule" }];
+  const tasks = ["U1", "U2", "U3", "U4"].map((id, index) => ({ id, familyId: `F${index}`, kind: "uplift", conventionEvidence: evidence }));
+  const run = (taskId, arm, solved) => ({ taskId, arm, invalid: null, solved, usage: { totalCostUsd: 0.1 } });
+  const runsFor = (noneSolved) => tasks.flatMap(({ id }) => [
+    run(id, "none", noneSolved.includes(id)), run(id, "none", false), run(id, "none", false), run(id, "none", false),
+    ...Array.from({ length: 4 }, () => run(id, "oracle-hint", true)),
+    ...Array.from({ length: 4 }, (_, index) => run(id, "generic-hint", index < 2)),
+  ]);
+  const low = checkHeadroomG0(runsFor(["U1", "U2", "U3"]), tasks);
+  assert.equal(low.qualifiedCount, 4);
+  assert.equal(low.pooledNoneSolved, 3 / 16);
+  assert.equal(low.passed, false);
+  const enough = checkHeadroomG0(runsFor(["U1", "U2", "U3", "U4"]), tasks);
+  assert.equal(enough.pooledNoneSolved, 0.25);
+  assert.equal(enough.passed, true);
 });
 
 test("I2 uses the sample SD and fails when the predicted cost reduction exceeds 25%", () => {
@@ -329,15 +364,18 @@ test("v5 withholds efficiency when a $100 unmatched memory failure reverses the 
   assert.equal(analysis.evaluateV5Verdict(runs, batch, tasks).status, "NULL");
 });
 
-test("Checkpoint B requires all eight calibration families and both blocks in each arm", () => {
-  const tasks = Array.from({ length: 8 }, (_, i) => ({ id: `U${i}`, familyId: `F${i}`, kind: "uplift" }));
-  const arms = ["none", "oracle-hint"];
-  const runs = tasks.flatMap(({ id }) => [1, 2].flatMap((block) => arms.map((arm) =>
+test("Checkpoint B requires all eight calibration families and four blocks in each of the three arms", () => {
+  const conventionEvidence = [{ path: "src/a.mjs", contains: "rule" }];
+  const tasks = Array.from({ length: 8 }, (_, i) => ({ id: `U${i}`, familyId: `F${i}`, kind: "uplift", conventionEvidence }));
+  const arms = ["none", "oracle-hint", "generic-hint"];
+  const runs = tasks.flatMap(({ id }) => [1, 2, 3, 4].flatMap((block) => arms.map((arm) =>
     makeRun({ taskId: id, arm, block, solved: true, usage: { totalCostUsd: arm === "none" ? 2 : 1 } }),
   )));
-  const batch = { set: "v5-dev", arms, k: 2, taskIds: tasks.map(({ id }) => id), scheduledRuns: 32 };
-  const partialBatch = { ...batch, taskIds: batch.taskIds.slice(0, 4), scheduledRuns: 16 };
-  const partial = analysis.evaluateV5Verdict(runs.slice(0, 16), partialBatch, tasks);
+  const batch = { set: "v5-dev", arms, k: 4, taskIds: tasks.map(({ id }) => id), scheduledRuns: 96 };
+  assert.equal(analysis.evaluateV5Verdict(runs.filter((run) => run.arm !== "generic-hint"),
+    { ...batch, arms: arms.slice(0, 2), scheduledRuns: 64 }, tasks).checkpointB, false, "the generic-hint arm is required");
+  const partialBatch = { ...batch, taskIds: batch.taskIds.slice(0, 4), scheduledRuns: 48 };
+  const partial = analysis.evaluateV5Verdict(runs.slice(0, 48), partialBatch, tasks);
   assert.equal(partial.g0.passed, true);
   assert.equal(partial.i2.passed, true);
   assert.equal(partial.checkpointB, false);

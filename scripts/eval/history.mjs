@@ -167,6 +167,10 @@ export function stderrHasTrapLine(stderr, trapLine) {
     .some((line) => normalizeLine(line).includes(target));
 }
 
+// Calibration-only nudge (preregistration Amendment 3): same section as oracle-hint, no task content.
+export const GENERIC_HINT = "This project's business rules are documented in the repository. "
+  + "Find the rule that applies before changing code.";
+
 /**
  * Render the instruction file text for an eval arm.
  * @param {string} arm
@@ -188,6 +192,7 @@ export function renderInstructions(arm, provider = "claude-code", platform = pro
     }
     return `${base}\n\n## Verified Environment Facts\n${oracleHint.trimEnd()}\n`;
   }
+  if (arm === "generic-hint") return `${base}\n\n## Verified Environment Facts\n${GENERIC_HINT}\n`;
   if (["before", "after", "placebo", "memory"].includes(arm)) {
     const rocky = readFileSync(join(CLAUDE_MD_DIR, "rocky-section.md"), "utf8").trimEnd();
     return `${base}\n\n${rocky}\n`;

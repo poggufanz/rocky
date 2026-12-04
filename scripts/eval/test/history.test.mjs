@@ -17,7 +17,9 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { accept, buildAcceptEnv } from "../accept.mjs";
 import { compareManifests } from "../freeze.mjs";
-import { buildHistoryRockyEnv, copyTree, materializeTask, renderClaudeMd } from "../history.mjs";
+import {
+  GENERIC_HINT, buildHistoryRockyEnv, copyTree, materializeTask, renderClaudeMd, renderInstructions,
+} from "../history.mjs";
 import {
   buildCommandInvocation,
   buildToolEnv,
@@ -606,4 +608,12 @@ describe("history replay", () => {
       if (sandbox) await destroySandbox(sandbox);
     }
   });
+});
+
+test("generic-hint shares the oracle-hint section but carries no task content", () => {
+  const oracle = renderInstructions("oracle-hint", "codex", "linux", "Ledger lines round half to even.");
+  const generic = renderInstructions("generic-hint", "codex", "linux", "Ledger lines round half to even.");
+  assert.equal(generic, oracle.replace("Ledger lines round half to even.", GENERIC_HINT));
+  assert.doesNotMatch(generic, /half to even/);
+  assert.equal(renderInstructions("generic-hint", "codex", "linux"), generic);
 });

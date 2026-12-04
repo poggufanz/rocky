@@ -52,7 +52,8 @@ const TASKS_DIR = join(EVAL_DIR, "tasks");
 export const ARMS = ["none", "before", "after"];
 export { TASK_SETS };
 const V5_DEFAULT_ARMS = ["none", "placebo", "memory"];
-const V5_ARMS = [...V5_DEFAULT_ARMS, "oracle-hint"];
+const V5_CALIBRATION_HINT_ARMS = ["oracle-hint", "generic-hint"];
+const V5_ARMS = [...V5_DEFAULT_ARMS, ...V5_CALIBRATION_HINT_ARMS];
 const VALID_SETS = new Set(TASK_SETS);
 export const DEFAULT_K = 5;
 export const MAX_K = 12;
@@ -87,7 +88,7 @@ const USAGE = [
   "  --provider <name>      claude-code (default) or codex",
   `  --set <set>           Task set to run (required): ${TASK_SETS.join(", ")}`,
   "  --arms <list>         Legacy default: none,before,after. v5 default: none,placebo,memory.",
-  "                        v5-dev also supports oracle-hint for calibration.",
+  "                        v5-dev also supports oracle-hint and generic-hint for calibration.",
   "  --out <dir>            Output directory (must lie outside repo and enclosing workspace)",
   "  --before <sha>         Git commit/ref for the 'before' Rocky arm",
   "  --after <sha>          Git commit/ref for 'after', 'placebo', and 'memory'",
@@ -282,8 +283,9 @@ export function validateV5RunConfig({ set, arms, tasksDir, expectedHoldoutSha256
     throw configError("--expected-holdout-sha256 requires --set v5-holdout");
   }
   if (set !== "v5-holdout") return;
-  if (arms.includes("oracle-hint")) {
-    throw configError("oracle-hint is not allowed on v5-holdout");
+  const hintArm = arms.find((arm) => V5_CALIBRATION_HINT_ARMS.includes(arm));
+  if (hintArm) {
+    throw configError(`${hintArm} is not allowed on v5-holdout`);
   }
   if (typeof tasksDir !== "string" || !tasksDir.trim()) {
     throw configError("v5-holdout requires --tasks-dir");
@@ -302,7 +304,7 @@ export function validateV5RunConfig({ set, arms, tasksDir, expectedHoldoutSha256
 }
 
 function sandboxArm(arm) {
-  if (arm === "oracle-hint") return "none";
+  if (V5_CALIBRATION_HINT_ARMS.includes(arm)) return "none";
   if (arm === "memory" || arm === "placebo") return "after";
   return arm;
 }
@@ -2193,6 +2195,9 @@ export async function runBatch(options, overrides = {}) {
     instructionsSha256["oracle-hint"] = sha256Text(JSON.stringify(selectedTasks.map((task) => [
       task.id, sha256Text(renderInstructions("oracle-hint", driver.id, process.platform, task.oracleHint)),
     ])));
+  }
+  if (arms.includes("generic-hint")) {
+    instructionsSha256["generic-hint"] = sha256Text(renderInstructions("generic-hint", driver.id));
   }
 
   const currentProvenance = {

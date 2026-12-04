@@ -214,6 +214,10 @@ test("runner refuses oracle-hint on holdout and requires a private tasks directo
     /oracle-hint.*not allowed.*holdout/i,
   );
   assert.throws(
+    () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none", "generic-hint"], tasksDir: "/outside/holdout" }),
+    /generic-hint.*not allowed.*holdout/i,
+  );
+  assert.throws(
     () => runner.validateV5RunConfig({ set: "v5-holdout", arms: ["none"] }),
     /holdout.*requires.*--tasks-dir/i,
   );

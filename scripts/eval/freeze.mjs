@@ -252,6 +252,29 @@ function validateV5Families(tasks) {
   }
 }
 
+// Amendment 3: each declared convention must be written down in the agent-visible repo.
+// This proves the evidence exists, not that an agent finds it; the generic-hint arm tests that.
+export function validateConventionEvidence(task, fixtureDir) {
+  if (task.conventionEvidence === undefined) return;
+  if (!Array.isArray(task.conventionEvidence) || task.conventionEvidence.length === 0) {
+    throw new Error(`${task.id}: conventionEvidence must be a non-empty array`);
+  }
+  const repoDir = join(fixtureDir, "repo");
+  for (const entry of task.conventionEvidence) {
+    if (typeof entry?.path !== "string" || typeof entry?.contains !== "string" || !entry.contains.trim()) {
+      throw new Error(`${task.id}: conventionEvidence entries need a path and a non-empty contains`);
+    }
+    const file = resolve(repoDir, entry.path);
+    const rel = relative(repoDir, file);
+    if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`) || !existsSync(file)) {
+      throw new Error(`${task.id}: conventionEvidence path is not a repo file: ${entry.path}`);
+    }
+    if (!readFileSync(file, "utf8").includes(entry.contains)) {
+      throw new Error(`${task.id}: ${entry.path} does not contain its declared convention evidence`);
+    }
+  }
+}
+
 function validateHoldoutLocation(tasks, tasksDir) {
   if (!tasks.some((task) => task?.set === "v5-holdout")) return;
   const parent = dirname(REPO_ROOT);
@@ -318,6 +341,7 @@ export function computeManifest(options = {}) {
     if (task.hiddenTestDir === undefined && existsSync(join(fixtureDir, "hidden-test"))) {
       task.hiddenTestDir = "hidden-test";
     }
+    validateConventionEvidence(task, fixtureDir);
   }
   const presentSets = new Set(rawTasks.map((task) => task.set));
   if (options.set && !presentSets.has(options.set)) {

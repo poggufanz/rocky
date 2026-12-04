@@ -717,3 +717,21 @@ describe("freeze manifest task sets", () => {
     }
   });
 });
+
+test("validateConventionEvidence requires each declared rule to be written in the agent-visible repo", () => {
+  const fixtureDir = mkdtempSync(join(tmpdir(), "rocky-evidence-"));
+  try {
+    mkdirSync(join(fixtureDir, "repo", "src"), { recursive: true });
+    writeFileSync(join(fixtureDir, "repo", "src", "refunds.mjs"), "// round half to even per line\n");
+    writeFileSync(join(fixtureDir, "outside.mjs"), "round half to even per line\n");
+    const check = (conventionEvidence) => freezeMod.validateConventionEvidence({ id: "VX", conventionEvidence }, fixtureDir);
+    check(undefined);
+    check([{ path: "src/refunds.mjs", contains: "half to even" }]);
+    assert.throws(() => check([]), /non-empty array/);
+    assert.throws(() => check([{ path: "src/refunds.mjs", contains: "half-up" }]), /does not contain/);
+    assert.throws(() => check([{ path: "src/missing.mjs", contains: "x" }]), /not a repo file/);
+    assert.throws(() => check([{ path: "../outside.mjs", contains: "half to even" }]), /not a repo file/);
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+});

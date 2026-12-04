@@ -287,12 +287,24 @@ function renderV5Sections(lines, runs, v) {
   if (v.g0 && v.i2) {
     lines.push("## Calibration Gates", "");
     table(lines, ["Gate", "Status", "Evidence"], [
-      ["G0 Headroom", v.g0.passed ? "PASS" : "FAIL", `${v.g0.qualifiedCount}/${v.g0.totalUplift} qualified, ${v.g0.noneSolvableCount}/${v.g0.totalUplift} solvable in none`],
+      ["G0 Headroom (Amendment 3)", v.g0.passed ? "PASS" : "FAIL",
+        `${v.g0.qualifiedCount}/${v.g0.totalUplift} qualified after the traceability check, pooled none solved `
+        + `${fmtPercent(v.g0.pooledNoneSolved)}, convention evidence ${v.g0.evidenceDeclared ? "declared" : "missing"}`],
+      ["G0 Headroom (original rule)", v.g0.legacyPassed ? "PASS" : "FAIL",
+        `${v.g0.legacyQualifiedCount}/${v.g0.totalUplift} qualified, ${v.g0.noneSolvableCount}/${v.g0.totalUplift} solvable in none`],
       ["I2 Power / MDE", v.i2.passed ? "PASS" : "FAIL",
         `N=${v.i2.targetN}, cost reduction ${fmtPercent(v.i2.cost.mdePct)}, solved ${fmtPercent(v.i2.solvedMde)} absolute (within-family paired calibration blocks)`],
       ["Checkpoint B", v.checkpointB ? "PASS" : v.calibrationComplete ? "FAIL" : "Not authorized",
-        "Requires valid observations for eight uplift families, both none and oracle-hint arms, and two blocks per arm (32 runs)."],
+        "Requires valid observations for eight uplift families, none, oracle-hint and generic-hint arms, and four blocks per arm (96 runs)."],
     ]);
+    const rate = fmtPercent;
+    table(lines, ["Family", "none", "oracle-hint", "generic-hint", "Cost ratio", "Traceable", "Qualified (A3)", "Qualified (original)"],
+      v.g0.perFamily.map((family) => [
+        family.familyId, rate(family.noneSolved), rate(family.oracleSolved), rate(family.genericSolved),
+        family.costRatio === null ? "n/a" : family.costRatio.toFixed(3),
+        family.traceable === null ? "not required" : family.traceable ? "yes" : "no",
+        family.qualified ? "yes" : "no", family.legacyQualified ? "yes" : "no",
+      ]));
   }
 
   lines.push("## Fixed-Sequence + Holm Verdict", "",
