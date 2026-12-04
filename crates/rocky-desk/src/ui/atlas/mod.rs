@@ -16,6 +16,7 @@ use crate::atlas_model::{AtlasLayout, ProjectId, SkyWindow, StepRef};
 use crate::cards_model::TooltipLine;
 use crate::flow_model::{SessionTab, WorkspaceProject};
 use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr};
+use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::theme::{HairlineExt, ThemePalette};
@@ -367,7 +368,8 @@ fn legend_popover<T: 'static>(
                 .child(atlas_text(spec.lang, &AtlasMsg::Legend)),
         )
         .child(body);
-    deferred(panel).with_priority(1).into_any_element()
+    let animated = motion::popover_enter(panel, SharedString::from("atlas-legend-popover-enter"));
+    deferred(animated).with_priority(1).into_any_element()
 }
 
 /// Renders the `?` legend toggle button and, when open and not occluded by a modal, its floating panel.

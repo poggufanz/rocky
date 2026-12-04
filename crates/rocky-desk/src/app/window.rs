@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 #[cfg(not(windows))]
-use gpui::WindowHandle;
+use gpui::AnyWindowHandle;
 use gpui::prelude::*;
 use gpui::{
     App, Application, Bounds, Entity, FocusHandle, MenuItem, SharedString, TitlebarOptions, Window,
@@ -15,6 +15,7 @@ use gpui_tray::Tray;
 use rocky_proto::paths::desk_dir;
 use rocky_proto::pipe::{ClientMsg, CmdName, Status};
 
+use super::render::DeskWindowRoot;
 use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurface};
 use crate::autostart::RunOptions;
 use crate::conn::ConnState;
@@ -138,7 +139,7 @@ const TRAY_MINIMIZE_RETRY_MS: [u64; 3] = [1_000, 3_000, 8_000];
 /// the first offset where the user has opened the window, the view is gone, or
 /// the window update fails.
 #[cfg(not(windows))]
-fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, cx: &mut App) {
+fn retry_tray_minimize(view: &Entity<DeskView>, window: AnyWindowHandle, cx: &mut App) {
     // ponytail: fixed schedule; a taskbar restore in the first 8 s is minimized once more. Upgrade: wait for _NET_SUPPORTING_WM_CHECK on the root window.
     cx.spawn({
         let view = view.downgrade();
@@ -316,6 +317,9 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
                 keyboard_nav: false,
+                window_visible: !opts.tray,
+                dither_slot: Default::default(),
+                dither_entity: None,
                 dither: DitherClock::default(),
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
@@ -324,6 +328,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 user_shown: false,
             });
 
+            let desk_for_root = view.clone();
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -348,22 +353,29 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                         window_min_size: Some(size(px(WINDOW_MIN_W), px(WINDOW_MIN_H))),
                         ..Default::default()
                     },
-                    |_, _| view.clone(),
+                    move |window, cx| {
+                        cx.new(|cx| DeskWindowRoot::new(desk_for_root.clone(), window, cx))
+                    },
                 )
                 .expect("open window");
+            let dither_view = window
+                .update(cx, |root, _, _| root.dither().clone())
+                .expect("read dither backdrop entity");
             view.update(cx, |v, cx| {
-                v.window = Some(window);
+                v.window = Some(window.into());
                 // Open immediately in Conn::Connecting and run the initial connect in the background.
                 v.reconnect(cx);
             });
-            if let Err(e) = window.update(cx, |v, window, cx| {
-                v.sync_os_theme(window.appearance());
-                cx.observe_window_appearance(window, |v, window, cx| {
+            if let Err(e) = window.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| {
                     v.sync_os_theme(window.appearance());
+                    cx.observe_window_appearance(window, |v, window, cx| {
+                        v.sync_os_theme(window.appearance());
+                        cx.notify();
+                    })
+                    .detach();
                     cx.notify();
-                })
-                .detach();
-                cx.notify();
+                });
             }) {
                 view.update(cx, |v, _| {
                     v.log.once("theme_sync", &e);
@@ -375,16 +387,18 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             {
                 if opts.tray {
                     let _ = window.update(cx, |_, window, _| window.minimize_window());
-                    retry_tray_minimize(&view, window, cx);
+                    retry_tray_minimize(&view, window.into(), cx);
                 }
             }
             // Closing the window hides it: veto the close and minimize instead.
             // On the final screen it quits instead.
             if let Err(e) = window.update(cx, |_, window, cx| {
                 let view = view.clone();
+                let dither_view = dither_view.clone();
                 window.on_window_should_close(&*cx, move |window, cx| {
                     let quitting = view.update(cx, |v, cx| v.on_close_request(cx));
                     if !quitting {
+                        dither_view.update(cx, |d, cx| d.set_visible(false, cx));
                         set_visible(window, false);
                     }
                     false
@@ -467,13 +481,12 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             });
 
             // Pump: drain the reader inbox every 100 ms; age text refreshes
-            // every 5 s. notify only fires on real changes, the slow tick, or
-            // a live dither step.
+            // every 5 s while visible. Dither animation runs independently on
+            // `DitherBackdropView` via VSync `request_animation_frame()`.
             cx.spawn({
                 let view = view.downgrade();
+                let dither_view = dither_view.downgrade();
                 async move |cx| {
-                    // Monotonic: a wall-clock jump backward must not freeze the dither.
-                    let started = std::time::Instant::now();
                     let mut tick = 0u32;
                     loop {
                         cx.background_executor()
@@ -486,26 +499,28 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 let Some(v) = view.upgrade() else {
                                     return false;
                                 };
-                                // Read outside the view lease: the window's root
-                                // view is this entity, so updating it inside
-                                // `v.update` would double-borrow.
                                 let handle = v.read(cx).window;
-                                let active = handle.and_then(|h| h.is_active(cx)).unwrap_or(false);
-                                // Also read outside the lease: the window's root view is
-                                // this entity. Shown means the OS paints the surface now;
-                                // width picks the inspector's side or overlay policy.
-                                let surface = handle
+                                let (active, surface) = handle
                                     .and_then(|h| {
-                                        h.update(cx, |_, window, _| WindowSurface {
-                                            visible: window_visible(window),
-                                            width: f32::from(window.viewport_size().width),
+                                        h.update(cx, |_, window, _| {
+                                            (
+                                                window.is_window_active(),
+                                                WindowSurface {
+                                                    visible: window_visible(window),
+                                                    width: f32::from(window.viewport_size().width),
+                                                },
+                                            )
                                         })
                                         .ok()
                                     })
                                     .unwrap_or_default();
                                 let mut menu_stale = false;
                                 let mut show = false;
-                                v.update(cx, |v, cx| {
+                                let (dither_mode, theme_mode) = v.update(cx, |v, cx| {
+                                    if v.window_visible != surface.visible {
+                                        v.window_visible = surface.visible;
+                                        cx.notify();
+                                    }
                                     v.on_inbox(cx, active, surface);
                                     v.poll_timelines();
                                     v.poll_search_debounce(cx);
@@ -513,23 +528,19 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);
                                     show = std::mem::take(&mut v.show_requested);
-                                    // ponytail: notify re-renders the whole view at ~5 fps while focused (100 ms pump first sees the 140 ms step at 200 ms); move the backdrop into its own cached entity if idle CPU shows it.
-                                    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX);
-                                    let live = active
-                                        && surface.visible
-                                        && v.shows_backdrop(surface.width);
-                                    if v.dither.tick(
-                                        elapsed_ms,
-                                        live,
-                                        motion::prefers_reduced_motion(),
-                                    ) {
+                                    if slow && surface.visible {
                                         cx.notify();
                                     }
-                                    if slow {
-                                        cx.notify();
-                                    }
+                                    (v.dither_mode(surface.width), v.theme_mode)
                                 });
+                                if let Some(dither) = dither_view.upgrade() {
+                                    let reduced = motion::prefers_reduced_motion();
+                                    dither.update(cx, |d, cx| {
+                                        d.set_visible(surface.visible, cx);
+                                        d.set_window_active(active, cx);
+                                        d.sync_surface(dither_mode, theme_mode, reduced, cx);
+                                    });
+                                }
                                 // The menu builder reads this view, so the
                                 // rebuild must run outside the lease above.
                                 if menu_stale

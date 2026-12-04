@@ -6,6 +6,7 @@ use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
+use crate::ui::motion;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
@@ -183,16 +184,18 @@ fn rail_button<T: 'static>(
         .justify_center()
         .child(btn);
     if spec.active {
-        slot = slot.child(
-            div()
-                .absolute()
-                .left_0()
-                .top(px((ITEM_SIZE - ACTIVE_BAR_H) / 2.0))
-                .w(px(ACTIVE_BAR_W))
-                .h(px(ACTIVE_BAR_H))
-                .rounded_r(px(2.0))
-                .bg(rgb(theme.brand)),
-        );
+        let bar = div()
+            .absolute()
+            .left_0()
+            .top(px((ITEM_SIZE - ACTIVE_BAR_H) / 2.0))
+            .w(px(ACTIVE_BAR_W))
+            .h(px(ACTIVE_BAR_H))
+            .rounded_r(px(2.0))
+            .bg(rgb(theme.brand));
+        slot = slot.child(motion::rail_indicator(
+            bar,
+            SharedString::from(format!("rail-active-bar:{id}")),
+        ));
     }
     slot
 }

@@ -14,6 +14,7 @@ use crate::ui::card_detail::{SectionInset, quote_label_row, related_section, tim
 use crate::ui::cards_view::{CardAction, OnCardAction, activity_status};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::modal::modal_title;
+use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
@@ -146,7 +147,7 @@ pub(crate) struct Selection<'a> {
     pub grace: Option<GraceState>,
 }
 
-fn side_slot() -> Div {
+fn side_slot(theme: &ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -155,6 +156,7 @@ fn side_slot() -> Div {
         .h_full()
         .min_h_0()
         .p(px(CARD_INSET))
+        .bg(rgb(theme.bg_canvas))
 }
 
 fn evidence_card_shell(theme: &ThemePalette) -> Div {
@@ -176,13 +178,16 @@ fn evidence_card_shell(theme: &ThemePalette) -> Div {
 pub(crate) fn inspector_column<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
-    body: Option<Div>,
+    body: Option<(String, Div)>,
     cx: &mut Context<T>,
     on: OnCardAction<T>,
 ) -> Div {
     let card = evidence_card_shell(theme);
     let card = match body {
-        Some(body) => card.child(body),
+        Some((key, body)) => card.child(motion::evidence_fade(
+            body,
+            SharedString::from(format!("evidence-fade:{key}")),
+        )),
         None => card
             .child(
                 div()
@@ -201,7 +206,7 @@ pub(crate) fn inspector_column<T: 'static>(
                     .child(inspector_hint(theme, lang)),
             ),
     };
-    side_slot().child(card)
+    side_slot(theme).child(card)
 }
 
 pub(crate) fn inspector_hint(theme: &ThemePalette, lang: UiLang) -> Div {
@@ -871,7 +876,7 @@ mod tests {
     fn side_evidence_card_is_solid_elevated_with_shadow_radius_and_inset() {
         assert_eq!(INSPECTOR_WIDTH, 390.0);
         assert_eq!(INSPECTOR_SLOT_WIDTH, INSPECTOR_WIDTH + 2.0 * CARD_INSET);
-        let mut slot = side_slot();
+        let mut slot = side_slot(ThemeMode::Dark.palette());
         let slot_style = slot.style();
         assert_eq!(slot_style.size.width, Some(px(INSPECTOR_SLOT_WIDTH).into()));
         assert_eq!(slot_style.padding.top, Some(px(CARD_INSET).into()));

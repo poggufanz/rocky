@@ -130,10 +130,12 @@ pub fn card_modal<T: 'static>(
         .justify_center()
         .items_center()
         .p(px(16.0))
-        .child(backdrop)
-        .child(motion::enter(
+        .child(motion::modal_scrim(
+            backdrop,
+            SharedString::from(format!("modal-scrim:{key}")),
+        ))
+        .child(motion::modal_enter(
             panel,
             SharedString::from(format!("modal-enter:{key}")),
-            0,
         ))
 }

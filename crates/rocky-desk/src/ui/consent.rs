@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Div, FontWeight, IntoElement, PathBuilder, ScrollHandle,
+    App, ClickEvent, Context, Div, EntityId, FontWeight, IntoElement, PathBuilder, ScrollHandle,
     SharedString, Stateful, Window, canvas, div, img, point, px, relative, rgb, svg,
 };
 
@@ -14,7 +14,7 @@ use crate::consent_view::{
 };
 use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr};
 use crate::setup_settings::home_short;
-use crate::ui::dither_bg::{DitherMode, dither_backdrop};
+use crate::ui::dither_bg::{DitherMode, DitherSlotBounds, dither_backdrop, dither_slot_probe};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit::{self as kit, toggle_row};
 use crate::ui::sidebar::SidebarNavigation;
@@ -1154,8 +1154,13 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .child(agent_said)
 }
 
-fn example_panel(theme: &ThemePalette, example: &ExampleEvidence, dither_phase: f32) -> Div {
-    div()
+fn example_panel(
+    theme: &ThemePalette,
+    example: &ExampleEvidence,
+    dither_phase: f32,
+    dither_slot: Option<(DitherSlotBounds, EntityId)>,
+) -> Div {
+    let mut panel = div()
         .relative()
         .flex()
         .flex_none()
@@ -1168,14 +1173,17 @@ fn example_panel(theme: &ThemePalette, example: &ExampleEvidence, dither_phase: 
         .p(px(24.0))
         .overflow_hidden()
         .border_l_hairline()
-        .border_color(theme.border_subtle)
-        .bg(rgb(theme.bg_canvas))
-        .child(dither_backdrop(
+        .border_color(theme.border_subtle);
+    panel = if let Some((slot, dither_id)) = dither_slot {
+        panel.child(dither_slot_probe(slot, Some(dither_id)))
+    } else {
+        panel.bg(rgb(theme.bg_canvas)).child(dither_backdrop(
             DitherMode::SplitStrata,
             theme.mode(),
             dither_phase,
         ))
-        .child(example_card(theme, example))
+    };
+    panel.child(example_card(theme, example))
 }
 
 /// The whole consent screen: a 52/48 setup + example split at wide widths,
@@ -1187,6 +1195,7 @@ pub(crate) fn consent_screen<T: 'static>(
     lang: UiLang,
     width: f32,
     dither_phase: f32,
+    dither_slot: Option<(DitherSlotBounds, EntityId)>,
     home: Option<&str>,
     scroll: &ScrollHandle,
     window: &mut Window,
@@ -1195,7 +1204,11 @@ pub(crate) fn consent_screen<T: 'static>(
 ) -> (Stateful<Div>, ConsentNavigation) {
     let view = build_consent_view(model, lang, width, home);
     let mut nav = ConsentNavigation::default();
-    let mut root = consent_screen_shell(theme).child(editorial_panel(
+    let mut root = consent_screen_shell(theme);
+    if dither_slot.is_some() && view.preview.is_some() {
+        root.style().background = None;
+    }
+    root = root.child(editorial_panel(
         theme,
         &view.editorial,
         lang,
@@ -1207,7 +1220,7 @@ pub(crate) fn consent_screen<T: 'static>(
         on_action,
     ));
     if let Some(example) = &view.preview {
-        root = root.child(example_panel(theme, example, dither_phase));
+        root = root.child(example_panel(theme, example, dither_phase, dither_slot));
     }
     (root, nav)
 }

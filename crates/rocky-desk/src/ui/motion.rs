@@ -1,5 +1,6 @@
-//! Subtle GPUI enter, slide, stagger, and loading pulse motion helpers for card views.
+//! Measured GPUI micro-transitions and reduced-motion / window-visibility gates.
 
+use std::cell::Cell;
 use std::time::Duration;
 
 use gpui::{
@@ -8,21 +9,51 @@ use gpui::{
 };
 
 const MAX_STAGGER_INDEX: usize = 8;
-const ENTER_RUN_MS: u32 = 220;
-const ENTER_STEP_MS: u32 = 30;
+const TIMELINE_MAX_STAGGER: usize = 4;
+const ENTER_RUN_MS: u32 = 150;
+const ENTER_STEP_MS: u32 = 20;
 const ENTER_OFFSET_PX: f32 = 6.0;
-const SLIDE_RIGHT_RUN_MS: u64 = 200;
-const SLIDE_RIGHT_OFFSET_PX: f32 = 12.0;
-const TIMELINE_DELAY_MS: u32 = 200;
-const TIMELINE_RUN_MS: u32 = 180;
+const POPOVER_RUN_MS: u64 = 120;
+const POPOVER_OFFSET_PX: f32 = -4.0;
+const RAIL_INDICATOR_RUN_MS: u64 = 140;
+const MODAL_RUN_MS: u64 = 150;
+const EVIDENCE_FADE_RUN_MS: u64 = 120;
+const EVIDENCE_MIN_OPACITY: f32 = 0.6;
+const SLIDE_RIGHT_RUN_MS: u64 = 160;
+const SLIDE_RIGHT_OFFSET_PX: f32 = 10.0;
+const TIMELINE_DELAY_MS: u32 = 0;
+const TIMELINE_RUN_MS: u32 = 100;
+const TIMELINE_STEP_MS: u32 = 20;
 /// Reduced-motion animations finish at once. gpui divides elapsed time by the
 /// duration, so a zero duration gives 0/0 = NaN on the first frame and trips its
 /// delta assertion; one nanosecond gives a delta of 0 or a clamped 1 instead.
 const REDUCED_DURATION: Duration = Duration::from_nanos(1);
-const TIMELINE_STEP_MS: u32 = 40;
-const PULSE_MS: u64 = 1_200;
+const PULSE_MS: u64 = 1_800;
 const PULSE_MIN_OPACITY: f32 = 0.45;
 const PULSE_MAX_OPACITY: f32 = 1.0;
+
+thread_local! {
+    static WINDOW_ANIMATION_LIVE: Cell<bool> = const { Cell::new(true) };
+}
+
+pub(crate) struct MotionLiveGuard(bool);
+
+impl Drop for MotionLiveGuard {
+    fn drop(&mut self) {
+        WINDOW_ANIMATION_LIVE.with(|c| c.set(self.0));
+    }
+}
+
+/// Scopes whether repeating pulses may tick during this render pass (requires
+/// active, visible window and reduced motion off).
+pub(crate) fn enter_motion_live(live: bool) -> MotionLiveGuard {
+    let prev = WINDOW_ANIMATION_LIVE.with(|c| c.replace(live));
+    MotionLiveGuard(prev)
+}
+
+pub(crate) fn is_window_motion_live() -> bool {
+    WINDOW_ANIMATION_LIVE.with(Cell::get)
+}
 
 /// Checks the OS reduced-motion preference (`SPI_GETCLIENTAREAANIMATION` on Windows),
 /// falling back safely to `false` on other platforms or if the OS query fails.
@@ -58,6 +89,22 @@ fn enter_frame(delta: f32, reduced: bool) -> (f32, f32) {
     }
 }
 
+fn popover_frame(delta: f32, reduced: bool) -> (f32, f32) {
+    if reduced {
+        (1.0, 0.0)
+    } else {
+        (delta, POPOVER_OFFSET_PX * (1.0 - delta))
+    }
+}
+
+fn evidence_frame(delta: f32, reduced: bool) -> f32 {
+    if reduced {
+        1.0
+    } else {
+        EVIDENCE_MIN_OPACITY + (1.0 - EVIDENCE_MIN_OPACITY) * delta
+    }
+}
+
 fn slide_frame(delta: f32, reduced: bool) -> (f32, f32) {
     if reduced {
         (1.0, 0.0)
@@ -73,29 +120,43 @@ fn pulse_opacity(delta: f32, reduced: bool) -> f32 {
 /// Maps a staggered animation's progress (`0.0..=1.0`) to one item's progress (`0.0..=1.0`).
 ///
 /// The combined animation spans `run_ms + min(index, 8) * step_ms`.
+#[cfg(test)]
 pub(crate) fn stagger(delta: f32, index: usize, step_ms: u32, run_ms: u32) -> f32 {
+    stagger_capped(delta, index, MAX_STAGGER_INDEX, step_ms, run_ms)
+}
+
+fn stagger_capped(delta: f32, index: usize, cap: usize, step_ms: u32, run_ms: u32) -> f32 {
     if delta.is_nan() {
         return 0.0;
     }
     if run_ms == 0 {
         return if delta >= 1.0 { 1.0 } else { 0.0 };
     }
-    let delay_ms = (index.min(MAX_STAGGER_INDEX) as u32).saturating_mul(step_ms) as f32;
+    let delay_ms = (index.min(cap) as u32).saturating_mul(step_ms) as f32;
     let run = run_ms as f32;
     let total = run + delay_ms;
     ((delta * total - delay_ms) / run).clamp(0.0, 1.0)
 }
 
-/// Fades in from 0 to 1 and slides up from 6 px over 220 ms with a 30 ms per-item stagger.
+/// Fades in from 0 to 1 and slides up from 6 px over 150 ms.
+#[allow(dead_code)]
 pub(crate) fn enter<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
     index: usize,
 ) -> AnimationElement<E> {
-    enter_staggered(el, id, index, ENTER_STEP_MS, ENTER_RUN_MS, 0)
+    enter_staggered(
+        el,
+        id,
+        index,
+        MAX_STAGGER_INDEX,
+        ENTER_STEP_MS,
+        ENTER_RUN_MS,
+        0,
+    )
 }
 
-/// Fades in and slides up 6 px per timeline step (40 ms stagger, 180 ms run) after the 200 ms detail entrance.
+/// Fades in and slides up 6 px per timeline step (20 ms stagger, capped at 4 items -> max 180 ms).
 pub(crate) fn timeline_enter<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
@@ -105,9 +166,90 @@ pub(crate) fn timeline_enter<E: Styled + IntoElement + 'static>(
         el,
         id,
         index,
+        TIMELINE_MAX_STAGGER,
         TIMELINE_STEP_MS,
         TIMELINE_RUN_MS,
         TIMELINE_DELAY_MS,
+    )
+}
+
+/// Subtle 140 ms ease-out-quint entrance for the active rail bar on tab switch.
+pub(crate) fn rail_indicator<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, _| {
+            el.opacity(1.0)
+        });
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(RAIL_INDICATOR_RUN_MS)).with_easing(ease_out_quint()),
+        |el, delta| el.opacity(delta),
+    )
+}
+
+/// 120 ms ease-out-quint fade + slight vertical drop (`-4px -> 0`) for floating popovers.
+pub(crate) fn popover_enter<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, delta| {
+            let (opacity, offset) = popover_frame(delta, true);
+            el.opacity(opacity).mt(px(offset))
+        });
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(POPOVER_RUN_MS)).with_easing(ease_out_quint()),
+        |el, delta| {
+            let (opacity, offset) = popover_frame(delta, false);
+            el.opacity(opacity).mt(px(offset))
+        },
+    )
+}
+
+/// 150 ms ease-out-quint opacity entrance for modal backdrops.
+pub(crate) fn modal_scrim<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, _| {
+            el.opacity(1.0)
+        });
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(MODAL_RUN_MS)).with_easing(ease_out_quint()),
+        |el, delta| el.opacity(delta),
+    )
+}
+
+/// 150 ms ease-out-quint entrance for modal panels.
+pub(crate) fn modal_enter<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    enter_staggered(el, id, 0, 0, 0, MODAL_RUN_MS as u32, 0)
+}
+
+/// Gentle 120 ms opacity fade (`0.6 -> 1.0`) when switching Evidence Card content.
+pub(crate) fn evidence_fade<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, delta| {
+            el.opacity(evidence_frame(delta, true))
+        });
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(EVIDENCE_FADE_RUN_MS)).with_easing(ease_out_quint()),
+        |el, delta| el.opacity(evidence_frame(delta, false)),
     )
 }
 
@@ -115,6 +257,7 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
     index: usize,
+    cap: usize,
     step_ms: u32,
     run_ms: u32,
     delay_ms: u32,
@@ -126,8 +269,7 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
             el.opacity(opacity).relative().top(px(offset))
         });
     }
-    let active_ms =
-        run_ms.saturating_add((index.min(MAX_STAGGER_INDEX) as u32).saturating_mul(step_ms));
+    let active_ms = run_ms.saturating_add((index.min(cap) as u32).saturating_mul(step_ms));
     let total_ms = delay_ms.saturating_add(active_ms);
     let ease = ease_out_quint();
     el.with_animation(
@@ -139,7 +281,7 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
                 let delay_frac = delay_ms as f32 / total_ms as f32;
                 ((delta - delay_frac) / (1.0 - delay_frac)).clamp(0.0, 1.0)
             };
-            ease(stagger(shifted, index, step_ms, run_ms))
+            ease(stagger_capped(shifted, index, cap, step_ms, run_ms))
         }),
         |el, delta| {
             let (opacity, offset) = enter_frame(delta, false);
@@ -148,7 +290,7 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
     )
 }
 
-/// Fades in from 0 to 1 and slides in from 12 px on the right over 200 ms.
+/// Fades in from 0 to 1 and slides in from 10 px on the right over 160 ms.
 pub(crate) fn slide_from_right<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
@@ -169,12 +311,13 @@ pub(crate) fn slide_from_right<E: Styled + IntoElement + 'static>(
     )
 }
 
-/// Pulses element opacity between 0.45 and 1.0 on a repeating 1.2 s cycle.
+/// Pulses element opacity between 0.45 and 1.0 on a repeating 1.8 s sinusoidal cycle,
+/// gated on an active visible window and reduced motion off.
 pub(crate) fn pulse<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
 ) -> AnimationElement<E> {
-    if prefers_reduced_motion() {
+    if prefers_reduced_motion() || !is_window_motion_live() {
         return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, delta| {
             el.opacity(pulse_opacity(delta, true))
         });
@@ -190,18 +333,61 @@ pub(crate) fn pulse<E: Styled + IntoElement + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{enter_frame, pulse_opacity, slide_frame, stagger};
+    use super::*;
 
     #[test]
     fn reduced_motion_skips_offsets_fades_and_pulse() {
         for delta in [0.0, 0.25, 0.5, 1.0] {
             assert_eq!(enter_frame(delta, true), (1.0, 0.0));
+            assert_eq!(popover_frame(delta, true), (1.0, 0.0));
+            assert_eq!(evidence_frame(delta, true), 1.0);
             assert_eq!(slide_frame(delta, true), (1.0, 0.0));
             assert_eq!(pulse_opacity(delta, true), 1.0);
         }
-        assert_eq!(enter_frame(0.0, false), (0.0, 6.0));
-        assert_eq!(slide_frame(0.0, false), (0.0, 12.0));
+        assert_eq!(enter_frame(0.0, false), (0.0, ENTER_OFFSET_PX));
+        assert_eq!(popover_frame(0.0, false), (0.0, POPOVER_OFFSET_PX));
+        assert_eq!(evidence_frame(0.0, false), EVIDENCE_MIN_OPACITY);
+        assert_eq!(evidence_frame(1.0, false), 1.0);
+        assert_eq!(slide_frame(0.0, false), (0.0, SLIDE_RIGHT_OFFSET_PX));
         assert_eq!(pulse_opacity(0.45, false), 0.45);
+    }
+
+    #[test]
+    fn timeline_enter_duration_caps_at_180ms() {
+        let max_total_ms =
+            TIMELINE_DELAY_MS + TIMELINE_RUN_MS + (TIMELINE_MAX_STAGGER as u32) * TIMELINE_STEP_MS;
+        assert!(
+            max_total_ms <= 180,
+            "expected <= 180ms, got {max_total_ms}ms"
+        );
+        // Items past the 4-item cap share the exact same delay.
+        for delta in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let at_4 = stagger_capped(
+                delta,
+                TIMELINE_MAX_STAGGER,
+                TIMELINE_MAX_STAGGER,
+                TIMELINE_STEP_MS,
+                TIMELINE_RUN_MS,
+            );
+            let at_9 = stagger_capped(
+                delta,
+                9,
+                TIMELINE_MAX_STAGGER,
+                TIMELINE_STEP_MS,
+                TIMELINE_RUN_MS,
+            );
+            assert_eq!(at_4, at_9);
+        }
+    }
+
+    #[test]
+    fn motion_live_guard_scopes_and_restores_state() {
+        assert!(is_window_motion_live());
+        {
+            let _guard = enter_motion_live(false);
+            assert!(!is_window_motion_live());
+        }
+        assert!(is_window_motion_live());
     }
 
     #[test]
