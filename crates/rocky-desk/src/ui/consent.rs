@@ -848,7 +848,7 @@ fn editorial_panel<T: 'static>(
         );
     }
 
-    let mut scope = div().flex().flex_col().gap(px(8.0)).child(
+    let mut scope = div().flex().flex_col().flex_shrink_0().gap(px(8.0)).child(
         div()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
@@ -867,7 +867,7 @@ fn editorial_panel<T: 'static>(
     content = content.child(scope);
 
     if !view.setup_notes.is_empty() || !view.consent_notes.is_empty() {
-        let mut notes = div().flex().flex_col().gap(px(4.0));
+        let mut notes = div().flex().flex_col().flex_shrink_0().gap(px(4.0));
         for note in view.setup_notes.iter().chain(&view.consent_notes) {
             notes = notes.child(
                 div()
@@ -894,13 +894,21 @@ fn editorial_panel<T: 'static>(
             control.enabled,
             invoke_shared(&click),
         );
-        content = content.child(kit::group(
-            theme,
-            vec![track_control(control, true, row, click, nav, window, cx)],
-        ));
+        content = content.child(
+            kit::group(
+                theme,
+                vec![track_control(control, true, row, click, nav, window, cx)],
+            )
+            .flex_shrink_0(),
+        );
     }
 
-    let mut actions = div().flex().flex_wrap().items_center().gap(px(10.0));
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(10.0));
     for control in view
         .controls
         .iter()

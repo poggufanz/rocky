@@ -821,7 +821,8 @@ impl DeskView {
                 .as_deref()
                 .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
             let tabs = session_tabs(&project.sessions, active_session, now);
-            timeline_session_pill_text(lang, project, tabs.selected)
+            let resolved = super::atlas_wiring::resolve_timeline_session(&tabs).map(|(s, _)| s);
+            timeline_session_pill_text(lang, project, resolved)
         });
         let mut page = div().flex().flex_col().gap_3().w_full();
         if controls_in_feed {

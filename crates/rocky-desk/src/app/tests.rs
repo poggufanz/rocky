@@ -2964,3 +2964,51 @@ fn keyboard_nav_flag_enables_on_tab_and_clears_on_mouse_down() {
         });
     assert!(done.get(), "headless keyboard_nav test did not finish");
 }
+
+#[test]
+fn timeline_falls_back_to_latest_earlier_session_and_honors_active_sky_window() {
+    use crate::atlas_model::{ProjectId, SkyWindow};
+    use crate::flow_model::{SessionTab, session_tabs};
+
+    let now = 3_600_000_u64;
+    let sessions = vec![
+        SessionTab {
+            id: "s-older".into(),
+            title: "Older session".into(),
+            harness: Some("codex".into()),
+            status: Status::Done,
+            last_ms: now - 1_800_000, // 30m ago (outside 10m recent bucket, inside 2h)
+            last_step_ms: Some(now - 1_800_000),
+        },
+        SessionTab {
+            id: "s-oldest".into(),
+            title: "Oldest session".into(),
+            harness: Some("claude".into()),
+            status: Status::Done,
+            last_ms: now - 3_000_000,
+            last_step_ms: Some(now - 3_000_000),
+        },
+    ];
+    let tabs = session_tabs(&sessions, None, now);
+    assert!(tabs.selected.is_none());
+    let (resolved, earlier) = super::atlas_wiring::resolve_timeline_session(&tabs)
+        .expect("timeline must fall back to the newest Earlier session when recent is empty");
+    assert_eq!(resolved.id, "s-older");
+    assert!(earlier);
+
+    // Syncing timelines with the user's selected 2h window requests an idle session 30m old,
+    // whereas Min10 alone would skip it unless explicitly selected.
+    let (mut ctl, rx) = test_controller();
+    let project = ProjectId("/repos/rocky".into());
+    ctl.model.apply(working_snapshot(vec![test_agent(
+        "s-older",
+        Status::Idle,
+        now - 1_800_000,
+    )]));
+    ctl.sync_atlas_timelines(&project, Some(SkyWindow::Hours2), now, None);
+    let keys = drain_timelines(&rx);
+    assert!(
+        keys.iter().any(|key| key.session_id == "s-older"),
+        "expected 2h window sync to request 30m-old session timeline, got {keys:?}"
+    );
+}

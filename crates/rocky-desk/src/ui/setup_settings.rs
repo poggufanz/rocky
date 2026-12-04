@@ -488,14 +488,13 @@ pub fn removed_screen<T: 'static>(
                     .border_hairline()
                     .border_color(theme.border_subtle)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono_font())
-                            .text_sm()
-                            .text_color(rgb(theme.text_primary))
-                            .child(UNINSTALL_COMMAND),
+                        div().flex_1().min_w_0().child(kit::one_line(
+                            UNINSTALL_COMMAND,
+                            div()
+                                .font_family(mono_font())
+                                .text_sm()
+                                .text_color(rgb(theme.text_primary)),
+                        )),
                     )
                     .child(kit::button(
                         theme,

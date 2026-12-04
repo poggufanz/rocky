@@ -56,13 +56,14 @@ fn group_with_border(theme: &ThemePalette, rows: Vec<AnyElement>, border: gpui::
     let mut card = div()
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(theme.bg_surface))
         .border_hairline()
         .border_color(border);
     for (i, row) in rows.into_iter().enumerate() {
-        let mut cell = div();
+        let mut cell = div().flex_shrink_0();
         if i > 0 {
             cell = cell.border_t_hairline().border_color(theme.border_subtle);
         }
@@ -491,6 +492,13 @@ mod tests {
         assert_eq!(s.display, Some(Display::Flex));
         assert_eq!(s.size.width, Some(relative(1.0).into()));
         assert_eq!(s.min_size.width, Some(px(0.0).into()));
+    }
+
+    #[test]
+    fn group_card_refuses_to_shrink_in_constrained_flex_columns() {
+        let theme = crate::ui::theme::ThemeMode::Dark.palette();
+        let mut card = group(theme, vec![div().into_any_element()]);
+        assert_eq!(card.style().flex_shrink, Some(0.0));
     }
 
     #[cfg(target_os = "windows")]

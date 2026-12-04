@@ -80,8 +80,8 @@ fn atlas_copy_renders_en_and_id() {
     check(AtlasMsg::LegendRunning, "running now", "sedang berjalan");
     check(
         AtlasMsg::LegendLines,
-        "Lines join one turn's steps in order. Blue: the turn running now.",
-        "Garis menyambung langkah satu turn sesuai urutan. Biru: turn yang sedang berjalan.",
+        "Lines join one turn's steps in order. Amber: the turn running now.",
+        "Garis menyambung langkah satu turn sesuai urutan. Kuning keemasan: turn yang sedang berjalan.",
     );
     check(
         AtlasMsg::LegendGaps,

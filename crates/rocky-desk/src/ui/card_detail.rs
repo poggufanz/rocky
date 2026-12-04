@@ -546,13 +546,10 @@ pub(super) fn related_section(
                     .child(row.outcome.clone()),
             );
         if let Some(files) = &row.files {
-            line = line.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme.text_secondary))
-                    .child(files.clone()),
-            );
+            line = line.child(div().flex_1().min_w_0().child(one_line(
+                files.clone(),
+                div().text_color(rgb(theme.text_secondary)),
+            )));
         }
         section = section.child(motion::timeline_enter(
             line,
@@ -610,14 +607,13 @@ fn timeline_step_row(
         rail = rail.child(div().w(px(1.0)).flex_1().bg(rgb(theme.border_strong)));
     }
 
-    let title = div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_size(px(12.0))
-        .font_family(mono_font())
-        .text_color(rgb(theme.text_primary))
-        .child(step.title.clone());
+    let title = div().flex_1().min_w_0().child(one_line(
+        step.title.clone(),
+        div()
+            .text_size(px(12.0))
+            .font_family(mono_font())
+            .text_color(rgb(theme.text_primary)),
+    ));
 
     let mut content = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
     if has_line_below {
@@ -695,24 +691,27 @@ fn timeline_step_row(
                             .flex_shrink_0(),
                     )
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme.text_secondary))
-                            .child(sub_label.clone()),
+                        div().flex_1().min_w_0().child(one_line(
+                            sub_label.clone(),
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.text_secondary)),
+                        )),
                     ),
             );
         if !fact.is_empty() {
             sub = sub.child(
                 div()
+                    .flex_shrink_0()
+                    .max_w(px(160.0))
                     .min_w_0()
-                    .truncate()
-                    .text_right()
-                    .text_size(px(11.0))
-                    .font_family(mono_font())
-                    .text_color(rgb(theme.text_secondary))
-                    .child(fact.clone()),
+                    .child(one_line(
+                        fact.clone(),
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme.text_secondary)),
+                    )),
             );
         }
         content = content.child(sub);

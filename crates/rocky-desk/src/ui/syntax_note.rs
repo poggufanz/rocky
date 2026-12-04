@@ -417,26 +417,20 @@ pub(crate) fn live_syntax_note<T: 'static>(
                 )
                 .child(close_button(theme, lang, note_id.clone(), cx, on_action)),
         )
-        .child(
-            div().flex().w_full().min_w_0().child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono_font())
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme.text_primary))
-                    .child(format!("{}:{}", note.file_rel, note.line_no)),
-            ),
-        )
-        .child(
+        .child(kit::one_line(
+            format!("{}:{}", note.file_rel, note.line_no),
             div()
-                .min_w_0()
-                .truncate()
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_primary)),
+        ))
+        .child(kit::one_line(
+            note.line.clone(),
+            div()
                 .font_family(mono_font())
                 .text_size(px(12.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(note.line.clone()),
-        );
+                .text_color(rgb(theme.text_secondary)),
+        ));
     if let Some(concept) = recall {
         panel = panel.child(
             div()
@@ -592,18 +586,29 @@ fn show_answer_button<T: 'static>(
     let clicked_id = note_id.clone();
     div()
         .id(SharedString::from(format!("syntax-note-reveal:{note_id}")))
+        .tab_index(0)
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
+        .min_w(px(24.0))
+        .min_h(px(24.0))
         .px_2()
         .py_1()
         .rounded(px(6.0))
         .border_hairline()
-        .border_color(theme.border_subtle)
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        .hover(|style| {
+            style
+                .bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
+        })
+        .focus(|style| theme.focus_style(style))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
