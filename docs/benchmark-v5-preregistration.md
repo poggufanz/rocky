@@ -112,3 +112,12 @@ All five external proposals stay closed unless a completed, valid `v5-holdout` b
 3. **A3 (Product promotion gate):** Open only if a subsequent Organic 2-Episode Relay measures `organicHarmRate >= 15%` or `>= 1` false promotion on a labeled corpus (`0` false promotions on `>= 60` negatives and `>= 90%` recall required).
 4. **A4 (TypeScript stale quarantine — never `brake.rs`):** Open only if `staleHarmDrop >= 10 pp` (lower 95% CI `> 0`) OR stale cost ratio `> 1.10` (lower 90% CI). Passive session-start index remains closed unless `presenceTaxCost < 1.10` and funnel proves a pull bottleneck.
 5. **A5 (Split `crates/rockyd/src/main.rs`):** Decoupled from this benchmark; governed solely by `CONTRIBUTING.md` Rust code-health criteria.
+
+## Amendment 1 (2026-12-04): Model and Reasoning Effort After Failed Checkpoint B
+
+Written after the first `v5-dev` calibration and before any `v5-holdout` run.
+
+- **Observed:** `v5-dev` calibration on `gpt-6.2-sol` (`model_reasoning_effort=xhigh`, 32 valid runs, zero leaks) failed G0 Headroom: 1/8 uplift families qualified, and the `none` arm solved 7/8. I2 passed (oracle-hint cost reduction 25.0%, solved 0.0 pp). I3 passed (no-attempt 0/16 in both arms). That calibration is discarded and authorizes no claim.
+- **Change:** `CODEX_MODEL` becomes `gpt-6-luna` and `model_reasoning_effort` becomes `high`. Every other Codex flag, the task sets, arms, seed, gates, and decision rules in §1–§7 stay as frozen.
+- **Pricing table:** `codex-api-rates-v2` adds `gpt-6-luna` at input `$0.10` / 1M, cache read `$0.01` / 1M, cache write `$0.125` / 1M, output `$0.50` / 1M (standard short-context rates, `https://developers.openai.com/api/docs/models/gpt-6-luna`). The `gpt-6.2-sol` rates are kept to rescore earlier batches.
+- **Required before holdout:** Checkpoint B is rerun in full on `gpt-6-luna` / `high`. The §1 rows for model, flags, and pricing are superseded by this amendment; the arm `AGENTS.md` hashes and disposable environment digest are unchanged unless that rerun's `batch.json` records otherwise.

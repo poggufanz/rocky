@@ -2,13 +2,16 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-export const CODEX_MODEL = "gpt-6.2-sol";
+export const CODEX_MODEL = "gpt-6-luna";
+export const CODEX_REASONING_EFFORT = "high";
 
 // Standard short-context rates, with 30-minute cache writes.
-// https://developers.openai.com/api/docs/models/gpt-6.2-sol
-const PRICING_TABLE_VERSION = "codex-api-rates-v1";
+// https://developers.openai.com/api/docs/models/gpt-6-luna
+// https://developers.openai.com/api/docs/models/gpt-6.2-sol (kept to rescore earlier batches)
+const PRICING_TABLE_VERSION = "codex-api-rates-v2";
 export const CODEX_API_RATES_USD_PER_1M = Object.freeze({
-  [CODEX_MODEL]: Object.freeze({ input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 }),
+  "gpt-6-luna": Object.freeze({ input: 0.1, cacheRead: 0.01, cacheWrite: 0.125, output: 0.5 }),
+  "gpt-6.2-sol": Object.freeze({ input: 2, cacheRead: 0.1, cacheWrite: 2.5, output: 10 }),
 });
 
 function codexUsage(rawUsage, model) {
@@ -54,7 +57,7 @@ function codexFlags(taskDir, model, platform, rockyHome) {
     "-c",
     "features.skill_search=false",
     "-c",
-    "model_reasoning_effort=xhigh",
+    `model_reasoning_effort=${CODEX_REASONING_EFFORT}`,
   ];
   if (platform === "win32") {
     flags.push("-c", "windows.sandbox=unelevated");

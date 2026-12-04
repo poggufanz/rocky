@@ -23,7 +23,8 @@ test("Codex prices ordinary input, cache reads and writes, and output once", () 
     input_tokens: 12000, cached_input_tokens: 4000, cache_write_input_tokens: 7000,
     output_tokens: 1000, reasoning_output_tokens: 600,
   };
-  assert.equal(codexModule.estimateCodexCostUsd(usage), 0.0299);
+  assert.equal(codexModule.estimateCodexCostUsd(usage), 0.001515);
+  assert.equal(codexModule.estimateCodexCostUsd(usage, "gpt-6.2-sol"), 0.0299);
   assert.equal(codexModule.estimateCodexCostUsd(usage, "unknown-model"), null);
   assert.equal(codexModule.estimateCodexCostUsd(undefined), null);
 });
@@ -51,7 +52,7 @@ test("Codex indexes completed tools once and uses the final cumulative usage", (
   assert.deepEqual(reduced.toolCalls.map(({ toolIndex }) => toolIndex), [3, 4]);
   assert.deepEqual(reduced.usage, {
     inputTokens: 14500, cacheReadTokens: 65000, cacheWriteTokens: 500,
-    outputTokens: 1000, reasoningOutputTokens: 500, totalCostUsd: 0.04675, costSource: "estimated_api_rates",
+    outputTokens: 1000, reasoningOutputTokens: 500, totalCostUsd: 0.0026625, costSource: "estimated_api_rates",
   });
 });
 
@@ -532,7 +533,7 @@ test("offline Codex SMOKE runs through the runner and evaluator with isolated ow
     assert.equal(batch.provider, "codex");
     assert.deepEqual(batch.lanes, ["lane1", "mcp"]);
     assert.equal(batch.cliVersion, "codex-cli 0.171.0");
-    assert.equal(batch.model, "gpt-6.2-sol");
+    assert.equal(batch.model, "gpt-6-luna");
     assert.deepEqual(batch.flags, getEvalDriver("codex").defaultFlags);
     assert.match(batch.instructionsSha256.none, /^[a-f0-9]{64}$/);
     assert.equal(batch.ownerCheck.leak, false);
@@ -691,8 +692,8 @@ test("Codex builds the frozen exec command with Windows settings only on Windows
       "-c", "features.skip_host_skill_discovery=true",
       "-c", "skills.include_instructions=false",
       "-c", "features.skill_search=false",
-      "-c", "model_reasoning_effort=xhigh",
-      "-c", "windows.sandbox=unelevated", "-m", "gpt-6.2-sol", "--", prompt,
+      "-c", "model_reasoning_effort=high",
+      "-c", "windows.sandbox=unelevated", "-m", "gpt-6-luna", "--", prompt,
     ],
   });
   assert.deepEqual(codex.buildCommand(prompt, "override", { taskDir, platform: "linux" }), {
@@ -702,7 +703,7 @@ test("Codex builds the frozen exec command with Windows settings only on Windows
       "-c", "features.skip_host_skill_discovery=true",
       "-c", "skills.include_instructions=false",
       "-c", "features.skill_search=false",
-      "-c", "model_reasoning_effort=xhigh",
+      "-c", "model_reasoning_effort=high",
       "-c", "sandbox_workspace_write.network_access=true",
       "-m", "override", "--", prompt,
     ],
@@ -714,7 +715,7 @@ test("Codex builds the frozen exec command with Windows settings only on Windows
       "-c", "features.skip_host_skill_discovery=true",
       "-c", "skills.include_instructions=false",
       "-c", "features.skill_search=false",
-      "-c", "model_reasoning_effort=xhigh",
+      "-c", "model_reasoning_effort=high",
       "-c", "sandbox_workspace_write.network_access=true",
       "--add-dir", "/sbx/rocky-home",
       "-m", "override", "--", prompt,
