@@ -434,13 +434,18 @@ pub(crate) fn timeline_legend_control<T: 'static>(
             mouse_down(ev, window, cx);
         })
         .on_click(move |ev, window, cx| click(ev, window, cx));
-    let tip = live_tooltip(
-        SharedString::from("atlas-legend-toggle:tooltip"),
-        theme,
-        vec![TooltipLine::text(atlas_text(spec.lang, &AtlasMsg::Legend))],
-        btn,
-    );
     let anchor_bounds = Rc::clone(&spec.anchor_bounds);
+    let button_el: AnyElement = if spec.legend_open {
+        btn.into_any_element()
+    } else {
+        live_tooltip(
+            SharedString::from("atlas-legend-toggle:tooltip"),
+            theme,
+            vec![TooltipLine::text(atlas_text(spec.lang, &AtlasMsg::Legend))],
+            btn,
+        )
+        .into_any_element()
+    };
     let measured_button = div()
         .flex_none()
         .on_children_prepainted(move |children, window, _| {
@@ -453,7 +458,7 @@ pub(crate) fn timeline_legend_control<T: 'static>(
                 window.on_next_frame(|window, _| window.refresh());
             }
         })
-        .child(tip);
+        .child(button_el);
     let mut anchor = div()
         .id("timeline-legend-control")
         .relative()

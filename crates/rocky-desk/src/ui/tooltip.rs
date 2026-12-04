@@ -14,7 +14,7 @@ use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 pub(crate) fn mono_font() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "Consolas"
+        "Cascadia Mono"
     }
     #[cfg(target_os = "macos")]
     {
@@ -197,7 +197,7 @@ pub(crate) fn chip_badge(theme: &ThemePalette, text: String, high: bool) -> Div 
         .items_center()
         .gap(px(2.0))
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .py(px(2.0))
         .px(px(6.0))
         .rounded(px(4.0))

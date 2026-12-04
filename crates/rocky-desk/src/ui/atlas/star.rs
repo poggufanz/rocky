@@ -202,7 +202,7 @@ pub(crate) fn star_caption(text: String, color: u32) -> Div {
         .whitespace_nowrap()
         .font_family(crate::ui::tooltip::mono_font())
         .text_size(px(11.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(color))
         .child(text)
 }

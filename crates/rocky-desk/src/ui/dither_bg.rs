@@ -13,6 +13,20 @@ pub const STEP_MS: u64 = 140;
 pub const PHASE_STEP: f32 = TAU / 14.0;
 pub const STATIC_PHASE: f32 = 0.5;
 pub const REF_H: f32 = 820.0;
+/// Top fade region (px) keeping the workspace subbar clear of dither dots.
+pub const SUBBAR_FADE_START: f32 = 32.0;
+pub const SUBBAR_FADE_END: f32 = 88.0;
+
+fn workspace_top_fade(y: f32) -> f32 {
+    if y >= SUBBAR_FADE_END {
+        return 1.0;
+    }
+    if y <= SUBBAR_FADE_START {
+        return 0.0;
+    }
+    let t = (y - SUBBAR_FADE_START) / (SUBBAR_FADE_END - SUBBAR_FADE_START);
+    t * t * (3.0 - 2.0 * t)
+}
 
 pub const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
@@ -125,7 +139,7 @@ pub fn dither_quads(
             let (d, t) = match mode {
                 DitherMode::Workspace => {
                     let v = (ny + 0.045 * (TAU * nx * 1.4 + phase).sin()).max(0.0);
-                    let d = (1.0 - v * 1.48).max(0.0).powf(1.35);
+                    let d = (1.0 - v * 1.48).max(0.0).powf(1.35) * workspace_top_fade(y);
                     let t = (0.55 * nx + 0.45 * ny).clamp(0.0, 1.0);
                     (d, t)
                 }
@@ -218,10 +232,15 @@ mod tests {
     }
 
     #[test]
-    fn workspace_wave_is_densest_at_the_top() {
+    fn workspace_wave_is_densest_below_subbar_and_fades_at_top() {
         let quads = dither_quads(1120.0, 720.0, DitherMode::Workspace, ThemeMode::Light, 0.0);
         let band = |lo: f32, hi: f32| quads.iter().filter(|q| q.y >= lo && q.y < hi).count();
-        assert!(band(0.0, 50.0) > 2 * band(300.0, 350.0));
+        assert_eq!(
+            band(0.0, SUBBAR_FADE_START),
+            0,
+            "subbar title band must remain clear of dither dots"
+        );
+        assert!(band(SUBBAR_FADE_END, SUBBAR_FADE_END + 60.0) > 2 * band(340.0, 400.0));
     }
 
     #[test]

@@ -277,7 +277,7 @@ fn header_title(theme: &ThemePalette, lang: UiLang, view: &ConstellationView) ->
                 .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(15.0))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(atlas_text(lang, &AtlasMsg::Constellation)),
         )
@@ -322,7 +322,7 @@ fn header_meta<T: 'static>(
                 .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
@@ -621,7 +621,7 @@ impl LabelTarget {
         let mut target_style = window.text_style();
         target_style.font_family = mono_font().into();
         let mut number_style = target_style.clone();
-        number_style.font_weight = FontWeight::BOLD;
+        number_style.font_weight = FontWeight::MEDIUM;
         let number_width = label_width(window, &self.number, LABEL_NUMBER_SIZE, &number_style);
         fit_label_text(self.text, number_width, |text| {
             label_width(window, text, LABEL_TARGET_SIZE, &target_style)
@@ -658,7 +658,7 @@ fn star_label(theme: &ThemePalette, star: &CStar, (x, y): (f32, f32)) -> Div {
         .child(
             mono_text(LABEL_NUMBER_SIZE, number_color)
                 .flex_none()
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(number.clone()),
         )
         .child(LabelTarget {
@@ -970,7 +970,7 @@ mod tests {
                 let mut style = window.text_style();
                 style.font_family = crate::ui::tooltip::mono_font().into();
                 let mut number_style = style.clone();
-                number_style.font_weight = FontWeight::BOLD;
+                number_style.font_weight = FontWeight::MEDIUM;
                 let system = window.text_system();
                 let raw = label_text("東京駅新大阪名古屋札幌路線図");
                 let before = system.layout_line(&raw, px(10.5), &[style.to_run(raw.len())], None);

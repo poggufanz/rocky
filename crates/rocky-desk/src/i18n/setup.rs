@@ -782,31 +782,31 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::SettingsRecords => "Yang direkam Rocky".to_string(),
         SetupMsg::SettingsNotifications => "Notifikasi".to_string(),
         SetupMsg::SettingsLanguage => "Bahasa".to_string(),
-        SetupMsg::SettingsLanguageNote => "Auto mengikuti bahasa sistem.".to_string(),
+        SetupMsg::SettingsLanguageNote => "Otomatis mengikuti bahasa sistem.".to_string(),
         SetupMsg::SettingsSyntaxNotesInDiff => "Penjelasan sintaks pada diff".to_string(),
-        SetupMsg::SettingsSyntaxNotesLive => "Catatan syntax saat agent mengedit".to_string(),
+        SetupMsg::SettingsSyntaxNotesLive => "Catatan sintaks saat agen mengedit".to_string(),
         SetupMsg::SettingsSyntaxPacks => "Kamus sintaks".to_string(),
         SetupMsg::SettingsSyntaxPackNone => {
-            "Pasang kamus syntax: rocky pack add rust".to_string()
+            "Pasang kamus sintaks: rocky pack add rust".to_string()
         }
         SetupMsg::SettingsAutostartNote => "Mulai di tray, tanpa membuka jendela.".to_string(),
         SetupMsg::SettingsHistoryNote => {
-            "Event agent 24 jam terakhir disimpan di disk, jadi timeline tetap ada setelah restart."
+            "Event agen 24 jam terakhir disimpan di disk, jadi linimasa tetap ada setelah restart."
                 .to_string()
         }
         SetupMsg::SettingsToolTextNote => {
-            "Command dan path yang dijalankan agent, serta satu baris error dari command yang gagal, dengan rahasia disamarkan."
+            "Command dan path yang dijalankan agen, serta satu baris error dari command yang gagal, dengan rahasia disamarkan."
                 .to_string()
         }
         SetupMsg::SettingsCardsNote => {
-            "Satu kartu per turn agent berisi file yang diubahnya.".to_string()
+            "Satu kartu per turn agen berisi file yang diubahnya.".to_string()
         }
         SetupMsg::SettingsSubagentNote => {
-            "Subagent tampil di baris sendiri di bawah agent utama.".to_string()
+            "Subagen tampil di baris sendiri di bawah agen utama.".to_string()
         }
-        SetupMsg::SettingsNotifyNeedsYou => "Saat agent perlu Anda".to_string(),
-        SetupMsg::SettingsNotifyFailed => "Saat agent gagal".to_string(),
-        SetupMsg::SettingsNotifyDone => "Saat agent selesai".to_string(),
+        SetupMsg::SettingsNotifyNeedsYou => "Saat agen perlu Anda".to_string(),
+        SetupMsg::SettingsNotifyFailed => "Saat agen gagal".to_string(),
+        SetupMsg::SettingsNotifyDone => "Saat agen selesai".to_string(),
         SetupMsg::SettingsToolsNote => {
             "Rocky menambahkan hook dan server MCP-nya ke config tiap tool.".to_string()
         }
@@ -847,7 +847,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::RemovedUninstall => "Untuk menghapus command line, jalankan:".to_string(),
         SetupMsg::RemovedClose => "Tutup".to_string(),
         SetupMsg::TranslateQuotesToggle => {
-            "Terjemahkan kata agent ke bahasa tampilan".to_string()
+            "Terjemahkan kata agen ke bahasa tampilan".to_string()
         }
         SetupMsg::TranslateOff => "Mati".to_string(),
         SetupMsg::TranslateNeedsDownload => "Perlu unduhan (\u{2248}20 MB)".to_string(),

@@ -35,7 +35,7 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
     let mut content = div().flex().flex_col().gap_2().child(
         div()
             .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .child(workspace_text(
                 lang,
                 "Recorded timeline",
@@ -120,7 +120,13 @@ pub fn flow_section<T: 'static>(
     on_action: OnCardAction<T>,
     on_hover: OnFlowHover<T>,
 ) -> Div {
-    let mut section = div().flex().flex_col().gap(px(10.0)).pt(px(4.0));
+    let mut section = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .pt(px(4.0));
 
     if graph.lanes.is_empty() {
         let copy = if loading {
@@ -180,6 +186,8 @@ pub fn flow_section<T: 'static>(
 
 fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -188,7 +196,8 @@ fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
         .px(px(2.0))
         .child(
             div()
-                .min_w_0()
+                .flex_1()
+                .min_w(px(180.0))
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::FlowCaption { turns })),

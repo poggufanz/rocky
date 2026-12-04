@@ -176,7 +176,8 @@ fn rail_button<T: 'static>(
     let btn = live_tooltip(format!("tooltip:{id}"), theme, spec.tooltip, btn);
     let mut slot = div()
         .relative()
-        .size(px(ITEM_SIZE))
+        .w_full()
+        .h(px(ITEM_SIZE))
         .flex()
         .items_center()
         .justify_center()
@@ -189,7 +190,7 @@ fn rail_button<T: 'static>(
                 .top(px((ITEM_SIZE - ACTIVE_BAR_H) / 2.0))
                 .w(px(ACTIVE_BAR_W))
                 .h(px(ACTIVE_BAR_H))
-                .rounded(px(2.0))
+                .rounded_r(px(2.0))
                 .bg(rgb(theme.brand)),
         );
     }

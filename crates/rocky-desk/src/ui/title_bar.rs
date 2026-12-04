@@ -55,6 +55,7 @@ pub fn title_bar(
     theme: &ThemePalette,
     lang: UiLang,
     theme_mode: ThemeMode,
+    show_brand: bool,
     keyboard_nav: bool,
     window: &Window,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -66,11 +67,14 @@ pub fn title_bar(
         .items_center()
         .w_full()
         .h(px(TITLE_BAR_H))
-        .bg(rgb(theme.bg_shell))
-        .child(drag(
+        .bg(rgb(theme.bg_shell));
+    if show_brand {
+        bar = bar.child(drag(
             brand(theme).id("title-brand").h_full().pl(px(7.0)).pr_3(),
             caption,
-        ))
+        ));
+    }
+    bar = bar
         .child(drag(div().id("title-drag").flex_1().h_full(), caption))
         .child(theme_toggle(lang, theme_mode, keyboard_nav, on_toggle));
     if caption {

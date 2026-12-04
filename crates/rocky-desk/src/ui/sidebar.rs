@@ -384,18 +384,25 @@ pub(crate) fn sidebar<T: 'static>(
     } else {
         panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_hairline()
     };
-    let el = panel
-        .child(
-            div()
-                .id("workspace-sidebar-scroll")
-                .track_scroll(data.scroll)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(12.0))
-                .child(content),
-        )
-        .child(daemon_footer(theme, &data));
+    let scroll_el = div()
+        .id("workspace-sidebar-scroll")
+        .track_scroll(data.scroll)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(12.0))
+        .py(px(if data.compact && !data.show_projects {
+            4.0
+        } else if data.compact {
+            8.0
+        } else {
+            12.0
+        }))
+        .child(content);
+    let mut el = panel.child(scroll_el);
+    if !data.compact {
+        el = el.child(daemon_footer(theme, &data));
+    }
     (el, nav)
 }
 
@@ -444,7 +451,20 @@ fn activity_sections<T: 'static>(
             .on_click(cx.listener(move |this, _, window, cx| {
                 on(this, WorkspaceAction::ToggleProjects, window, cx);
             }));
-        repos = repos.child(nav.capture_row(index, toggle));
+        repos = repos.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(nav.capture_row(index, toggle)),
+                )
+                .child(daemon_indicator(theme, data)),
+        );
     } else {
         repos = repos.child(heading(theme, repos_label));
     }
@@ -529,7 +549,20 @@ fn timeline_sections<T: 'static>(
             .on_click(cx.listener(move |this, _, window, cx| {
                 on(this, WorkspaceAction::ToggleProjects, window, cx);
             }));
-        body = body.child(nav.capture_row(index, toggle));
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(nav.capture_row(index, toggle)),
+                )
+                .child(daemon_indicator(theme, data)),
+        );
         if !data.show_projects {
             return body;
         }
@@ -794,11 +827,12 @@ fn timeline_session_row<T: 'static>(
     nav.capture_row(index, live_tooltip(tooltip_key, theme, lines, row))
 }
 
-fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
+fn daemon_indicator(theme: &'static ThemePalette, data: &Sidebar<'_>) -> impl IntoElement {
     let summary = daemon_summary(&data.conn, data.active_agents, data.lang);
     let indicator = div()
         .id("sidebar-daemon-footer")
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(6.0))
         .min_h(px(24.0))
@@ -817,18 +851,22 @@ fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
                 .text_color(rgb(theme.text_secondary))
                 .child(summary.active.to_string()),
         );
+    live_tooltip(
+        "sidebar-daemon-footer:tooltip",
+        theme,
+        vec![TooltipLine::text(summary.tooltip)],
+        indicator,
+    )
+}
+
+fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
     div()
         .flex_none()
         .border_t_hairline()
         .border_color(theme.border_subtle)
         .px(px(12.0))
         .py(px(8.0))
-        .child(live_tooltip(
-            "sidebar-daemon-footer:tooltip",
-            theme,
-            vec![TooltipLine::text(summary.tooltip)],
-            indicator,
-        ))
+        .child(daemon_indicator(theme, data))
 }
 
 fn row_text_style(theme: &ThemePalette, selected: bool) -> Div {

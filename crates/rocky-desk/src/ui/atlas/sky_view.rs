@@ -193,7 +193,7 @@ fn tick_strip(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, d: f32) -> D
         .absolute()
         .top(px(3.0))
         .right_0()
-        .font_weight(FontWeight::BOLD);
+        .font_weight(FontWeight::MEDIUM);
     div().relative().h(px(TICK_STRIP_H)).child(
         drawable_layer()
             .children(ticks)
@@ -259,11 +259,11 @@ fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> D
         cell = cell.child(
             mono_text(10.5, theme.text_primary)
                 .absolute()
-                .top(px(30.0))
-                .left_0()
+                .top(px(8.0))
+                .left(px(BADGE_ICON + 4.0))
                 .max_w(px(BRANCH_MAX_W))
                 .truncate()
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(branch.clone()),
         );
     }

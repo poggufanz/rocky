@@ -90,7 +90,7 @@ pub fn card_modal<T: 'static>(
         .border_color(rgb(theme.border_strong))
         .rounded(px(10.0))
         // Elevation marks the one layer above the page; nothing else casts it.
-        .shadow_lg()
+        .shadow(vec![theme.float_shadow()])
         .overflow_hidden()
         .child(
             div()

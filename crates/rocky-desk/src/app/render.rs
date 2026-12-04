@@ -460,6 +460,7 @@ impl Render for DeskView {
                 theme,
                 lang,
                 self.theme_mode,
+                view != View::Consent,
                 self.keyboard_nav,
                 window,
                 cx.listener(|this, _, window, cx| {
@@ -989,6 +990,7 @@ impl DeskView {
                 title,
                 sidebar_toggle,
                 inspector_toggle,
+                settings.then_some(880.0),
                 controls,
                 cx,
                 Self::on_workspace_action,
@@ -1353,7 +1355,7 @@ impl DeskView {
                 .child(
                     div()
                         .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .child(live.summary.title.clone()),
                 )
                 .child(live_body(theme, lang, &live))

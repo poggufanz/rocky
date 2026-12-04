@@ -699,7 +699,7 @@ fn editorial_panel_shell(
         .overflow_y_scroll()
         .bg(rgb(theme.bg_canvas))
         .px(px(if split { 32.0 } else { 20.0 }))
-        .py(px(if split { 28.0 } else { 20.0 }))
+        .py(px(if split { 28.0 } else { 14.0 }))
         .child(content);
     if let Some(scroll) = scroll {
         panel = panel.track_scroll(scroll);

@@ -214,7 +214,7 @@ fn page_arrow<T: 'static>(
         .border_hairline()
         .border_color(gpui::transparent_black())
         .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(if enabled {
             theme.accent
         } else {
@@ -273,6 +273,9 @@ fn syntax_note_row<T: 'static>(
             div()
                 .id(SharedString::from(format!("syntax-note:{row}:{index}")))
                 .tab_index(0)
+                .flex()
+                .items_center()
+                .min_h(px(24.0))
                 .px_2()
                 .rounded_full()
                 .border_hairline()
@@ -309,7 +312,7 @@ fn syntax_note_row<T: 'static>(
                     .text_color(rgb(theme.text_primary))
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme.text_secondary))
                             .child(card_text(
                                 lang,

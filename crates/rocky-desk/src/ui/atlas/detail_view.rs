@@ -38,7 +38,7 @@ fn chip(text: String, bg: u32, fg: u32) -> Div {
         .px(px(8.0))
         .rounded(px(99.0))
         .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .bg(rgb(bg))
         .text_color(rgb(fg))
         .child(text)
@@ -85,7 +85,7 @@ fn outcome_chip(theme: &ThemePalette, lang: UiLang, outcome: &StepOutcome, now_m
 fn field_label(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme.text_secondary))
         .child(text)
 }
@@ -214,7 +214,7 @@ fn step_column<T: 'static>(
             div()
                 .font_family(mono_font())
                 .text_size(px(13.0))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary)),
         ))
         .child(
@@ -243,20 +243,20 @@ fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
         .child(harness_icon_with_theme(theme, &kind, px(HARNESS_ICON)))
         .child(
             div()
-                .min_w_0()
-                .truncate()
+                .flex_none()
+                .whitespace_nowrap()
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
         .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(mono_font())
-                .text_size(px(11.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(tail),
+            div().flex_1().min_w_0().child(one_line(
+                tail,
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_secondary)),
+            )),
         )
 }
 

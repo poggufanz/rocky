@@ -517,7 +517,7 @@ fn concept_row<T: 'static>(
         .child(
             div()
                 .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(title.to_string()),
         )
@@ -543,6 +543,8 @@ fn concept_row<T: 'static>(
         .tab_index(0)
         .flex()
         .flex_col()
+        .justify_center()
+        .min_h(px(24.0))
         .px_1()
         .py_1()
         .rounded(px(6.0))

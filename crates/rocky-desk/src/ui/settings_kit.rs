@@ -27,7 +27,7 @@ pub fn section(theme: &ThemePalette, title: String, note: Option<String>) -> Div
         .child(
             div()
                 .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(title),
         );
@@ -377,7 +377,11 @@ pub fn button(
     };
     let mut b = div()
         .id(id)
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
+        .min_h(px(24.0))
         .px(px(10.0))
         .py(px(3.0))
         .rounded(px(6.0))
@@ -421,6 +425,11 @@ pub fn segment(
 ) -> Stateful<Div> {
     let mut s = div()
         .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(24.0))
+        .min_h(px(24.0))
         .px(px(10.0))
         .py(px(2.0))
         .rounded(px(5.0))

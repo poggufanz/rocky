@@ -149,6 +149,7 @@ pub fn subbar<T: 'static>(
     title: String,
     sidebar: Option<bool>,
     inspector: Option<bool>,
+    align_max_w: Option<f32>,
     controls: AnyElement,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
@@ -175,10 +176,18 @@ pub fn subbar<T: 'static>(
             .child(kit::one_line(title, title_style(theme))),
     );
 
-    let mut bar = subbar_shell().child(left).child(controls);
+    let mut row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w_full()
+        .min_w_0()
+        .child(left)
+        .child(controls);
 
     if let Some(open) = inspector {
-        bar = bar.child(subbar_icon_button(
+        row = row.child(subbar_icon_button(
             theme,
             ToggleSpec {
                 id: "subbar-inspector-toggle",
@@ -191,7 +200,11 @@ pub fn subbar<T: 'static>(
             on,
         ));
     }
-    bar
+    if let Some(max_w) = align_max_w {
+        subbar_shell().justify_center().child(row.max_w(px(max_w)))
+    } else {
+        subbar_shell().child(row)
+    }
 }
 
 fn build_activity_controls_row<C: ParentElement + Styled>(

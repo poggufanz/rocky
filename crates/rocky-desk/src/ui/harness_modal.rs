@@ -171,12 +171,7 @@ fn harness_header(theme: &ThemePalette, lang: UiLang, row: &HarnessRow) -> Div {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
-                )
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
                 .child(kit::note_line(theme, summary)),
         )
         .child(kit::chip(theme, copy.into(), tone))

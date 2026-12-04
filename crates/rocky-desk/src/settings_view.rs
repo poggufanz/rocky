@@ -333,7 +333,7 @@ fn live_syntax_notes_setting_uses_persisted_key_and_both_labels() {
     );
     assert_eq!(
         tr(UiLang::Id, &setting.label()),
-        "Catatan syntax saat agent mengedit"
+        "Catatan sintaks saat agen mengedit"
     );
     assert_eq!(
         set_bool(2, setting, false),
@@ -382,7 +382,7 @@ fn syntax_packs_note_shows_versions_or_the_install_hint() {
     );
     assert_eq!(
         syntax_packs_note(&model, UiLang::Id),
-        "Pasang kamus syntax: rocky pack add rust"
+        "Pasang kamus sintaks: rocky pack add rust"
     );
 
     model.replace(SyntaxGlossary {

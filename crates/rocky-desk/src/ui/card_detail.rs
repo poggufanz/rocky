@@ -78,7 +78,7 @@ fn ready_card<T: 'static>(
             .text_color(rgb(theme.text_secondary))
     } else {
         prompt_line
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_primary))
     }
     .child(view.prompt.clone());
@@ -159,7 +159,7 @@ fn ready_card<T: 'static>(
 fn small_label(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme.text_secondary))
         .child(text.to_uppercase())
 }
@@ -253,6 +253,9 @@ pub(super) fn quote_label_row<T: 'static>(
                 div()
                     .id(SharedString::from(format!("quote-toggle:{idx}")))
                     .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .min_h(px(24.0))
                     .px_1()
                     .rounded(px(4.0))
                     .border_hairline()
@@ -344,12 +347,15 @@ fn block_view<T: 'static>(
                 div()
                     .id(SharedString::from(format!("diff-link:{seq}")))
                     .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .min_h(px(24.0))
                     .px_1()
                     .rounded(px(4.0))
                     .border_hairline()
                     .border_color(gpui::transparent_black())
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme.accent))
                     .underline()
                     .cursor_pointer()
@@ -428,7 +434,7 @@ pub(super) fn timeline_section(
         div()
             .mb(px(6.0))
             .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_secondary))
             .child(workspace_text(lang, "Timeline", "Linimasa")),
     );
@@ -522,7 +528,7 @@ pub(super) fn related_section(
             div()
                 .mb(px(4.0))
                 .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::RelatedHeading)),
         );
@@ -592,7 +598,7 @@ fn timeline_step_row(
         .bg(rgb(colors.bg))
         .text_size(px(9.0))
         .line_height(relative(1.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(colors.fg))
         .child(mark);
 

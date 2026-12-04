@@ -109,7 +109,7 @@ pub fn harness_icon_with_theme(
             .border_color(rgb(theme.border_strong))
             .text_color(rgb(theme.text_secondary))
             .text_size(size * 0.55)
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .child(letter)
             .into_any_element();
     };
