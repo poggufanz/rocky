@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { run } from "../commands/run.js";
+import { why } from "../commands/dictionary.js";
 import {
   defaultRunShell,
   failureDiagnosticText,
@@ -13,6 +14,7 @@ import {
   runProcess,
   type ExecResult,
 } from "../core/exec.js";
+import { fingerprint, firstSignalLine, signatureLines } from "../core/fingerprint.js";
 import { recordFailure, resolveFixOnSuccess } from "../core/memory.js";
 import type { MemoryRecord } from "../core/memory-read.js";
 import { quoteShellPath } from "../core/shell-quote.js";
@@ -221,4 +223,58 @@ test("defaultRunShell preserves win32 cmd.exe and enables bash brace expansion o
     assert.equal(result.code, 0);
     assert.equal(result.stdout, "a,b,");
   }
+});
+
+test("signatureLines and firstSignalLine skip passing test lines so real failures win", () => {
+  const passingPrefix = [
+    "✔ CLI runner reports parse, render, filesystem and argument errors to stderr (147.7ms)",
+    "✔ strict lookup identifies missing keys and lookup errors (1.2ms)",
+    "✔ malformed filters still fail at parse time (0.8ms)",
+    "✓ handles invalid config error cleanly (2ms)",
+    "PASS src/error-handler.test.ts",
+    "ok 1 - reports error codes",
+    "--- PASS: TestInvalidInputError (0.00s)",
+    "test parser::invalid_error ... ok",
+  ].join("\n");
+
+  const runA = `${passingPrefix}\n✖ endraw whitespace control (1.5ms)\nAssertionError [ERR_ASSERTION]: ' xy' !== ' x y'\nℹ fail 1\n`;
+  const runB = `${passingPrefix}\n✖ cycle counter reset (2.1ms)\nAssertionError [ERR_ASSERTION]: '1234' !== '1234a'\nℹ fail 1\n`;
+
+  assert.equal(firstSignalLine(runA), "AssertionError [ERR_ASSERTION]: ' xy' !== ' x y'");
+  assert.equal(firstSignalLine(runB), "AssertionError [ERR_ASSERTION]: '1234' !== '1234a'");
+  assert.ok(signatureLines(runA).every((line) => !line.startsWith("✔") && !line.startsWith("✓") && !line.startsWith("pass ")));
+  assert.notEqual(
+    fingerprint(runA, "npm test", 1),
+    fingerprint(runB, "npm test", 1),
+    "distinct failing tests after identical passing test prefixes must not collide",
+  );
+});
+
+test("why <file> preserves a multi-clause stated rationale past 128 bytes without mid-word truncation", () => {
+  const now = Date.now();
+  const longReason = "Raw blocks preserve their inner raw body text verbatim; whitespace trim markers on endraw only affect surrounding text outside the raw block, never trimming characters inside the raw body.";
+  assert.ok(Buffer.byteLength(longReason, "utf8") > 128 && Buffer.byteLength(longReason, "utf8") < 400);
+  const said: string[] = [];
+  const code = why(["src/tokens/tokenize.ts"], {
+    load: () => [{
+      kind: "rationale",
+      id: "r-long",
+      ts: now - 1_000,
+      v: 1,
+      cwd: process.cwd(),
+      agent: "human",
+      rationale_fidelity: "summary",
+      source: "human",
+      excerpt: longReason,
+      files: ["src/tokens/tokenize.ts"],
+    }],
+    now,
+    say: (line) => said.push(line),
+    out: () => undefined,
+    cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+  });
+  assert.equal(code, 0);
+  assert.equal(said.length, 1);
+  assert.equal(said[0], `You said: ${longReason}`);
+  assert.ok(Buffer.byteLength(said[0]!, "utf8") <= 512);
 });

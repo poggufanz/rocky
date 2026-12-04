@@ -23,6 +23,7 @@ const MAX_SUBJECT_DISPLAY_BYTES = 120;
 const MAX_PATH_DISPLAY_BYTES = 180;
 const MAX_PROVENANCE_PATH_BYTES = 96;
 const MAX_INTENT_DISPLAY_BYTES = 128;
+const MAX_RATIONALE_DISPLAY_BYTES = 440;
 const MAX_OUTPUT_LINE_BYTES = 512;
 const MAX_FILE_RATIONALES = 5;
 const MAX_CHANGE_CARDS = 5;
@@ -622,7 +623,7 @@ function sayRationale(
   record: RationaleRecord,
   evidence: string,
 ): void {
-  const excerpt = terminalSafe(record.excerpt, MAX_INTENT_DISPLAY_BYTES).trim();
+  const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
   speak(terminalSafe(`${capitalizeFirst(rationaleSourceLabel(record.source))}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
   support(terminalSafe(evidence, MAX_OUTPUT_LINE_BYTES));
 }
