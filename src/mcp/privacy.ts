@@ -193,6 +193,8 @@ export interface ProjectedKnowledgeHit {
   anchorStatus?: AnchorStatus;
   exclusiveWarning?: true;
   attribution?: RationaleAttribution;
+  /** Repo-invariant hits only: the invariant's declared `Id:`. */
+  invariantId?: string;
   truncatedFields: readonly string[];
 }
 
@@ -591,6 +593,7 @@ export function projectWhyPossible(
 }
 
 export type RationaleAttribution =
+  | "Repo invariant (.rocky/invariants.md)"
   | "Recorded by a person"
   | "Agent proposed (quoted in test file)"
   | "Agent proposed, not reviewed";
@@ -602,13 +605,14 @@ export type RationaleAttribution =
  */
 function rationaleAttribution(tier: RationaleTier): RationaleAttribution {
   switch (tier) {
+    case "repo-invariant": return "Repo invariant (.rocky/invariants.md)";
     case "human": return "Recorded by a person";
     case "test-anchored": return "Agent proposed (quoted in test file)";
     case "candidate": return "Agent proposed, not reviewed";
   }
 }
 
-const RATIONALE_TIERS: ReadonlySet<unknown> = new Set<RationaleTier>(["human", "test-anchored", "candidate"]);
+const RATIONALE_TIERS: ReadonlySet<unknown> = new Set<RationaleTier>(["repo-invariant", "human", "test-anchored", "candidate"]);
 const ANCHOR_STATUSES: ReadonlySet<unknown> = new Set<AnchorStatus>(["fresh", "drifted", "stale", "unanchored"]);
 
 export interface ProjectedWhyRationale {
@@ -621,6 +625,8 @@ export interface ProjectedWhyRationale {
   tier: RationaleTier;
   anchorStatus: AnchorStatus;
   exclusiveWarning?: true;
+  /** Repo-invariant tier only: the invariant's declared `Id:`. */
+  invariantId?: string;
 }
 
 /**
@@ -669,6 +675,7 @@ export function projectWhyRationales(
       tier: standing.tier,
       anchorStatus: standing.status,
       ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
+      ...(standing.invariantId === undefined ? {} : { invariantId: projectText(standing.invariantId, exposure, `${at}.invariantId`, truncation) }),
     });
   }
   return { rationales, truncated: truncation.fields.length > 0 };
@@ -1332,6 +1339,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const tier = RATIONALE_TIERS.has(rawTier) ? rawTier as RationaleTier : undefined;
     const anchorStatus = ANCHOR_STATUSES.has(rawAnchorStatus) ? rawAnchorStatus as AnchorStatus : undefined;
     const exclusiveWarning = kind === "rationale" && raw.exclusiveWarning === true;
+    const invariantId = tier === "repo-invariant" && typeof raw.invariantId === "string" ? raw.invariantId : undefined;
     return {
       id,
       ts,
@@ -1343,6 +1351,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
       ...(tier === undefined ? {} : { tier }),
       ...(anchorStatus === undefined ? {} : { anchorStatus }),
       ...(exclusiveWarning ? { exclusiveWarning } : {}),
+      ...(invariantId === undefined ? {} : { invariantId }),
       ...(filesCovered === undefined ? {} : { filesCovered }),
       ...(rawTruncatedFiles === undefined && filesCoveredOmitted === 0 || !truncatedValid ? {} : { truncatedFiles: reportedTruncatedFiles }),
       ...(normalizedComplete === undefined ? {} : { complete: normalizedComplete }),
@@ -1435,6 +1444,7 @@ export function projectKnowledgeHits(
       ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier) }),
       ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
       ...(hit.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
+      ...(hit.invariantId === undefined ? {} : { invariantId: projectText(hit.invariantId, exposure, "invariantId", truncation) }),
       truncatedFields: truncation.fields,
     };
     return projected;

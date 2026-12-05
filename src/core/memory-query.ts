@@ -20,6 +20,7 @@ import {
   type CachedFileRead,
   type RationaleTier,
 } from "./anchor-status.js";
+import { invariantRationale, loadRepoInvariants, promotedInvariantIds, type InvariantNote } from "./invariants.js";
 import {
   boundTripleRecord,
   canonicalPath,
@@ -102,6 +103,8 @@ export interface KnowledgeSearchHit {
   witnessTotal?: number;
   /** File the drift note names: first anchor, citation, or named file. */
   standingPath?: string;
+  /** Repo-invariant hits only: the `Id:` the invariant declares. */
+  invariantId?: string;
 }
 
 // A caller can copy fields from a canonical hit, but cannot manufacture this
@@ -847,9 +850,12 @@ function standingDriftRank(status: AnchorStatus | undefined): number {
 /**
  * `searchKnowledge` plus derived rationale standing: hidden rationales (stale,
  * retired, promoted) are dropped unless `includeAll`, `hiddenStale` counts the
- * stale ones, and hits sort lexicographically by hidden, tier bucket (agent
- * candidates last), anchor drift, then raw score and recency. A keyword score
- * never lifts a candidate above a human or test-anchored reason.
+ * stale ones, and hits sort lexicographically by hidden, tier bucket (repo
+ * invariants first, agent candidates last), anchor drift, then raw score and
+ * recency. A keyword score never lifts a candidate above a human or
+ * test-anchored reason. Repo invariants come live from `.rocky/invariants.md`
+ * (rationale or unfiltered queries only); a local reason a note was promoted
+ * from is hidden so it is not shown twice.
  */
 export function searchKnowledgeWithStanding(
   records: readonly MemoryRecord[],
@@ -860,6 +866,13 @@ export function searchKnowledgeWithStanding(
   const fileCache = new Map<string, CachedFileRead>();
   let hiddenStale = 0;
   const scored: Array<{ hit: KnowledgeSearchHit; hidden: boolean }> = [];
+  const repo = input.kind === undefined || input.kind === "rationale"
+    ? loadRepoInvariants(input.cwd || process.cwd())
+    : undefined;
+  const invariantHits = repo === undefined ? [] : repoInvariantHits(repo, input.query, fileCache);
+  for (const hit of invariantHits) scored.push({ hit, hidden: false });
+  // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
+  const promotedIds = promotedInvariantIds(repo?.notes);
   for (const hit of ranked.hits.slice(0, Math.max(ranked.limit * 3, STANDING_WINDOW_MIN))) {
     const record = hit.kind === "rationale" ? ranked.rationales.get(hit.id) : undefined;
     if (record === undefined) {
@@ -867,8 +880,10 @@ export function searchKnowledgeWithStanding(
       continue;
     }
     const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
-    if (standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
-    if (standing.hidden && input.includeAll !== true) continue;
+    const promotedToRepo = promotedIds.has(record.id);
+    if (!promotedToRepo && standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
+    const hidden = standing.hidden || promotedToRepo;
+    if (hidden && input.includeAll !== true) continue;
     const standingPath = rationaleStandingPath(record);
     scored.push({
       hit: {
@@ -880,18 +895,57 @@ export function searchKnowledgeWithStanding(
         witnessMatched: standing.witnessMatched,
         witnessTotal: standing.witnessTotal,
       },
-      hidden: standing.hidden,
+      hidden,
     });
   }
+  // rankKnowledge clamps its limit to the memory size; live invariants are not in memory.
+  const limit = Math.min(Math.max(input.limit ?? 10, 1), ranked.limit + invariantHits.length);
   const hits = scored
     .sort((a, b) => Number(a.hidden) - Number(b.hidden)
+      || Number(a.hit.tier !== "repo-invariant") - Number(b.hit.tier !== "repo-invariant")
       || Number(a.hit.tier === "candidate") - Number(b.hit.tier === "candidate")
       || standingDriftRank(a.hit.anchorStatus) - standingDriftRank(b.hit.anchorStatus)
       || b.hit.score - a.hit.score
       || b.hit.ts - a.hit.ts)
-    .slice(0, ranked.limit)
+    .slice(0, limit)
     .map(({ hit }) => hit);
   return { hits, hiddenStale };
+}
+
+/**
+ * Tier 0 search hits: `.rocky/invariants.md` notes whose text shares a token
+ * with the query. Witness drift is checked against the first literal (glob-free)
+ * guard; a note guarded only by globs names no single file, so it reads unanchored.
+ */
+function repoInvariantHits(
+  repo: { root: string; notes: readonly InvariantNote[] },
+  query: string,
+  fileCache: Map<string, CachedFileRead>,
+): KnowledgeSearchHit[] {
+  const wanted = queryTokens(query);
+  const hits: KnowledgeSearchHit[] = [];
+  for (const note of repo.notes) {
+    const score = similarity(wanted, queryTokens(`${note.invariant} ${note.why ?? ""} ${note.guardedBy.join(" ")}`));
+    if (score <= 0) continue;
+    const literal = note.guardedBy.find((pattern) => !/[*?]/u.test(pattern));
+    const { record, standing } = invariantRationale(note, repo.root, literal, fileCache);
+    hits.push({
+      id: record.id,
+      ts: record.ts,
+      kind: "rationale",
+      snippet: extractRelevantSnippet(record.excerpt, wanted, 500),
+      score,
+      source: record.source,
+      ...(literal === undefined ? {} : { standingPath: literal }),
+      tier: standing.tier,
+      anchorStatus: standing.status,
+      exclusiveWarning: false,
+      witnessMatched: standing.witnessMatched,
+      witnessTotal: standing.witnessTotal,
+      ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+    });
+  }
+  return hits;
 }
 
 function rankKnowledge(

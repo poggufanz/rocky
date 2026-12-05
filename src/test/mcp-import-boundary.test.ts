@@ -177,6 +177,10 @@ test("MCP source graph reaches only explicitly allowlisted read-only modules; wr
     // mutation APIs through this module.
     "core/fs-safety.ts",
     "core/git-diff.ts",
+    // Audited read-only repo-invariant overlay: in-process `.git` walk (statSync)
+    // and a bounded no-follow read through core/anchor-status.ts; no `git`
+    // subprocess, no writes. Reached through core/dictionary.ts and core/memory-query.ts.
+    "core/invariants.ts",
     // Read-only write toggle and shared identifier validation.
     "core/mcp-write-input.ts",
     "core/memory-query.ts",

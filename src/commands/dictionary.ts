@@ -649,9 +649,14 @@ function linkedReasonEvidence(record: RationaleRecord): string {
   return `  (rationale id=${record.id}, ${ago(record.ts)}, agent=${record.agent}, fidelity=${record.rationale_fidelity})`;
 }
 
+export const REPO_INVARIANT_LABEL = "Repo invariant (.rocky/invariants.md)";
+/** Evidence line under a repo invariant: it comes from the repository file, not from memory. */
+export const REPO_INVARIANT_EVIDENCE = "  (.rocky/invariants.md)";
+
 /** Who stands behind a file-scoped reason, derived from its standing, never from a stored field. */
 export function rationaleTierLabel(tier: RationaleTier): string {
   switch (tier) {
+    case "repo-invariant": return REPO_INVARIANT_LABEL;
     case "human": return "You said";
     case "test-anchored": return "Agent proposed (quoted in test file)";
     case "candidate": return "Agent proposed, not reviewed";
@@ -690,7 +695,9 @@ function sayFileRationales(
   for (const { record, standing } of entries) {
     const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
     speak(terminalSafe(`${rationaleTierLabel(standing.tier)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
-    support(terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
+    support(standing.tier === "repo-invariant"
+      ? REPO_INVARIANT_EVIDENCE
+      : terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
     rationaleStandingNotes(support, standing, rationaleStandingPath(record));
   }
 }

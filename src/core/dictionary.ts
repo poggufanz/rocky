@@ -11,6 +11,7 @@ import {
   type CachedFileRead,
   type RationaleStanding,
 } from "./anchor-status.js";
+import { invariantRationale, loadRepoInvariants, matchesGlob, promotedInvariantIds, repoRelativePath } from "./invariants.js";
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const QUIZ_MIN_AGE_MS = 24 * 60 * 60 * 1000;
@@ -79,8 +80,14 @@ export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenSta
 /**
  * Stated reasons (the human's `why --add --files`, the notify lane's `--files`,
  * and agent proposals) whose file list names `path`, ranked by derived standing:
- * tier first (human, test-anchored, candidate), then anchor drift, then newest.
- * Agent-log reasons are excluded: only a speaker who named files scopes a reason to them.
+ * tier first (repo invariant, human, test-anchored, candidate), then anchor
+ * drift, then newest. Agent-log reasons are excluded: only a speaker who named
+ * files scopes a reason to them.
+ *
+ * Tier 0 comes live from the repository's `.rocky/invariants.md` (found from
+ * `cwd`): every note whose `Guarded by` glob covers the queried path, as a
+ * virtual reason that drift can mark but never hide. A local reason named by a
+ * note's `Promoted-from` is hidden, so it is not shown twice.
  *
  * Identity is exact: both spellings resolve through `canonicalPath` against
  * their own cwd (the record's for a stored file, `cwd` for the queried path),
@@ -105,12 +112,28 @@ export function rationalesForFileWithStanding(
   const fileCache = new Map<string, CachedFileRead>();
   let hiddenStale = 0;
   const entries: FileRationaleEntry[] = [];
+  // Tier 0: the repository's own `.rocky/invariants.md`, read live, never stored.
+  const repo = loadRepoInvariants(cwd);
+  const repoRel = repo === undefined ? undefined : repoRelativePath(repo.root, cwd, path);
+  if (repo !== undefined && repoRel !== undefined) {
+    for (const note of repo.notes) {
+      if (note.guardedBy.some((pattern) => matchesGlob(pattern, repoRel))) {
+        entries.push(invariantRationale(note, repo.root, repoRel, fileCache));
+      }
+    }
+  }
+  // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
+  const promotedIds = promotedInvariantIds(repo?.notes);
   for (const record of records) {
     if (record.kind !== "rationale") continue;
     if (record.source !== "human" && record.source !== "notify" && record.source !== "propose") continue;
     if (!Array.isArray(record.files) || !isOperationalMemoryRecord(record, now)) continue;
     if (!record.files.some((file) => canonicalPath(file, { cwd: record.cwd }) === target)) continue;
     const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+    if (promotedIds.has(record.id)) {
+      if (options?.includeAll === true) entries.push({ record, standing: { ...standing, hidden: true } });
+      continue;
+    }
     if (standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
     if (standing.hidden && options?.includeAll !== true) continue;
     entries.push({ record, standing });

@@ -427,7 +427,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     {
       name: "search_knowledge", title: "Search project knowledge",
       description: "Search remembered failures, fixes, AND agent-change knowledge (user intent, agent rationale, changed files). " +
-        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail.",
+        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -442,7 +442,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts.",
+      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
