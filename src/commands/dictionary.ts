@@ -735,9 +735,13 @@ function whyAdd(args: readonly string[], speak: (line: string) => void, records:
  * parser rejects, so a malformed value cannot pass agent text off as human.
  */
 function whyAddAgent(env: NodeJS.ProcessEnv): Exclude<RationaleRecord["agent"], "human"> | undefined {
-  const session = sanitizeSessionId(env[AGENT_SESSION_ENV]);
-  if (session === undefined) return undefined;
-  const vendor = agentStampFromEnv({ ...env, [AGENT_SESSION_ENV]: session })?.vendor ?? "generic";
+  // A valid session keeps its raw id so the ROCKY_WRAPPED_AGENT prefix still matches.
+  let vendor = agentStampFromEnv(env)?.vendor;
+  if (vendor === undefined) {
+    const session = sanitizeSessionId(env[AGENT_SESSION_ENV]);
+    if (session === undefined) return undefined;
+    vendor = agentStampFromEnv({ ...env, [AGENT_SESSION_ENV]: session })?.vendor ?? "generic";
+  }
   return vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
 }
 
