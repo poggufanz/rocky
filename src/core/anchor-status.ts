@@ -30,18 +30,25 @@ function inside(root: string, target: string): boolean {
 /**
  * No-follow bounded read of one repo-relative regular file under `cwd`.
  * Returns at most `cap` bytes; `complete` is false when the file is larger.
- * Undefined when the path is unsafe, missing, a symlink, resolves outside
- * `cwd`, or changes during the read (identity recheck as in
- * `readConsentedFileBytes`).
+ * With `allowTruncated: false` an oversized file returns undefined before any
+ * open or allocation (write-time anchoring); with `true` its prefix is read
+ * (read-time witness search). Undefined when the path is unsafe, missing, a
+ * symlink, resolves outside `cwd`, or changes during the read (identity
+ * recheck as in `readConsentedFileBytes`).
  */
-function readSafePrefix(cwd: string, relPath: string, cap: number): { bytes: Buffer; complete: boolean } | undefined {
+function readSafePrefix(
+  cwd: string,
+  relPath: string,
+  cap: number,
+  allowTruncated: boolean,
+): { bytes: Buffer; complete: boolean } | undefined {
   if (!isSafeRepoRelativePath(relPath)) return undefined;
   try {
     const root = realpathSync(cwd);
     const target = resolve(root, relPath);
     if (!inside(root, target)) return undefined;
     const pre = lstatSync(target, { bigint: true });
-    if (!regularDescriptorSafe(pre)) return undefined;
+    if (!regularDescriptorSafe(pre) || (!allowTruncated && pre.size > BigInt(cap))) return undefined;
     // A symlinked ancestor directory can still lead outside the root.
     if (!inside(root, realpathSync(target))) return undefined;
     const fd = openSync(target, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
@@ -49,6 +56,7 @@ function readSafePrefix(cwd: string, relPath: string, cap: number): { bytes: Buf
       const opened = fstatSync(fd, { bigint: true });
       if (!regularDescriptorSafe(opened) || !sameFilesystemIdentity(pre, opened)) return undefined;
       const complete = opened.size <= BigInt(cap);
+      if (!complete && !allowTruncated) return undefined;
       // Sized to the file; one byte past a complete file detects growth during the read.
       const buf = Buffer.alloc(complete ? Number(opened.size) + 1 : cap);
       let offset = 0;
@@ -80,7 +88,7 @@ function digestOf(bytes: Buffer): string {
  * or exceeds the cap.
  */
 export function computeFileAnchor(cwd: string, relPath: string): RationaleFileAnchor | undefined {
-  const read = readSafePrefix(cwd, relPath, MAX_ANCHOR_HASH_BYTES);
+  const read = readSafePrefix(cwd, relPath, MAX_ANCHOR_HASH_BYTES, false);
   // fail-open: an unreadable or oversized file gets no anchor; the reason is still recorded.
   if (read === undefined || !read.complete) return undefined;
   return { path: relPath, digest: digestOf(read.bytes) };
@@ -124,7 +132,7 @@ function readBoundedFile(cwd: string, relPath: string, cache: Map<string, Cached
   const key = `${cwd}\0${relPath.replace(/\\/gu, "/")}`;
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
-  const read = readSafePrefix(cwd, relPath, MAX_READ_ANCHOR_BYTES);
+  const read = readSafePrefix(cwd, relPath, MAX_READ_ANCHOR_BYTES, true);
   let entry = MISSING_FILE;
   if (read !== undefined) {
     const content = read.bytes.toString("utf8");
