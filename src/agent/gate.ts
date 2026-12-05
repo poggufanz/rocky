@@ -293,7 +293,7 @@ function repoInvariantNote(
     if (rel === undefined) return undefined;
 
     const fileCache = new Map<string, CachedFileRead>();
-    // ponytail: first live match only; one invariant per (session, file) keeps the push inside its budget.
+    // Policy: first live match only; one invariant per (session, file) keeps the push inside its budget.
     const note = repo.notes.find((candidate) =>
       candidate.guardedBy.some((glob) => matchesGlob(glob, rel)) &&
       evaluateInvariantWitnessDrift(candidate, rel, repo.root, fileCache).status !== "drifted");
@@ -307,9 +307,10 @@ function repoInvariantNote(
 
     const idPart = note.id ? ` (${note.id})` : "";
     const raw = `Repo invariant${idPart}: ${note.invariant}`;
-    // Pre-cut one code point past the budget so any cut still exceeds it and
-    // clipUtf8 marks it with `...`; clipUtf8 enforces the byte budget.
-    const text = clipUtf8(sanitizeField(raw, MAX_INVARIANT_PUSH_BYTES + 1).trim(), MAX_INVARIANT_PUSH_BYTES);
+    // Sanitize and trim the whole line before any cut: a pre-cut followed by
+    // trim could shrink a cut text back under budget and lose its `...`.
+    // The line is already bounded by MAX_INVARIANTS_BYTES; clipUtf8 enforces the push budget.
+    const text = clipUtf8(sanitizeField(raw, Number.MAX_SAFE_INTEGER).trim(), MAX_INVARIANT_PUSH_BYTES);
     return { text, markShown: () => markGateKeyShown(stateFile, key) };
   } catch {
     return undefined;

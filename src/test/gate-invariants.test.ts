@@ -132,6 +132,15 @@ test("a long invariant is truncated at a UTF-8 boundary to the push budget", (t)
   assert.ok(!body.includes("�"));
 });
 
+test("a cut that lands on whitespace at the budget edge still keeps the ... marker", (t) => {
+  // "Repo invariant: " is 16 bytes, so the space before "tail" is byte 241.
+  const f = fixture(t, `Invariant: ${"a".repeat(224)} tail\nGuarded by: src/**\n`);
+  const body = context(f.edit()).slice("rocky: ".length);
+  assert.ok(Buffer.byteLength(body, "utf8") <= MAX_INVARIANT_PUSH_BYTES, `${Buffer.byteLength(body, "utf8")}`);
+  assert.ok(body.endsWith("..."), body);
+  assert.ok(!body.includes("tail"));
+});
+
 test("control characters in an invariant never reach the hook output", (t) => {
   const f = fixture(t, "Invariant: Keep \u001b[31mred\u001b[0m out\u0007 of logs.\nGuarded by: src/**\n");
   const text = context(f.edit());
