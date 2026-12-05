@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it, type TestContext } from "node:test";
+import { computeFileAnchor } from "../core/anchor-status.js";
+import type { MemoryRecord, RationaleRecord } from "../core/memory-read.js";
+import { extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
+import { explainContentHash } from "../core/teach.js";
+
+const NOW = 1_800_000_000_000;
+const CACHE_SRC = [
+  "import { Buffer } from \"node:buffer\";",
+  "",
+  "export const OVER_LIMIT_MARKER = '.spindle/over-limit-reminder';",
+  "export function shouldRemind(size: number, cacheMaxEntries: number): boolean {",
+  "  return size > 2 * cacheMaxEntries;",
+  "}",
+  "",
+].join("\n");
+const TEST_SRC = "assert.equal(shouldRemind(21, 10), true);\n";
+const CLAIM = "The reminder fires only past 2 * cacheMaxEntries so small caches never write the marker.";
+const PLAIN_CLAIM = "The reminder fires past 2 * cacheMaxEntries so small caches stay quiet and skip the marker.";
+const QUOTE = "return size > 2 * cacheMaxEntries;";
+
+function withRepo(fn: (dir: string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-rule-gate-"));
+  try {
+    mkdirSync(join(dir, "src", "test"), { recursive: true });
+    writeFileSync(join(dir, "src", "cache.ts"), CACHE_SRC, "utf8");
+    writeFileSync(join(dir, "src", "test", "cache.test.ts"), TEST_SRC, "utf8");
+    fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function proposal(overrides: Partial<ProposalInput> = {}): ProposalInput {
+  return {
+    claim: PLAIN_CLAIM,
+    files: ["src/cache.ts"],
+    quotes: [{ path: "src/cache.ts", text: QUOTE }],
+    ...overrides,
+  };
+}
+
+function rationale(dir: string, overrides: Partial<RationaleRecord> = {}): RationaleRecord {
+  return {
+    kind: "rationale",
+    id: "rat-1",
+    ts: NOW - 1000,
+    v: 1,
+    cwd: dir,
+    agent: "generic",
+    rationale_fidelity: "raw",
+    source: "propose",
+    excerpt: PLAIN_CLAIM,
+    files: ["src/cache.ts"],
+    ...overrides,
+  };
+}
+
+function rejectCode(result: ReturnType<typeof validateRuleProposal>): string | undefined {
+  return result.ok ? undefined : result.code;
+}
+
+describe("rule gate (M3-A)", () => {
+  it("accepts a verbatim quote and returns pointers only, never the quoted text", () => {
+    withRepo((dir) => {
+      const result = validateRuleProposal(proposal(), { cwd: dir, records: [], now: NOW });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (!result.ok) return;
+      assert.equal(result.excerpt, PLAIN_CLAIM);
+      assert.deepEqual(result.files, ["src/cache.ts"]);
+      assert.equal(result.anchors.length, 1);
+      assert.deepEqual(result.anchors[0], computeFileAnchor(dir, "src/cache.ts"));
+      assert.equal(result.citations.length, 1);
+      const citation = result.citations[0]!;
+      assert.equal(citation.path, "src/cache.ts");
+      assert.equal(citation.lineStart, 5);
+      assert.equal(citation.lineEnd, 5);
+      assert.match(citation.snippetHash, /^[0-9a-f]{32}$/u);
+      assert.equal(citation.snippetHash, explainContentHash(QUOTE));
+      assert.deepEqual(citation.witnessTokens, ["cacheMaxEntries"]);
+      assert.equal("text" in citation, false);
+      assert.equal(JSON.stringify(result).includes(QUOTE), false);
+      assert.equal(result.proposedSupersedes, undefined);
+    });
+  });
+
+  it("matches across collapsed whitespace and reports the exact multi-line span", () => {
+    withRepo((dir) => {
+      const quote = "cacheMaxEntries: number): boolean { return size > 2";
+      const result = validateRuleProposal(proposal({ quotes: [{ path: "src\\cache.ts", text: quote }], files: ["./src/cache.ts"] }), {
+        cwd: dir, records: [], now: NOW,
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (!result.ok) return;
+      assert.deepEqual(result.files, ["src/cache.ts"]);
+      assert.equal(result.citations[0]!.lineStart, 4);
+      assert.equal(result.citations[0]!.lineEnd, 5);
+    });
+  });
+
+  it("G1: rejects a quote containing a secret", () => {
+    withRepo((dir) => {
+      const secret = `const awsKey = "AKIA${"ABCDEFGHIJKLMNOP"}";`;
+      writeFileSync(join(dir, "src", "keys.ts"), `${secret}\n`, "utf8");
+      const result = validateRuleProposal(proposal({
+        claim: "The awsKey constant pins the deploy account used by OVER_LIMIT_MARKER uploads.",
+        files: ["src/keys.ts"],
+        quotes: [{ path: "src/keys.ts", text: secret }],
+      }), { cwd: dir, records: [], now: NOW });
+      assert.equal(rejectCode(result), "secret_in_quote");
+      assert.equal(JSON.stringify(result).includes("AKIA"), false);
+    });
+  });
+
+  it("G2: rejects claims outside 40..440 bytes without truncating", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      assert.equal(rejectCode(validateRuleProposal(proposal({ claim: "Uses cacheMaxEntries." }), ctx)), "invalid_claim_bounds");
+      const long = validateRuleProposal(proposal({ claim: "cacheMaxEntries ".repeat(30) }), ctx);
+      assert.equal(rejectCode(long), "invalid_claim_bounds");
+      assert.equal("excerpt" in long, false);
+    });
+  });
+
+  it("G2: rejects invalid files, quotes, and supersedes ids", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: [] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["a.ts", "b.ts", "c.ts", "src/cache.ts"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["../outside.ts"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["/etc/passwd"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["src/ca\u0000che.ts"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["src/cache.ts", "src/missing.ts"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ quotes: [] }), ctx)), "invalid_quotes");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ quotes: [{ path: "src/other.ts", text: QUOTE }] }), ctx)), "invalid_quotes");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ quotes: [{ path: "src/cache.ts", text: "size > 2" }] }), ctx)), "invalid_quotes");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ supersedes: "bad id!" }), ctx)), "invalid_supersedes");
+      const ok = validateRuleProposal(proposal({ supersedes: "rat-0" }), ctx);
+      assert.equal(ok.ok && ok.proposedSupersedes, "rat-0");
+    });
+  });
+
+  it("G3: rejects a non-verbatim quote", () => {
+    withRepo((dir) => {
+      const result = validateRuleProposal(proposal({ quotes: [{ path: "src/cache.ts", text: "return size >= 3 * cacheMaxEntries;" }] }), {
+        cwd: dir, records: [], now: NOW,
+      });
+      assert.equal(rejectCode(result), "quote_not_found");
+    });
+  });
+
+  it("G3: rejects a file over 1 MiB", () => {
+    withRepo((dir) => {
+      writeFileSync(join(dir, "src", "big.ts"), `${QUOTE}\n${"x".repeat(1024 * 1024)}`, "utf8");
+      const result = validateRuleProposal(proposal({ files: ["src/big.ts"], quotes: [{ path: "src/big.ts", text: QUOTE }] }), {
+        cwd: dir, records: [], now: NOW,
+      });
+      assert.equal(rejectCode(result), "file_too_large");
+    });
+  });
+
+  it("G3: rejects a symlink escaping the repo root", (t: TestContext) => {
+    withRepo((dir) => {
+      const outside = mkdtempSync(join(tmpdir(), "rocky-rule-gate-out-"));
+      try {
+        writeFileSync(join(outside, "leak.ts"), CACHE_SRC, "utf8");
+        try {
+          symlinkSync(join(outside, "leak.ts"), join(dir, "src", "leak.ts"));
+        } catch {
+          t.skip("symlink privilege unavailable");
+          return;
+        }
+        const result = validateRuleProposal(proposal({ files: ["src/leak.ts"], quotes: [{ path: "src/leak.ts", text: QUOTE }] }), {
+          cwd: dir, records: [], now: NOW,
+        });
+        assert.equal(rejectCode(result), "unsafe_path");
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("G4: rejects generic claims that name nothing in the cited code", () => {
+    withRepo((dir) => {
+      const result = validateRuleProposal(proposal({ claim: "Always validate user input carefully before processing data" }), {
+        cwd: dir, records: [], now: NOW,
+      });
+      assert.equal(rejectCode(result), "low_specificity");
+    });
+  });
+
+  it("G4: rejects a quote with no witness tokens", () => {
+    withRepo((dir) => {
+      writeFileSync(join(dir, "src", "plain.ts"), "  return value + other;\n", "utf8");
+      const result = validateRuleProposal(proposal({
+        claim: "The plain.ts helper adds value and other together for cacheMaxEntries math.",
+        files: ["src/plain.ts"],
+        quotes: [{ path: "src/plain.ts", text: "return value + other;" }],
+      }), { cwd: dir, records: [], now: NOW });
+      assert.equal(rejectCode(result), "low_specificity");
+    });
+  });
+
+  it("G5: rejects a near-duplicate of an active rationale on the same file", () => {
+    withRepo((dir) => {
+      const existing = rationale(dir, { id: "rat-dup", anchors: [computeFileAnchor(dir, "src/cache.ts")!] });
+      const result = validateRuleProposal(proposal(), { cwd: dir, records: [existing], now: NOW });
+      assert.equal(rejectCode(result), "duplicate");
+      assert.equal(!result.ok && result.existingId, "rat-dup");
+
+      const retire: MemoryRecord = rationale(dir, { id: "rat-ret", source: "retire", agent: "human", target: "rat-dup" });
+      assert.equal(validateRuleProposal(proposal(), { cwd: dir, records: [existing, retire], now: NOW }).ok, true);
+
+      const otherFile = rationale(dir, { id: "rat-other", files: ["src/test/cache.test.ts"] });
+      assert.equal(validateRuleProposal(proposal(), { cwd: dir, records: [otherFile], now: NOW }).ok, true);
+
+      const stale = rationale(dir, { id: "rat-stale", anchors: [{ path: "src/gone.ts", digest: "0".repeat(32) }] });
+      assert.equal(validateRuleProposal(proposal(), { cwd: dir, records: [stale], now: NOW }).ok, true);
+    });
+  });
+
+  it("G6: caps propose records per cwd in the window", () => {
+    withRepo((dir) => {
+      const recent = [1, 2, 3].map((n) => rationale(dir, { id: `p${n}`, excerpt: `unrelated note ${n}`, files: ["x.ts"] }));
+      const ctx = { cwd: dir, now: NOW, maxInWindow: 3 };
+      assert.equal(rejectCode(validateRuleProposal(proposal(), { ...ctx, records: recent })), "rate_limited");
+      const old = recent.map((r) => ({ ...r, ts: NOW - 25 * 60 * 60 * 1000 }));
+      assert.equal(validateRuleProposal(proposal(), { ...ctx, records: old }).ok, true);
+      const elsewhere = recent.map((r) => ({ ...r, cwd: join(dir, "elsewhere") }));
+      assert.equal(validateRuleProposal(proposal(), { ...ctx, records: elsewhere }).ok, true);
+      const human = recent.map((r) => ({ ...r, source: "human" }));
+      assert.equal(validateRuleProposal(proposal(), { ...ctx, records: human }).ok, true);
+    });
+  });
+
+  it("G7: an exclusive claim needs a test-file quote", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      assert.equal(rejectCode(validateRuleProposal(proposal({ claim: CLAIM }), ctx)), "unanchored_exclusive");
+      const result = validateRuleProposal(proposal({
+        claim: CLAIM,
+        files: ["src/cache.ts", "src/test/cache.test.ts"],
+        quotes: [
+          { path: "src/cache.ts", text: QUOTE },
+          { path: "src/test/cache.test.ts", text: "assert.equal(shouldRemind(21, 10), true);" },
+        ],
+      }), ctx);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (!result.ok) return;
+      assert.equal(result.citations.length, 2);
+      assert.equal(result.anchors.length, 2);
+      assert.deepEqual(result.citations[1]!.witnessTokens, ["assert.equal", "shouldRemind", "21", "10"]);
+    });
+  });
+
+  it("extractWitnessTokens keeps identifiers and constants, drops keywords", () => {
+    assert.deepEqual(extractWitnessTokens("export const OVER_LIMIT_MARKER = '.spindle/over-limit-reminder';"), [
+      "OVER_LIMIT_MARKER",
+      ".spindle/over-limit-reminder",
+    ]);
+    assert.deepEqual(extractWitnessTokens("return await fetchUser(0xFF, \"string\", null, undefined);"), ["fetchUser", "0xFF"]);
+    assert.deepEqual(extractWitnessTokens("const value = true; return false;"), []);
+    assert.equal(extractWitnessTokens("aaAa1 bbBb2 ccCc3 ddDd4 eeEe5 ffFf6 ggGg7").length, 6);
+  });
+});
