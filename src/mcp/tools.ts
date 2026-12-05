@@ -2,10 +2,10 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { Exposure } from "../core/config-read.js";
-import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, queryStats, whyFilePathRelation } from "../core/memory-query.js";
-import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
+import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, searchKnowledgeWithStanding, queryStats, whyFilePathRelation } from "../core/memory-query.js";
+import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
-import { rationalesForFile } from "../core/dictionary.js";
+import { rationalesForFileWithStanding, type FileRationaleEntry } from "../core/dictionary.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
 import { buildProblems, selectProblemEntries, type ProblemEntry } from "../core/attempts.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -44,7 +44,7 @@ import {
 } from "./privacy.js";
 import { gitProvenanceChain, resolveGitDiff } from "../core/git-diff.js";
 import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isKnownPathPlatform, isSafeNonNegativeInteger, MAX_MEMORY_FILE_BYTES, maxSupportedMemoryRecords, parseMemoryRecord } from "../core/memory-read.js";
-import type { FailureRecord, FixRecord, LinkConfidence, MemoryCoverage, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
+import type { FailureRecord, FixRecord, LinkConfidence, MemoryCoverage, MemoryRecord, TripleRecord } from "../core/memory-read.js";
 
 /** Versioned catalog used by MCP discovery and setup health. */
 const MCP_WRITE_TOOL_NAMES = Object.freeze(["note_expectation"] as const);
@@ -275,7 +275,7 @@ function parseStatsArgs(args: unknown, exposure: Exposure): StatsQuery {
 
 function parseKnowledgeArgs(args: unknown): KnowledgeSearchQuery {
   const value = objectArgs(args);
-  rejectUnknown(value, ["query", "kind", "limit"]);
+  rejectUnknown(value, ["query", "kind", "limit", "includeAll"]);
   if (typeof value.query !== "string" || [...value.query].length < 1 || [...value.query].length > 500) {
     throw new McpInvalidParamsError("invalid params");
   }
@@ -286,6 +286,7 @@ function parseKnowledgeArgs(args: unknown): KnowledgeSearchQuery {
     query: value.query,
     ...(value.kind === undefined ? {} : { kind: value.kind }),
     limit: parseLimit(value.limit, 1, 20, 10),
+    ...(parseIncludeAll(value) ? { includeAll: true } : {}),
   };
 }
 
@@ -296,9 +297,15 @@ function parseFetchArgs(args: unknown): string {
   return value.id;
 }
 
-function parseWhyFileArgs(args: unknown): { path: string; limit: number; diff?: boolean } {
+/** Optional `includeAll`: keep hidden (stale, retired, promoted) reasons. Only a boolean is accepted. */
+function parseIncludeAll(value: Record<string, unknown>): boolean {
+  if (value.includeAll !== undefined && typeof value.includeAll !== "boolean") throw new McpInvalidParamsError("invalid params");
+  return value.includeAll === true;
+}
+
+function parseWhyFileArgs(args: unknown): { path: string; limit: number; diff?: boolean; includeAll: boolean } {
   const value = objectArgs(args);
-  rejectUnknown(value, ["path", "limit", "diff"]);
+  rejectUnknown(value, ["path", "limit", "diff", "includeAll"]);
   if (typeof value.path !== "string" || Buffer.byteLength(value.path, "utf8") > MAX_FIELD_BYTES) {
     throw new McpInvalidParamsError("invalid params");
   }
@@ -309,6 +316,7 @@ function parseWhyFileArgs(args: unknown): { path: string; limit: number; diff?: 
     path: value.path,
     limit: parseLimit(value.limit, 1, 10, 5),
     ...(value.diff === undefined ? {} : { diff: value.diff }),
+    includeAll: parseIncludeAll(value),
   };
 }
 
@@ -382,6 +390,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
         limit: { type: "integer", minimum: 1, maximum: 20 },
+        includeAll: { type: "boolean" },
       }, ["query"]), annotations: ANNOTATIONS,
     },
     {
@@ -396,6 +405,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
         diff: { type: "boolean" },
+        includeAll: { type: "boolean" },
       }, ["path"]), annotations: ANNOTATIONS,
     },
     {
@@ -1412,7 +1422,9 @@ function normalizeWhyEvidence(value: unknown, fallback: WhyFileEvidence, path: s
 }
 
 interface StatedReasonsRead {
-  reasons: RationaleRecord[];
+  reasons: FileRationaleEntry[];
+  /** Stale reasons left out; always 0 under `includeAll`, which returned them. */
+  hiddenStale: number;
   /** Coverage of the very scan these reasons were read from; absent when nothing was read. */
   coverage: MemoryCoverage | undefined;
 }
@@ -1429,6 +1441,7 @@ function readStatedReasons(
   options: CreateToolRegistryOptions,
   path: string,
   limit: number,
+  includeAll: boolean,
   canonicalMemory: boolean,
   state: SafeMemoryReadState,
 ): StatedReasonsRead {
@@ -1439,13 +1452,13 @@ function readStatedReasons(
     if (loaded === undefined) throw new Error("memory snapshot unavailable");
     return loaded;
   }, undefined, canonicalMemory, state);
-  if (snapshot === undefined) return { reasons: [], coverage: undefined };
-  // Matching reads no disk: a failure here is never an operational memory error, only a missing answer.
-  const reasons = safeReadMemory<RationaleRecord[]>(
-    () => rationalesForFile(snapshot.records, path, process.cwd(), Date.now(), limit),
-    [], false, state,
+  if (snapshot === undefined) return { reasons: [], hiddenStale: 0, coverage: undefined };
+  // Matching reads only bounded anchor files: a failure here is never an operational memory error, only a missing answer.
+  const found = safeReadMemory(
+    () => rationalesForFileWithStanding(snapshot.records, path, process.cwd(), Date.now(), limit, { includeAll }),
+    { entries: [], hiddenStale: 0 }, false, state,
   );
-  return { reasons, coverage: snapshot.coverage };
+  return { reasons: found.entries, hiddenStale: includeAll ? 0 : found.hiddenStale, coverage: snapshot.coverage };
 }
 
 function safeErrorResult(error: ToolExecutionError, coverage?: MemoryCoverage): ToolCallResult {
@@ -2258,7 +2271,15 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           case "search_knowledge": {
             const input = parseKnowledgeArgs(args);
             const readState: SafeMemoryReadState = { failed: false };
-            const hits = safeReadMemory(() => options.memory.searchKnowledge(input), [], canonicalMemory, readState);
+            // The durable reader ranks with derived standing; a custom provider has no anchors to read and keeps its own order.
+            const found = safeReadMemory(() => {
+              const snapshot = loadDurableMemorySnapshotOrThrow(options.memory);
+              return snapshot === undefined
+                ? { hits: options.memory.searchKnowledge(input), hiddenStale: 0 }
+                : searchKnowledgeWithStanding(snapshot.records, { ...input, cwd: process.cwd() });
+            }, { hits: [] as KnowledgeSearchHit[], hiddenStale: 0 }, canonicalMemory, readState);
+            const hits = found.hits;
+            const hiddenStale = input.includeAll === true ? 0 : found.hiddenStale;
             const coverage = memoryCoverage(options.memory, readState.failed, coverageReader);
             pairedCoverage = coverage;
             const { projector, pending } = createPendingKnowledgeIdProjector();
@@ -2268,12 +2289,13 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             );
             const enriched = {
               ...projected,
+              hiddenStale,
               ...memoryCoveragePayload(coverage),
               ...(readState.failed ? { truncated: true } : {}),
             };
             const result = safeProjection(
               () => cappedResult(enriched),
-              cappedResult({ exposure: options.exposure, items: [], truncated: true, ...memoryCoveragePayload(coverage) }),
+              cappedResult({ exposure: options.exposure, items: [], hiddenStale, truncated: true, ...memoryCoveragePayload(coverage) }),
             );
             safeProjection(() => {
               const items = (result.structuredContent as { items?: unknown[] } | undefined)?.items;
@@ -2329,7 +2351,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             const readState: SafeMemoryReadState = { failed: false };
             // Read before the evidence, so the evidence read leaves its own coverage behind for
             // `memoryCoverage` below and the two scans can be compared instead of one standing for both.
-            const stated = readStatedReasons(options, input.path, input.limit, canonicalMemory, readState);
+            const stated = readStatedReasons(options, input.path, input.limit, input.includeAll, canonicalMemory, readState);
             let fallback: WhyFileEvidence | undefined;
             const getFallback = (): WhyFileEvidence => fallback ??= fallbackWhyEvidence(options, input.path, input.limit, readState);
             let customEvidence: MemoryQueries["whyFileEvidence"] | undefined;
@@ -2401,6 +2423,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               items: [],
               possible: [],
               rationales: [],
+              hiddenStale: 0,
               cards: [],
               cardsCoverage: { complete: false, skipped: 0 },
               coverage: { status: "unknown" as const, complete: false, filesCovered: 0, truncatedFiles: 0 },
@@ -2416,6 +2439,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 items: projectedItems,
                 possible: projectWhyPossible(evidence.possible, input.limit, options.exposure),
                 rationales: reasons.rationales,
+                hiddenStale: stated.hiddenStale,
                 cards: cardProjection.cards,
                 cardsCoverage: cardProjection.cardsCoverage,
                 coverage: evidence.coverage,

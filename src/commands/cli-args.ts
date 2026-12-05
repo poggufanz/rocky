@@ -14,6 +14,8 @@ export interface ParsedQueryArgs {
   query: string;
   useAi: boolean;
   diff: boolean;
+  /** Present only when `--all` was given. */
+  all?: true;
 }
 
 /** Reject every argument before a command reads or mutates state. */
@@ -37,11 +39,12 @@ export function parseExactCommand(argv: readonly string[], usage: string): strin
  */
 export function parseQueryArgs(
   argv: readonly string[],
-  options: { usage: string; allowAi?: boolean; allowDiff?: boolean },
+  options: { usage: string; allowAi?: boolean; allowDiff?: boolean; allowAll?: boolean },
 ): ParsedQueryArgs {
   let terminated = false;
   let useAi = false;
   let diff = false;
+  let all = false;
   const query: string[] = [];
 
   for (const token of argv) {
@@ -63,13 +66,20 @@ export function parseQueryArgs(
       diff = true;
       continue;
     }
+    if (!terminated && token === "--all") {
+      if (options.allowAll !== true || all || query.length > 0) {
+        throw new CliUsageError(`unexpected option: ${token}`, options.usage);
+      }
+      all = true;
+      continue;
+    }
     if (!terminated && token.startsWith("-")) {
       throw new CliUsageError(`unexpected option: ${token}`, options.usage);
     }
     query.push(token);
   }
 
-  return { query: query.join(" ").trim(), useAi, diff };
+  return { query: query.join(" ").trim(), useAi, diff, ...(all ? { all: true as const } : {}) };
 }
 
 /**

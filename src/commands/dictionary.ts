@@ -2,9 +2,13 @@ import { Buffer } from "node:buffer";
 import { dictionaryRankPortFromConfig, type DictionaryRankPort } from "../ai/dictionary-ai.js";
 import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
-import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFile, type DictionaryHit, type NoteHit } from "../core/dictionary.js";
-import { isCompleteMemoryCoverage, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, sameCwd } from "../core/memory-read.js";
+import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
+import { rationaleStandingPath, type AnchorStatus, type RationaleTier } from "../core/anchor-status.js";
+import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, SAFE_ID_PATTERN, sameCwd } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
+import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
+import { captureFileAnchors } from "../core/anchor-status.js";
+import { headCommit } from "../listening/git-map.js";
 import { LINK_WINDOW_MS, MAX_WHY_RECORDS, whyFile, whyFileEvidence, whyFilePathRelation } from "../core/memory-query.js";
 import type { MemoryCoverage, MemoryRecord, RationaleLinks, RationaleRecord, RationaleSource } from "../core/memory-read.js";
 import { sanitizeTestimony } from "../core/redact.js";
@@ -177,7 +181,11 @@ export function exportCommand(argv: string[], deps: ExportCommandDeps = {}): num
     && (cutoff === undefined || record.ts >= cutoff)
   ));
   const stdout = deps.stdout ?? console.log;
-  for (const record of selected) {
+  for (const stored of selected) {
+    // anchorCorrupt is a read-time flag, never written to memory.jsonl, so it never leaves in an export.
+    const record = stored.kind === "rationale" && stored.anchorCorrupt === true
+      ? (({ anchorCorrupt: _readTimeOnly, ...persisted }) => persisted)(stored)
+      : stored;
     if (record.kind === "rationale" && record.source === "mcp") {
       const { excerpt, expectedCommand, ...rest } = record;
       const sanitizedExcerpt = sanitizeTestimony(excerpt) || "[redacted]";
@@ -639,13 +647,56 @@ function linkedReasonEvidence(record: RationaleRecord): string {
   return `  (rationale id=${record.id}, ${ago(record.ts)}, agent=${record.agent}, fidelity=${record.rationale_fidelity})`;
 }
 
-/** Stated reasons that name the queried file. `why` calls this last, after every disclosure line. */
+/** Who stands behind a file-scoped reason, derived from its standing, never from a stored field. */
+export function rationaleTierLabel(tier: RationaleTier): string {
+  switch (tier) {
+    case "human": return "You said";
+    case "test-anchored": return "Agent proposed (quoted in test file)";
+    case "candidate": return "Agent proposed, not reviewed";
+  }
+}
+
+/** The drift note under a reason whose anchored file no longer matches what was recorded. */
+export function rationaleDriftLine(file: string, matched: number, total: number): string {
+  return `  (${file} changed since recorded${total > 0 ? `; ${matched}/${total} cited tokens present` : ""})`;
+}
+
+export const RATIONALE_SCOPE_NOTE =
+  "  (scope note: states an exclusive restriction without a repo invariant; check current source before omitting cases.)";
+
+/** Drift and scope notes shared by `why` and `search`, after the reason's own evidence line. */
+export function rationaleStandingNotes(
+  support: (line: string) => void,
+  standing: { status?: AnchorStatus; exclusiveWarning?: boolean; witnessMatched?: number; witnessTotal?: number },
+  file: string | undefined,
+): void {
+  if ((standing.status === "drifted" || standing.status === "stale") && file !== undefined) {
+    support(terminalSafe(
+      rationaleDriftLine(terminalSafe(file, MAX_PATH_DISPLAY_BYTES), standing.witnessMatched ?? 0, standing.witnessTotal ?? 0),
+      MAX_OUTPUT_LINE_BYTES,
+    ));
+  }
+  if (standing.exclusiveWarning === true) support(RATIONALE_SCOPE_NOTE);
+}
+
+/** Stated reasons that name the queried file, best standing first. `why` calls this last, after every disclosure line. */
 function sayFileRationales(
   speak: (line: string) => void,
   support: (line: string) => void,
-  reasons: readonly RationaleRecord[],
+  entries: readonly FileRationaleEntry[],
 ): void {
-  for (const reason of reasons) sayRationale(speak, support, reason, reasonEvidence(reason));
+  for (const { record, standing } of entries) {
+    const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
+    speak(terminalSafe(`${rationaleTierLabel(standing.tier)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
+    support(terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
+    rationaleStandingNotes(support, standing, rationaleStandingPath(record));
+  }
+}
+
+/** The one line that stands in for file-scoped reasons hidden because their quoted code is gone. */
+function hiddenStaleWhyLine(count: number, safePath: string): string {
+  const one = count === 1;
+  return `${count} recorded reason${one ? "" : "s"} for this file ${one ? "quotes" : "quote"} code that is no longer present. Run rocky why --all ${safePath} to see ${one ? "it" : "them"}.`;
 }
 
 /** Newest failure/fix in this cwd within the fix-linker's own window — same evidence basis, not a guess. */
@@ -703,16 +754,119 @@ function whyAdd(args: readonly string[], speak: (line: string) => void, records:
   // Named files scope the reason by themselves. Recency alone is a guess, so it
   // links only when no file was named.
   const links = files === undefined ? newestLinkTarget(records(), cwd, now) : undefined;
+  // Inside an agent session the text may come from the agent, not the human:
+  // record it as an unreviewed notify candidate under that agent.
+  const agent = whyAddAgent(process.env);
+  const anchors = captureFileAnchors(cwd, files);
+  const base = files === undefined ? undefined : headCommit(cwd);
   const stored = recordRationale({
-    cwd, agent: "human", rationale_fidelity: "summary", source: "human", text,
+    cwd, agent: agent ?? "human", rationale_fidelity: "summary", source: agent === undefined ? "human" : "notify", text,
     ...(links === undefined ? {} : { links }),
     ...(files === undefined ? {} : { files }),
+    ...(anchors === undefined ? {} : { anchors }),
+    ...(base === undefined ? {} : { git: { base } }),
   });
   // The bounding rules can drop a legitimate path (`app/(auth)/page.tsx`), so
   // this line states only what was kept, never that a path was bad.
-  speak(files !== undefined && stored.files === undefined
-    ? "Reason recorded. No file was kept."
-    : "Reason recorded as stated by you.");
+  const noFile = files !== undefined && stored.files === undefined;
+  if (agent !== undefined) {
+    speak(`Reason recorded under agent session as unreviewed candidate.${noFile ? " No file was kept." : ""}`);
+  } else {
+    speak(noFile ? "Reason recorded. No file was kept." : "Reason recorded as stated by you.");
+  }
+  return 0;
+}
+
+/**
+ * The agent a `why --add` runs under, or undefined outside an agent session.
+ * Fails closed: any non-empty ROCKY_AGENT_SESSION counts, even one the stamp
+ * parser rejects, so a malformed value cannot pass agent text off as human.
+ */
+function whyAddAgent(env: NodeJS.ProcessEnv): Exclude<RationaleRecord["agent"], "human"> | undefined {
+  // A valid session keeps its raw id so the ROCKY_WRAPPED_AGENT prefix still matches.
+  let vendor = agentStampFromEnv(env)?.vendor;
+  if (vendor === undefined) {
+    const session = sanitizeSessionId(env[AGENT_SESSION_ENV]);
+    if (session === undefined) return undefined;
+    vendor = agentStampFromEnv({ ...env, [AGENT_SESSION_ENV]: session })?.vendor ?? "generic";
+  }
+  return vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
+}
+
+type LifecycleFlag = "--retire" | "--accept" | "--supersede";
+
+const LIFECYCLE_USAGE: Record<LifecycleFlag, string> = {
+  "--retire": 'rocky why --retire <id> [--reason "<text>"]',
+  "--accept": "rocky why --accept <id>",
+  "--supersede": "rocky why --supersede <old-id> <new-id>",
+};
+
+interface LifecycleArgs { target: string; supersededBy?: string; reason?: string }
+
+function lifecycleId(value: string | undefined, usage: string): string {
+  if (value === undefined || value.startsWith("--")) throw new CliUsageError("missing reason id", usage);
+  if (!SAFE_ID_PATTERN.test(value)) throw new CliUsageError("invalid reason id", usage);
+  return value;
+}
+
+/** Exact grammar per flag; anything else is a usage error, raised before memory is read. */
+function parseLifecycleArgs(flag: LifecycleFlag, args: readonly string[]): LifecycleArgs {
+  const usage = LIFECYCLE_USAGE[flag];
+  const target = lifecycleId(args[0], usage);
+  if (flag === "--supersede") {
+    const supersededBy = lifecycleId(args[1], usage);
+    if (args.length > 2) throw new CliUsageError(`unexpected argument: ${args[2]}`, usage);
+    if (supersededBy === target) throw new CliUsageError("a reason cannot supersede itself", usage);
+    return { target, supersededBy };
+  }
+  if (flag === "--retire" && args[1] === "--reason") {
+    const reason = args[2]?.trim();
+    if (reason === undefined || reason.length === 0 || reason.startsWith("--")) throw new CliUsageError("--reason needs text", usage);
+    if (args.length > 3) throw new CliUsageError(`unexpected argument: ${args[3]}`, usage);
+    return { target, reason };
+  }
+  if (args.length > 1) throw new CliUsageError(`unexpected argument: ${args[1]}`, usage);
+  return { target };
+}
+
+/**
+ * `why --retire|--accept|--supersede`: append one human lifecycle event as a
+ * plain `rationale` record (no new kind), so older readers still parse it.
+ * Standing is folded at read time; nothing already written is changed.
+ */
+function whyLifecycle(
+  flag: LifecycleFlag,
+  args: readonly string[],
+  sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage">,
+): number {
+  const { speak, support } = sinks;
+  const parsed = parseLifecycleArgs(flag, args);
+  // Same fail-closed guard as `why --add`: any agent session, even a malformed one, is not a human.
+  if (whyAddAgent(process.env) !== undefined) {
+    speak("Only a human can change the status of a recorded reason.");
+    return 1;
+  }
+  const memory = sinks.records();
+  const reasonIds = new Set(memory.flatMap((record) => (
+    record.kind === "rationale" && !isLifecycleRationaleSource(record.source) ? [record.id] : []
+  )));
+  for (const id of [parsed.target, ...(parsed.supersededBy === undefined ? [] : [parsed.supersededBy])]) {
+    if (reasonIds.has(id)) continue;
+    speak(`No recorded reason found with id ${id}.`);
+    const scan = sinks.coverage();
+    if (scan !== undefined && coverageIncomplete(scan)) support(coverageLine(scan, memory.length));
+    return 1;
+  }
+  const source = flag === "--retire" ? "retire" : flag === "--accept" ? "accept" : "supersede";
+  const text = parsed.reason
+    ?? (source === "retire" ? "Retired by a person." : source === "accept" ? "Accepted by a person." : `Superseded by ${parsed.supersededBy}.`);
+  recordRationale({
+    cwd: process.cwd(), agent: "human", rationale_fidelity: "none", source, text, target: parsed.target,
+    ...(parsed.supersededBy === undefined ? {} : { supersededBy: parsed.supersededBy }),
+  });
+  speak(source === "retire"
+    ? "Recorded reason retired."
+    : source === "accept" ? "Recorded reason accepted." : "Recorded reason marked as superseded.");
   return 0;
 }
 
@@ -949,15 +1103,21 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   if (argv[0] === "--add") {
     return whyAdd(argv.slice(1), speak, records, deps.now ?? Date.now());
   }
+  if (argv[0] === "--retire" || argv[0] === "--accept" || argv[0] === "--supersede") {
+    return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage });
+  }
   let path: string;
   let showDiff = false;
+  let includeAll = false;
   try {
     const parsed = parseQueryArgs(argv, {
       allowDiff: true,
-      usage: "rocky why [--diff] [--] <file>",
+      allowAll: true,
+      usage: "rocky why [--diff] [--all] [--] <file>",
     });
     path = parsed.query;
     showDiff = parsed.diff;
+    includeAll = parsed.all === true;
   } catch (error) {
     const code = reportCliUsage(error, speak, support);
     if (code !== undefined) return code;
@@ -989,7 +1149,12 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       : evidenceResult.matches;
   // Reasons the human or an agent stated for exactly this file (`--files`). They
   // are spoken last, so no disclosure line below can be pushed out by one.
-  const fileRationales = rationalesForFile(memory, path, process.cwd(), now, MAX_FILE_RATIONALES);
+  const { entries: fileRationales, hiddenStale } = rationalesForFileWithStanding(
+    memory, path, process.cwd(), now, MAX_FILE_RATIONALES, { includeAll },
+  );
+  const sayHiddenStale = (): void => {
+    if (hiddenStale > 0 && !includeAll) speak(terminalSafe(hiddenStaleWhyLine(hiddenStale, safePath), MAX_OUTPUT_LINE_BYTES));
+  };
   const cardResult = readChangeCards(path, deps.cards);
   const hasCards = (cardResult?.cards.length ?? 0) > 0;
   if (hits.length === 0) {
@@ -1025,11 +1190,12 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       // examined every record, and no record that might hide this path still leave one fact: no
       // record names the file. Say that and no more, and not even that when a stated reason or
       // change card does.
-      if (fileRationales.length === 0 && !hasCards) {
+      if (fileRationales.length === 0 && hiddenStale === 0 && !hasCards) {
         speak(terminalSafe(`No record names "${safePath}". It is not known whether an agent touched it.`, MAX_OUTPUT_LINE_BYTES));
       }
     }
     sayFileRationales(speak, support, fileRationales);
+    sayHiddenStale();
     sayChangeCards(cardResult, safePath, now, speak, support);
     return 0;
   }
@@ -1080,6 +1246,7 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
     }
   }
   sayFileRationales(speak, support, fileRationales);
+  sayHiddenStale();
   sayChangeCards(cardResult, safePath, now, speak, support);
   return 0;
 }

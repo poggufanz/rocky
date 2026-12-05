@@ -137,6 +137,7 @@ test("new tool descriptions are concrete and schemas expose their bounds", () =>
       query: { type: "string", minLength: 1, maxLength: 500 },
       kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
       limit: { type: "integer", minimum: 1, maximum: 20 },
+      includeAll: { type: "boolean" },
     },
   });
   assert.deepEqual(fetch.inputSchema, {
@@ -145,7 +146,7 @@ test("new tool descriptions are concrete and schemas expose their bounds", () =>
   assert.deepEqual(why.inputSchema, {
     type: "object", additionalProperties: false, required: ["path"], properties: {
       path: { type: "string", maxLength: MAX_FIELD_BYTES }, limit: { type: "integer", minimum: 1, maximum: 10 },
-      diff: { type: "boolean" },
+      diff: { type: "boolean" }, includeAll: { type: "boolean" },
     },
   });
 });
@@ -1927,7 +1928,11 @@ test("why_file returns the reason a human stated for the file and keeps every ex
   const rationales = content.rationales as WhyReason[];
   assert.equal(rationales.length, 1);
   assert.ok(rationales[0]?.text.includes("keep the retry cap at three"));
-  assert.deepEqual(rationales[0], { source: "human", agent: "human", ts: reason.ts, text: reason.excerpt, files: ["src/a.ts"] });
+  assert.deepEqual(rationales[0], {
+    source: "human", agent: "human", ts: reason.ts, text: reason.excerpt, files: ["src/a.ts"],
+    attribution: "Recorded by a person", tier: "human", anchorStatus: "unanchored",
+  });
+  assert.equal(content.hiddenStale, 0);
   for (const key of [
     "exposure", "items", "possible", "coverage", "coverageStatus", "coverageIncomplete", "truncated",
     "memoryCoverage", "memoryCoverageIncomplete", "memoryVersion",

@@ -10,7 +10,7 @@ export const TEACH_SIMILARITY_THRESHOLD = 0.34;
  * read-only teach modules (and the MCP surface that consumes them) never
  * reach the writable memory module.
  */
-function explainContentHash(snippet: string): string {
+export function explainContentHash(snippet: string): string {
   const normalized = snippet.replace(/\s+/gu, " ").trim();
   return createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 32);
 }

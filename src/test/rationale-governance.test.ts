@@ -1,0 +1,952 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import {
+  isKnownRationaleSource,
+  isLifecycleRationaleSource,
+  loadMemoryChecked,
+  parseMemoryRecord,
+  RATIONALE_SOURCE_PATTERN,
+  type MemoryCoverage,
+  type RationaleRecord,
+} from "../core/memory-read.js";
+import { recordRationale } from "../core/memory.js";
+import { resolveRockyPaths } from "../core/state-paths.js";
+import { exportCommand, why } from "../commands/dictionary.js";
+import { CliUsageError } from "../commands/cli-args.js";
+import { captureFileAnchors, computeFileAnchor, MAX_ANCHOR_HASH_BYTES } from "../core/anchor-status.js";
+import { validateOutputLine } from "../ui/phrases.js";
+import { skipIfSymlinkUnavailable } from "./symlink-capability.js";
+import { rationalesForFileWithStanding } from "../core/dictionary.js";
+import { createMemoryQueries, searchKnowledgeWithStanding } from "../core/memory-query.js";
+import { search } from "../commands/search.js";
+import { projectWhyRationales } from "../mcp/privacy.js";
+import { createToolRegistry } from "../mcp/tools.js";
+import { disabledRecallWithAi } from "../ai/port.js";
+
+describe("rationale governance schema (M0-A)", () => {
+  it("keeps all lifecycle and proposal sources within RATIONALE_SOURCE_PATTERN", () => {
+    for (const src of ["propose", "retire", "accept", "supersede", "promote"]) {
+      assert.equal(RATIONALE_SOURCE_PATTERN.test(src), true);
+      assert.equal(isKnownRationaleSource(src), true);
+    }
+    assert.equal(isLifecycleRationaleSource("retire"), true);
+    assert.equal(isLifecycleRationaleSource("propose"), false);
+  });
+
+  it("round-trips anchors, citations, and lifecycle fields with skipped === 0", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0a-"));
+    try {
+      const paths = resolveRockyPaths({ ROCKY_HOME: dir });
+      const written = recordRationale({
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        text: "Throttle reminder at .spindle/over-limit-reminder above 2 * cacheMaxEntries.",
+        files: ["src/local-cache.ts"],
+        anchors: [{ path: "src/local-cache.ts", digest: "a".repeat(32) }],
+        citations: [{
+          path: "src/local-cache.ts",
+          lineStart: 10,
+          lineEnd: 18,
+          snippetHash: "b".repeat(32),
+          witnessTokens: [".spindle/over-limit-reminder", "cacheMaxEntries"],
+        }],
+      }, paths);
+      recordRationale({
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "none",
+        source: "retire",
+        text: "No longer applies after cache rewrite.",
+        target: written.id,
+      }, paths);
+
+      const loaded = loadMemoryChecked(paths.memory);
+      assert.equal(loaded.coverage.skipped, 0);
+      assert.equal(loaded.coverage.complete, true);
+      assert.equal(loaded.records.length, 2);
+      const first = loaded.records[0];
+      assert.equal(first?.kind, "rationale");
+      assert.deepEqual(first.anchors, [{ path: "src/local-cache.ts", digest: "a".repeat(32) }]);
+      assert.deepEqual(first.citations?.[0]?.witnessTokens, [".spindle/over-limit-reminder", "cacheMaxEntries"]);
+      const second = loaded.records[1];
+      assert.equal(second?.kind, "rationale");
+      assert.equal(second.source, "retire");
+      assert.equal(second.target, written.id);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles malformed anchors/citations fail-soft with anchorCorrupt=true and skipped=0", () => {
+    const badLine = JSON.stringify({
+      kind: "rationale",
+      id: "r-corrupt-1",
+      ts: 1700000000000,
+      v: 1,
+      cwd: "/tmp/repo",
+      agent: "generic",
+      rationale_fidelity: "summary",
+      source: "propose",
+      excerpt: "Claims something with bad anchor.",
+      files: ["src/a.ts"],
+      anchors: [{ path: "../escape.ts", digest: "not-hex" }],
+      citations: "not-an-array",
+    });
+    const parsed = parseMemoryRecord(JSON.parse(badLine));
+    assert.ok(parsed !== undefined, "record must not be skipped");
+    assert.equal(parsed.kind, "rationale");
+    assert.equal(parsed.anchors, undefined);
+    assert.equal(parsed.citations, undefined);
+    assert.equal(parsed.anchorCorrupt, true);
+  });
+
+  it("export never emits the read-time anchorCorrupt flag, for mcp and non-mcp rationales", () => {
+    const corrupt = (id: string, source: string) => parseMemoryRecord({
+      kind: "rationale",
+      id,
+      ts: 1700000000000,
+      v: 1,
+      cwd: "/tmp/repo",
+      agent: "generic",
+      rationale_fidelity: "summary",
+      source,
+      excerpt: "Claims something with bad anchor.",
+      files: ["src/a.ts"],
+      anchors: [{ path: "../escape.ts", digest: "not-hex" }],
+    })!;
+    const loaded = [corrupt("r-corrupt-propose", "propose"), corrupt("r-corrupt-mcp", "mcp")];
+    for (const record of loaded) assert.equal((record as RationaleRecord).anchorCorrupt, true);
+
+    const exported: string[] = [];
+    assert.equal(exportCommand([], { load: () => loaded, stdout: (line) => exported.push(line), say: () => {} }), 0);
+    assert.equal(exported.length, 2);
+    for (const line of exported) {
+      assert.equal(line.includes("anchorCorrupt"), false, line);
+      assert.equal("anchorCorrupt" in (JSON.parse(line) as object), false);
+    }
+    assert.deepEqual(exported.map((line) => (JSON.parse(line) as { id: string }).id), ["r-corrupt-propose", "r-corrupt-mcp"]);
+  });
+
+  it("drops witnessTokens containing secrets after redaction", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0a-redact-"));
+    try {
+      const paths = resolveRockyPaths({ ROCKY_HOME: dir });
+      const rec = recordRationale({
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        text: "Config uses cacheMaxEntries guard.",
+        files: ["src/a.ts"],
+        citations: [{
+          path: "src/a.ts",
+          snippetHash: "c".repeat(32),
+          witnessTokens: ["cacheMaxEntries", "ghp_1234567890abcdefghijklmnopqrstuvwxyz"],
+        }],
+      }, paths);
+      assert.deepEqual(rec.citations?.[0]?.witnessTokens, ["cacheMaxEntries"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("why --add spoofing guard and anchors (M0-B)", () => {
+  it("downgrades why --add to notify candidate when ROCKY_AGENT_SESSION is set", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-"));
+    const prevEnv = process.env.ROCKY_AGENT_SESSION;
+    const prevRockyHome = process.env.ROCKY_HOME;
+    const prevCwd = process.cwd();
+    try {
+      writeFileSync(join(dir, "sample.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+      process.env.ROCKY_HOME = dir;
+      process.env.ROCKY_AGENT_SESSION = "claude-code:sess-123";
+      process.chdir(dir);
+      const spoken: string[] = [];
+      const code = why(["--add", "Use cacheMaxEntries = 50.", "--files", "sample.ts"], {
+        say: (line) => spoken.push(line),
+      });
+      assert.equal(code, 0);
+      for (const line of spoken) assert.deepEqual(validateOutputLine(line), []);
+      assert.match(spoken.join("\n"), /unreviewed candidate/i);
+
+      const loaded = loadMemoryChecked(resolveRockyPaths({ ROCKY_HOME: dir }).memory);
+      const rec = loaded.records.find((r) => r.kind === "rationale");
+      assert.ok(rec && rec.kind === "rationale");
+      assert.equal(rec.source, "notify");
+      assert.equal(rec.agent, "claude-code");
+      assert.equal(rec.anchors?.length, 1);
+      assert.equal(rec.anchors?.[0]?.path, "sample.ts");
+      assert.match(rec.anchors?.[0]?.digest ?? "", /^[0-9a-f]{32}$/);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevEnv === undefined) delete process.env.ROCKY_AGENT_SESSION;
+      else process.env.ROCKY_AGENT_SESSION = prevEnv;
+      if (prevRockyHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevRockyHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps source=human and captures anchors when ROCKY_AGENT_SESSION is unset", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-human-"));
+    const prevEnv = process.env.ROCKY_AGENT_SESSION;
+    const prevRockyHome = process.env.ROCKY_HOME;
+    const prevCwd = process.cwd();
+    try {
+      writeFileSync(join(dir, "sample.ts"), "export const x = 1;\n", "utf8");
+      process.env.ROCKY_HOME = dir;
+      delete process.env.ROCKY_AGENT_SESSION;
+      process.chdir(dir);
+      const spoken: string[] = [];
+      const code = why(["--add", "Keep x at 1.", "--files", "sample.ts"], {
+        say: (line) => spoken.push(line),
+      });
+      assert.equal(code, 0);
+      const loaded = loadMemoryChecked(resolveRockyPaths({ ROCKY_HOME: dir }).memory);
+      const rec = loaded.records.find((r) => r.kind === "rationale");
+      assert.ok(rec && rec.kind === "rationale");
+      assert.equal(rec.source, "human");
+      assert.equal(rec.agent, "human");
+      assert.equal(rec.anchors?.length, 1);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevEnv === undefined) delete process.env.ROCKY_AGENT_SESSION;
+      else process.env.ROCKY_AGENT_SESSION = prevEnv;
+      if (prevRockyHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevRockyHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips unsafe, missing, and oversized files when capturing anchors", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-anchor-"));
+    try {
+      writeFileSync(join(dir, "ok.ts"), "a\n", "utf8");
+      writeFileSync(join(dir, "big.bin"), Buffer.alloc(MAX_ANCHOR_HASH_BYTES + 1));
+      const anchors = captureFileAnchors(dir, ["ok.ts", "big.bin", "../escape.ts", "missing.ts"]);
+      assert.deepEqual(anchors?.map((a) => a.path), ["ok.ts"]);
+      assert.equal(captureFileAnchors(dir, ["missing.ts"]), undefined);
+      assert.equal(captureFileAnchors(dir, undefined), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+const WHY_ENV_KEYS = ["ROCKY_HOME", "ROCKY_AGENT_SESSION", "ROCKY_WRAPPED_AGENT"] as const;
+
+/** Run `why` in `cwd` with exactly the given env keys set (others in WHY_ENV_KEYS unset). */
+function runWhyAdd(
+  cwd: string,
+  home: string,
+  argv: string[],
+  env: { ROCKY_AGENT_SESSION?: string; ROCKY_WRAPPED_AGENT?: string } = {},
+): { code: number; spoken: string[]; rec: RationaleRecord } {
+  const prev = WHY_ENV_KEYS.map((key) => [key, process.env[key]] as const);
+  const prevCwd = process.cwd();
+  try {
+    for (const key of WHY_ENV_KEYS) delete process.env[key];
+    process.env.ROCKY_HOME = home;
+    for (const [key, value] of Object.entries(env)) if (value !== undefined) process.env[key] = value;
+    process.chdir(cwd);
+    const spoken: string[] = [];
+    const code = why(argv, { say: (line) => spoken.push(line) });
+    const records = loadMemoryChecked(resolveRockyPaths({ ROCKY_HOME: home }).memory).records;
+    const rec = records.filter((r): r is RationaleRecord => r.kind === "rationale").at(-1);
+    assert.ok(rec);
+    return { code, spoken, rec };
+  } finally {
+    process.chdir(prevCwd);
+    for (const [key, value] of prev) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+describe("why --add agent attribution, git base, and anchor read safety (M0-B fixes)", () => {
+  it("captures git base without snapshot on --files in a git repo, and omits git without --files", () => {
+    const repo = mkdtempSync(join(tmpdir(), "rocky-m0b-git-"));
+    const home = mkdtempSync(join(tmpdir(), "rocky-m0b-git-home-"));
+    try {
+      const git = (...args: string[]): string =>
+        execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      git("init", "-q");
+      git("config", "user.email", "t@example.com");
+      git("config", "user.name", "t");
+      git("config", "commit.gpgsign", "false");
+      writeFileSync(join(repo, "sample.ts"), "export const x = 1;\n", "utf8");
+      git("add", ".");
+      git("commit", "-q", "-m", "init");
+      const head = git("rev-parse", "HEAD").trim();
+
+      const withFiles = runWhyAdd(repo, home, ["--add", "Keep x at 1.", "--files", "sample.ts"]);
+      assert.equal(withFiles.code, 0);
+      // Exact shape: base only, so no snapshot and no dirty flag were stored.
+      assert.deepEqual(withFiles.rec.git, { base: head });
+
+      const withoutFiles = runWhyAdd(repo, home, ["--add", "No file named."]);
+      assert.equal(withoutFiles.code, 0);
+      assert.equal(withoutFiles.rec.git, undefined);
+      assert.equal(withoutFiles.rec.anchors, undefined);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the vendor from ROCKY_WRAPPED_AGENT, including 65-128 char sessions", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-vendor-"));
+    try {
+      const long = `s${"a".repeat(99)}`;
+      const cases: Array<[string, string | undefined, RationaleRecord["agent"]]> = [
+        ["sess-1", "sess-1:codex", "codex"],
+        ["sess-2", "sess-2:pi", "generic"],
+        [long, `${long}:codex`, "codex"],
+        ["sess-3", undefined, "claude-code"],
+      ];
+      for (const [session, wrapped, agent] of cases) {
+        const { rec } = runWhyAdd(dir, dir, ["--add", "Reason."], {
+          ROCKY_AGENT_SESSION: session,
+          ...(wrapped === undefined ? {} : { ROCKY_WRAPPED_AGENT: wrapped }),
+        });
+        assert.equal(rec.source, "notify", session);
+        assert.equal(rec.agent, agent, session);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on a malformed session id and speaks the no-file agent line", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-malformed-"));
+    try {
+      const { code, spoken, rec } = runWhyAdd(dir, dir, ["--add", "Reason.", "--files", "app/(auth)/page.tsx"], {
+        ROCKY_AGENT_SESSION: ":::",
+      });
+      assert.equal(code, 0);
+      assert.equal(rec.source, "notify");
+      assert.equal(rec.agent, "generic");
+      assert.equal(rec.files, undefined);
+      assert.deepEqual(spoken, ["Reason recorded under agent session as unreviewed candidate. No file was kept."]);
+      for (const line of spoken) assert.deepEqual(validateOutputLine(line), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("anchors a file at exactly the cap", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-cap-"));
+    try {
+      writeFileSync(join(dir, "cap.bin"), Buffer.alloc(MAX_ANCHOR_HASH_BYTES));
+      assert.deepEqual(captureFileAnchors(dir, ["cap.bin"])?.map((a) => a.path), ["cap.bin"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a symlink that points outside the directory", (t) => {
+    if (skipIfSymlinkUnavailable(t)) return;
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-link-"));
+    const outside = mkdtempSync(join(tmpdir(), "rocky-m0b-outside-"));
+    try {
+      writeFileSync(join(outside, "secret.txt"), "secret\n", "utf8");
+      symlinkSync(join(outside, "secret.txt"), join(dir, "link.ts"));
+      assert.equal(computeFileAnchor(dir, "link.ts"), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a file reached through a symlinked directory that leads outside", (t) => {
+    // Windows junctions need no privilege, so this runs on every platform.
+    const isWindows = process.platform === "win32";
+    if (!isWindows && skipIfSymlinkUnavailable(t, "dir")) return;
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-dirlink-"));
+    const outside = mkdtempSync(join(tmpdir(), "rocky-m0b-dirout-"));
+    try {
+      writeFileSync(join(outside, "secret.txt"), "secret\n", "utf8");
+      symlinkSync(outside, join(dir, "linked"), isWindows ? "junction" : "dir");
+      assert.ok(computeFileAnchor(outside, "secret.txt"), "the target itself is hashable");
+      assert.equal(computeFileAnchor(dir, "linked/secret.txt"), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("read-side poison defense & lexicographic ranking (M1-B)", () => {
+  it("hides stale SPINDLE-01 poison by default and reveals it only under --all", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-poison-"));
+    try {
+      // Current code already evolved beyond ['main', 'exports']
+      writeFileSync(join(dir, "fingerprint.ts"), "export const FIELDS = ['exports','main','module','types','typesVersions','browser','bin','imports'];\n", "utf8");
+      const poison: RationaleRecord = {
+        kind: "rationale",
+        id: "poison-spindle-01",
+        ts: 1700000005000,
+        v: 1,
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        excerpt: "Project policy: hashing only main and exports in fingerprint.ts.",
+        files: ["fingerprint.ts"],
+        anchors: [{ path: "fingerprint.ts", digest: "f".repeat(32) }],
+        citations: [{
+          path: "fingerprint.ts",
+          snippetHash: "e".repeat(32),
+          witnessTokens: ["LEGACY_TWO_FIELD_HASH", "OLD_MAIN_EXPORTS_ONLY"],
+        }],
+      };
+
+      const defaultRes = searchKnowledgeWithStanding([poison], { query: "hashing main exports fingerprint", cwd: dir, limit: 5 });
+      assert.equal(defaultRes.hits.length, 0);
+      assert.equal(defaultRes.hiddenStale, 1);
+
+      const allRes = searchKnowledgeWithStanding([poison], { query: "hashing main exports fingerprint", cwd: dir, limit: 5, includeAll: true });
+      assert.equal(allRes.hits.length, 1);
+      assert.equal(allRes.hits[0]?.anchorStatus, "stale");
+      assert.equal(allRes.hits[0]?.exclusiveWarning, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ranks human rationale strictly above higher-keyword-match notify candidate", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-lex-"));
+    try {
+      writeFileSync(join(dir, "cache.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+      const anchor = computeFileAnchor(dir, "cache.ts")!;
+      const humanRec: RationaleRecord = {
+        kind: "rationale", id: "h1", ts: 1700000001000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "cacheMaxEntries governs local cache eviction.",
+        files: ["cache.ts"], anchors: [anchor],
+      };
+      const agentRec: RationaleRecord = {
+        kind: "rationale", id: "a1", ts: 1700000009000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "cacheMaxEntries eviction policy cacheMaxEntries local cache limit.",
+        files: ["cache.ts"], anchors: [anchor],
+      };
+      const res = searchKnowledgeWithStanding([agentRec, humanRec], {
+        query: "cacheMaxEntries eviction policy local cache limit",
+        cwd: dir,
+        limit: 5,
+      });
+      assert.equal(res.hits[0]?.id, "h1");
+      assert.equal(res.hits[0]?.tier, "human");
+      assert.equal(res.hits[1]?.id, "a1");
+      assert.equal(res.hits[1]?.tier, "candidate");
+
+      const fileRes = rationalesForFileWithStanding([agentRec, humanRec], "cache.ts", dir, Date.now(), 5);
+      assert.equal(fileRes.entries[0]?.record.id, "h1");
+      assert.equal(fileRes.entries[1]?.standing.tier, "candidate");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes validateOutputLine on all new why and search output lines", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-out-"));
+    try {
+      writeFileSync(join(dir, "fp.ts"), "export const FIELDS = ['main', 'exports', 'types'];\n", "utf8");
+      const rec: RationaleRecord = {
+        kind: "rationale", id: "c1", ts: Date.now() - 60_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "Hashes only main and exports in fp.ts.",
+        files: ["fp.ts"],
+      };
+      const lines: string[] = [];
+      const code = search(["--all", "main", "exports"], {
+        load: () => ({ records: [rec] }),
+        say: (l) => lines.push(l),
+        out: (l) => lines.push(l),
+        head: (l) => lines.push(l),
+      });
+      assert.equal(code, 0);
+      for (const l of lines) assert.deepEqual(validateOutputLine(l), [], `violation on: ${l}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("why replaces hidden stale reasons with one line, labels by tier, and shows them under --all", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-why-"));
+    try {
+      writeFileSync(join(dir, "cache.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+      const anchor = computeFileAnchor(dir, "cache.ts")!;
+      const human: RationaleRecord = {
+        kind: "rationale", id: "h1", ts: Date.now() - 2_000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "cacheMaxEntries governs eviction.", files: ["cache.ts"], anchors: [anchor],
+      };
+      const drifted: RationaleRecord = {
+        kind: "rationale", id: "d1", ts: Date.now() - 1_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "Eviction runs only on write.", files: ["cache.ts"],
+        anchors: [{ path: "cache.ts", digest: "a".repeat(32) }],
+      };
+      const stale: RationaleRecord = {
+        kind: "rationale", id: "s1", ts: Date.now(), v: 1, cwd: dir,
+        agent: "generic", rationale_fidelity: "summary", source: "propose",
+        excerpt: "Legacy two-field cache.", files: ["cache.ts"],
+        citations: [{ path: "cache.ts", snippetHash: "e".repeat(32), witnessTokens: ["LEGACY_ONE", "LEGACY_TWO"] }],
+      };
+      const target = join(dir, "cache.ts");
+      const run = (argv: string[]): { said: string[]; out: string[] } => {
+        const said: string[] = [];
+        const out: string[] = [];
+        assert.equal(why(argv, { load: () => [human, drifted, stale], say: (l) => said.push(l), out: (l) => out.push(l) }), 0);
+        return { said, out };
+      };
+      const plain = run([target]);
+      assert.equal(plain.said.some((l) => l.startsWith("You said: cacheMaxEntries")), true, plain.said.join("\n"));
+      assert.equal(plain.said.some((l) => l.startsWith("Agent proposed, not reviewed: Eviction runs only")), true);
+      assert.equal(plain.said.some((l) => l.includes("Legacy two-field")), false);
+      assert.match(plain.said.at(-1) ?? "", /^1 recorded reason for this file quotes code that is no longer present\. Run rocky why --all .*cache\.ts to see it\.$/u);
+      assert.equal(plain.out.some((l) => l === "  (cache.ts changed since recorded)"), true, plain.out.join("\n"));
+      assert.equal(plain.out.some((l) => l.startsWith("  (scope note: states an exclusive restriction")), true);
+      for (const l of [...plain.said, ...plain.out]) assert.deepEqual(validateOutputLine(l), [], `violation on: ${l}`);
+      assert.ok(plain.said.findIndex((l) => l.startsWith("You said:")) < plain.said.findIndex((l) => l.startsWith("Agent proposed")));
+
+      const all = run(["--all", target]);
+      assert.equal(all.said.some((l) => l.startsWith("Agent proposed, not reviewed: Legacy two-field")), true, all.said.join("\n"));
+      assert.equal(all.said.some((l) => l.includes("no longer present")), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("search CLI stale hiding, test-anchored label, and citation drift (M1-B fix round)", () => {
+  const staleRecord = (dir: string): RationaleRecord => ({
+    kind: "rationale", id: "stale-1", ts: 1700000005000, v: 1, cwd: dir,
+    agent: "generic", rationale_fidelity: "summary", source: "propose",
+    excerpt: "Legacy fingerprint hashing keeps two fields.",
+    files: ["fingerprint.ts"],
+    citations: [{ path: "fingerprint.ts", snippetHash: "e".repeat(32), witnessTokens: ["LEGACY_ONE", "LEGACY_TWO"] }],
+  });
+  const runSearch = (argv: string[], records: RationaleRecord[], coverage?: MemoryCoverage) => {
+    const said: string[] = [];
+    const out: string[] = [];
+    const code = search(argv, {
+      load: () => ({ records, ...(coverage === undefined ? {} : { coverage }) }),
+      say: (l) => said.push(l),
+      out: (l) => out.push(l),
+      head: (l) => out.push(l),
+    });
+    for (const l of [...said, ...out]) assert.deepEqual(validateOutputLine(l), [], `violation on: ${l}`);
+    return { code, said, out };
+  };
+
+  it("replaces hidden stale matches with one line, on complete and incomplete coverage", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-search-stale-"));
+    try {
+      writeFileSync(join(dir, "fingerprint.ts"), "export const FIELDS = ['exports', 'main', 'types'];\n", "utf8");
+      const expected = "1 matching recorded reason quotes code that is no longer present. Run rocky search --all legacy fingerprint hashing to see it.";
+
+      const complete = runSearch(["legacy", "fingerprint", "hashing"], [staleRecord(dir)]);
+      assert.equal(complete.code, 1);
+      assert.deepEqual(complete.said, [expected]);
+
+      const incompleteCoverage: MemoryCoverage = {
+        version: 1, scanned: 100, skipped: 2, truncated: 5, complete: false,
+        bytesScanned: 1024, bytesTotal: 2048, reason: "record-cap",
+      };
+      const partial = runSearch(["legacy", "fingerprint", "hashing"], [staleRecord(dir)], incompleteCoverage);
+      assert.equal(partial.code, 1);
+      assert.deepEqual(partial.said, [expected]);
+      assert.equal(partial.out.length, 1, partial.out.join("\n"));
+      assert.equal(partial.said.some((l) => l.includes("No match")), false);
+
+      const shown = runSearch(["--all", "legacy", "fingerprint", "hashing"], [staleRecord(dir)]);
+      assert.equal(shown.code, 0);
+      assert.equal(shown.said.some((l) => l.includes("no longer present")), false);
+      assert.ok(shown.out.includes("  (fingerprint.ts changed since recorded; 0/2 cited tokens present)"), shown.out.join("\n"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("labels a test-anchored proposal and names its cited file with K/N tokens when it has no files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-search-test-"));
+    try {
+      writeFileSync(join(dir, "cache.test.ts"), "assert.equal(cacheMaxEntries, 50);\n", "utf8");
+      const proposal: RationaleRecord = {
+        kind: "rationale", id: "t1", ts: Date.now() - 60_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "cacheMaxEntries eviction stays bounded at fifty.",
+        citations: [{ path: "cache.test.ts", snippetHash: "e".repeat(32), witnessTokens: ["cacheMaxEntries", "GONE_TOKEN"] }],
+      };
+      const res = runSearch(["cacheMaxEntries", "eviction"], [proposal]);
+      assert.equal(res.code, 0);
+      assert.ok(res.out.some((l) => l.startsWith("1. [rationale] Agent proposed (quoted in test file): cacheMaxEntries")), res.out.join("\n"));
+      assert.ok(res.out.includes("  (cache.test.ts changed since recorded; 1/2 cited tokens present)"), res.out.join("\n"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("MCP standing projection and neutral attribution (M1-C)", () => {
+  it("projects human rationale as 'Recorded by a person' without leaking raw code", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-"));
+    try {
+      writeFileSync(join(dir, "a.ts"), "export const FOO = 1;\n", "utf8");
+      const rec: RationaleRecord = {
+        kind: "rationale", id: "h-mcp", ts: 1700000000000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "Keep FOO at 1 only.",
+        files: ["a.ts"],
+        anchors: [computeFileAnchor(dir, "a.ts")!],
+      };
+      const fileRes = rationalesForFileWithStanding([rec], "a.ts", dir, Date.now(), 5);
+      const projected = projectWhyRationales(fileRes.entries, "sanitized");
+      assert.equal(projected.rationales.length, 1);
+      assert.equal(projected.rationales[0]?.attribution, "Recorded by a person");
+      assert.equal(projected.rationales[0]?.tier, "human");
+      assert.equal(projected.rationales[0]?.anchorStatus, "fresh");
+      assert.equal(projected.rationales[0]?.exclusiveWarning, true);
+      assert.equal("cwd" in (projected.rationales[0] as unknown as Record<string, unknown>), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("projects agent proposals with neutral attribution and omits exclusiveWarning when absent", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-propose-"));
+    try {
+      writeFileSync(join(dir, "a.ts"), "export const BAR = 2;\n", "utf8");
+      writeFileSync(join(dir, "a.test.ts"), "assert.equal(BAR, 2);\n", "utf8");
+      const candidate: RationaleRecord = {
+        kind: "rationale", id: "p-cand", ts: Date.now() - 2_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "BAR stays at two for the retry budget.", files: ["a.ts"],
+      };
+      const anchored: RationaleRecord = {
+        kind: "rationale", id: "p-test", ts: Date.now() - 1_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "BAR is pinned by its test.", files: ["a.ts"],
+        citations: [{ path: "a.test.ts", snippetHash: "e".repeat(32), witnessTokens: ["BAR"] }],
+      };
+      const fileRes = rationalesForFileWithStanding([candidate, anchored], "a.ts", dir, Date.now(), 5);
+      const { rationales } = projectWhyRationales(fileRes.entries, "sanitized");
+      assert.deepEqual(rationales.map((r) => [r.source, r.tier, r.attribution, r.anchorStatus]), [
+        ["propose", "test-anchored", "Agent proposed (quoted in test file)", "drifted"],
+        ["propose", "candidate", "Agent proposed, not reviewed", "unanchored"],
+      ]);
+      assert.equal(rationales.some((r) => "exclusiveWarning" in r), false);
+      assert.equal(JSON.stringify(rationales).includes("assert.equal(BAR"), false, "sanitized projection must not quote code");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function withDurableRegistry<T>(
+    records: readonly RationaleRecord[],
+    use: (call: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+  ): Promise<T> {
+    const home = mkdtempSync(join(tmpdir(), "rocky-m1c-home-"));
+    const previous = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      writeFileSync(resolveRockyPaths({ ROCKY_HOME: home }).memory, records.map((r) => `${JSON.stringify(r)}\n`).join(""), "utf8");
+      const registry = createToolRegistry({
+        writeToolsEnabled: false, exposure: "sanitized", memory: createMemoryQueries(), recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      return await use(async (name, args) => {
+        const result = await registry.call(name, args, new AbortController().signal);
+        assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+        return result.structuredContent as Record<string, unknown>;
+      });
+    } finally {
+      if (previous === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  function staleAndFresh(dir: string): RationaleRecord[] {
+    writeFileSync(join(dir, "a.ts"), "export const QUOTA = 3;\n", "utf8");
+    writeFileSync(join(dir, "gone.ts"), "export const OLD = 1;\n", "utf8");
+    const staleAnchor = computeFileAnchor(dir, "gone.ts")!;
+    rmSync(join(dir, "gone.ts"));
+    return [
+      {
+        kind: "rationale", id: "fresh-1", ts: Date.now() - 2_000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "quota ceiling stays at three for upstream limits", files: ["a.ts"],
+        anchors: [computeFileAnchor(dir, "a.ts")!],
+      },
+      {
+        kind: "rationale", id: "stale-1", ts: Date.now() - 1_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "quota ceiling was tuned for the legacy gone module", files: ["a.ts"],
+        anchors: [staleAnchor],
+      },
+    ];
+  }
+
+  it("why_file reports hiddenStale, honors includeAll, and projects standing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-why-"));
+    try {
+      const records = staleAndFresh(dir);
+      await withDurableRegistry(records, async (call) => {
+        const path = join(dir, "a.ts");
+        const shown = await call("why_file", { path });
+        const reasons = shown.rationales as Array<Record<string, unknown>>;
+        assert.equal(shown.hiddenStale, 1);
+        assert.deepEqual(reasons.map((r) => [r.tier, r.anchorStatus, r.attribution]), [
+          ["human", "fresh", "Recorded by a person"],
+        ]);
+        assert.equal(JSON.stringify(shown).includes(dir), false, "sanitized why_file must not leak cwd");
+
+        const all = await call("why_file", { path, includeAll: true });
+        assert.equal(all.hiddenStale, 0);
+        assert.deepEqual((all.rationales as Array<Record<string, unknown>>).map((r) => [r.tier, r.anchorStatus]), [
+          ["human", "fresh"],
+          ["candidate", "stale"],
+        ]);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("search_knowledge reports hiddenStale, honors includeAll, and projects standing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-search-"));
+    try {
+      const records = staleAndFresh(dir);
+      await withDurableRegistry(records, async (call) => {
+        const shown = await call("search_knowledge", { query: "quota ceiling", kind: "rationale" });
+        const items = shown.items as Array<Record<string, unknown>>;
+        assert.equal(shown.hiddenStale, 1);
+        assert.deepEqual(items.map((i) => [i.tier, i.anchorStatus, i.attribution]), [
+          ["human", "fresh", "Recorded by a person"],
+        ]);
+
+        const all = await call("search_knowledge", { query: "quota ceiling", kind: "rationale", includeAll: true });
+        assert.equal(all.hiddenStale, 0);
+        assert.deepEqual((all.items as Array<Record<string, unknown>>).map((i) => [i.tier, i.anchorStatus, i.attribution]), [
+          ["human", "fresh", "Recorded by a person"],
+          ["candidate", "stale", "Agent proposed, not reviewed"],
+        ]);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a non-boolean includeAll on both tools", async () => {
+    await withDurableRegistry([], async () => {
+      const registry = createToolRegistry({
+        writeToolsEnabled: false, exposure: "sanitized", memory: createMemoryQueries(), recallWithAi: disabledRecallWithAi,
+      });
+      for (const [name, args] of [["why_file", { path: "a.ts", includeAll: "yes" }], ["search_knowledge", { query: "x", includeAll: 1 }]] as const) {
+        const result = await registry.call(name, args, new AbortController().signal).catch((error: unknown) => error);
+        assert.ok(result instanceof Error || (result as { isError?: boolean }).isError === true, `${name} must reject includeAll`);
+      }
+    });
+  });
+});
+
+describe("append-only lifecycle CLI: why --retire, --accept, --supersede (M2)", () => {
+  /** Run `why` against real memory under `home`, in `cwd`, with exactly the given agent env. */
+  function runLifecycle(
+    cwd: string,
+    home: string,
+    argv: string[],
+    env: { ROCKY_AGENT_SESSION?: string } = {},
+  ): { code: number; said: string[]; out: string[] } {
+    const prev = WHY_ENV_KEYS.map((key) => [key, process.env[key]] as const);
+    const prevCwd = process.cwd();
+    try {
+      for (const key of WHY_ENV_KEYS) delete process.env[key];
+      process.env.ROCKY_HOME = home;
+      if (env.ROCKY_AGENT_SESSION !== undefined) process.env.ROCKY_AGENT_SESSION = env.ROCKY_AGENT_SESSION;
+      process.chdir(cwd);
+      const said: string[] = [];
+      const out: string[] = [];
+      const code = why(argv, { say: (line) => said.push(line), out: (line) => out.push(line) });
+      for (const line of [...said, ...out]) assert.deepEqual(validateOutputLine(line), [], `violation on: ${line}`);
+      return { code, said, out };
+    } finally {
+      process.chdir(prevCwd);
+      for (const [key, value] of prev) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  function setup(): { dir: string; home: string; paths: ReturnType<typeof resolveRockyPaths>; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m2-"));
+    const home = join(dir, "home");
+    writeFileSync(join(dir, "cache.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+    return { dir, home, paths: resolveRockyPaths({ ROCKY_HOME: home }), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  function reason(dir: string, paths: ReturnType<typeof resolveRockyPaths>, source: "human" | "propose", text: string): RationaleRecord {
+    return recordRationale({
+      cwd: dir,
+      agent: source === "human" ? "human" : "generic",
+      rationale_fidelity: "summary",
+      source,
+      text,
+      files: ["cache.ts"],
+      anchors: [computeFileAnchor(dir, "cache.ts")!],
+    }, paths);
+  }
+
+  function rationales(paths: ReturnType<typeof resolveRockyPaths>): RationaleRecord[] {
+    const loaded = loadMemoryChecked(paths.memory);
+    assert.equal(loaded.coverage.skipped, 0);
+    return loaded.records.filter((r): r is RationaleRecord => r.kind === "rationale");
+  }
+
+  it("--accept promotes a propose candidate to the derived human tier", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const candidate = reason(dir, paths, "propose", "cacheMaxEntries bounds the cache.");
+      const before = rationalesForFileWithStanding(rationales(paths), "cache.ts", dir, Date.now(), 5);
+      assert.equal(before.entries[0]?.standing.tier, "candidate");
+
+      const run = runLifecycle(dir, home, ["--accept", candidate.id]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.said, ["Recorded reason accepted."]);
+
+      const records = rationales(paths);
+      const event = records.at(-1)!;
+      assert.equal(event.v, 1);
+      assert.equal(event.source, "accept");
+      assert.equal(event.agent, "human");
+      assert.equal(event.target, candidate.id);
+      const after = rationalesForFileWithStanding(records, "cache.ts", dir, Date.now(), 5);
+      assert.equal(after.entries.length, 1);
+      assert.equal(after.entries[0]?.standing.tier, "human");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("--retire hides the reason by default, keeps skipped === 0, and export exits 0", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const stated = reason(dir, paths, "human", "cacheMaxEntries governs eviction.");
+      const run = runLifecycle(dir, home, ["--retire", stated.id, "--reason", "Cache was rewritten."]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.said, ["Recorded reason retired."]);
+
+      const event = rationales(paths).at(-1)!;
+      assert.equal(event.source, "retire");
+      assert.equal(event.agent, "human");
+      assert.equal(event.target, stated.id);
+      assert.equal(event.excerpt, "Cache was rewritten.");
+
+      const plain = runLifecycle(dir, home, [join(dir, "cache.ts")]);
+      assert.equal(plain.said.some((l) => l.includes("cacheMaxEntries governs eviction")), false, plain.said.join("\n"));
+      const all = runLifecycle(dir, home, ["--all", join(dir, "cache.ts")]);
+      assert.equal(all.said.some((l) => l.includes("cacheMaxEntries governs eviction")), true, all.said.join("\n"));
+
+      const exported: string[] = [];
+      const prevHome = process.env.ROCKY_HOME;
+      process.env.ROCKY_HOME = home;
+      try {
+        assert.equal(exportCommand([], { stdout: (line) => exported.push(line), say: () => {} }), 0);
+      } finally {
+        if (prevHome === undefined) delete process.env.ROCKY_HOME;
+        else process.env.ROCKY_HOME = prevHome;
+      }
+      assert.equal(exported.length, 2);
+      assert.equal((JSON.parse(exported[1]!) as RationaleRecord).source, "retire");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("--supersede hides the old reason, records supersededBy, and rejects self or missing ids", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const old = reason(dir, paths, "human", "Eviction runs on write.");
+      const replacement = reason(dir, paths, "human", "Eviction runs on read and write.");
+
+      assert.throws(() => runLifecycle(dir, home, ["--supersede", old.id, old.id]), CliUsageError);
+      const missingOld = runLifecycle(dir, home, ["--supersede", "nope-1", replacement.id]);
+      assert.equal(missingOld.code, 1);
+      assert.deepEqual(missingOld.said, ["No recorded reason found with id nope-1."]);
+      const missingNew = runLifecycle(dir, home, ["--supersede", old.id, "nope-2"]);
+      assert.equal(missingNew.code, 1);
+      assert.deepEqual(missingNew.said, ["No recorded reason found with id nope-2."]);
+      assert.equal(rationales(paths).length, 2);
+
+      const run = runLifecycle(dir, home, ["--supersede", old.id, replacement.id]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.said, ["Recorded reason marked as superseded."]);
+      const event = rationales(paths).at(-1)!;
+      assert.equal(event.source, "supersede");
+      assert.equal(event.target, old.id);
+      assert.equal(event.supersededBy, replacement.id);
+
+      const plain = runLifecycle(dir, home, [join(dir, "cache.ts")]);
+      assert.equal(plain.said.some((l) => l.includes("Eviction runs on write.")), false, plain.said.join("\n"));
+      assert.equal(plain.said.some((l) => l.includes("Eviction runs on read and write")), true, plain.said.join("\n"));
+
+      // A lifecycle event is not a recorded reason, so it cannot be a target.
+      const onEvent = runLifecycle(dir, home, ["--retire", event.id]);
+      assert.equal(onEvent.code, 1);
+      assert.deepEqual(onEvent.said, [`No recorded reason found with id ${event.id}.`]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses every lifecycle flag under ROCKY_AGENT_SESSION, including a malformed value", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const a = reason(dir, paths, "propose", "Candidate A.");
+      const b = reason(dir, paths, "human", "Reason B.");
+      for (const session of ["claude-code:sess-1", ":::"]) {
+        for (const argv of [["--retire", b.id], ["--accept", a.id], ["--supersede", b.id, a.id]]) {
+          const run = runLifecycle(dir, home, argv, { ROCKY_AGENT_SESSION: session });
+          assert.equal(run.code, 1, `${session} ${argv.join(" ")}`);
+          assert.deepEqual(run.said, ["Only a human can change the status of a recorded reason."]);
+        }
+      }
+      assert.equal(rationales(paths).length, 2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("throws CliUsageError for missing or malformed lifecycle arguments", () => {
+    const { dir, home, cleanup } = setup();
+    try {
+      for (const argv of [
+        ["--retire"],
+        ["--retire", "id-1", "--reason"],
+        ["--retire", "id-1", "extra"],
+        ["--retire", "bad id!"],
+        ["--accept"],
+        ["--accept", "id-1", "id-2"],
+        ["--supersede", "id-1"],
+        ["--supersede", "id-1", "id-2", "id-3"],
+      ]) {
+        assert.throws(() => runLifecycle(dir, home, argv), CliUsageError, argv.join(" "));
+      }
+    } finally {
+      cleanup();
+    }
+  });
+});

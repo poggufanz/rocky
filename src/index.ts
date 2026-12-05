@@ -85,10 +85,11 @@ usage:
   rocky recall --ai [--] <query...>
                             --ai asks the configured local Ollama after the
                             deterministic recall.
-  rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--] <query...>
+  rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--all] [--] <query...>
                             search across all remembered knowledge by keyword,
                             including file-scoped rationales, failures, fixes,
-                            intents, notes, and explain records.
+                            intents, notes, and explain records. --all also
+                            shows hidden reasons.
   rocky attempts [<fingerprint|query>] [--all-dirs] [--limit 1..50] [--json]
                             show every attempt at a recurring error.
   rocky attempts --card <card_id> --json [--limit 1..50]
@@ -97,12 +98,19 @@ usage:
                             look up what a remembered intent became.
   rocky how [--diff] [--] <query...>
                             show how a remembered intent became code.
-  rocky why [--diff] [--] <file>
+  rocky why [--diff] [--all] [--] <file>
                             show why a remembered change touched the file.
+                            --all also shows hidden reasons (stale, retired,
+                            superseded).
   rocky why --add "<text>" [--files a.ts,b.ts]
                             record your own reason. --files names the files it
                             explains. Without --files, it attaches to the newest
                             failure or fix recorded in this directory.
+  rocky why --retire <id> [--reason "<text>"]
+  rocky why --accept <id>
+  rocky why --supersede <old-id> <new-id>
+                            change a recorded reason's status by appending a
+                            new record. Refused inside an agent session.
   rocky teach <file>[:<line>] [--ladder]
                             explain why this code exists, from a witness record
                             or local evidence.

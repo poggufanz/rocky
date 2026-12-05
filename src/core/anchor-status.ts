@@ -1,0 +1,301 @@
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
+import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
+import {
+  isLifecycleRationaleSource,
+  isSafeRepoRelativePath,
+  type CodeCitation,
+  type MemoryRecord,
+  type RationaleFileAnchor,
+  type RationaleRecord,
+} from "./memory-read.js";
+import { explainContentHash } from "./teach.js";
+
+/** Write-time cap: larger files are not hashed, so they get no anchor. */
+export const MAX_ANCHOR_HASH_BYTES = 1024 * 1024;
+/** Read-time cap: at most this many bytes per file per query; no `git` subprocess. */
+export const MAX_READ_ANCHOR_BYTES = 128 * 1024;
+/** A cited span's hash is searched this many lines either side of its recorded start. */
+const CITATION_LINE_SLACK = 25;
+/** Longer cited spans are not re-hashed at read time; witnesses still apply. */
+const MAX_CITATION_SPAN_LINES = 200;
+
+function inside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * No-follow bounded read of one repo-relative regular file under `cwd`.
+ * Returns at most `cap` bytes; `complete` is false when the file is larger.
+ * With `allowTruncated: false` an oversized file returns undefined before any
+ * open or allocation (write-time anchoring); with `true` its prefix is read
+ * (read-time witness search). Undefined when the path is unsafe, missing, a
+ * symlink, resolves outside `cwd`, or changes during the read (identity
+ * recheck as in `readConsentedFileBytes`).
+ */
+function readSafePrefix(
+  root: string | undefined,
+  relPath: string,
+  cap: number,
+  allowTruncated: boolean,
+): { bytes: Buffer; complete: boolean } | undefined {
+  if (root === undefined || !isSafeRepoRelativePath(relPath)) return undefined;
+  try {
+    const target = resolve(root, relPath);
+    if (!inside(root, target)) return undefined;
+    const pre = lstatSync(target, { bigint: true });
+    if (!regularDescriptorSafe(pre) || (!allowTruncated && pre.size > BigInt(cap))) return undefined;
+    // A symlinked ancestor directory can still lead outside the root.
+    if (!inside(root, realpathSync(target))) return undefined;
+    const fd = openSync(target, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!regularDescriptorSafe(opened) || !sameFilesystemIdentity(pre, opened)) return undefined;
+      const complete = opened.size <= BigInt(cap);
+      if (!complete && !allowTruncated) return undefined;
+      // Sized to the file; one byte past a complete file detects growth during the read.
+      const buf = Buffer.alloc(complete ? Number(opened.size) + 1 : cap);
+      let offset = 0;
+      while (offset < buf.byteLength) {
+        const read = readSync(fd, buf, offset, buf.byteLength - offset, null);
+        if (read <= 0) break;
+        offset += read;
+      }
+      if (complete && BigInt(offset) > opened.size) return undefined;
+      const after = fstatSync(fd, { bigint: true });
+      if (!sameFilesystemIdentity(opened, after) || after.size !== opened.size) return undefined;
+      return { bytes: buf.subarray(0, offset), complete };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // fail-open for the caller: unreadable reads as absent.
+    return undefined;
+  }
+}
+
+/** Real path of `cwd`, or undefined when it cannot be resolved (reads then report absent). */
+function realRoot(cwd: string): string | undefined {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    // fail-open for the caller: an unresolvable root reads as absent.
+    return undefined;
+  }
+}
+
+function digestOf(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex").slice(0, 32);
+}
+
+/**
+ * sha256/32 of one repo-relative regular file under `cwd`; undefined when the
+ * path is unsafe, a symlink, resolves outside `cwd`, changes during the read,
+ * or exceeds the cap.
+ */
+export function computeFileAnchor(cwd: string, relPath: string): RationaleFileAnchor | undefined {
+  const read = readSafePrefix(realRoot(cwd), relPath, MAX_ANCHOR_HASH_BYTES, false);
+  // fail-open: an unreadable or oversized file gets no anchor; the reason is still recorded.
+  if (read === undefined || !read.complete) return undefined;
+  return { path: relPath, digest: digestOf(read.bytes) };
+}
+
+/** Anchors for every readable named file, or undefined when none was named or none could be hashed. */
+export function captureFileAnchors(cwd: string, files: readonly string[] | undefined): RationaleFileAnchor[] | undefined {
+  if (files === undefined) return undefined;
+  const anchors = files.flatMap((file) => computeFileAnchor(cwd, file) ?? []);
+  return anchors.length === 0 ? undefined : anchors;
+}
+
+export type RationaleTier = "human" | "test-anchored" | "candidate";
+export type AnchorStatus = "fresh" | "drifted" | "stale" | "unanchored";
+export interface LifecycleState { retired: boolean; accepted: boolean; supersededBy?: string; promoted: boolean }
+/** Per-query read of one file. `digest` is undefined when the file exceeded `MAX_READ_ANCHOR_BYTES`. */
+export interface CachedFileRead { exists: boolean; digest?: string; content: string; lines: string[] }
+export interface RationaleStanding {
+  tier: RationaleTier;
+  status: AnchorStatus;
+  hidden: boolean;
+  lifecycle: LifecycleState;
+  witnessMatched: number;
+  witnessTotal: number;
+  exclusiveWarning: boolean;
+}
+
+const EXCLUSIVE_QUANTIFIER_RE = /\b(?:only|never|always|exclusively|solely|must\s+not|do\s+not\s+include|hanya)\b/iu;
+const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^./]+$/i;
+const MISSING_FILE: CachedFileRead = { exists: false, content: "", lines: [] };
+
+export function hasExclusiveQuantifier(text: string): boolean {
+  return EXCLUSIVE_QUANTIFIER_RE.test(text);
+}
+
+export function isTestFilePath(path: string): boolean {
+  return TEST_FILE_RE.test(path.replace(/\\/gu, "/"));
+}
+
+/** One `realpathSync(cwd)` per query: keyed on the query's file cache so it lives exactly as long. */
+const queryRoots = new WeakMap<Map<string, CachedFileRead>, Map<string, string | undefined>>();
+
+function queryRoot(cwd: string, cache: Map<string, CachedFileRead>): string | undefined {
+  let roots = queryRoots.get(cache);
+  if (roots === undefined) {
+    roots = new Map();
+    queryRoots.set(cache, roots);
+  }
+  if (!roots.has(cwd)) roots.set(cwd, realRoot(cwd));
+  return roots.get(cwd);
+}
+
+function readBoundedFile(cwd: string, relPath: string, cache: Map<string, CachedFileRead>): CachedFileRead {
+  const key = `${cwd}\0${relPath.replace(/\\/gu, "/")}`;
+  const cached = cache.get(key);
+  if (cached !== undefined) return cached;
+  const read = readSafePrefix(queryRoot(cwd, cache), relPath, MAX_READ_ANCHOR_BYTES, true);
+  let entry = MISSING_FILE;
+  if (read !== undefined) {
+    const content = read.bytes.toString("utf8");
+    // Preflight ruling: a truncated prefix is searched for witnesses but never compared as a digest.
+    entry = {
+      exists: true,
+      ...(read.complete ? { digest: digestOf(read.bytes) } : {}),
+      content,
+      lines: content.split(/\r?\n/u),
+    };
+  }
+  cache.set(key, entry);
+  return entry;
+}
+
+/** Folds human lifecycle events by target id. Agent-authored lifecycle records never change standing. */
+export function foldRationaleLifecycle(records: readonly MemoryRecord[]): Map<string, LifecycleState> {
+  const states = new Map<string, LifecycleState>();
+  for (const record of records) {
+    if (record.kind !== "rationale" || !isLifecycleRationaleSource(record.source)) continue;
+    if (record.agent !== "human" || record.target === undefined) continue;
+    const prev = states.get(record.target) ?? { retired: false, accepted: false, promoted: false };
+    switch (record.source) {
+      case "retire": states.set(record.target, { ...prev, retired: true }); break;
+      case "accept": states.set(record.target, { ...prev, accepted: true }); break;
+      case "supersede":
+        states.set(record.target, {
+          ...prev,
+          retired: true,
+          ...(record.supersededBy === undefined ? {} : { supersededBy: record.supersededBy }),
+        });
+        break;
+      case "promote": states.set(record.target, { ...prev, promoted: true }); break;
+    }
+  }
+  return states;
+}
+
+/** True when the recorded span hash is found within ±CITATION_LINE_SLACK lines of the recorded start. */
+function snippetMatches(citation: CodeCitation, file: CachedFileRead): boolean {
+  if (citation.lineStart === undefined) return false;
+  const span = (citation.lineEnd ?? citation.lineStart) - citation.lineStart + 1;
+  if (span < 1 || span > MAX_CITATION_SPAN_LINES) return false;
+  const first = Math.max(0, citation.lineStart - 1 - CITATION_LINE_SLACK);
+  const last = Math.min(file.lines.length - span, citation.lineStart - 1 + CITATION_LINE_SLACK);
+  for (let start = first; start <= last; start += 1) {
+    if (explainContentHash(file.lines.slice(start, start + span).join("\n")) === citation.snippetHash) return true;
+  }
+  return false;
+}
+
+interface CitationCheck { exists: boolean; snippetMatched: boolean; matched: number; total: number; intact: boolean }
+
+function checkCitation(citation: CodeCitation, cwd: string, cache: Map<string, CachedFileRead>): CitationCheck {
+  const file = readBoundedFile(cwd, citation.path, cache);
+  const total = citation.witnessTokens.length;
+  if (!file.exists) return { exists: false, snippetMatched: false, matched: 0, total, intact: false };
+  const snippetMatched = snippetMatches(citation, file);
+  const matched = citation.witnessTokens.filter((token) => file.content.includes(token)).length;
+  const intact = snippetMatched || (total > 0 && matched * 2 >= total);
+  return { exists: true, snippetMatched, matched, total, intact };
+}
+
+/**
+ * Derives a rationale's standing at read time from its source, human
+ * lifecycle events, and live anchor state. Never reads a stored authority.
+ */
+export function evaluateRationaleStanding(
+  record: RationaleRecord,
+  lifecycle: ReadonlyMap<string, LifecycleState>,
+  cwd: string,
+  fileCache: Map<string, CachedFileRead>,
+): RationaleStanding {
+  const life = lifecycle.get(record.id) ?? { retired: false, accepted: false, promoted: false };
+  const exclusiveWarning = hasExclusiveQuantifier(record.excerpt);
+  const humanTier = record.source === "human" || life.accepted;
+  if (record.anchorCorrupt === true) {
+    return {
+      tier: humanTier ? "human" : "candidate",
+      status: "stale",
+      hidden: true,
+      lifecycle: life,
+      witnessMatched: 0,
+      witnessTotal: 0,
+      exclusiveWarning,
+    };
+  }
+
+  const anchors = record.anchors ?? [];
+  const anchorReads = anchors.map((anchor) => ({ anchor, file: readBoundedFile(cwd, anchor.path, fileCache) }));
+  const anchorsMissing = anchorReads.some(({ file }) => !file.exists);
+  const anchorsMatch = anchorReads.every(({ anchor, file }) => file.digest !== undefined && file.digest === anchor.digest);
+  const checks = (record.citations ?? []).map((citation) => ({ citation, check: checkCitation(citation, cwd, fileCache) }));
+  const witnessMatched = checks.reduce((sum, { check }) => sum + check.matched, 0);
+  const witnessTotal = checks.reduce((sum, { check }) => sum + check.total, 0);
+
+  const allIntact = checks.every(({ check }) => check.intact);
+
+  let status: AnchorStatus;
+  // Every citation must stand on its own: one intact citation never masks a dead
+  // one, and a citation with no witnesses stands only on its snippet hash.
+  if (anchorsMissing || !allIntact) {
+    status = "stale";
+  } else if (checks.length > 0) {
+    const allSnippets = checks.every(({ check }) => check.snippetMatched);
+    status = (anchors.length > 0 ? anchorsMatch : allSnippets) ? "fresh" : "drifted";
+  } else if (anchors.length > 0) {
+    status = anchorsMatch ? "fresh" : "drifted";
+  } else {
+    status = "unanchored";
+  }
+
+  const testAnchored = record.source === "propose" && status !== "stale" && allIntact &&
+    checks.some(({ citation, check }) => isTestFilePath(citation.path) && check.intact);
+  const tier: RationaleTier = humanTier ? "human" : testAnchored ? "test-anchored" : "candidate";
+
+  return {
+    tier,
+    status,
+    hidden: life.retired || life.promoted || status === "stale",
+    lifecycle: life,
+    witnessMatched,
+    witnessTotal,
+    exclusiveWarning,
+  };
+}
+
+/** The file a rationale's standing speaks about: first anchor, then first citation, then first named file. */
+export function rationaleStandingPath(record: RationaleRecord): string | undefined {
+  return record.anchors?.[0]?.path ?? record.citations?.[0]?.path ?? record.files?.[0];
+}
+
+/** Slot 0 is reserved for the Wave 2 "repo-invariant" tier. */
+export function tierRank(tier: RationaleTier): number {
+  return tier === "human" ? 1 : tier === "test-anchored" ? 2 : 3;
+}
+
+export function driftRank(status: AnchorStatus): number {
+  return status === "fresh" ? 0 : status === "unanchored" ? 1 : status === "drifted" ? 2 : 3;
+}
+
+export function compareRationaleStandings(a: RationaleStanding, b: RationaleStanding): number {
+  return tierRank(a.tier) - tierRank(b.tier) || driftRank(a.status) - driftRank(b.status);
+}
