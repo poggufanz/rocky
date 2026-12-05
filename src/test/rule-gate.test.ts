@@ -206,6 +206,15 @@ describe("rule gate (M3-A)", () => {
         files,
       }), ctx);
       assert.equal(rejectCode(uncited), "low_specificity");
+      for (const name of ["cacheHelper.ts", "cache_helper.ts"]) {
+        writeFileSync(join(dir, "src", name), CACHE_SRC, "utf8");
+        const pathOnly = validateRuleProposal(proposal({
+          claim: `Validate user input carefully in src/${name} before processing data.`,
+          files: [`src/${name}`],
+          quotes: [{ path: `src/${name}`, text: QUOTE }],
+        }), ctx);
+        assert.equal(rejectCode(pathOnly), "low_specificity", name);
+      }
       const named = validateRuleProposal(proposal({ claim: "The cache.ts helper keeps shouldRemind pure and side-effect free for callers." }), ctx);
       assert.equal(named.ok, true, JSON.stringify(named));
     });

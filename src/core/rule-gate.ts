@@ -81,7 +81,8 @@ const WITNESS_RE =
 
 /** camelCase / PascalCase with an inner capital, snake_case, or ALLCAPS; at least 4 chars. */
 function isSpecificIdentifier(word: string): boolean {
-  if (word.length < 4 || KEYWORDS.has(word.toLowerCase())) return false;
+  // Anchored to identifier characters: a dotted or slashed path is never an identifier.
+  if (word.length < 4 || !/^[A-Za-z_$][\w$]*$/u.test(word) || KEYWORDS.has(word.toLowerCase())) return false;
   return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word) || /^[A-Z][A-Z0-9]{3,}$/u.test(word);
 }
 
