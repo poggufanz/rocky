@@ -347,4 +347,21 @@ describe("T0 overlay fix round 1 (M5-A)", () => {
     assert.equal(projected.items[1].invariantId, undefined);
     assert.equal(projected.items[2].invariantId, undefined);
   });
+
+  it("records the invariantId clip under sanitized exposure and drops a blank kept prefix", () => {
+    const base = { ts: 1, kind: "rationale" as const, snippet: "s", score: 1, tier: "repo-invariant" as const };
+    const projected = projectKnowledgeHits([
+      // A long high-entropy-looking run that sanitizing may collapse: the clip must still be recorded.
+      { ...base, id: "dddd4444", invariantId: "A1b2C3d4".repeat(MAX_FIELD_BYTES) },
+      // Overflow hidden past a blank kept prefix: no empty id may be emitted.
+      { ...base, id: "eeee5555", invariantId: `${" ".repeat(MAX_FIELD_BYTES * 2)}x` },
+      { ...base, id: "ffff6666", invariantId: `${" ".repeat(MAX_FIELD_BYTES * 4)}x` },
+    ], "sanitized");
+    assert.equal(projected.items.length, 3);
+    const long = projected.items[0];
+    assert.ok(long.invariantId !== undefined && Buffer.byteLength(long.invariantId, "utf8") <= MAX_FIELD_BYTES);
+    assert.ok(long.truncatedFields.includes("invariantId"), JSON.stringify(long.truncatedFields));
+    assert.equal(projected.items[1].invariantId, undefined);
+    assert.equal(projected.items[2].invariantId, undefined);
+  });
 });

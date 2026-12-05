@@ -1339,9 +1339,13 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const tier = RATIONALE_TIERS.has(rawTier) ? rawTier as RationaleTier : undefined;
     const anchorStatus = ANCHOR_STATUSES.has(rawAnchorStatus) ? rawAnchorStatus as AnchorStatus : undefined;
     const exclusiveWarning = kind === "rationale" && raw.exclusiveWarning === true;
-    // Bounded at entry: twice the field cap still lets projectText see and record the clip.
-    const invariantId = tier === "repo-invariant" && typeof raw.invariantId === "string" && raw.invariantId.trim().length > 0
-      ? raw.invariantId.slice(0, MAX_FIELD_BYTES * 2)
+    // Bounded before any scan. One char past twice the field cap lets projectText's input bound see and record the
+    // clip even when sanitizing later collapses the text; a blank kept prefix carries no id and is dropped.
+    const boundedInvariantId = tier === "repo-invariant" && typeof raw.invariantId === "string"
+      ? raw.invariantId.slice(0, MAX_FIELD_BYTES * 2 + 1)
+      : undefined;
+    const invariantId = boundedInvariantId !== undefined && boundedInvariantId.slice(0, MAX_FIELD_BYTES * 2).trim().length > 0
+      ? boundedInvariantId
       : undefined;
     return {
       id,
