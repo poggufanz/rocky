@@ -2,7 +2,8 @@ import { Buffer } from "node:buffer";
 import { dictionaryRankPortFromConfig, type DictionaryRankPort } from "../ai/dictionary-ai.js";
 import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
-import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFile, type DictionaryHit, type NoteHit } from "../core/dictionary.js";
+import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
+import type { AnchorStatus, RationaleTier } from "../core/anchor-status.js";
 import { isCompleteMemoryCoverage, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, sameCwd } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
 import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
@@ -642,13 +643,56 @@ function linkedReasonEvidence(record: RationaleRecord): string {
   return `  (rationale id=${record.id}, ${ago(record.ts)}, agent=${record.agent}, fidelity=${record.rationale_fidelity})`;
 }
 
-/** Stated reasons that name the queried file. `why` calls this last, after every disclosure line. */
+/** Who stands behind a file-scoped reason, derived from its standing, never from a stored field. */
+export function rationaleTierLabel(tier: RationaleTier): string {
+  switch (tier) {
+    case "human": return "You said";
+    case "test-anchored": return "Agent proposed (quoted in test file)";
+    case "candidate": return "Agent proposed, not reviewed";
+  }
+}
+
+/** The drift note under a reason whose anchored file no longer matches what was recorded. */
+export function rationaleDriftLine(file: string, matched: number, total: number): string {
+  return `  (${file} changed since recorded${total > 0 ? `; ${matched}/${total} cited tokens present` : ""})`;
+}
+
+export const RATIONALE_SCOPE_NOTE =
+  "  (scope note: states an exclusive restriction without a repo invariant; check current source before omitting cases.)";
+
+/** Drift and scope notes shared by `why` and `search`, after the reason's own evidence line. */
+export function rationaleStandingNotes(
+  support: (line: string) => void,
+  standing: { status?: AnchorStatus; exclusiveWarning?: boolean; witnessMatched?: number; witnessTotal?: number },
+  file: string | undefined,
+): void {
+  if ((standing.status === "drifted" || standing.status === "stale") && file !== undefined) {
+    support(terminalSafe(
+      rationaleDriftLine(terminalSafe(file, MAX_PATH_DISPLAY_BYTES), standing.witnessMatched ?? 0, standing.witnessTotal ?? 0),
+      MAX_OUTPUT_LINE_BYTES,
+    ));
+  }
+  if (standing.exclusiveWarning === true) support(RATIONALE_SCOPE_NOTE);
+}
+
+/** Stated reasons that name the queried file, best standing first. `why` calls this last, after every disclosure line. */
 function sayFileRationales(
   speak: (line: string) => void,
   support: (line: string) => void,
-  reasons: readonly RationaleRecord[],
+  entries: readonly FileRationaleEntry[],
 ): void {
-  for (const reason of reasons) sayRationale(speak, support, reason, reasonEvidence(reason));
+  for (const { record, standing } of entries) {
+    const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
+    speak(terminalSafe(`${rationaleTierLabel(standing.tier)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
+    support(terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
+    rationaleStandingNotes(support, standing, record.anchors?.[0]?.path ?? record.citations?.[0]?.path ?? record.files?.[0]);
+  }
+}
+
+/** The one line that stands in for file-scoped reasons hidden because their quoted code is gone. */
+function hiddenStaleWhyLine(count: number, safePath: string): string {
+  const one = count === 1;
+  return `${count} recorded reason${one ? "" : "s"} for this file ${one ? "quotes" : "quote"} code that is no longer present. Run rocky why --all ${safePath} to see ${one ? "it" : "them"}.`;
 }
 
 /** Newest failure/fix in this cwd within the fix-linker's own window — same evidence basis, not a guess. */
@@ -980,13 +1024,16 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   }
   let path: string;
   let showDiff = false;
+  let includeAll = false;
   try {
     const parsed = parseQueryArgs(argv, {
       allowDiff: true,
-      usage: "rocky why [--diff] [--] <file>",
+      allowAll: true,
+      usage: "rocky why [--diff] [--all] [--] <file>",
     });
     path = parsed.query;
     showDiff = parsed.diff;
+    includeAll = parsed.all === true;
   } catch (error) {
     const code = reportCliUsage(error, speak, support);
     if (code !== undefined) return code;
@@ -1018,7 +1065,12 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       : evidenceResult.matches;
   // Reasons the human or an agent stated for exactly this file (`--files`). They
   // are spoken last, so no disclosure line below can be pushed out by one.
-  const fileRationales = rationalesForFile(memory, path, process.cwd(), now, MAX_FILE_RATIONALES);
+  const { entries: fileRationales, hiddenStale } = rationalesForFileWithStanding(
+    memory, path, process.cwd(), now, MAX_FILE_RATIONALES, { includeAll },
+  );
+  const sayHiddenStale = (): void => {
+    if (hiddenStale > 0 && !includeAll) speak(terminalSafe(hiddenStaleWhyLine(hiddenStale, safePath), MAX_OUTPUT_LINE_BYTES));
+  };
   const cardResult = readChangeCards(path, deps.cards);
   const hasCards = (cardResult?.cards.length ?? 0) > 0;
   if (hits.length === 0) {
@@ -1054,11 +1106,12 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       // examined every record, and no record that might hide this path still leave one fact: no
       // record names the file. Say that and no more, and not even that when a stated reason or
       // change card does.
-      if (fileRationales.length === 0 && !hasCards) {
+      if (fileRationales.length === 0 && hiddenStale === 0 && !hasCards) {
         speak(terminalSafe(`No record names "${safePath}". It is not known whether an agent touched it.`, MAX_OUTPUT_LINE_BYTES));
       }
     }
     sayFileRationales(speak, support, fileRationales);
+    sayHiddenStale();
     sayChangeCards(cardResult, safePath, now, speak, support);
     return 0;
   }
@@ -1109,6 +1162,7 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
     }
   }
   sayFileRationales(speak, support, fileRationales);
+  sayHiddenStale();
   sayChangeCards(cardResult, safePath, now, speak, support);
   return 0;
 }

@@ -4,6 +4,13 @@ import { whyFile } from "./memory-query.js";
 import type { MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { matchConcepts } from "./concepts.js";
 import { CS_CONCEPT_IDS } from "./cs-explain.js";
+import {
+  compareRationaleStandings,
+  evaluateRationaleStanding,
+  foldRationaleLifecycle,
+  type CachedFileRead,
+  type RationaleStanding,
+} from "./anchor-status.js";
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const QUIZ_MIN_AGE_MS = 24 * 60 * 60 * 1000;
@@ -66,16 +73,55 @@ export function triplesForFile(records: readonly MemoryRecord[], path: string, l
   return whyFile(records, path, limit);
 }
 
+export interface FileRationaleEntry { record: RationaleRecord; standing: RationaleStanding }
+export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenStale: number }
+
 /**
- * Stated reasons (the human's `why --add --files` and the notify lane's
- * `--files`) whose file list names `path`, newest first. Agent-log reasons are
- * excluded: only a speaker who named files scopes a reason to them.
+ * Stated reasons (the human's `why --add --files`, the notify lane's `--files`,
+ * and agent proposals) whose file list names `path`, ranked by derived standing:
+ * tier first (human, test-anchored, candidate), then anchor drift, then newest.
+ * Agent-log reasons are excluded: only a speaker who named files scopes a reason to them.
  *
  * Identity is exact: both spellings resolve through `canonicalPath` against
  * their own cwd (the record's for a stored file, `cwd` for the queried path),
  * the same rule the gate and the pre-push nudge use. No suffix, no basename, so
  * this can only under-match, never hand a reason to a file it did not name.
+ *
+ * Hidden reasons (stale anchors, retired, promoted) are dropped unless
+ * `includeAll`; `hiddenStale` counts the stale ones so the caller can say so.
+ * Anchors resolve against the record's own cwd, where they were captured.
  */
+export function rationalesForFileWithStanding(
+  records: readonly MemoryRecord[],
+  path: string,
+  cwd: string,
+  now: number,
+  limit: number,
+  options?: { includeAll?: boolean },
+): FileRationalesResult {
+  const target = canonicalPath(path, { cwd });
+  if (target.length === 0) return { entries: [], hiddenStale: 0 };
+  const lifecycle = foldRationaleLifecycle(records);
+  const fileCache = new Map<string, CachedFileRead>();
+  let hiddenStale = 0;
+  const entries: FileRationaleEntry[] = [];
+  for (const record of records) {
+    if (record.kind !== "rationale") continue;
+    if (record.source !== "human" && record.source !== "notify" && record.source !== "propose") continue;
+    if (!Array.isArray(record.files) || !isOperationalMemoryRecord(record, now)) continue;
+    if (!record.files.some((file) => canonicalPath(file, { cwd: record.cwd }) === target)) continue;
+    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+    if (standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
+    if (standing.hidden && options?.includeAll !== true) continue;
+    entries.push({ record, standing });
+  }
+  entries.sort((a, b) => compareRationaleStandings(a.standing, b.standing)
+    || b.record.ts - a.record.ts
+    || a.record.id.localeCompare(b.record.id));
+  return { entries: entries.slice(0, Math.max(0, limit)), hiddenStale };
+}
+
+/** Records-only view of `rationalesForFileWithStanding`, for callers that render no standing. */
 export function rationalesForFile(
   records: readonly MemoryRecord[],
   path: string,
@@ -83,17 +129,7 @@ export function rationalesForFile(
   now: number,
   limit: number,
 ): RationaleRecord[] {
-  const target = canonicalPath(path, { cwd });
-  if (target.length === 0) return [];
-  return records
-    .filter((record): record is RationaleRecord =>
-      record.kind === "rationale"
-      && (record.source === "human" || record.source === "notify")
-      && Array.isArray(record.files)
-      && isOperationalMemoryRecord(record, now)
-      && record.files.some((file) => canonicalPath(file, { cwd: record.cwd }) === target))
-    .sort((a, b) => b.ts - a.ts || a.id.localeCompare(b.id))
-    .slice(0, Math.max(0, limit));
+  return rationalesForFileWithStanding(records, path, cwd, now, limit).entries.map((entry) => entry.record);
 }
 
 function basename(path: string): string {

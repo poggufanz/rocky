@@ -13,10 +13,18 @@ import {
 } from "./fingerprint.js";
 import { isAgentEnvelopeText } from "./envelope.js";
 import {
+  evaluateRationaleStanding,
+  foldRationaleLifecycle,
+  type AnchorStatus,
+  type CachedFileRead,
+  type RationaleTier,
+} from "./anchor-status.js";
+import {
   boundTripleRecord,
   canonicalPath,
   differentAgentSession,
   getMemoryFingerprintIndex,
+  isLifecycleRationaleSource,
   isOperationalMemoryRecord,
   isTripleAgent,
   linkBasisRank,
@@ -25,7 +33,7 @@ import {
   pathIdentityHash,
   sameCwd,
 } from "./memory-read.js";
-import type { AgentStamp, FailureRecord, FixRecord, GuardRecord, LinkBasis, LinkConfidence, MemoryCoverage, MemoryRecord, RationaleFidelity, TripleRecord } from "./memory-read.js";
+import type { AgentStamp, FailureRecord, FixRecord, GuardRecord, LinkBasis, LinkConfidence, MemoryCoverage, MemoryRecord, RationaleFidelity, RationaleRecord, TripleRecord } from "./memory-read.js";
 
 export interface RecallQuery { query: string; limit?: number; cwd?: string; now?: number }
 /**
@@ -63,7 +71,16 @@ export interface MemoryStats {
   guardByRule?: Record<string, number>;
 }
 export interface LinkQuery { cwd: string; now?: number; windowMs?: number; agent: AgentStamp | undefined }
-export interface KnowledgeSearchQuery { query: string; kind?: "failure" | "fix" | "triple" | "note" | "rationale" | "explain"; limit?: number; now?: number }
+export interface KnowledgeSearchQuery {
+  query: string;
+  kind?: "failure" | "fix" | "triple" | "note" | "rationale" | "explain";
+  limit?: number;
+  now?: number;
+  /** Fallback base for anchor reads when a rationale record carries no cwd. */
+  cwd?: string;
+  /** Keep hidden (stale, retired, promoted) rationales in the result. */
+  includeAll?: boolean;
+}
 export interface KnowledgeSearchHit {
   id: string;
   ts: number;
@@ -76,6 +93,12 @@ export interface KnowledgeSearchHit {
   truncatedFiles?: number;
   complete?: boolean;
   coverageStatus?: "complete" | "truncated" | "unknown";
+  /** Derived at read time by `searchKnowledgeWithStanding`; rationale hits only. */
+  tier?: RationaleTier;
+  anchorStatus?: AnchorStatus;
+  exclusiveWarning?: boolean;
+  witnessMatched?: number;
+  witnessTotal?: number;
 }
 
 // A caller can copy fields from a canonical hit, but cannot manufacture this
@@ -797,10 +820,80 @@ function extractRelevantSnippet(text: string, queryTokens: Set<string>, maxChars
   return `${prefix}${text.slice(start, end).trim()}${suffix}`;
 }
 
+interface RankedKnowledge {
+  hits: KnowledgeSearchHit[];
+  limit: number;
+  rationales: Map<string, RationaleRecord>;
+}
+
 export function searchKnowledge(
   records: readonly MemoryRecord[],
   input: KnowledgeSearchQuery,
 ): KnowledgeSearchHit[] {
+  const ranked = rankKnowledge(records, input);
+  return ranked.hits.slice(0, ranked.limit);
+}
+
+/** Candidate rationale hits whose standing is evaluated: the top raw-score window, so anchor I/O stays bounded. */
+const STANDING_WINDOW_MIN = 60;
+
+function standingDriftRank(status: AnchorStatus | undefined): number {
+  return status === "drifted" ? 1 : status === "stale" ? 2 : 0;
+}
+
+/**
+ * `searchKnowledge` plus derived rationale standing: hidden rationales (stale,
+ * retired, promoted) are dropped unless `includeAll`, `hiddenStale` counts the
+ * stale ones, and hits sort lexicographically by hidden, tier bucket (agent
+ * candidates last), anchor drift, then raw score and recency. A keyword score
+ * never lifts a candidate above a human or test-anchored reason.
+ */
+export function searchKnowledgeWithStanding(
+  records: readonly MemoryRecord[],
+  input: KnowledgeSearchQuery,
+): { hits: KnowledgeSearchHit[]; hiddenStale: number } {
+  const ranked = rankKnowledge(records, input);
+  const lifecycle = foldRationaleLifecycle(records);
+  const fileCache = new Map<string, CachedFileRead>();
+  let hiddenStale = 0;
+  const scored: Array<{ hit: KnowledgeSearchHit; hidden: boolean }> = [];
+  for (const hit of ranked.hits.slice(0, Math.max(ranked.limit * 3, STANDING_WINDOW_MIN))) {
+    const record = hit.kind === "rationale" ? ranked.rationales.get(hit.id) : undefined;
+    if (record === undefined) {
+      scored.push({ hit, hidden: false });
+      continue;
+    }
+    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
+    if (standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
+    if (standing.hidden && input.includeAll !== true) continue;
+    scored.push({
+      hit: {
+        ...hit,
+        tier: standing.tier,
+        anchorStatus: standing.status,
+        exclusiveWarning: standing.exclusiveWarning,
+        witnessMatched: standing.witnessMatched,
+        witnessTotal: standing.witnessTotal,
+      },
+      hidden: standing.hidden,
+    });
+  }
+  const hits = scored
+    .sort((a, b) => Number(a.hidden) - Number(b.hidden)
+      || Number(a.hit.tier === "candidate") - Number(b.hit.tier === "candidate")
+      || standingDriftRank(a.hit.anchorStatus) - standingDriftRank(b.hit.anchorStatus)
+      || b.hit.score - a.hit.score
+      || b.hit.ts - a.hit.ts)
+    .slice(0, ranked.limit)
+    .map(({ hit }) => hit);
+  return { hits, hiddenStale };
+}
+
+function rankKnowledge(
+  records: readonly MemoryRecord[],
+  input: KnowledgeSearchQuery,
+): RankedKnowledge {
+  const rationales = new Map<string, RationaleRecord>();
   const limit = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
   const now = input.now ?? Date.now();
   const queryTokenSet = queryTokens(input.query);
@@ -837,6 +930,8 @@ export function searchKnowledge(
   for (const sourceRecord of uniqueRecords(records)) {
     const record = sourceRecord.kind === "triple" ? boundTripleRecord(sourceRecord) : sourceRecord;
     if (!isOperationalMemoryRecord(record, now)) continue;
+    // Lifecycle events (retire, accept, supersede, promote) change standing; they are not reasons themselves.
+    if (record.kind === "rationale" && isLifecycleRationaleSource(record.source)) continue;
     if (record.kind === "failure" && wants("failure")) {
       const parts = [record.cmd];
       if (record.excerpt) parts.push(record.excerpt);
@@ -881,7 +976,9 @@ export function searchKnowledge(
     } else if (record.kind === "rationale" && wants("rationale")) {
       const isLinkedToKnownParent = (record.links?.tripleId && knownTripleIds.has(record.links.tripleId))
         || (record.links?.failureId && knownFailureIds.has(record.links.failureId));
-      if (!isLinkedToKnownParent || input.kind === "rationale") {
+      // A file-scoped reason is its own answer even when it also joins a parent's snippet.
+      const fileScoped = Array.isArray(record.files) && record.files.length > 0;
+      if (!isLinkedToKnownParent || fileScoped || input.kind === "rationale") {
         const parts: string[] = [];
         if (record.excerpt) parts.push(record.excerpt);
         if (record.files && record.files.length > 0) parts.push(record.files.join(", "));
@@ -1061,6 +1158,7 @@ export function searchKnowledge(
       if (score > 0) hits.push({ id: record.id, ts: record.ts, kind: "note", snippet, score, source: "note" });
     } else if (record.kind === "rationale") {
       if (score > 0) {
+        rationales.set(record.id, record);
         hits.push({
           id: record.id,
           ts: record.ts,
@@ -1088,7 +1186,7 @@ export function searchKnowledge(
   }
 
   hits.push(...[...failureHits.values()].map(({ hit }) => hit));
-  return hits.sort((a, b) => b.score - a.score || b.ts - a.ts).slice(0, limit);
+  return { hits: hits.sort((a, b) => b.score - a.score || b.ts - a.ts), limit, rationales };
 }
 
 export function fetchRecord(records: readonly MemoryRecord[], id: string): MemoryRecord | undefined {

@@ -1,10 +1,12 @@
 /**
- * `rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--] <query...>`
+ * `rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--all] [--] <query...>`
  *
  * Full-knowledge deterministic search across Rocky's local memory (CLI parity
  * with MCP `search_knowledge`). Finds file-scoped rationales, failures, fixes,
  * triples, notes, and explain records by keyword even before you know which
- * file owns a convention.
+ * file owns a convention. Rationale hits rank by derived standing (human and
+ * test-anchored before agent candidates); reasons whose quoted code is gone are
+ * hidden behind one line unless `--all`.
  */
 
 import { describeMemoryCoverage } from "../core/coverage.js";
@@ -16,7 +18,7 @@ import {
   type MemoryRecord,
 } from "../core/memory-read.js";
 import {
-  searchKnowledge,
+  searchKnowledgeWithStanding,
   type KnowledgeSearchHit,
   type KnowledgeSearchQuery,
 } from "../core/memory-query.js";
@@ -25,6 +27,7 @@ import { truncateUtf8 } from "../mcp/privacy.js";
 import { detail, elapsed, heading, isVerbose, say } from "../ui/rocky.js";
 import { safeTerminalLine } from "../ui/sanitize.js";
 import { CliUsageError, reportCliUsage } from "./cli-args.js";
+import { rationaleStandingNotes, rationaleTierLabel } from "./dictionary.js";
 
 export type SearchKind = NonNullable<KnowledgeSearchQuery["kind"]>;
 
@@ -45,12 +48,14 @@ const MAX_SNIPPET_BYTES = 440;
 const MAX_FILES_DISPLAY_BYTES = 220;
 
 export const SEARCH_USAGE =
-  "rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--] <query...>";
+  "rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--all] [--] <query...>";
 
 export interface ParsedSearchArgs {
   query: string;
   kind?: SearchKind;
   limit: number;
+  /** Present only when `--all` was given. */
+  all?: true;
 }
 
 export interface SearchCommandDeps {
@@ -65,6 +70,7 @@ export function parseSearchArgs(argv: readonly string[]): ParsedSearchArgs {
   let terminated = false;
   let kind: SearchKind | undefined;
   let limit: number | undefined;
+  let all = false;
   const query: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -104,6 +110,13 @@ export function parseSearchArgs(argv: readonly string[]): ParsedSearchArgs {
       i += 1;
       continue;
     }
+    if (!terminated && token === "--all") {
+      if (all || query.length > 0) {
+        throw new CliUsageError("unexpected option: --all", SEARCH_USAGE);
+      }
+      all = true;
+      continue;
+    }
     if (!terminated && token.startsWith("-")) {
       throw new CliUsageError(`unexpected option: ${token}`, SEARCH_USAGE);
     }
@@ -114,7 +127,14 @@ export function parseSearchArgs(argv: readonly string[]): ParsedSearchArgs {
     query: query.join(" ").trim(),
     ...(kind === undefined ? {} : { kind }),
     limit: limit ?? DEFAULT_LIMIT,
+    ...(all ? { all: true as const } : {}),
   };
+}
+
+/** The one line that stands in for matching reasons hidden because their quoted code is gone. */
+function hiddenStaleSearchLine(count: number, query: string): string {
+  const one = count === 1;
+  return `${count} matching recorded reason${one ? "" : "s"} ${one ? "quotes" : "quote"} code that is no longer present. Run rocky search --all ${query} to see ${one ? "it" : "them"}.`;
 }
 
 function terminalSafe(value: string, maximumBytes: number): string {
@@ -187,12 +207,20 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
   }
 
   const incomplete = coverage !== undefined && !isCompleteMemoryCoverage(coverage);
-  const hits = searchKnowledge(records, {
+  const includeAll = parsed.all === true;
+  const { hits, hiddenStale } = searchKnowledgeWithStanding(records, {
     query: parsed.query,
     ...(parsed.kind === undefined ? {} : { kind: parsed.kind }),
     limit: parsed.limit,
     now,
+    cwd: process.cwd(),
+    includeAll,
   });
+  const sayHiddenStale = (): void => {
+    if (hiddenStale > 0 && !includeAll) {
+      speak(terminalSafe(hiddenStaleSearchLine(hiddenStale, parsed.query), MAX_OUTPUT_LINE_BYTES));
+    }
+  };
 
   if (incomplete && coverage !== undefined) {
     support(coverageLine(coverage, records.length));
@@ -201,6 +229,10 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
   if (hits.length === 0) {
     if (incomplete) {
       speak("Memory coverage is incomplete. No match was found, but that does not prove there is none.");
+      return 1;
+    }
+    if (hiddenStale > 0 && !includeAll) {
+      sayHiddenStale();
       return 1;
     }
     const hasOperational = records.some((record) => isOperationalMemoryRecord(record, now));
@@ -215,8 +247,16 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
   speak(`Found ${hits.length} match${hits.length === 1 ? "" : "es"} in memory.`);
   for (const [index, hit] of hits.entries()) {
     const snippet = terminalSafe(hit.snippet, MAX_SNIPPET_BYTES);
-    head(terminalSafe(`${index + 1}. [${hit.kind}] ${snippet}`, MAX_OUTPUT_LINE_BYTES));
+    const label = hit.tier === undefined ? "" : `${rationaleTierLabel(hit.tier)}: `;
+    head(terminalSafe(`${index + 1}. [${hit.kind}] ${label}${snippet}`, MAX_OUTPUT_LINE_BYTES));
     support(formatMeta(hit, now));
+    if (hit.tier !== undefined) {
+      rationaleStandingNotes(support, { ...hit, status: hit.anchorStatus }, hit.filesCovered?.[0]);
+    }
   }
+  sayHiddenStale();
   return 0;
 }
+
+/** Short name for `searchCommand`. */
+export const search = searchCommand;

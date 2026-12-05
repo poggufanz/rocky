@@ -79,6 +79,7 @@ const FILESYSTEM_MUTATIONS = new Set([
   "utimes", "utimesSync", "write", "writeFile", "writeFileSync", "writeSync", "writev", "writevSync",
 ]);
 const READ_ONLY_OPEN_SYNC_PATHS = new Set([
+  "core/anchor-status.ts",
   "core/memory-read.ts",
   "desk/cards-read.ts",
 ]);
@@ -145,6 +146,10 @@ test("MCP source graph reaches only explicitly allowlisted read-only modules; wr
   const allowed = new Set([
     "commands/mcp.ts",
     "commands/cli-args.ts",
+    // Audited read-side standing engine: bounded O_RDONLY | O_NOFOLLOW |
+    // O_NONBLOCK reads with descriptor identity checks, reached through
+    // core/dictionary.ts and core/memory-query.ts; it never writes memory or disk.
+    "core/anchor-status.ts",
     // Audited pure attempt-history grouping, card joining, and selection: reads
     // caller-supplied records and cards only, never touches the filesystem or writers.
     "core/attempt-cards.ts",

@@ -81,7 +81,7 @@ test("path identity folds Windows-origin case but keeps POSIX case distinct", ()
   assert.equal(triplesForFile([posix], "src/app.ts").length, 0);
 });
 
-test("rationalesForFile keeps human and notify reasons that name the file, newest first, then by id", () => {
+test("rationalesForFile keeps human and notify reasons that name the file, human tier first, then newest, then by id", () => {
   const records: MemoryRecord[] = [
     rationale({ id: "old-notify", ts: NOW - 2 * DAY, source: "notify", files: ["src/a.ts"] }),
     rationale({ id: "newest-human", ts: NOW - DAY, source: "human", files: ["src/b.ts", "src/a.ts"] }),
@@ -90,7 +90,7 @@ test("rationalesForFile keeps human and notify reasons that name the file, newes
   ];
   assert.deepEqual(
     rationalesForFile(records, "src/a.ts", "/repo", NOW, 5).map((record) => record.id),
-    ["newest-human", "old-notify", "tie-a", "tie-b"],
+    ["newest-human", "tie-a", "tie-b", "old-notify"],
   );
 });
 

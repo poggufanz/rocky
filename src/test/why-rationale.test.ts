@@ -290,7 +290,7 @@ test("why <file> shows a notify-lane reason that names the file", async () => {
   const output = orderedSinks();
   assert.equal(why(["src/net.ts"], output.deps), 0);
 
-  assert.deepEqual(output.lines, ["say: Agent said: moved retry into client", "out:   (just now, claude-code)"]);
+  assert.deepEqual(output.lines, ["say: Agent proposed, not reviewed: moved retry into client", "out:   (just now, claude-code)"]);
 });
 
 test("why <file> ignores reasons for other files, suffix paths, agent-log reasons, and reasons with no files", () => {
