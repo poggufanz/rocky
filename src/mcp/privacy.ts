@@ -5,10 +5,12 @@ import type { Exposure } from "../core/config-read.js";
 import { safeOpaqueIdentifier } from "../core/mcp-write-input.js";
 import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isSafeNonNegativeInteger, isTripleAgent, MAX_TRIPLE_FILES, RATIONALE_SOURCE_PATTERN } from "../core/memory-read.js";
 import { canonicalPath } from "../core/memory-read.js";
-import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
+import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRecord, TripleRecord } from "../core/memory-read.js";
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
 import type { ExplainRecord } from "../core/memory-read.js";
+import type { AnchorStatus, RationaleTier } from "../core/anchor-status.js";
+import type { FileRationaleEntry } from "../core/dictionary.js";
 import { redactSecretsAtBoundary, replaceAnsiAndControls, stripInvisibleControls } from "../core/redact.js";
 import { configuredRockyHome } from "../core/state-paths.js";
 import { classifyPrompt, promptTitle, type PromptKind } from "../desk/card-text.js";
@@ -186,6 +188,11 @@ export interface ProjectedKnowledgeHit {
   truncatedFiles?: number;
   complete?: boolean;
   coverageStatus?: "complete" | "truncated" | "unknown";
+  /** Rationale hits only, derived at read time by `searchKnowledgeWithStanding`. */
+  tier?: RationaleTier;
+  anchorStatus?: AnchorStatus;
+  exclusiveWarning?: true;
+  attribution?: RationaleAttribution;
   truncatedFields: readonly string[];
 }
 
@@ -583,12 +590,37 @@ export function projectWhyPossible(
   return output;
 }
 
+export type RationaleAttribution =
+  | "Recorded by a person"
+  | "Agent proposed (quoted in test file)"
+  | "Agent proposed, not reviewed";
+
+/**
+ * Who stands behind a reason, in neutral third person for an agent reader:
+ * derived from the read-time tier, never from a stored field. The CLI says
+ * "You said" to its human; an MCP client is not that human.
+ */
+function rationaleAttribution(tier: RationaleTier): RationaleAttribution {
+  switch (tier) {
+    case "human": return "Recorded by a person";
+    case "test-anchored": return "Agent proposed (quoted in test file)";
+    case "candidate": return "Agent proposed, not reviewed";
+  }
+}
+
+const RATIONALE_TIERS: ReadonlySet<unknown> = new Set<RationaleTier>(["human", "test-anchored", "candidate"]);
+const ANCHOR_STATUSES: ReadonlySet<unknown> = new Set<AnchorStatus>(["fresh", "drifted", "stale", "unanchored"]);
+
 export interface ProjectedWhyRationale {
-  source: "human" | "notify";
+  source: "human" | "notify" | "propose";
   agent: string;
   ts: number;
   text: string;
   files: string[];
+  attribution: RationaleAttribution;
+  tier: RationaleTier;
+  anchorStatus: AnchorStatus;
+  exclusiveWarning?: true;
 }
 
 /**
@@ -615,16 +647,17 @@ function canonicalNamedFiles(values: readonly string[]): string[] {
  * and raw exposure shows no more than that tool already does. `truncated` says a
  * field was clipped, so a cut-short reason never passes for a whole one.
  * Agent-log reasons never get this far: only a speaker who named files scopes a
- * reason to them.
+ * reason to them. Standing (tier, anchor status, exclusive wording) is the one
+ * `rationalesForFileWithStanding` derived; no cwd, anchor, or citation leaves here.
  */
 export function projectWhyRationales(
-  records: readonly RationaleRecord[],
+  entries: readonly FileRationaleEntry[],
   exposure: Exposure,
 ): { rationales: ProjectedWhyRationale[]; truncated: boolean } {
   const truncation: Truncation = { fields: [] };
   const rationales: ProjectedWhyRationale[] = [];
-  for (const record of records) {
-    if (record.source !== "human" && record.source !== "notify") continue;
+  for (const { record, standing } of entries) {
+    if (record.source !== "human" && record.source !== "notify" && record.source !== "propose") continue;
     const at = `rationales[${rationales.length}]`;
     rationales.push({
       source: record.source,
@@ -632,6 +665,10 @@ export function projectWhyRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
+      attribution: rationaleAttribution(standing.tier),
+      tier: standing.tier,
+      anchorStatus: standing.status,
+      ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
     });
   }
   return { rationales, truncated: truncation.fields.length > 0 };
@@ -1289,6 +1326,12 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
         ? "truncated"
         : "unknown";
     }
+    // Read-time standing is meaningful only on rationale hits; an unknown value is dropped, not guessed.
+    const rawTier = kind === "rationale" ? raw.tier : undefined;
+    const rawAnchorStatus = kind === "rationale" ? raw.anchorStatus : undefined;
+    const tier = RATIONALE_TIERS.has(rawTier) ? rawTier as RationaleTier : undefined;
+    const anchorStatus = ANCHOR_STATUSES.has(rawAnchorStatus) ? rawAnchorStatus as AnchorStatus : undefined;
+    const exclusiveWarning = kind === "rationale" && raw.exclusiveWarning === true;
     return {
       id,
       ts,
@@ -1297,6 +1340,9 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
       score,
       ...(agent === undefined ? {} : { agent }),
       ...(source === undefined ? {} : { source }),
+      ...(tier === undefined ? {} : { tier }),
+      ...(anchorStatus === undefined ? {} : { anchorStatus }),
+      ...(exclusiveWarning ? { exclusiveWarning } : {}),
       ...(filesCovered === undefined ? {} : { filesCovered }),
       ...(rawTruncatedFiles === undefined && filesCoveredOmitted === 0 || !truncatedValid ? {} : { truncatedFiles: reportedTruncatedFiles }),
       ...(normalizedComplete === undefined ? {} : { complete: normalizedComplete }),
@@ -1386,6 +1432,9 @@ export function projectKnowledgeHits(
       ...(truncatedFiles === undefined ? {} : { truncatedFiles }),
       ...(complete === undefined ? {} : { complete }),
       ...(coverageStatus === undefined ? {} : { coverageStatus }),
+      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier) }),
+      ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
+      ...(hit.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
       truncatedFields: truncation.fields,
     };
     return projected;

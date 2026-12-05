@@ -20,8 +20,11 @@ import { captureFileAnchors, computeFileAnchor, MAX_ANCHOR_HASH_BYTES } from "..
 import { validateOutputLine } from "../ui/phrases.js";
 import { skipIfSymlinkUnavailable } from "./symlink-capability.js";
 import { rationalesForFileWithStanding } from "../core/dictionary.js";
-import { searchKnowledgeWithStanding } from "../core/memory-query.js";
+import { createMemoryQueries, searchKnowledgeWithStanding } from "../core/memory-query.js";
 import { search } from "../commands/search.js";
+import { projectWhyRationales } from "../mcp/privacy.js";
+import { createToolRegistry } from "../mcp/tools.js";
+import { disabledRecallWithAi } from "../ai/port.js";
 
 describe("rationale governance schema (M0-A)", () => {
   it("keeps all lifecycle and proposal sources within RATIONALE_SOURCE_PATTERN", () => {
@@ -565,5 +568,168 @@ describe("search CLI stale hiding, test-anchored label, and citation drift (M1-B
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("MCP standing projection and neutral attribution (M1-C)", () => {
+  it("projects human rationale as 'Recorded by a person' without leaking raw code", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-"));
+    try {
+      writeFileSync(join(dir, "a.ts"), "export const FOO = 1;\n", "utf8");
+      const rec: RationaleRecord = {
+        kind: "rationale", id: "h-mcp", ts: 1700000000000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "Keep FOO at 1 only.",
+        files: ["a.ts"],
+        anchors: [computeFileAnchor(dir, "a.ts")!],
+      };
+      const fileRes = rationalesForFileWithStanding([rec], "a.ts", dir, Date.now(), 5);
+      const projected = projectWhyRationales(fileRes.entries, "sanitized");
+      assert.equal(projected.rationales.length, 1);
+      assert.equal(projected.rationales[0]?.attribution, "Recorded by a person");
+      assert.equal(projected.rationales[0]?.tier, "human");
+      assert.equal(projected.rationales[0]?.anchorStatus, "fresh");
+      assert.equal(projected.rationales[0]?.exclusiveWarning, true);
+      assert.equal("cwd" in (projected.rationales[0] as unknown as Record<string, unknown>), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("projects agent proposals with neutral attribution and omits exclusiveWarning when absent", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-propose-"));
+    try {
+      writeFileSync(join(dir, "a.ts"), "export const BAR = 2;\n", "utf8");
+      writeFileSync(join(dir, "a.test.ts"), "assert.equal(BAR, 2);\n", "utf8");
+      const candidate: RationaleRecord = {
+        kind: "rationale", id: "p-cand", ts: Date.now() - 2_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "BAR stays at two for the retry budget.", files: ["a.ts"],
+      };
+      const anchored: RationaleRecord = {
+        kind: "rationale", id: "p-test", ts: Date.now() - 1_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "BAR is pinned by its test.", files: ["a.ts"],
+        citations: [{ path: "a.test.ts", snippetHash: "e".repeat(32), witnessTokens: ["BAR"] }],
+      };
+      const fileRes = rationalesForFileWithStanding([candidate, anchored], "a.ts", dir, Date.now(), 5);
+      const { rationales } = projectWhyRationales(fileRes.entries, "sanitized");
+      assert.deepEqual(rationales.map((r) => [r.source, r.tier, r.attribution, r.anchorStatus]), [
+        ["propose", "test-anchored", "Agent proposed (quoted in test file)", "drifted"],
+        ["propose", "candidate", "Agent proposed, not reviewed", "unanchored"],
+      ]);
+      assert.equal(rationales.some((r) => "exclusiveWarning" in r), false);
+      assert.equal(JSON.stringify(rationales).includes("assert.equal(BAR"), false, "sanitized projection must not quote code");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function withDurableRegistry<T>(
+    records: readonly RationaleRecord[],
+    use: (call: (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>) => Promise<T>,
+  ): Promise<T> {
+    const home = mkdtempSync(join(tmpdir(), "rocky-m1c-home-"));
+    const previous = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      writeFileSync(resolveRockyPaths({ ROCKY_HOME: home }).memory, records.map((r) => `${JSON.stringify(r)}\n`).join(""), "utf8");
+      const registry = createToolRegistry({
+        writeToolsEnabled: false, exposure: "sanitized", memory: createMemoryQueries(), recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      return await use(async (name, args) => {
+        const result = await registry.call(name, args, new AbortController().signal);
+        assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+        return result.structuredContent as Record<string, unknown>;
+      });
+    } finally {
+      if (previous === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  function staleAndFresh(dir: string): RationaleRecord[] {
+    writeFileSync(join(dir, "a.ts"), "export const QUOTA = 3;\n", "utf8");
+    writeFileSync(join(dir, "gone.ts"), "export const OLD = 1;\n", "utf8");
+    const staleAnchor = computeFileAnchor(dir, "gone.ts")!;
+    rmSync(join(dir, "gone.ts"));
+    return [
+      {
+        kind: "rationale", id: "fresh-1", ts: Date.now() - 2_000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "quota ceiling stays at three for upstream limits", files: ["a.ts"],
+        anchors: [computeFileAnchor(dir, "a.ts")!],
+      },
+      {
+        kind: "rationale", id: "stale-1", ts: Date.now() - 1_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "quota ceiling was tuned for the legacy gone module", files: ["a.ts"],
+        anchors: [staleAnchor],
+      },
+    ];
+  }
+
+  it("why_file reports hiddenStale, honors includeAll, and projects standing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-why-"));
+    try {
+      const records = staleAndFresh(dir);
+      await withDurableRegistry(records, async (call) => {
+        const path = join(dir, "a.ts");
+        const shown = await call("why_file", { path });
+        const reasons = shown.rationales as Array<Record<string, unknown>>;
+        assert.equal(shown.hiddenStale, 1);
+        assert.deepEqual(reasons.map((r) => [r.tier, r.anchorStatus, r.attribution]), [
+          ["human", "fresh", "Recorded by a person"],
+        ]);
+        assert.equal(JSON.stringify(shown).includes(dir), false, "sanitized why_file must not leak cwd");
+
+        const all = await call("why_file", { path, includeAll: true });
+        assert.equal(all.hiddenStale, 0);
+        assert.deepEqual((all.rationales as Array<Record<string, unknown>>).map((r) => [r.tier, r.anchorStatus]), [
+          ["human", "fresh"],
+          ["candidate", "stale"],
+        ]);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("search_knowledge reports hiddenStale, honors includeAll, and projects standing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1c-search-"));
+    try {
+      const records = staleAndFresh(dir);
+      await withDurableRegistry(records, async (call) => {
+        const shown = await call("search_knowledge", { query: "quota ceiling", kind: "rationale" });
+        const items = shown.items as Array<Record<string, unknown>>;
+        assert.equal(shown.hiddenStale, 1);
+        assert.deepEqual(items.map((i) => [i.tier, i.anchorStatus, i.attribution]), [
+          ["human", "fresh", "Recorded by a person"],
+        ]);
+
+        const all = await call("search_knowledge", { query: "quota ceiling", kind: "rationale", includeAll: true });
+        assert.equal(all.hiddenStale, 0);
+        assert.deepEqual((all.items as Array<Record<string, unknown>>).map((i) => [i.tier, i.anchorStatus, i.attribution]), [
+          ["human", "fresh", "Recorded by a person"],
+          ["candidate", "stale", "Agent proposed, not reviewed"],
+        ]);
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a non-boolean includeAll on both tools", async () => {
+    await withDurableRegistry([], async () => {
+      const registry = createToolRegistry({
+        writeToolsEnabled: false, exposure: "sanitized", memory: createMemoryQueries(), recallWithAi: disabledRecallWithAi,
+      });
+      for (const [name, args] of [["why_file", { path: "a.ts", includeAll: "yes" }], ["search_knowledge", { query: "x", includeAll: 1 }]] as const) {
+        const result = await registry.call(name, args, new AbortController().signal).catch((error: unknown) => error);
+        assert.ok(result instanceof Error || (result as { isError?: boolean }).isError === true, `${name} must reject includeAll`);
+      }
+    });
   });
 });
