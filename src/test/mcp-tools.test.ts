@@ -3193,10 +3193,15 @@ const proposeArgs = {
   quotes: [{ path: "src/retry.ts", text: "const MAX_RETRIES = 3;" }],
 };
 
-function proposeRegistry(options: { writeToolsEnabled: boolean; proposeRuleEnabled?: boolean; proposeRuleBroker?: ProposeRuleBroker }) {
+function proposeRegistry(options: {
+  writeToolsEnabled: boolean;
+  proposeRuleEnabled?: boolean;
+  proposeRuleBroker?: ProposeRuleBroker;
+  exposure?: "sanitized" | "raw";
+}) {
   return createToolRegistry({
     ...options,
-    exposure: "raw",
+    exposure: options.exposure ?? "raw",
     memory: createMemoryQueries(() => records),
     recallWithAi: disabledRecallWithAi,
     cards: emptyCards,
@@ -3251,6 +3256,11 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
     { ...proposeArgs, quotes: [{ path: "src/retry.ts" }] },
     { ...proposeArgs, quotes: [{ path: "src/retry.ts", text: "x", extra: 1 }] },
     { ...proposeArgs, supersedes: 7 },
+    { ...proposeArgs, supersedes: "" },
+    { ...proposeArgs, supersedes: "r".repeat(129) },
+    { ...proposeArgs, files: ["f".repeat(513)] },
+    { ...proposeArgs, quotes: [{ path: "p".repeat(513), text: "x" }] },
+    { ...proposeArgs, quotes: [{ path: "src/retry.ts", text: "t".repeat(4097) }] },
     null,
   ]) {
     await assert.rejects(tools.call("propose_rule", bad, signal), McpInvalidParamsError, JSON.stringify(bad));
@@ -3264,6 +3274,58 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
   reply = { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" };
   const declined = await tools.call("propose_rule", proposeArgs, signal);
   assert.deepEqual(declined.structuredContent, { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" });
+
+  const schemaProps = definition.inputSchema.properties as Record<string, Record<string, unknown>>;
+  assert.equal((schemaProps.files.items as Record<string, unknown>).maxLength, 512);
+  const quoteProps = (schemaProps.quotes.items as { properties: Record<string, Record<string, unknown>> }).properties;
+  assert.equal(quoteProps.path.maxLength, 512);
+  assert.equal(quoteProps.text.maxLength, 4096);
+  assert.equal(schemaProps.supersedes.maxLength, 128);
+
+  const atBounds = {
+    claim: "c".repeat(440),
+    files: ["f".repeat(512)],
+    quotes: [{ path: "p".repeat(512), text: "t".repeat(4096) }],
+    supersedes: "r".repeat(128),
+  };
+  const before = calls.length;
+  await tools.call("propose_rule", atBounds, signal);
+  assert.deepEqual(calls.slice(before), [atBounds]);
+});
+
+test("propose_rule in sanitized exposure keeps safe ids and redacts unsafe ones", async () => {
+  const signal = new AbortController().signal;
+  const safeId = "220684e7-1f45-4fe2-afd2-52cee3d882eb";
+  let reply: ProposeRuleBrokerResult = { recorded: true, id: safeId, files: ["src/retry.ts"], citations: 1 };
+  const tools = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    exposure: "sanitized",
+    proposeRuleBroker: { async propose() { return reply; } },
+  });
+  assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+    { recorded: true, id: safeId, files: ["src/retry.ts"], citations: 1 });
+
+  reply = { recorded: false, reason: "duplicate", existingId: safeId };
+  assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+    { recorded: false, reason: "duplicate", existingId: safeId });
+
+  for (const unsafe of ["api_token-abc123", "has space", "line\nbreak"]) {
+    reply = { recorded: true, id: unsafe, files: ["src/retry.ts"], citations: 1 };
+    assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+      { recorded: true, id: "[redacted]", files: ["src/retry.ts"], citations: 1 }, unsafe);
+    reply = { recorded: false, reason: "duplicate", existingId: unsafe };
+    assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+      { recorded: false, reason: "duplicate", existingId: "[redacted]" }, unsafe);
+  }
+
+  const raw = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    exposure: "raw",
+    proposeRuleBroker: { async propose() { return { recorded: true, id: "has space", files: [], citations: 0 }; } },
+  });
+  assert.equal((await raw.call("propose_rule", proposeArgs, signal)).structuredContent.id, "has space");
 });
 
 test("propose_rule without a broker declines instead of throwing", async () => {

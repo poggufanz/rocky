@@ -186,28 +186,35 @@ function parseExpectationArgs(args: unknown) {
 const PROPOSE_CLAIM_MIN = 40;
 const PROPOSE_CLAIM_MAX = 440;
 const PROPOSE_MAX_ITEMS = 3;
+// Bounds keep an oversized payload from spawning a child the hook would refuse (16 KiB stdin cap).
+// Quote text stays well above the rule gate's own limit so the gate can still return invalid_quotes.
+const PROPOSE_PATH_MAX = 512;
+const PROPOSE_QUOTE_TEXT_MAX = 4096;
+const PROPOSE_SUPERSEDES_MAX = 128;
 
 function isBoundedArray(value: unknown): value is unknown[] {
   return Array.isArray(value) && value.length >= 1 && value.length <= PROPOSE_MAX_ITEMS;
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
+function isBoundedString(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= max;
 }
+
+const isProposePath = (value: unknown): value is string => isBoundedString(value, PROPOSE_PATH_MAX);
 
 function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
   const value = objectArgs(args);
   rejectUnknown(value, ["claim", "files", "quotes", "supersedes"]);
   const { claim, files, quotes, supersedes } = value;
   if (typeof claim !== "string" || claim.length < PROPOSE_CLAIM_MIN || claim.length > PROPOSE_CLAIM_MAX
-    || !isBoundedArray(files) || !files.every(isNonEmptyString)
-    || !isBoundedArray(quotes) || (supersedes !== undefined && !isNonEmptyString(supersedes))) {
+    || !isBoundedArray(files) || !files.every(isProposePath)
+    || !isBoundedArray(quotes) || (supersedes !== undefined && !isBoundedString(supersedes, PROPOSE_SUPERSEDES_MAX))) {
     throw new McpInvalidParamsError("invalid params");
   }
   const parsedQuotes = quotes.map((quote) => {
     const item = objectArgs(quote);
     rejectUnknown(item, ["path", "text"]);
-    if (!isNonEmptyString(item.path) || !isNonEmptyString(item.text)) throw new McpInvalidParamsError("invalid params");
+    if (!isProposePath(item.path) || !isBoundedString(item.text, PROPOSE_QUOTE_TEXT_MAX)) throw new McpInvalidParamsError("invalid params");
     return { path: item.path, text: item.text };
   });
   return { claim, files: [...files], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
@@ -531,12 +538,18 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   description: "Propose a project rule backed by verbatim quotes from 1-3 tracked files. Rocky checks the quotes exist and stores it as your proposal for a human to review.",
   inputSchema: schema({
     claim: { type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX },
-    files: { type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS, items: { type: "string", minLength: 1 } },
+    files: {
+      type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
+      items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
+    },
     quotes: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      items: schema({ path: { type: "string", minLength: 1 }, text: { type: "string", minLength: 1 } }, ["path", "text"]),
+      items: schema({
+        path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
+        text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
+      }, ["path", "text"]),
     },
-    supersedes: { type: "string", minLength: 1 },
+    supersedes: { type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX },
   }, ["claim", "files", "quotes"]),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 };
