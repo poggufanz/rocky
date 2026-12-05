@@ -14,6 +14,7 @@ import { cardsFilePath } from "../listening/cards-path.js";
 import { disabledRecallWithAi, type RecallWithAiPort } from "../ai/port.js";
 import { createToolRegistry, McpInvalidParamsError, ToolExecutionError, TOOL_ENVELOPE_RESERVE_BYTES } from "../mcp/tools.js";
 import { MAX_FIELD_BYTES, MAX_RESPONSE_BYTES } from "../mcp/privacy.js";
+import { createProposeRuleBroker, type ProposeRuleBroker, type ProposeRuleBrokerResult } from "../mcp/expectation-broker.js";
 
 const records: MemoryRecord[] = [
   {
@@ -3185,3 +3186,187 @@ test("MCP tools accept agent-origin failures and mcp rationales across search, r
 });
 
 
+
+const proposeArgs = {
+  claim: "Retries stay capped at three because the upstream API bans bursts.",
+  files: ["src/retry.ts"],
+  quotes: [{ path: "src/retry.ts", text: "const MAX_RETRIES = 3;" }],
+};
+
+function proposeRegistry(options: {
+  writeToolsEnabled: boolean;
+  proposeRuleEnabled?: boolean;
+  proposeRuleBroker?: ProposeRuleBroker;
+  exposure?: "sanitized" | "raw";
+}) {
+  return createToolRegistry({
+    ...options,
+    exposure: options.exposure ?? "raw",
+    memory: createMemoryQueries(() => records),
+    recallWithAi: disabledRecallWithAi,
+    cards: emptyCards,
+  });
+}
+
+test("propose_rule is omitted by default even when writeToolsEnabled is true", async () => {
+  const signal = new AbortController().signal;
+  for (const options of [
+    { writeToolsEnabled: true },
+    { writeToolsEnabled: true, proposeRuleEnabled: false },
+    { writeToolsEnabled: false, proposeRuleEnabled: true },
+  ]) {
+    const calls: unknown[] = [];
+    const tools = proposeRegistry({
+      ...options,
+      proposeRuleBroker: { async propose(input) { calls.push(input); return { recorded: true, id: "r1", files: [], citations: 0 }; } },
+    });
+    assert.equal(tools.list().some(({ name }) => name === "propose_rule"), false);
+    await assert.rejects(tools.call("propose_rule", proposeArgs, signal), McpInvalidParamsError);
+    assert.deepEqual(calls, []);
+  }
+  assert.deepEqual(proposeRegistry({ writeToolsEnabled: true }).list().at(-1)?.name, "note_expectation");
+});
+
+test("propose_rule appears and validates schema + delegates to proposeRuleBroker when proposeRuleEnabled is true", async () => {
+  const signal = new AbortController().signal;
+  const calls: unknown[] = [];
+  let reply: ProposeRuleBrokerResult = { recorded: true, id: "rationale-proposal-1", files: ["src/retry.ts"], citations: 1 };
+  const tools = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    proposeRuleBroker: { async propose(input) { calls.push(input); return reply; } },
+  });
+  const names = tools.list().map(({ name }) => name);
+  assert.deepEqual(names.slice(-2), ["note_expectation", "propose_rule"]);
+  const definition = tools.list().find(({ name }) => name === "propose_rule");
+  assert.ok(definition);
+  assert.deepEqual(definition.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+  assert.deepEqual((definition.inputSchema as { required: string[] }).required, ["claim", "files", "quotes"]);
+  assert.ok(Object.isFrozen(definition.inputSchema));
+
+  for (const bad of [
+    { ...proposeArgs, extra: true },
+    { claim: proposeArgs.claim, files: proposeArgs.files },
+    { ...proposeArgs, claim: "too short to be a rule" },
+    { ...proposeArgs, claim: "x".repeat(441) },
+    { ...proposeArgs, files: [] },
+    { ...proposeArgs, files: ["a", "b", "c", "d"] },
+    { ...proposeArgs, files: [42] },
+    { ...proposeArgs, quotes: [] },
+    { ...proposeArgs, quotes: [{ path: "src/retry.ts" }] },
+    { ...proposeArgs, quotes: [{ path: "src/retry.ts", text: "x", extra: 1 }] },
+    { ...proposeArgs, supersedes: 7 },
+    { ...proposeArgs, supersedes: "" },
+    { ...proposeArgs, supersedes: "r".repeat(129) },
+    { ...proposeArgs, files: ["f".repeat(513)] },
+    { ...proposeArgs, quotes: [{ path: "p".repeat(513), text: "x" }] },
+    { ...proposeArgs, quotes: [{ path: "src/retry.ts", text: "t".repeat(4097) }] },
+    null,
+  ]) {
+    await assert.rejects(tools.call("propose_rule", bad, signal), McpInvalidParamsError, JSON.stringify(bad));
+  }
+  assert.deepEqual(calls, []);
+
+  const recorded = await tools.call("propose_rule", { ...proposeArgs, supersedes: "rationale-old" }, signal);
+  assert.deepEqual(calls, [{ ...proposeArgs, supersedes: "rationale-old" }]);
+  assert.deepEqual(recorded.structuredContent, { recorded: true, id: "rationale-proposal-1", files: ["src/retry.ts"], citations: 1 });
+
+  reply = { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" };
+  const declined = await tools.call("propose_rule", proposeArgs, signal);
+  assert.deepEqual(declined.structuredContent, { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" });
+
+  const schemaProps = definition.inputSchema.properties as Record<string, Record<string, unknown>>;
+  assert.equal((schemaProps.files.items as Record<string, unknown>).maxLength, 512);
+  const quoteProps = (schemaProps.quotes.items as { properties: Record<string, Record<string, unknown>> }).properties;
+  assert.equal(quoteProps.path.maxLength, 512);
+  assert.equal(quoteProps.text.maxLength, 4096);
+  assert.equal(schemaProps.supersedes.maxLength, 128);
+
+  const atBounds = {
+    claim: "c".repeat(440),
+    files: ["f".repeat(512)],
+    quotes: [{ path: "p".repeat(512), text: "t".repeat(4096) }],
+    supersedes: "r".repeat(128),
+  };
+  const before = calls.length;
+  await tools.call("propose_rule", atBounds, signal);
+  assert.deepEqual(calls.slice(before), [atBounds]);
+});
+
+test("propose_rule in sanitized exposure keeps safe ids and redacts unsafe ones", async () => {
+  const signal = new AbortController().signal;
+  const safeId = "220684e7-1f45-4fe2-afd2-52cee3d882eb";
+  let reply: ProposeRuleBrokerResult = { recorded: true, id: safeId, files: ["src/retry.ts"], citations: 1 };
+  const tools = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    exposure: "sanitized",
+    proposeRuleBroker: { async propose() { return reply; } },
+  });
+  assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+    { recorded: true, id: safeId, files: ["src/retry.ts"], citations: 1 });
+
+  reply = { recorded: false, reason: "duplicate", existingId: safeId };
+  assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+    { recorded: false, reason: "duplicate", existingId: safeId });
+
+  for (const unsafe of ["api_token-abc123", "has space", "line\nbreak"]) {
+    reply = { recorded: true, id: unsafe, files: ["src/retry.ts"], citations: 1 };
+    assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+      { recorded: true, id: "[redacted]", files: ["src/retry.ts"], citations: 1 }, unsafe);
+    reply = { recorded: false, reason: "duplicate", existingId: unsafe };
+    assert.deepEqual((await tools.call("propose_rule", proposeArgs, signal)).structuredContent,
+      { recorded: false, reason: "duplicate", existingId: "[redacted]" }, unsafe);
+  }
+
+  const raw = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    exposure: "raw",
+    proposeRuleBroker: { async propose() { return { recorded: true, id: "has space", files: [], citations: 0 }; } },
+  });
+  assert.equal((await raw.call("propose_rule", proposeArgs, signal)).structuredContent.id, "has space");
+});
+
+test("propose_rule without a broker declines instead of throwing", async () => {
+  const tools = proposeRegistry({ writeToolsEnabled: true, proposeRuleEnabled: true });
+  const result = await tools.call("propose_rule", proposeArgs, new AbortController().signal);
+  assert.deepEqual(result.structuredContent, { recorded: false, reason: "broker_failed" });
+});
+
+test("propose_rule broker spawns hook propose-rule and accepts only known replies", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-propose-broker-"));
+  try {
+    const child = join(dir, "child.mjs");
+    writeFileSync(child, [
+      "const chunks = [];",
+      "for await (const chunk of process.stdin) chunks.push(chunk);",
+      "if (process.argv.slice(2).join(' ') !== 'hook propose-rule') process.exit(2);",
+      "process.stdout.write(JSON.parse(Buffer.concat(chunks).toString('utf8')).claim);",
+    ].join("\n"));
+    const broker = createProposeRuleBroker({ execPath: process.execPath, entry: child, cwd: dir, env: process.env, timeoutMs: 5000 });
+    const signal = new AbortController().signal;
+    const send = (reply: unknown) => broker.propose({ ...proposeArgs, claim: JSON.stringify(reply) }, signal);
+    assert.deepEqual(await send({ recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1 }),
+      { recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1 });
+    assert.deepEqual(await send({ recorded: false, reason: "duplicate", existingId: "r0" }),
+      { recorded: false, reason: "duplicate", existingId: "r0" });
+    for (const reason of ["disabled", "invalid_payload", "memory_unavailable", "quote_not_found", "rate_limited"]) {
+      assert.deepEqual(await send({ recorded: false, reason }), { recorded: false, reason });
+    }
+    for (const bad of [
+      { recorded: false, reason: "made_up" },
+      { recorded: true, id: "", files: [], citations: 0 },
+      { recorded: true, id: "r1", files: "src/retry.ts", citations: 1 },
+      { recorded: true, id: "r1", files: [], citations: -1 },
+      { recorded: false, reason: "duplicate", existingId: 5 },
+      "not an object",
+    ]) {
+      assert.deepEqual(await send(bad), { recorded: false, reason: "broker_failed" }, JSON.stringify(bad));
+    }
+    assert.deepEqual(await createProposeRuleBroker({ execPath: process.execPath, entry: undefined, cwd: dir, env: process.env, timeoutMs: 5000 })
+      .propose(proposeArgs, signal), { recorded: false, reason: "broker_failed" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

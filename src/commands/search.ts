@@ -27,7 +27,7 @@ import { truncateUtf8 } from "../mcp/privacy.js";
 import { detail, elapsed, heading, isVerbose, say } from "../ui/rocky.js";
 import { safeTerminalLine } from "../ui/sanitize.js";
 import { CliUsageError, reportCliUsage } from "./cli-args.js";
-import { rationaleStandingNotes, rationaleTierLabel } from "./dictionary.js";
+import { rationaleStandingNotes, rationaleTierLabel, REPO_INVARIANT_EVIDENCE } from "./dictionary.js";
 
 export type SearchKind = NonNullable<KnowledgeSearchQuery["kind"]>;
 
@@ -251,7 +251,7 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
     const snippet = terminalSafe(hit.snippet, MAX_SNIPPET_BYTES);
     const label = hit.tier === undefined ? "" : `${rationaleTierLabel(hit.tier)}: `;
     head(terminalSafe(`${index + 1}. [${hit.kind}] ${label}${snippet}`, MAX_OUTPUT_LINE_BYTES));
-    support(formatMeta(hit, now));
+    support(hit.tier === "repo-invariant" ? REPO_INVARIANT_EVIDENCE : formatMeta(hit, now));
     if (hit.tier !== undefined) {
       rationaleStandingNotes(support, { ...hit, status: hit.anchorStatus }, hit.standingPath);
     }

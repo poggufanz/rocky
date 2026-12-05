@@ -14,7 +14,7 @@ import { teachFromCards } from "../core/teach-cards.js";
 import { buildLadder, defaultTeachNeighbor, type Rung } from "../core/teach-ladder.js";
 import { gapRungFor, renderCardTeach, renderLadderCard, renderWitnessCard } from "../core/teach-render.js";
 import { ATTEMPT_HISTORY_NOTICE, projectProblemEntries, type ProjectedProblemEntry } from "./attempts-projection.js";
-import type { ExpectationBroker } from "./expectation-broker.js";
+import type { ExpectationBroker, ProposeRuleBroker, ProposeRuleBrokerRequest } from "./expectation-broker.js";
 import { projectExplain } from "./privacy.js";
 import { cardsForFile, makeCardsFor, resolveGitRootForCwd, toolTextAllowed, type CardsForFile } from "../desk/cards-read.js";
 import { readListeningTail } from "../listening/event-log-read.js";
@@ -75,9 +75,11 @@ export const MCP_TOOL_CATALOG_CONTRACT = Object.freeze({
 export const MCP_TOOL_CATALOG = MCP_TOOL_CATALOG_CONTRACT.tools;
 export const MCP_TOOL_CATALOG_VERSION = MCP_TOOL_CATALOG_CONTRACT.version;
 export type McpToolName = typeof MCP_TOOL_CATALOG[number];
+/** Opt-in write tool kept outside the versioned catalog so setup health and the default list stay unchanged. */
+export type McpOptInToolName = "propose_rule";
 
 export interface McpToolDefinition {
-  name: McpToolName;
+  name: McpToolName | McpOptInToolName;
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
@@ -126,6 +128,9 @@ export interface CreateToolRegistryOptions {
   recallWithAi: RecallWithAiPort;
   writeToolsEnabled: boolean;
   expectationBroker?: ExpectationBroker;
+  /** Default off; listed only when write tools are also enabled. */
+  proposeRuleEnabled?: boolean;
+  proposeRuleBroker?: ProposeRuleBroker;
   cards?: (path: string, limit: number) => CardsForFile;
   buildProblems?: typeof buildProblems;
   cardsFor?: (cwd: string) => CardJoin;
@@ -176,6 +181,43 @@ function parseExpectationArgs(args: unknown) {
     ...(command === undefined ? {} : { command }),
     ...(failureId === undefined ? {} : { failureId }),
   };
+}
+
+const PROPOSE_CLAIM_MIN = 40;
+const PROPOSE_CLAIM_MAX = 440;
+const PROPOSE_MAX_ITEMS = 3;
+// Bounds keep an oversized payload from spawning a child the hook would refuse (16 KiB stdin cap).
+// Quote text stays well above the rule gate's own limit so the gate can still return invalid_quotes.
+const PROPOSE_PATH_MAX = 512;
+const PROPOSE_QUOTE_TEXT_MAX = 4096;
+const PROPOSE_SUPERSEDES_MAX = 128;
+
+function isBoundedArray(value: unknown): value is unknown[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= PROPOSE_MAX_ITEMS;
+}
+
+function isBoundedString(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= max;
+}
+
+const isProposePath = (value: unknown): value is string => isBoundedString(value, PROPOSE_PATH_MAX);
+
+function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
+  const value = objectArgs(args);
+  rejectUnknown(value, ["claim", "files", "quotes", "supersedes"]);
+  const { claim, files, quotes, supersedes } = value;
+  if (typeof claim !== "string" || claim.length < PROPOSE_CLAIM_MIN || claim.length > PROPOSE_CLAIM_MAX
+    || !isBoundedArray(files) || !files.every(isProposePath)
+    || !isBoundedArray(quotes) || (supersedes !== undefined && !isBoundedString(supersedes, PROPOSE_SUPERSEDES_MAX))) {
+    throw new McpInvalidParamsError("invalid params");
+  }
+  const parsedQuotes = quotes.map((quote) => {
+    const item = objectArgs(quote);
+    rejectUnknown(item, ["path", "text"]);
+    if (!isProposePath(item.path) || !isBoundedString(item.text, PROPOSE_QUOTE_TEXT_MAX)) throw new McpInvalidParamsError("invalid params");
+    return { path: item.path, text: item.text };
+  });
+  return { claim, files: [...files], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
 }
 
 function expectationAgent(clientName = ""): Parameters<ExpectationBroker["note"]>[0]["agent"] {
@@ -385,7 +427,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     {
       name: "search_knowledge", title: "Search project knowledge",
       description: "Search remembered failures, fixes, AND agent-change knowledge (user intent, agent rationale, changed files). " +
-        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail.",
+        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -400,7 +442,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts.",
+      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -490,6 +532,27 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
   }
   return catalog.map((name) => byName.get(name)!);
 }
+
+const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
+  name: "propose_rule", title: "Propose rule",
+  description: "Propose a project rule backed by verbatim quotes from 1-3 tracked files. Rocky checks the quotes exist and stores it as your proposal for a human to review.",
+  inputSchema: schema({
+    claim: { type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX },
+    files: {
+      type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
+      items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
+    },
+    quotes: {
+      type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
+      items: schema({
+        path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
+        text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
+      }, ["path", "text"]),
+    },
+    supersedes: { type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX },
+  }, ["claim", "files", "quotes"]),
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+};
 
 function freezeDeep<T>(value: T): T {
   if (typeof value !== "object" || value === null || Object.isFrozen(value)) return value;
@@ -1936,9 +1999,12 @@ interface StatsFlightResult {
 
 export function createToolRegistry(options: CreateToolRegistryOptions): McpToolRegistry {
   const allDefinitions = descriptors(options.exposure);
-  const definitions = freezeDeep(options.writeToolsEnabled
+  const enabledDefinitions = options.writeToolsEnabled
     ? allDefinitions
-    : allDefinitions.filter(({ name }) => !MCP_WRITE_TOOL_NAMES.some((writeName) => writeName === name)));
+    : allDefinitions.filter(({ name }) => !MCP_WRITE_TOOL_NAMES.some((writeName) => writeName === name));
+  const definitions = freezeDeep(options.writeToolsEnabled && options.proposeRuleEnabled === true
+    ? [...enabledDefinitions, PROPOSE_RULE_DEFINITION]
+    : enabledDefinitions);
   // Snapshot optional provider method once. Clean legacy queries without a
   // witness omit coverage; any forced-failure path emits explicit unknown.
   let coverageReader: (() => unknown) | undefined;
@@ -2084,6 +2150,19 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           linkedFailure,
           notice: EXPECTATION_NOTICE,
         });
+      }
+      if (name === "propose_rule") {
+        const input = parseProposeRuleArgs(args);
+        const reply = await options.proposeRuleBroker?.propose(input, signal) ?? { recorded: false, reason: "broker_failed" };
+        const opaque = (id: string, path: string): string =>
+          options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
+        return buildResult(reply.recorded
+          ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
+          : {
+            recorded: false,
+            reason: reply.reason,
+            ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
+          });
       }
       let pairedCoverage: MemoryCoverage | undefined;
       try {

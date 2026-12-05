@@ -45,6 +45,10 @@ These optional fields extend `rationale` without a new `kind` or a version bump.
 - `target?`, `supersededBy?`, `proposedSupersedes?`: record ids matching `^[A-Za-z0-9._:-]{1,128}$`.
 - `invariantHash?`: 32 lowercase hex characters.
 
+A `promote` record is written only by `rocky invariants --promote <id>`, with `agent: "human"`, `rationale_fidelity: "raw"`, `target` naming the promoted reason, `files` copied from it, and `invariantHash` set to sha256/32 of the exact block text written to `.rocky/invariants.md`. It is appended only after that file write succeeds. Its effect is one-way: the target reason reads as promoted and hidden whether or not the block is still in the file.
+
+`.rocky/invariants.md` is a repository file, not memory, and is read live. Each blank-line-separated block needs `Invariant:` and `Guarded by:` (comma-separated globs relative to the repository root). Optional keys: `Why:`, `Id:` (stable id, may precede `Invariant:`), `Witness:` (comma-separated identifiers expected in guarded files), `Promoted-from:` (the local reason id it came from), and `Since:` (a date). Blocks written by promotion carry `Id: inv-<first 12 hex of sha256(files joined by "," + "\n" + reason text)>`.
+
 The reader fails soft per field. A malformed `anchors` or `citations` value is dropped and the in-memory record carries `anchorCorrupt: true`; the record itself is still loaded. `anchorCorrupt` is never written to `memory.jsonl`. A malformed id or hash field is dropped silently. No stored `authority` field exists: authority is derived when read.
 
 ## Agent session stamp and hook lanes

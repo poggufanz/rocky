@@ -11,6 +11,7 @@ import {
   type RationaleFileAnchor,
   type RationaleRecord,
 } from "./memory-read.js";
+import type { InvariantNote } from "./invariants.js";
 import { explainContentHash } from "./teach.js";
 
 /** Write-time cap: larger files are not hashed, so they get no anchor. */
@@ -36,7 +37,7 @@ function inside(root: string, target: string): boolean {
  * symlink, resolves outside `cwd`, or changes during the read (identity
  * recheck as in `readConsentedFileBytes`).
  */
-function readSafePrefix(
+export function readSafePrefix(
   root: string | undefined,
   relPath: string,
   cap: number,
@@ -110,7 +111,7 @@ export function captureFileAnchors(cwd: string, files: readonly string[] | undef
   return anchors.length === 0 ? undefined : anchors;
 }
 
-export type RationaleTier = "human" | "test-anchored" | "candidate";
+export type RationaleTier = "repo-invariant" | "human" | "test-anchored" | "candidate";
 export type AnchorStatus = "fresh" | "drifted" | "stale" | "unanchored";
 export interface LifecycleState { retired: boolean; accepted: boolean; supersededBy?: string; promoted: boolean }
 /** Per-query read of one file. `digest` is undefined when the file exceeded `MAX_READ_ANCHOR_BYTES`. */
@@ -123,6 +124,8 @@ export interface RationaleStanding {
   witnessMatched: number;
   witnessTotal: number;
   exclusiveWarning: boolean;
+  /** Repo-invariant tier only: the `Id:` the invariant declares, when it declares one. */
+  invariantId?: string;
 }
 
 const EXCLUSIVE_QUANTIFIER_RE = /\b(?:only|never|always|exclusively|solely|must\s+not|do\s+not\s+include|hanya)\b/iu;
@@ -287,9 +290,27 @@ export function rationaleStandingPath(record: RationaleRecord): string | undefin
   return record.anchors?.[0]?.path ?? record.citations?.[0]?.path ?? record.files?.[0];
 }
 
-/** Slot 0 is reserved for the Wave 2 "repo-invariant" tier. */
 export function tierRank(tier: RationaleTier): number {
-  return tier === "human" ? 1 : tier === "test-anchored" ? 2 : 3;
+  return tier === "repo-invariant" ? 0 : tier === "human" ? 1 : tier === "test-anchored" ? 2 : 3;
+}
+
+/**
+ * Witness drift of one repo invariant against one guarded file under
+ * `repoRoot`. Never "stale": a repo invariant is never hidden by drift.
+ * Fresh when at least half the witness tokens are present, drifted below that
+ * (or when the file is gone), unanchored when the note names no witness.
+ */
+export function evaluateInvariantWitnessDrift(
+  note: InvariantNote,
+  targetRelPath: string,
+  repoRoot: string,
+  fileCache: Map<string, CachedFileRead>,
+): { status: "fresh" | "drifted" | "unanchored"; witnessMatched: number; witnessTotal: number } {
+  const witness = note.witness ?? [];
+  if (witness.length === 0) return { status: "unanchored", witnessMatched: 0, witnessTotal: 0 };
+  const file = readBoundedFile(repoRoot, targetRelPath, fileCache);
+  const witnessMatched = file.exists ? witness.filter((token) => file.content.includes(token)).length : 0;
+  return { status: witnessMatched * 2 >= witness.length ? "fresh" : "drifted", witnessMatched, witnessTotal: witness.length };
 }
 
 export function driftRank(status: AnchorStatus): number {

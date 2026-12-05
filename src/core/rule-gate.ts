@@ -1,0 +1,374 @@
+import { Buffer } from "node:buffer";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { basename, isAbsolute, posix, relative, resolve } from "node:path";
+import {
+  MAX_ANCHOR_HASH_BYTES,
+  captureFileAnchors,
+  evaluateRationaleStanding,
+  foldRationaleLifecycle,
+  hasExclusiveQuantifier,
+  isTestFilePath,
+  type CachedFileRead,
+} from "./anchor-status.js";
+import { similarity, tokens } from "./fingerprint.js";
+import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
+import {
+  MAX_WITNESS_TOKEN_CHARS,
+  SAFE_ID_PATTERN,
+  isLifecycleRationaleSource,
+  isSafeRepoRelativePath,
+  sameCwd,
+  type CodeCitation,
+  type MemoryRecord,
+  type RationaleFileAnchor,
+} from "./memory-read.js";
+import { redactSecretsAtBoundary, sanitizeTestimony } from "./redact.js";
+import { explainContentHash } from "./teach.js";
+
+export const CLAIM_MIN_BYTES = 40;
+export const CLAIM_MAX_BYTES = 440;
+export const QUOTE_MIN_BYTES = 16;
+export const QUOTE_MAX_BYTES = 200;
+export const MAX_FILES = 3;
+export const MAX_QUOTES = 3;
+export const MAX_WITNESS_TOKENS = 6;
+export const DEDUP_JACCARD_THRESHOLD = 0.75;
+export const DEFAULT_CAP_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_IN_WINDOW = 100;
+
+export interface ProposalQuoteInput { path: string; text: string }
+export interface ProposalInput {
+  claim: string;
+  files: readonly string[];
+  quotes: readonly ProposalQuoteInput[];
+  supersedes?: string;
+}
+export type RuleGateRejectCode =
+  | "invalid_claim_bounds" | "invalid_files" | "invalid_quotes" | "secret_in_quote" | "quote_not_found"
+  | "file_too_large" | "unsafe_path" | "low_specificity" | "duplicate" | "rate_limited"
+  | "unanchored_exclusive" | "invalid_supersedes";
+export type RuleGateResult =
+  | {
+      ok: true;
+      excerpt: string;
+      files: string[];
+      anchors: RationaleFileAnchor[];
+      citations: CodeCitation[];
+      proposedSupersedes?: string;
+    }
+  | { ok: false; code: RuleGateRejectCode; reason: string; existingId?: string };
+export interface RuleGateContext {
+  cwd: string;
+  records: readonly MemoryRecord[];
+  now: number;
+  capWindowMs?: number;
+  maxInWindow?: number;
+}
+
+const KEYWORDS = new Set([
+  "const", "let", "var", "return", "function", "import", "export", "from", "true", "false", "null",
+  "undefined", "string", "number", "boolean", "async", "await", "class", "interface", "type", "new",
+  "this", "void", "default", "else", "while", "for", "if",
+]);
+
+/**
+ * Candidate witnesses in order: backticked/quoted literal, numeric/hex constant,
+ * dotted/slashed path, bare identifier. Literals with whitespace never match, so
+ * every witness is a plain substring of the file at read time.
+ */
+const WITNESS_RE =
+  /`([^`\s]+)`|'([^'\s]+)'|"([^"\s]+)"|\b(0x[0-9A-Fa-f]+|\d{2,}(?:\.\d+)?)\b|(\.?[\w$-]+(?:[./][\w$-]+)+)|([A-Za-z_$][\w$]*)/gu;
+
+/** camelCase / PascalCase with an inner capital, snake_case, or ALLCAPS; at least 4 chars. */
+function isSpecificIdentifier(word: string): boolean {
+  // Anchored to identifier characters: a dotted or slashed path is never an identifier.
+  if (word.length < 4 || !/^[A-Za-z_$][\w$]*$/u.test(word) || KEYWORDS.has(word.toLowerCase())) return false;
+  return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word) || /^[A-Z][A-Z0-9]{3,}$/u.test(word);
+}
+
+function witnessCandidates(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(WITNESS_RE)) {
+    const [, back, single, double, numeric, path, ident] = match;
+    const literal = back ?? single ?? double;
+    let token: string | undefined;
+    if (literal !== undefined) {
+      if (literal.length >= 3 && !KEYWORDS.has(literal.toLowerCase())) token = literal;
+    } else if (numeric !== undefined) {
+      token = numeric;
+    } else if (path !== undefined) {
+      if (path.length >= 4 && /[A-Za-z]/u.test(path)) token = path;
+    } else if (ident !== undefined && isSpecificIdentifier(ident)) {
+      token = ident;
+    }
+    if (token !== undefined && token.length <= MAX_WITNESS_TOKEN_CHARS && !out.includes(token)) out.push(token);
+  }
+  return out;
+}
+
+/** 0..6 unique high-entropy tokens from a quote, in order of appearance. */
+export function extractWitnessTokens(quoteText: string): string[] {
+  return witnessCandidates(quoteText).slice(0, MAX_WITNESS_TOKENS);
+}
+
+/** Lowercased token plus its specific dotted/slashed parts, for claim-to-code overlap. */
+function overlapKeys(token: string): string[] {
+  const parts = token.split(/[./]/u).filter(isSpecificIdentifier);
+  return [token, ...parts].map((key) => key.toLowerCase());
+}
+
+/** Case-insensitive match of `key` in `text`, bounded so it never matches inside a longer identifier. */
+function mentions(text: string, key: string): boolean {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
+  return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`, "iu").test(text);
+}
+
+/**
+ * G4: the claim names a witness token (or a specific part of one) from the
+ * cited code, or it names a cited file together with a specific identifier.
+ * A file name alone is not enough: it lets generic advice through.
+ */
+function claimIsSpecific(excerpt: string, citations: readonly CodeCitation[]): boolean {
+  const keys = new Set(citations.flatMap((c) => c.witnessTokens.flatMap(overlapKeys)));
+  if ([...keys].some((key) => mentions(excerpt, key))) return true;
+  const citedNames = new Set(citations.map((c) => basename(c.path).toLowerCase()));
+  if (![...citedNames].some((name) => mentions(excerpt, name))) return false;
+  return witnessCandidates(excerpt).some((token) => !citedNames.has(token.toLowerCase()) && isSpecificIdentifier(token));
+}
+
+function reject(code: RuleGateRejectCode, reason: string, existingId?: string): RuleGateResult {
+  return existingId === undefined ? { ok: false, code, reason } : { ok: false, code, reason, existingId };
+}
+
+function bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+function normalizeRepoPath(raw: unknown): string | undefined {
+  if (!isSafeRepoRelativePath(raw)) return undefined;
+  const normalized = posix.normalize(raw.replace(/\\/gu, "/")).replace(/\/$/u, "");
+  if (normalized === "" || normalized === "." || normalized.startsWith("../") || normalized.startsWith("/")) return undefined;
+  return normalized;
+}
+
+function inside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+type FileRead = { ok: true; content: string } | { ok: false; code: RuleGateRejectCode; reason: string };
+
+/** No-follow read of one repo file, contained in the real cwd, at most MAX_ANCHOR_HASH_BYTES. */
+function readRepoFile(root: string, relPath: string): FileRead {
+  const target = resolve(root, relPath);
+  if (!inside(root, target)) return { ok: false, code: "unsafe_path", reason: `${relPath} resolves outside the repository` };
+  let pre;
+  try {
+    pre = lstatSync(target, { bigint: true });
+  } catch {
+    return { ok: false, code: "invalid_files", reason: `${relPath} does not exist` };
+  }
+  if (pre.isSymbolicLink()) return { ok: false, code: "unsafe_path", reason: `${relPath} is a symbolic link` };
+  let real: string;
+  try {
+    real = realpathSync(target);
+  } catch {
+    return { ok: false, code: "invalid_files", reason: `${relPath} cannot be resolved` };
+  }
+  if (!inside(root, real)) return { ok: false, code: "unsafe_path", reason: `${relPath} resolves outside the repository` };
+  if (!regularDescriptorSafe(pre)) return { ok: false, code: "invalid_files", reason: `${relPath} is not a regular file` };
+  if (pre.size > BigInt(MAX_ANCHOR_HASH_BYTES)) {
+    return { ok: false, code: "file_too_large", reason: `${relPath} exceeds ${MAX_ANCHOR_HASH_BYTES} bytes` };
+  }
+  let fd: number;
+  try {
+    fd = openSync(target, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
+  } catch {
+    return { ok: false, code: "unsafe_path", reason: `${relPath} cannot be opened safely` };
+  }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!regularDescriptorSafe(opened) || !sameFilesystemIdentity(pre, opened)) {
+      return { ok: false, code: "unsafe_path", reason: `${relPath} changed while it was opened` };
+    }
+    if (opened.size > BigInt(MAX_ANCHOR_HASH_BYTES)) {
+      return { ok: false, code: "file_too_large", reason: `${relPath} exceeds ${MAX_ANCHOR_HASH_BYTES} bytes` };
+    }
+    // One byte past the stated size detects growth during the read.
+    const buf = Buffer.alloc(Number(opened.size) + 1);
+    let offset = 0;
+    while (offset < buf.byteLength) {
+      const read = readSync(fd, buf, offset, buf.byteLength - offset, null);
+      if (read <= 0) break;
+      offset += read;
+    }
+    if (BigInt(offset) !== opened.size) return { ok: false, code: "unsafe_path", reason: `${relPath} changed during the read` };
+    return { ok: true, content: buf.subarray(0, offset).toString("utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Whitespace-collapsed literal search. Returns the 1-indexed line span of the
+ * first match in the original content, or undefined when absent.
+ */
+function locateQuote(content: string, quote: string): { lineStart: number; lineEnd: number } | undefined {
+  const needle = quote.replace(/\s+/gu, " ").trim();
+  if (needle.length === 0) return undefined;
+  let collapsed = "";
+  const origin: number[] = [];
+  for (let i = 0; i < content.length; i += 1) {
+    if (/\s/u.test(content[i]!)) {
+      if (collapsed.endsWith(" ")) continue;
+      collapsed += " ";
+    } else {
+      collapsed += content[i];
+    }
+    origin.push(i);
+  }
+  const at = collapsed.indexOf(needle);
+  if (at === -1) return undefined;
+  const start = origin[at]!;
+  const end = origin[at + needle.length - 1]!;
+  const lineOf = (index: number): number => content.slice(0, index).split("\n").length;
+  return { lineStart: lineOf(start), lineEnd: lineOf(end) };
+}
+
+function recordFiles(record: { files?: string[]; anchors?: RationaleFileAnchor[]; citations?: CodeCitation[] }): string[] {
+  return [
+    ...(record.files ?? []),
+    ...(record.anchors ?? []).map((a) => a.path),
+    ...(record.citations ?? []).map((c) => c.path),
+  ].flatMap((path) => normalizeRepoPath(path) ?? []);
+}
+
+/** Bounds and shape (G2) for files and quotes; returns normalized values or a rejection. */
+function checkShape(
+  input: ProposalInput,
+): { files: string[]; quotes: ProposalQuoteInput[] } | RuleGateResult {
+  if (!Array.isArray(input.files) || input.files.length === 0) return reject("invalid_files", "at least one file is required");
+  const files: string[] = [];
+  for (const raw of input.files) {
+    const path = normalizeRepoPath(raw);
+    if (path === undefined) return reject("invalid_files", "files must be safe repo-relative paths");
+    if (!files.includes(path)) files.push(path);
+  }
+  if (files.length > MAX_FILES) return reject("invalid_files", `at most ${MAX_FILES} files are allowed`);
+
+  if (!Array.isArray(input.quotes) || input.quotes.length === 0 || input.quotes.length > MAX_QUOTES) {
+    return reject("invalid_quotes", `between 1 and ${MAX_QUOTES} quotes are required`);
+  }
+  const quotes: ProposalQuoteInput[] = [];
+  for (const quote of input.quotes) {
+    const path = normalizeRepoPath(quote?.path);
+    if (path === undefined || !files.includes(path)) return reject("invalid_quotes", "each quote must name one of the files");
+    if (typeof quote.text !== "string") return reject("invalid_quotes", "quote text must be a string");
+    const size = bytes(quote.text);
+    if (size < QUOTE_MIN_BYTES || size > QUOTE_MAX_BYTES) {
+      return reject("invalid_quotes", `quote text must be ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes`);
+    }
+    quotes.push({ path, text: quote.text });
+  }
+  return { files, quotes };
+}
+
+/** G5: an active, non-stale rationale on a shared file whose excerpt is nearly the same. */
+function findDuplicate(excerpt: string, files: readonly string[], ctx: RuleGateContext): string | undefined {
+  const lifecycle = foldRationaleLifecycle(ctx.records);
+  const cache = new Map<string, CachedFileRead>();
+  const mine = tokens(excerpt);
+  for (const record of ctx.records) {
+    if (record.kind !== "rationale" || isLifecycleRationaleSource(record.source)) continue;
+    if (!sameCwd(record.cwd, ctx.cwd, process.platform)) continue;
+    if (!recordFiles(record).some((path) => files.includes(path))) continue;
+    if (similarity(mine, tokens(record.excerpt)) < DEDUP_JACCARD_THRESHOLD) continue;
+    // hidden = retired, promoted, or stale.
+    if (evaluateRationaleStanding(record, lifecycle, ctx.cwd, cache).hidden) continue;
+    return record.id;
+  }
+  return undefined;
+}
+
+/**
+ * Deterministic seven-gate check of an agent's rule proposal. Quote text is
+ * verified against the file and then discarded: only pointers are returned.
+ */
+export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext): RuleGateResult {
+  // G1: privacy. A quote that redaction would change is refused, never stored redacted.
+  if (typeof input.claim !== "string") return reject("invalid_claim_bounds", "claim must be a string");
+  for (const quote of Array.isArray(input.quotes) ? input.quotes : []) {
+    if (typeof quote?.text === "string" && redactSecretsAtBoundary(quote.text) !== quote.text) {
+      return reject("secret_in_quote", "a quote contains a secret or hidden control characters");
+    }
+  }
+  const excerpt = sanitizeTestimony(input.claim).trim();
+
+  // G2: bounds, checked after redaction; never truncated.
+  const claimBytes = bytes(excerpt);
+  if (claimBytes < CLAIM_MIN_BYTES || claimBytes > CLAIM_MAX_BYTES) {
+    return reject("invalid_claim_bounds", `claim must be ${CLAIM_MIN_BYTES} to ${CLAIM_MAX_BYTES} bytes, got ${claimBytes}`);
+  }
+  const shape = checkShape(input);
+  if ("ok" in shape) return shape;
+  const { files, quotes } = shape;
+  if (input.supersedes !== undefined && (typeof input.supersedes !== "string" || !SAFE_ID_PATTERN.test(input.supersedes))) {
+    return reject("invalid_supersedes", "supersedes must be a record id");
+  }
+
+  // G3: verbatim verification, then pointer storage only.
+  let root: string;
+  try {
+    root = realpathSync(ctx.cwd);
+  } catch {
+    return reject("unsafe_path", "the working directory cannot be resolved");
+  }
+  const contents = new Map<string, string>();
+  for (const path of files) {
+    const read = readRepoFile(root, path);
+    if (!read.ok) return reject(read.code, read.reason);
+    contents.set(path, read.content);
+  }
+  const citations: CodeCitation[] = [];
+  for (const quote of quotes) {
+    const span = locateQuote(contents.get(quote.path)!, quote.text);
+    if (span === undefined) return reject("quote_not_found", `quote not found verbatim in ${quote.path}`);
+    const witnessTokens = extractWitnessTokens(quote.text);
+    if (witnessTokens.some((token) => token.includes("[redacted"))) {
+      return reject("secret_in_quote", "a quote contains a secret");
+    }
+    if (witnessTokens.length === 0) return reject("low_specificity", `quote in ${quote.path} names no specific identifier or constant`);
+    citations.push({ path: quote.path, ...span, snippetHash: explainContentHash(quote.text), witnessTokens });
+  }
+
+  // G4: the claim must name something the cited code actually contains.
+  if (!claimIsSpecific(excerpt, citations)) {
+    return reject("low_specificity", "claim names no identifier, constant, or cited file from the quoted code");
+  }
+
+  // G5: deduplication against active rationales on the same files.
+  const existingId = findDuplicate(excerpt, files, ctx);
+  if (existingId !== undefined) return reject("duplicate", `an active rationale already says this (${existingId})`, existingId);
+
+  // G6: per-cwd rate cap on agent proposals.
+  const windowMs = ctx.capWindowMs ?? DEFAULT_CAP_WINDOW_MS;
+  const maxInWindow = ctx.maxInWindow ?? DEFAULT_MAX_IN_WINDOW;
+  const recent = ctx.records.filter((r) =>
+    r.kind === "rationale" && r.source === "propose" && sameCwd(r.cwd, ctx.cwd, process.platform) && ctx.now - r.ts < windowMs,
+  ).length;
+  if (recent >= maxInWindow) return reject("rate_limited", `${recent} proposals in this repository within the window`);
+
+  // G7: closed-world claims need a test-file citation.
+  if (hasExclusiveQuantifier(excerpt) && !citations.some((c) => isTestFilePath(c.path))) {
+    return reject("unanchored_exclusive", "an exclusive claim needs a quote from a test file");
+  }
+
+  return {
+    ok: true,
+    excerpt,
+    files,
+    anchors: captureFileAnchors(ctx.cwd, files) ?? [],
+    citations,
+    ...(input.supersedes === undefined ? {} : { proposedSupersedes: input.supersedes }),
+  };
+}

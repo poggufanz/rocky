@@ -175,6 +175,38 @@ rocky why --supersede <old-id> <new-id>       # hide <old-id> and point it at <n
 
 Each appends one `kind: "rationale"`, `v: 1` record with `source` `retire`, `accept`, or `supersede`, `agent: "human"`, `target: <id>`, and, for `--supersede`, `supersededBy: <new-id>`, so older readers parse it without skipped lines and `rocky export` still exits 0. The id must name a recorded reason already in memory (`No recorded reason found with id <id>.` and exit 1 otherwise); `--supersede` also checks `<new-id>`, and `<new-id>` must differ from `<old-id>`. Malformed arguments are a usage error (exit 2). Inside an agent session (any non-empty `ROCKY_AGENT_SESSION`, malformed values included) all three refuse with `Only a human can change the status of a recorded reason.` and exit 1, because an agent must not raise or bury a reason's standing. Lifecycle records written by an agent never change standing.
 
+### Rule proposals and repository invariants
+
+`rocky why --propose "<claim>" --files a.ts[,b.ts] --quote '<path>:<text>' [--quote ...] [--supersedes <id>]` records a candidate reason (`source: "propose"`) about cited code. Seven deterministic checks run before anything is written, and the first failure refuses the proposal:
+
+| Check | Rule |
+| --- | --- |
+| G1 privacy | A quote that secret redaction would change is refused, never stored redacted. |
+| G2 bounds | The claim is 40–440 bytes after redaction; at most 3 files and 3 quotes; nothing is truncated. |
+| G3 verbatim | Each quote must appear verbatim in its file inside the working directory. Only pointers are kept: path, line span, snippet hash, and up to 6 witness identifiers. The quoted text is discarded. |
+| G4 specificity | The claim must name a witness identifier from the quoted code, or a cited file together with a specific identifier. |
+| G5 duplicate | A claim nearly the same as an active, non-stale reason on a shared file is refused and names the existing id. |
+| G6 rate cap | At most 100 proposals per repository in 24 hours. |
+| G7 closed world | A claim with an exclusive quantifier (`only`, `never`, `always`, `must not`, and similar) needs a quote from a test file. |
+
+The same gate backs the MCP write tool `propose_rule` (`claim`, `files`, `quotes[{ path, text }]`, optional `supersedes`). It returns `{ recorded: true, id, files, citations }` or `{ recorded: false, reason, existingId? }`, where `reason` is a gate code such as `quote_not_found`, `low_specificity`, `duplicate`, or `rate_limited`. `propose_rule` is off by default and is not part of the health-checked tool set: set `ROCKY_PROPOSE_RULE=on` in the server's environment or create `<ROCKY_HOME>/propose-rule-on` to list it, and `ROCKY_MCP_WRITE=off` or `<ROCKY_HOME>/mcp-write-off` turns it off again with every other write. A proposal stays a candidate until a person runs `rocky why --accept <id>`.
+
+A repository can also declare invariants in `.rocky/invariants.md` at its root. Rocky reads the file live (at most 128 KiB, never through a symlink) and shows each block as a `repo-invariant` reason, ranked above every recorded tier, for files matching its `Guarded by:` globs. Blocks are separated by blank lines:
+
+```text
+Id: inv-3f9a1c2b7d40
+Invariant: Payment retries at most once
+Guarded by: src/payment/**, src/billing/charge.ts
+Why: duplicate settlement
+Witness: retryOnce, MAX_RETRIES
+Promoted-from: 0b1c…
+Since: 2026-12-05
+```
+
+`Invariant:` and `Guarded by:` are required. `Why:`, `Id:`, `Witness:`, `Promoted-from:`, and `Since:` are optional; `Id:` may come before the `Invariant:` line of its block. `Witness:` lists identifiers expected in guarded files: fewer than half present marks the invariant `drifted`, but a repo invariant is never stale and never hidden. `Since:` is a date; a future or unparseable date is clamped, never used to drop the block. Unknown lines are ignored. `rocky invariants` lists the parsed blocks and flags globs that match no tracked file.
+
+`rocky invariants --promote <id> [--yes]` copies one recorded reason into that file. It refuses (exit 1) a missing id, a status-change record, a reason already promoted, retired, or superseded, a reason with no files or with a file path containing a comma, and a stale reason (re-verify or replace it first); a malformed id is a usage error (exit 2). Inside an agent session it refuses with `Only a human can promote a recorded reason.` It prints the block it would write, with `Id: inv-<12 hex>` derived from the reason's files and text, `Guarded by:` from its files (relative to the repository root), `Witness:` from its citations, `Promoted-from: <id>`, and today's UTC date as `Since:`. It then asks `[y/N]`; without a terminal it refuses with `Promotion needs confirmation; pass --yes to write .rocky/invariants.md.` The file is replaced atomically and only if it did not change since it was read; an unfinished earlier write to it must be recovered first, and committed write leftovers are removed so `.rocky/` holds only the file. Blocks without `Id:` keep their order at the top and `Id:` blocks follow sorted by id, so promotions on two branches touch separate places. Only after the file is written does Rocky append one `source: "promote"` lifecycle record (`target: <id>`, `invariantHash`); a failed or interrupted write appends nothing. Promotion is one-way: the local reason stays hidden from then on, even if a later commit deletes the block, so a removed invariant never comes back as a recorded reason. Commit `.rocky/invariants.md` to share it; a teammate without the local record sees the invariant once, not twice.
+
 `rocky concepts` lists concepts a deterministic lexicon and matcher have matched across memory, with counts and any aliases you have taught it; `rocky concept <id>` shows newest-first evidence for one concept, and `rocky concept alias ["--retract"] "<phrase>" <id>` teaches or retracts one phrase. `rocky sessions [n]` lists work derived from memory at read time, grouped by directory and split on a 30-minute gap; `rocky sessions <index>` shows one session's evidence chronologically. `rocky repl [--ai]` keeps that lookup family — recall/what/why/how/concepts/sessions — in one loop instead of paying a fresh process start per call.
 
 The Claude Code and DSH adapters read session logs Rocky did not write, at a bounded per-file offset, and never execute or trust their contents. The DSH adapter needs Node 22.15 or newer at runtime for built-in zstd support; on an older Node, Rocky feature-detects the gap and skips DSH logs rather than guessing. Codex and Gemini session-log adapters remain deferred. Codex’s local session format has drifted to a SQLite hybrid, and Gemini persists no thoughts to read. Codex can send events through its agent hooks and optional `notify` callback. Gemini can use the universal `notify` lane. [Codex agent hooks](#codex-agent-hooks)

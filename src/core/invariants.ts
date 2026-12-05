@@ -1,8 +1,22 @@
+import { createHash } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { evaluateInvariantWitnessDrift, readSafePrefix, type CachedFileRead, type RationaleStanding } from "./anchor-status.js";
+import type { RationaleRecord } from "./memory-read.js";
+
 export interface InvariantNote {
+  id?: string;
   invariant: string;
   guardedBy: string[];
   why?: string;
+  witness?: string[];
+  promotedFrom?: string;
+  since?: string;
 }
+
+/** Read cap for `.rocky/invariants.md`; a larger file is not read at all. */
+export const MAX_INVARIANTS_BYTES = 128 * 1024;
+const INVARIANTS_REL_PATH = ".rocky/invariants.md";
 
 export interface InvariantParseResult {
   notes: InvariantNote[];
@@ -45,38 +59,68 @@ export function matchesGlob(pattern: string, relativePath: string): boolean {
   return globToRegExp(pattern).test(path);
 }
 
+function splitList(value: string): string[] {
+  return value.split(",").map((part) => part.trim()).filter((part) => part.length > 0);
+}
+
 export function parseInvariants(text: string): InvariantParseResult {
   const notes: InvariantNote[] = [];
   const errors: string[] = [];
-  let current: { invariant: string; guardedBy: string[]; why?: string } | undefined;
+  let current: InvariantNote | undefined;
   const flush = (): void => {
     if (current === undefined) return;
     if (current.invariant.length > 0 && current.guardedBy.length > 0) {
       notes.push({
+        ...(current.id === undefined ? {} : { id: current.id }),
         invariant: current.invariant,
         guardedBy: current.guardedBy,
         ...(current.why === undefined ? {} : { why: current.why }),
+        ...(current.witness === undefined ? {} : { witness: current.witness }),
+        ...(current.promotedFrom === undefined ? {} : { promotedFrom: current.promotedFrom }),
+        ...(current.since === undefined ? {} : { since: current.since }),
       });
     } else {
       errors.push(`block "${current.invariant.length === 0 ? "(empty)" : current.invariant}" is missing ${current.guardedBy.length === 0 ? 'a "Guarded by" line' : 'an "Invariant" line'}`);
     }
     current = undefined;
   };
+  // Id/Witness/Promoted-from/Since may come before the Invariant line of their
+  // blank-line-separated block: held here until that line, dropped at a blank line.
+  let pending: Partial<InvariantNote> = {};
+  let blankSinceInvariant = false;
   for (const rawLine of text.split("\n")) {
     const line = rawLine.trim();
+    if (line.length === 0) {
+      pending = {};
+      blankSinceInvariant = true;
+      continue;
+    }
     const invariantMatch = /^Invariant:\s*(.*)$/.exec(line);
     if (invariantMatch !== null) {
       flush();
-      current = { invariant: invariantMatch[1].trim(), guardedBy: [] };
+      current = { ...pending, invariant: invariantMatch[1].trim(), guardedBy: [] };
+      pending = {};
+      blankSinceInvariant = false;
+      continue;
+    }
+    const metadataTarget = current !== undefined && !blankSinceInvariant ? current : pending;
+    const witnessMatch = /^Witness:\s*(.*)$/.exec(line);
+    if (witnessMatch !== null) {
+      metadataTarget.witness = [...(metadataTarget.witness ?? []), ...splitList(witnessMatch[1])];
+      continue;
+    }
+    const metadataMatch = /^(Id|Promoted-from|Since):\s*(.+)$/.exec(line);
+    if (metadataMatch !== null) {
+      const value = metadataMatch[2].trim();
+      if (metadataMatch[1] === "Id") metadataTarget.id = value;
+      else if (metadataMatch[1] === "Promoted-from") metadataTarget.promotedFrom = value;
+      else metadataTarget.since = value;
       continue;
     }
     if (current === undefined) continue;
     const guardedMatch = /^Guarded by:\s*(.*)$/.exec(line);
     if (guardedMatch !== null) {
-      current.guardedBy.push(...guardedMatch[1]
-        .split(",")
-        .map((part) => part.trim())
-        .filter((part) => part.length > 0));
+      current.guardedBy.push(...splitList(guardedMatch[1]));
       continue;
     }
     const whyMatch = /^Why:\s*(.+)$/.exec(line);
@@ -88,4 +132,192 @@ export function parseInvariants(text: string): InvariantParseResult {
   }
   flush();
   return { notes, errors };
+}
+
+export type PromotableNote = Required<Pick<InvariantNote, "id" | "invariant" | "guardedBy">> & Partial<InvariantNote>;
+
+/** One line of block text: any whitespace run, newlines included, becomes one space. */
+function oneLine(value: string): string {
+  return value.replace(/\s+/gu, " ").trim();
+}
+
+/** List items for a comma-joined line: an item holding a comma cannot round-trip, so it is dropped. */
+function listItems(values: readonly string[]): string[] {
+  return values.map(oneLine).filter((value) => value.length > 0 && !value.includes(","));
+}
+
+/** The 32-hex content hash a promote tombstone stores for the block it wrote. */
+export function invariantBlockHash(block: string): string {
+  return createHash("sha256").update(block, "utf8").digest("hex").slice(0, 32);
+}
+
+/** Canonical text of one invariant block, without a trailing newline; parses back with `parseInvariants`. */
+export function formatInvariantBlock(note: PromotableNote): string {
+  const lines = [`Id: ${oneLine(note.id)}`, `Invariant: ${oneLine(note.invariant)}`, `Guarded by: ${listItems(note.guardedBy).join(", ")}`];
+  if (note.why !== undefined) lines.push(`Why: ${oneLine(note.why)}`);
+  const witness = listItems(note.witness ?? []);
+  if (witness.length > 0) lines.push(`Witness: ${witness.join(", ")}`);
+  if (note.promotedFrom !== undefined) lines.push(`Promoted-from: ${oneLine(note.promotedFrom)}`);
+  if (note.since !== undefined) lines.push(`Since: ${oneLine(note.since)}`);
+  return lines.join("\n");
+}
+
+function blockId(chunk: string): string | undefined {
+  return /^[ \t]*Id:[ \t]*(\S.*)$/mu.exec(chunk)?.[1].trim();
+}
+
+/**
+ * `existingText` with `note`'s block inserted, or replacing the block with the
+ * same `Id:`. Blank-line-separated chunks without an `Id:` (headings, legacy
+ * blocks) keep their order at the top; `Id:` blocks follow, sorted by code-unit
+ * order of the id so concurrent promotions touch distinct, stable positions.
+ * Pure: the caller reads and writes the file.
+ */
+export function upsertInvariantMarkdown(existingText: string, note: PromotableNote): { text: string; block: string; hash: string } {
+  const block = formatInvariantBlock(note);
+  const legacy: string[] = [];
+  const keyed = new Map<string, string>();
+  for (const raw of existingText.replace(/\r\n/gu, "\n").split(/\n[ \t]*\n/u)) {
+    const chunk = raw.replace(/^\n+|\s+$/gu, "");
+    if (chunk.trim().length === 0) continue;
+    const id = blockId(chunk);
+    if (id === undefined) legacy.push(chunk);
+    else keyed.set(id, chunk);
+  }
+  keyed.set(oneLine(note.id), block);
+  const sorted = [...keyed.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map((id) => keyed.get(id)!);
+  return { text: `${[...legacy, ...sorted].join("\n\n")}\n`, block, hash: invariantBlockHash(block) };
+}
+
+/**
+ * Nearest ancestor of `startDir` (itself included) holding a `.git` file or
+ * directory. Pure `node:fs` walk: no `git` subprocess on read paths.
+ */
+export function findGitRootInProcess(startDir: string): string | undefined {
+  let dir = resolve(startDir);
+  for (;;) {
+    try {
+      const marker = statSync(join(dir, ".git"), { throwIfNoEntry: false });
+      if (marker !== undefined && (marker.isDirectory() || marker.isFile())) return dir;
+    } catch {
+      // fail-open: an unreadable ancestor is not a repository root; keep walking.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+/**
+ * The repository's `.rocky/invariants.md`, parsed. Read-only and bounded:
+ * undefined when there is no repository, the file is missing, oversized,
+ * a symlink, resolves outside the root, or changes during the read.
+ * `root` is the walk's spelling of the repository root (not realpath'd), so
+ * callers can take paths relative to it with the same spelling as `cwd`.
+ */
+export function loadRepoInvariants(cwd: string): { root: string; path: string; notes: InvariantNote[] } | undefined {
+  const root = findGitRootInProcess(cwd);
+  if (root === undefined) return undefined;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    // fail-open: an unresolvable root reads as no invariants.
+    return undefined;
+  }
+  const read = readSafePrefix(realRoot, INVARIANTS_REL_PATH, MAX_INVARIANTS_BYTES, false);
+  if (read === undefined || !read.complete) return undefined;
+  return { root, path: join(root, ".rocky", "invariants.md"), notes: parseInvariants(read.bytes.toString("utf8")).notes };
+}
+
+function outsideRoot(rel: string): boolean {
+  return rel.length === 0 || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
+/** Real path of `target`, or of its nearest existing ancestor with the missing tail re-joined. */
+function realpathNearest(target: string): string {
+  const tail: string[] = [];
+  let head = target;
+  for (;;) {
+    try {
+      return join(realpathSync.native(head), ...tail);
+    } catch (error) {
+      const parent = dirname(head);
+      if (parent === head) throw error;
+      tail.unshift(basename(head));
+      head = parent;
+    }
+  }
+}
+
+/**
+ * `path` (spelled against `cwd`) relative to `root` with `/` separators;
+ * undefined outside the root. Lexical first; when that lands outside, both
+ * sides are compared by real path, so a symlinked tmpdir (`/var` vs
+ * `/private/var`) or a Windows 8.3 short name still matches. A missing file
+ * resolves through its nearest existing ancestor, so drift can report it gone.
+ */
+export function repoRelativePath(root: string, cwd: string, path: string): string | undefined {
+  const target = resolve(cwd, path);
+  let rel = relative(root, target);
+  if (outsideRoot(rel)) {
+    try {
+      rel = relative(realpathSync.native(root), realpathNearest(target));
+    } catch {
+      // fail-open: an unresolvable path reads as outside the repository.
+      return undefined;
+    }
+    if (outsideRoot(rel)) return undefined;
+  }
+  return rel.replace(/\\/gu, "/");
+}
+
+/** Local reasons a repo invariant was promoted from: shown once, as the invariant. */
+export function promotedInvariantIds(notes: readonly InvariantNote[] | undefined): Set<string> {
+  return new Set((notes ?? []).flatMap((note) => note.promotedFrom ?? []));
+}
+
+export interface InvariantRationale { record: RationaleRecord; standing: RationaleStanding }
+
+/**
+ * One repo invariant as a virtual Tier 0 reason about `relPath`. It lives only
+ * for this query and is never written to memory. Witness drift may mark it
+ * drifted; it is never stale and never hidden. Without `relPath` there is no
+ * file to check witnesses against, so it reads as unanchored. `ts` comes from
+ * `Since:` clamped to `[0, now]`: a future or pre-1970 date never makes a
+ * reader drop the invariant as an out-of-range record.
+ */
+export function invariantRationale(
+  note: InvariantNote,
+  root: string,
+  relPath: string | undefined,
+  fileCache: Map<string, CachedFileRead>,
+  now = Date.now(),
+): InvariantRationale {
+  const drift = relPath === undefined
+    ? { status: "unanchored" as const, witnessMatched: 0, witnessTotal: 0 }
+    : evaluateInvariantWitnessDrift(note, relPath, root, fileCache);
+  const since = note.since === undefined ? Number.NaN : Date.parse(note.since);
+  return {
+    record: {
+      kind: "rationale",
+      id: note.id ?? `inv-${createHash("sha256").update(note.invariant).digest("hex").slice(0, 16)}`,
+      ts: Number.isSafeInteger(since) && since >= 0 ? Math.min(since, now) : 0,
+      v: 1,
+      cwd: root,
+      agent: "human",
+      rationale_fidelity: "raw",
+      source: "human",
+      excerpt: note.why === undefined ? note.invariant : `${note.invariant} — ${note.why}`,
+      files: relPath === undefined ? [...note.guardedBy] : [relPath],
+    },
+    standing: {
+      tier: "repo-invariant",
+      ...drift,
+      hidden: false,
+      lifecycle: { retired: false, accepted: false, promoted: false },
+      exclusiveWarning: false,
+      ...(note.id === undefined ? {} : { invariantId: note.id }),
+    },
+  };
 }

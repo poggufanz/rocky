@@ -5,7 +5,9 @@
  * deterministic, local advisory checks for prompt clarity and failure cycles
  * (against `<ROCKY_HOME>/gate-state/<session>.cycles.json`). Fix-touch checks
  * the derived cache for edits between failing and passing runs when enabled
- * by `<ROCKY_HOME>/fixtouch-on`.
+ * by `<ROCKY_HOME>/fixtouch-on`. A fresh repo invariant from
+ * `.rocky/invariants.md` guarding the edited file is pushed once per
+ * (session, file) unless `ROCKY_INVARIANT_GATE=off`.
  * The hook returns `{}` when silent or one `additionalContext` advisory.
  *
  * Hard rule: `gateEvent` NEVER throws, NEVER denies an edit, and NEVER
@@ -38,6 +40,8 @@ import {
   fixTouchPathKey, readFixTouchCache, readFixTouchFile, rootKey, sanitizeField,
 } from "../core/fixtouch-cache.js";
 import { sameFilesystemIdentity } from "../core/fs-safety.js";
+import { evaluateInvariantWitnessDrift, type CachedFileRead } from "../core/anchor-status.js";
+import { loadRepoInvariants, matchesGlob, repoRelativePath } from "../core/invariants.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { logHookError } from "../commands/agent-hook.js";
 
@@ -48,10 +52,12 @@ const GATED_TOOLS: ReadonlySet<string> = new Set(["Edit", "Write", "MultiEdit"])
 const KNOWN_GATE_VENDORS: ReadonlySet<string> = new Set(["claude-code", "generic"]);
 const EXPLICIT_FINGERPRINT = /^[0-9a-f]{16}$/u;
 const MAX_GATE_STDOUT_BYTES = 1024;
-const MAX_FIXTOUCH_SHOWN_KEYS = 256;
+const MAX_GATE_SHOWN_KEYS = 256;
 // Allows all 256 keys even when cache roots and paths need JSON escapes.
-const MAX_FIXTOUCH_STATE_BYTES = 2 * 1024 * 1024;
-const FIXTOUCH_STALE_LOCK_MS = 5_000;
+const MAX_GATE_STATE_BYTES = 2 * 1024 * 1024;
+const GATE_STATE_STALE_LOCK_MS = 5_000;
+/** UTF-8 byte budget of one pushed repo invariant, before the `rocky: ` prefix. */
+export const MAX_INVARIANT_PUSH_BYTES = 240;
 
 export interface GateInput {
   vendor: string;
@@ -135,17 +141,17 @@ export function cycleNudge(input: GateInput, env: NodeJS.ProcessEnv): string {
   }
 }
 
-function readShownFixTouches(stateFile: string): string[] | undefined {
-  const text = readFixTouchFile(stateFile, MAX_FIXTOUCH_STATE_BYTES);
+function readShownGateKeys(stateFile: string): string[] | undefined {
+  const text = readFixTouchFile(stateFile, MAX_GATE_STATE_BYTES);
   if (text === null) return [];
   if (text === undefined) return undefined;
   const shown: unknown = JSON.parse(text);
   return Array.isArray(shown) && shown.every((key) => typeof key === "string")
-    ? shown.slice(-MAX_FIXTOUCH_SHOWN_KEYS)
+    ? shown.slice(-MAX_GATE_SHOWN_KEYS)
     : undefined;
 }
 
-function acquireFixTouchLock(lockFile: string): number | undefined {
+function acquireGateStateLock(lockFile: string): number | undefined {
   try {
     return openSync(lockFile, "wx", 0o600);
   } catch (error) {
@@ -154,7 +160,7 @@ function acquireFixTouchLock(lockFile: string): number | undefined {
 
   const existing = lstatSync(lockFile, { bigint: true, throwIfNoEntry: false });
   if (existing !== undefined) {
-    if (!existing.isFile() || Date.now() - Number(existing.mtimeMs) <= FIXTOUCH_STALE_LOCK_MS) return undefined;
+    if (!existing.isFile() || Date.now() - Number(existing.mtimeMs) <= GATE_STATE_STALE_LOCK_MS) return undefined;
     // Another process may have replaced the stale lock since it was observed.
     const current = lstatSync(lockFile, { bigint: true, throwIfNoEntry: false });
     if (current !== undefined) {
@@ -169,7 +175,7 @@ function acquireFixTouchLock(lockFile: string): number | undefined {
   return openSync(lockFile, "wx", 0o600);
 }
 
-function markFixTouchShown(stateFile: string, key: string): boolean {
+function markGateKeyShown(stateFile: string, key: string): boolean {
   const lockFile = `${stateFile}.lock`;
   let lockFd: number | undefined;
   let lock: BigIntStats | undefined;
@@ -179,12 +185,12 @@ function markFixTouchShown(stateFile: string, key: string): boolean {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     const directory = lstatSync(parent, { bigint: true });
     if (!directory.isDirectory() || directory.isSymbolicLink()) return false;
-    lockFd = acquireFixTouchLock(lockFile);
+    lockFd = acquireGateStateLock(lockFile);
     if (lockFd === undefined) return false;
     lock = fstatSync(lockFd, { bigint: true });
-    const shown = readShownFixTouches(stateFile);
+    const shown = readShownGateKeys(stateFile);
     if (shown === undefined || shown.includes(key)) return false;
-    const next = [...shown, key].slice(-MAX_FIXTOUCH_SHOWN_KEYS);
+    const next = [...shown, key].slice(-MAX_GATE_SHOWN_KEYS);
     const tempPath = `${stateFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     const fd = openSync(tempPath, "wx", 0o600);
     temp = tempPath;
@@ -237,14 +243,75 @@ function fixTouchNote(
     if (!/^\d{4}-\d{2}-\d{2}$/u.test(date)) return undefined;
     const key = `${rootKey(root, process.platform)}\n${fixTouchPathKey(rel, process.platform)}`;
     const stateFile = join(home, "gate-state", `${sessionKey}.fixtouch.json`);
-    const shown = readShownFixTouches(stateFile);
+    const shown = readShownGateKeys(stateFile);
     if (shown === undefined || shown.includes(key)) return undefined;
 
     const path = sanitizeField(rel, FIXTOUCH_PATH_MAX);
     const cmd = sanitizeField(entry.cmd, FIXTOUCH_CMD_MAX);
     const signature = sanitizeField(entry.signature, FIXTOUCH_SIGNATURE_MAX);
     const text = `Earlier record for ${path}: edited between a failing and a passing run of ${cmd} (${date}, error "${signature}"). Rocky records order, not cause.`;
-    return { text, markShown: () => markFixTouchShown(stateFile, key) };
+    return { text, markShown: () => markGateKeyShown(stateFile, key) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** `text` cut to at most `max` UTF-8 bytes at a code-point boundary, ending in `...` when cut. */
+function clipUtf8(text: string, max: number): string {
+  if (Buffer.byteLength(text, "utf8") <= max) return text;
+  let out = "";
+  let bytes = 3;
+  for (const char of text) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (bytes + size > max) break;
+    out += char;
+    bytes += size;
+  }
+  return `${out}...`;
+}
+
+/**
+ * Asymmetric push: only Tier 0 `.rocky/invariants.md` rules reach an edit,
+ * and only when a `Guarded by` glob matches the edited file and its witness
+ * check is not drifted. Reads that one file through `node:fs` (no `git`
+ * process) and never `memory.jsonl`, so human, test-anchored, and candidate
+ * reasons stay pull-only. Shown once per (session, file). Never throws.
+ */
+function repoInvariantNote(
+  input: GateInput, env: NodeJS.ProcessEnv,
+): { text: string; markShown: () => boolean } | undefined {
+  try {
+    if (env.ROCKY_INVARIANT_GATE === "off") return undefined;
+    if (!GATED_TOOLS.has(input.toolName)) return undefined;
+    const { filePath, sessionKey } = input;
+    if (filePath === undefined) return undefined;
+    const cwd = input.cwd || process.cwd();
+    const abs = resolve(cwd, filePath);
+    const repo = loadRepoInvariants(dirname(abs));
+    if (repo === undefined || repo.notes.length === 0) return undefined;
+    const rel = repoRelativePath(repo.root, cwd, abs);
+    if (rel === undefined) return undefined;
+
+    const fileCache = new Map<string, CachedFileRead>();
+    // Policy: first live match only; one invariant per (session, file) keeps the push inside its budget.
+    const note = repo.notes.find((candidate) =>
+      candidate.guardedBy.some((glob) => matchesGlob(glob, rel)) &&
+      evaluateInvariantWitnessDrift(candidate, rel, repo.root, fileCache).status !== "drifted");
+    if (note === undefined) return undefined;
+
+    const { home } = resolveRockyPaths(env);
+    const key = `${rootKey(repo.root, process.platform)}\n${fixTouchPathKey(rel, process.platform)}`;
+    const stateFile = join(home, "gate-state", `${sessionKey}.invariants.json`);
+    const shown = readShownGateKeys(stateFile);
+    if (shown === undefined || shown.includes(key)) return undefined;
+
+    const idPart = note.id ? ` (${note.id})` : "";
+    const raw = `Repo invariant${idPart}: ${note.invariant}`;
+    // Sanitize and trim the whole line before any cut: a pre-cut followed by
+    // trim could shrink a cut text back under budget and lose its `...`.
+    // The line is already bounded by MAX_INVARIANTS_BYTES; clipUtf8 enforces the push budget.
+    const text = clipUtf8(sanitizeField(raw, Number.MAX_SAFE_INTEGER).trim(), MAX_INVARIANT_PUSH_BYTES);
+    return { text, markShown: () => markGateKeyShown(stateFile, key) };
   } catch {
     return undefined;
   }
@@ -313,13 +380,15 @@ function dispatch(vendor: string, stdinJson: string): string {
     ...(failureFingerprint === undefined ? {} : { fingerprint: failureFingerprint }),
   };
 
-  const base = [clarityNudge(input, process.env), cycleNudge(input, process.env)].filter((s) => s.length > 0);
-  const baseOut = base.length === 0 ? silent() : advise(base.join(" "));
-  const touch = fixTouchNote(input, process.env, Date.now());
-  if (touch === undefined) return baseOut;
-  const withTouch = advise([...base, touch.text].join(" "));
-  if (Buffer.byteLength(withTouch, "utf8") > MAX_GATE_STDOUT_BYTES) return baseOut;
-  return touch.markShown() ? withTouch : baseOut;
+  const parts = [clarityNudge(input, process.env), cycleNudge(input, process.env)].filter((s) => s.length > 0);
+  // Each optional note joins only if the whole stdout stays inside the ceiling
+  // and its once-per-session mark lands; otherwise it stays silent.
+  for (const note of [repoInvariantNote(input, process.env), fixTouchNote(input, process.env, Date.now())]) {
+    if (note === undefined) continue;
+    if (Buffer.byteLength(advise([...parts, note.text].join(" ")), "utf8") > MAX_GATE_STDOUT_BYTES) continue;
+    if (note.markShown()) parts.push(note.text);
+  }
+  return parts.length === 0 ? silent() : advise(parts.join(" "));
 }
 
 /** Never throws, never denies, never returns a non-zero exit code. */

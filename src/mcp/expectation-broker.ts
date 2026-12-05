@@ -19,92 +19,164 @@ export interface ExpectationBroker {
   note(payload: ExpectationNote, signal: AbortSignal): Promise<ExpectationReply>;
 }
 
-const STDOUT_CAP_BYTES = 4 * 1024;
-const MAX_ACTIVE_WRITERS = 4;
-const CHILD_DECLINE_REASONS = new Set(["duplicate", "cap", "disabled", "invalid_input", "memory_unavailable"]);
-const BROKER_FAILED = Object.freeze({ recorded: false, reason: "broker_failed", linkedFailure: false });
-const TIMEOUT = Object.freeze({ recorded: false, reason: "timeout", linkedFailure: false });
-
-function parseReply(stdout: Buffer): ExpectationReply {
-  try {
-    const value: unknown = JSON.parse(stdout.toString("utf8"));
-    if (typeof value !== "object" || value === null || Array.isArray(value)) return BROKER_FAILED;
-    const { recorded, id, reason, linkedFailure } = value as Record<string, unknown>;
-    if (recorded === true && typeof id === "string" && id.length > 0
-      && reason === undefined && typeof linkedFailure === "boolean") {
-      return { recorded: true, id, linkedFailure };
-    }
-    if (recorded === false && id === undefined && linkedFailure === false
-      && typeof reason === "string" && CHILD_DECLINE_REASONS.has(reason)) {
-      return { recorded: false, reason, linkedFailure: false };
-    }
-    return BROKER_FAILED;
-  } catch {
-    return BROKER_FAILED;
-  }
+export interface ProposeRuleBrokerRequest {
+  claim: string;
+  files: string[];
+  quotes: { path: string; text: string }[];
+  supersedes?: string;
 }
 
-export function createExpectationBroker(opts: {
+export type ProposeRuleBrokerResult =
+  | { recorded: true; id: string; files: string[]; citations: number }
+  | { recorded: false; reason: string; existingId?: string };
+
+export interface ProposeRuleBroker {
+  propose(payload: ProposeRuleBrokerRequest, signal: AbortSignal): Promise<ProposeRuleBrokerResult>;
+}
+
+export interface ExpectationBrokerOptions {
   execPath: string;
   entry: string | undefined;
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
-}): ExpectationBroker {
-  let activeWriters = 0;
+}
+
+const STDOUT_CAP_BYTES = 4 * 1024;
+const MAX_ACTIVE_WRITERS = 4;
+const CHILD_DECLINE_REASONS = new Set(["duplicate", "cap", "disabled", "invalid_input", "memory_unavailable"]);
+const PROPOSE_DECLINE_REASONS = new Set([
+  "invalid_claim_bounds", "invalid_files", "invalid_quotes", "secret_in_quote", "quote_not_found", "file_too_large",
+  "unsafe_path", "low_specificity", "duplicate", "rate_limited", "unanchored_exclusive", "invalid_supersedes",
+  "disabled", "invalid_payload", "memory_unavailable",
+]);
+const MAX_PROPOSE_FILES = 3;
+const BROKER_FAILED = Object.freeze({ recorded: false, reason: "broker_failed", linkedFailure: false });
+const TIMEOUT = Object.freeze({ recorded: false, reason: "timeout", linkedFailure: false });
+const PROPOSE_FAILED: ProposeRuleBrokerResult = Object.freeze({ recorded: false, reason: "broker_failed" });
+const PROPOSE_TIMEOUT: ProposeRuleBrokerResult = Object.freeze({ recorded: false, reason: "timeout" });
+
+type ChildOutcome = { ok: true; stdout: Buffer } | { ok: false; timedOut: boolean };
+type HookSubcommand = "note-expectation" | "propose-rule";
+
+function parseObject(stdout: Buffer): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(stdout.toString("utf8"));
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseReply(stdout: Buffer): ExpectationReply {
+  const value = parseObject(stdout);
+  if (value === undefined) return BROKER_FAILED;
+  const { recorded, id, reason, linkedFailure } = value;
+  if (recorded === true && typeof id === "string" && id.length > 0
+    && reason === undefined && typeof linkedFailure === "boolean") {
+    return { recorded: true, id, linkedFailure };
+  }
+  if (recorded === false && id === undefined && linkedFailure === false
+    && typeof reason === "string" && CHILD_DECLINE_REASONS.has(reason)) {
+    return { recorded: false, reason, linkedFailure: false };
+  }
+  return BROKER_FAILED;
+}
+
+function parseProposeReply(stdout: Buffer): ProposeRuleBrokerResult {
+  const value = parseObject(stdout);
+  if (value === undefined) return PROPOSE_FAILED;
+  const { recorded, id, files, citations, reason, existingId } = value;
+  if (recorded === true && typeof id === "string" && id.length > 0 && reason === undefined && existingId === undefined
+    && Array.isArray(files) && files.length <= MAX_PROPOSE_FILES && files.every((file) => typeof file === "string")
+    && Number.isSafeInteger(citations) && (citations as number) >= 0) {
+    return { recorded: true, id, files: [...files] as string[], citations: citations as number };
+  }
+  if (recorded === false && id === undefined && typeof reason === "string" && PROPOSE_DECLINE_REASONS.has(reason)
+    && (existingId === undefined || (typeof existingId === "string" && existingId.length > 0))) {
+    return { recorded: false, reason, ...(existingId === undefined ? {} : { existingId }) };
+  }
+  return PROPOSE_FAILED;
+}
+
+// One cap for every write tool in this process: brokers share it, so a second tool adds no extra children.
+let activeWriters = 0;
+
+/** The only MCP-graph module allowed to spawn: one bounded child per write call. */
+function createHookRunner(opts: ExpectationBrokerOptions) {
+  return async (hookSubcommand: HookSubcommand, payload: unknown, signal: AbortSignal): Promise<ChildOutcome> => {
+    if (opts.entry === undefined || activeWriters >= MAX_ACTIVE_WRITERS) return { ok: false, timedOut: false };
+    if (signal.aborted) return { ok: false, timedOut: true };
+    activeWriters += 1;
+    try {
+      const input = JSON.stringify(payload);
+      // Production supplies process.execPath and the Rocky entry point here.
+      const child = spawn(opts.execPath, [opts.entry, "hook", hookSubcommand], {
+        cwd: opts.cwd,
+        env: opts.env,
+        shell: false,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      return await new Promise<ChildOutcome>((resolve) => {
+        const chunks: Buffer[] = [];
+        let bytes = 0;
+        let stopped: ChildOutcome | undefined;
+        const stop = (outcome: ChildOutcome): void => {
+          if (stopped !== undefined) return;
+          stopped = outcome;
+          child.kill("SIGKILL");
+          child.stdin.destroy();
+          child.stdout.destroy();
+        };
+        const onAbort = (): void => stop({ ok: false, timedOut: true });
+        const onError = (): void => stop({ ok: false, timedOut: false });
+        const deadline = setTimeout(onAbort, opts.timeoutMs);
+        signal.addEventListener("abort", onAbort, { once: true });
+        child.on("error", onError);
+        child.stdin.on("error", onError);
+        child.stdout.on("error", onError);
+        child.stdout.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > STDOUT_CAP_BYTES) {
+            onError();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        child.once("close", (code) => {
+          clearTimeout(deadline);
+          signal.removeEventListener("abort", onAbort);
+          resolve(stopped ?? (code === 0 ? { ok: true, stdout: Buffer.concat(chunks, bytes) } : { ok: false, timedOut: false }));
+        });
+        child.stdin.end(input);
+      });
+    } catch {
+      return { ok: false, timedOut: false };
+    } finally {
+      activeWriters -= 1;
+    }
+  };
+}
+
+export function createExpectationBroker(opts: ExpectationBrokerOptions): ExpectationBroker {
+  const run = createHookRunner(opts);
   return {
     async note(payload, signal) {
-      if (opts.entry === undefined || activeWriters >= MAX_ACTIVE_WRITERS) return BROKER_FAILED;
-      if (signal.aborted) return TIMEOUT;
-      activeWriters += 1;
-      try {
-        const input = JSON.stringify(payload);
-        // Production supplies process.execPath and the Rocky entry point here.
-        const child = spawn(opts.execPath, [opts.entry, "hook", "note-expectation"], {
-          cwd: opts.cwd,
-          env: opts.env,
-          shell: false,
-          windowsHide: true,
-          stdio: ["pipe", "pipe", "ignore"],
-        });
-        return await new Promise<ExpectationReply>((resolve) => {
-          const chunks: Buffer[] = [];
-          let bytes = 0;
-          let stopped: ExpectationReply | undefined;
-          const stop = (reply: ExpectationReply): void => {
-            if (stopped !== undefined) return;
-            stopped = reply;
-            child.kill("SIGKILL");
-            child.stdin.destroy();
-            child.stdout.destroy();
-          };
-          const onAbort = (): void => stop(TIMEOUT);
-          const onError = (): void => stop(BROKER_FAILED);
-          const deadline = setTimeout(onAbort, opts.timeoutMs);
-          signal.addEventListener("abort", onAbort, { once: true });
-          child.on("error", onError);
-          child.stdin.on("error", onError);
-          child.stdout.on("error", onError);
-          child.stdout.on("data", (chunk: Buffer) => {
-            bytes += chunk.length;
-            if (bytes > STDOUT_CAP_BYTES) {
-              onError();
-              return;
-            }
-            chunks.push(chunk);
-          });
-          child.once("close", (code) => {
-            clearTimeout(deadline);
-            signal.removeEventListener("abort", onAbort);
-            resolve(stopped ?? (code === 0 ? parseReply(Buffer.concat(chunks, bytes)) : BROKER_FAILED));
-          });
-          child.stdin.end(input);
-        });
-      } catch {
-        return BROKER_FAILED;
-      } finally {
-        activeWriters -= 1;
-      }
+      const outcome = await run("note-expectation", payload, signal);
+      if (outcome.ok) return parseReply(outcome.stdout);
+      return outcome.timedOut ? TIMEOUT : BROKER_FAILED;
+    },
+  };
+}
+
+export function createProposeRuleBroker(opts: ExpectationBrokerOptions): ProposeRuleBroker {
+  const run = createHookRunner(opts);
+  return {
+    async propose(payload, signal) {
+      const outcome = await run("propose-rule", payload, signal);
+      if (outcome.ok) return parseProposeReply(outcome.stdout);
+      return outcome.timedOut ? PROPOSE_TIMEOUT : PROPOSE_FAILED;
     },
   };
 }
