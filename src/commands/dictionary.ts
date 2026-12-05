@@ -5,6 +5,9 @@ import { describeMemoryCoverage } from "../core/coverage.js";
 import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFile, type DictionaryHit, type NoteHit } from "../core/dictionary.js";
 import { isCompleteMemoryCoverage, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, sameCwd } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
+import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
+import { captureFileAnchors } from "../core/anchor-status.js";
+import { headCommit } from "../listening/git-map.js";
 import { LINK_WINDOW_MS, MAX_WHY_RECORDS, whyFile, whyFileEvidence, whyFilePathRelation } from "../core/memory-query.js";
 import type { MemoryCoverage, MemoryRecord, RationaleLinks, RationaleRecord, RationaleSource } from "../core/memory-read.js";
 import { sanitizeTestimony } from "../core/redact.js";
@@ -703,17 +706,39 @@ function whyAdd(args: readonly string[], speak: (line: string) => void, records:
   // Named files scope the reason by themselves. Recency alone is a guess, so it
   // links only when no file was named.
   const links = files === undefined ? newestLinkTarget(records(), cwd, now) : undefined;
+  // Inside an agent session the text may come from the agent, not the human:
+  // record it as an unreviewed notify candidate under that agent.
+  const agent = whyAddAgent(process.env);
+  const anchors = captureFileAnchors(cwd, files);
+  const base = files === undefined ? undefined : headCommit(cwd);
   const stored = recordRationale({
-    cwd, agent: "human", rationale_fidelity: "summary", source: "human", text,
+    cwd, agent: agent ?? "human", rationale_fidelity: "summary", source: agent === undefined ? "human" : "notify", text,
     ...(links === undefined ? {} : { links }),
     ...(files === undefined ? {} : { files }),
+    ...(anchors === undefined ? {} : { anchors }),
+    ...(base === undefined ? {} : { git: { base } }),
   });
   // The bounding rules can drop a legitimate path (`app/(auth)/page.tsx`), so
   // this line states only what was kept, never that a path was bad.
-  speak(files !== undefined && stored.files === undefined
-    ? "Reason recorded. No file was kept."
-    : "Reason recorded as stated by you.");
+  const noFile = files !== undefined && stored.files === undefined;
+  if (agent !== undefined) {
+    speak(`Reason recorded under agent session as unreviewed candidate.${noFile ? " No file was kept." : ""}`);
+  } else {
+    speak(noFile ? "Reason recorded. No file was kept." : "Reason recorded as stated by you.");
+  }
   return 0;
+}
+
+/**
+ * The agent a `why --add` runs under, or undefined outside an agent session.
+ * Fails closed: any non-empty ROCKY_AGENT_SESSION counts, even one the stamp
+ * parser rejects, so a malformed value cannot pass agent text off as human.
+ */
+function whyAddAgent(env: NodeJS.ProcessEnv): Exclude<RationaleRecord["agent"], "human"> | undefined {
+  const session = sanitizeSessionId(env[AGENT_SESSION_ENV]);
+  if (session === undefined) return undefined;
+  const vendor = agentStampFromEnv({ ...env, [AGENT_SESSION_ENV]: session })?.vendor ?? "generic";
+  return vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
 }
 
 /** Truncate raw text by Unicode code points before terminal sanitization. */

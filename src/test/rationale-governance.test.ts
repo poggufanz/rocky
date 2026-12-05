@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -12,6 +12,9 @@ import {
 } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
+import { why } from "../commands/dictionary.js";
+import { captureFileAnchors, MAX_ANCHOR_HASH_BYTES } from "../core/anchor-status.js";
+import { validateOutputLine } from "../ui/phrases.js";
 
 describe("rationale governance schema (M0-A)", () => {
   it("keeps all lifecycle and proposal sources within RATIONALE_SOURCE_PATTERN", () => {
@@ -110,6 +113,89 @@ describe("rationale governance schema (M0-A)", () => {
         }],
       }, paths);
       assert.deepEqual(rec.citations?.[0]?.witnessTokens, ["cacheMaxEntries"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("why --add spoofing guard and anchors (M0-B)", () => {
+  it("downgrades why --add to notify candidate when ROCKY_AGENT_SESSION is set", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-"));
+    const prevEnv = process.env.ROCKY_AGENT_SESSION;
+    const prevRockyHome = process.env.ROCKY_HOME;
+    const prevCwd = process.cwd();
+    try {
+      writeFileSync(join(dir, "sample.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+      process.env.ROCKY_HOME = dir;
+      process.env.ROCKY_AGENT_SESSION = "claude-code:sess-123";
+      process.chdir(dir);
+      const spoken: string[] = [];
+      const code = why(["--add", "Use cacheMaxEntries = 50.", "--files", "sample.ts"], {
+        say: (line) => spoken.push(line),
+      });
+      assert.equal(code, 0);
+      for (const line of spoken) assert.deepEqual(validateOutputLine(line), []);
+      assert.match(spoken.join("\n"), /unreviewed candidate/i);
+
+      const loaded = loadMemoryChecked(resolveRockyPaths({ ROCKY_HOME: dir }).memory);
+      const rec = loaded.records.find((r) => r.kind === "rationale");
+      assert.ok(rec && rec.kind === "rationale");
+      assert.equal(rec.source, "notify");
+      assert.equal(rec.agent, "claude-code");
+      assert.equal(rec.anchors?.length, 1);
+      assert.equal(rec.anchors?.[0]?.path, "sample.ts");
+      assert.match(rec.anchors?.[0]?.digest ?? "", /^[0-9a-f]{32}$/);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevEnv === undefined) delete process.env.ROCKY_AGENT_SESSION;
+      else process.env.ROCKY_AGENT_SESSION = prevEnv;
+      if (prevRockyHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevRockyHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps source=human and captures anchors when ROCKY_AGENT_SESSION is unset", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-human-"));
+    const prevEnv = process.env.ROCKY_AGENT_SESSION;
+    const prevRockyHome = process.env.ROCKY_HOME;
+    const prevCwd = process.cwd();
+    try {
+      writeFileSync(join(dir, "sample.ts"), "export const x = 1;\n", "utf8");
+      process.env.ROCKY_HOME = dir;
+      delete process.env.ROCKY_AGENT_SESSION;
+      process.chdir(dir);
+      const spoken: string[] = [];
+      const code = why(["--add", "Keep x at 1.", "--files", "sample.ts"], {
+        say: (line) => spoken.push(line),
+      });
+      assert.equal(code, 0);
+      const loaded = loadMemoryChecked(resolveRockyPaths({ ROCKY_HOME: dir }).memory);
+      const rec = loaded.records.find((r) => r.kind === "rationale");
+      assert.ok(rec && rec.kind === "rationale");
+      assert.equal(rec.source, "human");
+      assert.equal(rec.agent, "human");
+      assert.equal(rec.anchors?.length, 1);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevEnv === undefined) delete process.env.ROCKY_AGENT_SESSION;
+      else process.env.ROCKY_AGENT_SESSION = prevEnv;
+      if (prevRockyHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevRockyHome;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips unsafe, missing, and oversized files when capturing anchors", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m0b-anchor-"));
+    try {
+      writeFileSync(join(dir, "ok.ts"), "a\n", "utf8");
+      writeFileSync(join(dir, "big.bin"), Buffer.alloc(MAX_ANCHOR_HASH_BYTES + 1));
+      const anchors = captureFileAnchors(dir, ["ok.ts", "big.bin", "../escape.ts", "missing.ts"]);
+      assert.deepEqual(anchors?.map((a) => a.path), ["ok.ts"]);
+      assert.equal(captureFileAnchors(dir, ["missing.ts"]), undefined);
+      assert.equal(captureFileAnchors(dir, undefined), undefined);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
