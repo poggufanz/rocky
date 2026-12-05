@@ -16,6 +16,7 @@ import { recordRationale } from "../core/memory.js";
 import { isLifecycleRationaleSource, loadMemoryChecked, SAFE_ID_PATTERN, type MemoryRecord, type RationaleRecord } from "../core/memory-read.js";
 import {
   atomicWriteBytesIfUnchanged,
+  inspectFileTransaction,
   pruneSupersededTransactions,
   type BytesReadResult,
 } from "../setup/file-transaction.js";
@@ -170,8 +171,20 @@ async function promoteCommand(id: string, yes: boolean, cwd: string, deps: Invar
     say(`Reason ${record.id} names a file outside this repository.`);
     return 1;
   }
+  // A comma would split one guarded path into two globs when the block is read back.
+  if (guardedBy.some((path) => path!.includes(","))) {
+    say(`Reason ${record.id} names a file with a comma, which ${INVARIANTS_REL} cannot express.`);
+    return 1;
+  }
 
   const invariantsPath = join(root, ".rocky", "invariants.md");
+  // An interrupted earlier write can leave the file displaced; reading it as
+  // missing would rebuild the file from this one block and drop the rest.
+  const pending = inspectFileTransaction(invariantsPath);
+  if (pending.status === "pending") {
+    say(`${INVARIANTS_REL} has an unfinished earlier write. Recover it first: ${pending.recoveryPath ?? invariantsPath}. Nothing was promoted.`);
+    return 1;
+  }
   const prior = readPrior(invariantsPath);
   if (prior === undefined) {
     say(`${INVARIANTS_REL} is not a plain file. Nothing was promoted.`);
@@ -187,6 +200,10 @@ async function promoteCommand(id: string, yes: boolean, cwd: string, deps: Invar
     promotedFrom: record.id,
     since: new Date(deps.now ?? Date.now()).toISOString().slice(0, 10),
   });
+  if (!roundTrips(next.block, invariantId, guardedBy as string[])) {
+    say(`Reason ${record.id} cannot be written as a complete invariant block. Nothing was promoted.`);
+    return 1;
+  }
   const bytes = Buffer.from(next.text, "utf8");
   if (bytes.length > MAX_INVARIANTS_BYTES) {
     say(`${INVARIANTS_REL} would exceed ${MAX_INVARIANTS_BYTES} bytes and stop being read. Nothing was promoted.`);
@@ -229,6 +246,21 @@ async function promoteCommand(id: string, yes: boolean, cwd: string, deps: Invar
   return 0;
 }
 
+/**
+ * The block reads back as exactly one note with a non-empty invariant and the
+ * same id and guarded paths: the tombstone is one-way, so a block that would
+ * lose any of them must never be written.
+ */
+function roundTrips(block: string, id: string, guardedBy: readonly string[]): boolean {
+  const { notes, errors } = parseInvariants(block);
+  if (errors.length > 0 || notes.length !== 1) return false;
+  const note = notes[0];
+  return note.id === id
+    && note.invariant.length > 0
+    && note.guardedBy.length === guardedBy.length
+    && note.guardedBy.every((path, index) => path === guardedBy[index]);
+}
+
 /** "written", or the line explaining why nothing was written. */
 function writeInvariants(path: string, bytes: Buffer, prior: BytesReadResult): string {
   try {
@@ -237,10 +269,16 @@ function writeInvariants(path: string, bytes: Buffer, prior: BytesReadResult): s
     const dirStat = lstatSync(rockyDir);
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return `.rocky is not a plain directory. Nothing was promoted.`;
     const result = atomicWriteBytesIfUnchanged(path, bytes, prior);
-    if ((result.status === "written" || result.status === "changed") && result.recoveryPath !== undefined) {
+    if (result.status === "written") {
+      // `.rocky/` is committed with the repository: drop every committed
+      // transaction, this one included, so `git add .rocky` stages only the
+      // file. Pending transactions are never touched by the prune.
+      pruneSupersededTransactions(path);
+      return "written";
+    }
+    if (result.status === "changed" && result.recoveryPath !== undefined) {
       pruneSupersededTransactions(path, dirname(result.recoveryPath));
     }
-    if (result.status === "written") return "written";
     if (result.status === "changed") return `${INVARIANTS_REL} changed during promotion. Nothing was promoted; run the command again.`;
     return `${INVARIANTS_REL} needs recovery before promotion: ${result.recoveryPath ?? path}. Nothing was promoted.`;
   } catch {

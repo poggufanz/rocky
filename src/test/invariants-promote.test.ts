@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { invariantsCommand } from "../commands/invariants.js";
@@ -39,8 +39,8 @@ async function withHome<T>(run: (home: string) => Promise<T>): Promise<T> {
   }
 }
 
-function seed(repo: string, overrides: { witness?: string[]; files?: string[] | null; text?: string } = {}): RationaleRecord {
-  const citation: CodeCitation = { path: FILE, snippetHash: HASH, witnessTokens: overrides.witness ?? ["retryOnce"] };
+function seed(repo: string, overrides: { witness?: string[]; files?: string[] | null; text?: string; citationPath?: string } = {}): RationaleRecord {
+  const citation: CodeCitation = { path: overrides.citationPath ?? FILE, snippetHash: HASH, witnessTokens: overrides.witness ?? ["retryOnce"] };
   return recordRationale({
     cwd: repo,
     agent: "human",
@@ -218,4 +218,112 @@ test("upsertInvariantMarkdown keeps legacy blocks, sorts by Id, and replaces in 
   const ids = parseInvariants(replaced.text).notes.map((n) => `${n.id ?? "-"}:${n.invariant}`);
   assert.deepEqual(ids, ["-:legacy rule", "inv-aaa:a rule", "inv-mmm:m rule v2", "inv-zzz:z rule"]);
   assert.equal(upsertInvariantMarkdown("", note).text, `${formatInvariantBlock(note)}\n`);
+});
+
+function promoteRecords(): RationaleRecord[] {
+  return loadMemoryChecked().records.filter((r): r is RationaleRecord => r.kind === "rationale" && r.source === "promote");
+}
+
+test("an unfinished earlier write refuses promotion and leaves disk and memory untouched", async () => {
+  await withHome(async () => {
+    const repo = makeRepo();
+    const rec = seed(repo);
+    mkdirSync(join(repo, ".rocky", ".invariants.md.transaction-crashed"), { recursive: true });
+    const existing = "Id: inv-keep\nInvariant: keep me\nGuarded by: src/keep.ts\n";
+    writeFileSync(join(repo, ".rocky", "invariants.md"), existing);
+    const before = memoryBytes();
+    const { code, stderr } = await run(["--promote", rec.id, "--yes"], repo);
+    assert.equal(code, 1);
+    assert.match(stderr, /unfinished earlier write\. Recover it first: .*\.invariants\.md\.transaction-crashed/u);
+    assert.equal(readFileSync(join(repo, ".rocky", "invariants.md"), "utf8"), existing);
+    assert.equal(memoryBytes(), before);
+  });
+});
+
+test("a failed or raced write appends no promote record", async () => {
+  await withHome(async () => {
+    const repo = makeRepo();
+    const rec = seed(repo);
+    mkdirSync(join(repo, ".rocky", "invariants.md"), { recursive: true });
+    const before = memoryBytes();
+    assert.equal((await run(["--promote", rec.id, "--yes"], repo)).code, 1);
+    assert.equal(memoryBytes(), before);
+
+    const racedRepo = makeRepo();
+    const raced = seed(racedRepo);
+    const racedBefore = memoryBytes();
+    const concurrent = "Id: inv-other\nInvariant: written by a teammate\nGuarded by: src/other.ts\n";
+    const racer: PromptPort = {
+      ask: async () => undefined,
+      confirm: async () => {
+        mkdirSync(join(racedRepo, ".rocky"), { recursive: true });
+        writeFileSync(join(racedRepo, ".rocky", "invariants.md"), concurrent);
+        return true;
+      },
+    };
+    const { code, stderr } = await run(["--promote", raced.id], racedRepo, () => racer);
+    assert.equal(code, 1);
+    assert.match(stderr, /changed during promotion/u);
+    assert.equal(readFileSync(join(racedRepo, ".rocky", "invariants.md"), "utf8"), concurrent);
+    assert.equal(memoryBytes(), racedBefore);
+    assert.deepEqual(promoteRecords(), []);
+  });
+});
+
+test("a second promotion into an existing file leaves no transaction residue in .rocky", async () => {
+  await withHome(async () => {
+    const repo = makeRepo();
+    const first = seed(repo, { text: "first reason" });
+    const second = seed(repo, { text: "second reason" });
+    assert.equal((await run(["--promote", first.id, "--yes"], repo)).code, 0);
+    assert.equal((await run(["--promote", second.id, "--yes"], repo)).code, 0);
+    assert.deepEqual(readdirSync(join(repo, ".rocky")), ["invariants.md"]);
+    const notes = parseInvariants(readFileSync(join(repo, ".rocky", "invariants.md"), "utf8")).notes;
+    assert.deepEqual(notes.map((note) => note.promotedFrom).sort(), [first.id, second.id].sort());
+    assert.equal(promoteRecords().length, 2);
+  });
+});
+
+test("promote refuses an agent session, a superseded reason, and a path with a comma", async () => {
+  await withHome(async () => {
+    const repo = makeRepo();
+    const rec = seed(repo);
+    const previous = process.env.ROCKY_AGENT_SESSION;
+    process.env.ROCKY_AGENT_SESSION = "session-1";
+    try {
+      const agent = await run(["--promote", rec.id, "--yes"], repo);
+      assert.equal(agent.code, 1);
+      assert.match(agent.stderr, /Only a human can promote a recorded reason\./u);
+    } finally {
+      if (previous === undefined) delete process.env.ROCKY_AGENT_SESSION;
+      else process.env.ROCKY_AGENT_SESSION = previous;
+    }
+
+    const replacement = seed(repo, { text: "replacement reason" });
+    recordRationale({
+      cwd: repo, agent: "human", rationale_fidelity: "none", source: "supersede",
+      text: "Superseded.", target: rec.id, supersededBy: replacement.id,
+    });
+    const superseded = await run(["--promote", rec.id, "--yes"], repo);
+    assert.equal(superseded.code, 1);
+    assert.match(superseded.stderr, /superseded by/u);
+
+    const comma = seed(repo, { text: "comma reason", files: ["src/a,b.ts"] });
+    const commaRun = await run(["--promote", comma.id, "--yes"], repo);
+    assert.equal(commaRun.code, 1);
+    assert.match(commaRun.stderr, /comma/u);
+    assert.equal(existsSync(join(repo, ".rocky", "invariants.md")), false);
+    assert.deepEqual(promoteRecords(), []);
+  });
+});
+
+test("a reason recorded in a subdirectory guards its repo-relative path", async () => {
+  await withHome(async () => {
+    const repo = makeRepo();
+    const sub = join(repo, "src");
+    const rec = seed(sub, { files: ["payment/retry.ts"], citationPath: "payment/retry.ts" });
+    assert.equal((await run(["--promote", rec.id, "--yes"], sub)).code, 0);
+    const notes = parseInvariants(readFileSync(join(repo, ".rocky", "invariants.md"), "utf8")).notes;
+    assert.deepEqual(notes.map((note) => note.guardedBy), [[FILE]]);
+  });
 });
