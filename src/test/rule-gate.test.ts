@@ -134,6 +134,8 @@ describe("rule gate (M3-A)", () => {
       assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["../outside.ts"] }), ctx)), "invalid_files");
       assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["/etc/passwd"] }), ctx)), "invalid_files");
       assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["src/ca\u0000che.ts"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["./"] }), ctx)), "invalid_files");
+      assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["src/cache.ts", "./"] }), ctx)), "invalid_files");
       assert.equal(rejectCode(validateRuleProposal(proposal({ files: ["src/cache.ts", "src/missing.ts"] }), ctx)), "invalid_files");
       assert.equal(rejectCode(validateRuleProposal(proposal({ quotes: [] }), ctx)), "invalid_quotes");
       assert.equal(rejectCode(validateRuleProposal(proposal({ quotes: [{ path: "src/other.ts", text: QUOTE }] }), ctx)), "invalid_quotes");
@@ -190,6 +192,43 @@ describe("rule gate (M3-A)", () => {
         cwd: dir, records: [], now: NOW,
       });
       assert.equal(rejectCode(result), "low_specificity");
+    });
+  });
+
+  it("G4: a file name alone does not make a claim specific", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const files = ["src/cache.ts", "src/test/cache.test.ts"];
+      const slop = validateRuleProposal(proposal({ claim: "Always validate user input carefully in cache.ts before processing data." }), ctx);
+      assert.equal(rejectCode(slop), "low_specificity");
+      const uncited = validateRuleProposal(proposal({
+        claim: "Keep cache.test.ts covering shouldRemind before processing user data.",
+        files,
+      }), ctx);
+      assert.equal(rejectCode(uncited), "low_specificity");
+      const named = validateRuleProposal(proposal({ claim: "The cache.ts helper keeps shouldRemind pure and side-effect free for callers." }), ctx);
+      assert.equal(named.ok, true, JSON.stringify(named));
+    });
+  });
+
+  it("G4: accepts an unquoted mention of a string-literal witness", () => {
+    withRepo((dir) => {
+      const quote = "if (mode === \"strict-mode\") return true;";
+      writeFileSync(join(dir, "src", "mode.ts"), `export function isStrict(mode: string) {\n  ${quote}\n}\n`, "utf8");
+      const result = validateRuleProposal(proposal({
+        claim: "Checks run only when mode equals strict-mode so lenient parsing is skipped there.",
+        files: ["src/mode.ts"],
+        quotes: [{ path: "src/mode.ts", text: quote }],
+      }), { cwd: dir, records: [], now: NOW });
+      // Passes G4 and stops at G7: the claim is exclusive and no test file is quoted.
+      assert.equal(rejectCode(result), "unanchored_exclusive");
+      const plain = validateRuleProposal(proposal({
+        claim: "Checks run when mode equals strict-mode so lenient parsing is skipped there.",
+        files: ["src/mode.ts"],
+        quotes: [{ path: "src/mode.ts", text: quote }],
+      }), { cwd: dir, records: [], now: NOW });
+      assert.equal(plain.ok, true, JSON.stringify(plain));
+      assert.deepEqual(plain.ok && plain.citations[0]!.witnessTokens, ["strict-mode"]);
     });
   });
 

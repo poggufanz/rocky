@@ -116,6 +116,25 @@ function overlapKeys(token: string): string[] {
   return [token, ...parts].map((key) => key.toLowerCase());
 }
 
+/** Case-insensitive match of `key` in `text`, bounded so it never matches inside a longer identifier. */
+function mentions(text: string, key: string): boolean {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
+  return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`, "iu").test(text);
+}
+
+/**
+ * G4: the claim names a witness token (or a specific part of one) from the
+ * cited code, or it names a cited file together with a specific identifier.
+ * A file name alone is not enough: it lets generic advice through.
+ */
+function claimIsSpecific(excerpt: string, citations: readonly CodeCitation[]): boolean {
+  const keys = new Set(citations.flatMap((c) => c.witnessTokens.flatMap(overlapKeys)));
+  if ([...keys].some((key) => mentions(excerpt, key))) return true;
+  const citedNames = new Set(citations.map((c) => basename(c.path).toLowerCase()));
+  if (![...citedNames].some((name) => mentions(excerpt, name))) return false;
+  return witnessCandidates(excerpt).some((token) => !citedNames.has(token.toLowerCase()) && isSpecificIdentifier(token));
+}
+
 function reject(code: RuleGateRejectCode, reason: string, existingId?: string): RuleGateResult {
   return existingId === undefined ? { ok: false, code, reason } : { ok: false, code, reason, existingId };
 }
@@ -126,9 +145,9 @@ function bytes(text: string): number {
 
 function normalizeRepoPath(raw: unknown): string | undefined {
   if (!isSafeRepoRelativePath(raw)) return undefined;
-  const normalized = posix.normalize(raw.replace(/\\/gu, "/"));
-  if (normalized === "." || normalized.startsWith("../") || normalized.startsWith("/")) return undefined;
-  return normalized.replace(/\/$/u, "");
+  const normalized = posix.normalize(raw.replace(/\\/gu, "/")).replace(/\/$/u, "");
+  if (normalized === "" || normalized === "." || normalized.startsWith("../") || normalized.startsWith("/")) return undefined;
+  return normalized;
 }
 
 function inside(root: string, target: string): boolean {
@@ -322,12 +341,8 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
   }
 
   // G4: the claim must name something the cited code actually contains.
-  const codeKeys = new Set([
-    ...citations.flatMap((c) => c.witnessTokens.flatMap(overlapKeys)),
-    ...files.map((path) => basename(path).toLowerCase()),
-  ]);
-  if (!witnessCandidates(excerpt).flatMap(overlapKeys).some((key) => codeKeys.has(key))) {
-    return reject("low_specificity", "claim names no identifier, constant, or file from the quoted code");
+  if (!claimIsSpecific(excerpt, citations)) {
+    return reject("low_specificity", "claim names no identifier, constant, or cited file from the quoted code");
   }
 
   // G5: deduplication against active rationales on the same files.
