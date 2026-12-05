@@ -715,6 +715,10 @@ function newestLinkTarget(memory: readonly MemoryRecord[], cwd: string, now: num
 }
 
 const WHY_ADD_USAGE = 'rocky why --add "<text>" [--files a.ts,b.ts]';
+// Another `why` mode's flag after --add is a mistake, not reason text.
+const WHY_ADD_CONFLICTS: ReadonlySet<string> = new Set([
+  "--propose", "--quote", "--supersedes", "--retire", "--accept", "--supersede",
+]);
 
 /**
  * `--files <csv>` may sit anywhere in the tail; every other word still joins
@@ -727,6 +731,12 @@ function parseWhyAddArgs(args: readonly string[]): { text: string; files?: strin
   let files: string[] | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
+    // After `--`, every word is reason text, even one shaped like another mode's flag.
+    if (arg === "--") {
+      words.push(...args.slice(i + 1));
+      break;
+    }
+    if (WHY_ADD_CONFLICTS.has(arg)) throw new CliUsageError(`--add cannot be combined with ${arg}`, WHY_ADD_USAGE);
     if (arg !== "--files") {
       words.push(arg);
       continue;
@@ -882,7 +892,8 @@ function whyPropose(args: readonly string[], sinks: Pick<Sinks, "speak" | "suppo
   }
   const count = outcome.citations;
   speak(`Rule proposal recorded with ${count} citation${count === 1 ? "" : "s"}, pending review.`);
-  support(`Record id ${terminalSafe(outcome.record.id, MAX_OUTPUT_LINE_BYTES)}.`);
+  // Record ids are internal: shown only under ROCKY_VERBOSE=1, like the rest of `why`.
+  if (isVerbose()) support(`Record id ${terminalSafe(outcome.record.id, MAX_OUTPUT_LINE_BYTES)}.`);
   return 0;
 }
 

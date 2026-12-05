@@ -737,14 +737,12 @@ function runProposeRule(): Promise<number> {
         maxBytes: PROPOSE_RULE_STDIN_CAP_BYTES,
         handle: (bytes) => `${proposeRuleHook(Buffer.from(bytes), {
           now: Date.now(), cwd: process.cwd(), env: process.env,
-        })}
-`,
+        })}\n`,
       };
     },
     onReadError: "drop",
     // Oversized or unreadable stdin never reaches the handler.
-    fallback: `${JSON.stringify({ recorded: false, reason: "invalid_payload" })}
-`,
+    fallback: `${JSON.stringify({ recorded: false, reason: "invalid_payload" })}\n`,
   });
 }
 

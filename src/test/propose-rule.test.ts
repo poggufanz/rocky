@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { CliUsageError } from "../commands/cli-args.js";
 import { why } from "../commands/dictionary.js";
 import { PROPOSE_RULE_STDIN_CAP_BYTES, proposeRuleHook } from "../commands/propose-rule.js";
 import { proposeRuleEnabled } from "../core/mcp-write-input.js";
@@ -11,6 +14,7 @@ import { loadMemory, type RationaleRecord } from "../core/memory-read.js";
 import { validateOutputLine } from "../ui/phrases.js";
 
 const NOW = 1_800_000_000_000;
+const entry = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "dist", "index.js");
 const CACHE_SRC = [
   "import { Buffer } from \"node:buffer\";",
   "",
@@ -148,6 +152,49 @@ test("why --propose rejects generic slop with exit 1 and records nothing", (t) =
   assert.equal(rationales().length, 0);
   assert.ok(spoken.length > 0);
   for (const line of spoken) assert.deepEqual(validateOutputLine(line), [], line);
+});
+
+test("why --propose hides the record id by default and shows it under ROCKY_VERBOSE=1", (t) => {
+  const { rationales, cli } = fixture(t);
+  const saved = process.env.ROCKY_VERBOSE;
+  t.after(() => { if (saved === undefined) delete process.env.ROCKY_VERBOSE; else process.env.ROCKY_VERBOSE = saved; });
+  delete process.env.ROCKY_VERBOSE;
+  const quiet = cli(["--propose", CLAIM, "--files", "src/cache.ts", "--quote", `src/cache.ts:${QUOTE}`]);
+  assert.equal(quiet.code, 0);
+  const quietId = rationales()[0]!.id;
+  assert.equal(quiet.spoken.some((line) => line.includes(quietId) || line.startsWith("Record id")), false, quiet.spoken.join("\n"));
+  process.env.ROCKY_VERBOSE = "1";
+  // A different claim, so the duplicate gate does not refuse the second proposal.
+  const loud = cli(["--propose", "shouldRemind takes the current size and cacheMaxEntries as plain numbers from callers.", "--files", "src/cache.ts", "--quote", `src/cache.ts:${COLON_QUOTE}`]);
+  assert.equal(loud.code, 0, loud.spoken.join("\n"));
+  const loudId = rationales()[1]!.id;
+  assert.ok(loud.spoken.includes(`Record id ${loudId}.`), loud.spoken.join("\n"));
+});
+
+test("why --add refuses another mode's flags before -- and keeps them as text after --", (t) => {
+  const { rationales, cli } = fixture(t);
+  for (const flag of ["--propose", "--quote", "--supersedes", "--retire", "--accept", "--supersede"]) {
+    assert.throws(
+      () => cli(["--add", "foo", flag, "bar"]),
+      (error: unknown) => error instanceof CliUsageError && error.message === `--add cannot be combined with ${flag}`,
+      flag,
+    );
+  }
+  assert.equal(rationales().length, 0);
+  assert.equal(cli(["--add", "foo", "--", "--propose", "bar"]).code, 0);
+  assert.equal(rationales()[0]?.excerpt, "foo --propose bar");
+});
+
+test("rocky why --add ... --propose ... exits 2 from the CLI and records nothing", (t) => {
+  const { home, repo, rationales } = fixture(t);
+  const env: NodeJS.ProcessEnv = { ...process.env, ROCKY_HOME: home };
+  delete env.ROCKY_AGENT_SESSION;
+  const run = spawnSync(process.execPath, [
+    entry, "why", "--add", "foo", "--propose", CLAIM, "--files", "src/cache.ts", "--quote", `src/cache.ts:${QUOTE}`,
+  ], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(run.status, 2, run.stderr);
+  assert.match(run.stderr, /--add cannot be combined with --propose/u);
+  assert.equal(rationales().length, 0);
 });
 
 test("why --propose rejects bad flag combinations and shapes with exit 2", (t) => {
