@@ -15,7 +15,8 @@ import {
 } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
-import { why } from "../commands/dictionary.js";
+import { exportCommand, why } from "../commands/dictionary.js";
+import { CliUsageError } from "../commands/cli-args.js";
 import { captureFileAnchors, computeFileAnchor, MAX_ANCHOR_HASH_BYTES } from "../core/anchor-status.js";
 import { validateOutputLine } from "../ui/phrases.js";
 import { skipIfSymlinkUnavailable } from "./symlink-capability.js";
@@ -731,5 +732,194 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.ok(result instanceof Error || (result as { isError?: boolean }).isError === true, `${name} must reject includeAll`);
       }
     });
+  });
+});
+
+describe("append-only lifecycle CLI: why --retire, --accept, --supersede (M2)", () => {
+  /** Run `why` against real memory under `home`, in `cwd`, with exactly the given agent env. */
+  function runLifecycle(
+    cwd: string,
+    home: string,
+    argv: string[],
+    env: { ROCKY_AGENT_SESSION?: string } = {},
+  ): { code: number; said: string[]; out: string[] } {
+    const prev = WHY_ENV_KEYS.map((key) => [key, process.env[key]] as const);
+    const prevCwd = process.cwd();
+    try {
+      for (const key of WHY_ENV_KEYS) delete process.env[key];
+      process.env.ROCKY_HOME = home;
+      if (env.ROCKY_AGENT_SESSION !== undefined) process.env.ROCKY_AGENT_SESSION = env.ROCKY_AGENT_SESSION;
+      process.chdir(cwd);
+      const said: string[] = [];
+      const out: string[] = [];
+      const code = why(argv, { say: (line) => said.push(line), out: (line) => out.push(line) });
+      for (const line of [...said, ...out]) assert.deepEqual(validateOutputLine(line), [], `violation on: ${line}`);
+      return { code, said, out };
+    } finally {
+      process.chdir(prevCwd);
+      for (const [key, value] of prev) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  function setup(): { dir: string; home: string; paths: ReturnType<typeof resolveRockyPaths>; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m2-"));
+    const home = join(dir, "home");
+    writeFileSync(join(dir, "cache.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+    return { dir, home, paths: resolveRockyPaths({ ROCKY_HOME: home }), cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  function reason(dir: string, paths: ReturnType<typeof resolveRockyPaths>, source: "human" | "propose", text: string): RationaleRecord {
+    return recordRationale({
+      cwd: dir,
+      agent: source === "human" ? "human" : "generic",
+      rationale_fidelity: "summary",
+      source,
+      text,
+      files: ["cache.ts"],
+      anchors: [computeFileAnchor(dir, "cache.ts")!],
+    }, paths);
+  }
+
+  function rationales(paths: ReturnType<typeof resolveRockyPaths>): RationaleRecord[] {
+    const loaded = loadMemoryChecked(paths.memory);
+    assert.equal(loaded.coverage.skipped, 0);
+    return loaded.records.filter((r): r is RationaleRecord => r.kind === "rationale");
+  }
+
+  it("--accept promotes a propose candidate to the derived human tier", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const candidate = reason(dir, paths, "propose", "cacheMaxEntries bounds the cache.");
+      const before = rationalesForFileWithStanding(rationales(paths), "cache.ts", dir, Date.now(), 5);
+      assert.equal(before.entries[0]?.standing.tier, "candidate");
+
+      const run = runLifecycle(dir, home, ["--accept", candidate.id]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.said, ["Recorded reason accepted."]);
+
+      const records = rationales(paths);
+      const event = records.at(-1)!;
+      assert.equal(event.v, 1);
+      assert.equal(event.source, "accept");
+      assert.equal(event.agent, "human");
+      assert.equal(event.target, candidate.id);
+      const after = rationalesForFileWithStanding(records, "cache.ts", dir, Date.now(), 5);
+      assert.equal(after.entries.length, 1);
+      assert.equal(after.entries[0]?.standing.tier, "human");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("--retire hides the reason by default, keeps skipped === 0, and export exits 0", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const stated = reason(dir, paths, "human", "cacheMaxEntries governs eviction.");
+      const run = runLifecycle(dir, home, ["--retire", stated.id, "--reason", "Cache was rewritten."]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.said, ["Recorded reason retired."]);
+
+      const event = rationales(paths).at(-1)!;
+      assert.equal(event.source, "retire");
+      assert.equal(event.agent, "human");
+      assert.equal(event.target, stated.id);
+      assert.equal(event.excerpt, "Cache was rewritten.");
+
+      const plain = runLifecycle(dir, home, [join(dir, "cache.ts")]);
+      assert.equal(plain.said.some((l) => l.includes("cacheMaxEntries governs eviction")), false, plain.said.join("\n"));
+      const all = runLifecycle(dir, home, ["--all", join(dir, "cache.ts")]);
+      assert.equal(all.said.some((l) => l.includes("cacheMaxEntries governs eviction")), true, all.said.join("\n"));
+
+      const exported: string[] = [];
+      const prevHome = process.env.ROCKY_HOME;
+      process.env.ROCKY_HOME = home;
+      try {
+        assert.equal(exportCommand([], { stdout: (line) => exported.push(line), say: () => {} }), 0);
+      } finally {
+        if (prevHome === undefined) delete process.env.ROCKY_HOME;
+        else process.env.ROCKY_HOME = prevHome;
+      }
+      assert.equal(exported.length, 2);
+      assert.equal((JSON.parse(exported[1]!) as RationaleRecord).source, "retire");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("--supersede hides the old reason, records supersededBy, and rejects self or missing ids", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const old = reason(dir, paths, "human", "Eviction runs on write.");
+      const replacement = reason(dir, paths, "human", "Eviction runs on read and write.");
+
+      assert.throws(() => runLifecycle(dir, home, ["--supersede", old.id, old.id]), CliUsageError);
+      const missingOld = runLifecycle(dir, home, ["--supersede", "nope-1", replacement.id]);
+      assert.equal(missingOld.code, 1);
+      assert.deepEqual(missingOld.said, ["No recorded reason found with id nope-1."]);
+      const missingNew = runLifecycle(dir, home, ["--supersede", old.id, "nope-2"]);
+      assert.equal(missingNew.code, 1);
+      assert.deepEqual(missingNew.said, ["No recorded reason found with id nope-2."]);
+      assert.equal(rationales(paths).length, 2);
+
+      const run = runLifecycle(dir, home, ["--supersede", old.id, replacement.id]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.said, ["Recorded reason marked as superseded."]);
+      const event = rationales(paths).at(-1)!;
+      assert.equal(event.source, "supersede");
+      assert.equal(event.target, old.id);
+      assert.equal(event.supersededBy, replacement.id);
+
+      const plain = runLifecycle(dir, home, [join(dir, "cache.ts")]);
+      assert.equal(plain.said.some((l) => l.includes("Eviction runs on write.")), false, plain.said.join("\n"));
+      assert.equal(plain.said.some((l) => l.includes("Eviction runs on read and write")), true, plain.said.join("\n"));
+
+      // A lifecycle event is not a recorded reason, so it cannot be a target.
+      const onEvent = runLifecycle(dir, home, ["--retire", event.id]);
+      assert.equal(onEvent.code, 1);
+      assert.deepEqual(onEvent.said, [`No recorded reason found with id ${event.id}.`]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses every lifecycle flag under ROCKY_AGENT_SESSION, including a malformed value", () => {
+    const { dir, home, paths, cleanup } = setup();
+    try {
+      const a = reason(dir, paths, "propose", "Candidate A.");
+      const b = reason(dir, paths, "human", "Reason B.");
+      for (const session of ["claude-code:sess-1", ":::"]) {
+        for (const argv of [["--retire", b.id], ["--accept", a.id], ["--supersede", b.id, a.id]]) {
+          const run = runLifecycle(dir, home, argv, { ROCKY_AGENT_SESSION: session });
+          assert.equal(run.code, 1, `${session} ${argv.join(" ")}`);
+          assert.deepEqual(run.said, ["Only a human can change the status of a recorded reason."]);
+        }
+      }
+      assert.equal(rationales(paths).length, 2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("throws CliUsageError for missing or malformed lifecycle arguments", () => {
+    const { dir, home, cleanup } = setup();
+    try {
+      for (const argv of [
+        ["--retire"],
+        ["--retire", "id-1", "--reason"],
+        ["--retire", "id-1", "extra"],
+        ["--retire", "bad id!"],
+        ["--accept"],
+        ["--accept", "id-1", "id-2"],
+        ["--supersede", "id-1"],
+        ["--supersede", "id-1", "id-2", "id-3"],
+      ]) {
+        assert.throws(() => runLifecycle(dir, home, argv), CliUsageError, argv.join(" "));
+      }
+    } finally {
+      cleanup();
+    }
   });
 });

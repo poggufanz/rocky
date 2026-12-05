@@ -4,7 +4,7 @@ import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
 import { rationaleStandingPath, type AnchorStatus, type RationaleTier } from "../core/anchor-status.js";
-import { isCompleteMemoryCoverage, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, sameCwd } from "../core/memory-read.js";
+import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, SAFE_ID_PATTERN, sameCwd } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
 import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
 import { captureFileAnchors } from "../core/anchor-status.js";
@@ -789,6 +789,83 @@ function whyAddAgent(env: NodeJS.ProcessEnv): Exclude<RationaleRecord["agent"], 
   return vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
 }
 
+type LifecycleFlag = "--retire" | "--accept" | "--supersede";
+
+const LIFECYCLE_USAGE: Record<LifecycleFlag, string> = {
+  "--retire": 'rocky why --retire <id> [--reason "<text>"]',
+  "--accept": "rocky why --accept <id>",
+  "--supersede": "rocky why --supersede <old-id> <new-id>",
+};
+
+interface LifecycleArgs { target: string; supersededBy?: string; reason?: string }
+
+function lifecycleId(value: string | undefined, usage: string): string {
+  if (value === undefined || value.startsWith("--")) throw new CliUsageError("missing reason id", usage);
+  if (!SAFE_ID_PATTERN.test(value)) throw new CliUsageError("invalid reason id", usage);
+  return value;
+}
+
+/** Exact grammar per flag; anything else is a usage error, raised before memory is read. */
+function parseLifecycleArgs(flag: LifecycleFlag, args: readonly string[]): LifecycleArgs {
+  const usage = LIFECYCLE_USAGE[flag];
+  const target = lifecycleId(args[0], usage);
+  if (flag === "--supersede") {
+    const supersededBy = lifecycleId(args[1], usage);
+    if (args.length > 2) throw new CliUsageError(`unexpected argument: ${args[2]}`, usage);
+    if (supersededBy === target) throw new CliUsageError("a reason cannot supersede itself", usage);
+    return { target, supersededBy };
+  }
+  if (flag === "--retire" && args[1] === "--reason") {
+    const reason = args[2]?.trim();
+    if (reason === undefined || reason.length === 0 || reason.startsWith("--")) throw new CliUsageError("--reason needs text", usage);
+    if (args.length > 3) throw new CliUsageError(`unexpected argument: ${args[3]}`, usage);
+    return { target, reason };
+  }
+  if (args.length > 1) throw new CliUsageError(`unexpected argument: ${args[1]}`, usage);
+  return { target };
+}
+
+/**
+ * `why --retire|--accept|--supersede`: append one human lifecycle event as a
+ * plain `rationale` record (no new kind), so older readers still parse it.
+ * Standing is folded at read time; nothing already written is changed.
+ */
+function whyLifecycle(
+  flag: LifecycleFlag,
+  args: readonly string[],
+  sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage">,
+): number {
+  const { speak, support } = sinks;
+  const parsed = parseLifecycleArgs(flag, args);
+  // Same fail-closed guard as `why --add`: any agent session, even a malformed one, is not a human.
+  if (whyAddAgent(process.env) !== undefined) {
+    speak("Only a human can change the status of a recorded reason.");
+    return 1;
+  }
+  const memory = sinks.records();
+  const reasonIds = new Set(memory.flatMap((record) => (
+    record.kind === "rationale" && !isLifecycleRationaleSource(record.source) ? [record.id] : []
+  )));
+  for (const id of [parsed.target, ...(parsed.supersededBy === undefined ? [] : [parsed.supersededBy])]) {
+    if (reasonIds.has(id)) continue;
+    speak(`No recorded reason found with id ${id}.`);
+    const scan = sinks.coverage();
+    if (scan !== undefined && coverageIncomplete(scan)) support(coverageLine(scan, memory.length));
+    return 1;
+  }
+  const source = flag === "--retire" ? "retire" : flag === "--accept" ? "accept" : "supersede";
+  const text = parsed.reason
+    ?? (source === "retire" ? "Retired by a person." : source === "accept" ? "Accepted by a person." : `Superseded by ${parsed.supersededBy}.`);
+  recordRationale({
+    cwd: process.cwd(), agent: "human", rationale_fidelity: "none", source, text, target: parsed.target,
+    ...(parsed.supersededBy === undefined ? {} : { supersededBy: parsed.supersededBy }),
+  });
+  speak(source === "retire"
+    ? "Recorded reason retired."
+    : source === "accept" ? "Recorded reason accepted." : "Recorded reason marked as superseded.");
+  return 0;
+}
+
 /** Truncate raw text by Unicode code points before terminal sanitization. */
 function cutChars(value: string, maxChars: number): string {
   const limit = Math.max(1, maxChars);
@@ -1021,6 +1098,9 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   const { speak, support, records, coverage } = resolve(deps);
   if (argv[0] === "--add") {
     return whyAdd(argv.slice(1), speak, records, deps.now ?? Date.now());
+  }
+  if (argv[0] === "--retire" || argv[0] === "--accept" || argv[0] === "--supersede") {
+    return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage });
   }
   let path: string;
   let showDiff = false;
