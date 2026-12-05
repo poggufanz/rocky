@@ -13,3 +13,9 @@ export function safeOpaqueIdentifier(value: string): boolean {
 export function mcpWriteDisabled(env: NodeJS.ProcessEnv, rockyHome: string): boolean {
   return env.ROCKY_MCP_WRITE === "off" || existsSync(join(rockyHome, "mcp-write-off"));
 }
+
+/** Rule proposals over the MCP bridge stay off until opted in; the MCP write kill switch still wins. */
+export function proposeRuleEnabled(env: NodeJS.ProcessEnv, rockyHome: string): boolean {
+  if (mcpWriteDisabled(env, rockyHome)) return false;
+  return env.ROCKY_PROPOSE_RULE === "on" || existsSync(join(rockyHome, "propose-rule-on"));
+}

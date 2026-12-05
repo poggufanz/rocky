@@ -111,6 +111,10 @@ usage:
   rocky why --supersede <old-id> <new-id>
                             change a recorded reason's status by appending a
                             new record. Refused inside an agent session.
+  rocky why --propose "<claim>" --files a.ts[,b.ts] --quote '<path>:<text>'
+                            [--quote ...] [--supersedes <id>]
+                            propose a rule about cited code. Seven checks run
+                            first; only pointers to the quoted code are kept.
   rocky teach <file>[:<line>] [--ladder]
                             explain why this code exists, from a witness record
                             or local evidence.
@@ -241,6 +245,8 @@ usage:
                             agent failures and fixes; stdout is always {}.
   rocky hook note-expectation
                             private MCP endpoint that records an agent expectation.
+  rocky hook propose-rule   private MCP endpoint for agent rule proposals; off
+                            unless ROCKY_PROPOSE_RULE=on or ~/.rocky/propose-rule-on.
 
 Memory lives in ~/.rocky/memory.jsonl. There is no telemetry. Outside calls:
 rocky check asks registry.npmjs.org whether a package exists (package name only,
@@ -290,7 +296,8 @@ type HookRequest =
   | { kind: "listen-event"; harnessId: string; surface: string }
   | { kind: "session-start"; vendor: "claude-code" }
   | { kind: "tool-result"; vendor: "claude-code" }
-  | { kind: "note-expectation" };
+  | { kind: "note-expectation" }
+  | { kind: "propose-rule" };
 
 interface NotifyFlags {
   rationale?: string;
@@ -449,9 +456,12 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   if (subcommand === "note-expectation" && rest.length === 0) {
     return { kind: "note-expectation" };
   }
+  if (subcommand === "propose-rule" && rest.length === 0) {
+    return { kind: "propose-rule" };
+  }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|opencode|pi|omp|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|opencode|pi|omp|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation|propose-rule",
   );
 }
 
@@ -719,6 +729,25 @@ function runNoteExpectation(): Promise<number> {
   });
 }
 
+function runProposeRule(): Promise<number> {
+  return runJsonStdinHook({
+    load: async () => {
+      const { PROPOSE_RULE_STDIN_CAP_BYTES, proposeRuleHook } = await import("./commands/propose-rule.js");
+      return {
+        maxBytes: PROPOSE_RULE_STDIN_CAP_BYTES,
+        handle: (bytes) => `${proposeRuleHook(Buffer.from(bytes), {
+          now: Date.now(), cwd: process.cwd(), env: process.env,
+        })}
+`,
+      };
+    },
+    onReadError: "drop",
+    // Oversized or unreadable stdin never reaches the handler.
+    fallback: `${JSON.stringify({ recorded: false, reason: "invalid_payload" })}
+`,
+  });
+}
+
 /**
  * Remember where the installed CLI lives so setup can pin the hook to it.
  * Returns the record state; a bare launch applies setup when a new CLI was
@@ -867,6 +896,11 @@ async function main(): Promise<number> {
           case "note-expectation":
             if (parsed.kind === "note-expectation") {
               return runNoteExpectation();
+            }
+            break;
+          case "propose-rule":
+            if (parsed.kind === "propose-rule") {
+              return runProposeRule();
             }
             break;
         }

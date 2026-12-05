@@ -4,7 +4,9 @@ import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
 import { rationaleStandingPath, type AnchorStatus, type RationaleTier } from "../core/anchor-status.js";
-import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, SAFE_ID_PATTERN, sameCwd } from "../core/memory-read.js";
+import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, SAFE_ID_PATTERN, sameCwd, tailReadable } from "../core/memory-read.js";
+import type { ProposalInput } from "../core/rule-gate.js";
+import { recordProposal, type ProposalOutcome } from "./propose-rule.js";
 import { recordRationale } from "../core/memory.js";
 import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
 import { captureFileAnchors } from "../core/anchor-status.js";
@@ -793,6 +795,97 @@ function whyAddAgent(env: NodeJS.ProcessEnv): Exclude<RationaleRecord["agent"], 
   return vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
 }
 
+const WHY_PROPOSE_USAGE = "rocky why --propose \"<claim>\" --files a.ts[,b.ts] --quote '<path>:<text>' [--quote ...] [--supersedes <id>]";
+const PROPOSE_CONFLICTS: ReadonlySet<string> = new Set(["--add", "--retire", "--accept", "--supersede"]);
+
+function proposeValue(args: readonly string[], index: number, message: string): string {
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--")) throw new CliUsageError(message, WHY_PROPOSE_USAGE);
+  return value;
+}
+
+/**
+ * `--quote` splits on the first `:` only, so quoted code that holds type
+ * annotations or URLs keeps every later colon. Usage errors throw before
+ * memory is read.
+ */
+function parseWhyProposeArgs(args: readonly string[]): ProposalInput {
+  const words: string[] = [];
+  const quotes: { path: string; text: string }[] = [];
+  let files: string[] | undefined;
+  let supersedes: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (PROPOSE_CONFLICTS.has(arg)) throw new CliUsageError(`--propose cannot be combined with ${arg}`, WHY_PROPOSE_USAGE);
+    if (arg === "--files") {
+      if (files !== undefined) throw new CliUsageError("unexpected option: --files", WHY_PROPOSE_USAGE);
+      files = proposeValue(args, i, "--files needs a path").split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+      if (files.length === 0) throw new CliUsageError("--files needs a path", WHY_PROPOSE_USAGE);
+      i += 1;
+    } else if (arg === "--quote") {
+      const value = proposeValue(args, i, "--quote needs <path>:<text>");
+      const colon = value.indexOf(":");
+      const path = colon === -1 ? "" : value.slice(0, colon).trim();
+      const text = colon === -1 ? "" : value.slice(colon + 1);
+      if (path.length === 0 || text.trim().length === 0) throw new CliUsageError("--quote needs <path>:<text>", WHY_PROPOSE_USAGE);
+      quotes.push({ path, text });
+      i += 1;
+    } else if (arg === "--supersedes") {
+      if (supersedes !== undefined) throw new CliUsageError("unexpected option: --supersedes", WHY_PROPOSE_USAGE);
+      supersedes = proposeValue(args, i, "--supersedes needs a reason id");
+      i += 1;
+    } else if (arg.startsWith("--")) {
+      throw new CliUsageError(`unexpected option: ${arg}`, WHY_PROPOSE_USAGE);
+    } else {
+      words.push(arg);
+    }
+  }
+  const claim = words.join(" ").trim();
+  if (claim.length === 0) throw new CliUsageError("missing claim text", WHY_PROPOSE_USAGE);
+  if (files === undefined) throw new CliUsageError("--files is required", WHY_PROPOSE_USAGE);
+  if (quotes.length === 0) throw new CliUsageError("--quote is required", WHY_PROPOSE_USAGE);
+  return { claim, files, quotes, ...(supersedes === undefined ? {} : { supersedes }) };
+}
+
+/**
+ * `why --propose`: an explicit invocation, so no opt-in toggle applies, but all
+ * seven gates still run. The record is an unreviewed `propose` candidate that
+ * stores pointers to the quoted code, never the code itself.
+ */
+function whyPropose(args: readonly string[], sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage">, now: number): number {
+  const { speak, support } = sinks;
+  let input: ProposalInput;
+  try {
+    input = parseWhyProposeArgs(args);
+  } catch (error) {
+    const code = reportCliUsage(error, speak, support);
+    if (code !== undefined) return code;
+    throw error;
+  }
+  const memory = sinks.records();
+  const scan = sinks.coverage();
+  if (scan !== undefined && !tailReadable(scan)) {
+    speak("Memory could not be read, so the proposal was not checked or recorded.");
+    support(coverageLine(scan, memory.length));
+    return 1;
+  }
+  let outcome: ProposalOutcome;
+  try {
+    outcome = recordProposal(input, { cwd: process.cwd(), now, records: memory, agent: whyAddAgent(process.env) ?? "human" });
+  } catch {
+    speak("Memory could not be written, so the proposal was not recorded.");
+    return 1;
+  }
+  if (!outcome.ok) {
+    speak(`Rule proposal refused: ${terminalSafe(outcome.reason, MAX_RATIONALE_DISPLAY_BYTES)}.`);
+    return 1;
+  }
+  const count = outcome.citations;
+  speak(`Rule proposal recorded with ${count} citation${count === 1 ? "" : "s"}, pending review.`);
+  support(`Record id ${terminalSafe(outcome.record.id, MAX_OUTPUT_LINE_BYTES)}.`);
+  return 0;
+}
+
 type LifecycleFlag = "--retire" | "--accept" | "--supersede";
 
 const LIFECYCLE_USAGE: Record<LifecycleFlag, string> = {
@@ -1102,6 +1195,9 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   const { speak, support, records, coverage } = resolve(deps);
   if (argv[0] === "--add") {
     return whyAdd(argv.slice(1), speak, records, deps.now ?? Date.now());
+  }
+  if (argv[0] === "--propose") {
+    return whyPropose(argv.slice(1), { speak, support, records, coverage }, deps.now ?? Date.now());
   }
   if (argv[0] === "--retire" || argv[0] === "--accept" || argv[0] === "--supersede") {
     return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage });
