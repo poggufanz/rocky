@@ -134,6 +134,61 @@ export function parseInvariants(text: string): InvariantParseResult {
   return { notes, errors };
 }
 
+export type PromotableNote = Required<Pick<InvariantNote, "id" | "invariant" | "guardedBy">> & Partial<InvariantNote>;
+
+/** One line of block text: any whitespace run, newlines included, becomes one space. */
+function oneLine(value: string): string {
+  return value.replace(/\s+/gu, " ").trim();
+}
+
+/** List items for a comma-joined line: an item holding a comma cannot round-trip, so it is dropped. */
+function listItems(values: readonly string[]): string[] {
+  return values.map(oneLine).filter((value) => value.length > 0 && !value.includes(","));
+}
+
+/** The 32-hex content hash a promote tombstone stores for the block it wrote. */
+export function invariantBlockHash(block: string): string {
+  return createHash("sha256").update(block, "utf8").digest("hex").slice(0, 32);
+}
+
+/** Canonical text of one invariant block, without a trailing newline; parses back with `parseInvariants`. */
+export function formatInvariantBlock(note: PromotableNote): string {
+  const lines = [`Id: ${oneLine(note.id)}`, `Invariant: ${oneLine(note.invariant)}`, `Guarded by: ${listItems(note.guardedBy).join(", ")}`];
+  if (note.why !== undefined) lines.push(`Why: ${oneLine(note.why)}`);
+  const witness = listItems(note.witness ?? []);
+  if (witness.length > 0) lines.push(`Witness: ${witness.join(", ")}`);
+  if (note.promotedFrom !== undefined) lines.push(`Promoted-from: ${oneLine(note.promotedFrom)}`);
+  if (note.since !== undefined) lines.push(`Since: ${oneLine(note.since)}`);
+  return lines.join("\n");
+}
+
+function blockId(chunk: string): string | undefined {
+  return /^[ \t]*Id:[ \t]*(\S.*)$/mu.exec(chunk)?.[1].trim();
+}
+
+/**
+ * `existingText` with `note`'s block inserted, or replacing the block with the
+ * same `Id:`. Blank-line-separated chunks without an `Id:` (headings, legacy
+ * blocks) keep their order at the top; `Id:` blocks follow, sorted by code-unit
+ * order of the id so concurrent promotions touch distinct, stable positions.
+ * Pure: the caller reads and writes the file.
+ */
+export function upsertInvariantMarkdown(existingText: string, note: PromotableNote): { text: string; block: string; hash: string } {
+  const block = formatInvariantBlock(note);
+  const legacy: string[] = [];
+  const keyed = new Map<string, string>();
+  for (const raw of existingText.replace(/\r\n/gu, "\n").split(/\n[ \t]*\n/u)) {
+    const chunk = raw.replace(/^\n+|\s+$/gu, "");
+    if (chunk.trim().length === 0) continue;
+    const id = blockId(chunk);
+    if (id === undefined) legacy.push(chunk);
+    else keyed.set(id, chunk);
+  }
+  keyed.set(oneLine(note.id), block);
+  const sorted = [...keyed.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map((id) => keyed.get(id)!);
+  return { text: `${[...legacy, ...sorted].join("\n\n")}\n`, block, hash: invariantBlockHash(block) };
+}
+
 /**
  * Nearest ancestor of `startDir` (itself included) holding a `.git` file or
  * directory. Pure `node:fs` walk: no `git` subprocess on read paths.

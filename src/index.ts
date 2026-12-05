@@ -155,6 +155,10 @@ usage:
   rocky journal "<note>"    write one dogfood note as a single line. Local file only.
   rocky invariants          list remembered invariant notes from .rocky/invariants.md
                             and report globs that guard nothing.
+  rocky invariants --promote <id> [--yes]
+                            copy one live recorded reason into .rocky/invariants.md
+                            after a preview and a [y/N] confirmation; --yes skips
+                            the prompt. One-way: the local reason stays hidden.
   rocky sessions [--limit <n>]
                             list work sessions derived from memory: grouped by cwd,
                             split on a 30-minute gap. Derived at read time only,
@@ -817,7 +821,7 @@ async function main(): Promise<number> {
       case "journal":
         return (await import("./commands/journal.js")).journalCommand(rest);
       case "invariants":
-        return (await import("./commands/invariants.js")).invariantsCommand(rest);
+        return await (await import("./commands/invariants.js")).invariantsCommand(rest);
       case "sessions":
         return (await import("./commands/sessions.js")).sessionsCommand(rest);
       case "repl":
