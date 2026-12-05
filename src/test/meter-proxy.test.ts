@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
@@ -12,8 +13,11 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 type MeterProxy = { url: string; close: () => Promise<void> };
 const meter = await import(pathToFileURL(join(repoRoot, "scripts", "eval", "meter-proxy.mjs")).href) as {
   createMeterProxy: (options: { targetBaseUrl: string; logPath: string; host?: string; port?: number }) => Promise<MeterProxy>;
+  createMeter: (contentType: string) => { feed: (chunk: Buffer) => void; finish: () => Record<string, unknown> };
   MAX_PARSE_BYTES: number;
 };
+const proxyScript = join(repoRoot, "scripts", "eval", "meter-proxy.mjs");
+const CLI_TIMEOUT_MS = 15_000; // anti-hang guard only
 
 const PROMPT_SECRET = "SECRET-PROMPT-7f3a";
 const COMPLETION_SECRET = "SECRET-COMPLETION-9b2c";
@@ -245,6 +249,97 @@ test("non-loopback hosts are rejected before anything listens", async () => {
       );
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function oversizedSseLine(): string {
+  // Usage on the oversized line carries a cache-read count the follow-up event lacks,
+  // so a parsed oversized line would show up as cacheReadTokens 999.
+  const pad = "p".repeat(meter.MAX_PARSE_BYTES);
+  return `data: ${JSON.stringify({ type: "message_start", pad, message: { model: "claude-oversized", usage: { cache_read_input_tokens: 999 } } })}\n\n`;
+}
+const followUpEvent = `data: ${JSON.stringify({ type: "message_delta", model: "claude-after", usage: { input_tokens: 7, output_tokens: 3 } })}\n\n`;
+
+test("an SSE line over the parse bound is skipped when it completes in one chunk", () => {
+  const sseMeter = meter.createMeter("text/event-stream");
+  sseMeter.feed(Buffer.from(oversizedSseLine() + followUpEvent));
+  const counters = sseMeter.finish();
+  assert.equal(counters.cacheReadTokens, null);
+  assert.equal(counters.inputTokens, 7);
+  assert.equal(counters.outputTokens, 3);
+  assert.equal(counters.model, "claude-after");
+});
+
+test("an SSE line over the parse bound is skipped when it completes in a later chunk", () => {
+  const line = Buffer.from(oversizedSseLine());
+  // First part stays under the bound while held; the line only crosses it in the chunk that ends it.
+  const firstPart = line.subarray(0, meter.MAX_PARSE_BYTES - 16);
+  const sseMeter = meter.createMeter("text/event-stream");
+  sseMeter.feed(Buffer.from(firstPart));
+  sseMeter.feed(Buffer.concat([line.subarray(firstPart.length), Buffer.from(followUpEvent)]));
+  const counters = sseMeter.finish();
+  assert.equal(counters.cacheReadTokens, null);
+  assert.equal(counters.inputTokens, 7);
+  assert.equal(counters.model, "claude-after");
+});
+
+function runCli(scriptPath: string, args: string[]): { status: number | null; stderr: string } {
+  const result = spawnSync(process.execPath, [scriptPath, ...args], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: CLI_TIMEOUT_MS,
+  });
+  if (result.error) throw result.error;
+  return { status: result.status, stderr: result.stderr };
+}
+
+test("the CLI runs when invoked through a relative path and rejects unknown arguments with exit 2", () => {
+  const result = runCli(join("scripts", "eval", "meter-proxy.mjs"), ["--bogus", "x"]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /meter-proxy: unknown argument --bogus/);
+});
+
+test("the CLI runs when the Windows drive letter casing differs", { skip: process.platform !== "win32" }, () => {
+  const flipped = proxyScript.replace(/^[A-Za-z]/, (letter) =>
+    letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase());
+  assert.notEqual(flipped, proxyScript);
+  const result = runCli(flipped, ["--bogus", "x"]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /meter-proxy: unknown argument --bogus/);
+});
+
+test("the CLI starts listening on loopback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-meter-"));
+  const child = spawn(process.execPath, [
+    proxyScript, "--target", "http://127.0.0.1:9", "--log", join(dir, "m.jsonl"), "--port", "0",
+  ], { cwd: repoRoot, stdio: ["ignore", "ignore", "pipe"] });
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      let stderr = "";
+      const guard = setTimeout(() => reject(new Error(`CLI did not report listening: ${stderr}`)), CLI_TIMEOUT_MS);
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (text: string) => {
+        stderr += text;
+        const match = /meter-proxy: listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(stderr);
+        if (match) {
+          clearTimeout(guard);
+          resolve(match[1]);
+        }
+      });
+      child.on("exit", (code) => {
+        clearTimeout(guard);
+        reject(new Error(`CLI exited early with ${code}: ${stderr}`));
+      });
+    });
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+$/);
+  } finally {
+    const exited = new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once("exit", () => resolve());
+    });
+    child.kill();
+    await exited;
     rmSync(dir, { recursive: true, force: true });
   }
 });

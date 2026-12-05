@@ -10,10 +10,10 @@
 //
 // Usage: node scripts/eval/meter-proxy.mjs --target <url> --log <path> [--port <n>]
 
-import { appendFileSync } from "node:fs";
+import { appendFileSync, realpathSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Upper bound on bytes held in memory to parse one response (JSON body or one SSE line). */
 export const MAX_PARSE_BYTES = 1024 * 1024;
@@ -66,12 +66,13 @@ function tryAbsorb(counters, text) {
   try {
     absorb(counters, JSON.parse(text));
   } catch {
-    // ponytail: unparseable payloads just leave counters null; the line still logs status and bytes.
+    // Note: unparseable payloads just leave counters null; the line still logs status and bytes.
   }
 }
 
 // Streaming meter: never holds more than MAX_PARSE_BYTES of the response.
-function createMeter(contentType) {
+// Exported for deterministic chunk-boundary tests.
+export function createMeter(contentType) {
   const counters = emptyCounters();
   const sse = /text\/event-stream/i.test(contentType);
   const json = !sse && /json/i.test(contentType);
@@ -83,7 +84,8 @@ function createMeter(contentType) {
     let start = 0;
     for (let newline = chunk.indexOf(10); newline !== -1; newline = chunk.indexOf(10, start)) {
       const tail = chunk.subarray(start, newline);
-      if (!overflow) {
+      // A line that completes in this chunk can still exceed the bound: never parse it.
+      if (!overflow && heldBytes + tail.length <= MAX_PARSE_BYTES) {
         const line = Buffer.concat([...held, tail]).toString("utf8").replace(/\r$/, "");
         if (line.startsWith("data:")) {
           const payload = line.slice(5).trim();
@@ -239,7 +241,22 @@ function parseCliArgs(argv) {
   return options;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Relative argv paths, symlinks, and Windows drive-letter casing must all still count as a direct run.
+function isDirectRun(argvPath) {
+  if (!argvPath) return false;
+  const canonical = (path) => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return path;
+    }
+  };
+  const self = canonical(fileURLToPath(import.meta.url));
+  const invoked = canonical(fileURLToPath(pathToFileURL(argvPath)));
+  return process.platform === "win32" ? self.toLowerCase() === invoked.toLowerCase() : self === invoked;
+}
+
+if (isDirectRun(process.argv[1])) {
   try {
     const proxy = await createMeterProxy(parseCliArgs(process.argv.slice(2)));
     process.stderr.write(`meter-proxy: listening on ${proxy.url}\n`);
