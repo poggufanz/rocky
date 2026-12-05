@@ -121,6 +121,69 @@ describe("anchor-status engine (M1-A)", () => {
     }
   });
 
+  it("an intact test citation never masks a dead production citation (stale, not test-anchored)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1a-multi-"));
+    try {
+      // The test citation is fully intact (4/4), so the aggregate stays at exactly 50% (4/8).
+      writeFileSync(
+        join(dir, "cache.test.ts"),
+        "expect(marker).toBe('.spindle/over-limit-reminder');\nexpect(cacheMaxEntries).toBe(8);\nexpect(evictOldest).toBeDefined();\nexpect(overLimit).toBe(true);\n",
+        "utf8",
+      );
+      writeFileSync(join(dir, "cache.ts"), "export const completelyDifferent = 42;\n", "utf8");
+      const rec = makeRec({
+        cwd: dir,
+        files: ["cache.test.ts", "cache.ts"],
+        citations: [
+          { path: "cache.test.ts", snippetHash: "0".repeat(32), witnessTokens: [".spindle/over-limit-reminder", "cacheMaxEntries", "evictOldest", "overLimit"] },
+          { path: "cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries", "evictOldest", "reminderPath", "overLimit"] },
+        ],
+      });
+      const standing = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(standing.witnessMatched, 4);
+      assert.equal(standing.witnessTotal, 8);
+      assert.equal(standing.status, "stale");
+      assert.equal(standing.hidden, true);
+      assert.notEqual(standing.tier, "test-anchored");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a citation with no witness tokens and a non-matching snippet hash is stale/hidden", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1a-nowit-"));
+    try {
+      writeFileSync(join(dir, "cache.ts"), "const MARKER = '.spindle/over-limit-reminder';\n", "utf8");
+      const rec = makeRec({
+        cwd: dir,
+        files: ["cache.ts"],
+        citations: [{ path: "cache.ts", lineStart: 1, lineEnd: 1, snippetHash: "0".repeat(32), witnessTokens: [] }],
+      });
+      const standing = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(standing.status, "stale");
+      assert.equal(standing.hidden, true);
+      assert.equal(standing.witnessTotal, 0);
+
+      // Same citation with its real snippet hash still stands on the snippet alone.
+      const matching = makeRec({
+        cwd: dir,
+        files: ["cache.ts"],
+        citations: [{
+          path: "cache.ts",
+          lineStart: 1,
+          lineEnd: 1,
+          snippetHash: explainContentHash("const MARKER = '.spindle/over-limit-reminder';"),
+          witnessTokens: [],
+        }],
+      });
+      const fresh = evaluateRationaleStanding(matching, new Map(), dir, new Map());
+      assert.equal(fresh.status, "fresh");
+      assert.equal(fresh.hidden, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("folds human lifecycle events (retire, accept, supersede, promote) and ignores agent retire", () => {
     const records: RationaleRecord[] = [
       makeRec({ id: "cand-1", source: "propose" }),
@@ -148,11 +211,18 @@ describe("anchor-status engine (M1-A)", () => {
           citations: [{ path: name, snippetHash: "0".repeat(32), witnessTokens: [`token_${i % 10}`] }],
         });
       });
-      const t0 = performance.now();
-      const cache = new Map<string, CachedFileRead>();
-      for (const r of recs) evaluateRationaleStanding(r, new Map(), dir, cache);
-      const elapsedMs = performance.now() - t0;
-      assert.ok(elapsedMs <= 20, `expected <= 20ms, got ${elapsedMs.toFixed(2)}ms`);
+      const runOnce = (cache: Map<string, CachedFileRead>): number => {
+        const t0 = performance.now();
+        for (const r of recs) evaluateRationaleStanding(r, new Map(), dir, cache);
+        return performance.now() - t0;
+      };
+      // Warmup outside the measurement: JIT and the first cold open of freshly written files.
+      runOnce(new Map());
+      const caches = [new Map<string, CachedFileRead>(), new Map<string, CachedFileRead>(), new Map<string, CachedFileRead>()];
+      const timings = caches.map(runOnce).sort((a, b) => a - b);
+      for (const cache of caches) assert.equal(cache.size, 10, "one bounded read per distinct file per query");
+      const medianMs = timings[1]!;
+      assert.ok(medianMs <= 20, `expected median <= 20ms, got ${medianMs.toFixed(2)}ms (runs: ${timings.map((t) => t.toFixed(2)).join(", ")})`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -37,14 +37,13 @@ function inside(root: string, target: string): boolean {
  * recheck as in `readConsentedFileBytes`).
  */
 function readSafePrefix(
-  cwd: string,
+  root: string | undefined,
   relPath: string,
   cap: number,
   allowTruncated: boolean,
 ): { bytes: Buffer; complete: boolean } | undefined {
-  if (!isSafeRepoRelativePath(relPath)) return undefined;
+  if (root === undefined || !isSafeRepoRelativePath(relPath)) return undefined;
   try {
-    const root = realpathSync(cwd);
     const target = resolve(root, relPath);
     if (!inside(root, target)) return undefined;
     const pre = lstatSync(target, { bigint: true });
@@ -78,6 +77,16 @@ function readSafePrefix(
   }
 }
 
+/** Real path of `cwd`, or undefined when it cannot be resolved (reads then report absent). */
+function realRoot(cwd: string): string | undefined {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    // fail-open for the caller: an unresolvable root reads as absent.
+    return undefined;
+  }
+}
+
 function digestOf(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex").slice(0, 32);
 }
@@ -88,7 +97,7 @@ function digestOf(bytes: Buffer): string {
  * or exceeds the cap.
  */
 export function computeFileAnchor(cwd: string, relPath: string): RationaleFileAnchor | undefined {
-  const read = readSafePrefix(cwd, relPath, MAX_ANCHOR_HASH_BYTES, false);
+  const read = readSafePrefix(realRoot(cwd), relPath, MAX_ANCHOR_HASH_BYTES, false);
   // fail-open: an unreadable or oversized file gets no anchor; the reason is still recorded.
   if (read === undefined || !read.complete) return undefined;
   return { path: relPath, digest: digestOf(read.bytes) };
@@ -128,11 +137,24 @@ export function isTestFilePath(path: string): boolean {
   return TEST_FILE_RE.test(path.replace(/\\/gu, "/"));
 }
 
+/** One `realpathSync(cwd)` per query: keyed on the query's file cache so it lives exactly as long. */
+const queryRoots = new WeakMap<Map<string, CachedFileRead>, Map<string, string | undefined>>();
+
+function queryRoot(cwd: string, cache: Map<string, CachedFileRead>): string | undefined {
+  let roots = queryRoots.get(cache);
+  if (roots === undefined) {
+    roots = new Map();
+    queryRoots.set(cache, roots);
+  }
+  if (!roots.has(cwd)) roots.set(cwd, realRoot(cwd));
+  return roots.get(cwd);
+}
+
 function readBoundedFile(cwd: string, relPath: string, cache: Map<string, CachedFileRead>): CachedFileRead {
   const key = `${cwd}\0${relPath.replace(/\\/gu, "/")}`;
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
-  const read = readSafePrefix(cwd, relPath, MAX_READ_ANCHOR_BYTES, true);
+  const read = readSafePrefix(queryRoot(cwd, cache), relPath, MAX_READ_ANCHOR_BYTES, true);
   let entry = MISSING_FILE;
   if (read !== undefined) {
     const content = read.bytes.toString("utf8");
@@ -229,22 +251,23 @@ export function evaluateRationaleStanding(
   const witnessMatched = checks.reduce((sum, { check }) => sum + check.matched, 0);
   const witnessTotal = checks.reduce((sum, { check }) => sum + check.total, 0);
 
+  const allIntact = checks.every(({ check }) => check.intact);
+
   let status: AnchorStatus;
-  if (anchorsMissing || checks.some(({ check }) => !check.exists)) {
+  // Every citation must stand on its own: one intact citation never masks a dead
+  // one, and a citation with no witnesses stands only on its snippet hash.
+  if (anchorsMissing || !allIntact) {
     status = "stale";
   } else if (checks.length > 0) {
-    const anySnippet = checks.some(({ check }) => check.snippetMatched);
     const allSnippets = checks.every(({ check }) => check.snippetMatched);
-    if (witnessTotal > 0 && witnessMatched * 2 < witnessTotal && !anySnippet) status = "stale";
-    else if (anchors.length > 0 ? anchorsMatch : allSnippets) status = "fresh";
-    else status = "drifted";
+    status = (anchors.length > 0 ? anchorsMatch : allSnippets) ? "fresh" : "drifted";
   } else if (anchors.length > 0) {
     status = anchorsMatch ? "fresh" : "drifted";
   } else {
     status = "unanchored";
   }
 
-  const testAnchored = record.source === "propose" && status !== "stale" &&
+  const testAnchored = record.source === "propose" && status !== "stale" && allIntact &&
     checks.some(({ citation, check }) => isTestFilePath(citation.path) && check.intact);
   const tier: RationaleTier = humanTier ? "human" : testAnchored ? "test-anchored" : "candidate";
 

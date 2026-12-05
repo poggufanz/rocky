@@ -181,7 +181,11 @@ export function exportCommand(argv: string[], deps: ExportCommandDeps = {}): num
     && (cutoff === undefined || record.ts >= cutoff)
   ));
   const stdout = deps.stdout ?? console.log;
-  for (const record of selected) {
+  for (const stored of selected) {
+    // anchorCorrupt is a read-time flag, never written to memory.jsonl, so it never leaves in an export.
+    const record = stored.kind === "rationale" && stored.anchorCorrupt === true
+      ? (({ anchorCorrupt: _readTimeOnly, ...persisted }) => persisted)(stored)
+      : stored;
     if (record.kind === "rationale" && record.source === "mcp") {
       const { excerpt, expectedCommand, ...rest } = record;
       const sanitizedExcerpt = sanitizeTestimony(excerpt) || "[redacted]";

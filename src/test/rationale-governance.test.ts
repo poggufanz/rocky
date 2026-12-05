@@ -106,6 +106,33 @@ describe("rationale governance schema (M0-A)", () => {
     assert.equal(parsed.anchorCorrupt, true);
   });
 
+  it("export never emits the read-time anchorCorrupt flag, for mcp and non-mcp rationales", () => {
+    const corrupt = (id: string, source: string) => parseMemoryRecord({
+      kind: "rationale",
+      id,
+      ts: 1700000000000,
+      v: 1,
+      cwd: "/tmp/repo",
+      agent: "generic",
+      rationale_fidelity: "summary",
+      source,
+      excerpt: "Claims something with bad anchor.",
+      files: ["src/a.ts"],
+      anchors: [{ path: "../escape.ts", digest: "not-hex" }],
+    })!;
+    const loaded = [corrupt("r-corrupt-propose", "propose"), corrupt("r-corrupt-mcp", "mcp")];
+    for (const record of loaded) assert.equal((record as RationaleRecord).anchorCorrupt, true);
+
+    const exported: string[] = [];
+    assert.equal(exportCommand([], { load: () => loaded, stdout: (line) => exported.push(line), say: () => {} }), 0);
+    assert.equal(exported.length, 2);
+    for (const line of exported) {
+      assert.equal(line.includes("anchorCorrupt"), false, line);
+      assert.equal("anchorCorrupt" in (JSON.parse(line) as object), false);
+    }
+    assert.deepEqual(exported.map((line) => (JSON.parse(line) as { id: string }).id), ["r-corrupt-propose", "r-corrupt-mcp"]);
+  });
+
   it("drops witnessTokens containing secrets after redaction", () => {
     const dir = mkdtempSync(join(tmpdir(), "rocky-m0a-redact-"));
     try {
