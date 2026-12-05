@@ -26,7 +26,7 @@ interface Sandbox {
 }
 
 function sandbox(t: TestContext): Sandbox {
-  const root = mkdtempSync(join(tmpdir(), "rocky-check-command-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-check-command-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, "repo");
   const home = join(root, "home");
@@ -1639,7 +1639,7 @@ test("a push that only deletes cited code prints the advisory stale-citation nud
   git(box.repo, ["commit", "-m", "drop guard"]);
   const head = git(box.repo, ["rev-parse", "HEAD"]);
   const record = {
-    kind: "rationale", id: "r-guard", ts: Date.now() - 60_000, v: 1, cwd: realpathSync.native(box.repo),
+    kind: "rationale", id: "r-guard", ts: Date.now() - 60_000, v: 1, cwd: box.repo,
     agent: "generic", rationale_fidelity: "raw", source: "propose",
     excerpt: "guard rejects non-positive input", files: ["src/g.ts"],
     citations: [{
