@@ -259,6 +259,11 @@ export function evaluateRationaleStanding(
   };
 }
 
+/** The file a rationale's standing speaks about: first anchor, then first citation, then first named file. */
+export function rationaleStandingPath(record: RationaleRecord): string | undefined {
+  return record.anchors?.[0]?.path ?? record.citations?.[0]?.path ?? record.files?.[0];
+}
+
 /** Slot 0 is reserved for the Wave 2 "repo-invariant" tier. */
 export function tierRank(tier: RationaleTier): number {
   return tier === "human" ? 1 : tier === "test-anchored" ? 2 : 3;

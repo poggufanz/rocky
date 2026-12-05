@@ -10,6 +10,7 @@ import {
   loadMemoryChecked,
   parseMemoryRecord,
   RATIONALE_SOURCE_PATTERN,
+  type MemoryCoverage,
   type RationaleRecord,
 } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
@@ -491,6 +492,76 @@ describe("read-side poison defense & lexicographic ranking (M1-B)", () => {
       const all = run(["--all", target]);
       assert.equal(all.said.some((l) => l.startsWith("Agent proposed, not reviewed: Legacy two-field")), true, all.said.join("\n"));
       assert.equal(all.said.some((l) => l.includes("no longer present")), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("search CLI stale hiding, test-anchored label, and citation drift (M1-B fix round)", () => {
+  const staleRecord = (dir: string): RationaleRecord => ({
+    kind: "rationale", id: "stale-1", ts: 1700000005000, v: 1, cwd: dir,
+    agent: "generic", rationale_fidelity: "summary", source: "propose",
+    excerpt: "Legacy fingerprint hashing keeps two fields.",
+    files: ["fingerprint.ts"],
+    citations: [{ path: "fingerprint.ts", snippetHash: "e".repeat(32), witnessTokens: ["LEGACY_ONE", "LEGACY_TWO"] }],
+  });
+  const runSearch = (argv: string[], records: RationaleRecord[], coverage?: MemoryCoverage) => {
+    const said: string[] = [];
+    const out: string[] = [];
+    const code = search(argv, {
+      load: () => ({ records, ...(coverage === undefined ? {} : { coverage }) }),
+      say: (l) => said.push(l),
+      out: (l) => out.push(l),
+      head: (l) => out.push(l),
+    });
+    for (const l of [...said, ...out]) assert.deepEqual(validateOutputLine(l), [], `violation on: ${l}`);
+    return { code, said, out };
+  };
+
+  it("replaces hidden stale matches with one line, on complete and incomplete coverage", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-search-stale-"));
+    try {
+      writeFileSync(join(dir, "fingerprint.ts"), "export const FIELDS = ['exports', 'main', 'types'];\n", "utf8");
+      const expected = "1 matching recorded reason quotes code that is no longer present. Run rocky search --all legacy fingerprint hashing to see it.";
+
+      const complete = runSearch(["legacy", "fingerprint", "hashing"], [staleRecord(dir)]);
+      assert.equal(complete.code, 1);
+      assert.deepEqual(complete.said, [expected]);
+
+      const incompleteCoverage: MemoryCoverage = {
+        version: 1, scanned: 100, skipped: 2, truncated: 5, complete: false,
+        bytesScanned: 1024, bytesTotal: 2048, reason: "record-cap",
+      };
+      const partial = runSearch(["legacy", "fingerprint", "hashing"], [staleRecord(dir)], incompleteCoverage);
+      assert.equal(partial.code, 1);
+      assert.deepEqual(partial.said, [expected]);
+      assert.equal(partial.out.length, 1, partial.out.join("\n"));
+      assert.equal(partial.said.some((l) => l.includes("No match")), false);
+
+      const shown = runSearch(["--all", "legacy", "fingerprint", "hashing"], [staleRecord(dir)]);
+      assert.equal(shown.code, 0);
+      assert.equal(shown.said.some((l) => l.includes("no longer present")), false);
+      assert.ok(shown.out.includes("  (fingerprint.ts changed since recorded; 0/2 cited tokens present)"), shown.out.join("\n"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("labels a test-anchored proposal and names its cited file with K/N tokens when it has no files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-m1b-search-test-"));
+    try {
+      writeFileSync(join(dir, "cache.test.ts"), "assert.equal(cacheMaxEntries, 50);\n", "utf8");
+      const proposal: RationaleRecord = {
+        kind: "rationale", id: "t1", ts: Date.now() - 60_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "cacheMaxEntries eviction stays bounded at fifty.",
+        citations: [{ path: "cache.test.ts", snippetHash: "e".repeat(32), witnessTokens: ["cacheMaxEntries", "GONE_TOKEN"] }],
+      };
+      const res = runSearch(["cacheMaxEntries", "eviction"], [proposal]);
+      assert.equal(res.code, 0);
+      assert.ok(res.out.some((l) => l.startsWith("1. [rationale] Agent proposed (quoted in test file): cacheMaxEntries")), res.out.join("\n"));
+      assert.ok(res.out.includes("  (cache.test.ts changed since recorded; 1/2 cited tokens present)"), res.out.join("\n"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -15,6 +15,7 @@ import { isAgentEnvelopeText } from "./envelope.js";
 import {
   evaluateRationaleStanding,
   foldRationaleLifecycle,
+  rationaleStandingPath,
   type AnchorStatus,
   type CachedFileRead,
   type RationaleTier,
@@ -99,6 +100,8 @@ export interface KnowledgeSearchHit {
   exclusiveWarning?: boolean;
   witnessMatched?: number;
   witnessTotal?: number;
+  /** File the drift note names: first anchor, citation, or named file. */
+  standingPath?: string;
 }
 
 // A caller can copy fields from a canonical hit, but cannot manufacture this
@@ -866,9 +869,11 @@ export function searchKnowledgeWithStanding(
     const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
     if (standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
     if (standing.hidden && input.includeAll !== true) continue;
+    const standingPath = rationaleStandingPath(record);
     scored.push({
       hit: {
         ...hit,
+        ...(standingPath === undefined ? {} : { standingPath }),
         tier: standing.tier,
         anchorStatus: standing.status,
         exclusiveWarning: standing.exclusiveWarning,

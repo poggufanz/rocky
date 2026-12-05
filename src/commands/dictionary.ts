@@ -3,7 +3,7 @@ import { dictionaryRankPortFromConfig, type DictionaryRankPort } from "../ai/dic
 import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
-import type { AnchorStatus, RationaleTier } from "../core/anchor-status.js";
+import { rationaleStandingPath, type AnchorStatus, type RationaleTier } from "../core/anchor-status.js";
 import { isCompleteMemoryCoverage, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, sameCwd } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
 import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
@@ -685,7 +685,7 @@ function sayFileRationales(
     const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
     speak(terminalSafe(`${rationaleTierLabel(standing.tier)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
     support(terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
-    rationaleStandingNotes(support, standing, record.anchors?.[0]?.path ?? record.citations?.[0]?.path ?? record.files?.[0]);
+    rationaleStandingNotes(support, standing, rationaleStandingPath(record));
   }
 }
 

@@ -227,12 +227,14 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
   }
 
   if (hits.length === 0) {
-    if (incomplete) {
-      speak("Memory coverage is incomplete. No match was found, but that does not prove there is none.");
-      return 1;
-    }
+    // Matches were found but hidden as stale: say so even on a partial read
+    // (the coverage line above already discloses it), never "no match".
     if (hiddenStale > 0 && !includeAll) {
       sayHiddenStale();
+      return 1;
+    }
+    if (incomplete) {
+      speak("Memory coverage is incomplete. No match was found, but that does not prove there is none.");
       return 1;
     }
     const hasOperational = records.some((record) => isOperationalMemoryRecord(record, now));
@@ -251,7 +253,7 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
     head(terminalSafe(`${index + 1}. [${hit.kind}] ${label}${snippet}`, MAX_OUTPUT_LINE_BYTES));
     support(formatMeta(hit, now));
     if (hit.tier !== undefined) {
-      rationaleStandingNotes(support, { ...hit, status: hit.anchorStatus }, hit.filesCovered?.[0]);
+      rationaleStandingNotes(support, { ...hit, status: hit.anchorStatus }, hit.standingPath);
     }
   }
   sayHiddenStale();
