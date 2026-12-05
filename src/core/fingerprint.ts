@@ -12,11 +12,22 @@ import { createHash } from "node:crypto";
 /** Lines that usually carry the actual error meaning. */
 const SIGNAL = /error|exception|fail|fatal|cannot|unable|not found|missing|denied|refused|invalid|unexpected|undefined|panic|traceback/i;
 /**
+ * Failing test-runner lines often omit generic words like "error" or "fail"
+ * from the test title itself (e.g. `✖ whitespace control markers on endraw`).
+ * Treating them as signal lines preserves distinct fingerprints per failing
+ * test and makes test names searchable via `rocky recall`.
+ */
+const FAILING_TEST_LINE = /^(?:[✖×✕✗✘]\s|not ok\s+\d+\b)/u;
+/**
  * Passing test-runner lines frequently carry words like "error" or "fail" in
  * the test title (e.g. `✔ CLI runner reports parse errors to stderr`). Skip
  * them when choosing error-signal lines so real failures below them win.
  */
 const PASSING_TEST_LINE = /^(?:[✔✓]\s|ok\s+\d+\b|PASS\b|---\s+PASS:|test\s+\S+\s+\.\.\.\s+ok\b)/u;
+
+function isSignalLine(line: string): boolean {
+  return !PASSING_TEST_LINE.test(line) && (SIGNAL.test(line) || FAILING_TEST_LINE.test(line));
+}
 
 /**
  * Fingerprints are persisted, so changing normalization is a storage
@@ -276,7 +287,7 @@ export function signatureLines(stderr: string): string[] {
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
 
-  const signal = lines.filter((l) => SIGNAL.test(l) && !PASSING_TEST_LINE.test(l));
+  const signal = lines.filter(isSignalLine);
   const chosen = signal.length > 0 ? signal.slice(0, 8) : lines.slice(-5);
   return chosen.map(normalizeLine).filter((l) => l.length > 0);
 }
@@ -291,7 +302,7 @@ export function firstSignalLine(stderr: string): string | undefined {
   return stripAnsi(stderr)
     .split("\n")
     .map((l) => l.trim())
-    .find((l) => l.length > 0 && SIGNAL.test(l) && !PASSING_TEST_LINE.test(l));
+    .find((l) => l.length > 0 && isSignalLine(l));
 }
 
 /**

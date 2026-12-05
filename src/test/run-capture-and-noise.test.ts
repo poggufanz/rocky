@@ -16,6 +16,7 @@ import {
 } from "../core/exec.js";
 import { fingerprint, firstSignalLine, signatureLines } from "../core/fingerprint.js";
 import { recordFailure, resolveFixOnSuccess } from "../core/memory.js";
+import { queryRecall } from "../core/memory-query.js";
 import type { MemoryRecord } from "../core/memory-read.js";
 import { quoteShellPath } from "../core/shell-quote.js";
 
@@ -225,7 +226,7 @@ test("defaultRunShell preserves win32 cmd.exe and enables bash brace expansion o
   }
 });
 
-test("signatureLines and firstSignalLine skip passing test lines so real failures win", () => {
+test("signatureLines and firstSignalLine skip passing test lines and capture failing test names", () => {
   const passingPrefix = [
     "✔ CLI runner reports parse, render, filesystem and argument errors to stderr (147.7ms)",
     "✔ strict lookup identifies missing keys and lookup errors (1.2ms)",
@@ -237,17 +238,51 @@ test("signatureLines and firstSignalLine skip passing test lines so real failure
     "test parser::invalid_error ... ok",
   ].join("\n");
 
-  const runA = `${passingPrefix}\n✖ endraw whitespace control (1.5ms)\nAssertionError [ERR_ASSERTION]: ' xy' !== ' x y'\nℹ fail 1\n`;
-  const runB = `${passingPrefix}\n✖ cycle counter reset (2.1ms)\nAssertionError [ERR_ASSERTION]: '1234' !== '1234a'\nℹ fail 1\n`;
+  const runA = [
+    passingPrefix,
+    "✖ endraw whitespace control (1.5ms)",
+    "ℹ fail 1",
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+    "' xy' !== ' x y'",
+  ].join("\n");
+  const runB = [
+    passingPrefix,
+    "✖ cycle counter reset (2.1ms)",
+    "ℹ fail 1",
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+    "'1234' !== '1234a'",
+  ].join("\n");
 
-  assert.equal(firstSignalLine(runA), "AssertionError [ERR_ASSERTION]: ' xy' !== ' x y'");
-  assert.equal(firstSignalLine(runB), "AssertionError [ERR_ASSERTION]: '1234' !== '1234a'");
+  assert.equal(firstSignalLine(runA), "✖ endraw whitespace control (1.5ms)");
+  assert.equal(firstSignalLine(runB), "✖ cycle counter reset (2.1ms)");
   assert.ok(signatureLines(runA).every((line) => !line.startsWith("✔") && !line.startsWith("✓") && !line.startsWith("pass ")));
+  assert.ok(signatureLines(runA).some((line) => line.includes("endraw whitespace control")));
   assert.notEqual(
     fingerprint(runA, "npm test", 1),
     fingerprint(runB, "npm test", 1),
-    "distinct failing tests after identical passing test prefixes must not collide",
+    "distinct failing tests with identical generic AssertionError headers must not collide",
   );
+
+  // TAP failing test lines are also captured as error signals
+  assert.equal(firstSignalLine("ok 1 - parses error flag\nnot ok 2 - preserves endraw spacing\n"), "not ok 2 - preserves endraw spacing");
+
+  // Failing test names become searchable via rocky recall
+  const now = Date.now();
+  const failure: MemoryRecord = {
+    kind: "failure",
+    id: "f-endraw",
+    ts: now - 1_000,
+    cwd: process.cwd(),
+    cmd: "npm test",
+    exitCode: 1,
+    fingerprint: fingerprint(runA, "npm test", 1),
+    fingerprintV: 2,
+    signature: signatureLines(runA),
+    excerpt: "✖ endraw whitespace control (1.5ms)",
+  };
+  const hits = queryRecall([failure], { query: "endraw whitespace", now });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]!.failure.id, "f-endraw");
 });
 
 test("why <file> preserves a multi-clause stated rationale past 128 bytes without mid-word truncation", () => {
