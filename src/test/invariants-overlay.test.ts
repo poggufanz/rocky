@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
   findGitRootInProcess,
+  invariantRationale,
   loadRepoInvariants,
   MAX_INVARIANTS_BYTES,
   parseInvariants,
@@ -19,6 +20,7 @@ import { search } from "../commands/search.js";
 import { createToolRegistry } from "../mcp/tools.js";
 import { disabledRecallWithAi } from "../ai/port.js";
 import { validateOutputLine } from "../ui/phrases.js";
+import { MAX_FIELD_BYTES, projectKnowledgeHits } from "../mcp/privacy.js";
 
 const INVARIANTS = [
   "# Repo invariants",
@@ -37,7 +39,7 @@ const INVARIANTS = [
 ].join("\n");
 
 function makeRepo(prefix: string, invariants: string | null = INVARIANTS): string {
-  const repo = mkdtempSync(join(tmpdir(), prefix));
+  const repo = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   mkdirSync(join(repo, ".git"));
   mkdirSync(join(repo, "src", "pay"), { recursive: true });
   if (invariants !== null) {
@@ -283,5 +285,66 @@ describe("T0 overlay over MCP (M5-A)", () => {
       rmSync(home, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("T0 overlay fix round 1 (M5-A)", () => {
+  it("keeps the overlay when cwd and the queried path spell the repo through different aliases", () => {
+    const repo = makeRepo("rocky-m5a-alias-");
+    const aliasParent = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-m5a-alias-link-")));
+    const alias = join(aliasParent, "repo");
+    try {
+      // A junction needs no privilege on Windows; elsewhere the type is ignored and a dir symlink is made.
+      symlinkSync(repo, alias, "junction");
+      writeFileSync(join(repo, "src", "pay", "a.ts"), "commitOnce(); settleLock();\n", "utf8");
+      const viaAliasCwd = rationalesForFileWithStanding([], join(repo, "src", "pay", "a.ts"), alias, Date.now(), 5);
+      assert.deepEqual(viaAliasCwd.entries.map((e) => [e.standing.tier, e.standing.status]), [["repo-invariant", "fresh"]]);
+      const viaAliasPath = rationalesForFileWithStanding([], join(alias, "src", "pay", "a.ts"), repo, Date.now(), 5);
+      assert.deepEqual(viaAliasPath.entries.map((e) => [e.standing.tier, e.standing.status]), [["repo-invariant", "fresh"]]);
+      // A file that no longer exists still resolves through its nearest existing ancestor and reads as drifted.
+      const gone = rationalesForFileWithStanding([], join(alias, "src", "pay", "gone.ts"), repo, Date.now(), 5);
+      assert.deepEqual(gone.entries.map((e) => [e.standing.tier, e.standing.status, e.standing.hidden]), [["repo-invariant", "drifted", false]]);
+      // Outside the repository stays outside, whatever the spelling.
+      assert.equal(rationalesForFileWithStanding([], join(aliasParent, "x.ts"), alias, Date.now(), 5).entries.length, 0);
+    } finally {
+      rmSync(alias, { recursive: true, force: true });
+      rmSync(aliasParent, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("clamps Since: to [0, now] so a future or pre-1970 date never drops the invariant", () => {
+    const now = Date.parse("2026-12-05T00:00:00Z");
+    const note = { invariant: "x", guardedBy: ["a.ts"] };
+    const ts = (since: string) => invariantRationale({ ...note, since }, "/repo", undefined, new Map(), now).record.ts;
+    assert.equal(ts("2099-01-01"), now);
+    assert.equal(ts("1969-01-01"), 0);
+    assert.equal(ts("not a date"), 0);
+    assert.equal(ts("2026-11-30"), Date.parse("2026-11-30"));
+
+    const repo = makeRepo("rocky-m5a-future-", INVARIANTS.replace("Since: 2026-11-30", "Since: 2099-01-01"));
+    try {
+      const { hits } = searchKnowledgeWithStanding([], { query: "payment settlement", cwd: repo });
+      const projected = projectKnowledgeHits(hits, "sanitized");
+      assert.equal(projected.items[0]?.tier, "repo-invariant", JSON.stringify(projected.items));
+      assert.ok(projected.items[0].ts <= Date.now());
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds a raw invariantId at the projection boundary and drops blank ones", () => {
+    const base = { ts: 1, kind: "rationale" as const, snippet: "s", score: 1, tier: "repo-invariant" as const };
+    const projected = projectKnowledgeHits([
+      { ...base, id: "aaaa1111", invariantId: "x".repeat(MAX_FIELD_BYTES * 8) },
+      { ...base, id: "bbbb2222", invariantId: "   " },
+      { ...base, id: "cccc3333", invariantId: "" },
+    ], "raw");
+    assert.equal(projected.items.length, 3);
+    const long = projected.items[0];
+    assert.ok(long.invariantId !== undefined && Buffer.byteLength(long.invariantId, "utf8") <= MAX_FIELD_BYTES);
+    assert.ok(long.truncatedFields.includes("invariantId"));
+    assert.equal(projected.items[1].invariantId, undefined);
+    assert.equal(projected.items[2].invariantId, undefined);
   });
 });

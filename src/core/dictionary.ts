@@ -118,7 +118,7 @@ export function rationalesForFileWithStanding(
   if (repo !== undefined && repoRel !== undefined) {
     for (const note of repo.notes) {
       if (note.guardedBy.some((pattern) => matchesGlob(pattern, repoRel))) {
-        entries.push(invariantRationale(note, repo.root, repoRel, fileCache));
+        entries.push(invariantRationale(note, repo.root, repoRel, fileCache, now));
       }
     }
   }

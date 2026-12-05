@@ -869,7 +869,7 @@ export function searchKnowledgeWithStanding(
   const repo = input.kind === undefined || input.kind === "rationale"
     ? loadRepoInvariants(input.cwd || process.cwd())
     : undefined;
-  const invariantHits = repo === undefined ? [] : repoInvariantHits(repo, input.query, fileCache);
+  const invariantHits = repo === undefined ? [] : repoInvariantHits(repo, input.query, fileCache, input.now ?? Date.now());
   for (const hit of invariantHits) scored.push({ hit, hidden: false });
   // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
   const promotedIds = promotedInvariantIds(repo?.notes);
@@ -921,6 +921,7 @@ function repoInvariantHits(
   repo: { root: string; notes: readonly InvariantNote[] },
   query: string,
   fileCache: Map<string, CachedFileRead>,
+  now: number,
 ): KnowledgeSearchHit[] {
   const wanted = queryTokens(query);
   const hits: KnowledgeSearchHit[] = [];
@@ -928,7 +929,7 @@ function repoInvariantHits(
     const score = similarity(wanted, queryTokens(`${note.invariant} ${note.why ?? ""} ${note.guardedBy.join(" ")}`));
     if (score <= 0) continue;
     const literal = note.guardedBy.find((pattern) => !/[*?]/u.test(pattern));
-    const { record, standing } = invariantRationale(note, repo.root, literal, fileCache);
+    const { record, standing } = invariantRationale(note, repo.root, literal, fileCache, now);
     hits.push({
       id: record.id,
       ts: record.ts,

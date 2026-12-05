@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { evaluateInvariantWitnessDrift, readSafePrefix, type CachedFileRead, type RationaleStanding } from "./anchor-status.js";
 import type { RationaleRecord } from "./memory-read.js";
 
@@ -175,10 +175,45 @@ export function loadRepoInvariants(cwd: string): { root: string; path: string; n
   return { root, path: join(root, ".rocky", "invariants.md"), notes: parseInvariants(read.bytes.toString("utf8")).notes };
 }
 
-/** `path` (spelled against `cwd`) relative to `root` with `/` separators; undefined outside the root. */
+function outsideRoot(rel: string): boolean {
+  return rel.length === 0 || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
+/** Real path of `target`, or of its nearest existing ancestor with the missing tail re-joined. */
+function realpathNearest(target: string): string {
+  const tail: string[] = [];
+  let head = target;
+  for (;;) {
+    try {
+      return join(realpathSync.native(head), ...tail);
+    } catch (error) {
+      const parent = dirname(head);
+      if (parent === head) throw error;
+      tail.unshift(basename(head));
+      head = parent;
+    }
+  }
+}
+
+/**
+ * `path` (spelled against `cwd`) relative to `root` with `/` separators;
+ * undefined outside the root. Lexical first; when that lands outside, both
+ * sides are compared by real path, so a symlinked tmpdir (`/var` vs
+ * `/private/var`) or a Windows 8.3 short name still matches. A missing file
+ * resolves through its nearest existing ancestor, so drift can report it gone.
+ */
 export function repoRelativePath(root: string, cwd: string, path: string): string | undefined {
-  const rel = relative(root, resolve(cwd, path));
-  if (rel.length === 0 || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+  const target = resolve(cwd, path);
+  let rel = relative(root, target);
+  if (outsideRoot(rel)) {
+    try {
+      rel = relative(realpathSync.native(root), realpathNearest(target));
+    } catch {
+      // fail-open: an unresolvable path reads as outside the repository.
+      return undefined;
+    }
+    if (outsideRoot(rel)) return undefined;
+  }
   return rel.replace(/\\/gu, "/");
 }
 
@@ -193,13 +228,16 @@ export interface InvariantRationale { record: RationaleRecord; standing: Rationa
  * One repo invariant as a virtual Tier 0 reason about `relPath`. It lives only
  * for this query and is never written to memory. Witness drift may mark it
  * drifted; it is never stale and never hidden. Without `relPath` there is no
- * file to check witnesses against, so it reads as unanchored.
+ * file to check witnesses against, so it reads as unanchored. `ts` comes from
+ * `Since:` clamped to `[0, now]`: a future or pre-1970 date never makes a
+ * reader drop the invariant as an out-of-range record.
  */
 export function invariantRationale(
   note: InvariantNote,
   root: string,
   relPath: string | undefined,
   fileCache: Map<string, CachedFileRead>,
+  now = Date.now(),
 ): InvariantRationale {
   const drift = relPath === undefined
     ? { status: "unanchored" as const, witnessMatched: 0, witnessTotal: 0 }
@@ -209,7 +247,7 @@ export function invariantRationale(
     record: {
       kind: "rationale",
       id: note.id ?? `inv-${createHash("sha256").update(note.invariant).digest("hex").slice(0, 16)}`,
-      ts: Number.isFinite(since) ? since : 0,
+      ts: Number.isSafeInteger(since) && since >= 0 ? Math.min(since, now) : 0,
       v: 1,
       cwd: root,
       agent: "human",

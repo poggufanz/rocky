@@ -1339,7 +1339,10 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const tier = RATIONALE_TIERS.has(rawTier) ? rawTier as RationaleTier : undefined;
     const anchorStatus = ANCHOR_STATUSES.has(rawAnchorStatus) ? rawAnchorStatus as AnchorStatus : undefined;
     const exclusiveWarning = kind === "rationale" && raw.exclusiveWarning === true;
-    const invariantId = tier === "repo-invariant" && typeof raw.invariantId === "string" ? raw.invariantId : undefined;
+    // Bounded at entry: twice the field cap still lets projectText see and record the clip.
+    const invariantId = tier === "repo-invariant" && typeof raw.invariantId === "string" && raw.invariantId.trim().length > 0
+      ? raw.invariantId.slice(0, MAX_FIELD_BYTES * 2)
+      : undefined;
     return {
       id,
       ts,
