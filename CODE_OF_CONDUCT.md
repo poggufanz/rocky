@@ -2,7 +2,7 @@
 
 Rocky is a small project, and the short version is simple: be decent to people. The longer version below is the Contributor Covenant, which most people in open source already recognize, so you know what you're agreeing to without reading it twice.
 
-Reports go to **mfaiq1205@gmail.com**. One person reads that inbox, so expect a human reply rather than a ticket number.
+Reports go to **iq@poggufanz.xyz**. One person reads that inbox, so expect a human reply rather than a ticket number.
 
 ## Our Pledge
 
