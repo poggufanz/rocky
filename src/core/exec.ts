@@ -9,10 +9,11 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { constants } from "node:os";
 import { isAbsolute } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { commandIdentity, firstSignalLine } from "./fingerprint.js";
 import { trackChildStderr } from "../ui/rocky.js";
 
 export const TAIL_LINES = 200;
@@ -29,10 +30,17 @@ export const CANCEL_CODES: ReadonlySet<number> = new Set([130, 143]);
 export interface ExecOptions {
   tailLines?: number; // default TAIL_LINES
   maxLineBytes?: number; // default MAX_LINE_BYTES
-  /** Shell mode for the child; defaults to true for the public command path. */
+  /** Shell mode for the child; defaults to bash on POSIX when available, else true. */
   shell?: boolean | string;
   /** Optional argv following the executable when shell is false. */
   args?: readonly string[];
+  /**
+   * Capture a bounded tail of stdout while streaming it through untouched.
+   * Defaults to `!process.stdout.isTTY` so interactive TTYs keep native TTY
+   * behavior while piped/agent shells capture stdout-only errors (e.g. `tsc`,
+   * `node --test`).
+   */
+  captureStdout?: boolean;
   /** Silence threshold. undefined = no timer at all (the `run` behavior). */
   idleMs?: number;
   /** Called every time the threshold is crossed again; ms since last stderr. */
@@ -43,10 +51,14 @@ export interface ExecResult {
   /** True only after Node reports that the child process was spawned. */
   started: boolean;
   code: number;
-  /** The bounded tail joined with "\n" — what fingerprinting consumes. */
+  /** The bounded stderr tail joined with "\n". */
   stderr: string;
-  /** The bounded tail, newest last. */
+  /** The bounded stderr tail, newest last. */
   tail: string[];
+  /** Bounded stdout tail when captured (non-TTY or captureStdout: true). */
+  stdout?: string;
+  /** Bounded stdout tail lines, newest last, when captured. */
+  stdoutTail?: string[];
   durationMs: number;
 }
 
@@ -284,17 +296,113 @@ export function signalExit(signal: NodeJS.Signals | null): number {
   return typeof number === "number" ? 128 + number : 1;
 }
 
+/**
+ * Select the diagnostic text for fingerprinting and failure excerpts.
+ *
+ * `stderr` stays authoritative whenever it carries an error signal or stdout is
+ * empty. When `stderr` is empty — or carries no error signal while `stdout`
+ * does (e.g. `tsc` and `node --test`, which print diagnostics to stdout) —
+ * fall back to the bounded `stdout` tail so distinct failures do not collapse
+ * onto an empty-stderr command fingerprint.
+ */
+export function failureDiagnosticText(result: Pick<ExecResult, "stderr" | "stdout">): string {
+  const stderr = result.stderr;
+  const stdout = result.stdout ?? "";
+  if (stdout.trim().length === 0) return stderr;
+  if (stderr.trim().length === 0) return stdout;
+  if (firstSignalLine(stderr) === undefined && firstSignalLine(stdout) !== undefined) {
+    return stdout;
+  }
+  return stderr;
+}
+
+const NO_MATCH_SEARCH_COMMANDS = new Set(["rg", "grep", "egrep", "fgrep", "ag", "ack", "findstr"]);
+const GIT_FLAGS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+
+/** True if the raw shell string contains an unquoted composition/pipe/newline operator. */
+function hasUnquotedShellComposition(cmd: string): boolean {
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote !== undefined) {
+      if (ch === quote) quote = undefined;
+      else if (ch === "\\" && quote === '"' && (cmd[i + 1] === '"' || cmd[i + 1] === "\\")) i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < cmd.length) { i++; continue; }
+    if (ch === "|" || ch === "&" || ch === ";" || ch === "\n" || ch === "\r") return true;
+  }
+  return false;
+}
+
+function isGitGrepCommand(tokens: readonly string[]): boolean {
+  if (tokens[0]?.toLowerCase() !== "git") return false;
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok === "--") return false;
+    if (GIT_FLAGS_WITH_VALUE.has(tok)) { i++; continue; }
+    if (tok.startsWith("-")) continue;
+    return tok === "grep";
+  }
+  return false;
+}
+
+/**
+ * Search tools (`rg`, `grep`, `git grep`, etc.) use exit code 1 to mean
+ * "zero matches found" rather than an execution error (real errors exit >= 2
+ * or print diagnostics). Skip failure recording only when exit is 1 AND both
+ * stderr and stdout are completely empty AND the command is a standalone search
+ * invocation without shell chaining.
+ */
+export function isBenignNoMatchExit(cmd: string, exitCode: number, stderr: string, stdout = ""): boolean {
+  if (exitCode !== 1) return false;
+  if (stderr.trim().length > 0 || stdout.trim().length > 0) return false;
+  if (hasUnquotedShellComposition(cmd)) return false;
+  const identity = commandIdentity(cmd);
+  const base = identity.base.toLowerCase().replace(/\.exe$/u, "");
+  if (NO_MATCH_SEARCH_COMMANDS.has(base)) return true;
+  if (base === "git") {
+    try {
+      const parsed = JSON.parse(identity.value) as unknown;
+      if (Array.isArray(parsed)) {
+        const withoutMeta = parsed.filter(
+          (entry): entry is string => typeof entry === "string" && !entry.startsWith("env:") && !entry.startsWith("wrapper:") && !entry.startsWith("wrapper-arg:"),
+        );
+        return isGitGrepCommand(withoutMeta);
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Default shell for `runProcess`: preserve Node's `shell: true` (`%ComSpec%`)
+ * on Windows; on POSIX prefer `/bin/bash` when available so bash syntax common
+ * in interactive and agent workflows (brace expansion, `[[ ]]`, `pipefail`)
+ * works instead of failing under `/bin/sh` (dash).
+ */
+export function defaultRunShell(platform: NodeJS.Platform = process.platform): boolean | string {
+  if (platform === "win32") return true;
+  return existsSync("/bin/bash") ? "/bin/bash" : true;
+}
+
 export function runProcess(cmd: string, options: ExecOptions = {}): Promise<ExecResult> {
   const start = Date.now();
   const buffer = createTailBuffer(options.tailLines, options.maxLineBytes);
   const decoder = new StringDecoder("utf8");
+  const captureStdout = options.captureStdout ?? !process.stdout.isTTY;
+  const stdoutBuffer = captureStdout ? createTailBuffer(options.tailLines, options.maxLineBytes) : undefined;
+  const stdoutDecoder = captureStdout ? new StringDecoder("utf8") : undefined;
   let lastActivity = start;
 
   return new Promise((resolve) => {
     // console kept: runs the user's own command
     const child = spawn(cmd, options.args ?? [], {
-      shell: options.shell ?? true,
-      stdio: ["inherit", "inherit", "pipe"],
+      shell: options.shell ?? defaultRunShell(),
+      stdio: ["inherit", captureStdout ? "pipe" : "inherit", "pipe"],
     });
     let started = false;
     let settled = false;
@@ -302,11 +410,18 @@ export function runProcess(cmd: string, options: ExecOptions = {}): Promise<Exec
 
     child.once("spawn", () => { started = true; });
 
-    const finish = (code: number, tail: string[], stderr: string): void => {
+    const finish = (code: number, tail: string[], stderr: string, stdoutTail?: string[]): void => {
       if (settled) return;
       settled = true;
       if (idleTimer) clearInterval(idleTimer);
-      resolve({ started, code, stderr, tail, durationMs: Date.now() - start });
+      resolve({
+        started,
+        code,
+        stderr,
+        tail,
+        ...(stdoutTail === undefined ? {} : { stdout: stdoutTail.join("\n"), stdoutTail }),
+        durationMs: Date.now() - start,
+      });
     };
 
     // Repeating, not one-shot: with the child silent, every idleMs tick's
@@ -323,6 +438,13 @@ export function runProcess(cmd: string, options: ExecOptions = {}): Promise<Exec
       idleTimer.unref();
     }
 
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutBuffer && stdoutDecoder) {
+        stdoutBuffer.push(stdoutDecoder.write(chunk));
+      }
+      process.stdout.write(chunk); // stream through untouched, unbounded, unmodified
+    });
+
     child.stderr?.on("data", (chunk: Buffer) => {
       lastActivity = Date.now();
       buffer.push(decoder.write(chunk));
@@ -333,7 +455,12 @@ export function runProcess(cmd: string, options: ExecOptions = {}): Promise<Exec
     child.on("close", (code, signal) => {
       buffer.push(decoder.end());
       const tail = buffer.end();
-      finish(code ?? signalExit(signal), tail, tail.join("\n"));
+      let stdoutTail: string[] | undefined;
+      if (stdoutBuffer && stdoutDecoder) {
+        stdoutBuffer.push(stdoutDecoder.end());
+        stdoutTail = stdoutBuffer.end();
+      }
+      finish(code ?? signalExit(signal), tail, tail.join("\n"), stdoutTail);
     });
 
     child.on("error", (err) => {
@@ -343,7 +470,12 @@ export function runProcess(cmd: string, options: ExecOptions = {}): Promise<Exec
       buffer.push(decoder.end());
       buffer.push(message);
       const tail = buffer.end();
-      finish(127, tail, tail.join("\n"));
+      let stdoutTail: string[] | undefined;
+      if (stdoutBuffer && stdoutDecoder) {
+        stdoutBuffer.push(stdoutDecoder.end());
+        stdoutTail = stdoutBuffer.end();
+      }
+      finish(127, tail, tail.join("\n"), stdoutTail);
     });
   });
 }

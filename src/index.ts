@@ -41,7 +41,7 @@ const HELP_SHORT = `rocky — a local CLI that remembers failed commands and wha
 version: ${PACKAGE_NAME}@${PACKAGE_VERSION}
 usage: rocky <verb> [args]
   core    run | wrap | watch | recall | attempts | stats | dash
-  review  check | brief | what | how | why | teach
+  review  check | brief | what | how | why | teach | search
   memory  digest | quiz | export | concepts | sessions | invariants |
           journal | repl
   setup   hook install|uninstall|status | setup | mcp | model | pack
@@ -85,6 +85,10 @@ usage:
   rocky recall --ai [--] <query...>
                             --ai asks the configured local Ollama after the
                             deterministic recall.
+  rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--] <query...>
+                            search across all remembered knowledge by keyword,
+                            including file-scoped rationales, failures, fixes,
+                            intents, notes, and explain records.
   rocky attempts [<fingerprint|query>] [--all-dirs] [--limit 1..50] [--json]
                             show every attempt at a recurring error.
   rocky attempts --card <card_id> --json [--limit 1..50]
@@ -765,6 +769,8 @@ async function main(): Promise<number> {
         return (await import("./commands/watch.js")).watch(rest);
       case "recall":
         return (await import("./commands/recall.js")).recall(rest);
+      case "search":
+        return (await import("./commands/search.js")).searchCommand(rest);
       case "attempts":
         return (await import("./commands/attempts.js")).attempts(rest);
       case "model":

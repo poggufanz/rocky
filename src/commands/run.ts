@@ -12,7 +12,7 @@
 
 import { agentStampFromEnv } from "../core/agent-session.js";
 import { commandIdentity, fingerprintCandidates } from "../core/fingerprint.js";
-import { CANCEL_CODES, runProcess, type ExecResult } from "../core/exec.js";
+import { CANCEL_CODES, failureDiagnosticText, isBenignNoMatchExit, runProcess, type ExecResult } from "../core/exec.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { refreshFixTouchAfterFix } from "../core/fixtouch-cache.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -46,7 +46,7 @@ export async function run(cmd: string, processRunner: (cmd: string) => Promise<E
     try {
       if (result.code === 0) {
         await onSuccess(cmd, agent);
-      } else if (!CANCEL_CODES.has(result.code)) {
+      } else if (!CANCEL_CODES.has(result.code) && !isBenignNoMatchExit(cmd, result.code, result.stderr, result.stdout)) {
         onFailure(cmd, result, agent);
       }
     } catch {
@@ -230,12 +230,13 @@ export function cmdExeHint(stderr: string, platform: NodeJS.Platform, defaultShe
 
 function onFailure(cmd: string, result: ExecResult, agent?: AgentStamp): void {
   const cwd = process.cwd();
+  const diagnostic = failureDiagnosticText(result);
   const memory = readMemory();
   let preparedNote: PreparedLaneOneNote | undefined;
   let noteDelivered = false;
   if (memory !== undefined) {
     // ponytail: lookup must hash the bounded command form that recordFailure stores.
-    const fingerprints = fingerprintCandidates(result.stderr, boundCommand(cmd), result.code);
+    const fingerprints = fingerprintCandidates(diagnostic, boundCommand(cmd), result.code);
     const now = Date.now();
     try {
       preparedNote = prepareLaneOneNote({
@@ -251,9 +252,8 @@ function onFailure(cmd: string, result: ExecResult, agent?: AgentStamp): void {
     } catch {
       preparedNote = undefined;
     }
-    // result.stderr is the bounded tail (last TAIL_LINES lines, each capped
-    // at MAX_LINE_BYTES), not the full stderr stream — fingerprinting now
-    // sees the last 200 lines, not everything the command wrote.
+    // diagnostic is the bounded stderr tail, falling back to the bounded stdout
+    // tail when stderr carries no error signal (e.g. `tsc`, `node --test`).
     speakFailureMemory(
       memory.records,
       fingerprints,
@@ -274,13 +274,13 @@ function onFailure(cmd: string, result: ExecResult, agent?: AgentStamp): void {
   }
 
   // About the shell, not the history, so it is said even when memory is unreadable.
-  // `run` never overrides runProcess's default `shell: true`.
+  // `run` never overrides runProcess's default shell.
   const hint = cmdExeHint(result.stderr, process.platform, true);
   if (hint !== undefined) say(hint);
 
   let recordedId: string | null = null;
   try {
-    const rec = recordFailure(cmd, result.code, result.stderr, agent);
+    const rec = recordFailure(cmd, result.code, diagnostic, agent);
     recordedId = rec.id;
   } finally {
     try {

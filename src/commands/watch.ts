@@ -13,7 +13,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
 import { fingerprintCandidates } from "../core/fingerprint.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
-import { CANCEL_CODES, runProcess, type ExecOptions, type ExecResult } from "../core/exec.js";
+import { CANCEL_CODES, failureDiagnosticText, runProcess, type ExecOptions, type ExecResult } from "../core/exec.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { boundCommand, recordWatchFailure, type MemoryRecord } from "../core/memory.js";
 import { loadMemoryChecked, tailReadable, type MemoryCoverage } from "../core/memory-read.js";
@@ -231,11 +231,12 @@ function onWatchSuccess(cmd: string, cwd: string, quiet: boolean, result: ExecRe
 function onWatchFailure(cmd: string, cwd: string, quiet: boolean, result: ExecResult): string | undefined {
   let preparedNote: PreparedLaneOneNote | undefined;
   let noteDelivered = false;
+  const diagnostic = failureDiagnosticText(result);
   if (!quiet) say(outcomeLine(false, result.durationMs));
   const memory = readMemory(quiet);
   if (memory !== undefined) {
     // ponytail: lookup must hash the bounded command form that recordWatchFailure stores.
-    const fingerprints = fingerprintCandidates(result.stderr, boundCommand(cmd), result.code);
+    const fingerprints = fingerprintCandidates(diagnostic, boundCommand(cmd), result.code);
     const now = Date.now();
     try {
       preparedNote = prepareLaneOneNote({
@@ -274,14 +275,14 @@ function onWatchFailure(cmd: string, cwd: string, quiet: boolean, result: ExecRe
   }
   if (!quiet) {
     // Same disclosure as `run`. It sits in this non-quiet block because `--quiet`
-    // prints plain facts only. `watch` never overrides runProcess's default `shell: true`.
+    // prints plain facts only. `watch` never overrides runProcess's default shell.
     const hint = cmdExeHint(result.stderr, process.platform, true);
     if (hint !== undefined) say(hint);
   }
 
   let recordedId: string | null = null;
   try {
-    const rec = recordWatchFailure(cmd, result.code, result.stderr, cwd);
+    const rec = recordWatchFailure(cmd, result.code, diagnostic, cwd);
     recordedId = rec.id;
   } catch {
     if (!quiet) {
@@ -295,7 +296,8 @@ function onWatchFailure(cmd: string, cwd: string, quiet: boolean, result: ExecRe
     // Fail open: exposure logging must never disrupt a watched command.
   }
 
-  const logPath = writeWatchLog(resolveRockyPaths().watchDir, watchLogName(Date.now(), cmd), result.tail);
+  const logTail = diagnostic !== result.stderr && result.stdoutTail !== undefined ? result.stdoutTail : result.tail;
+  const logPath = writeWatchLog(resolveRockyPaths().watchDir, watchLogName(Date.now(), cmd), logTail);
   if (!quiet) {
     if (logPath !== undefined) {
       detail(`    log: ${logPath}`);
