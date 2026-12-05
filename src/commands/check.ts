@@ -14,7 +14,14 @@ import {
   type NewDep,
 } from "../check/deps.js";
 import { installPrePush } from "../check/pre-push.js";
-import { hasFreshAgentEvidence, missingWhyPaths, whyNudgeLine } from "../check/why-coverage.js";
+import {
+  hasCitedReasons,
+  hasFreshAgentEvidence,
+  missingWhyPaths,
+  staleCitationNudgeLine,
+  staleCitationNudges,
+  whyNudgeLine,
+} from "../check/why-coverage.js";
 import { loadMemory } from "../core/memory-read.js";
 import { checkPackages } from "../check/registry.js";
 import { riskiestLine } from "../check/risk.js";
@@ -348,6 +355,29 @@ async function addedLines(ranges: readonly DiffRange[], quiet: boolean, state: C
     );
   }
   return added;
+}
+
+/**
+ * Every path changed across the ranges, deletions included, for the advisory
+ * nudges. A commit that only deletes cited code has no added lines, so the
+ * added-line list alone would miss it. Fail-open: any git or parse error
+ * falls back to the paths with added lines.
+ */
+async function touchedFilePaths(ranges: readonly DiffRange[], lines: readonly AddedLine[]): Promise<string[]> {
+  try {
+    const paths = new Set<string>();
+    for (const range of ranges) {
+      const output = await git(
+        ["diff", "--name-only", "-z", "--no-ext-diff", range.base, range.head, "--"],
+        undefined,
+        { maxOutputBytes: MAX_READ_BYTES, notInspected: "changed paths" },
+      );
+      for (const path of parseNameOnlyZero(output)) paths.add(path);
+    }
+    return [...paths];
+  } catch {
+    return [...new Set(lines.map((line) => line.file))];
+  }
 }
 
 function isPackageJson(path: string): boolean {
@@ -851,6 +881,21 @@ async function runCheck(rest: readonly string[], state: CheckState): Promise<num
         const changed = [...new Set(lines.map((line) => line.file))];
         const nudge = whyNudgeLine(missingWhyPaths(changed, records, process.cwd(), now));
         if (nudge !== undefined) say(nudge);
+      }
+      // Stale-citation nudge: an active recorded reason whose cited code this
+      // push changed (deletions included) and which no longer stands. Same
+      // contract: advisory only, never a finding, never writes memory. Not
+      // gated on fresh agent evidence: a cited reason can be weeks old. No
+      // cited reason in this cwd means no extra git read at all.
+      try {
+        const cwd = process.cwd();
+        if (hasCitedReasons(records, cwd)) {
+          const touched = await touchedFilePaths(ranges, lines);
+          const stale = staleCitationNudgeLine(staleCitationNudges(touched, records, cwd));
+          if (stale !== undefined) say(stale);
+        }
+      } catch {
+        /* a lost nudge stays unsaid rather than breaking check */
       }
     } catch {
       /* a lost nudge stays unsaid rather than breaking check */

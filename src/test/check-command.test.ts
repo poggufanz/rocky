@@ -6,6 +6,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { cleanLine } from "../commands/check.js";
+import { explainContentHash } from "../core/teach.js";
 import { validateOutputLine } from "../ui/phrases.js";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -1628,4 +1629,36 @@ test("a branch that leaves the remote at several tips starts from the nearest on
   // origin/a is nearest, so what b added and the local commit both count.
   assert.match(result.stderr, /checked net change: 2 new text lines, 2 files\. no secret hit\./);
   assert.doesNotMatch(result.stderr, NO_SHARED_HISTORY);
+});
+
+test("a push that only deletes cited code prints the advisory stale-citation nudge and still exits 0", async (t) => {
+  const box = sandbox(t);
+  const span = "export function guard(x: number) {\n  return x > 0;";
+  const commits = initRepo(box, { "README.md": "repo\n", "src/g.ts": `${span}\n}\n` });
+  git(box.repo, ["rm", "-q", "src/g.ts"]);
+  git(box.repo, ["commit", "-m", "drop guard"]);
+  const head = git(box.repo, ["rev-parse", "HEAD"]);
+  const record = {
+    kind: "rationale", id: "r-guard", ts: Date.now() - 60_000, v: 1, cwd: box.repo,
+    agent: "generic", rationale_fidelity: "raw", source: "propose",
+    excerpt: "guard rejects non-positive input", files: ["src/g.ts"],
+    citations: [{
+      path: "src/g.ts", lineStart: 1, lineEnd: 2,
+      snippetHash: explainContentHash(span), witnessTokens: ["guard", "return x > 0"],
+    }],
+  };
+  const memoryPath = join(box.rockyHome, "memory.jsonl");
+  writeFileSync(memoryPath, `${JSON.stringify(record)}\n`, "utf8");
+  const before = readFileSync(memoryPath, "utf8");
+
+  const result = await runCheck(box, ["--offline", "--pre-push"], prePushLine(head, commits.first));
+  assertCompleted(result, 0, "the stale-citation nudge never changes the exit code");
+  const expected = "This push changes code cited by recorded reason r-guard (src/g.ts). Retire or replace it: rocky why --retire r-guard.";
+  assert.ok(result.stderr.includes(expected), result.stderr);
+  assert.deepEqual(validateOutputLine(expected), []);
+  assert.equal(readFileSync(memoryPath, "utf8"), before, "the nudge never writes memory");
+
+  const quiet = await runCheck(box, ["--offline", "--quiet", "--pre-push"], prePushLine(head, commits.first));
+  assertCompleted(quiet, 0);
+  assert.doesNotMatch(quiet.stderr, /recorded reason/);
 });
