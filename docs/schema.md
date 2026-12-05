@@ -31,9 +31,21 @@ existing kind.
 | `brief_run` | `memory.jsonl` | v0.6 | active | `cwd, sinceTs, commits, files` |
 | `invariant_touch` | `memory.jsonl` | v0.6 | active | `cwd, invariant, path` |
 | `guard` | `memory.jsonl` | v1.0 | active | `cwd, cmd, rule, outcome (cancelled\|proceeded)` — hook guard triggers; drained from `guard.pending` TSV (`ts, outcome, rule, cwd, cmd`) |
-| `rationale` | `memory.jsonl` | v0.7 | active | `cwd, agent, rationale_fidelity (raw\|summary\|none), source (log-thinking\|log-response\|notify\|human\|mcp, or any ^[a-z][a-z-]{0,31}$ source, read as testimony), excerpt, expectedCommand? (≤200 code points, sanitized on write), pointer?{logPath,sessionId,turnRef}, links?{tripleId,fixId,failureId}, files?[]` (bounded paths from notify `--files` (v0.7.5+) or `rocky why --add --files`, which writes the same field, max 8 entries of 512 chars; the PreToolUse gate reads them as file-linked evidence. `why --add` with `--files` writes no `links`; without it, `links` may name the newest failure or fix heard in that directory within 8 hours. `note_expectation` writes `source: "mcp"` and stores the optional `command` input as `expectedCommand`) |
+| `rationale` | `memory.jsonl` | v0.7 | active | `cwd, agent, rationale_fidelity (raw\|summary\|none), source (log-thinking\|log-response\|notify\|human\|mcp\|propose\|retire\|accept\|supersede\|promote, or any ^[a-z][a-z-]{0,31}$ source, read as testimony), excerpt, expectedCommand? (≤200 code points, sanitized on write), pointer?{logPath,sessionId,turnRef}, links?{tripleId,fixId,failureId}, files?[], anchors?[], citations?[], target?, supersededBy?, invariantHash?, proposedSupersedes?` (additive fields: see below; bounded paths from notify `--files` (v0.7.5+) or `rocky why --add --files`, which writes the same field, max 8 entries of 512 chars; the PreToolUse gate reads them as file-linked evidence. `why --add` with `--files` writes no `links`; without it, `links` may name the newest failure or fix heard in that directory within 8 hours. `note_expectation` writes `source: "mcp"` and stores the optional `command` input as `expectedCommand`) |
 | `alias` | `memory.jsonl` | v0.7 | active | `alias, concept, action (add\|retract)` |
 | `explain` | `memory.jsonl` | v0.7.x teach | active | `cwd, path (bounded 512 chars), source (agent:<harness>), code (bounded excerpt: why this code shape), business (bounded excerpt: business concern), snippet? (written hunk, ≤2048 bytes, redacted), contentHash? (sha256/32 of normalized snippet). Witness testimony from the writing AI, captured at edit time via PostToolUse pending-snippet + notify join. Hearsay, never ground truth. Ladder/assembled answers are NEVER stored as this kind. |
+
+### `rationale` additive fields (anchors, citations, lifecycle)
+
+These optional fields extend `rationale` without a new `kind` or a version bump. Every record stays `kind: "rationale", v: 1`, so a v2.0 reader loads them with `skipped === 0`; older readers ignore the unknown keys.
+
+- `source` adds `propose` (a candidate reason) and four lifecycle sources: `retire`, `accept`, `supersede`, `promote`. All match `^[a-z][a-z-]{0,31}$`. A lifecycle record acts on another rationale record named by `target`; it states no new reason.
+- `anchors?[]`: `{ path, digest }`, at most 8. `path` is repo-relative (no `..` segment, not absolute or drive-rooted, ≤512 chars). `digest` is the file's sha256, first 32 lowercase hex characters.
+- `citations?[]`: `{ path, lineStart?, lineEnd?, snippetHash, witnessTokens[] }`, at most 3. Line numbers are positive integers. `snippetHash` is sha256/32 of the cited snippet. `witnessTokens` holds at most 6 short identifiers (≤80 chars each) that should still appear in the cited code. Each token is passed through secret redaction on write; a token that contained a secret is dropped, not stored redacted. Citations follow the pointer rule below: the quoted source code itself is never stored.
+- `target?`, `supersededBy?`, `proposedSupersedes?`: record ids matching `^[A-Za-z0-9._:-]{1,128}$`.
+- `invariantHash?`: 32 lowercase hex characters.
+
+The reader fails soft per field. A malformed `anchors` or `citations` value is dropped and the in-memory record carries `anchorCorrupt: true`; the record itself is still loaded. `anchorCorrupt` is never written to `memory.jsonl`. A malformed id or hash field is dropped silently. No stored `authority` field exists: authority is derived when read.
 
 ## Agent session stamp and hook lanes
 

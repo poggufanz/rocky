@@ -42,6 +42,7 @@ import type { RockyPaths } from "./state-paths.js";
 import { boundTripleMechanism, differentAgentSession, getMemoryRecordOffsets, isCompleteMemoryCoverage, isKnownPathPlatform, isSafeNonNegativeInteger, loadMemoryChecked, MAX_MEMORY_FILE_BYTES, MAX_RATIONALE_FILES, MAX_RATIONALE_FILE_CHARS, MAX_MEMORY_LINE_BYTES, MAX_MEMORY_RECORDS, maxSupportedMemoryRecords, MEMORY_FORMAT_VERSION, sameCwd, tailReadable, windowCovered } from "./memory-read.js";
 import type { AgentStamp, AliasRecord, AssociationRecord, BriefRunRecord, ExplainRecord, FailureRecord, FixRecord, GeminiLifecycleRecord, GuardOutcome, GuardRecord, InvariantTouchRecord, KnownRationaleSource, MemoryCoverage, MemoryLoadResult, MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { MAX_EXPECTED_COMMAND_CODE_POINTS, MAX_GIT_SNAPSHOT_CHARS, MAX_GIT_SNAPSHOT_PRE_REDACT_CHARS, parseExpectedCommand, type GitAnchor } from "./memory-read.js";
+import { HEX_32_PATTERN, isSafeRepoRelativePath, MAX_RATIONALE_CITATIONS, MAX_WITNESS_TOKEN_CHARS, MAX_WITNESS_TOKENS, SAFE_ID_PATTERN, type CodeCitation, type RationaleFileAnchor } from "./memory-read.js";
 import { flattenControls, redactSecretsAtBoundary } from "./redact.js";
 import { plausibleFilePath } from "./compare-data.js";
 import { utf8Slice, utf8SliceFromEnd } from "./utf8.js";
@@ -1817,8 +1818,56 @@ function boundGitAnchor(input: GitAnchor | undefined): { git?: GitAnchor } {
   return { git };
 }
 
+/** Keep only well-formed anchors (safe repo-relative path, 32-hex digest), capped at MAX_RATIONALE_FILES. */
+function boundRationaleAnchors(anchors: RationaleFileAnchor[] | undefined): { anchors?: RationaleFileAnchor[] } {
+  if (!Array.isArray(anchors)) return {};
+  const bounded = anchors
+    .filter((a) => isSafeRepoRelativePath(a?.path) && typeof a.digest === "string" && HEX_32_PATTERN.test(a.digest))
+    .slice(0, MAX_RATIONALE_FILES)
+    .map((a) => ({ path: a.path, digest: a.digest }));
+  return bounded.length === 0 ? {} : { anchors: bounded };
+}
+
+/** Redact each witness token; drop any token that carried a secret, then bound count and length. */
+function boundWitnessTokens(tokens: unknown): string[] {
+  if (!Array.isArray(tokens)) return [];
+  return tokens
+    .filter((t): t is string => typeof t === "string")
+    .map((t) => flattenControls(redactSecretsAtBoundary(t)).trim())
+    .filter((t) => t.length > 0 && t.length <= MAX_WITNESS_TOKEN_CHARS && !t.includes("[redacted"))
+    .slice(0, MAX_WITNESS_TOKENS);
+}
+
+function boundRationaleCitations(citations: CodeCitation[] | undefined): { citations?: CodeCitation[] } {
+  if (!Array.isArray(citations)) return {};
+  const positive = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
+  const bounded = citations
+    .filter((c) => isSafeRepoRelativePath(c?.path) && typeof c.snippetHash === "string" && HEX_32_PATTERN.test(c.snippetHash))
+    .slice(0, MAX_RATIONALE_CITATIONS)
+    .map((c): CodeCitation => ({
+      path: c.path,
+      ...(positive(c.lineStart) ? { lineStart: c.lineStart } : {}),
+      ...(positive(c.lineEnd) ? { lineEnd: c.lineEnd } : {}),
+      snippetHash: c.snippetHash,
+      witnessTokens: boundWitnessTokens(c.witnessTokens),
+    }));
+  return bounded.length === 0 ? {} : { citations: bounded };
+}
+
+function boundSafeIds(
+  input: Pick<RationaleRecord, "target" | "supersededBy" | "proposedSupersedes" | "invariantHash">,
+): Pick<RationaleRecord, "target" | "supersededBy" | "proposedSupersedes" | "invariantHash"> {
+  const id = (v: unknown): v is string => typeof v === "string" && SAFE_ID_PATTERN.test(v);
+  return {
+    ...(id(input.target) ? { target: input.target } : {}),
+    ...(id(input.supersededBy) ? { supersededBy: input.supersededBy } : {}),
+    ...(typeof input.invariantHash === "string" && HEX_32_PATTERN.test(input.invariantHash) ? { invariantHash: input.invariantHash } : {}),
+    ...(id(input.proposedSupersedes) ? { proposedSupersedes: input.proposedSupersedes } : {}),
+  };
+}
+
 export function recordRationale(
-  input: Omit<RationaleRecord, "kind" | "id" | "ts" | "v" | "excerpt" | "source"> & {
+  input: Omit<RationaleRecord, "kind" | "id" | "ts" | "v" | "excerpt" | "source" | "anchorCorrupt"> & {
     source: KnownRationaleSource;
     text: string;
     ts?: number;
@@ -1848,6 +1897,9 @@ export function recordRationale(
     ...(input.links === undefined ? {} : { links: input.links }),
     ...(boundedRationaleFiles(input.files) ?? {}),
     ...boundGitAnchor(input.git),
+    ...boundRationaleAnchors(input.anchors),
+    ...boundRationaleCitations(input.citations),
+    ...boundSafeIds(input),
   };
   withMemoryTransaction((transaction) => {
     if (options.requireReadableTail === true && !tailReadable(transaction.coverage)) {

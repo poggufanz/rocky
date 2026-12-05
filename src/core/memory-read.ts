@@ -178,7 +178,9 @@ export interface GuardRecord {
 }
 
 export type RationaleFidelity = "raw" | "summary" | "none";
-export type KnownRationaleSource = "log-thinking" | "log-response" | "notify" | "human" | "mcp";
+export type KnownRationaleSource =
+  | "log-thinking" | "log-response" | "notify" | "human" | "mcp"
+  | "propose" | "retire" | "accept" | "supersede" | "promote";
 export type RationaleSource = KnownRationaleSource | string;
 export const RATIONALE_SOURCE_PATTERN = /^[a-z][a-z-]{0,31}$/u;
 export const MAX_EXPECTED_COMMAND_CODE_POINTS = 200;
@@ -189,10 +191,27 @@ const KNOWN_RATIONALE_SOURCES: ReadonlySet<string> = new Set<KnownRationaleSourc
   "notify",
   "human",
   "mcp",
+  "propose",
+  "retire",
+  "accept",
+  "supersede",
+  "promote",
 ]);
 
 export function isKnownRationaleSource(source: string): source is KnownRationaleSource {
   return KNOWN_RATIONALE_SOURCES.has(source);
+}
+
+/** Sources that act on another rationale record (named by `target`) rather than state a new reason. */
+export const LIFECYCLE_RATIONALE_SOURCES: ReadonlySet<string> = new Set<KnownRationaleSource>([
+  "retire",
+  "accept",
+  "supersede",
+  "promote",
+]);
+
+export function isLifecycleRationaleSource(source: string): boolean {
+  return LIFECYCLE_RATIONALE_SOURCES.has(source);
 }
 
 /** Bounds for the optional rationale `files` list (notify lane `--files`). */
@@ -208,6 +227,77 @@ export interface GitAnchor {
   dirty?: boolean;
   snapshot?: string;
 }
+export const MAX_RATIONALE_CITATIONS = 3;
+export const MAX_WITNESS_TOKENS = 6;
+export const MAX_WITNESS_TOKEN_CHARS = 80;
+export const HEX_32_PATTERN = /^[0-9a-f]{32}$/u;
+export const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
+/** A file the rationale covers, pinned by content digest (sha256, first 32 hex chars). */
+export interface RationaleFileAnchor { path: string; digest: string }
+/** A pointer into code: never the quoted source, only its hash, line span, and short witness tokens. */
+export interface CodeCitation {
+  path: string;
+  lineStart?: number;
+  lineEnd?: number;
+  snippetHash: string;
+  witnessTokens: string[];
+}
+
+/** Repo-relative, non-empty, bounded, no `..` segment, no absolute or drive-rooted path, no controls. */
+export function isSafeRepoRelativePath(path: unknown): path is string {
+  if (typeof path !== "string" || path.length === 0 || path.length > MAX_RATIONALE_FILE_CHARS) return false;
+  if (/[\u0000-\u001f\u007f-\u009f]/u.test(path)) return false;
+  if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/u.test(path)) return false;
+  return !path.split(/[\\/]/u).includes("..");
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Field-level fail-soft: a malformed list is reported `corrupt` instead of rejecting the record. */
+export function parseRationaleAnchors(raw: unknown): { value?: RationaleFileAnchor[]; corrupt: boolean } {
+  if (raw === undefined) return { corrupt: false };
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_RATIONALE_FILES) return { corrupt: true };
+  const value: RationaleFileAnchor[] = [];
+  for (const item of raw) {
+    const entry = objectValue(item);
+    if (!entry || !isSafeRepoRelativePath(entry.path) ||
+        typeof entry.digest !== "string" || !HEX_32_PATTERN.test(entry.digest)) return { corrupt: true };
+    value.push({ path: entry.path, digest: entry.digest });
+  }
+  return { value, corrupt: false };
+}
+
+export function parseRationaleCitations(raw: unknown): { value?: CodeCitation[]; corrupt: boolean } {
+  if (raw === undefined) return { corrupt: false };
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_RATIONALE_CITATIONS) return { corrupt: true };
+  const value: CodeCitation[] = [];
+  for (const item of raw) {
+    const entry = objectValue(item);
+    if (!entry || !isSafeRepoRelativePath(entry.path) ||
+        typeof entry.snippetHash !== "string" || !HEX_32_PATTERN.test(entry.snippetHash) ||
+        (entry.lineStart !== undefined && !isPositiveSafeInteger(entry.lineStart)) ||
+        (entry.lineEnd !== undefined && !isPositiveSafeInteger(entry.lineEnd)) ||
+        !Array.isArray(entry.witnessTokens) || entry.witnessTokens.length > MAX_WITNESS_TOKENS ||
+        entry.witnessTokens.some((t) => typeof t !== "string" || t.length === 0 || t.length > MAX_WITNESS_TOKEN_CHARS)) {
+      return { corrupt: true };
+    }
+    value.push({
+      path: entry.path,
+      ...(entry.lineStart === undefined ? {} : { lineStart: entry.lineStart }),
+      ...(entry.lineEnd === undefined ? {} : { lineEnd: entry.lineEnd }),
+      snippetHash: entry.snippetHash,
+      witnessTokens: entry.witnessTokens as string[],
+    });
+  }
+  return { value, corrupt: false };
+}
+
+function parseSafeId(raw: unknown): string | undefined {
+  return typeof raw === "string" && SAFE_ID_PATTERN.test(raw) ? raw : undefined;
+}
+
 export interface RationaleRecord {
   kind: "rationale"; id: string; ts: number; v: 1;
   cwd: string;
@@ -221,6 +311,15 @@ export interface RationaleRecord {
   /** Bounded file paths this stated reason covers (notify lane `--files`). */
   files?: string[];
   git?: GitAnchor;
+  anchors?: RationaleFileAnchor[];
+  citations?: CodeCitation[];
+  /** Lifecycle sources: id of the rationale record acted on. */
+  target?: string;
+  supersededBy?: string;
+  invariantHash?: string;
+  proposedSupersedes?: string;
+  /** In-memory parser flag: stored anchors/citations were malformed and dropped. Never serialized. */
+  anchorCorrupt?: true;
 }
 export interface ExplainRecord {
   kind: "explain"; id: string; ts: number; v: 1;
@@ -959,6 +1058,14 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
       git = parseGitAnchor(record.git);
       if (git === undefined) return undefined;
     }
+    // Additive fields fail soft per field: a malformed value never skips the record.
+    const anchors = parseRationaleAnchors(record.anchors);
+    const citations = parseRationaleCitations(record.citations);
+    const target = parseSafeId(record.target);
+    const supersededBy = parseSafeId(record.supersededBy);
+    const proposedSupersedes = parseSafeId(record.proposedSupersedes);
+    const invariantHash = typeof record.invariantHash === "string" && HEX_32_PATTERN.test(record.invariantHash)
+      ? record.invariantHash : undefined;
     return {
       kind: "rationale", id: record.id, ts: Number(record.ts), v: 1, cwd: record.cwd,
       agent, rationale_fidelity: fidelity, source, excerpt: record.excerpt,
@@ -967,6 +1074,13 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
       ...(links === undefined ? {} : { links }),
       ...(files === undefined ? {} : { files }),
       ...(git === undefined ? {} : { git }),
+      ...(anchors.value === undefined ? {} : { anchors: anchors.value }),
+      ...(citations.value === undefined ? {} : { citations: citations.value }),
+      ...(target === undefined ? {} : { target }),
+      ...(supersededBy === undefined ? {} : { supersededBy }),
+      ...(invariantHash === undefined ? {} : { invariantHash }),
+      ...(proposedSupersedes === undefined ? {} : { proposedSupersedes }),
+      ...(anchors.corrupt || citations.corrupt ? { anchorCorrupt: true as const } : {}),
     };
   }
   if (record.kind === "explain") {
