@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -1639,7 +1639,7 @@ test("a push that only deletes cited code prints the advisory stale-citation nud
   git(box.repo, ["commit", "-m", "drop guard"]);
   const head = git(box.repo, ["rev-parse", "HEAD"]);
   const record = {
-    kind: "rationale", id: "r-guard", ts: Date.now() - 60_000, v: 1, cwd: box.repo,
+    kind: "rationale", id: "r-guard", ts: Date.now() - 60_000, v: 1, cwd: realpathSync.native(box.repo),
     agent: "generic", rationale_fidelity: "raw", source: "propose",
     excerpt: "guard rejects non-positive input", files: ["src/g.ts"],
     citations: [{
