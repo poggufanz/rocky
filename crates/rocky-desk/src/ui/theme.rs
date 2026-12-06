@@ -172,7 +172,7 @@ pub struct ThemePalette {
     /// Disabled controls and decorative marks. Use secondary for readable small text.
     pub text_muted: u32,
     pub accent: u32,
-    /// Non-text brand mark color (active rail bar, dither, shared-hotspot border, syntax-note book icon).
+    /// Non-text brand mark color (active rail bar, shared-hotspot border, syntax-note book icon).
     pub brand: u32,
     pub cta_bg: u32,
     pub cta_fg: u32,

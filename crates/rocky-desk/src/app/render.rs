@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, Entity,
-    FontWeight, Hsla, IntoElement, KeyDownEvent, Pixels, Render, SharedString, StyleRefinement,
-    Window, canvas, div, point, px, quad, rgb, size,
+    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, px, quad,
+    rgb, size,
 };
 
 use super::{DeskView, now_ms};
@@ -32,8 +32,7 @@ use crate::ui::atlas::{
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
-use crate::ui::consent::{ConsentAction, ConsentNavigation, consent_screen, consent_split};
-use crate::ui::dither_bg::{DitherBackdropView, DitherMode, dither_backdrop, dither_slot_probe};
+use crate::ui::consent::{ConsentAction, ConsentNavigation, consent_screen};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{
     INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
@@ -248,7 +247,7 @@ fn shell_frame_geometry(bounds: Bounds<Pixels>, radius: f32) -> Option<ShellFram
 
 /// Paints shell-colored corner cutouts and the 1 physical px rounded border above the
 /// inner shell's children. GPUI 0.2.2 `overflow_hidden()` clips to a rectangle,
-/// so opaque pane fills and the dither canvas otherwise leak past the corner arc.
+/// so opaque pane fills otherwise leak past the corner arc.
 fn shell_frame_overlay(bg_shell: u32, border_color: gpui::Rgba, radius: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -338,101 +337,6 @@ fn shell_frame_overlay(bg_shell: u32, border_color: gpui::Rgba, radius: f32) -> 
     .size_full()
 }
 
-/// Thin window root that isolates the 60fps [`DitherBackdropView`] in Layer 0
-/// from the cached foreground [`DeskView`] (`AnyView::cached`), so dither frames
-/// recycle foreground prepaint/paint with zero layout or text-shaping work.
-pub(super) struct DeskWindowRoot {
-    desk: Entity<DeskView>,
-    dither: Entity<DitherBackdropView>,
-}
-
-impl DeskWindowRoot {
-    pub(super) fn new(desk: Entity<DeskView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let width = f32::from(window.viewport_size().width);
-        let (slot, mode, theme_mode) = {
-            let view = desk.read(cx);
-            (
-                Rc::clone(&view.dither_slot),
-                view.dither_mode(width),
-                view.theme_mode,
-            )
-        };
-        let active = window.is_window_active();
-        let dither = cx.new(|_| {
-            let mut backdrop =
-                DitherBackdropView::new(mode, theme_mode, motion::prefers_reduced_motion(), slot);
-            backdrop.set_window_active_initial(active);
-            backdrop
-        });
-        let dither_id = dither.entity_id();
-        desk.update(cx, |v, _| {
-            v.dither_entity = Some(dither_id);
-        });
-        cx.observe(&desk, |_, _, cx| cx.notify()).detach();
-        cx.observe_window_activation(window, |this, window, cx| {
-            let active = window.is_window_active();
-            this.dither
-                .update(cx, |backdrop, cx| backdrop.set_window_active(active, cx));
-            this.desk.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        Self { desk, dither }
-    }
-
-    pub(super) fn dither(&self) -> &Entity<DitherBackdropView> {
-        &self.dither
-    }
-}
-
-impl Render for DeskWindowRoot {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = f32::from(window.viewport_size().width);
-        let (workspace, theme_mode, dither_mode) = {
-            let desk = self.desk.read(cx);
-            (
-                !matches!(desk.ctl.view, View::Consent | View::Removed),
-                desk.theme_mode,
-                desk.dither_mode(width),
-            )
-        };
-        let reduced = motion::prefers_reduced_motion();
-        self.dither.update(cx, |backdrop, cx| {
-            backdrop.sync_surface(dither_mode, theme_mode, reduced, cx);
-        });
-        let theme = theme_mode.palette();
-        let root_bg = if workspace {
-            theme.bg_shell
-        } else {
-            theme.bg_canvas
-        };
-        div()
-            .relative()
-            .size_full()
-            .bg(rgb(root_bg))
-            .child(self.dither.clone())
-            .child(div().relative().size_full().child(
-                AnyView::from(self.desk.clone()).cached(StyleRefinement::default().size_full()),
-            ))
-    }
-}
-
-impl DeskView {
-    /// Dither mode painted behind the current screen, or `None` when no backdrop is shown.
-    pub(super) fn dither_mode(&self, width: f32) -> Option<DitherMode> {
-        match self.ctl.view {
-            View::Removed => None,
-            View::Consent => consent_split(width).then_some(DitherMode::SplitStrata),
-            _ => Some(DitherMode::Workspace),
-        }
-    }
-
-    /// Whether the current view paints the dither backdrop; other screens stay idle.
-    #[cfg(test)]
-    pub(super) fn shows_backdrop(&self, width: f32) -> bool {
-        self.dither_mode(width).is_some()
-    }
-}
-
 impl Render for DeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _chrome = enter_frame_chrome(self.keyboard_nav, window);
@@ -443,7 +347,6 @@ impl Render for DeskView {
         let lang = self.ctl.ui_lang;
         let now = now_ms();
         let view = self.ctl.view;
-        let isolated = self.dither_entity.is_some();
         let (width, height) = {
             #[cfg(test)]
             {
@@ -465,16 +368,11 @@ impl Render for DeskView {
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
         let (body, nav) = match view {
             View::Consent => {
-                let dither_slot = self
-                    .dither_entity
-                    .map(|id| (Rc::clone(&self.dither_slot), id));
                 let (el, nav) = consent_screen(
                     theme,
                     &self.consent,
                     lang,
                     width,
-                    self.dither.phase(),
-                    dither_slot,
                     self.home_dir.as_deref(),
                     &self.consent_scroll,
                     window,
@@ -536,13 +434,11 @@ impl Render for DeskView {
         #[cfg(not(test))]
         let root_sized = root_sized.size_full();
         let mut root = root_sized
-            .when(!isolated, |el| {
-                el.bg(rgb(if workspace {
-                    theme.bg_shell
-                } else {
-                    theme.bg_canvas
-                }))
-            })
+            .bg(rgb(if workspace {
+                theme.bg_shell
+            } else {
+                theme.bg_canvas
+            }))
             .text_color(rgb(theme.text_primary))
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                 this.on_pointer_down(cx);
@@ -1063,7 +959,6 @@ impl DeskView {
         } else {
             div().into_any_element()
         };
-        let isolated = self.dither_entity.is_some();
         let sidebar_toggle = (!settings).then_some(self.sidebar_open);
         let inspector_toggle = (!settings).then_some(self.workspace_state.inspector_open);
         let mut canvas = div()
@@ -1072,30 +967,19 @@ impl DeskView {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .min_h_0();
-        canvas = if let Some(dither_id) = self.dither_entity {
-            canvas.child(dither_slot_probe(
-                Rc::clone(&self.dither_slot),
-                Some(dither_id),
-            ))
-        } else {
-            canvas.bg(rgb(theme.bg_canvas)).child(dither_backdrop(
-                DitherMode::Workspace,
-                self.theme_mode,
-                self.dither.phase(),
-            ))
-        };
-        canvas = canvas.child(subbar(
-            theme,
-            lang,
-            title,
-            sidebar_toggle,
-            inspector_toggle,
-            settings.then_some(880.0),
-            controls,
-            cx,
-            Self::on_workspace_action,
-        ));
+            .min_h_0()
+            .bg(rgb(theme.bg_canvas))
+            .child(subbar(
+                theme,
+                lang,
+                title,
+                sidebar_toggle,
+                inspector_toggle,
+                settings.then_some(880.0),
+                controls,
+                cx,
+                Self::on_workspace_action,
+            ));
         if let Some(activity_pulse) = activity_pulse {
             canvas = canvas.child(
                 div()
@@ -1119,7 +1003,7 @@ impl DeskView {
             .rounded(px(SHELL_RADIUS))
             .p(px(SHELL_BORDER))
             .overflow_hidden()
-            .when(!isolated, |el| el.bg(rgb(theme.bg_canvas)));
+            .bg(rgb(theme.bg_canvas));
         if stacked {
             inner_shell = inner_shell.flex_col();
         }
@@ -1190,7 +1074,7 @@ impl DeskView {
             .min_h_0()
             .min_w_0()
             .w_full()
-            .when(!isolated, |el| el.bg(rgb(theme.bg_shell)))
+            .bg(rgb(theme.bg_shell))
             .child(nav_rail)
             .child(
                 div()

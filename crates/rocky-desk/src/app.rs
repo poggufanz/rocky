@@ -13,8 +13,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
 use gpui::{
-    AnyWindowHandle, Bounds, Context, EntityId, FocusHandle, Pixels, ScrollHandle, Window,
-    WindowAppearance,
+    Bounds, Context, FocusHandle, Pixels, ScrollHandle, Window, WindowAppearance, WindowHandle,
 };
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
@@ -45,7 +44,6 @@ use crate::syntax_note_model::SyntaxNoteModel;
 use crate::theme_pref::{self, ThemePreference};
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
-use crate::ui::dither_bg::{DitherClock, DitherSlotBounds};
 use crate::ui::flow_view::FlowHover;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::sidebar::WorkspaceAction;
@@ -228,7 +226,7 @@ fn spawn_connect_worker(rocky_home: PathBuf, tx: mpsc::Sender<ConnectDone>) {
 
 struct DeskView {
     ctl: Controller,
-    window: Option<AnyWindowHandle>,
+    window: Option<WindowHandle<Self>>,
     tray: Option<Tray>,
     log: LogOnce,
     /// Platform notifications; Windows keeps the latest toast per session, so
@@ -334,12 +332,6 @@ struct DeskView {
     keyboard_nav: bool,
     /// Last known OS window visibility (false when minimized or hidden in tray).
     window_visible: bool,
-    /// Shared target bounds slot reported to the isolated Layer 0 dither view.
-    dither_slot: DitherSlotBounds,
-    /// Entity ID of the sibling [`DitherBackdropView`] when hosted under [`DeskWindowRoot`].
-    dither_entity: Option<EntityId>,
-    /// Fallback phase clock used only when [`DeskView`] renders standalone in tests.
-    dither: DitherClock,
 }
 
 impl DeskView {

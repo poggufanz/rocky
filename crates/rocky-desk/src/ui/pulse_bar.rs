@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::cards_model::{PULSE_BUCKETS, Pulse, TooltipLine};
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{live_tooltip, mono_font};
 
 /// Height of the two-hour pulse bar.
@@ -152,6 +152,8 @@ pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> D
         .h(px(PULSE_BAR_H))
         .rounded(px(8.0))
         .bg(rgba(theme.bg_frost))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .shadow(vec![theme.float_shadow()])
         .child(live_tooltip(
             "activity-pulse-bar:tooltip",

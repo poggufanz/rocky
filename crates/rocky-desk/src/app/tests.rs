@@ -1077,9 +1077,6 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
         keyboard_nav: false,
         window_visible: true,
-        dither_slot: Default::default(),
-        dither_entity: None,
-        dither: DitherClock::default(),
         removed_quit_at: None,
         home_dir: None,
         menu_stale: false,
@@ -1392,24 +1389,6 @@ fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
                 .inspector_placement(1020.0, desk.ctl.view),
             None
         );
-    });
-}
-
-#[test]
-fn shows_backdrop_follows_consent_split_width() {
-    with_test_desk_view(|desk| {
-        desk.ctl.view = View::Consent;
-        assert!(desk.shows_backdrop(1120.0));
-        assert!(desk.shows_backdrop(820.0));
-        assert!(!desk.shows_backdrop(819.0));
-        assert!(!desk.shows_backdrop(480.0));
-
-        desk.ctl.view = View::Removed;
-        assert!(!desk.shows_backdrop(1120.0));
-
-        desk.ctl.view = View::Agents;
-        assert!(desk.shows_backdrop(480.0));
-        assert!(desk.shows_backdrop(1120.0));
     });
 }
 
@@ -3014,67 +2993,4 @@ fn timeline_falls_back_to_latest_earlier_session_and_honors_active_sky_window() 
         keys.iter().any(|key| key.session_id == "s-older"),
         "expected 2h window sync to request 30m-old session timeline, got {keys:?}"
     );
-}
-
-#[test]
-fn desk_window_root_isolates_dither_backdrop_and_pauses_when_hidden_or_unfocused() {
-    use gpui::AppContext as _;
-    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::TempDir::new().unwrap();
-    let done = std::rc::Rc::new(std::cell::Cell::new(false));
-    let done_inner = std::rc::Rc::clone(&done);
-    gpui::Application::headless()
-        .with_assets(crate::assets::DeskAssets)
-        .run(move |cx| {
-            let desk = cx.new(|cx| build_test_desk_view(&dir, cx));
-            let desk_for_root = desk.clone();
-            let win = cx
-                .open_window(gpui::WindowOptions::default(), move |window, cx| {
-                    cx.new(|cx| {
-                        super::render::DeskWindowRoot::new(desk_for_root.clone(), window, cx)
-                    })
-                })
-                .unwrap();
-            let dither = win.update(cx, |root, _, _| root.dither().clone()).unwrap();
-            assert_eq!(
-                desk.read(cx).dither_entity,
-                Some(dither.entity_id()),
-                "DeskWindowRoot must wire the sibling DitherBackdropView id into DeskView"
-            );
-
-            // Active + visible -> animates; hidden -> stops; unfocused -> stops; reduced -> stops.
-            dither.update(cx, |d, cx| {
-                d.set_visible(true, cx);
-                d.set_window_active(true, cx);
-                d.sync_surface(
-                    Some(crate::ui::dither_bg::DitherMode::Workspace),
-                    ThemeMode::Dark,
-                    false,
-                    cx,
-                );
-                assert!(d.should_animate());
-                d.set_visible(false, cx);
-                assert!(!d.should_animate());
-                d.set_visible(true, cx);
-                assert!(d.should_animate());
-                d.set_window_active(false, cx);
-                assert!(!d.should_animate());
-                d.set_window_active(true, cx);
-                d.sync_surface(
-                    Some(crate::ui::dither_bg::DitherMode::Workspace),
-                    ThemeMode::Dark,
-                    true,
-                    cx,
-                );
-                assert!(!d.should_animate());
-                assert_eq!(d.effective_phase(), crate::ui::dither_bg::STATIC_PHASE);
-            });
-
-            done_inner.set(true);
-            cx.spawn(async move |cx| {
-                let _ = cx.update(|cx| cx.quit());
-            })
-            .detach();
-        });
-    assert!(done.get(), "headless DeskWindowRoot test did not finish");
 }
