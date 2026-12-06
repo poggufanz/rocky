@@ -19,7 +19,9 @@ use rows::{build_card_row, card_matches_query, card_sort_key};
 mod activity;
 mod pulse;
 mod rows;
-pub(crate) use activity::{ActivityGroups, card_project, harness_for, workspace_project};
+pub(crate) use activity::{
+    ActivityCache, ActivityGroups, card_project, harness_for, workspace_project,
+};
 pub use activity::{ActivityId, ActivityRow, ActivitySummary};
 pub use pulse::{PULSE_BUCKET_MS, PULSE_BUCKETS, Pulse, PulseCache, PulseEntry, pulse};
 
@@ -163,11 +165,16 @@ pub struct CardsModel {
 pub(crate) struct WorkspaceCards {
     pub history: CardsModel,
     pub search: Option<CardsModel>,
+    search_generation: u64,
 }
 
 impl WorkspaceCards {
     pub(crate) fn activity_list(&self) -> &CardsModel {
         self.search.as_ref().unwrap_or(&self.history)
+    }
+
+    pub(crate) fn search_generation(&self) -> u64 {
+        self.search_generation
     }
 
     pub(crate) fn search(
@@ -176,6 +183,7 @@ impl WorkspaceCards {
         target: Option<QuoteLang>,
         id: u64,
     ) -> Option<ClientMsg> {
+        self.search_generation = self.search_generation.wrapping_add(1);
         if query.is_empty() {
             self.search = None;
             return None;
@@ -323,6 +331,7 @@ impl CardsModel {
         }
         self.target = target;
         self.translations.clear();
+        self.revision = self.revision.wrapping_add(1);
         Some(self.request_first_page(id))
     }
 

@@ -1037,6 +1037,8 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         last_target: None,
         cards: Default::default(),
         pulse_cache: Default::default(),
+        projects_cache: Default::default(),
+        activity_cache: Default::default(),
         linger: Default::default(),
         syntax_notes: SyntaxNoteModel::new(),
         syntax_glossary: SyntaxGlossaryModel::new(),
@@ -1061,6 +1063,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         earlier_open: false,
         harness_modal: Default::default(),
         last_clock_minute: 0,
+        last_slow_tick_ms: 0,
         theme_pref: ThemePreference::Auto,
         os_theme: ThemeMode::Dark,
         theme_mode: ThemeMode::Dark,
@@ -2993,4 +2996,68 @@ fn timeline_falls_back_to_latest_earlier_session_and_honors_active_sky_window() 
         keys.iter().any(|key| key.session_id == "s-older"),
         "expected 2h window sync to request 30m-old session timeline, got {keys:?}"
     );
+}
+
+#[test]
+fn slow_tick_notifies_only_when_visible_and_relative_age_changes() {
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    with_test_desk_window(|desk, _window, cx| {
+        let base = 10_000_000u64;
+        desk.last_slow_tick_ms = base;
+        let req_id = match desk.cards.history.request_first_page(1) {
+            ClientMsg::Cards { id, .. } => id,
+            _ => unreachable!(),
+        };
+        let card = Card {
+            v: 1,
+            card_id: "c-age".into(),
+            rev: 1,
+            repo_id: "r".into(),
+            session_id: "s-age".into(),
+            agent_id: String::new(),
+            agent_type: String::new(),
+            parent_card_id: None,
+            root: "/repos/rocky".into(),
+            main_root: None,
+            branch: None,
+            status: CardStatus::Done,
+            started_ms: base - 10_000,
+            ended_ms: Some(base - 10_000),
+            prompt: "Age test".into(),
+            prompt_truncated: false,
+            importance: Importance::None,
+            blocks: Vec::new(),
+            more_count: 0,
+            reads: Vec::new(),
+            reads_more: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+            sequence: None,
+        };
+        desk.cards
+            .history
+            .on_cards(req_id, vec![card], None, vec![]);
+
+        // Hidden window never notifies.
+        assert!(!desk.on_slow_tick(false, base + 65_000, cx));
+
+        // 5 seconds later: card is 15s old (still "Just now") and in the same 5m pulse bucket.
+        assert!(!desk.on_slow_tick(true, base + 5_000, cx));
+
+        // Settings tab has no relative age text -> never notifies even after 2 minutes.
+        desk.ctl.view = View::Settings;
+        assert!(!desk.on_slow_tick(true, base + 120_000, cx));
+
+        // Back on Activity: crossing 60s ("Just now" -> "1m ago") notifies once.
+        desk.ctl.view = View::Agents;
+        assert!(desk.on_slow_tick(true, base + 55_000, cx));
+        // Another 5 seconds later (70s old -> still "1m ago") does not notify again.
+        assert!(!desk.on_slow_tick(true, base + 60_000, cx));
+    });
 }

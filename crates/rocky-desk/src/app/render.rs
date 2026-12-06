@@ -14,7 +14,7 @@ use crate::card_detail_model::DetailState;
 use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
-use crate::flow_model::{session_tabs, workspace_projects};
+use crate::flow_model::session_tabs;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
 use crate::settings_view::View;
@@ -747,8 +747,8 @@ impl DeskView {
         let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
         let timeline_controls_in_page =
             tab == Tab::Flow && !timeline_controls_fit_subbar(canvas_width);
-        let projects = workspace_projects(
-            self.cards.history.items(),
+        let projects = self.projects_cache.projects(
+            &self.cards.history,
             &self.ctl.model,
             &self.linger,
             now,
@@ -770,13 +770,15 @@ impl DeskView {
                 })
         });
         let title = subbar_title(tab, lang, scope_name.as_deref());
-        let groups = ActivityGroups::new(self.cards.activity(
+        let groups = self.activity_cache.groups(
+            &self.cards,
             lang,
             (scope.as_ref(), session),
             self.ctl.model.agents(),
+            self.ctl.model.agents_revision(),
             &self.linger,
             now,
-        ));
+        );
         let activity_pulse = (tab == Tab::Agents).then(|| {
             self.pulse_cache.pulse(
                 &self.cards.history,

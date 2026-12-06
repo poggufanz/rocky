@@ -1,6 +1,7 @@
 //! Measured GPUI micro-transitions and reduced-motion / window-visibility gates.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -55,9 +56,19 @@ pub(crate) fn is_window_motion_live() -> bool {
     WINDOW_ANIMATION_LIVE.with(Cell::get)
 }
 
-/// Checks the OS reduced-motion preference (`SPI_GETCLIENTAREAANIMATION` on Windows),
-/// falling back safely to `false` on other platforms or if the OS query fails.
-pub(crate) fn prefers_reduced_motion() -> bool {
+const REDUCED_UNINIT: u8 = 0;
+const REDUCED_FALSE: u8 = 1;
+const REDUCED_TRUE: u8 = 2;
+
+static REDUCED_MOTION_CACHE: AtomicU8 = AtomicU8::new(REDUCED_UNINIT);
+
+#[cfg(test)]
+static REDUCED_MOTION_QUERIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn query_os_reduced_motion() -> bool {
+    #[cfg(test)]
+    REDUCED_MOTION_QUERIES.fetch_add(1, Ordering::Relaxed);
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -78,6 +89,28 @@ pub(crate) fn prefers_reduced_motion() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Refreshes the cached OS reduced-motion preference and returns `(value, changed)`.
+///
+/// Called once at startup and on the 5-second slow tick so `Render::render()` never
+/// issues a Win32 `SystemParametersInfoW` syscall per element.
+pub(crate) fn refresh_reduced_motion() -> (bool, bool) {
+    let reduced = query_os_reduced_motion();
+    let encoded = if reduced { REDUCED_TRUE } else { REDUCED_FALSE };
+    let prev = REDUCED_MOTION_CACHE.swap(encoded, Ordering::Relaxed);
+    let changed = prev != REDUCED_UNINIT && prev != encoded;
+    (reduced, changed)
+}
+
+/// Returns the cached OS reduced-motion preference (`SPI_GETCLIENTAREAANIMATION` on Windows),
+/// initializing it once on first call and falling back safely to `false` off Windows.
+pub(crate) fn prefers_reduced_motion() -> bool {
+    match REDUCED_MOTION_CACHE.load(Ordering::Relaxed) {
+        REDUCED_FALSE => false,
+        REDUCED_TRUE => true,
+        _ => refresh_reduced_motion().0,
     }
 }
 
@@ -421,6 +454,26 @@ mod tests {
             assert_eq!(stagger(delta, 9, 30, 220), at_8);
             assert_eq!(stagger(delta, 40, 30, 220), at_8);
         }
+    }
+
+    #[test]
+    fn prefers_reduced_motion_uses_cached_atomic_after_initialization() {
+        let (initial, _) = refresh_reduced_motion();
+        let before = REDUCED_MOTION_QUERIES.load(Ordering::Relaxed);
+        for _ in 0..32 {
+            assert_eq!(prefers_reduced_motion(), initial);
+        }
+        let after = REDUCED_MOTION_QUERIES.load(Ordering::Relaxed);
+        assert_eq!(
+            after, before,
+            "prefers_reduced_motion must not issue OS syscalls once cached"
+        );
+        let (refreshed, _) = refresh_reduced_motion();
+        assert_eq!(refreshed, initial);
+        assert!(
+            REDUCED_MOTION_QUERIES.load(Ordering::Relaxed) > after,
+            "refresh_reduced_motion should re-query the OS"
+        );
     }
 
     #[test]

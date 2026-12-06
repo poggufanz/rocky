@@ -22,13 +22,17 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::{PulseCache, StatusFilter, WorkspaceCards};
+use crate::cards_model::{
+    ActivityCache, PULSE_BUCKET_MS, PulseCache, StatusFilter, WorkspaceCards,
+};
 use crate::cards_nav;
 use crate::client::Outbox;
+use crate::clock::relative_time_bucket;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
 use crate::consent_view::ConsentModel;
 use crate::desklog::LogOnce;
+use crate::flow_model::ProjectsCache;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
@@ -257,6 +261,10 @@ struct DeskView {
     cards: WorkspaceCards,
     /// Cached scoped timestamps/statuses driving the two-hour Pulse bar.
     pulse_cache: PulseCache,
+    /// Revision-memoized workspace project & session projection.
+    projects_cache: ProjectsCache,
+    /// Revision-memoized scoped activity groups.
+    activity_cache: ActivityCache,
     linger: SessionLinger,
     /// The one live syntax note shown in Activity, and its frame acks.
     syntax_notes: SyntaxNoteModel,
@@ -302,6 +310,7 @@ struct DeskView {
     earlier_open: bool,
     harness_modal: HarnessModal,
     last_clock_minute: u64,
+    last_slow_tick_ms: u64,
     theme_pref: ThemePreference,
     os_theme: ThemeMode,
     theme_mode: ThemeMode,
@@ -407,6 +416,68 @@ impl DeskView {
 
     fn active_tab(&self) -> Tab {
         self.workspace_state.active_tab(self.ctl.view)
+    }
+
+    /// Handles the 5-second slow pump tick: refreshes cached OS reduced-motion state
+    /// and notifies the window only when visible AND a displayed relative timestamp,
+    /// pulse bucket, or live timeline actually changed.
+    pub(super) fn on_slow_tick(&mut self, visible: bool, now: u64, cx: &mut Context<Self>) -> bool {
+        let (_, reduced_changed) = crate::ui::motion::refresh_reduced_motion();
+        if !visible {
+            return false;
+        }
+        let should_notify = reduced_changed || self.slow_tick_has_visible_change(now);
+        if should_notify {
+            self.last_slow_tick_ms = now;
+            cx.notify();
+        }
+        should_notify
+    }
+
+    fn slow_tick_has_visible_change(&self, now: u64) -> bool {
+        if matches!(self.ctl.view, View::Consent | View::Removed) {
+            return false;
+        }
+        let tab = self.active_tab();
+        if tab == Tab::Settings {
+            return false;
+        }
+        let prev = self.last_slow_tick_ms;
+        let age_changed = |at: u64| relative_time_bucket(prev, at) != relative_time_bucket(now, at);
+        let any_agent_age_changed = self
+            .ctl
+            .model
+            .agents()
+            .values()
+            .any(|a| age_changed(a.last_event_ms))
+            || self
+                .linger
+                .visible(now)
+                .any(|(a, _)| age_changed(a.last_event_ms));
+        if tab == Tab::Flow {
+            if !self.ctl.model.agents().is_empty() || self.linger.next_expiry_after(now).is_some() {
+                return true;
+            }
+            return self.cards.history.items().iter().any(|c| {
+                let at = c.ended_ms.unwrap_or(c.started_ms);
+                age_changed(at)
+                    || (prev.saturating_sub(at) < 600_000) != (now.saturating_sub(at) < 600_000)
+            });
+        }
+        if any_agent_age_changed {
+            return true;
+        }
+        let pulse_rolled = (prev / PULSE_BUCKET_MS) != (now / PULSE_BUCKET_MS)
+            && (!self.cards.history.items().is_empty() || !self.ctl.model.agents().is_empty());
+        if pulse_rolled {
+            return true;
+        }
+        self.cards
+            .history
+            .items()
+            .iter()
+            .chain(self.cards.search.iter().flat_map(|s| s.items()))
+            .any(|c| age_changed(c.ended_ms.unwrap_or(c.started_ms)))
     }
 
     fn clear_detail(&mut self) {

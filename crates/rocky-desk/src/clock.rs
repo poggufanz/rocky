@@ -75,6 +75,21 @@ pub fn local_hhmmss(ms: u64) -> String {
     format!("{}:{:02}", local_hhmm(ms), (ms / 1000) % 60)
 }
 
+/// Coarse bucket identifying the rendered output of [`relative_time`] so periodic
+/// slow ticks can skip redraws when no visible age label has crossed a boundary.
+pub(crate) fn relative_time_bucket(now_ms: u64, at_ms: u64) -> u64 {
+    let secs = crate::view::age_secs(now_ms, at_ms);
+    if secs < 60 {
+        0
+    } else if secs < 3_600 {
+        1 + (secs / 60)
+    } else if secs < 86_400 {
+        100 + (secs / 3_600)
+    } else {
+        1_000 + (secs / 86_400)
+    }
+}
+
 pub(crate) fn relative_time(lang: UiLang, now_ms: u64, at_ms: u64) -> String {
     let secs = crate::view::age_secs(now_ms, at_ms);
     if secs < 60 {

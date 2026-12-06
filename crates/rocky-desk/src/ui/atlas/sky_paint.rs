@@ -3,7 +3,10 @@
 //! Everything here works in plot pixels from the plot's top left, on the
 //! drawable width `d` the time scale maps onto.
 
-use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px, rgb};
+use gpui::{
+    BorderStyle, Bounds, Corners, Edges, Hsla, PathBuilder, Pixels, Point, Window, point, px, quad,
+    rgb, size,
+};
 
 use crate::atlas_model::sky::{RowKind, SkyBand, SkyChart, Turn};
 use crate::atlas_model::time_scale::BREAK_W;
@@ -230,7 +233,77 @@ pub(super) fn sky_segments(theme: &ThemePalette, chart: &SkyChart, d: f32) -> Ve
     out
 }
 
+const AXIS_EPS: f32 = 1e-3;
+
+/// Converts a horizontal or vertical segment into quad rectangles, avoiding full-screen
+/// MSAA path resolves for straight grid guides, ticks, separators, and horizontal links.
+fn axis_aligned_quads(bounds: Bounds<Pixels>, s: &Seg) -> Option<Vec<Bounds<Pixels>>> {
+    let vertical = (s.a.x - s.b.x).abs() <= AXIS_EPS;
+    let horizontal = (s.a.y - s.b.y).abs() <= AXIS_EPS;
+    if !vertical && !horizontal {
+        return None;
+    }
+    let thickness = s.width.max(0.0);
+    if thickness <= 0.0 {
+        return Some(Vec::new());
+    }
+    let half = thickness * 0.5;
+    let (start, end) = if horizontal {
+        (s.a.x.min(s.b.x), s.a.x.max(s.b.x))
+    } else {
+        (s.a.y.min(s.b.y), s.a.y.max(s.b.y))
+    };
+    let span = end - start;
+    if span <= 0.0 {
+        return Some(Vec::new());
+    }
+    let mut rects = Vec::new();
+    let make_rect = |a: f32, len: f32| {
+        if horizontal {
+            Bounds::new(
+                point(bounds.origin.x + px(a), bounds.origin.y + px(s.a.y - half)),
+                size(px(len), px(thickness)),
+            )
+        } else {
+            Bounds::new(
+                point(bounds.origin.x + px(s.a.x - half), bounds.origin.y + px(a)),
+                size(px(thickness), px(len)),
+            )
+        }
+    };
+    if !s.dashed {
+        rects.push(make_rect(start, span));
+    } else {
+        let step = DASH_ON + DASH_OFF;
+        let mut cursor = start;
+        while cursor < end {
+            let len = DASH_ON.min(end - cursor);
+            if len > 0.0 {
+                rects.push(make_rect(cursor, len));
+            }
+            cursor += step;
+        }
+    }
+    Some(rects)
+}
+
 fn stroke(bounds: Bounds<Pixels>, s: &Seg, window: &mut Window) {
+    let color = Hsla::from(rgb(s.color)).opacity(s.alpha);
+    if let Some(rects) = axis_aligned_quads(bounds, s) {
+        let mut clear = color;
+        clear.a = 0.0;
+        for rect in rects {
+            window.paint_quad(quad(
+                rect,
+                Corners::all(Pixels::ZERO),
+                color,
+                Edges::all(Pixels::ZERO),
+                clear,
+                BorderStyle::Solid,
+            ));
+        }
+        return;
+    }
     let at =
         |p: Pt| -> Point<Pixels> { point(bounds.origin.x + px(p.x), bounds.origin.y + px(p.y)) };
     let mut path = PathBuilder::stroke(px(s.width));
@@ -240,7 +313,7 @@ fn stroke(bounds: Bounds<Pixels>, s: &Seg, window: &mut Window) {
     path.move_to(at(s.a));
     path.line_to(at(s.b));
     if let Ok(path) = path.build() {
-        window.paint_path(path, Hsla::from(rgb(s.color)).opacity(s.alpha));
+        window.paint_path(path, color);
     }
 }
 
@@ -338,5 +411,36 @@ mod tests {
     fn spawn_link_follows_the_parent_turns_line_color() {
         assert_eq!(spawn_link(&chart(true)).color, THEME.status_running.fg);
         assert_eq!(spawn_link(&chart(false)).color, THEME.text_muted);
+    }
+
+    #[test]
+    fn axis_aligned_segments_emit_quads_and_diagonals_fall_back_to_paths() {
+        use gpui::{Bounds, point, px, size};
+
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(400.0), px(200.0)));
+        let h_solid = super::line((0.0, 40.0), (200.0, 40.0), 1.0, THEME.text_muted);
+        let h_quads = super::axis_aligned_quads(bounds, &h_solid).expect("horizontal solid");
+        assert_eq!(h_quads.len(), 1);
+        assert_eq!(h_quads[0].size.width, px(200.0));
+        assert_eq!(h_quads[0].size.height, px(1.0));
+
+        let v_solid = super::line((50.0, 0.0), (50.0, 120.0), 1.2, THEME.text_primary);
+        let v_quads = super::axis_aligned_quads(bounds, &v_solid).expect("vertical solid");
+        assert_eq!(v_quads.len(), 1);
+        assert_eq!(v_quads[0].size.width, px(1.2));
+        assert_eq!(v_quads[0].size.height, px(120.0));
+
+        let h_dashed = super::dashed(super::line(
+            (0.0, 30.0),
+            (18.0, 30.0),
+            1.0,
+            THEME.text_muted,
+        ));
+        let d_quads = super::axis_aligned_quads(bounds, &h_dashed).expect("horizontal dashed");
+        assert_eq!(d_quads.len(), 3);
+        assert!(d_quads.iter().all(|q| q.size.width == px(3.0)));
+
+        let diagonal = super::line((0.0, 0.0), (10.0, 12.0), 1.2, THEME.text_secondary);
+        assert!(super::axis_aligned_quads(bounds, &diagonal).is_none());
     }
 }

@@ -250,6 +250,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                     &"notified.json is unreadable; starting empty",
                 );
             }
+            crate::ui::motion::refresh_reduced_motion();
+            let now_startup = super::now_ms();
             let view: Entity<DeskView> = cx.new(|cx| DeskView {
                 ctl,
                 window: None,
@@ -269,6 +271,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_target: None,
                 cards: Default::default(),
                 pulse_cache: Default::default(),
+                projects_cache: Default::default(),
+                activity_cache: Default::default(),
                 linger: Default::default(),
                 syntax_notes: SyntaxNoteModel::new(),
                 syntax_glossary: SyntaxGlossaryModel::new(),
@@ -295,7 +299,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 compact_projects_open: false,
                 earlier_open: false,
                 harness_modal: Default::default(),
-                last_clock_minute: super::now_ms() / 60_000,
+                last_clock_minute: now_startup / 60_000,
+                last_slow_tick_ms: now_startup,
                 theme_pref,
                 os_theme,
                 theme_mode,
@@ -524,8 +529,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);
                                     show = std::mem::take(&mut v.show_requested);
-                                    if slow && surface.visible {
-                                        cx.notify();
+                                    if slow {
+                                        v.on_slow_tick(surface.visible, super::now_ms(), cx);
                                     }
                                 });
                                 // The menu builder reads this view, so the
