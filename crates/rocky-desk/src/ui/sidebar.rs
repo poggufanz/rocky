@@ -23,7 +23,7 @@ use crate::ui::settings_kit as kit;
 use crate::ui::status::dot_el;
 use crate::ui::theme::{HairlineExt, StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::ui::tooltip::{TooltipSpec, TooltipTone, live_tooltip_spec, mono_font};
 use crate::view::Conn;
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
@@ -335,6 +335,14 @@ fn daemon_dot_color(theme: &ThemePalette, tone: DaemonTone) -> u32 {
         DaemonTone::Ok => theme.status_done.dot,
         DaemonTone::Attention => theme.status_attention.dot,
         DaemonTone::Failed => theme.status_failed.dot,
+    }
+}
+
+const fn daemon_tooltip_tone(tone: DaemonTone) -> TooltipTone {
+    match tone {
+        DaemonTone::Ok => TooltipTone::Ok,
+        DaemonTone::Attention => TooltipTone::Live,
+        DaemonTone::Failed => TooltipTone::Fail,
     }
 }
 
@@ -692,7 +700,9 @@ fn timeline_sections<T: 'static>(
                             let kind = HarnessKind::from_id(session.harness.as_deref());
                             let button_id = session_tab_button_id(&session_id);
                             let tooltip_key = session_tab_tooltip_key(&session_id);
-                            let lines = session_tab_tooltip(lang, session);
+                            let tooltip =
+                                TooltipSpec::from_lines(session_tab_tooltip(lang, session))
+                                    .with_tone(TooltipTone::from_status(session.status));
                             let entity = entity.clone();
                             let row = sidebar_row(theme, button_id, is_selected)
                                 .h(px(EARLIER_ROW_STRIDE - 2.0))
@@ -716,7 +726,7 @@ fn timeline_sections<T: 'static>(
                                 .w_full()
                                 .h(px(EARLIER_ROW_STRIDE))
                                 .pb(px(2.0))
-                                .child(live_tooltip(tooltip_key, theme, lines, row))
+                                .child(live_tooltip_spec(tooltip_key, theme, tooltip, row))
                         })
                         .collect()
                 })
@@ -752,10 +762,11 @@ fn repo_row<T: 'static>(
     let row_id = format!("project:{}", id.0);
     let (index, focus) = nav.register(&row_id, window, cx);
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let tooltip_lines = vec![TooltipLine::text(format!(
+    let tooltip = TooltipSpec::from_lines(vec![TooltipLine::text(format!(
         "{name} \u{00b7} {}",
         tr(data.lang, &Msg::Status(project.status))
-    ))];
+    ))])
+    .with_tone(TooltipTone::from_status(project.status));
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
         .child(dot_el(theme.status_colors(project.status).dot))
@@ -772,7 +783,7 @@ fn repo_row<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, action.clone(), window, cx);
         }));
-    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+    nav.capture_row(index, live_tooltip_spec(tooltip_key, theme, tooltip, row))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,7 +806,8 @@ fn agent_row<T: 'static>(
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let tooltip_lines = session_tab_tooltip(data.lang, session);
+    let tooltip = TooltipSpec::from_lines(session_tab_tooltip(data.lang, session))
+        .with_tone(TooltipTone::from_status(session.status));
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
@@ -809,7 +821,7 @@ fn agent_row<T: 'static>(
                 cx,
             );
         }));
-    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+    nav.capture_row(index, live_tooltip_spec(tooltip_key, theme, tooltip, row))
 }
 
 /// Unambiguous focus key for one session row: the project length prefix keeps
@@ -854,7 +866,8 @@ fn timeline_session_row<T: 'static>(
     let button_id = session_tab_button_id(&session_id);
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let tooltip_key = session_tab_tooltip_key(&session_id);
-    let lines = session_tab_tooltip(lang, session);
+    let tooltip = TooltipSpec::from_lines(session_tab_tooltip(lang, session))
+        .with_tone(TooltipTone::from_status(session.status));
     let row = sidebar_row(theme, button_id, is_selected)
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
@@ -868,7 +881,7 @@ fn timeline_session_row<T: 'static>(
                 cx,
             );
         }));
-    nav.capture_row(index, live_tooltip(tooltip_key, theme, lines, row))
+    nav.capture_row(index, live_tooltip_spec(tooltip_key, theme, tooltip, row))
 }
 
 fn daemon_indicator(theme: &'static ThemePalette, data: &Sidebar<'_>) -> impl IntoElement {
@@ -895,10 +908,11 @@ fn daemon_indicator(theme: &'static ThemePalette, data: &Sidebar<'_>) -> impl In
                 .text_color(rgb(theme.text_secondary))
                 .child(summary.active.to_string()),
         );
-    live_tooltip(
+    live_tooltip_spec(
         "sidebar-daemon-footer:tooltip",
         theme,
-        vec![TooltipLine::text(summary.tooltip)],
+        TooltipSpec::from_lines(vec![TooltipLine::text(summary.tooltip)])
+            .with_tone(daemon_tooltip_tone(summary.tone)),
         indicator,
     )
 }

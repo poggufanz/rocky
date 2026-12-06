@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationElement, AnimationExt, AnyView, App, Context, ElementId, IntoElement,
-    Render, RenderOnce, SharedString, Styled, Window, div, ease_out_quint, pulsating_between, px,
-    rgb,
+    Animation, AnimationElement, AnimationExt, AnyElement, AnyView, App, Context, ElementId,
+    IntoElement, Render, RenderOnce, SharedString, Styled, Window, div, ease_out_quint,
+    pulsating_between, px, rgb,
 };
 
 use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
@@ -20,6 +20,8 @@ const ENTER_STEP_MS: u32 = 20;
 const ENTER_OFFSET_PX: f32 = 6.0;
 const POPOVER_RUN_MS: u64 = 120;
 const POPOVER_OFFSET_PX: f32 = -4.0;
+const TOOLTIP_RUN_MS: u64 = 95;
+const TOOLTIP_OFFSET_PX: f32 = 2.0;
 const RAIL_INDICATOR_RUN_MS: u64 = 140;
 const MODAL_RUN_MS: u64 = 150;
 const EVIDENCE_FADE_RUN_MS: u64 = 120;
@@ -131,6 +133,14 @@ fn popover_frame(delta: f32, reduced: bool) -> (f32, f32) {
         (1.0, 0.0)
     } else {
         (delta, POPOVER_OFFSET_PX * (1.0 - delta))
+    }
+}
+
+fn tooltip_frame(delta: f32, reduced: bool) -> (f32, f32) {
+    if reduced {
+        (1.0, 0.0)
+    } else {
+        (delta, TOOLTIP_OFFSET_PX * (1.0 - delta))
     }
 }
 
@@ -246,6 +256,28 @@ pub(crate) fn popover_enter<E: Styled + IntoElement + 'static>(
             el.opacity(opacity).mt(px(offset))
         },
     )
+}
+
+/// 95 ms ease-out-quint entrance (`opacity 0 -> 1`, `2px -> 0` vertical settle) for tooltips.
+///
+/// Renders immediately at full opacity and zero offset without wrapping in an animation element
+/// when OS reduced motion is enabled.
+pub(crate) fn tooltip_enter<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+) -> AnyElement {
+    if prefers_reduced_motion() {
+        return el.into_any_element();
+    }
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(TOOLTIP_RUN_MS)).with_easing(ease_out_quint()),
+        |el, delta| {
+            let (opacity, offset) = tooltip_frame(delta, false);
+            el.opacity(opacity).relative().top(px(offset))
+        },
+    )
+    .into_any_element()
 }
 
 /// 150 ms ease-out-quint opacity entrance for modal backdrops.
@@ -471,12 +503,15 @@ mod tests {
         for delta in [0.0, 0.25, 0.5, 1.0] {
             assert_eq!(enter_frame(delta, true), (1.0, 0.0));
             assert_eq!(popover_frame(delta, true), (1.0, 0.0));
+            assert_eq!(tooltip_frame(delta, true), (1.0, 0.0));
             assert_eq!(evidence_frame(delta, true), 1.0);
             assert_eq!(slide_frame(delta, true), (1.0, 0.0));
             assert_eq!(pulse_opacity(delta, true), 1.0);
         }
         assert_eq!(enter_frame(0.0, false), (0.0, ENTER_OFFSET_PX));
         assert_eq!(popover_frame(0.0, false), (0.0, POPOVER_OFFSET_PX));
+        assert_eq!(tooltip_frame(0.0, false), (0.0, TOOLTIP_OFFSET_PX));
+        assert_eq!(tooltip_frame(1.0, false), (1.0, 0.0));
         assert_eq!(evidence_frame(0.0, false), EVIDENCE_MIN_OPACITY);
         assert_eq!(evidence_frame(1.0, false), 1.0);
         assert_eq!(slide_frame(0.0, false), (0.0, SLIDE_RIGHT_OFFSET_PX));

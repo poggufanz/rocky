@@ -143,6 +143,20 @@ pub struct ThemePalette {
     pub bg_surface_hover: u32,
     pub bg_selected: u32,
     pub bg_elevated: u32,
+    /// Dedicated elevated tooltip surface (no jarring inverted contrast block).
+    pub bg_tooltip: u32,
+    /// Translucent hairline border for floating tooltips.
+    pub border_tooltip: Rgba,
+    /// Primary tooltip label text (WCAG AAA on `bg_tooltip`).
+    pub text_tooltip_primary: u32,
+    /// Secondary and monospace metadata tooltip text (WCAG AA on `bg_tooltip`).
+    pub text_tooltip_secondary: u32,
+    /// Keycap `<kbd>` pill fill inside tooltips.
+    pub bg_tooltip_kbd: u32,
+    /// Keycap `<kbd>` pill hairline border inside tooltips.
+    pub border_tooltip_kbd: Rgba,
+    /// Keycap `<kbd>` pill text (WCAG AA+ on `bg_tooltip_kbd`).
+    pub text_tooltip_kbd: u32,
     /// Translucent RGBA surface (`gpui::rgba`). Use only behind short text.
     pub bg_frost: u32,
     /// Translucent hairline divider for containers, cards, and separators.
@@ -196,6 +210,13 @@ impl ThemePalette {
             bg_surface_hover: 0x1A1F2A,
             bg_selected: 0x212836,
             bg_elevated: 0x11141C,
+            bg_tooltip: 0x1A202C,
+            border_tooltip: rgba_const(255, 255, 255, 0.14),
+            text_tooltip_primary: 0xF4F7FB,
+            text_tooltip_secondary: 0x9BAAB9,
+            bg_tooltip_kbd: 0x252D3D,
+            border_tooltip_kbd: rgba_const(255, 255, 255, 0.14),
+            text_tooltip_kbd: 0xD7E1EC,
             bg_frost: 0x11141CF0,
             border_subtle: rgba_const(255, 255, 255, 0.07),
             border_control_rest: rgba_const(255, 255, 255, 0.12),
@@ -252,6 +273,13 @@ impl ThemePalette {
             bg_surface_hover: 0xF1F5FA,
             bg_selected: 0xEEF3F9,
             bg_elevated: 0xF8FAFD,
+            bg_tooltip: 0xFFFFFF,
+            border_tooltip: rgba_const(10, 37, 64, 0.14),
+            text_tooltip_primary: 0x0A2540,
+            text_tooltip_secondary: 0x52657A,
+            bg_tooltip_kbd: 0xEEF3F9,
+            border_tooltip_kbd: rgba_const(10, 37, 64, 0.14),
+            text_tooltip_kbd: 0x33475B,
             bg_frost: 0xF8FAFDF0,
             border_subtle: rgba_const(10, 37, 64, 0.08),
             border_control_rest: rgba_const(10, 37, 64, 0.15),
@@ -382,6 +410,11 @@ impl ThemePalette {
         }
     }
 
+    /// Multi-layer floating elevation shadow for tooltips with strictly non-zero blur radii.
+    pub fn tooltip_shadow(&self) -> Vec<gpui::BoxShadow> {
+        tooltip_shadow(self.mode())
+    }
+
     pub(crate) fn status_colors(&self, status: Status) -> StatusColors {
         match status {
             Status::NeedsYou => self.status_attention,
@@ -452,6 +485,40 @@ impl ThemePalette {
     /// Opaque fallback for canvas stroke APIs that take a 24-bit RGB hex value.
     pub(crate) fn subtle_line_rgb(&self) -> u32 {
         composite_rgb(self.border_subtle, self.bg_canvas)
+    }
+}
+
+/// Multi-layer floating elevation shadow for tooltips with strictly non-zero blur radii.
+pub fn tooltip_shadow(mode: ThemeMode) -> Vec<gpui::BoxShadow> {
+    match mode {
+        ThemeMode::Dark => vec![
+            gpui::BoxShadow {
+                color: rgba_const(0, 0, 0, 0.42).into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(6.0)),
+                blur_radius: gpui::px(16.0),
+                spread_radius: gpui::px(0.0),
+            },
+            gpui::BoxShadow {
+                color: rgba_const(0, 0, 0, 0.28).into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(2.0)),
+                blur_radius: gpui::px(4.0),
+                spread_radius: gpui::px(0.0),
+            },
+        ],
+        ThemeMode::Light => vec![
+            gpui::BoxShadow {
+                color: rgba_const(10, 37, 64, 0.12).into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(6.0)),
+                blur_radius: gpui::px(14.0),
+                spread_radius: gpui::px(0.0),
+            },
+            gpui::BoxShadow {
+                color: rgba_const(10, 37, 64, 0.08).into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(2.0)),
+                blur_radius: gpui::px(4.0),
+                spread_radius: gpui::px(0.0),
+            },
+        ],
     }
 }
 
@@ -706,6 +773,29 @@ mod tests {
             let s = theme.focus_style(StyleRefinement::default());
             assert_eq!(s.border_color, Some(theme.focus_border.into()));
             assert_eq!(s.box_shadow.as_deref(), Some(&[theme.focus_ring()][..]));
+        }
+    }
+
+    #[test]
+    fn tooltip_tokens_meet_wcag_aa_contrast_and_use_non_zero_shadow_blur() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = mode.palette();
+            assert_contrast(t.text_tooltip_primary, t.bg_tooltip, 14.0);
+            assert_contrast(t.text_tooltip_secondary, t.bg_tooltip, 4.5);
+            assert_contrast(t.text_tooltip_kbd, t.bg_tooltip_kbd, 4.5);
+
+            let shadows = tooltip_shadow(mode);
+            assert_eq!(shadows, t.tooltip_shadow());
+            assert!(
+                shadows.len() >= 2,
+                "{mode:?} tooltip_shadow should use multi-layer elevation"
+            );
+            for shadow in shadows {
+                assert!(
+                    shadow.blur_radius > px(0.0),
+                    "{mode:?} tooltip_shadow layer must have non-zero blur_radius"
+                );
+            }
         }
     }
 }

@@ -8,7 +8,6 @@ use gpui::{
     SharedString, Stateful, Window, canvas, div, img, point, px, relative, rgb, svg,
 };
 
-use crate::cards_model::TooltipLine;
 use crate::consent_view::{
     ConsentModel, PlanFailure, PlanRow, Stage, consent_notes, plan_failure_msg,
 };
@@ -20,7 +19,7 @@ use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::status::dot_el;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::mark;
-use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::ui::tooltip::{TooltipSpec, live_tooltip_spec, mono_font};
 
 /// Window width below which the consent screen hides the right-hand example panel.
 pub const CONSENT_SPLIT_BELOW: f32 = 820.0;
@@ -601,10 +600,10 @@ fn plan_row(theme: &'static ThemePalette, idx: usize, row: &ConsentPlanRowView) 
                 .child(installed.clone()),
         );
     }
-    let path_cell = live_tooltip(
+    let path_cell = live_tooltip_spec(
         format!("consent-plan-path:{idx}:tooltip"),
         theme,
-        vec![TooltipLine::text(&row.path.tooltip)],
+        TooltipSpec::mono(&row.path.tooltip),
         div()
             .id(SharedString::from(format!("consent-plan-path:{idx}")))
             .w_full()

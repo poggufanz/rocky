@@ -10,7 +10,7 @@ use crate::ui::motion;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::live_tooltip;
+use crate::ui::tooltip::{TooltipSpec, TooltipTone, live_tooltip_spec};
 
 /// Width of the far-left icon rail.
 pub const RAIL_W: f32 = 54.0;
@@ -174,7 +174,16 @@ fn rail_button<T: 'static>(
                 .bg(rgb(theme.status_colors(status).dot)),
         );
     }
-    let btn = live_tooltip(format!("tooltip:{id}"), theme, spec.tooltip, btn);
+    let tooltip_tone = spec
+        .badge
+        .map(TooltipTone::from_status)
+        .unwrap_or(TooltipTone::Neutral);
+    let btn = live_tooltip_spec(
+        format!("tooltip:{id}"),
+        theme,
+        TooltipSpec::from_lines(spec.tooltip).with_tone(tooltip_tone),
+        btn,
+    );
     let mut slot = div()
         .relative()
         .w_full()

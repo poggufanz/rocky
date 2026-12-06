@@ -18,7 +18,7 @@ use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{live_tooltip, mono_font, via_cmd_badge};
+use crate::ui::tooltip::{TooltipSpec, live_tooltip, live_tooltip_spec, mono_font, via_cmd_badge};
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
 const CARD_INSET: f32 = 12.0;
@@ -243,10 +243,10 @@ fn close_button<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, CardAction::BackFromDetail, window, cx);
         }));
-    live_tooltip(
+    live_tooltip_spec(
         "inspector-close:tooltip",
         theme,
-        vec![TooltipLine::text(card_text(lang, &CardMsg::CloseCard))],
+        TooltipSpec::text(card_text(lang, &CardMsg::CloseCard)).with_shortcut("Esc"),
         button,
     )
 }
@@ -368,11 +368,10 @@ pub(crate) fn inspector<T: 'static>(
             .into_iter()
             .enumerate()
         {
-            let path_tip = TooltipLine::text(&file.tooltip);
-            let path_cell = live_tooltip(
+            let path_cell = live_tooltip_spec(
                 format!("inspector-file-path:{row_idx}:tooltip"),
                 theme,
-                vec![path_tip],
+                TooltipSpec::mono(&file.tooltip),
                 div()
                     .id(SharedString::from(format!("inspector-file-path:{row_idx}")))
                     .w_full()

@@ -8,7 +8,7 @@ use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
 use crate::ui::status::dot_el;
 use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
-use crate::ui::tooltip::live_tooltip;
+use crate::ui::tooltip::{TooltipSpec, TooltipTone, live_tooltip_spec};
 
 const CLAUDE_COLOR: u32 = 0xD97757;
 const BADGE_BOX: f32 = 22.0;
@@ -200,7 +200,12 @@ pub(crate) fn session_badge_with_tooltip(
     let line = session_badge_tooltip(lang, kind, status);
     let key = session_badge_tooltip_key(&id);
     let target = session_badge_with_theme(theme, kind, status, size).id(id);
-    live_tooltip(key, tooltip_theme, vec![line], target)
+    live_tooltip_spec(
+        key,
+        tooltip_theme,
+        TooltipSpec::from_lines(vec![line]).with_tone(TooltipTone::from_status(status)),
+        target,
+    )
 }
 
 #[cfg(test)]

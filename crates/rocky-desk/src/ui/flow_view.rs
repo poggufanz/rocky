@@ -23,7 +23,7 @@ use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::tooltip::{TooltipSpec, mono_font, tooltip_spec_view, tooltip_view};
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
     theme: &'static ThemePalette,
@@ -386,20 +386,18 @@ fn panel<T: 'static>(
             lit,
         ));
         let card_id = file.latest_card.clone();
-        let mut lines = vec![TooltipLine::text(&file.full)];
+        let mut tip_spec = TooltipSpec::mono(&file.full);
         if file.changers > 0 {
-            lines.push(TooltipLine::text(card_text(
+            tip_spec = tip_spec.with_line(card_text(
                 lang,
                 &CardMsg::FlowChangedBy { n: file.changers },
-            )));
+            ));
         }
         if file.readers > 0 {
-            lines.push(TooltipLine::text(card_text(
-                lang,
-                &CardMsg::FlowReadBy { n: file.readers },
-            )));
+            tip_spec =
+                tip_spec.with_line(card_text(lang, &CardMsg::FlowReadBy { n: file.readers }));
         }
-        lines.push(TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest)));
+        tip_spec = tip_spec.with_line(card_text(lang, &CardMsg::FlowOpenLatest));
         panel = panel.child(
             file_row_shell(theme, file)
                 .id(SharedString::from(format!("flow-file-{i}")))
@@ -422,7 +420,7 @@ fn panel<T: 'static>(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
                 }))
-                .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
+                .tooltip(move |window, cx| tooltip_spec_view(theme, tip_spec.clone(), window, cx))
                 .child(
                     div()
                         .min_w_0()

@@ -23,7 +23,7 @@ use crate::ui::sidebar::{count_badge, filter_label, group_colors};
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{mono_font, tooltip_view, via_cmd_badge};
+use crate::ui::tooltip::{TooltipRow, TooltipSpec, mono_font, tooltip_spec_view, via_cmd_badge};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -512,8 +512,22 @@ fn file_chip(
         el = el.child(via_cmd_badge(theme, lang));
     }
     if !chip.tooltip.is_empty() {
-        let lines = chip.tooltip.clone();
-        el = el.tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx));
+        let mut iter = chip.tooltip.iter().cloned();
+        let mut rows = Vec::with_capacity(chip.tooltip.len());
+        if let Some(first) = iter.next() {
+            if first.code.is_none() {
+                rows.push(TooltipRow::Mono(first.text));
+            } else {
+                rows.push(TooltipRow::from(first));
+            }
+        }
+        rows.extend(iter.map(TooltipRow::from));
+        let spec = TooltipSpec {
+            tone: crate::ui::tooltip::TooltipTone::Neutral,
+            shortcut: None,
+            rows,
+        };
+        el = el.tooltip(move |window, cx| tooltip_spec_view(theme, spec.clone(), window, cx));
     }
     el
 }
