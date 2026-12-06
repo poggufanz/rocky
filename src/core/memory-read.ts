@@ -230,6 +230,7 @@ export interface GitAnchor {
 export const MAX_RATIONALE_CITATIONS = 3;
 export const MAX_WITNESS_TOKENS = 6;
 export const MAX_WITNESS_TOKEN_CHARS = 80;
+export const MAX_CLAIM_SYMBOLS = 8;
 export const HEX_32_PATTERN = /^[0-9a-f]{32}$/u;
 export const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
 /** A file the rationale covers, pinned by content digest (sha256, first 32 hex chars). */
@@ -294,6 +295,20 @@ export function parseRationaleCitations(raw: unknown): { value?: CodeCitation[];
   return { value, corrupt: false };
 }
 
+export function parseClaimSymbols(raw: unknown): { value?: string[]; corrupt: boolean } {
+  if (raw === undefined) return { corrupt: false };
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_CLAIM_SYMBOLS) return { corrupt: true };
+  const value: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item.length === 0 || item.length > MAX_WITNESS_TOKEN_CHARS ||
+        !/^[A-Za-z_$][\w$]*$/u.test(item)) {
+      return { corrupt: true };
+    }
+    value.push(item);
+  }
+  return { value, corrupt: false };
+}
+
 function parseSafeId(raw: unknown): string | undefined {
   return typeof raw === "string" && SAFE_ID_PATTERN.test(raw) ? raw : undefined;
 }
@@ -313,6 +328,8 @@ export interface RationaleRecord {
   git?: GitAnchor;
   anchors?: RationaleFileAnchor[];
   citations?: CodeCitation[];
+  /** Specific code symbols named in `excerpt` that existed in cited files at write time. */
+  claimSymbols?: string[];
   /** Lifecycle sources: id of the rationale record acted on. */
   target?: string;
   supersededBy?: string;
@@ -1061,6 +1078,7 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
     // Additive fields fail soft per field: a malformed value never skips the record.
     const anchors = parseRationaleAnchors(record.anchors);
     const citations = parseRationaleCitations(record.citations);
+    const claimSymbols = parseClaimSymbols(record.claimSymbols);
     const target = parseSafeId(record.target);
     const supersededBy = parseSafeId(record.supersededBy);
     const proposedSupersedes = parseSafeId(record.proposedSupersedes);
@@ -1076,11 +1094,12 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
       ...(git === undefined ? {} : { git }),
       ...(anchors.value === undefined ? {} : { anchors: anchors.value }),
       ...(citations.value === undefined ? {} : { citations: citations.value }),
+      ...(claimSymbols.value === undefined ? {} : { claimSymbols: claimSymbols.value }),
       ...(target === undefined ? {} : { target }),
       ...(supersededBy === undefined ? {} : { supersededBy }),
       ...(invariantHash === undefined ? {} : { invariantHash }),
       ...(proposedSupersedes === undefined ? {} : { proposedSupersedes }),
-      ...(anchors.corrupt || citations.corrupt ? { anchorCorrupt: true as const } : {}),
+      ...(anchors.corrupt || citations.corrupt || claimSymbols.corrupt ? { anchorCorrupt: true as const } : {}),
     };
   }
   if (record.kind === "explain") {

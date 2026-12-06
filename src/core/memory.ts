@@ -42,7 +42,7 @@ import type { RockyPaths } from "./state-paths.js";
 import { boundTripleMechanism, differentAgentSession, getMemoryRecordOffsets, isCompleteMemoryCoverage, isKnownPathPlatform, isSafeNonNegativeInteger, loadMemoryChecked, MAX_MEMORY_FILE_BYTES, MAX_RATIONALE_FILES, MAX_RATIONALE_FILE_CHARS, MAX_MEMORY_LINE_BYTES, MAX_MEMORY_RECORDS, maxSupportedMemoryRecords, MEMORY_FORMAT_VERSION, sameCwd, tailReadable, windowCovered } from "./memory-read.js";
 import type { AgentStamp, AliasRecord, AssociationRecord, BriefRunRecord, ExplainRecord, FailureRecord, FixRecord, GeminiLifecycleRecord, GuardOutcome, GuardRecord, InvariantTouchRecord, KnownRationaleSource, MemoryCoverage, MemoryLoadResult, MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { MAX_EXPECTED_COMMAND_CODE_POINTS, MAX_GIT_SNAPSHOT_CHARS, MAX_GIT_SNAPSHOT_PRE_REDACT_CHARS, parseExpectedCommand, type GitAnchor } from "./memory-read.js";
-import { HEX_32_PATTERN, isSafeRepoRelativePath, MAX_RATIONALE_CITATIONS, MAX_WITNESS_TOKEN_CHARS, MAX_WITNESS_TOKENS, SAFE_ID_PATTERN, type CodeCitation, type RationaleFileAnchor } from "./memory-read.js";
+import { HEX_32_PATTERN, isSafeRepoRelativePath, MAX_CLAIM_SYMBOLS, MAX_RATIONALE_CITATIONS, MAX_WITNESS_TOKEN_CHARS, MAX_WITNESS_TOKENS, SAFE_ID_PATTERN, type CodeCitation, type RationaleFileAnchor } from "./memory-read.js";
 import { flattenControls, redactSecretsAtBoundary } from "./redact.js";
 import { plausibleFilePath } from "./compare-data.js";
 import { utf8Slice, utf8SliceFromEnd } from "./utf8.js";
@@ -1854,6 +1854,22 @@ function boundRationaleCitations(citations: CodeCitation[] | undefined): { citat
   return bounded.length === 0 ? {} : { citations: bounded };
 }
 
+function boundClaimSymbols(symbols: string[] | undefined): { claimSymbols?: string[] } {
+  if (!Array.isArray(symbols)) return {};
+  const seen = new Set<string>();
+  const bounded: string[] = [];
+  for (const raw of symbols) {
+    if (typeof raw !== "string") continue;
+    const clean = flattenControls(redactSecretsAtBoundary(raw)).trim();
+    if (clean.length === 0 || clean.length > MAX_WITNESS_TOKEN_CHARS || clean.includes("[redacted")) continue;
+    if (!/^[A-Za-z_$][\w$]*$/u.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    bounded.push(clean);
+    if (bounded.length >= MAX_CLAIM_SYMBOLS) break;
+  }
+  return bounded.length === 0 ? {} : { claimSymbols: bounded };
+}
+
 function boundSafeIds(
   input: Pick<RationaleRecord, "target" | "supersededBy" | "proposedSupersedes" | "invariantHash">,
 ): Pick<RationaleRecord, "target" | "supersededBy" | "proposedSupersedes" | "invariantHash"> {
@@ -1899,6 +1915,7 @@ export function recordRationale(
     ...boundGitAnchor(input.git),
     ...boundRationaleAnchors(input.anchors),
     ...boundRationaleCitations(input.citations),
+    ...boundClaimSymbols(input.claimSymbols),
     ...boundSafeIds(input),
   };
   withMemoryTransaction((transaction) => {

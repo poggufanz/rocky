@@ -7,12 +7,14 @@ import {
   evaluateRationaleStanding,
   foldRationaleLifecycle,
   hasExclusiveQuantifier,
+  hasWholeWord,
   isTestFilePath,
   type CachedFileRead,
 } from "./anchor-status.js";
 import { similarity, tokens } from "./fingerprint.js";
 import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
 import {
+  MAX_CLAIM_SYMBOLS,
   MAX_WITNESS_TOKEN_CHARS,
   SAFE_ID_PATTERN,
   isLifecycleRationaleSource,
@@ -45,7 +47,7 @@ export interface ProposalInput {
 }
 export type RuleGateRejectCode =
   | "invalid_claim_bounds" | "invalid_files" | "invalid_quotes" | "secret_in_quote" | "quote_not_found"
-  | "file_too_large" | "unsafe_path" | "low_specificity" | "duplicate" | "rate_limited"
+  | "file_too_large" | "unsafe_path" | "low_specificity" | "unknown_claim_symbol" | "duplicate" | "rate_limited"
   | "unanchored_exclusive" | "invalid_supersedes";
 export type RuleGateResult =
   | {
@@ -54,6 +56,7 @@ export type RuleGateResult =
       files: string[];
       anchors: RationaleFileAnchor[];
       citations: CodeCitation[];
+      claimSymbols?: string[];
       proposedSupersedes?: string;
     }
   | { ok: false; code: RuleGateRejectCode; reason: string; existingId?: string };
@@ -68,8 +71,98 @@ export interface RuleGateContext {
 const KEYWORDS = new Set([
   "const", "let", "var", "return", "function", "import", "export", "from", "true", "false", "null",
   "undefined", "string", "number", "boolean", "async", "await", "class", "interface", "type", "new",
-  "this", "void", "default", "else", "while", "for", "if",
+  "this", "void", "default", "else", "while", "for", "if", "switch", "catch", "throw", "typeof", "super",
 ]);
+
+const RUNTIME_GLOBALS = new Set([
+  "Math", "Array", "Object", "Promise", "Number", "String", "Boolean", "Error", "TypeError", "RangeError",
+  "SyntaxError", "RegExp", "Date", "JSON", "Map", "Set", "WeakMap", "WeakSet", "Buffer", "Symbol", "BigInt",
+  "Intl", "URL", "console", "process", "Infinity", "NaN", "globalThis", "Uint8Array", "Record", "Partial",
+  "Readonly", "Pick", "Omit", "Required", "ReturnType", "Parameters", "Awaited", "parseInt", "parseFloat",
+  "isNaN", "isFinite", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "encodeURIComponent",
+  "decodeURIComponent", "fs", "path",
+]);
+
+const STD_METHODS = new Set([
+  "slice", "trim", "trimStart", "trimEnd", "join", "map", "filter", "push", "pop", "shift", "unshift", "split",
+  "startsWith", "endsWith", "includes", "replace", "replaceAll", "match", "matchAll", "test", "exec",
+  "toLowerCase", "toUpperCase", "padStart", "padEnd", "toString", "valueOf", "has", "get", "set", "delete",
+  "add", "clear", "keys", "values", "entries", "forEach", "some", "every", "find", "findIndex", "reduce",
+  "sort", "indexOf", "lastIndexOf", "concat", "flat", "flatMap", "from", "isArray", "max", "min", "floor",
+  "ceil", "round", "abs", "isSafeInteger", "isFinite", "isNaN", "all", "allSettled", "race", "any", "resolve",
+  "reject", "then", "catch", "finally", "parse", "stringify", "assign", "freeze", "exists", "readFile",
+  "writeFile", "mkdir", "rm", "stat", "lstat", "readdir", "utimes", "mkdtemp",
+]);
+
+// Require '(' immediately after the identifier (no whitespace) so English
+// parentheticals like "negative sign (so ...)" are never mistaken for calls.
+const CALL_SYMBOL_RE = /(?<![\w$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\(/gu;
+const BACKTICK_IDENT_RE = /`([A-Za-z_$][\w$]*)`/gu;
+const BARE_IDENT_RE = /(?<![\w$])([A-Za-z_$][\w$]*)(?![\w$])/gu;
+
+function existsInAnyFile(contents: ReadonlyMap<string, string>, symbol: string): boolean {
+  for (const content of contents.values()) {
+    if (hasWholeWord(content, symbol)) return true;
+  }
+  return false;
+}
+
+/**
+ * Rejects explicit function calls (`foo()`) or backticked specific identifiers
+ * (`\`fooBar\``) in the claim that do not appear in any of the cited files.
+ */
+function findUnknownExplicitClaimSymbol(excerpt: string, contents: ReadonlyMap<string, string>): string | undefined {
+  for (const match of excerpt.matchAll(CALL_SYMBOL_RE)) {
+    const raw = match[1]!;
+    const dot = raw.indexOf(".");
+    if (dot !== -1) {
+      const base = raw.slice(0, dot);
+      const member = raw.slice(dot + 1);
+      if (KEYWORDS.has(base.toLowerCase()) || RUNTIME_GLOBALS.has(base)) continue;
+      if (existsInAnyFile(contents, base) || (!STD_METHODS.has(member) && existsInAnyFile(contents, member))) continue;
+      return `${raw}()`;
+    }
+    if (raw.length < 3 || KEYWORDS.has(raw.toLowerCase()) || RUNTIME_GLOBALS.has(raw) || STD_METHODS.has(raw)) continue;
+    if (!existsInAnyFile(contents, raw)) return `${raw}()`;
+  }
+  for (const match of excerpt.matchAll(BACKTICK_IDENT_RE)) {
+    const sym = match[1]!;
+    if (!isSpecificIdentifier(sym) || RUNTIME_GLOBALS.has(sym) || KEYWORDS.has(sym.toLowerCase())) continue;
+    if (!existsInAnyFile(contents, sym)) return `\`${sym}\``;
+  }
+  return undefined;
+}
+
+/**
+ * Captures up to MAX_CLAIM_SYMBOLS specific code symbols named in `excerpt`
+ * that actually exist in the cited files at write time, so read-time standing
+ * fails closed as stale if a named helper or API is later removed or renamed.
+ */
+export function extractClaimSymbols(excerpt: string, contents: ReadonlyMap<string, string>): string[] {
+  const out: string[] = [];
+  const consider = (sym: string): void => {
+    if (out.length >= MAX_CLAIM_SYMBOLS || sym.length > MAX_WITNESS_TOKEN_CHARS || out.includes(sym)) return;
+    if (KEYWORDS.has(sym.toLowerCase()) || RUNTIME_GLOBALS.has(sym) || STD_METHODS.has(sym)) return;
+    if (existsInAnyFile(contents, sym)) out.push(sym);
+  };
+  for (const match of excerpt.matchAll(CALL_SYMBOL_RE)) {
+    const raw = match[1]!;
+    const dot = raw.indexOf(".");
+    if (dot !== -1) {
+      const base = raw.slice(0, dot);
+      const member = raw.slice(dot + 1);
+      if (isSpecificIdentifier(base)) consider(base);
+      if (member.length >= 4 && !STD_METHODS.has(member)) consider(member);
+    } else if (raw.length >= 4 && !STD_METHODS.has(raw)) {
+      consider(raw);
+    }
+  }
+  for (const match of excerpt.matchAll(BARE_IDENT_RE)) {
+    const ident = match[1]!;
+    if (isSpecificIdentifier(ident)) consider(ident);
+  }
+  return out;
+}
 
 /**
  * Candidate witnesses in order: backticked/quoted literal, numeric/hex constant,
@@ -341,9 +434,14 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     citations.push({ path: quote.path, ...span, snippetHash: explainContentHash(quote.text), witnessTokens });
   }
 
-  // G4: the claim must name something the cited code actually contains.
+  // G4: the claim must name something the cited code actually contains,
+  // and explicit code symbols named in the claim must exist in the cited files.
   if (!claimIsSpecific(excerpt, citations)) {
     return reject("low_specificity", "claim names no identifier, constant, or cited file from the quoted code");
+  }
+  const unknownSymbol = findUnknownExplicitClaimSymbol(excerpt, contents);
+  if (unknownSymbol !== undefined) {
+    return reject("unknown_claim_symbol", `claim names code symbol ${unknownSymbol} not found in the cited files`);
   }
 
   // G5: deduplication against active rationales on the same files.
@@ -363,12 +461,15 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     return reject("unanchored_exclusive", "an exclusive claim needs a quote from a test file");
   }
 
+  const claimSymbols = extractClaimSymbols(excerpt, contents);
+
   return {
     ok: true,
     excerpt,
     files,
     anchors: captureFileAnchors(ctx.cwd, files) ?? [],
     citations,
+    ...(claimSymbols.length === 0 ? {} : { claimSymbols }),
     ...(input.supersedes === undefined ? {} : { proposedSupersedes: input.supersedes }),
   };
 }

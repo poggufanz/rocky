@@ -66,7 +66,11 @@ const SOURCE_LOCATION_CHAIN = new RegExp(`${SOURCE_EXTENSION.source.slice(0, -1)
 const VOLATILE_NUMBER_CHAIN = /(?:^|[^\p{L}\p{N}_])(?:pid|process(?:[-_ ]?id)?|worker|thread|line|index|attempt|timestamp|time|date|column|col|request(?:[-_ ]?id)?|job(?:[-_ ]?id)?|trace(?:[-_ ]?id)?|span(?:[-_ ]?id)?|session(?:[-_ ]?id)?)\s*[:=]?\s*\p{Nd}+(?:\s*[-:.,]\s*\p{Nd}+)*\s*[-:.,]?\s*$/iu;
 
 const STOP_WORDS = new Set(["the", "a", "an", "at", "in", "on", "of", "to", "is", "was", "for", "and", "or"]);
+const NON_ASCII = /[^\x00-\x7F]/;
+const ASCII_DIGIT = /\d/;
+const ASCII_HEX_7 = /[0-9a-f]{7}/i;
 const TOKEN = /<[^>\s]+>|#[\p{L}\p{N}_-]*|[\p{L}\p{N}\p{M}]+(?:[-_.][\p{L}\p{N}\p{M}]+)+|[\p{L}\p{N}\p{M}]+/gu;
+const TOKEN_ASCII = /<[^>\s]+>|#[A-Za-z0-9_-]*|[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)+|[A-Za-z0-9]+/g;
 // Most persisted command/signature evidence is ordinary ASCII command text.
 // Keep this guard deliberately conservative: only lines that cannot contain
 // paths, URLs, source locations, hashes, or punctuation-sensitive volatile
@@ -126,23 +130,36 @@ function maskUrls(text: string): string {
  */
 function maskCommonVolatile(text: string, options: { maskPaths?: boolean } = {}): string {
   const { maskPaths = true } = options;
-  const withUrlsMasked = maskUrls(text);
-  return (maskPaths ? withUrlsMasked.replace(ABSOLUTE_PATH, "<path>") : withUrlsMasked)
-    .replace(UUID, "<hex>")
-    .replace(DIGEST_WITH_ALGORITHM, "$1<hex>")
-    .replace(BARE_DIGEST, "<hex>")
-    .replace(HEX_ADDRESS, "<hex>")
-    .replace(BARE_HEX, (match, offset: number, whole: string) =>
+  let result = text.includes("://") ? maskUrls(text) : text;
+  if (maskPaths && (result.includes("/") || result.includes("\\"))) {
+    result = result.replace(ABSOLUTE_PATH, "<path>");
+  }
+  const hasDash = result.includes("-");
+  if (hasDash) result = result.replace(UUID, "<hex>");
+  if (result.length >= 40) {
+    result = result
+      .replace(DIGEST_WITH_ALGORITHM, "$1<hex>")
+      .replace(BARE_DIGEST, "<hex>");
+  }
+  if (result.includes("0x") || result.includes("0X")) {
+    result = result.replace(HEX_ADDRESS, "<hex>");
+  }
+  if (ASCII_HEX_7.test(result)) {
+    result = result.replace(BARE_HEX, (match, offset: number, whole: string) =>
       whole.includes("-") && rangeInPattern(whole, UUID_SHAPE, offset, offset + match.length)
         ? match : "<hex>",
-    )
-    .replace(ISO_TIMESTAMP, "<time>")
-    .replace(CLOCK_TIME, (match, offset: number, whole: string) => {
+    );
+  }
+  if (hasDash) result = result.replace(ISO_TIMESTAMP, "<time>");
+  if (result.includes(":")) {
+    result = result.replace(CLOCK_TIME, (match, offset: number, whole: string) => {
       // `host:9200` can look like `92:00` to a clock regex. A port is
       // semantic, so leave it for the semantic-number pass below.
       const before = whole.slice(0, offset);
       return isLikelyPort(before, offset) ? match : "<time>";
     });
+  }
+  return result;
 }
 
 function isLikelyPort(before: string, numberOffset: number): boolean {
@@ -215,14 +232,18 @@ function isSemanticNumber(line: string, offset: number, end: number): boolean {
 type NumberRole = "fingerprint" | "retrieval" | "query";
 
 function maskNumbers(text: string, role: NumberRole): string {
+  if (!ASCII_DIGIT.test(text) && !NON_ASCII.test(text)) return text;
   const mayContainUuid = text.includes("-");
   const mayContainDigest = text.length >= 40;
   return text.replace(NUMBER, (match, offset: number, whole: string) =>
-    isSemanticNumber(whole, offset, offset + match.length) ||
-      // Retrieval and query evidence retain an otherwise unlabeled number so
-      // a bare `404` or `9200` query can find its semantic record. Explicit
-      // volatile labels remain masked in every representation.
-      (role !== "fingerprint" && !isVolatileNumberContext(whole, offset)) ||
+    // Retrieval and query evidence retain an otherwise unlabeled number so
+    // a bare `404` or `9200` query can find its semantic record. Explicit
+    // volatile labels remain masked in every representation; `isSemanticNumber`
+    // itself returns false under `isVolatileNumberContext`, so checking
+    // `role !== "fingerprint"` first is identical and avoids extra regex work.
+    (role !== "fingerprint"
+      ? !isVolatileNumberContext(whole, offset)
+      : isSemanticNumber(whole, offset, offset + match.length)) ||
       (mayContainUuid && rangeInPattern(whole, UUID_SHAPE, offset, offset + match.length)) ||
       (mayContainDigest && rangeInPattern(whole, DIGEST_SHAPE, offset, offset + match.length))
       ? match : "#",
@@ -230,13 +251,16 @@ function maskNumbers(text: string, role: NumberRole): string {
 }
 
 function normalizeWithNumbers(line: string, role: NumberRole): string {
-  const prepared = maskCommonVolatile(stripAnsi(line).normalize("NFC").trim());
+  const clean = stripAnsi(line);
+  const nfc = NON_ASCII.test(clean) ? clean.normalize("NFC") : clean;
+  const prepared = maskCommonVolatile(nfc.trim());
   const normalized = maskNumbers(prepared, role);
   return normalized.replace(/\s+/gu, " ").toLowerCase();
 }
 
 /** Strip ANSI escape sequences (colors, cursor movement). */
 export function stripAnsi(text: string): string {
+  if (!text.includes("\u001b")) return text;
   // eslint-disable-next-line no-control-regex
   return text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
 }
@@ -252,7 +276,8 @@ export function normalizeRetrievalLine(line: string): string {
       !SIMPLE_RETRIEVAL_HEX.test(line) && !SIMPLE_RETRIEVAL_DIGEST.test(line) &&
       !SIMPLE_RETRIEVAL_ADDRESS.test(line) && !SIMPLE_RETRIEVAL_DATE.test(line) &&
       !SIMPLE_RETRIEVAL_UUID.test(line)) {
-    return line.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase();
+    const nfc = NON_ASCII.test(line) ? line.normalize("NFC") : line;
+    return nfc.trim().replace(/\s+/gu, " ").toLowerCase();
   }
   return normalizeWithNumbers(line, "retrieval");
 }
@@ -413,26 +438,29 @@ function tokenBag(text: string): Set<string> {
 }
 
 function fillTokenBag(text: string, bag: Set<string>): void {
-  for (const match of text.normalize("NFC").toLowerCase().matchAll(TOKEN)) {
-    const raw = match[0];
-    if (raw === undefined) continue;
-    addToken(raw, bag);
+  const isAscii = !NON_ASCII.test(text);
+  const prepared = (isAscii ? text : text.normalize("NFC")).toLowerCase();
+  const re = isAscii ? TOKEN_ASCII : TOKEN;
+  re.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(prepared)) !== null) {
+    addToken(match[0], bag, isAscii);
   }
 }
 
-function addToken(raw: string, bag: Set<string>): void {
-  addTokenBase(raw, bag);
+function addToken(raw: string, bag: Set<string>, knownAscii = false): void {
+  addTokenBase(raw, bag, knownAscii);
   const special = raw.startsWith("<") || raw.startsWith("#");
-  if (!special && /[-_.]/u.test(raw)) {
+  if (!special && (raw.includes("-") || raw.includes("_") || raw.includes("."))) {
     for (const part of raw.split(/[-_.]+/u)) {
       if (part.length > 2 && !STOP_WORDS.has(part)) bag.add(part);
     }
   }
 }
 
-function addTokenBase(raw: string, bag: Set<string>): void {
+function addTokenBase(raw: string, bag: Set<string>, knownAscii = false): void {
   const special = raw.startsWith("<") || raw.startsWith("#");
-  const ascii = /^[\x00-\x7F]+$/u.test(raw);
+  const ascii = knownAscii || !NON_ASCII.test(raw);
   const numeric = /^\d+$/u.test(raw);
   if (!special && ascii && raw.length <= 2 && !numeric) return;
   if (!special && STOP_WORDS.has(raw)) return;

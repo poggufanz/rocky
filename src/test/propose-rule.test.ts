@@ -99,16 +99,32 @@ test("hook records a pointer-only proposal when enabled", (t) => {
   assert.equal(record?.excerpt, CLAIM);
   assert.equal(record?.citations?.[0]?.lineStart, 5);
   assert.equal(record?.citations?.[0]?.lineEnd, 5);
+  assert.deepEqual(record?.claimSymbols, ["cacheMaxEntries"]);
   const raw = readFileSync(memory, "utf8");
   assert.equal(raw.includes("return size >"), false, "quoted code must never reach memory.jsonl");
 });
 
-test("hook reports gate rejections with their code and the duplicate id", (t) => {
+test("hook reports gate rejections with their code, actionable detail, and the duplicate id", (t) => {
   const { hook } = fixture(t);
   const first = hook(payload);
   assert.equal(first.recorded, true);
-  assert.deepEqual(hook(payload), { recorded: false, reason: "duplicate", existingId: first.id });
-  assert.deepEqual(hook({ ...payload, claim: SLOP }), { recorded: false, reason: "low_specificity" });
+  const dup = hook(payload);
+  assert.equal(dup.recorded, false);
+  assert.equal(dup.reason, "duplicate");
+  assert.equal(dup.existingId, first.id);
+  assert.equal(typeof dup.detail, "string");
+  const slop = hook({ ...payload, claim: SLOP });
+  assert.equal(slop.recorded, false);
+  assert.equal(slop.reason, "low_specificity");
+  assert.equal(typeof slop.detail, "string");
+  const unknownSym = hook({
+    ...payload,
+    claim: "The reminder calls nonexistentHelper() past 2 * cacheMaxEntries so small caches stay quiet.",
+  });
+  assert.equal(unknownSym.recorded, false);
+  assert.equal(unknownSym.reason, "unknown_claim_symbol");
+  assert.equal(typeof unknownSym.detail, "string");
+  assert.equal(String(unknownSym.detail).includes("src/cache.ts"), false, "detail stays path-free");
 });
 
 test("hook never throws on invalid JSON, a non-object, or oversized stdin", (t) => {

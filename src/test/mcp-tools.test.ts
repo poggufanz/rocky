@@ -3351,7 +3351,9 @@ test("propose_rule broker spawns hook propose-rule and accepts only known replie
       { recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1 });
     assert.deepEqual(await send({ recorded: false, reason: "duplicate", existingId: "r0" }),
       { recorded: false, reason: "duplicate", existingId: "r0" });
-    for (const reason of ["disabled", "invalid_payload", "memory_unavailable", "quote_not_found", "rate_limited"]) {
+    assert.deepEqual(await send({ recorded: false, reason: "invalid_quotes", detail: "quote text must be 16 to 200 bytes" }),
+      { recorded: false, reason: "invalid_quotes", detail: "quote text must be 16 to 200 bytes" });
+    for (const reason of ["disabled", "invalid_payload", "memory_unavailable", "quote_not_found", "unknown_claim_symbol", "rate_limited"]) {
       assert.deepEqual(await send({ recorded: false, reason }), { recorded: false, reason });
     }
     for (const bad of [
@@ -3360,6 +3362,9 @@ test("propose_rule broker spawns hook propose-rule and accepts only known replie
       { recorded: true, id: "r1", files: "src/retry.ts", citations: 1 },
       { recorded: true, id: "r1", files: [], citations: -1 },
       { recorded: false, reason: "duplicate", existingId: 5 },
+      { recorded: false, reason: "invalid_quotes", detail: "" },
+      { recorded: false, reason: "invalid_quotes", detail: "bad\nline" },
+      { recorded: false, reason: "invalid_quotes", detail: "x".repeat(201) },
       "not an object",
     ]) {
       assert.deepEqual(await send(bad), { recorded: false, reason: "broker_failed" }, JSON.stringify(bad));

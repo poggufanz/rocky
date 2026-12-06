@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { computeFileAnchor } from "../core/anchor-status.js";
 import type { MemoryRecord, RationaleRecord } from "../core/memory-read.js";
-import { extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
+import { extractClaimSymbols, extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
 import { explainContentHash } from "../core/teach.js";
 
 const NOW = 1_800_000_000_000;
@@ -313,5 +313,38 @@ describe("rule gate (M3-A)", () => {
     assert.deepEqual(extractWitnessTokens("return await fetchUser(0xFF, \"string\", null, undefined);"), ["fetchUser", "0xFF"]);
     assert.deepEqual(extractWitnessTokens("const value = true; return false;"), []);
     assert.equal(extractWitnessTokens("aaAa1 bbBb2 ccCc3 ddDd4 eeEe5 ffFf6 ggGg7").length, 6);
+  });
+
+  it("rejects explicit unknown function calls and backticked symbols in claim, while allowing builtins and present symbols", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const unknownCall = validateRuleProposal(proposal({
+        claim: "The reminder calls fakeHelper() past 2 * cacheMaxEntries so small caches stay quiet.",
+      }), ctx);
+      assert.equal(rejectCode(unknownCall), "unknown_claim_symbol");
+
+      const unknownBacktick = validateRuleProposal(proposal({
+        claim: "The reminder uses `missingHelper` past 2 * cacheMaxEntries so small caches stay quiet.",
+      }), ctx);
+      assert.equal(rejectCode(unknownBacktick), "unknown_claim_symbol");
+
+      const validBuiltins = validateRuleProposal(proposal({
+        claim: "The reminder keeps shouldRemind() aligned with Math.max(0, cacheMaxEntries) and negative sign (so caches stay quiet).",
+      }), ctx);
+      assert.equal(validBuiltins.ok, true, JSON.stringify(validBuiltins));
+      if (!validBuiltins.ok) return;
+      assert.deepEqual(validBuiltins.claimSymbols, ["shouldRemind", "cacheMaxEntries"]);
+    });
+  });
+
+  it("extractClaimSymbols ignores parenthetical prose and std methods while capturing real helper calls", () => {
+    const files = new Map([
+      ["src/date.ts", "function formatNumeric(n: number) { const sign = n < 0 ? '-' : ''; return sign + String(Math.abs(n)).padStart(4, '0'); }\n"],
+    ]);
+    const syms = extractClaimSymbols(
+      "Padding separates sign (so -1 becomes -0001) using padStart and routes through formatNumeric().",
+      files,
+    );
+    assert.deepEqual(syms, ["formatNumeric"]);
   });
 });
