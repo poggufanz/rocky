@@ -28,7 +28,7 @@ export interface ProposeRuleBrokerRequest {
 
 export type ProposeRuleBrokerResult =
   | { recorded: true; id: string; files: string[]; citations: number }
-  | { recorded: false; reason: string; existingId?: string };
+  | { recorded: false; reason: string; detail?: string; existingId?: string };
 
 export interface ProposeRuleBroker {
   propose(payload: ProposeRuleBrokerRequest, signal: AbortSignal): Promise<ProposeRuleBrokerResult>;
@@ -47,9 +47,10 @@ const MAX_ACTIVE_WRITERS = 4;
 const CHILD_DECLINE_REASONS = new Set(["duplicate", "cap", "disabled", "invalid_input", "memory_unavailable"]);
 const PROPOSE_DECLINE_REASONS = new Set([
   "invalid_claim_bounds", "invalid_files", "invalid_quotes", "secret_in_quote", "quote_not_found", "file_too_large",
-  "unsafe_path", "low_specificity", "duplicate", "rate_limited", "unanchored_exclusive", "invalid_supersedes",
+  "unsafe_path", "low_specificity", "unknown_claim_symbol", "duplicate", "rate_limited", "unanchored_exclusive", "invalid_supersedes",
   "disabled", "invalid_payload", "memory_unavailable",
 ]);
+const MAX_PROPOSE_DETAIL_CHARS = 200;
 const MAX_PROPOSE_FILES = 3;
 const BROKER_FAILED = Object.freeze({ recorded: false, reason: "broker_failed", linkedFailure: false });
 const TIMEOUT = Object.freeze({ recorded: false, reason: "timeout", linkedFailure: false });
@@ -86,15 +87,25 @@ function parseReply(stdout: Buffer): ExpectationReply {
 function parseProposeReply(stdout: Buffer): ProposeRuleBrokerResult {
   const value = parseObject(stdout);
   if (value === undefined) return PROPOSE_FAILED;
-  const { recorded, id, files, citations, reason, existingId } = value;
-  if (recorded === true && typeof id === "string" && id.length > 0 && reason === undefined && existingId === undefined
+  const { recorded, id, files, citations, reason, detail, existingId } = value;
+  if (recorded === true && typeof id === "string" && id.length > 0 && reason === undefined && detail === undefined && existingId === undefined
     && Array.isArray(files) && files.length <= MAX_PROPOSE_FILES && files.every((file) => typeof file === "string")
     && Number.isSafeInteger(citations) && (citations as number) >= 0) {
     return { recorded: true, id, files: [...files] as string[], citations: citations as number };
   }
+  const validDetail = detail === undefined || (
+    typeof detail === "string" && detail.length > 0 && detail.length <= MAX_PROPOSE_DETAIL_CHARS
+    && !/[\u0000-\u001f\u007f-\u009f]/u.test(detail)
+  );
   if (recorded === false && id === undefined && typeof reason === "string" && PROPOSE_DECLINE_REASONS.has(reason)
+    && validDetail
     && (existingId === undefined || (typeof existingId === "string" && existingId.length > 0))) {
-    return { recorded: false, reason, ...(existingId === undefined ? {} : { existingId }) };
+    return {
+      recorded: false,
+      reason,
+      ...(typeof detail === "string" ? { detail } : {}),
+      ...(existingId === undefined ? {} : { existingId }),
+    };
   }
   return PROPOSE_FAILED;
 }

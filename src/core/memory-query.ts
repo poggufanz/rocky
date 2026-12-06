@@ -836,7 +836,7 @@ export function searchKnowledge(
   records: readonly MemoryRecord[],
   input: KnowledgeSearchQuery,
 ): KnowledgeSearchHit[] {
-  const ranked = rankKnowledge(records, input);
+  const ranked = rankKnowledge(records, input, Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1)));
   return ranked.hits.slice(0, ranked.limit);
 }
 
@@ -861,7 +861,9 @@ export function searchKnowledgeWithStanding(
   records: readonly MemoryRecord[],
   input: KnowledgeSearchQuery,
 ): { hits: KnowledgeSearchHit[]; hiddenStale: number } {
-  const ranked = rankKnowledge(records, input);
+  const limitHint = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
+  const standingWindow = Math.max(limitHint * 3, STANDING_WINDOW_MIN);
+  const ranked = rankKnowledge(records, input, standingWindow);
   const lifecycle = foldRationaleLifecycle(records);
   const fileCache = new Map<string, CachedFileRead>();
   let hiddenStale = 0;
@@ -952,6 +954,7 @@ function repoInvariantHits(
 function rankKnowledge(
   records: readonly MemoryRecord[],
   input: KnowledgeSearchQuery,
+  maxHits?: number,
 ): RankedKnowledge {
   const rationales = new Map<string, RationaleRecord>();
   const limit = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
@@ -986,24 +989,44 @@ function rankKnowledge(
     }
   }
 
-  const entries: Array<{ record: MemoryRecord; snippet: string }> = [];
+  const entries: MemoryRecord[] = [];
   for (const sourceRecord of uniqueRecords(records)) {
     const record = sourceRecord.kind === "triple" ? boundTripleRecord(sourceRecord) : sourceRecord;
     if (!isOperationalMemoryRecord(record, now)) continue;
     // Lifecycle events (retire, accept, supersede, promote) change standing; they are not reasons themselves.
     if (record.kind === "rationale" && isLifecycleRationaleSource(record.source)) continue;
     if (record.kind === "failure" && wants("failure")) {
+      entries.push(record);
+    } else if (record.kind === "fix" && wants("fix")) {
+      entries.push(record);
+    } else if (record.kind === "triple" && wants("triple")) {
+      entries.push(record);
+    } else if (record.kind === "note" && wants("note")) {
+      entries.push(record);
+    } else if (record.kind === "rationale" && wants("rationale")) {
+      const isLinkedToKnownParent = (record.links?.tripleId && knownTripleIds.has(record.links.tripleId))
+        || (record.links?.failureId && knownFailureIds.has(record.links.failureId));
+      // A file-scoped reason is its own answer even when it also joins a parent's snippet.
+      const fileScoped = Array.isArray(record.files) && record.files.length > 0;
+      if (!isLinkedToKnownParent || fileScoped || input.kind === "rationale") {
+        entries.push(record);
+      }
+    } else if (record.kind === "explain" && wants("explain")) {
+      entries.push(record);
+    }
+  }
+  const buildSnippet = (record: MemoryRecord): string => {
+    if (record.kind === "failure") {
       const parts = [record.cmd];
       if (record.excerpt) parts.push(record.excerpt);
       const linked = linkedRationalesByFailure.get(record.id);
       if (linked && linked.length > 0) parts.push(linked.join(" | "));
-      entries.push({
-        record,
-        snippet: extractRelevantSnippet(parts.join(" — "), queryTokenSet, 500),
-      });
-    } else if (record.kind === "fix" && wants("fix")) {
-      entries.push({ record, snippet: extractRelevantSnippet(record.cmd, queryTokenSet, 500) });
-    } else if (record.kind === "triple" && wants("triple")) {
+      return extractRelevantSnippet(parts.join(" — "), queryTokenSet, 500);
+    }
+    if (record.kind === "fix") {
+      return extractRelevantSnippet(record.cmd, queryTokenSet, 500);
+    }
+    if (record.kind === "triple") {
       const parts: string[] = [];
       const linked = linkedRationalesByTriple.get(record.id);
       const hasLinked = Boolean(linked && linked.length > 0);
@@ -1023,44 +1046,29 @@ function rankKnowledge(
         parts.push(record.mechanism.files.map((f) => f.path).join(", "));
       }
       const rawSnippet = parts.join(" — ") || record.intent?.text || "triple";
-      const snippet = extractRelevantSnippet(rawSnippet, queryTokenSet, 500);
-      entries.push({
-        record,
-        snippet,
-      });
-    } else if (record.kind === "note" && wants("note")) {
-      entries.push({
-        record,
-        snippet: extractRelevantSnippet(`${record.subject}: ${record.answer}`, queryTokenSet, 500),
-      });
-    } else if (record.kind === "rationale" && wants("rationale")) {
-      const isLinkedToKnownParent = (record.links?.tripleId && knownTripleIds.has(record.links.tripleId))
-        || (record.links?.failureId && knownFailureIds.has(record.links.failureId));
-      // A file-scoped reason is its own answer even when it also joins a parent's snippet.
-      const fileScoped = Array.isArray(record.files) && record.files.length > 0;
-      if (!isLinkedToKnownParent || fileScoped || input.kind === "rationale") {
-        const parts: string[] = [];
-        if (record.excerpt) parts.push(record.excerpt);
-        if (record.files && record.files.length > 0) parts.push(record.files.join(", "));
-        const rawSnippet = parts.join(" — ") || record.excerpt || "rationale";
-        entries.push({
-          record,
-          snippet: extractRelevantSnippet(rawSnippet, queryTokenSet, 500),
-        });
-      }
-    } else if (record.kind === "explain" && wants("explain")) {
+      return extractRelevantSnippet(rawSnippet, queryTokenSet, 500);
+    }
+    if (record.kind === "note") {
+      return extractRelevantSnippet(`${record.subject}: ${record.answer}`, queryTokenSet, 500);
+    }
+    if (record.kind === "rationale") {
+      const parts: string[] = [];
+      if (record.excerpt) parts.push(record.excerpt);
+      if (record.files && record.files.length > 0) parts.push(record.files.join(", "));
+      const rawSnippet = parts.join(" — ") || record.excerpt || "rationale";
+      return extractRelevantSnippet(rawSnippet, queryTokenSet, 500);
+    }
+    if (record.kind === "explain") {
       const parts: string[] = [];
       if (record.path) parts.push(record.path);
       if (record.code) parts.push(`Code: ${record.code}`);
       if (record.business) parts.push(`Business: ${record.business}`);
       if (record.snippet) parts.push(record.snippet);
       const rawSnippet = parts.join(" — ") || `${record.code} — ${record.business}`;
-      entries.push({
-        record,
-        snippet: extractRelevantSnippet(rawSnippet, queryTokenSet, 500),
-      });
+      return extractRelevantSnippet(rawSnippet, queryTokenSet, 500);
     }
-  }
+    return "";
+  };
   const knowledgeTokens = (record: MemoryRecord, target: Set<string>): void => {
     target.clear();
     if (record.kind === "failure") {
@@ -1101,9 +1109,7 @@ function rankKnowledge(
   // counting document frequency, not only afterward while deduplicating
   // failure hits.
   const migration = fingerprintMigrationIndex(
-    entries
-      .filter((entry): entry is { record: FailureRecord; snippet: string } => entry.record.kind === "failure")
-      .map((entry) => entry.record),
+    entries.filter((record): record is FailureRecord => record.kind === "failure"),
   );
   // Count each token once per document *identity*, not once per
   // entry. A failure's identity is its canonical fingerprint, so two records
@@ -1113,74 +1119,77 @@ function rankKnowledge(
   // stays one entry per record, exactly as the old per-entry count behaved.
   const documentFrequency = new Map<string, Set<string>>();
   const knowledgeScratch = new Set<string>();
-  // Same representative fast path as `queryRecall`: identical failure
-  // evidence shares one tokenization for the frequency pass. Divergent
-  // excerpts fall through to the full scan so the rare floor never shifts.
-  const knowledgeRepByKey = new Map<string, FailureRecord>();
-  for (const entry of entries) {
-    if (entry.record.kind === "failure") {
-      const key = knowledgeFailureKey(entry.record, migration);
-      const representative = knowledgeRepByKey.get(key);
-      if (representative !== undefined && sameRetrievalEvidence(representative, entry.record)) continue;
-      if (representative === undefined) knowledgeRepByKey.set(key, entry.record);
-    }
-    knowledgeTokens(entry.record, knowledgeScratch);
-    const docId = entry.record.kind === "failure"
-      ? knowledgeFailureKey(entry.record, migration)
-      : `${entry.record.kind}:${entry.record.id}`;
-    for (const token of knowledgeScratch) {
-      if (!queryTokenSet.has(token)) continue;
-      const seenIds = documentFrequency.get(token);
-      if (seenIds === undefined) documentFrequency.set(token, new Set([docId]));
-      else seenIds.add(docId);
+  // Single-pass tokenization: capture matched query tokens and token count in
+  // the frequency pass so scoring never re-tokenizes records a second time.
+  const knowledgeRepByKey = new Map<string, { record: FailureRecord; tokenCount: number; matched: string[] }>();
+  const matchedEntries: Array<{ record: MemoryRecord; tokenCount: number; matched: string[] }> = [];
+  if (queryTokenSet.size > 0) {
+    for (const record of entries) {
+      if (record.kind === "failure") {
+        const key = knowledgeFailureKey(record, migration);
+        const representative = knowledgeRepByKey.get(key);
+        if (representative !== undefined && sameRetrievalEvidence(representative.record, record)) {
+          if (representative.matched.length > 0) {
+            matchedEntries.push({ record, tokenCount: representative.tokenCount, matched: representative.matched });
+          }
+          continue;
+        }
+      }
+      knowledgeTokens(record, knowledgeScratch);
+      const tokenCount = knowledgeScratch.size;
+      const matched: string[] = [];
+      for (const token of queryTokenSet) {
+        if (knowledgeScratch.has(token)) matched.push(token);
+      }
+      if (record.kind === "failure") {
+        const key = knowledgeFailureKey(record, migration);
+        if (!knowledgeRepByKey.has(key)) knowledgeRepByKey.set(key, { record, tokenCount, matched });
+      }
+      if (matched.length === 0) continue;
+      const docId = record.kind === "failure"
+        ? knowledgeFailureKey(record, migration)
+        : `${record.kind}:${record.id}`;
+      for (const token of matched) {
+        const seenIds = documentFrequency.get(token);
+        if (seenIds === undefined) documentFrequency.set(token, new Set([docId]));
+        else seenIds.add(docId);
+      }
+      matchedEntries.push({ record, tokenCount, matched });
     }
   }
-  const failureHits = new Map<string, { hit: KnowledgeSearchHit; current: boolean }>();
-  const knowledgeScoreByKey = new Map<string, { record: FailureRecord; score: number }>();
-  for (const { record, snippet } of entries) {
+  const failureHits = new Map<string, { record: FailureRecord; score: number; current: boolean }>();
+  const scoredRecords: Array<{ record: MemoryRecord; score: number }> = [];
+  for (const { record, tokenCount, matched } of matchedEntries) {
+    const score = semanticScoreFromMatched(queryTokenSet.size, tokenCount, matched, documentFrequency, entries.length);
+    if (score <= 0) continue;
     if (record.kind === "failure") {
       const key = knowledgeFailureKey(record, migration);
-      const cached = knowledgeScoreByKey.get(key);
-      if (cached !== undefined && sameRetrievalEvidence(cached.record, record)) {
-        if (cached.score > 0) {
-          const hit: KnowledgeSearchHit = {
-            id: record.id, ts: record.ts, kind: "failure", snippet, score: cached.score,
-            source: record.origin ?? "run",
-          };
-          const previous = failureHits.get(key);
-          const current = record.fingerprintV === 2;
-          if (previous === undefined ||
-            (current && !previous.current) ||
-            (current === previous.current && (hit.score > previous.hit.score ||
-              (hit.score === previous.hit.score && hit.ts > previous.hit.ts)))) {
-            failureHits.set(key, { hit, current });
-          }
-        }
-        continue;
+      const previous = failureHits.get(key);
+      const current = record.fingerprintV === 2;
+      if (previous === undefined ||
+        (current && !previous.current) ||
+        (current === previous.current && (score > previous.score ||
+          (score === previous.score && record.ts > previous.record.ts)))) {
+        failureHits.set(key, { record, score, current });
       }
+    } else {
+      scoredRecords.push({ record, score });
     }
-    knowledgeTokens(record, knowledgeScratch);
-    const tokenSet = knowledgeScratch;
-    const score = semanticScore(queryTokenSet, tokenSet, documentFrequency, entries.length);
+  }
+  for (const { record, score } of failureHits.values()) {
+    scoredRecords.push({ record, score });
+  }
+  scoredRecords.sort((a, b) => b.score - a.score || b.record.ts - a.record.ts);
+  const topScored = maxHits === undefined ? scoredRecords : scoredRecords.slice(0, maxHits);
+  for (const { record, score } of topScored) {
+    const snippet = buildSnippet(record);
     if (record.kind === "failure") {
-      const key = knowledgeFailureKey(record, migration);
-      if (!knowledgeScoreByKey.has(key)) knowledgeScoreByKey.set(key, { record, score });
-      if (score > 0) {
-        const hit: KnowledgeSearchHit = {
-          id: record.id, ts: record.ts, kind: "failure", snippet, score,
-          source: record.origin ?? "run",
-        };
-        const previous = failureHits.get(key);
-        const current = record.fingerprintV === 2;
-        if (previous === undefined ||
-          (current && !previous.current) ||
-          (current === previous.current && (hit.score > previous.hit.score ||
-            (hit.score === previous.hit.score && hit.ts > previous.hit.ts)))) {
-          failureHits.set(key, { hit, current });
-        }
-      }
+      hits.push({
+        id: record.id, ts: record.ts, kind: "failure", snippet, score,
+        source: record.origin ?? "run",
+      });
     } else if (record.kind === "fix") {
-      if (score > 0) hits.push({
+      hits.push({
         id: record.id,
         ts: record.ts,
         kind: "fix",
@@ -1189,64 +1198,57 @@ function rankKnowledge(
         source: "fix",
       });
     } else if (record.kind === "triple") {
-      if (score > 0) {
-        const complete = completeTriple(record);
-        const hit: KnowledgeSearchHit = {
-          id: record.id,
-          ts: record.ts,
-          kind: "triple",
-          snippet,
-          score,
-          agent: record.agent,
-          source: record.origin,
-           filesCovered: record.mechanism.files.map((file) => file.path),
-          truncatedFiles: record.mechanism.truncatedFiles,
-          complete,
-          coverageStatus: record.mechanism.coverageStatus,
-        };
-         if (complete) {
-           // Brand only an immutable canonical projection. A caller can copy
-           // the fields, but cannot mutate a branded object into proof for a
-           // different record or coverage state.
-           Object.freeze(hit.filesCovered);
-           Object.freeze(hit);
-           canonicalKnowledgeProof.add(hit);
-         }
-         hits.push(hit);
+      const complete = completeTriple(record);
+      const hit: KnowledgeSearchHit = {
+        id: record.id,
+        ts: record.ts,
+        kind: "triple",
+        snippet,
+        score,
+        agent: record.agent,
+        source: record.origin,
+        filesCovered: record.mechanism.files.map((file) => file.path),
+        truncatedFiles: record.mechanism.truncatedFiles,
+        complete,
+        coverageStatus: record.mechanism.coverageStatus,
+      };
+      if (complete) {
+        // Brand only an immutable canonical projection. A caller can copy
+        // the fields, but cannot mutate a branded object into proof for a
+        // different record or coverage state.
+        Object.freeze(hit.filesCovered);
+        Object.freeze(hit);
+        canonicalKnowledgeProof.add(hit);
       }
+      hits.push(hit);
     } else if (record.kind === "note") {
-      if (score > 0) hits.push({ id: record.id, ts: record.ts, kind: "note", snippet, score, source: "note" });
+      hits.push({ id: record.id, ts: record.ts, kind: "note", snippet, score, source: "note" });
     } else if (record.kind === "rationale") {
-      if (score > 0) {
-        rationales.set(record.id, record);
-        hits.push({
-          id: record.id,
-          ts: record.ts,
-          kind: "rationale",
-          snippet,
-          score,
-          agent: record.agent === "claude-code" || record.agent === "codex" ? record.agent : undefined,
-          source: record.source,
-          filesCovered: record.files ? [...record.files] : undefined,
-        });
-      }
+      rationales.set(record.id, record);
+      hits.push({
+        id: record.id,
+        ts: record.ts,
+        kind: "rationale",
+        snippet,
+        score,
+        agent: record.agent === "claude-code" || record.agent === "codex" ? record.agent : undefined,
+        source: record.source,
+        filesCovered: record.files ? [...record.files] : undefined,
+      });
     } else if (record.kind === "explain") {
-      if (score > 0) {
-        hits.push({
-          id: record.id,
-          ts: record.ts,
-          kind: "explain",
-          snippet,
-          score,
-          source: record.source || "explain",
-          filesCovered: record.path ? [record.path] : undefined,
-        });
-      }
+      hits.push({
+        id: record.id,
+        ts: record.ts,
+        kind: "explain",
+        snippet,
+        score,
+        source: record.source || "explain",
+        filesCovered: record.path ? [record.path] : undefined,
+      });
     }
   }
 
-  hits.push(...[...failureHits.values()].map(({ hit }) => hit));
-  return { hits: hits.sort((a, b) => b.score - a.score || b.ts - a.ts), limit, rationales };
+  return { hits, limit, rationales };
 }
 
 export function fetchRecord(records: readonly MemoryRecord[], id: string): MemoryRecord | undefined {
@@ -1667,6 +1669,28 @@ function distinctiveToken(token: string): boolean {
   // already filtered by the tokenizer and this guard keeps generic 3-letter
   // command fragments from receiving a boost.
   return token.length >= 3 || /[^\x00-\x7F]/u.test(token);
+}
+
+function semanticScoreFromMatched(
+  queryTokenSize: number,
+  candidateTokenSize: number,
+  matched: readonly string[],
+  documentFrequency: ReadonlyMap<string, ReadonlySet<string>>,
+  candidateCount: number,
+): number {
+  const inter = matched.length;
+  if (queryTokenSize === 0 || candidateTokenSize === 0 || inter === 0) return 0;
+  const jaccard = inter / (queryTokenSize + candidateTokenSize - inter);
+  const coverage = inter / queryTokenSize;
+  const base = 0.5 * jaccard + 0.5 * coverage;
+  const rareFrequency = candidateCount >= 10
+    ? Math.min(8, Math.max(2, Math.ceil(candidateCount * 0.05)))
+    : 1;
+  const rareExact = matched.some((token) =>
+    distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency,
+  );
+  if (!rareExact) return base;
+  return Math.min(1, Math.max(base, 0.06));
 }
 
 /** Hybrid Jaccard + query coverage score plus an exact rare-token floor. */

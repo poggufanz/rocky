@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
 import {
   isLifecycleRationaleSource,
@@ -42,6 +42,7 @@ export function readSafePrefix(
   relPath: string,
   cap: number,
   allowTruncated: boolean,
+  dirRealpathCache?: Map<string, string | undefined>,
 ): { bytes: Buffer; complete: boolean } | undefined {
   if (root === undefined || !isSafeRepoRelativePath(relPath)) return undefined;
   try {
@@ -50,7 +51,19 @@ export function readSafePrefix(
     const pre = lstatSync(target, { bigint: true });
     if (!regularDescriptorSafe(pre) || (!allowTruncated && pre.size > BigInt(cap))) return undefined;
     // A symlinked ancestor directory can still lead outside the root.
-    if (!inside(root, realpathSync(target))) return undefined;
+    if (dirRealpathCache !== undefined) {
+      const parent = dirname(target);
+      let realParent: string | undefined;
+      if (dirRealpathCache.has(parent)) {
+        realParent = dirRealpathCache.get(parent);
+      } else {
+        try { realParent = realpathSync(parent); } catch { realParent = undefined; }
+        dirRealpathCache.set(parent, realParent);
+      }
+      if (realParent === undefined || (realParent !== root && !inside(root, realParent))) return undefined;
+    } else if (!inside(root, realpathSync(target))) {
+      return undefined;
+    }
     const fd = openSync(target, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
     try {
       const opened = fstatSync(fd, { bigint: true });
@@ -115,7 +128,7 @@ export type RationaleTier = "repo-invariant" | "human" | "test-anchored" | "cand
 export type AnchorStatus = "fresh" | "drifted" | "stale" | "unanchored";
 export interface LifecycleState { retired: boolean; accepted: boolean; supersededBy?: string; promoted: boolean }
 /** Per-query read of one file. `digest` is undefined when the file exceeded `MAX_READ_ANCHOR_BYTES`. */
-export interface CachedFileRead { exists: boolean; digest?: string; content: string; lines: string[] }
+export interface CachedFileRead { exists: boolean; digest?: string; content: string; lines?: string[] }
 export interface RationaleStanding {
   tier: RationaleTier;
   status: AnchorStatus;
@@ -140,8 +153,30 @@ export function isTestFilePath(path: string): boolean {
   return TEST_FILE_RE.test(path.replace(/\\/gu, "/"));
 }
 
+function isAsciiWordChar(code: number): boolean {
+  return (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 || code === 36;
+}
+
+/** Case-sensitive whole-word symbol check without regex allocation per call. */
+export function hasWholeWord(text: string, symbol: string): boolean {
+  if (symbol.length === 0 || text.length < symbol.length) return false;
+  let at = text.indexOf(symbol);
+  while (at !== -1) {
+    const beforeOk = at === 0 || !isAsciiWordChar(text.charCodeAt(at - 1));
+    const end = at + symbol.length;
+    const afterOk = end === text.length || !isAsciiWordChar(text.charCodeAt(end));
+    if (beforeOk && afterOk) return true;
+    at = text.indexOf(symbol, at + 1);
+  }
+  return false;
+}
+
 /** One `realpathSync(cwd)` per query: keyed on the query's file cache so it lives exactly as long. */
 const queryRoots = new WeakMap<Map<string, CachedFileRead>, Map<string, string | undefined>>();
+const queryDirRealpaths = new WeakMap<Map<string, CachedFileRead>, Map<string, string | undefined>>();
 
 function queryRoot(cwd: string, cache: Map<string, CachedFileRead>): string | undefined {
   let roots = queryRoots.get(cache);
@@ -153,11 +188,20 @@ function queryRoot(cwd: string, cache: Map<string, CachedFileRead>): string | un
   return roots.get(cwd);
 }
 
+function queryDirCache(cache: Map<string, CachedFileRead>): Map<string, string | undefined> {
+  let dirs = queryDirRealpaths.get(cache);
+  if (dirs === undefined) {
+    dirs = new Map();
+    queryDirRealpaths.set(cache, dirs);
+  }
+  return dirs;
+}
+
 function readBoundedFile(cwd: string, relPath: string, cache: Map<string, CachedFileRead>): CachedFileRead {
   const key = `${cwd}\0${relPath.replace(/\\/gu, "/")}`;
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
-  const read = readSafePrefix(queryRoot(cwd, cache), relPath, MAX_READ_ANCHOR_BYTES, true);
+  const read = readSafePrefix(queryRoot(cwd, cache), relPath, MAX_READ_ANCHOR_BYTES, true, queryDirCache(cache));
   let entry = MISSING_FILE;
   if (read !== undefined) {
     const content = read.bytes.toString("utf8");
@@ -166,11 +210,15 @@ function readBoundedFile(cwd: string, relPath: string, cache: Map<string, Cached
       exists: true,
       ...(read.complete ? { digest: digestOf(read.bytes) } : {}),
       content,
-      lines: content.split(/\r?\n/u),
     };
   }
   cache.set(key, entry);
   return entry;
+}
+
+function fileLines(file: CachedFileRead): string[] {
+  if (file.lines === undefined) file.lines = file.content.split(/\r?\n/u);
+  return file.lines;
 }
 
 /** Folds human lifecycle events by target id. Agent-authored lifecycle records never change standing. */
@@ -201,10 +249,21 @@ function snippetMatches(citation: CodeCitation, file: CachedFileRead): boolean {
   if (citation.lineStart === undefined) return false;
   const span = (citation.lineEnd ?? citation.lineStart) - citation.lineStart + 1;
   if (span < 1 || span > MAX_CITATION_SPAN_LINES) return false;
-  const first = Math.max(0, citation.lineStart - 1 - CITATION_LINE_SLACK);
-  const last = Math.min(file.lines.length - span, citation.lineStart - 1 + CITATION_LINE_SLACK);
-  for (let start = first; start <= last; start += 1) {
-    if (explainContentHash(file.lines.slice(start, start + span).join("\n")) === citation.snippetHash) return true;
+  const lines = fileLines(file);
+  const maxStart = lines.length - span;
+  if (maxStart < 0) return false;
+  const target = citation.lineStart - 1;
+  const first = Math.max(0, target - CITATION_LINE_SLACK);
+  const last = Math.min(maxStart, target + CITATION_LINE_SLACK);
+  // Check exact recorded line first, then expand outward so unshifted citations hash once instead of 26x.
+  const matchesAt = (start: number): boolean =>
+    explainContentHash(lines.slice(start, start + span).join("\n")) === citation.snippetHash;
+  if (target >= first && target <= last && matchesAt(target)) return true;
+  for (let delta = 1; delta <= CITATION_LINE_SLACK; delta += 1) {
+    const down = target + delta;
+    if (down >= first && down <= last && matchesAt(down)) return true;
+    const up = target - delta;
+    if (up >= first && up <= last && matchesAt(up)) return true;
   }
   return false;
 }
@@ -256,10 +315,31 @@ export function evaluateRationaleStanding(
 
   const allIntact = checks.every(({ check }) => check.intact);
 
+  // Any code symbol named in the claim itself that existed at write time must still
+  // exist in at least one cited/anchored file; refactored-away helpers fail closed as stale.
+  let claimSymbolsIntact = true;
+  const claimSymbols = record.claimSymbols ?? [];
+  if (claimSymbols.length > 0 && !(anchors.length > 0 && !anchorsMissing && anchorsMatch)) {
+    const filesForSymbols = new Map<string, CachedFileRead>();
+    for (const { anchor, file } of anchorReads) filesForSymbols.set(anchor.path, file);
+    for (const citation of record.citations ?? []) {
+      if (!filesForSymbols.has(citation.path)) filesForSymbols.set(citation.path, readBoundedFile(cwd, citation.path, fileCache));
+    }
+    for (const relPath of record.files ?? []) {
+      if (!filesForSymbols.has(relPath)) filesForSymbols.set(relPath, readBoundedFile(cwd, relPath, fileCache));
+    }
+    const existingFiles = [...filesForSymbols.values()].filter((file) => file.exists);
+    if (existingFiles.length === 0) {
+      claimSymbolsIntact = false;
+    } else if (existingFiles.every((file) => file.digest !== undefined)) {
+      claimSymbolsIntact = claimSymbols.every((sym) => existingFiles.some((file) => hasWholeWord(file.content, sym)));
+    }
+  }
+
   let status: AnchorStatus;
   // Every citation must stand on its own: one intact citation never masks a dead
   // one, and a citation with no witnesses stands only on its snippet hash.
-  if (anchorsMissing || !allIntact) {
+  if (anchorsMissing || !allIntact || !claimSymbolsIntact) {
     status = "stale";
   } else if (checks.length > 0) {
     const allSnippets = checks.every(({ check }) => check.snippetMatched);

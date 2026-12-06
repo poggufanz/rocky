@@ -535,15 +535,20 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
 
 const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   name: "propose_rule", title: "Propose rule",
-  description: "Propose a project rule backed by verbatim quotes from 1-3 tracked files. Rocky checks the quotes exist and stores it as your proposal for a human to review.",
+  description: "Propose a durable project rule backed by 1-3 verbatim quotes (16-200 bytes each) from 1-3 tracked files. State behavioral/contract invariants (40-440 bytes) rather than ephemeral private helper names; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote.",
   inputSchema: schema({
-    claim: { type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX },
+    claim: {
+      type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX,
+      description: "40-440 byte behavioral invariant referencing exported/public APIs or constants in the cited files (avoid naming private local helpers).",
+    },
     files: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
+      description: "1-3 repo-relative tracked file paths covered by this rule.",
       items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
     },
     quotes: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
+      description: "1-3 verbatim code snippets (16-200 bytes each) from paths listed in files; each snippet must contain a specific identifier or constant.",
       items: schema({
         path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
         text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
@@ -2161,6 +2166,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           : {
             recorded: false,
             reason: reply.reason,
+            ...(reply.detail === undefined ? {} : { detail: reply.detail }),
             ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
           });
       }

@@ -361,4 +361,92 @@ describe("anchor-status engine coverage (M1-A fix round)", () => {
     const order = [...standings].sort(compareRationaleStandings).map((s) => `${s.tier}/${s.status}`);
     assert.deepEqual(order, ["human/fresh", "human/drifted", "test-anchored/stale", "candidate/fresh", "candidate/unanchored"]);
   });
+
+  it("marks a rationale stale and hidden when a bound claimSymbol vanishes even if citation witnesses survive", () => {
+    withDir("rocky-m1a-claim-syms-", (dir) => {
+      const v1 = [
+        "export function formatDate(year: number) {",
+        "  return formatNumeric(year, 4);",
+        "}",
+        "function formatNumeric(n: number, w: number) { return String(n).padStart(w, '0'); }",
+        "// published output stays canonical",
+        "function publish() { return true; }",
+      ].join("\n");
+      writeFileSync(join(dir, "date.ts"), v1, "utf8");
+      const anchor = computeFileAnchor(dir, "date.ts")!;
+      const citation = {
+        path: "date.ts",
+        lineStart: 1,
+        lineEnd: 3,
+        snippetHash: explainContentHash(v1.split("\n").slice(0, 3).join("\n")),
+        witnessTokens: ["formatDate", "year", "formatNumeric"],
+      };
+      const rec = makeRec({
+        cwd: dir,
+        files: ["date.ts"],
+        anchors: [anchor],
+        citations: [citation],
+        claimSymbols: ["formatDate", "formatNumeric", "publish"],
+      });
+
+      // Exact match at write time -> fresh and visible
+      const fresh = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(fresh.status, "fresh");
+      assert.equal(fresh.hidden, false);
+
+      // Refactor: formatNumeric -> formatSigned and remove publish() while keeping "published" in comment;
+      // 2/3 citation witnesses ("formatDate", "year") still exist, yet claimSymbols catches the vanished helpers.
+      const v2 = [
+        "export function formatDate(year: number) {",
+        "  return formatSigned(year, 4);",
+        "}",
+        "function formatSigned(n: number, w: number) { return String(n).padStart(w, '0'); }",
+        "// published output stays canonical",
+      ].join("\n");
+      writeFileSync(join(dir, "date.ts"), v2, "utf8");
+
+      const stale = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(stale.status, "stale");
+      assert.equal(stale.hidden, true);
+
+      // Whole-word guard: "published" alone must NOT satisfy claimSymbol "publish".
+      const publishOnly = makeRec({
+        cwd: dir,
+        files: ["date.ts"],
+        anchors: [anchor],
+        citations: [{ path: "date.ts", snippetHash: "0".repeat(32), witnessTokens: ["formatDate"] }],
+        claimSymbols: ["publish"],
+      });
+      assert.equal(evaluateRationaleStanding(publishOnly, new Map(), dir, new Map()).status, "stale");
+
+      // When every claimSymbol still exists (only formatting/comments changed), standing stays drifted/visible.
+      const intact = makeRec({
+        cwd: dir,
+        files: ["date.ts"],
+        anchors: [anchor],
+        citations: [{ path: "date.ts", snippetHash: "0".repeat(32), witnessTokens: ["formatDate"] }],
+        claimSymbols: ["formatDate", "formatSigned"],
+      });
+      const drifted = evaluateRationaleStanding(intact, new Map(), dir, new Map());
+      assert.equal(drifted.status, "drifted");
+      assert.equal(drifted.hidden, false);
+    });
+  });
+
+  it("matches shifted citation lines both up and down with center-outward search", () => {
+    withDir("rocky-m1a-center-", (dir) => {
+      const span = ["export function pivot(v: number) {", "  return v + 1;"];
+      const hash = explainContentHash(span.join("\n"));
+      const rec = makeRec({
+        cwd: dir,
+        citations: [{ path: "p.ts", lineStart: 15, lineEnd: 16, snippetHash: hash, witnessTokens: ["gone_tok"] }],
+      });
+      // Shifted up by 10 lines (starts at line 5)
+      writeFileSync(join(dir, "p.ts"), `${"// pad\n".repeat(4)}${span.join("\n")}\n}\n`, "utf8");
+      assert.equal(evaluateRationaleStanding(rec, new Map(), dir, new Map()).status, "fresh");
+      // Shifted down by 10 lines (starts at line 25)
+      writeFileSync(join(dir, "p.ts"), `${"// pad\n".repeat(24)}${span.join("\n")}\n}\n`, "utf8");
+      assert.equal(evaluateRationaleStanding(rec, new Map(), dir, new Map()).status, "fresh");
+    });
+  });
 });
