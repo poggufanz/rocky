@@ -19,8 +19,12 @@ use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
-    TooltipPlacement, TooltipSpec, live_tooltip, live_tooltip_spec, mono_font, rocky_tooltip,
-    via_cmd_badge, with_rocky_tooltip,
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip,
+    live_tooltip_spec, mono_font, rocky_tooltip, via_cmd_badge, with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    InlineTextStyle, TOOLTIP_URL_WRAP_COLS, format_repo_display, format_url, inline_url_text,
+    repo_tooltip_spec, shorten_inline_urls_text, url_chip, wrap_url_for_tooltip,
 };
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
@@ -278,6 +282,31 @@ pub(crate) fn inspector<T: 'static>(
         .filter(|(model, _)| !model.revision_is_stale())
         .and_then(|(_, view)| view.first_diff_seq());
 
+    let (short_title, title_urls) = shorten_inline_urls_text(&title);
+    let header_title_box = div()
+        .id("inspector-header-title")
+        .flex_1()
+        .min_w_0()
+        .child(modal_title(theme, short_title.clone()));
+    let header_title_el = if !title_urls.is_empty() {
+        let mut spec = TooltipSpec::text(short_title).with_max_width(TOOLTIP_URL_MAX_W_PX);
+        for target in title_urls.iter().take(2) {
+            spec = spec.with_mono(wrap_url_for_tooltip(
+                &target.tooltip_url,
+                TOOLTIP_URL_WRAP_COLS,
+            ));
+        }
+        with_rocky_tooltip(
+            "inspector-header-title:tooltip",
+            TooltipPlacement::Bottom,
+            theme,
+            spec,
+            header_title_box,
+        )
+    } else {
+        header_title_box.into_any_element()
+    };
+
     // 1. Header: title via modal_title, close, View full diff (d).
     let header = div()
         .flex()
@@ -292,7 +321,7 @@ pub(crate) fn inspector<T: 'static>(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().flex_1().min_w_0().child(modal_title(theme, title)))
+                .child(header_title_el)
                 .child(close_button(theme, lang, cx, on)),
         )
         .child(div().flex().child({
@@ -343,7 +372,13 @@ pub(crate) fn inspector<T: 'static>(
             theme,
             workspace_text(lang, "What was asked", "Yang diminta"),
         )
-        .child(div().text_size(px(13.5)).child(view.prompt.clone()));
+        .child(inline_url_text(
+            &format!("inspector-prompt:{}", model.card_id()),
+            theme,
+            lang,
+            &view.prompt,
+            InlineTextStyle::body(13.5, theme.text_primary),
+        ));
         content = content.child(asked);
 
         // 4. Recorded timeline (existing timeline_section, preserving run highlights).
@@ -488,7 +523,13 @@ pub(crate) fn inspector<T: 'static>(
                         display.translated_from.is_some() || display.translating,
                         |quote| quote.child(quote_label_row(theme, lang, idx, &display, cx, on)),
                     )
-                    .child(div().text_size(px(13.5)).child(display.text)),
+                    .child(inline_url_text(
+                        &format!("inspector-quote:{}:{idx}", model.card_id()),
+                        theme,
+                        lang,
+                        &display.text,
+                        InlineTextStyle::body(13.5, theme.text_primary),
+                    )),
             );
         }
         if view.groups.iter().all(|group| group.quote.is_none()) {
@@ -623,7 +664,7 @@ fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div 
 }
 
 fn properties(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     summary: &ActivitySummary,
     harness: Option<&str>,
@@ -638,6 +679,46 @@ fn properties(
         local_hhmmss(summary.updated_ms)
     );
     let changes = files.unwrap_or_else(|| "—".to_string());
+    let repo_locator = summary
+        .project_locator
+        .as_deref()
+        .or(Some(summary.project_id.0.as_str()));
+    let project_el: AnyElement = if let Some(url_target) = summary
+        .project
+        .as_deref()
+        .and_then(format_url)
+        .or_else(|| repo_locator.and_then(format_url))
+    {
+        url_chip(
+            "inspector-prop-project-url",
+            theme,
+            lang,
+            &url_target,
+            TooltipPlacement::Top,
+            12.0,
+        )
+    } else if let Some(display) =
+        format_repo_display(summary.project.as_deref(), repo_locator, false)
+    {
+        let label_el = div()
+            .id("inspector-prop-project")
+            .min_w_0()
+            .truncate()
+            .child(display.label.clone());
+        if let Some(target) = display.tooltip_target.as_deref() {
+            with_rocky_tooltip(
+                "inspector-prop-project:tooltip",
+                TooltipPlacement::Top,
+                theme,
+                repo_tooltip_spec(display.context_title, Some(target), TooltipTone::Neutral),
+                label_el,
+            )
+        } else {
+            label_el.into_any_element()
+        }
+    } else {
+        div().child(tr(lang, &Msg::UnknownRepo)).into_any_element()
+    };
     let rows: [(&str, AnyElement); 5] = [
         (
             "Status",
@@ -653,17 +734,7 @@ fn properties(
                 .child(agent.display_name())
                 .into_any_element(),
         ),
-        (
-            workspace_text(lang, "Project", "Proyek"),
-            div()
-                .child(
-                    summary
-                        .project
-                        .clone()
-                        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
-                )
-                .into_any_element(),
-        ),
+        (workspace_text(lang, "Project", "Proyek"), project_el),
         (
             workspace_text(lang, "Time", "Waktu"),
             div().child(stamp).into_any_element(),
@@ -721,18 +792,34 @@ pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'st
     }
 }
 
-pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -> Div {
+pub(crate) fn live_body(theme: &'static ThemePalette, lang: UiLang, live: &LiveDetail) -> Div {
+    let live_id = format!(
+        "{}:{}",
+        live.summary.key.session_id, live.summary.key.agent_id
+    );
     let asked = section(
         theme,
         workspace_text(lang, "What was asked", "Yang diminta"),
     )
-    .child(div().text_size(px(13.5)).child(live.prompt.clone()));
+    .child(inline_url_text(
+        &format!("live-prompt:{live_id}"),
+        theme,
+        lang,
+        &live.prompt,
+        InlineTextStyle::body(13.5, theme.text_primary),
+    ));
     let note = live.status_note.as_ref().map(|note| {
         section(
             theme,
             workspace_text(lang, "Activity note", "Catatan aktivitas"),
         )
-        .child(div().text_size(px(13.5)).child(note.clone()))
+        .child(inline_url_text(
+            &format!("live-note:{live_id}"),
+            theme,
+            lang,
+            note,
+            InlineTextStyle::body(13.5, theme.text_primary),
+        ))
     });
     let mut timeline = section(theme, workspace_text(lang, "Timeline", "Linimasa"));
     for (at, step) in live.steps.iter().flatten() {

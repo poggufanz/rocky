@@ -37,6 +37,10 @@ pub(crate) const TOOLTIP_EXIT_DURATION: Duration = Duration::from_millis(motion:
 pub(crate) const TOOLTIP_GAP_PX: f32 = 8.0;
 /// Minimum safety margin kept between the tooltip card and all four window edges.
 pub(crate) const TOOLTIP_VIEWPORT_MARGIN_PX: f32 = 10.0;
+/// Default maximum width for standard tooltips.
+pub(crate) const TOOLTIP_DEFAULT_MAX_W_PX: u16 = 290;
+/// Wider maximum width for URL/path tooltips so full URLs wrap cleanly without crowding.
+pub(crate) const TOOLTIP_URL_MAX_W_PX: u16 = 360;
 
 /// Monospace family name for diffs, code snippets, symbols, and timeline numbers.
 pub(crate) fn mono_font() -> &'static str {
@@ -164,6 +168,7 @@ impl From<TooltipLine> for TooltipRow {
 pub struct TooltipSpec {
     pub tone: TooltipTone,
     pub shortcut: Option<String>,
+    pub max_width_px: Option<u16>,
     pub rows: Vec<TooltipRow>,
 }
 
@@ -172,7 +177,17 @@ impl TooltipSpec {
         Self {
             tone: TooltipTone::Neutral,
             shortcut: None,
+            max_width_px: None,
             rows: lines.into_iter().map(TooltipRow::from).collect(),
+        }
+    }
+
+    pub fn from_rows(rows: Vec<TooltipRow>) -> Self {
+        Self {
+            tone: TooltipTone::Neutral,
+            shortcut: None,
+            max_width_px: None,
+            rows,
         }
     }
 
@@ -180,6 +195,7 @@ impl TooltipSpec {
         Self {
             tone: TooltipTone::Neutral,
             shortcut: None,
+            max_width_px: None,
             rows: vec![TooltipRow::Text {
                 text: title.into(),
                 code: None,
@@ -191,12 +207,18 @@ impl TooltipSpec {
         Self {
             tone: TooltipTone::Neutral,
             shortcut: None,
+            max_width_px: None,
             rows: vec![TooltipRow::Mono(text.into())],
         }
     }
 
     pub fn with_tone(mut self, tone: TooltipTone) -> Self {
         self.tone = tone;
+        self
+    }
+
+    pub fn with_max_width(mut self, max_width_px: u16) -> Self {
+        self.max_width_px = Some(max_width_px);
         self
     }
 
@@ -1487,10 +1509,15 @@ fn render_tooltip_card(
         }
     }
 
+    let viewport_cap =
+        (f32::from(window.viewport_size().width) - 2.0 * TOOLTIP_VIEWPORT_MARGIN_PX).max(160.0);
+    let desired_max_w = f32::from(spec.max_width_px.unwrap_or(TOOLTIP_DEFAULT_MAX_W_PX));
+    let effective_max_w = desired_max_w.min(viewport_cap);
+
     let mut card = div()
         .relative()
         .flex()
-        .max_w(px(290.0))
+        .max_w(px(effective_max_w))
         .rounded(px(8.0))
         .bg(rgba_from_hex(theme.bg_tooltip, opacity))
         .border(border_w)

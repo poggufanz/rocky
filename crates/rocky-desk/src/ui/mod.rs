@@ -24,3 +24,4 @@ pub mod syntax_note;
 pub mod theme;
 pub mod title_bar;
 pub mod tooltip;
+pub mod url_label;

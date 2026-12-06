@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, SharedString};
 
-const ICONS: [(&str, &[u8]); 25] = [
+const ICONS: [(&str, &[u8]); 26] = [
     (
         "icons/claude.svg",
         include_bytes!("../assets/icons/claude.svg"),
@@ -81,6 +81,10 @@ const ICONS: [(&str, &[u8]); 25] = [
         "icons/signal.svg",
         include_bytes!("../assets/icons/signal.svg"),
     ),
+    (
+        "icons/external-link.svg",
+        include_bytes!("../assets/icons/external-link.svg"),
+    ),
 ];
 
 /// Serves the SVG icons compiled into the desk binary.
@@ -110,7 +114,7 @@ mod tests {
 
     use super::*;
 
-    const SHELL_OUTLINE_ICONS: [&str; 13] = [
+    const SHELL_OUTLINE_ICONS: [&str; 14] = [
         "icons/activity.svg",
         "icons/timeline.svg",
         "icons/shield.svg",
@@ -124,6 +128,7 @@ mod tests {
         "icons/quote.svg",
         "icons/book.svg",
         "icons/signal.svg",
+        "icons/external-link.svg",
     ];
 
     #[test]

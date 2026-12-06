@@ -1857,6 +1857,7 @@ mod tests {
                 project_id: ProjectId("/repo".to_string()),
                 title: "turn".to_string(),
                 project: Some("repo".to_string()),
+                project_locator: Some("/repo".to_string()),
                 status,
                 updated_ms: 1_000,
             },

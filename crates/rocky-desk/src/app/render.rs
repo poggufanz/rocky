@@ -640,6 +640,20 @@ impl DeskView {
                     }
                 })
         });
+        let scope_tooltip = (tab == Tab::Agents)
+            .then(|| {
+                scope.as_ref().and_then(|id| {
+                    crate::ui::url_label::format_repo_display(
+                        project.and_then(|p| p.name.as_deref()),
+                        project
+                            .and_then(|p| p.locator.as_deref())
+                            .or(Some(id.0.as_str())),
+                        false,
+                    )
+                    .and_then(|d| d.tooltip_target)
+                })
+            })
+            .flatten();
         let title = subbar_title(tab, lang, scope_name.as_deref());
         let groups = self.activity_cache.groups(
             &self.cards,
@@ -725,6 +739,7 @@ impl DeskView {
                 lang,
                 tab,
                 title,
+                title_tooltip: scope_tooltip,
                 sidebar_toggle: (!settings).then_some(self.sidebar_open),
                 inspector_toggle: (!settings).then_some(self.workspace_state.inspector_open),
                 align_max_w_bits: settings.then_some(880.0_f32.to_bits()),
@@ -1177,6 +1192,14 @@ impl DeskView {
                 let resolved = super::atlas_wiring::resolve_timeline_session(&tabs).map(|(s, _)| s);
                 timeline_session_pill_text(lang, project, resolved)
             });
+            let timeline_pill_tooltip = timeline_project.and_then(|project| {
+                crate::ui::url_label::format_repo_display(
+                    project.name.as_deref(),
+                    project.locator.as_deref().or(Some(project.id.0.as_str())),
+                    false,
+                )
+                .and_then(|d| d.tooltip_target)
+            });
 
             let mut page = div().flex().flex_col().gap_3().w_full();
             if timeline_controls_in_page {
@@ -1184,6 +1207,7 @@ impl DeskView {
                     theme,
                     lang,
                     timeline_pill.as_deref(),
+                    timeline_pill_tooltip.as_deref(),
                     self.atlas.window,
                     self.atlas.layout,
                     window,
@@ -1259,6 +1283,7 @@ impl DeskView {
                         TimelineControls {
                             lang,
                             session_pill: timeline_pill.as_deref(),
+                            session_pill_tooltip: timeline_pill_tooltip.as_deref(),
                             window: self.atlas.window,
                             layout: self.atlas.layout,
                             legend,
@@ -1273,6 +1298,7 @@ impl DeskView {
                     theme,
                     lang,
                     title,
+                    None,
                     Some(self.sidebar_open),
                     Some(self.workspace_state.inspector_open),
                     None,

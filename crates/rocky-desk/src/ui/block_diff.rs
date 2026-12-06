@@ -15,6 +15,7 @@ use crate::ui::tooltip::{
     DiffLineTone, TooltipPlacement, card_container, card_header, code_block_container,
     diff_code_line, path_symbol_text, rocky_tooltip,
 };
+use crate::ui::url_label::{format_url, url_chip};
 
 /// Renders the paged unified diff view inside a change card shell.
 #[allow(clippy::too_many_arguments)]
@@ -172,6 +173,7 @@ struct SyntaxNoteSpec {
     pack: String,
     summary: String,
     best_practice: String,
+    link: String,
 }
 
 fn collect_syntax_note_specs(
@@ -202,6 +204,7 @@ fn collect_syntax_note_specs(
             pack: entry.pack.clone(),
             summary: summary.to_string(),
             best_practice: best_practice.to_string(),
+            link: entry.link.clone(),
         });
     }
     (!out.is_empty()).then_some(out)
@@ -254,36 +257,45 @@ fn render_syntax_note_specs<T: 'static>(
             chip,
         ));
         if spec.open {
-            expanded = Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_hairline()
-                    .border_color(theme.border_subtle)
-                    .bg(rgb(theme.bg_elevated))
-                    .text_color(rgb(theme.text_primary))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_secondary))
-                            .child(card_text(
-                                lang,
-                                &CardMsg::SyntaxNotePack {
-                                    pack: spec.pack.clone(),
-                                },
-                            )),
-                    )
-                    .child(div().child(spec.summary.clone()))
-                    .child(
-                        div()
-                            .text_color(rgb(theme.text_secondary))
-                            .child(spec.best_practice.clone()),
-                    ),
-            );
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .bg(rgb(theme.bg_elevated))
+                .text_color(rgb(theme.text_primary))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_secondary))
+                        .child(card_text(
+                            lang,
+                            &CardMsg::SyntaxNotePack {
+                                pack: spec.pack.clone(),
+                            },
+                        )),
+                )
+                .child(div().child(spec.summary.clone()))
+                .child(
+                    div()
+                        .text_color(rgb(theme.text_secondary))
+                        .child(spec.best_practice.clone()),
+                );
+            if let Some(target) = format_url(&spec.link) {
+                panel = panel.child(div().flex().pt(px(2.0)).child(url_chip(
+                    format!("diff-syntax-doc:{row}:{index}"),
+                    theme,
+                    lang,
+                    &target,
+                    TooltipPlacement::Top,
+                    11.0,
+                )));
+            }
+            expanded = Some(panel);
         }
     }
     div()
@@ -481,36 +493,45 @@ fn syntax_note_row<T: 'static>(
             chip,
         ));
         if open {
-            expanded = Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_hairline()
-                    .border_color(theme.border_subtle)
-                    .bg(rgb(theme.bg_elevated))
-                    .text_color(rgb(theme.text_primary))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_secondary))
-                            .child(card_text(
-                                lang,
-                                &CardMsg::SyntaxNotePack {
-                                    pack: entry.pack.clone(),
-                                },
-                            )),
-                    )
-                    .child(div().child(summary.to_string()))
-                    .child(
-                        div()
-                            .text_color(rgb(theme.text_secondary))
-                            .child(best_practice.to_string()),
-                    ),
-            );
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .bg(rgb(theme.bg_elevated))
+                .text_color(rgb(theme.text_primary))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_secondary))
+                        .child(card_text(
+                            lang,
+                            &CardMsg::SyntaxNotePack {
+                                pack: entry.pack.clone(),
+                            },
+                        )),
+                )
+                .child(div().child(summary.to_string()))
+                .child(
+                    div()
+                        .text_color(rgb(theme.text_secondary))
+                        .child(best_practice.to_string()),
+                );
+            if let Some(target) = format_url(&entry.link) {
+                panel = panel.child(div().flex().pt(px(2.0)).child(url_chip(
+                    format!("diff-syntax-doc:{row}:{index}"),
+                    theme,
+                    lang,
+                    &target,
+                    TooltipPlacement::Top,
+                    11.0,
+                )));
+            }
+            expanded = Some(panel);
         }
     }
     if !any {

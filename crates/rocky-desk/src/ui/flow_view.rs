@@ -24,8 +24,10 @@ use crate::ui::motion;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
-    TooltipPlacement, TooltipSpec, mono_font, rocky_tooltip, with_rocky_tooltip,
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, mono_font, rocky_tooltip,
+    with_rocky_tooltip,
 };
+use crate::ui::url_label::{TOOLTIP_URL_WRAP_COLS, shorten_inline_urls_text, wrap_url_for_tooltip};
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
     theme: &'static ThemePalette,
@@ -46,31 +48,49 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
     );
     for turn in turns {
         let card_id = turn.card_id.clone();
+        let (short_title, url_targets) = shorten_inline_urls_text(&turn.title);
+        let row = control(theme, format!("flow-turn:{card_id}"), false)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(local_hhmmss(turn.started_ms)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(short_title.clone()),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, CardAction::OpenDetail(card_id.clone()), window, cx);
+            }));
+        let header_el = if !url_targets.is_empty() {
+            let mut spec = TooltipSpec::text(short_title).with_max_width(TOOLTIP_URL_MAX_W_PX);
+            for target in url_targets.iter().take(2) {
+                spec = spec.with_mono(wrap_url_for_tooltip(
+                    &target.tooltip_url,
+                    TOOLTIP_URL_WRAP_COLS,
+                ));
+            }
+            with_rocky_tooltip(
+                format!("flow-turn:{}:tooltip", turn.card_id),
+                TooltipPlacement::Top,
+                theme,
+                spec,
+                row,
+            )
+        } else {
+            row.into_any_element()
+        };
         let mut card = div()
             .rounded(px(8.0))
             .bg(rgb(theme.bg_surface))
             .border_hairline()
             .border_color(theme.border_subtle)
             .p_2()
-            .child(
-                control(theme, format!("flow-turn:{card_id}"), false)
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(theme.text_secondary))
-                            .child(local_hhmmss(turn.started_ms)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(turn.title.clone()),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on(this, CardAction::OpenDetail(card_id.clone()), window, cx);
-                    })),
-            );
+            .child(header_el);
         if !turn.steps.is_empty() || turn.more.is_some() {
             card = card.child(timeline_section(
                 theme,

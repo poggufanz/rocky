@@ -11,8 +11,8 @@ use crate::atlas_model::ProjectId;
 use crate::i18n::{CardMsg, UiLang};
 use crate::view::Conn;
 pub(crate) use rows::{
-    block_kind, block_status, cut_to_limit, format_symbol, last_path_segment, prompt_display,
-    prompt_title, repo_name, sanitize_single_line, status_chip,
+    block_kind, block_status, card_repo_locator, cut_to_limit, format_symbol, last_path_segment,
+    prompt_display, prompt_title, repo_name, sanitize_single_line, status_chip,
 };
 use rows::{build_card_row, card_matches_query, card_sort_key};
 

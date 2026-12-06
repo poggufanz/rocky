@@ -6,7 +6,10 @@ use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 
-use super::{CardsModel, FileChip, StatusFilter, WorkspaceCards, repo_name, sanitize_single_line};
+use super::{
+    CardsModel, FileChip, StatusFilter, WorkspaceCards, card_repo_locator, repo_name,
+    sanitize_single_line,
+};
 use crate::atlas_model::{ProjectId, project_id};
 use crate::i18n::UiLang;
 use crate::now_model::{GraceEntry, GraceState, SessionLinger, session_title};
@@ -24,6 +27,7 @@ pub struct ActivitySummary {
     pub project_id: ProjectId,
     pub title: String,
     pub project: Option<String>,
+    pub project_locator: Option<String>,
     pub status: Status,
     pub updated_ms: u64,
 }
@@ -38,6 +42,7 @@ impl ActivitySummary {
             },
             title,
             project: repo_name(card),
+            project_locator: card_repo_locator(card),
             status: match card.status {
                 CardStatus::Open => Status::Working,
                 CardStatus::Done => Status::Done,
@@ -53,6 +58,7 @@ impl ActivitySummary {
             key: agent.key.clone(),
             title: session_title(agent, lang),
             project: agent_project_name(agent),
+            project_locator: agent_project_locator(agent),
             status: agent.status,
             updated_ms: agent.last_event_ms,
         }
@@ -257,13 +263,42 @@ pub(crate) fn workspace_project(agent: &AgentStatus) -> ProjectId {
 }
 
 pub(crate) fn agent_project_name(agent: &AgentStatus) -> Option<String> {
+    if let Some(root) = agent.repo.main_root.as_deref() {
+        if let Some(formatted) = crate::ui::url_label::format_url(root) {
+            return Some(sanitize_single_line(&formatted.compact_title));
+        }
+        if let Some(seg) = root.split(['/', '\\']).rfind(|name| !name.is_empty()) {
+            let clean = seg
+                .strip_suffix(".git")
+                .or_else(|| seg.strip_suffix(".GIT"))
+                .unwrap_or(seg);
+            if !clean.is_empty() {
+                return Some(sanitize_single_line(clean));
+            }
+        }
+    }
+    if !agent.repo.name.is_empty() {
+        if let Some(formatted) = crate::ui::url_label::format_url(&agent.repo.name) {
+            return Some(sanitize_single_line(&formatted.compact_title));
+        }
+        return Some(sanitize_single_line(&agent.repo.name));
+    }
+    None
+}
+
+pub(crate) fn agent_project_locator(agent: &AgentStatus) -> Option<String> {
     agent
         .repo
         .main_root
         .as_deref()
-        .and_then(|root| root.split(['/', '\\']).rfind(|name| !name.is_empty()))
-        .or_else(|| (!agent.repo.name.is_empty()).then_some(agent.repo.name.as_str()))
-        .map(sanitize_single_line)
+        .or(agent.repo.root.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let name = agent.repo.name.trim();
+            (crate::ui::url_label::format_url(name).is_some()).then_some(name)
+        })
+        .map(str::to_string)
 }
 
 pub(crate) fn card_project(card: &Card) -> ProjectId {

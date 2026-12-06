@@ -18,6 +18,7 @@ use crate::ui::tooltip::{
     DiffLineTone, card_container, card_header, chip_badge, code_block_container,
     command_edit_tooltip, diff_code_line, mono_font, path_symbol_text, seq_badge, via_cmd_badge,
 };
+use crate::ui::url_label::{InlineTextStyle, inline_url_text};
 
 /// Renders the full detail screen for an opened change card.
 pub fn card_detail_view<T: 'static>(
@@ -68,18 +69,18 @@ fn ready_card<T: 'static>(
     on_action: OnCardAction<T>,
 ) -> Div {
     let card_id = detail.card_id();
-    let prompt_line = div().text_size(px(14.0));
-    let prompt_line = if view.prompt_is_notice {
-        prompt_line
-            .font_weight(FontWeight::NORMAL)
-            .italic()
-            .text_color(rgb(theme.text_secondary))
+    let prompt_style = if view.prompt_is_notice {
+        InlineTextStyle::body(14.0, theme.text_secondary).with_italic(true)
     } else {
-        prompt_line
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme.text_primary))
-    }
-    .child(view.prompt.clone());
+        InlineTextStyle::medium(14.0, theme.text_primary)
+    };
+    let prompt_line = inline_url_text(
+        &format!("detail-prompt:{card_id}"),
+        theme,
+        lang,
+        &view.prompt,
+        prompt_style,
+    );
 
     let mut card = card_container(theme).child(
         card_header()
@@ -96,7 +97,7 @@ fn ready_card<T: 'static>(
     for (idx, group) in view.groups.iter().enumerate() {
         let display = detail.quote_display(group, lang);
         card = card.child(quote_group_view(
-            theme, lang, idx, display, group, cx, on_action,
+            theme, lang, card_id, idx, display, group, cx, on_action,
         ));
     }
     if let Some(empty) = view.file_empty_text(lang) {
@@ -162,9 +163,11 @@ fn small_label(theme: &ThemePalette, text: String) -> Div {
         .child(text.to_uppercase())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quote_group_view<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
+    card_id: &str,
     idx: usize,
     display: QuoteDisplay,
     group: &QuoteGroup,
@@ -194,15 +197,23 @@ fn quote_group_view<T: 'static>(
             .gap(px(1.0))
             .child(quote_label_row(theme, lang, idx, &display, cx, on_action));
     }
-    let text_div = div()
-        .text_size(px(12.5))
-        .line_height(relative(1.45))
-        .child(display.text);
-    let text_div = if display.is_dim {
-        text_div.italic().text_color(rgb(theme.text_secondary))
-    } else {
-        text_div.text_color(rgb(theme.text_primary))
-    };
+    let quote_style = InlineTextStyle::body(
+        12.5,
+        if display.is_dim {
+            theme.text_secondary
+        } else {
+            theme.text_primary
+        },
+    )
+    .with_line_height(1.45)
+    .with_italic(display.is_dim);
+    let text_div = inline_url_text(
+        &format!("detail-quote:{card_id}:{idx}"),
+        theme,
+        lang,
+        &display.text,
+        quote_style,
+    );
     quote = quote.child(text_div);
     out = out.child(quote);
 

@@ -16,8 +16,8 @@ use rocky_proto::pipe::{AgentStatus, Status, TimelineKind};
 use crate::atlas_model::ProjectId;
 use crate::card_detail_model::{Step, recorded_timeline};
 use crate::cards_model::{
-    ActivitySummary, CardsModel, card_project, prompt_title, repo_name, sanitize_single_line,
-    workspace_project,
+    ActivitySummary, CardsModel, card_project, card_repo_locator, prompt_title, repo_name,
+    sanitize_single_line, workspace_project,
 };
 use crate::i18n::UiLang;
 use crate::now_model::SessionLinger;
@@ -48,6 +48,7 @@ pub struct SessionTabs<'a> {
 pub struct WorkspaceProject {
     pub id: ProjectId,
     pub name: Option<String>,
+    pub locator: Option<String>,
     pub status: Status,
     pub last_ms: u64,
     pub sessions: Vec<SessionTab>,
@@ -72,6 +73,7 @@ pub(crate) fn remember_flow_project(
 #[derive(Default)]
 struct ProjectSessions {
     name: Option<String>,
+    locator: Option<String>,
     sessions: BTreeMap<String, SessionTab>,
 }
 
@@ -170,6 +172,7 @@ pub fn workspace_projects(
         }
         let previous_step = project.sessions.get(&id).and_then(|s| s.last_step_ms);
         project.name = project.name.take().or_else(|| repo_name(card));
+        project.locator = project.locator.take().or_else(|| card_repo_locator(card));
         project.sessions.insert(
             id.clone(),
             SessionTab {
@@ -222,6 +225,7 @@ pub fn workspace_projects(
             WorkspaceProject {
                 id,
                 name: group.name,
+                locator: group.locator,
                 status: sessions[0].status,
                 last_ms: sessions.iter().map(|s| s.last_ms).max().unwrap_or(0),
                 sessions,
@@ -254,6 +258,7 @@ fn merge_live_session(
     let id = agent.key.session_id.clone();
     let summary = ActivitySummary::agent(agent, lang);
     project.name = summary.project.or(project.name.take());
+    project.locator = summary.project_locator.or(project.locator.take());
     let tab = project
         .sessions
         .entry(id.clone())
@@ -850,6 +855,7 @@ mod tests {
         let project = |id: &str| WorkspaceProject {
             id: ProjectId(id.into()),
             name: Some(id.into()),
+            locator: None,
             status: Status::Done,
             last_ms: 0,
             sessions: Vec::new(),

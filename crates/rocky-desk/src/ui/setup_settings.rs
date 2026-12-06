@@ -14,7 +14,8 @@ use crate::setup_settings::{
 };
 use crate::ui::settings_kit::{self as kit, Weight};
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::mono_font;
+use crate::ui::tooltip::{TooltipPlacement, TooltipTone, mono_font, with_rocky_tooltip};
+use crate::ui::url_label::{format_repo_display, repo_tooltip_spec};
 
 const REMOVED_MAX_W: f32 = 640.0;
 
@@ -216,16 +217,34 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
     let busy = control.busy(c.requests);
     let buttons = row.buttons();
     let status = row.capture.as_ref().unwrap_or(&row.decision);
+    let display = format_repo_display(Some(&row.name), Some(&row.main), false);
+    let short_name = display
+        .as_ref()
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| row.name.clone());
+    let repo_head = name_with_chip(
+        c.theme,
+        short_name.clone(),
+        Some((tr(c.lang, status), row.tone)),
+    );
+    let repo_head_el =
+        if let Some(target) = display.as_ref().and_then(|d| d.tooltip_target.as_deref()) {
+            with_rocky_tooltip(
+                format!("settings-repo:{}:tooltip", row.main),
+                TooltipPlacement::Top,
+                c.theme,
+                repo_tooltip_spec(short_name, Some(target), TooltipTone::Neutral),
+                repo_head.id(SharedString::from(format!("settings-repo:{}", row.main))),
+            )
+        } else {
+            repo_head.into_any_element()
+        };
     let mut label = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .child(name_with_chip(
-            c.theme,
-            row.name.clone(),
-            Some((tr(c.lang, status), row.tone)),
-        ))
+        .child(repo_head_el)
         .child(kit::mono_line(
             c.theme,
             format!("{} \u{b7} {}", c.short(&row.main), row.size),

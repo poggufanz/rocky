@@ -20,7 +20,10 @@ use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipTone, mono_font, rocky_tooltip, with_rocky_tooltip,
+};
+use crate::ui::url_label::{format_repo_display, repo_tooltip_spec};
 use crate::view::short8;
 
 pub mod constellation_view;
@@ -156,11 +159,9 @@ pub fn timeline_session_pill_text(
     project: &WorkspaceProject,
     selected: Option<&SessionTab>,
 ) -> String {
-    let name = project
-        .name
-        .as_deref()
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
+    let locator = project.locator.as_deref().or(Some(project.id.0.as_str()));
+    let name = format_repo_display(project.name.as_deref(), locator, false)
+        .map(|d| d.label)
         .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo));
     match selected.map(|s| short8(&s.id)).filter(|id| !id.is_empty()) {
         Some(id) => format!("{name} \u{00b7} {id}"),
@@ -182,13 +183,18 @@ pub(crate) struct LegendControlSpec {
 pub(crate) struct TimelineControls<'a> {
     pub lang: UiLang,
     pub session_pill: Option<&'a str>,
+    pub session_pill_tooltip: Option<&'a str>,
     pub window: SkyWindow,
     pub layout: AtlasLayout,
     pub legend: LegendControlSpec,
 }
 
-fn session_pill(theme: &ThemePalette, label: &str) -> Stateful<Div> {
-    div()
+fn session_pill(
+    theme: &'static ThemePalette,
+    label: &str,
+    tooltip_target: Option<&str>,
+) -> AnyElement {
+    let pill = div()
         .id("timeline-session-pill")
         .flex()
         .flex_none()
@@ -208,7 +214,18 @@ fn session_pill(theme: &ThemePalette, label: &str) -> Stateful<Div> {
                 .font_family(mono_font())
                 .text_size(px(11.5))
                 .text_color(rgb(theme.text_secondary)),
-        ))
+        ));
+    if let Some(target) = tooltip_target.filter(|t| !t.trim().is_empty()) {
+        with_rocky_tooltip(
+            "timeline-session-pill:tooltip",
+            TooltipPlacement::Bottom,
+            theme,
+            repo_tooltip_spec(label, Some(target), TooltipTone::Neutral),
+            pill,
+        )
+    } else {
+        pill.into_any_element()
+    }
 }
 
 fn subbar_segment(
@@ -522,7 +539,9 @@ pub(crate) fn timeline_controls<T: 'static>(
     handlers: TimelineHandlers<T>,
 ) -> AnyElement {
     let on = handlers.on_atlas;
-    let pill = spec.session_pill.map(|label| session_pill(theme, label));
+    let pill = spec
+        .session_pill
+        .map(|label| session_pill(theme, label, spec.session_pill_tooltip));
     let window = window_segment(theme, spec.lang, spec.window, None, cx, on);
     let mode = mode_segment(theme, spec.lang, spec.layout, None, cx, on);
     let legend = timeline_legend_control(theme, spec.legend, cx, handlers);
@@ -536,6 +555,7 @@ pub(crate) fn timeline_page_controls<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     session_pill_text: Option<&str>,
+    session_pill_tooltip: Option<&str>,
     current_window: SkyWindow,
     current_layout: AtlasLayout,
     window: &mut Window,
@@ -543,7 +563,7 @@ pub(crate) fn timeline_page_controls<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> (AnyElement, TimelineNavigation) {
     let mut nav = TimelineNavigation::default();
-    let pill = session_pill_text.map(|label| session_pill(theme, label));
+    let pill = session_pill_text.map(|label| session_pill(theme, label, session_pill_tooltip));
     let win = window_segment(
         theme,
         lang,
@@ -580,6 +600,7 @@ mod tests {
         let named = WorkspaceProject {
             id: ProjectId("/repos/rocky-cli".into()),
             name: Some("rocky-cli".into()),
+            locator: Some("/repos/rocky-cli".into()),
             status: Status::Working,
             last_ms: 100,
             sessions: Vec::new(),
@@ -587,6 +608,7 @@ mod tests {
         let unknown = WorkspaceProject {
             id: ProjectId(String::new()),
             name: None,
+            locator: None,
             status: Status::Idle,
             last_ms: 100,
             sessions: Vec::new(),

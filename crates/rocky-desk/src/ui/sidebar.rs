@@ -24,7 +24,11 @@ use crate::ui::status::dot_el;
 use crate::ui::theme::{HairlineExt, StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::{
-    TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip_spec, mono_font, with_rocky_tooltip,
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip_spec, mono_font,
+    with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    format_repo_display, repo_tooltip_spec, shorten_inline_urls_text, wrap_url_for_tooltip,
 };
 use crate::view::Conn;
 
@@ -702,14 +706,14 @@ fn timeline_sections<T: 'static>(
                             let kind = HarnessKind::from_id(session.harness.as_deref());
                             let button_id = session_tab_button_id(&session_id);
                             let tooltip_key = session_tab_tooltip_key(&session_id);
-                            let tooltip =
-                                TooltipSpec::from_lines(session_tab_tooltip(lang, session))
-                                    .with_tone(TooltipTone::from_status(session.status));
+                            let (short_title, url_targets) =
+                                shorten_inline_urls_text(&session.title);
+                            let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
                             let entity = entity.clone();
                             let row = sidebar_row(theme, button_id, is_selected)
                                 .h(px(EARLIER_ROW_STRIDE - 2.0))
                                 .child(harness_icon_with_theme(theme, &kind, px(14.0)))
-                                .child(row_text(theme, session.title.clone(), is_selected))
+                                .child(row_text(theme, short_title, is_selected))
                                 .child(dot_el(theme.status_colors(session.status).dot))
                                 .on_click(move |_, window, cx| {
                                     let _ = entity.update(cx, |this, cx| {
@@ -744,6 +748,27 @@ fn timeline_sections<T: 'static>(
     body.child(sessions)
 }
 
+fn project_needs_disambiguation(projects: &[WorkspaceProject], target: &WorkspaceProject) -> bool {
+    let Some(compact) = format_repo_display(
+        target.name.as_deref(),
+        target.locator.as_deref().or(Some(&target.id.0)),
+        false,
+    ) else {
+        return false;
+    };
+    projects
+        .iter()
+        .filter(|other| other.id != target.id)
+        .filter_map(|other| {
+            format_repo_display(
+                other.name.as_deref(),
+                other.locator.as_deref().or(Some(&other.id.0)),
+                false,
+            )
+        })
+        .any(|other| other.label.eq_ignore_ascii_case(&compact.label))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repo_row<T: 'static>(
     data: &Sidebar<'_>,
@@ -756,19 +781,31 @@ fn repo_row<T: 'static>(
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
-    let name = project
-        .name
-        .clone()
+    let disambiguate = project_needs_disambiguation(data.projects, project);
+    let locator = project.locator.as_deref().or(Some(project.id.0.as_str()));
+    let repo_display = format_repo_display(project.name.as_deref(), locator, disambiguate);
+    let name = repo_display
+        .as_ref()
+        .map(|d| d.label.clone())
         .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
+    let context_name = repo_display
+        .as_ref()
+        .map(|d| d.context_title.as_str())
+        .unwrap_or(&name);
     let id = project.id.clone();
     let row_id = format!("project:{}", id.0);
     let (index, focus) = nav.register(&row_id, window, cx);
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let tooltip = TooltipSpec::from_lines(vec![TooltipLine::text(format!(
-        "{name} \u{00b7} {}",
-        tr(data.lang, &Msg::Status(project.status))
-    ))])
-    .with_tone(TooltipTone::from_status(project.status));
+    let tooltip = repo_tooltip_spec(
+        format!(
+            "{context_name} \u{00b7} {}",
+            tr(data.lang, &Msg::Status(project.status))
+        ),
+        repo_display
+            .as_ref()
+            .and_then(|d| d.tooltip_target.as_deref()),
+        TooltipTone::from_status(project.status),
+    );
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
         .child(dot_el(theme.status_colors(project.status).dot))
@@ -808,12 +845,12 @@ fn agent_row<T: 'static>(
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let tooltip = TooltipSpec::from_lines(session_tab_tooltip(data.lang, session))
-        .with_tone(TooltipTone::from_status(session.status));
+    let (short_title, url_targets) = shorten_inline_urls_text(&session.title);
+    let tooltip = session_tab_tooltip_spec(data.lang, session, &url_targets);
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
-        .child(row_text(theme, session.title.clone(), selected))
+        .child(row_text(theme, short_title, selected))
         .child(dot_el(theme.status_colors(session.status).dot))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
@@ -843,10 +880,30 @@ fn session_tab_tooltip_key(session_id: &str) -> SharedString {
 
 fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
     let kind = HarnessKind::from_id(session.harness.as_deref());
+    let (short_title, _) = shorten_inline_urls_text(&session.title);
     vec![
-        TooltipLine::text(&session.title),
+        TooltipLine::text(short_title),
         session_badge_tooltip(lang, &kind, session.status),
     ]
+}
+
+fn session_tab_tooltip_spec(
+    lang: UiLang,
+    session: &SessionTab,
+    url_targets: &[crate::ui::url_label::FormattedTarget],
+) -> TooltipSpec {
+    let mut spec = TooltipSpec::from_lines(session_tab_tooltip(lang, session))
+        .with_tone(TooltipTone::from_status(session.status));
+    if !url_targets.is_empty() {
+        for target in url_targets.iter().take(2) {
+            spec = spec.with_mono(wrap_url_for_tooltip(
+                &target.tooltip_url,
+                crate::ui::url_label::TOOLTIP_URL_WRAP_COLS,
+            ));
+        }
+        spec = spec.with_max_width(TOOLTIP_URL_MAX_W_PX);
+    }
+    spec
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -868,12 +925,12 @@ fn timeline_session_row<T: 'static>(
     let button_id = session_tab_button_id(&session_id);
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let tooltip_key = session_tab_tooltip_key(&session_id);
-    let tooltip = TooltipSpec::from_lines(session_tab_tooltip(lang, session))
-        .with_tone(TooltipTone::from_status(session.status));
+    let (short_title, url_targets) = shorten_inline_urls_text(&session.title);
+    let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
     let row = sidebar_row(theme, button_id, is_selected)
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
-        .child(row_text(theme, session.title.clone(), is_selected))
+        .child(row_text(theme, short_title, is_selected))
         .child(dot_el(theme.status_colors(session.status).dot))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
@@ -1126,6 +1183,7 @@ mod tests {
         WorkspaceProject {
             id: ProjectId(id.into()),
             name: Some(id.into()),
+            locator: None,
             status: Status::Working,
             last_ms,
             sessions,

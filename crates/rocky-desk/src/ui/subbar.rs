@@ -13,7 +13,8 @@ use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction, status_filters};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{TooltipPlacement, rocky_tooltip};
+use crate::ui::tooltip::{TooltipPlacement, TooltipTone, rocky_tooltip, with_rocky_tooltip};
+use crate::ui::url_label::{format_repo_display, repo_tooltip_spec};
 
 /// Fixed height of the single-row workspace canvas subbar.
 pub const SUBBAR_H: f32 = 48.0;
@@ -41,8 +42,8 @@ pub fn activity_controls_fit_subbar(available_width: f32) -> bool {
 pub fn subbar_title(tab: Tab, lang: UiLang, scope_name: Option<&str>) -> String {
     match tab {
         Tab::Agents => scope_name
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
+            .and_then(|name| format_repo_display(Some(name), None, false))
+            .map(|display| display.label)
             .unwrap_or_else(|| workspace_text(lang, "All repositories", "Semua repositori").into()),
         Tab::Flow | Tab::Settings => tab.label(lang),
     }
@@ -148,6 +149,7 @@ pub fn subbar<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     title: String,
+    title_tooltip: Option<String>,
     sidebar: Option<bool>,
     inspector: Option<bool>,
     align_max_w: Option<f32>,
@@ -170,12 +172,23 @@ pub fn subbar<T: 'static>(
             on,
         ));
     }
-    left = left.child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .child(kit::one_line(title, title_style(theme))),
-    );
+    let title_box = div()
+        .id("subbar-title")
+        .flex_1()
+        .min_w_0()
+        .child(kit::one_line(title.clone(), title_style(theme)));
+    let title_el = if let Some(target) = title_tooltip.filter(|t| !t.trim().is_empty()) {
+        with_rocky_tooltip(
+            "subbar-title:tooltip",
+            TooltipPlacement::Bottom,
+            theme,
+            repo_tooltip_spec(title, Some(&target), TooltipTone::Neutral),
+            title_box,
+        )
+    } else {
+        title_box.into_any_element()
+    };
+    left = left.child(title_el);
 
     let mut row = div()
         .flex()

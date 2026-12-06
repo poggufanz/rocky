@@ -27,6 +27,7 @@ use crate::ui::cards_view::OnCardAction;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
+use crate::ui::url_label::{InlineTextStyle, format_url, inline_url_text, url_chip};
 
 /// Wire ids of the Rust path and import concepts (`rocky-facts` `SyntaxConceptId` 35 to 37).
 ///
@@ -374,15 +375,21 @@ pub(crate) fn live_syntax_note<T: 'static>(
             let Some((title, summary, best_practice)) = glossary.text(*concept, lang) else {
                 continue;
             };
+            let link = glossary
+                .entry(*concept)
+                .map(|entry| entry.link.as_str())
+                .filter(|link| !link.trim().is_empty());
             // The ack charges what this frame draws, not what the note could have explained.
             drawn.push(*concept);
             concept_rows = concept_rows.child(concept_row(
                 theme,
+                lang,
                 &note_id,
                 *concept,
                 title,
                 summary,
                 best_practice,
+                link,
                 open == Some(*concept),
                 cx,
                 on_action,
@@ -506,12 +513,14 @@ pub(crate) fn live_syntax_note<T: 'static>(
 /// One concept: its title and summary, plus the best practice once the row is open.
 #[allow(clippy::too_many_arguments)]
 fn concept_row<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
+    lang: UiLang,
     note_id: &str,
     concept: u8,
     title: &str,
     summary: &str,
     best_practice: &str,
+    link: Option<&str>,
     expanded: bool,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
@@ -527,19 +536,31 @@ fn concept_row<T: 'static>(
                 .text_color(rgb(theme.text_primary))
                 .child(title.to_string()),
         )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(summary.to_string()),
-        );
+        .child(inline_url_text(
+            &format!("syntax-summary:{note_id}:{concept}"),
+            theme,
+            lang,
+            summary,
+            InlineTextStyle::body(11.5, theme.text_secondary),
+        ));
     if expanded {
-        body = body.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(theme.text_primary))
-                .child(best_practice.to_string()),
-        );
+        body = body.child(inline_url_text(
+            &format!("syntax-practice:{note_id}:{concept}"),
+            theme,
+            lang,
+            best_practice,
+            InlineTextStyle::body(11.5, theme.text_primary),
+        ));
+        if let Some(target) = link.and_then(format_url) {
+            body = body.child(div().flex().pt(px(2.0)).child(url_chip(
+                format!("syntax-doc:{note_id}:{concept}"),
+                theme,
+                lang,
+                &target,
+                TooltipPlacement::Top,
+                11.0,
+            )));
+        }
     }
     let note_id = note_id.to_string();
     let mut row = div()

@@ -62,8 +62,18 @@ pub(crate) fn clean_display_title(text: &str, lang: UiLang) -> String {
     truncate_title(title, TITLE_MAX_CHARS)
 }
 
-/// Keeps up to `max_chars` characters and appends an ellipsis when shortened.
+/// Keeps up to `max_chars` visual characters and appends an ellipsis when shortened.
+///
+/// Inline URLs are measured by their short display title length so prompts carrying
+/// long URLs are never sliced mid-URL before the UI renders them as short-title chips.
 pub(crate) fn truncate_title(title: &str, max_chars: usize) -> String {
+    if crate::ui::url_label::contains_inline_url(title) {
+        return truncate_title_with_urls(title, max_chars);
+    }
+    truncate_plain_title(title, max_chars)
+}
+
+fn truncate_plain_title(title: &str, max_chars: usize) -> String {
     if let Some((end, next)) = title.char_indices().nth(max_chars) {
         let head = &title[..end];
         let whole_words = if next.is_whitespace() {
@@ -75,6 +85,52 @@ pub(crate) fn truncate_title(title: &str, max_chars: usize) -> String {
         format!("{}…", whole_words.trim_end())
     } else {
         title.to_string()
+    }
+}
+
+fn truncate_title_with_urls(title: &str, max_chars: usize) -> String {
+    use crate::ui::url_label::{TextPart, format_url, split_inline_urls};
+
+    let parts = split_inline_urls(title);
+    let mut out = String::with_capacity(title.len());
+    let mut used = 0usize;
+    let mut truncated = false;
+
+    for part in parts {
+        match part {
+            TextPart::Plain(plain) => {
+                let len = plain.chars().count();
+                if used + len <= max_chars {
+                    out.push_str(plain);
+                    used += len;
+                } else {
+                    let rem = max_chars.saturating_sub(used);
+                    if rem > 0 {
+                        let cut = truncate_plain_title(plain, rem);
+                        out.push_str(cut.trim_end_matches('…'));
+                    }
+                    truncated = true;
+                    break;
+                }
+            }
+            TextPart::Url(raw) => {
+                let visual_len = format_url(raw)
+                    .map_or_else(|| raw.chars().count(), |f| f.short_title.chars().count());
+                if used + visual_len <= max_chars || out.trim().is_empty() {
+                    out.push_str(raw);
+                    used += visual_len;
+                } else {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if truncated {
+        format!("{}…", out.trim_end())
+    } else {
+        out
     }
 }
 
@@ -292,5 +348,11 @@ Fix checkout
     fn collapses_blank_lines_and_trims() {
         assert_eq!(plain_quote("\n\na\n\n\n\nb\n\n"), "a\n\nb");
         assert_eq!(plain_quote("- *"), "");
+    }
+
+    #[test]
+    fn title_with_long_urls_preserves_full_urls_using_short_visual_budget() {
+        let prompt = "Review https://github.com/poggufanz/rocky/pull/125 and check https://vercel.com/blog/design-engineering-at-vercel";
+        assert_eq!(clean_display_title(prompt, UiLang::En), prompt);
     }
 }

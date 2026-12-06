@@ -521,13 +521,32 @@ pub(crate) fn repo_name(card: &Card) -> Option<String> {
         .or_else(|| root_last_segment(&card.root))
 }
 
+pub(crate) fn card_repo_locator(card: &Card) -> Option<String> {
+    card.main_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let root = card.root.trim();
+            (!root.is_empty()).then_some(root)
+        })
+        .map(str::to_string)
+}
+
 fn root_last_segment(root: &str) -> Option<String> {
+    if let Some(formatted) = crate::ui::url_label::format_url(root) {
+        return Some(sanitize_single_line(&formatted.compact_title));
+    }
     let seg = root.trim().split(['/', '\\']).rfind(|s| !s.is_empty())?;
     let bytes = seg.as_bytes();
     if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return None;
     }
-    Some(sanitize_single_line(seg))
+    let clean = seg
+        .strip_suffix(".git")
+        .or_else(|| seg.strip_suffix(".GIT"))
+        .unwrap_or(seg);
+    (!clean.is_empty()).then(|| sanitize_single_line(clean))
 }
 
 pub(crate) fn last_path_segment(path: &str) -> String {

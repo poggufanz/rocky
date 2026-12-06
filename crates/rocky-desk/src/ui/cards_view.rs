@@ -24,7 +24,11 @@ use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
-    TooltipPlacement, TooltipRow, TooltipSpec, mono_font, via_cmd_badge, with_rocky_tooltip,
+    TooltipPlacement, TooltipRow, TooltipSpec, TooltipTone, mono_font, via_cmd_badge,
+    with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    InlineTextStyle, format_repo_display, inline_url_text, repo_tooltip_spec,
 };
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
@@ -400,35 +404,71 @@ fn activity_card<T: 'static>(
                         .child(relative_time(lang, data.now_ms, summary.updated_ms)),
                 ),
         )
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(13.5))
-                .text_color(rgb(if row.grace.is_some() {
+        .child(inline_url_text(
+            &format!("activity-title:{row_id}"),
+            theme,
+            lang,
+            &summary.title,
+            InlineTextStyle::medium(
+                13.5,
+                if row.grace.is_some() {
                     theme.text_secondary
                 } else {
                     theme.text_primary
-                }))
-                .child(summary.title.clone()),
-        );
-
-    let mut tags = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-        div()
-            .max_w_full()
-            .px(px(6.0))
-            .py(px(1.0))
-            .rounded(px(4.0))
-            .truncate()
-            .bg(rgb(theme.bg_sidebar))
-            .text_xs()
-            .text_color(rgb(theme.text_secondary))
-            .child(
-                summary
-                    .project
-                    .clone()
-                    .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
+                },
             ),
+        ));
+
+    let repo_display = format_repo_display(
+        summary.project.as_deref(),
+        summary
+            .project_locator
+            .as_deref()
+            .or(Some(summary.project_id.0.as_str())),
+        false,
     );
+    let repo_label = repo_display
+        .as_ref()
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo));
+    let repo_badge = div()
+        .id(SharedString::from(format!("card-repo:{row_id}")))
+        .flex()
+        .items_center()
+        .max_w_full()
+        .min_w_0()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(rgb(theme.bg_sidebar))
+        .text_xs()
+        .text_color(rgb(theme.text_secondary))
+        .child(div().min_w_0().truncate().child(repo_label));
+    let repo_el = if let Some(target) = repo_display
+        .as_ref()
+        .and_then(|d| d.tooltip_target.as_deref())
+    {
+        let context = repo_display
+            .as_ref()
+            .map(|d| d.context_title.as_str())
+            .unwrap_or(target);
+        with_rocky_tooltip(
+            format!("card-repo:{row_id}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            repo_tooltip_spec(context, Some(target), TooltipTone::Neutral),
+            repo_badge,
+        )
+    } else {
+        repo_badge.into_any_element()
+    };
+
+    let mut tags = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(repo_el);
     for (i, chip) in row.files.iter().enumerate() {
         tags = tags.child(file_chip(theme, lang, row_id, i, chip));
     }
@@ -524,11 +564,7 @@ fn file_chip(
             }
         }
         rows.extend(iter.map(TooltipRow::from));
-        let spec = TooltipSpec {
-            tone: crate::ui::tooltip::TooltipTone::Neutral,
-            shortcut: None,
-            rows,
-        };
+        let spec = TooltipSpec::from_rows(rows);
         return with_rocky_tooltip(
             format!("card-file:{card_id}:{idx}:tooltip"),
             TooltipPlacement::Top,
