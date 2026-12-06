@@ -12,7 +12,7 @@ use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr};
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{ThemeMode, ThemePalette, enter_frame_chrome};
-use crate::ui::tooltip::tooltip_view;
+use crate::ui::tooltip::{TooltipPlacement, rocky_tooltip};
 pub use crate::workspace_model::Tab;
 
 /// Bar height; also the caption button height.
@@ -155,7 +155,7 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeTo
         let label = TooltipLine::text(format!("{} (t)", tr(self.lang, &label)));
         // Keep keyboard focus when the mode-specific id resets the tooltip state.
         let focus = window.use_state(cx, |_, cx| cx.focus_handle().tab_index(0).tab_stop(true));
-        kit::button(
+        let button = kit::button(
             theme,
             theme_toggle_id(self.mode),
             String::new(),
@@ -176,8 +176,14 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeTo
                 .path(theme_toggle_icon(self.mode))
                 .size(px(14.0))
                 .text_color(rgb(theme.text_secondary)),
+        );
+        rocky_tooltip(
+            "titlebar-theme-toggle:tooltip",
+            TooltipPlacement::Bottom,
+            theme,
+            vec![label],
+            button,
         )
-        .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx))
     }
 }
 

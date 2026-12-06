@@ -676,9 +676,10 @@ fn star_button<T: 'static>(
     selected: bool,
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let step = star.step.clone();
     let side = hit_side(star.radius);
+    let tooltip_id = SharedString::from(format!("{id}:tooltip"));
     let button = hit_box(
         theme,
         star.kind,
@@ -699,7 +700,7 @@ fn star_button<T: 'static>(
     .on_click(cx.listener(move |this, _, window, cx| {
         on(this, AtlasAction::SelectStep(step.clone()), window, cx);
     }));
-    command_edit_tooltip(theme, lang, star.edited_files, button)
+    command_edit_tooltip(tooltip_id, theme, lang, star.edited_files, button)
 }
 
 pub(crate) fn legend(theme: &ThemePalette, lang: UiLang) -> Div {

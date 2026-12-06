@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, FontWeight, Hsla,
-    IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, div, point, px, quad,
-    rgb, size,
+    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, Entity, FontWeight,
+    Hsla, IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, deferred, div,
+    point, px, quad, rgb, size,
 };
 
 use super::subviews::{
@@ -56,7 +56,7 @@ use crate::ui::sidebar::{
 use crate::ui::subbar::{SUBBAR_H, activity_controls_fit_subbar, subbar, subbar_title};
 use crate::ui::theme::{HairlineExt, ThemePalette, enter_frame_chrome, hairline};
 use crate::ui::title_bar::{TITLE_BAR_H, Tab};
-use crate::ui::tooltip::back_button;
+use crate::ui::tooltip::{TooltipOverlayView, back_button, dismiss_tooltip};
 
 pub(super) const PAGE_PADDING: f32 = 12.0;
 const PULSE_BAR_GAP: f32 = 4.0;
@@ -374,12 +374,19 @@ impl Render for DeskView {
         self.last_motion_live = motion_live;
         self.last_maximized = maximized;
         self.ensure_subviews(cx);
+        let tooltip_overlay = self.ensure_tooltip_overlay(window, cx);
         self.sync_subviews(width, height, motion_live, maximized, cx);
-        self.sync_viewport_size(width, height);
+        let viewport_resized = self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Consent | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
+        let overlay_blocking =
+            harness_open || inspector_overlay || self.legend_popover_visible(width);
+        if viewport_resized || (overlay_blocking && !self.last_overlay_blocking_tooltips) {
+            tooltip_overlay.update(cx, |v, _| v.dismiss_silently());
+        }
+        self.last_overlay_blocking_tooltips = overlay_blocking;
         let (body, nav) = match view {
             View::Consent => {
                 let (el, nav) = consent_screen(
@@ -463,7 +470,8 @@ impl Render for DeskView {
                 theme.bg_canvas
             }))
             .text_color(rgb(theme.text_primary))
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                dismiss_tooltip(window, cx);
                 this.on_pointer_down(cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -478,11 +486,25 @@ impl Render for DeskView {
         } else if inspector_overlay {
             root = root.child(self.card_overlay(theme, now, cx));
         }
-        root
+        root.child(
+            deferred(div().absolute().inset_0().child(tooltip_overlay)).with_priority(usize::MAX),
+        )
     }
 }
 
 impl DeskView {
+    fn ensure_tooltip_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TooltipOverlayView> {
+        if let Some(overlay) = self.tooltip_overlay.as_ref() {
+            return overlay.clone();
+        }
+        let overlay = cx.new(|cx| TooltipOverlayView::new(window, cx));
+        self.tooltip_overlay = Some(overlay.clone());
+        overlay
+    }
     fn ensure_subviews(&mut self, cx: &mut Context<Self>) {
         if self.subviews.is_some() {
             return;
@@ -869,9 +891,10 @@ impl DeskView {
     }
 
     /// Closes the legend popover and clears its stored anchor whenever the window size changes.
-    pub(super) fn sync_viewport_size(&mut self, width: f32, height: f32) {
+    pub(super) fn sync_viewport_size(&mut self, width: f32, height: f32) -> bool {
         let current = (width, height);
-        if self.last_viewport_size.is_some_and(|prev| prev != current) {
+        let resized = self.last_viewport_size.is_some_and(|prev| prev != current);
+        if resized {
             self.legend_anchor_bounds.set(None);
             if self.atlas.legend_open {
                 self.atlas.legend_open = false;
@@ -879,6 +902,7 @@ impl DeskView {
             }
         }
         self.last_viewport_size = Some(current);
+        resized
     }
 
     /// True when the Timeline legend popover should paint and receive Escape (never over a modal or diff).
@@ -942,6 +966,9 @@ impl DeskView {
     ) {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
+        if matches!(key, "escape" | "tab") {
+            dismiss_tooltip(window, cx);
+        }
         if matches!(key, "tab" | "up" | "down" | "left" | "right") {
             self.keyboard_nav = true;
         }

@@ -1,18 +1,42 @@
-//! Bespoke GPUI tooltip component and shared monospace font / snippet line helpers.
+//! Bespoke element-anchored, smoothly animated GPUI tooltip engine and shared card helpers.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyView, App, Context, Div, FontWeight, HighlightStyle, Pixels, Rgba, SharedString, Stateful,
-    StyledText, Window, div, px, relative, rgb,
+    AnyElement, App, Bounds, Context, DispatchPhase, Display, Div, Element, ElementId, Entity,
+    FontWeight, Global, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, LayoutId, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, Point,
+    Position, Rgba, ScrollWheelEvent, SharedString, Size, Stateful, Style, StyledText,
+    Subscription, Task, WeakEntity, Window, WindowId, div, point, px, relative, rgb,
 };
 use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::motion;
-use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette, hairline, keyboard_focus_visible};
+use crate::ui::theme::{
+    HairlineExt, ThemeMode, ThemePalette, hairline, keyboard_focus_visible, tooltip_shadow,
+};
+
+/// Delay before showing a tooltip on a cold hover (no tooltip recently visible).
+pub(crate) const TOOLTIP_COLD_DELAY: Duration = Duration::from_millis(260);
+/// Fast handoff delay when moving across adjacent controls while warm.
+pub(crate) const TOOLTIP_WARM_DELAY: Duration = Duration::from_millis(35);
+/// Grace window after a tooltip was visible during which adjacent hovers stay warm.
+pub(crate) const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(280);
+/// Duration of the smooth directional pop-up entrance animation.
+pub(crate) const TOOLTIP_ENTER_DURATION: Duration = Duration::from_millis(motion::TOOLTIP_ENTER_MS);
+/// Duration of the graceful fade-out exit animation.
+pub(crate) const TOOLTIP_EXIT_DURATION: Duration = Duration::from_millis(motion::TOOLTIP_EXIT_MS);
+/// Gap between the hovered control's bounds and the tooltip card.
+pub(crate) const TOOLTIP_GAP_PX: f32 = 8.0;
+/// Minimum safety margin kept between the tooltip card and all four window edges.
+pub(crate) const TOOLTIP_VIEWPORT_MARGIN_PX: f32 = 10.0;
 
 /// Monospace family name for diffs, code snippets, symbols, and timeline numbers.
 pub(crate) fn mono_font() -> &'static str {
@@ -41,8 +65,49 @@ fn rgba_from_hex(hex: u32, alpha: f32) -> Rgba {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
         g: ((hex >> 8) & 0xFF) as f32 / 255.0,
         b: (hex & 0xFF) as f32 / 255.0,
-        a: alpha,
+        a: alpha.clamp(0.0, 1.0),
     }
+}
+
+fn rgba_scaled(color: Rgba, alpha: f32) -> Rgba {
+    Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: (color.a * alpha).clamp(0.0, 1.0),
+    }
+}
+
+fn hsla_scaled(mut color: Hsla, alpha: f32) -> Hsla {
+    color.a = (color.a * alpha).clamp(0.0, 1.0);
+    color
+}
+
+fn scaled_tooltip_shadows(
+    mode: ThemeMode,
+    opacity: f32,
+    shadow_scale: f32,
+) -> Vec<gpui::BoxShadow> {
+    let scale = shadow_scale.clamp(0.5, 1.0);
+    tooltip_shadow(mode)
+        .into_iter()
+        .map(|mut shadow| {
+            shadow.color = hsla_scaled(shadow.color, opacity);
+            shadow.offset = point(shadow.offset.x, px(f32::from(shadow.offset.y) * scale));
+            shadow.blur_radius = px((f32::from(shadow.blur_radius) * scale).max(1.0));
+            shadow
+        })
+        .collect()
+}
+
+/// Preferred side of the anchor control where the tooltip should appear.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TooltipPlacement {
+    #[default]
+    Top,
+    Bottom,
+    Right,
+    Left,
 }
 
 /// Optional semantic accent for status tooltips.
@@ -94,7 +159,7 @@ impl From<TooltipLine> for TooltipRow {
     }
 }
 
-/// Structured content and visual tone for a [`RockyTooltip`].
+/// Structured content and visual tone for a Rocky tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TooltipSpec {
     pub tone: TooltipTone,
@@ -151,6 +216,7 @@ impl TooltipSpec {
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_mono(mut self, text: impl Into<String>) -> Self {
         self.rows.push(TooltipRow::Mono(text.into()));
         self
@@ -256,58 +322,1280 @@ pub(crate) fn extract_trailing_shortcut(text: &str) -> (&str, Option<&str>) {
     (label, Some(token))
 }
 
-fn kbd_pill(theme: &ThemePalette, border_w: Pixels, key: String) -> Div {
+/// Computes the pixel-centered, auto-flipped, viewport-clamped top-left origin
+/// and resolved placement for a tooltip anchored to `anchor`.
+pub(crate) fn compute_tooltip_position(
+    anchor: Bounds<Pixels>,
+    tooltip_size: Size<Pixels>,
+    viewport: Size<Pixels>,
+    preferred: TooltipPlacement,
+) -> (Point<Pixels>, TooltipPlacement) {
+    let gap = px(TOOLTIP_GAP_PX);
+    let margin = px(TOOLTIP_VIEWPORT_MARGIN_PX);
+
+    let fits_top = anchor.top() - gap - tooltip_size.height >= margin;
+    let fits_bottom = anchor.bottom() + gap + tooltip_size.height <= viewport.height - margin;
+    let fits_left = anchor.left() - gap - tooltip_size.width >= margin;
+    let fits_right = anchor.right() + gap + tooltip_size.width <= viewport.width - margin;
+
+    let room_above = anchor.top();
+    let room_below = viewport.height - anchor.bottom();
+    let room_left = anchor.left();
+    let room_right = viewport.width - anchor.right();
+
+    let resolved = match preferred {
+        TooltipPlacement::Top => {
+            if !fits_top && (fits_bottom || room_below > room_above) {
+                TooltipPlacement::Bottom
+            } else {
+                TooltipPlacement::Top
+            }
+        }
+        TooltipPlacement::Bottom => {
+            if !fits_bottom && (fits_top || room_above > room_below) {
+                TooltipPlacement::Top
+            } else {
+                TooltipPlacement::Bottom
+            }
+        }
+        TooltipPlacement::Right => {
+            if !fits_right && (fits_left || room_left > room_right) {
+                TooltipPlacement::Left
+            } else {
+                TooltipPlacement::Right
+            }
+        }
+        TooltipPlacement::Left => {
+            if !fits_left && (fits_right || room_right > room_left) {
+                TooltipPlacement::Right
+            } else {
+                TooltipPlacement::Left
+            }
+        }
+    };
+
+    let (raw_x, raw_y) = match resolved {
+        TooltipPlacement::Top => (
+            anchor.left() + (anchor.size.width - tooltip_size.width) * 0.5,
+            anchor.top() - gap - tooltip_size.height,
+        ),
+        TooltipPlacement::Bottom => (
+            anchor.left() + (anchor.size.width - tooltip_size.width) * 0.5,
+            anchor.bottom() + gap,
+        ),
+        TooltipPlacement::Right => (
+            anchor.right() + gap,
+            anchor.top() + (anchor.size.height - tooltip_size.height) * 0.5,
+        ),
+        TooltipPlacement::Left => (
+            anchor.left() - gap - tooltip_size.width,
+            anchor.top() + (anchor.size.height - tooltip_size.height) * 0.5,
+        ),
+    };
+
+    let max_x = (viewport.width - margin - tooltip_size.width).max(margin);
+    let max_y = (viewport.height - margin - tooltip_size.height).max(margin);
+    let x = raw_x.clamp(margin, max_x);
+    let y = raw_y.clamp(margin, max_y);
+    (point(x, y), resolved)
+}
+
+/// Directional pop-up offset applied relative to the settled tooltip position.
+pub(crate) fn tooltip_travel_offset(placement: TooltipPlacement, travel_px: f32) -> Point<Pixels> {
+    match placement {
+        TooltipPlacement::Top => point(px(0.0), px(travel_px)),
+        TooltipPlacement::Bottom => point(px(0.0), px(-travel_px)),
+        TooltipPlacement::Right => point(px(-travel_px), px(0.0)),
+        TooltipPlacement::Left => point(px(travel_px), px(0.0)),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TooltipTarget {
+    pub id: SharedString,
+    pub anchor_bounds: Bounds<Pixels>,
+    pub placement: TooltipPlacement,
+    pub theme: &'static ThemePalette,
+    pub spec: TooltipSpec,
+}
+
+impl TooltipTarget {
+    fn visual_eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.anchor_bounds == other.anchor_bounds
+            && self.placement == other.placement
+            && std::ptr::eq(self.theme, other.theme)
+            && self.spec == other.spec
+    }
+}
+
+#[derive(Clone, Default)]
+enum TooltipPhase {
+    #[default]
+    Hidden,
+    Waiting {
+        target: TooltipTarget,
+        generation: u64,
+    },
+    Entering {
+        target: TooltipTarget,
+        started_at: Instant,
+        start_opacity: f32,
+        start_travel_frac: f32,
+    },
+    Settled {
+        target: TooltipTarget,
+    },
+    Exiting {
+        target: TooltipTarget,
+        started_at: Instant,
+        start_opacity: f32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HoverEffect {
+    pub needs_notify: bool,
+    pub schedule_delay: Option<(Duration, u64)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TooltipFrame {
+    pub target: TooltipTarget,
+    pub opacity: f32,
+    pub travel_px: f32,
+    pub shadow_scale: f32,
+    pub keep_animating: bool,
+}
+
+/// Pure, time-parameterized state machine for tooltip hover intent, warm-group
+/// handoff, smooth entrance/exit animation, and zero-tick rest states.
+#[derive(Default)]
+pub(crate) struct TooltipStateMachine {
+    phase: TooltipPhase,
+    last_visible_at: Option<Instant>,
+    generation: u64,
+}
+
+impl TooltipStateMachine {
+    fn is_warm(&self, now: Instant) -> bool {
+        matches!(
+            self.phase,
+            TooltipPhase::Entering { .. }
+                | TooltipPhase::Settled { .. }
+                | TooltipPhase::Exiting { .. }
+        ) || self
+            .last_visible_at
+            .is_some_and(|last| now.saturating_duration_since(last) <= TOOLTIP_WARM_WINDOW)
+    }
+
+    pub(crate) fn on_hover(
+        &mut self,
+        target: TooltipTarget,
+        now: Instant,
+        reduced_motion: bool,
+    ) -> HoverEffect {
+        match &mut self.phase {
+            TooltipPhase::Settled { target: current }
+            | TooltipPhase::Entering {
+                target: current, ..
+            } if current.id == target.id => {
+                let changed = !current.visual_eq(&target);
+                *current = target;
+                return HoverEffect {
+                    needs_notify: changed,
+                    schedule_delay: None,
+                };
+            }
+            TooltipPhase::Waiting {
+                target: current, ..
+            } if current.id == target.id => {
+                *current = target;
+                return HoverEffect {
+                    needs_notify: false,
+                    schedule_delay: None,
+                };
+            }
+            TooltipPhase::Exiting {
+                target: current,
+                started_at,
+                start_opacity,
+            } if current.id == target.id => {
+                let raw = now.saturating_duration_since(*started_at).as_secs_f32()
+                    / TOOLTIP_EXIT_DURATION.as_secs_f32();
+                let (cur_opacity, _, _) =
+                    motion::tooltip_exit_frame(raw, *start_opacity, reduced_motion);
+                self.last_visible_at = Some(now);
+                if reduced_motion {
+                    self.phase = TooltipPhase::Settled { target };
+                } else {
+                    self.phase = TooltipPhase::Entering {
+                        target,
+                        started_at: now,
+                        start_opacity: cur_opacity,
+                        start_travel_frac: (1.0 - cur_opacity).clamp(0.0, 1.0),
+                    };
+                }
+                return HoverEffect {
+                    needs_notify: true,
+                    schedule_delay: None,
+                };
+            }
+            _ => {}
+        }
+
+        let was_visible = matches!(
+            self.phase,
+            TooltipPhase::Entering { .. }
+                | TooltipPhase::Settled { .. }
+                | TooltipPhase::Exiting { .. }
+        );
+        if was_visible {
+            self.last_visible_at = Some(now);
+        }
+        let delay = if self.is_warm(now) {
+            TOOLTIP_WARM_DELAY
+        } else {
+            TOOLTIP_COLD_DELAY
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.phase = TooltipPhase::Waiting { target, generation };
+        HoverEffect {
+            needs_notify: was_visible,
+            schedule_delay: Some((delay, generation)),
+        }
+    }
+
+    pub(crate) fn on_delay_elapsed(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        reduced_motion: bool,
+    ) -> bool {
+        let matches_pending = matches!(
+            self.phase,
+            TooltipPhase::Waiting { generation: g, .. } if g == generation
+        );
+        if !matches_pending {
+            return false;
+        }
+        let TooltipPhase::Waiting { target, .. } = std::mem::take(&mut self.phase) else {
+            return false;
+        };
+        self.last_visible_at = Some(now);
+        if reduced_motion {
+            self.phase = TooltipPhase::Settled { target };
+        } else {
+            self.phase = TooltipPhase::Entering {
+                target,
+                started_at: now,
+                start_opacity: 0.0,
+                start_travel_frac: 1.0,
+            };
+        }
+        true
+    }
+
+    pub(crate) fn on_unhover(&mut self, now: Instant, reduced_motion: bool) -> bool {
+        match std::mem::take(&mut self.phase) {
+            TooltipPhase::Hidden => false,
+            TooltipPhase::Waiting { .. } => {
+                self.generation = self.generation.wrapping_add(1);
+                false
+            }
+            TooltipPhase::Settled { target } => {
+                self.last_visible_at = Some(now);
+                if reduced_motion {
+                    self.phase = TooltipPhase::Hidden;
+                } else {
+                    self.phase = TooltipPhase::Exiting {
+                        target,
+                        started_at: now,
+                        start_opacity: 1.0,
+                    };
+                }
+                true
+            }
+            TooltipPhase::Entering {
+                target,
+                started_at,
+                start_opacity,
+                start_travel_frac,
+            } => {
+                self.last_visible_at = Some(now);
+                if reduced_motion {
+                    self.phase = TooltipPhase::Hidden;
+                } else {
+                    let raw = now.saturating_duration_since(started_at).as_secs_f32()
+                        / TOOLTIP_ENTER_DURATION.as_secs_f32();
+                    let (cur_op, _, _) =
+                        motion::tooltip_enter_frame(raw, start_opacity, start_travel_frac, false);
+                    if cur_op <= 0.02 {
+                        self.phase = TooltipPhase::Hidden;
+                    } else {
+                        self.phase = TooltipPhase::Exiting {
+                            target,
+                            started_at: now,
+                            start_opacity: cur_op,
+                        };
+                    }
+                }
+                true
+            }
+            TooltipPhase::Exiting {
+                target,
+                started_at,
+                start_opacity,
+            } => {
+                self.phase = TooltipPhase::Exiting {
+                    target,
+                    started_at,
+                    start_opacity,
+                };
+                false
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_immediately(&mut self) -> bool {
+        let was_visible = matches!(
+            self.phase,
+            TooltipPhase::Entering { .. }
+                | TooltipPhase::Settled { .. }
+                | TooltipPhase::Exiting { .. }
+        );
+        if matches!(self.phase, TooltipPhase::Hidden) {
+            self.last_visible_at = None;
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = TooltipPhase::Hidden;
+        self.last_visible_at = None;
+        was_visible
+    }
+
+    pub(crate) fn sync_active_target(
+        &mut self,
+        id: &SharedString,
+        anchor_bounds: Bounds<Pixels>,
+        placement: TooltipPlacement,
+        theme: &'static ThemePalette,
+        spec: &TooltipSpec,
+    ) -> bool {
+        let (target, visible) = match &mut self.phase {
+            TooltipPhase::Waiting { target, .. } if &target.id == id => (target, false),
+            TooltipPhase::Entering { target, .. } | TooltipPhase::Settled { target }
+                if &target.id == id =>
+            {
+                (target, true)
+            }
+            _ => return false,
+        };
+        let changed = target.anchor_bounds != anchor_bounds
+            || target.placement != placement
+            || !std::ptr::eq(target.theme, theme)
+            || &target.spec != spec;
+        if changed {
+            target.anchor_bounds = anchor_bounds;
+            target.placement = placement;
+            target.theme = theme;
+            target.spec = spec.clone();
+        }
+        visible && changed
+    }
+
+    pub(crate) fn sample_frame(
+        &mut self,
+        now: Instant,
+        reduced_motion: bool,
+    ) -> Option<TooltipFrame> {
+        match &self.phase {
+            TooltipPhase::Hidden | TooltipPhase::Waiting { .. } => None,
+            TooltipPhase::Settled { target } => Some(TooltipFrame {
+                target: target.clone(),
+                opacity: 1.0,
+                travel_px: 0.0,
+                shadow_scale: 1.0,
+                keep_animating: false,
+            }),
+            TooltipPhase::Entering {
+                target,
+                started_at,
+                start_opacity,
+                start_travel_frac,
+            } => {
+                let raw = now.saturating_duration_since(*started_at).as_secs_f32()
+                    / TOOLTIP_ENTER_DURATION.as_secs_f32();
+                if reduced_motion || raw >= 1.0 {
+                    let target = target.clone();
+                    self.last_visible_at = Some(now);
+                    self.phase = TooltipPhase::Settled {
+                        target: target.clone(),
+                    };
+                    Some(TooltipFrame {
+                        target,
+                        opacity: 1.0,
+                        travel_px: 0.0,
+                        shadow_scale: 1.0,
+                        keep_animating: false,
+                    })
+                } else {
+                    let (opacity, travel_px, shadow_scale) =
+                        motion::tooltip_enter_frame(raw, *start_opacity, *start_travel_frac, false);
+                    self.last_visible_at = Some(now);
+                    Some(TooltipFrame {
+                        target: target.clone(),
+                        opacity,
+                        travel_px,
+                        shadow_scale,
+                        keep_animating: true,
+                    })
+                }
+            }
+            TooltipPhase::Exiting {
+                target,
+                started_at,
+                start_opacity,
+            } => {
+                let raw = now.saturating_duration_since(*started_at).as_secs_f32()
+                    / TOOLTIP_EXIT_DURATION.as_secs_f32();
+                if reduced_motion || raw >= 1.0 {
+                    self.phase = TooltipPhase::Hidden;
+                    None
+                } else {
+                    let (opacity, travel_px, shadow_scale) =
+                        motion::tooltip_exit_frame(raw, *start_opacity, false);
+                    Some(TooltipFrame {
+                        target: target.clone(),
+                        opacity,
+                        travel_px,
+                        shadow_scale,
+                        keep_animating: true,
+                    })
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_hidden(&self) -> bool {
+        matches!(self.phase, TooltipPhase::Hidden)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settled(&self) -> bool {
+        matches!(self.phase, TooltipPhase::Settled { .. })
+    }
+}
+
+/// Per-window registry mapping `WindowId` to its isolated [`TooltipOverlayView`].
+#[derive(Default)]
+struct TooltipHost {
+    overlays: HashMap<WindowId, WeakEntity<TooltipOverlayView>>,
+}
+
+impl Global for TooltipHost {}
+
+fn register_tooltip_overlay(
+    window_id: WindowId,
+    overlay: WeakEntity<TooltipOverlayView>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<TooltipHost>() {
+        cx.set_global(TooltipHost::default());
+    }
+    cx.update_global::<TooltipHost, _>(|host, _| {
+        host.overlays.retain(|_, weak| weak.is_upgradable());
+        host.overlays.insert(window_id, overlay);
+    });
+}
+
+fn tooltip_overlay_for(window: &Window, cx: &App) -> Option<Entity<TooltipOverlayView>> {
+    let host = cx.try_global::<TooltipHost>()?;
+    host.overlays
+        .get(&window.window_handle().window_id())
+        .and_then(WeakEntity::upgrade)
+}
+
+/// Immediately dismisses any active tooltip in `window` (used on Escape, tab switch,
+/// modal/legend open, sidebar collapse, or viewport resize).
+pub(crate) fn dismiss_tooltip(window: &Window, cx: &mut App) {
+    if let Some(overlay) = tooltip_overlay_for(window, cx) {
+        overlay.update(cx, |this, cx| this.dismiss_immediately(cx));
+    }
+}
+
+/// Isolated per-window overlay entity that owns tooltip hover intent, smooth
+/// 60 fps transitions, and top-priority rendering without re-rendering sibling views.
+pub(crate) struct TooltipOverlayView {
+    window_id: WindowId,
+    state: TooltipStateMachine,
+    pending_claim: Rc<RefCell<Option<TooltipTarget>>>,
+    delay_task: Option<Task<()>>,
+    _activation_sub: Option<Subscription>,
+}
+
+impl TooltipOverlayView {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let window_id = window.window_handle().window_id();
+        let weak = cx.entity().downgrade();
+        register_tooltip_overlay(window_id, weak, cx);
+        let sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.dismiss_immediately(cx);
+            }
+        });
+        Self {
+            window_id,
+            state: TooltipStateMachine::default(),
+            pending_claim: Rc::new(RefCell::new(None)),
+            delay_task: None,
+            _activation_sub: Some(sub),
+        }
+    }
+
+    fn ensure_registered(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let wid = window.window_handle().window_id();
+        let already = cx
+            .try_global::<TooltipHost>()
+            .and_then(|host| host.overlays.get(&wid))
+            .is_some_and(|w| w.entity_id() == cx.entity().entity_id());
+        if !already || self.window_id != wid {
+            self.window_id = wid;
+            register_tooltip_overlay(wid, cx.entity().downgrade(), cx);
+        }
+    }
+
+    fn stage_hover_claim(&self, target: TooltipTarget) {
+        *self.pending_claim.borrow_mut() = Some(target);
+    }
+
+    fn on_hover_claim(&mut self, target: TooltipTarget, cx: &mut Context<Self>) {
+        let effect = self
+            .state
+            .on_hover(target, Instant::now(), motion::prefers_reduced_motion());
+        if let Some((delay, generation)) = effect.schedule_delay {
+            self.delay_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = this.update(cx, |overlay, cx| {
+                    overlay.on_delay_elapsed(generation, cx);
+                });
+            }));
+        } else if !matches!(self.state.phase, TooltipPhase::Waiting { .. }) {
+            self.delay_task = None;
+        }
+        if effect.needs_notify {
+            cx.notify();
+        }
+    }
+
+    fn on_delay_elapsed(&mut self, generation: u64, cx: &mut Context<Self>) {
+        self.delay_task = None;
+        if self
+            .state
+            .on_delay_elapsed(generation, Instant::now(), motion::prefers_reduced_motion())
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_hover_none(&mut self, cx: &mut Context<Self>) {
+        self.delay_task = None;
+        if self
+            .state
+            .on_unhover(Instant::now(), motion::prefers_reduced_motion())
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_immediately(&mut self, cx: &mut Context<Self>) {
+        self.delay_task = None;
+        self.pending_claim.borrow_mut().take();
+        if self.state.dismiss_immediately() {
+            cx.notify();
+        }
+    }
+
+    /// Resets any active or pending tooltip before this overlay renders in the current frame.
+    pub(crate) fn dismiss_silently(&mut self) {
+        self.delay_task = None;
+        self.pending_claim.borrow_mut().take();
+        let _ = self.state.dismiss_immediately();
+    }
+
+    fn sync_active_target(
+        &mut self,
+        id: &SharedString,
+        anchor_bounds: Bounds<Pixels>,
+        placement: TooltipPlacement,
+        theme: &'static ThemePalette,
+        spec: &TooltipSpec,
+    ) -> bool {
+        self.state
+            .sync_active_target(id, anchor_bounds, placement, theme, spec)
+    }
+}
+
+impl Render for TooltipOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_registered(window, cx);
+        let frame = self
+            .state
+            .sample_frame(Instant::now(), motion::prefers_reduced_motion());
+        let child = frame.map(|frame| {
+            if frame.keep_animating {
+                window.request_animation_frame();
+            }
+            let card = render_tooltip_card(
+                frame.target.theme,
+                &frame.target.spec,
+                frame.opacity,
+                frame.shadow_scale,
+                window,
+            );
+            PositionedTooltipElement {
+                child: card.into_any_element(),
+                anchor_bounds: frame.target.anchor_bounds,
+                preferred: frame.target.placement,
+                travel_px: frame.travel_px,
+            }
+            .into_any_element()
+        });
+        TooltipOverlayLayer {
+            child,
+            overlay: cx.entity().downgrade(),
+            pending_claim: Rc::clone(&self.pending_claim),
+        }
+    }
+}
+
+/// Non-interactive overlay layer painted last (`deferred(usize::MAX)`) that resolves
+/// single-pass `Capture`-phase hover claims and dismisses tooltips on click/scroll/exit.
+struct TooltipOverlayLayer {
+    child: Option<AnyElement>,
+    overlay: WeakEntity<TooltipOverlayView>,
+    pending_claim: Rc<RefCell<Option<TooltipTarget>>>,
+}
+
+impl IntoElement for TooltipOverlayLayer {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for TooltipOverlayLayer {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = if let Some(child) = self.child.as_mut() {
+            child.request_layout(window, cx)
+        } else {
+            window.request_layout(Style::default(), None, cx)
+        };
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = self.child.as_mut() {
+            child.prepaint(window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let pending_move = Rc::clone(&self.pending_claim);
+        let overlay_move = self.overlay.clone();
+        window.on_mouse_event(move |_: &MouseMoveEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let claim = pending_move.borrow_mut().take();
+            let _ = overlay_move.update(cx, |this, cx| {
+                if let Some(target) = claim {
+                    this.on_hover_claim(target, cx);
+                } else {
+                    this.on_hover_none(cx);
+                }
+            });
+        });
+
+        let pending_down = Rc::clone(&self.pending_claim);
+        let overlay_down = self.overlay.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            pending_down.borrow_mut().take();
+            let _ = overlay_down.update(cx, |this, cx| this.dismiss_immediately(cx));
+        });
+
+        let pending_scroll = Rc::clone(&self.pending_claim);
+        let overlay_scroll = self.overlay.clone();
+        window.on_mouse_event(move |_: &ScrollWheelEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            pending_scroll.borrow_mut().take();
+            let _ = overlay_scroll.update(cx, |this, cx| this.dismiss_immediately(cx));
+        });
+
+        let pending_exit = Rc::clone(&self.pending_claim);
+        let overlay_exit = self.overlay.clone();
+        window.on_mouse_event(move |_: &MouseExitEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            pending_exit.borrow_mut().take();
+            let _ = overlay_exit.update(cx, |this, cx| this.on_hover_none(cx));
+        });
+
+        if let Some(child) = self.child.as_mut() {
+            child.paint(window, cx);
+        }
+    }
+}
+
+/// Measures the tooltip card during `request_layout` and positions it exact-pixel-centered
+/// against `anchor_bounds` with auto-flip, `10px` viewport clamping, and directional travel
+/// in a single `prepaint` pass (zero 1-frame jump, zero blocking hitboxes).
+struct PositionedTooltipElement {
+    child: AnyElement,
+    anchor_bounds: Bounds<Pixels>,
+    preferred: TooltipPlacement,
+    travel_px: f32,
+}
+
+impl IntoElement for PositionedTooltipElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for PositionedTooltipElement {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, LayoutId) {
+        let child_layout_id = self.child.request_layout(window, cx);
+        let style = Style {
+            position: Position::Absolute,
+            display: Display::Flex,
+            ..Style::default()
+        };
+        let layout_id = window.request_layout(style, [child_layout_id], cx);
+        (layout_id, child_layout_id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        child_layout_id: &mut LayoutId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let child_bounds = window.layout_bounds(*child_layout_id);
+        let viewport = window.viewport_size();
+        let (settled_origin, resolved) = compute_tooltip_position(
+            self.anchor_bounds,
+            child_bounds.size,
+            viewport,
+            self.preferred,
+        );
+        let travel = tooltip_travel_offset(resolved, self.travel_px);
+        let desired_origin = settled_origin + travel;
+
+        let scale = window.scale_factor().max(1.0);
+        let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+        let raw_offset = desired_origin - child_bounds.origin;
+        let offset = point(snap(raw_offset.x), snap(raw_offset.y));
+
+        window.with_element_offset(offset, |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut LayoutId,
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// Zero-layout-overhead element wrapper that captures its child's exact window-space
+/// bounds and reports hover to the window's [`TooltipOverlayView`].
+struct TooltipTrigger {
+    id: SharedString,
+    placement: TooltipPlacement,
+    theme: &'static ThemePalette,
+    spec: TooltipSpec,
+    child: AnyElement,
+}
+
+impl IntoElement for TooltipTrigger {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for TooltipTrigger {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = self.child.request_layout(window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Hitbox> {
+        let hitbox = if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
+            Some(window.insert_hitbox(bounds, HitboxBehavior::Normal))
+        } else {
+            None
+        };
+        if let Some(overlay) = tooltip_overlay_for(window, cx) {
+            let weak = overlay.downgrade();
+            let id = self.id.clone();
+            let placement = self.placement;
+            let theme = self.theme;
+            let spec = &self.spec;
+            let changed = overlay.update(cx, |this, _| {
+                this.sync_active_target(&id, bounds, placement, theme, spec)
+            });
+            if changed {
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                });
+            }
+        }
+        self.child.prepaint(window, cx);
+        hitbox
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        hitbox: &mut Option<Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(hitbox) = hitbox.clone() {
+            let id = self.id.clone();
+            let placement = self.placement;
+            let theme = self.theme;
+            let spec = self.spec.clone();
+            // Register BEFORE painting child so nested triggers write later in Capture phase
+            // and the innermost hovered control wins.
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if hitbox.is_hovered(window)
+                    && let Some(overlay) = tooltip_overlay_for(window, cx)
+                {
+                    overlay.read(cx).stage_hover_claim(TooltipTarget {
+                        id: id.clone(),
+                        anchor_bounds: bounds,
+                        placement,
+                        theme,
+                        spec: spec.clone(),
+                    });
+                }
+            });
+        }
+        self.child.paint(window, cx);
+    }
+}
+
+fn kbd_pill(theme: &ThemePalette, border_w: Pixels, key: String, opacity: f32) -> Div {
     div()
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
         .whitespace_nowrap()
+        .min_w(px(19.0))
+        .ml(px(8.0))
         .font_family(mono_font())
         .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)
         .line_height(relative(1.2))
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(rgb(theme.bg_tooltip_kbd))
+        .px(px(5.5))
+        .py(px(1.5))
+        .rounded(px(4.5))
+        .bg(rgba_from_hex(theme.bg_tooltip_kbd, opacity))
         .border(border_w)
-        .border_color(theme.border_tooltip_kbd)
-        .text_color(rgb(theme.text_tooltip_kbd))
+        .border_color(rgba_scaled(theme.border_tooltip_kbd, opacity))
+        .text_color(rgba_from_hex(theme.text_tooltip_kbd, opacity))
         .child(key)
 }
 
-fn inline_code_chip(theme: &ThemePalette, border_w: Pixels, code: String) -> Div {
+fn inline_code_chip(theme: &ThemePalette, border_w: Pixels, code: String, opacity: f32) -> Div {
     div()
         .font_family(mono_font())
         .text_size(px(11.0))
         .line_height(relative(1.3))
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(rgb(theme.bg_tooltip_kbd))
+        .px(px(5.5))
+        .py(px(1.5))
+        .rounded(px(4.5))
+        .bg(rgba_from_hex(theme.bg_tooltip_kbd, opacity))
         .border(border_w)
-        .border_color(theme.border_tooltip_kbd)
-        .text_color(rgb(theme.text_tooltip_kbd))
+        .border_color(rgba_scaled(theme.border_tooltip_kbd, opacity))
+        .text_color(rgba_from_hex(theme.text_tooltip_kbd, opacity))
         .child(code)
 }
 
-fn tone_dot(color: u32) -> Div {
+/// Single clean semantic status indicator: a crisp 6.5 px dot centered inside a soft 12 px halo.
+fn tone_dot(color: u32, opacity: f32) -> Div {
     div()
+        .flex()
         .flex_none()
-        .size(px(6.0))
+        .items_center()
+        .justify_center()
+        .size(px(12.0))
         .rounded_full()
-        .bg(rgb(color))
+        .bg(rgba_from_hex(color, 0.18 * opacity))
+        .child(
+            div()
+                .size(px(6.5))
+                .rounded_full()
+                .bg(rgba_from_hex(color, opacity)),
+        )
 }
 
-/// Bespoke elevated tooltip component for Rocky with semantic tone accents,
-/// primary/secondary/monospace hierarchy, inline `<kbd>` keycaps, and one-shot entrance motion.
+/// Renders the bespoke Rocky tooltip surface with explicit alpha across every visual
+/// channel (surface fill, sheen, hairline border, text, keycap, status dot, and shadows).
+fn render_tooltip_card(
+    theme: &'static ThemePalette,
+    spec: &TooltipSpec,
+    opacity: f32,
+    shadow_scale: f32,
+    window: &Window,
+) -> Div {
+    let opacity = opacity.clamp(0.0, 1.0);
+    let border_w = hairline(window);
+    let is_multiline = spec.rows.len() > 1;
+    let (pad_x, pad_y) = if is_multiline {
+        (px(12.0), px(8.0))
+    } else {
+        (px(11.0), px(6.5))
+    };
+    let tone_hex = spec.tone.dot_color(theme);
+    let primary_fg = rgba_from_hex(theme.text_tooltip_primary, opacity);
+    let secondary_fg = rgba_from_hex(theme.text_tooltip_secondary, opacity);
+
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .px(pad_x)
+        .py(pad_y);
+
+    for (index, row) in spec.rows.iter().enumerate() {
+        if index == 0 {
+            match row {
+                TooltipRow::Text { text, code } => {
+                    let (label, shortcut) = if let Some(explicit) = &spec.shortcut {
+                        (text.as_str(), Some(explicit.as_str()))
+                    } else if code.is_none() {
+                        extract_trailing_shortcut(text)
+                    } else {
+                        (text.as_str(), None)
+                    };
+                    let mut left = div().flex().items_center().gap(px(6.5)).min_w_0();
+                    if let Some(dot_color) = tone_hex {
+                        left = left.child(tone_dot(dot_color, opacity));
+                    }
+                    left = left.child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(relative(1.38))
+                            .text_color(primary_fg)
+                            .child(label.to_string()),
+                    );
+                    let mut primary = div().flex().items_center();
+                    if code.is_some() {
+                        primary = primary.flex_wrap().gap(px(6.0));
+                    } else {
+                        primary = primary.justify_between();
+                    }
+                    primary = primary.child(left);
+                    if let Some(code) = code {
+                        primary =
+                            primary.child(inline_code_chip(theme, border_w, code.clone(), opacity));
+                    }
+                    if let Some(key) = shortcut {
+                        primary =
+                            primary.child(kbd_pill(theme, border_w, key.to_string(), opacity));
+                    }
+                    content = content.child(primary);
+                }
+                TooltipRow::Mono(mono) => {
+                    let mut left = div().flex().items_center().gap(px(6.5)).min_w_0();
+                    if let Some(dot_color) = tone_hex {
+                        left = left.child(tone_dot(dot_color, opacity));
+                    }
+                    left = left.child(
+                        div()
+                            .min_w_0()
+                            .font_family(mono_font())
+                            .text_size(px(11.5))
+                            .line_height(relative(1.38))
+                            .text_color(primary_fg)
+                            .child(mono.clone()),
+                    );
+                    let mut primary = div().flex().items_center().justify_between().child(left);
+                    if let Some(key) = &spec.shortcut {
+                        primary = primary.child(kbd_pill(theme, border_w, key.clone(), opacity));
+                    }
+                    content = content.child(primary);
+                }
+            }
+        } else {
+            match row {
+                TooltipRow::Text { text, code } => {
+                    if let Some(code) = code {
+                        content = content.child(
+                            div()
+                                .mt(px(2.5))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::NORMAL)
+                                .line_height(relative(1.38))
+                                .text_color(secondary_fg)
+                                .child(div().min_w_0().child(text.clone()))
+                                .child(inline_code_chip(theme, border_w, code.clone(), opacity)),
+                        );
+                    } else {
+                        content = content.child(
+                            div()
+                                .mt(px(2.5))
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::NORMAL)
+                                .line_height(relative(1.38))
+                                .text_color(secondary_fg)
+                                .child(text.clone()),
+                        );
+                    }
+                }
+                TooltipRow::Mono(mono) => {
+                    content = content.child(
+                        div()
+                            .mt(px(3.5))
+                            .min_w_0()
+                            .font_family(mono_font())
+                            .text_size(px(11.0))
+                            .line_height(relative(1.38))
+                            .text_color(secondary_fg)
+                            .child(mono.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut card = div()
+        .relative()
+        .flex()
+        .max_w(px(290.0))
+        .rounded(px(8.0))
+        .bg(rgba_from_hex(theme.bg_tooltip, opacity))
+        .border(border_w)
+        .border_color(rgba_scaled(theme.border_tooltip, opacity))
+        .shadow(scaled_tooltip_shadows(theme.mode(), opacity, shadow_scale));
+
+    if theme.mode() == ThemeMode::Dark {
+        card = card.child(
+            div()
+                .absolute()
+                .top(border_w)
+                .left(px(7.0))
+                .right(px(7.0))
+                .h(px(1.0))
+                .bg(Rgba {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: (0.06 * opacity).clamp(0.0, 1.0),
+                }),
+        );
+    }
+
+    card.child(content)
+}
+
+/// Wraps `child` in an element-anchored Rocky tooltip trigger without altering `child`'s layout.
+pub(crate) fn with_rocky_tooltip(
+    id: impl Into<SharedString>,
+    placement: TooltipPlacement,
+    theme: &'static ThemePalette,
+    spec: TooltipSpec,
+    child: impl IntoElement,
+) -> AnyElement {
+    TooltipTrigger {
+        id: id.into(),
+        placement,
+        theme,
+        spec,
+        child: child.into_any_element(),
+    }
+    .into_any_element()
+}
+
+/// Convenience helper for line-based tooltips anchored at `placement`.
+pub(crate) fn rocky_tooltip(
+    id: impl Into<SharedString>,
+    placement: TooltipPlacement,
+    theme: &'static ThemePalette,
+    lines: Vec<TooltipLine>,
+    child: impl IntoElement,
+) -> AnyElement {
+    with_rocky_tooltip(id, placement, theme, TooltipSpec::from_lines(lines), child)
+}
+
+/// Attaches a live-updating, element-anchored tooltip defaulting to [`TooltipPlacement::Top`].
+pub(crate) fn live_tooltip(
+    key: impl Into<SharedString>,
+    theme: &'static ThemePalette,
+    lines: Vec<TooltipLine>,
+    target: impl IntoElement,
+) -> AnyElement {
+    rocky_tooltip(key, TooltipPlacement::Top, theme, lines, target)
+}
+
+/// Attaches a live-updating, element-anchored tooltip with a structured [`TooltipSpec`],
+/// defaulting to [`TooltipPlacement::Top`].
+pub(crate) fn live_tooltip_spec(
+    key: impl Into<SharedString>,
+    theme: &'static ThemePalette,
+    spec: TooltipSpec,
+    target: impl IntoElement,
+) -> AnyElement {
+    with_rocky_tooltip(key, TooltipPlacement::Top, theme, spec, target)
+}
+
+/// Attaches a command-edit file-count tooltip when `n > 0`.
+pub(crate) fn command_edit_tooltip(
+    id: impl Into<SharedString>,
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    n: usize,
+    target: impl IntoElement,
+) -> AnyElement {
+    if n > 0 {
+        let text = TooltipLine::text(card_text(lang, &CardMsg::CommandEditedFiles { n }));
+        rocky_tooltip(id, TooltipPlacement::Top, theme, vec![text], target)
+    } else {
+        target.into_any_element()
+    }
+}
+
+/// Compatibility model wrapper preserved for unit tests that verify in-place tooltip syncing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct RockyTooltip {
     instance_id: u64,
     theme: &'static ThemePalette,
     spec: TooltipSpec,
 }
 
-/// Compatibility alias for existing call sites and tests.
+/// Compatibility alias for existing unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub type CardTooltip = RockyTooltip;
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl RockyTooltip {
     pub(crate) fn new(theme: &'static ThemePalette, lines: Vec<TooltipLine>) -> Self {
         Self::from_spec(theme, TooltipSpec::from_lines(lines))
@@ -337,267 +1625,6 @@ impl RockyTooltip {
         self.spec = spec.clone();
         true
     }
-}
-
-impl Render for RockyTooltip {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let border_w = hairline(window);
-        let is_multiline = self.spec.rows.len() > 1;
-        let py_val = if is_multiline { px(6.5) } else { px(5.5) };
-        let tone_hex = self.spec.tone.dot_color(theme);
-
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(2.5))
-            .py(py_val);
-        content = if tone_hex.is_some() {
-            content.pl(px(11.0)).pr(px(10.0))
-        } else {
-            content.px(px(10.0))
-        };
-
-        for (index, row) in self.spec.rows.iter().enumerate() {
-            if index == 0 {
-                match row {
-                    TooltipRow::Text { text, code } => {
-                        let (label, shortcut) = if let Some(explicit) = &self.spec.shortcut {
-                            (text.as_str(), Some(explicit.as_str()))
-                        } else if code.is_none() {
-                            extract_trailing_shortcut(text)
-                        } else {
-                            (text.as_str(), None)
-                        };
-                        let mut left = div().flex().items_center().gap(px(6.5)).min_w_0();
-                        if let Some(dot_color) = tone_hex {
-                            left = left.child(tone_dot(dot_color));
-                        }
-                        left = left.child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .line_height(relative(1.38))
-                                .text_color(rgb(theme.text_tooltip_primary))
-                                .child(label.to_string()),
-                        );
-                        let mut primary = div().flex().items_center().gap(px(8.0));
-                        if code.is_some() {
-                            primary = primary.flex_wrap();
-                        } else {
-                            primary = primary.justify_between();
-                        }
-                        primary = primary.child(left);
-                        if let Some(code) = code {
-                            primary =
-                                primary.child(inline_code_chip(theme, border_w, code.clone()));
-                        }
-                        if let Some(key) = shortcut {
-                            primary = primary.child(kbd_pill(theme, border_w, key.to_string()));
-                        }
-                        content = content.child(primary);
-                    }
-                    TooltipRow::Mono(mono) => {
-                        let mut left = div().flex().items_center().gap(px(6.5)).min_w_0();
-                        if let Some(dot_color) = tone_hex {
-                            left = left.child(tone_dot(dot_color));
-                        }
-                        left = left.child(
-                            div()
-                                .min_w_0()
-                                .font_family(mono_font())
-                                .text_size(px(11.5))
-                                .line_height(relative(1.38))
-                                .text_color(rgb(theme.text_tooltip_primary))
-                                .child(mono.clone()),
-                        );
-                        let mut primary = div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(left);
-                        if let Some(key) = &self.spec.shortcut {
-                            primary = primary.child(kbd_pill(theme, border_w, key.clone()));
-                        }
-                        content = content.child(primary);
-                    }
-                }
-            } else {
-                match row {
-                    TooltipRow::Text { text, code } => {
-                        if let Some(code) = code {
-                            content = content.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .line_height(relative(1.38))
-                                    .text_color(rgb(theme.text_tooltip_secondary))
-                                    .child(div().min_w_0().child(text.clone()))
-                                    .child(inline_code_chip(theme, border_w, code.clone())),
-                            );
-                        } else {
-                            content = content.child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .line_height(relative(1.38))
-                                    .text_color(rgb(theme.text_tooltip_secondary))
-                                    .child(text.clone()),
-                            );
-                        }
-                    }
-                    TooltipRow::Mono(mono) => {
-                        content = content.child(
-                            div()
-                                .min_w_0()
-                                .mt(px(2.0))
-                                .font_family(mono_font())
-                                .text_size(px(11.0))
-                                .line_height(relative(1.38))
-                                .text_color(rgb(theme.text_tooltip_secondary))
-                                .child(mono.clone()),
-                        );
-                    }
-                }
-            }
-        }
-
-        let mut card = div()
-            .relative()
-            .flex()
-            .max_w(px(300.0))
-            .rounded(px(7.0))
-            .bg(rgb(theme.bg_tooltip))
-            .border(border_w)
-            .border_color(theme.border_tooltip)
-            .shadow(theme.tooltip_shadow());
-
-        if let Some(hex) = tone_hex {
-            let bar_alpha = if theme.mode() == ThemeMode::Dark {
-                0.78
-            } else {
-                0.82
-            };
-            card = card.child(
-                div()
-                    .absolute()
-                    .left(px(3.0))
-                    .top(px(5.0))
-                    .bottom(px(5.0))
-                    .w(px(2.0))
-                    .rounded_full()
-                    .bg(rgba_from_hex(hex, bar_alpha)),
-            );
-        }
-
-        card = card.child(content);
-
-        let animated = motion::tooltip_enter(
-            card,
-            SharedString::from(format!("rocky-tooltip-enter:{}", self.instance_id)),
-        );
-
-        // GPUI 0.2.2 anchors tooltips at `mouse_position + (1px, 1px)` and flips across
-        // the cursor near viewport edges; transparent padding clears the pointer on all sides.
-        div()
-            .pt(px(12.0))
-            .pl(px(10.0))
-            .pr(px(8.0))
-            .pb(px(8.0))
-            .child(animated)
-    }
-}
-
-/// Builds a GPUI [`AnyView`] tooltip from [`TooltipLine`] entries.
-pub fn tooltip_view(
-    theme: &'static ThemePalette,
-    lines: Vec<TooltipLine>,
-    _window: &mut Window,
-    cx: &mut App,
-) -> AnyView {
-    cx.new(|_| RockyTooltip::new(theme, lines)).into()
-}
-
-/// Builds a GPUI [`AnyView`] tooltip from a structured [`TooltipSpec`].
-pub fn tooltip_spec_view(
-    theme: &'static ThemePalette,
-    spec: TooltipSpec,
-    _window: &mut Window,
-    cx: &mut App,
-) -> AnyView {
-    cx.new(|_| RockyTooltip::from_spec(theme, spec)).into()
-}
-
-/// Attaches a live-updating, theme-aware [`RockyTooltip`] to `target` without
-/// changing `target`'s element ID. Keeping the owner stable preserves focus
-/// and avoids GPUI's stale/leaked `ActiveTooltip` cycle across status updates.
-pub(crate) fn live_tooltip(
-    key: impl Into<SharedString>,
-    theme: &'static ThemePalette,
-    lines: Vec<TooltipLine>,
-    target: Stateful<Div>,
-) -> impl IntoElement {
-    live_tooltip_spec(key, theme, TooltipSpec::from_lines(lines), target)
-}
-
-/// Attaches a live-updating, theme-aware [`RockyTooltip`] with a structured [`TooltipSpec`].
-pub(crate) fn live_tooltip_spec(
-    key: impl Into<SharedString>,
-    theme: &'static ThemePalette,
-    spec: TooltipSpec,
-    target: Stateful<Div>,
-) -> impl IntoElement {
-    LiveTooltip {
-        key: key.into(),
-        theme,
-        spec,
-        target,
-    }
-}
-
-#[derive(gpui::IntoElement)]
-struct LiveTooltip {
-    key: SharedString,
-    theme: &'static ThemePalette,
-    spec: TooltipSpec,
-    target: Stateful<Div>,
-}
-
-impl RenderOnce for LiveTooltip {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = self.theme;
-        let spec = self.spec;
-        let tooltip = window.use_keyed_state(self.key, cx, |_, _| {
-            RockyTooltip::from_spec(theme, spec.clone())
-        });
-        // Update in place during layout before `Window::prepaint_tooltip` renders
-        // `RockyTooltip`; avoiding `cx.notify()` prevents redundant view re-renders.
-        tooltip.update(cx, |tip, _| {
-            tip.sync_spec(theme, &spec);
-        });
-        self.target.tooltip(move |_, _| tooltip.clone().into())
-    }
-}
-
-pub(crate) fn command_edit_tooltip(
-    theme: &'static ThemePalette,
-    lang: UiLang,
-    n: usize,
-    target: Stateful<Div>,
-) -> Stateful<Div> {
-    target.when(n > 0, |target| {
-        let text = TooltipLine::text(card_text(lang, &CardMsg::CommandEditedFiles { n }));
-        target.tooltip(move |window, cx| tooltip_view(theme, vec![text.clone()], window, cx))
-    })
 }
 
 pub(crate) fn back_button<T: 'static>(
@@ -777,8 +1804,20 @@ pub(crate) fn diff_code_line(theme: &ThemePalette, tone: DiffLineTone, text: Str
 
 #[cfg(test)]
 mod tests {
+    use gpui::size;
+
     use super::*;
     use crate::ui::theme::ThemeMode;
+
+    fn sample_target(id: &'static str, placement: TooltipPlacement) -> TooltipTarget {
+        TooltipTarget {
+            id: SharedString::from(id),
+            anchor_bounds: Bounds::new(point(px(100.0), px(100.0)), size(px(32.0), px(32.0))),
+            placement,
+            theme: ThemeMode::Dark.palette(),
+            spec: TooltipSpec::text(id),
+        }
+    }
 
     #[test]
     fn rocky_tooltip_sync_updates_in_place_only_when_theme_or_spec_changes() {
@@ -802,22 +1841,15 @@ mod tests {
         assert!(std::ptr::eq(tip.theme, dark));
         assert_eq!(tip.spec, TooltipSpec::from_lines(working.clone()));
 
-        // Identical input is a no-op.
         assert!(!tip.sync(dark, &working));
-
-        // Repeated status transitions reuse and update the same tooltip in place.
         assert!(tip.sync(dark, &needs_you));
         assert_eq!(tip.spec, TooltipSpec::from_lines(needs_you.clone()));
         assert!(!tip.sync(dark, &needs_you));
-
         assert!(tip.sync(dark, &done));
         assert_eq!(tip.spec, TooltipSpec::from_lines(done.clone()));
         assert!(!tip.sync(dark, &done));
-
         assert!(tip.sync(dark, &working));
         assert_eq!(tip.spec, TooltipSpec::from_lines(working.clone()));
-
-        // Live theme switch updates the active palette in place without resetting instance_id.
         assert!(tip.sync(light, &working));
         assert!(std::ptr::eq(tip.theme, light));
         assert_eq!(tip.instance_id, initial_id);
@@ -938,5 +1970,195 @@ mod tests {
             TooltipTone::from_status(Status::Ended),
             TooltipTone::Neutral
         );
+    }
+
+    #[test]
+    fn positioning_centers_on_all_four_sides() {
+        let viewport = size(px(1120.0), px(720.0));
+        let anchor = Bounds::new(point(px(400.0), px(300.0)), size(px(40.0), px(30.0)));
+        let tip = size(px(140.0), px(32.0));
+
+        let (pos, resolved) =
+            compute_tooltip_position(anchor, tip, viewport, TooltipPlacement::Top);
+        assert_eq!(resolved, TooltipPlacement::Top);
+        assert_eq!(pos, point(px(350.0), px(260.0)));
+
+        let (pos, resolved) =
+            compute_tooltip_position(anchor, tip, viewport, TooltipPlacement::Bottom);
+        assert_eq!(resolved, TooltipPlacement::Bottom);
+        assert_eq!(pos, point(px(350.0), px(338.0)));
+
+        let (pos, resolved) =
+            compute_tooltip_position(anchor, tip, viewport, TooltipPlacement::Right);
+        assert_eq!(resolved, TooltipPlacement::Right);
+        assert_eq!(pos, point(px(448.0), px(299.0)));
+
+        let (pos, resolved) =
+            compute_tooltip_position(anchor, tip, viewport, TooltipPlacement::Left);
+        assert_eq!(resolved, TooltipPlacement::Left);
+        assert_eq!(pos, point(px(252.0), px(299.0)));
+    }
+
+    #[test]
+    fn positioning_auto_flips_and_clamps_to_viewport_margin() {
+        let viewport = size(px(1120.0), px(720.0));
+        let tip = size(px(160.0), px(32.0));
+
+        // Near top edge: Top flips to Bottom.
+        let top_anchor = Bounds::new(point(px(300.0), px(8.0)), size(px(28.0), px(28.0)));
+        let (pos, resolved) =
+            compute_tooltip_position(top_anchor, tip, viewport, TooltipPlacement::Top);
+        assert_eq!(resolved, TooltipPlacement::Bottom);
+        assert_eq!(pos.y, px(44.0));
+
+        // Near bottom edge: Bottom flips to Top.
+        let bot_anchor = Bounds::new(point(px(300.0), px(686.0)), size(px(28.0), px(28.0)));
+        let (pos, resolved) =
+            compute_tooltip_position(bot_anchor, tip, viewport, TooltipPlacement::Bottom);
+        assert_eq!(resolved, TooltipPlacement::Top);
+        assert_eq!(pos.y, px(646.0));
+
+        // Near right edge (e.g. top-right theme toggle): Bottom stays Bottom, X clamps with 10px margin.
+        let right_top = Bounds::new(point(px(970.0), px(6.0)), size(px(28.0), px(28.0)));
+        let (pos, resolved) =
+            compute_tooltip_position(right_top, tip, viewport, TooltipPlacement::Bottom);
+        assert_eq!(resolved, TooltipPlacement::Bottom);
+        assert!(pos.x + tip.width <= viewport.width - px(TOOLTIP_VIEWPORT_MARGIN_PX));
+        assert_eq!(pos.y, px(42.0));
+
+        // Very close to right edge: Right flips to Left.
+        let far_right = Bounds::new(point(px(1080.0), px(300.0)), size(px(28.0), px(28.0)));
+        let (pos, resolved) =
+            compute_tooltip_position(far_right, tip, viewport, TooltipPlacement::Right);
+        assert_eq!(resolved, TooltipPlacement::Left);
+        assert_eq!(pos.x, px(1080.0 - TOOLTIP_GAP_PX - 160.0));
+
+        // Very close to left edge: Left flips to Right.
+        let far_left = Bounds::new(point(px(10.0), px(300.0)), size(px(28.0), px(28.0)));
+        let (pos, resolved) =
+            compute_tooltip_position(far_left, tip, viewport, TooltipPlacement::Left);
+        assert_eq!(resolved, TooltipPlacement::Right);
+        assert_eq!(pos.x, px(10.0 + 28.0 + TOOLTIP_GAP_PX));
+
+        // Left-edge horizontal clamp keeps 10px margin on Bottom placement.
+        let near_left = Bounds::new(point(px(8.0), px(40.0)), size(px(28.0), px(28.0)));
+        let (pos, resolved) =
+            compute_tooltip_position(near_left, tip, viewport, TooltipPlacement::Bottom);
+        assert_eq!(resolved, TooltipPlacement::Bottom);
+        assert_eq!(pos.x, px(TOOLTIP_VIEWPORT_MARGIN_PX));
+    }
+
+    #[test]
+    fn state_machine_lifecycle_cold_enter_settle_exit_and_warm_handoff() {
+        let mut sm = TooltipStateMachine::default();
+        let t0 = Instant::now();
+
+        // Cold hover schedules 260ms delay and renders nothing while waiting.
+        let eff = sm.on_hover(sample_target("a", TooltipPlacement::Bottom), t0, false);
+        assert!(!eff.needs_notify);
+        let (delay, gen1) = eff.schedule_delay.expect("cold delay scheduled");
+        assert_eq!(delay, TOOLTIP_COLD_DELAY);
+        assert!(sm.sample_frame(t0, false).is_none());
+
+        // Delay elapses -> Entering.
+        let t1 = t0 + TOOLTIP_COLD_DELAY;
+        assert!(sm.on_delay_elapsed(gen1, t1, false));
+
+        // Mid-animation (~90ms into 220ms): intermediate opacity & travel, still animating.
+        let mid = sm
+            .sample_frame(t1 + Duration::from_millis(90), false)
+            .expect("mid-enter frame");
+        assert!(mid.opacity > 0.1 && mid.opacity < 0.99);
+        assert!(mid.travel_px > 0.0 && mid.travel_px < motion::TOOLTIP_ENTER_TRAVEL_PX);
+        assert!(mid.keep_animating);
+
+        // At >= 220ms: settles cleanly with zero ticks.
+        let settled = sm
+            .sample_frame(t1 + TOOLTIP_ENTER_DURATION, false)
+            .expect("settled frame");
+        assert_eq!(settled.opacity, 1.0);
+        assert_eq!(settled.travel_px, 0.0);
+        assert_eq!(settled.shadow_scale, 1.0);
+        assert!(!settled.keep_animating);
+        assert!(sm.is_settled());
+
+        // Unhover -> Exiting fade-out over 130ms -> Hidden with zero ticks.
+        let t2 = t1 + Duration::from_millis(500);
+        assert!(sm.on_unhover(t2, false));
+        let mid_exit = sm
+            .sample_frame(t2 + Duration::from_millis(60), false)
+            .expect("mid-exit frame");
+        assert!(mid_exit.opacity > 0.0 && mid_exit.opacity < 1.0);
+        assert!(mid_exit.travel_px > 0.0);
+        assert!(mid_exit.keep_animating);
+
+        let t3 = t2 + TOOLTIP_EXIT_DURATION;
+        assert!(sm.sample_frame(t3, false).is_none());
+        assert!(sm.is_hidden());
+
+        // Hovering an adjacent control within warm window (280ms) uses fast 35ms handoff!
+        let t4 = t2 + Duration::from_millis(200);
+        let warm = sm.on_hover(sample_target("b", TooltipPlacement::Right), t4, false);
+        let (warm_delay, gen2) = warm.schedule_delay.expect("warm delay scheduled");
+        assert_eq!(warm_delay, TOOLTIP_WARM_DELAY);
+        assert_ne!(gen1, gen2);
+        assert!(!sm.on_delay_elapsed(gen1, t4 + warm_delay, false));
+        assert!(sm.on_delay_elapsed(gen2, t4 + warm_delay, false));
+    }
+
+    #[test]
+    fn state_machine_respects_reduced_motion_and_immediate_dismiss() {
+        let mut sm = TooltipStateMachine::default();
+        let t0 = Instant::now();
+
+        let eff = sm.on_hover(sample_target("rm", TooltipPlacement::Top), t0, true);
+        let (_, gen1) = eff.schedule_delay.expect("delay scheduled");
+        assert!(sm.on_delay_elapsed(gen1, t0 + TOOLTIP_COLD_DELAY, true));
+
+        let frame = sm
+            .sample_frame(t0 + TOOLTIP_COLD_DELAY, true)
+            .expect("instant settled frame");
+        assert_eq!(frame.opacity, 1.0);
+        assert_eq!(frame.travel_px, 0.0);
+        assert!(!frame.keep_animating);
+        assert!(sm.is_settled());
+
+        // Reduced-motion unhover hides immediately with zero exit frames.
+        assert!(sm.on_unhover(t0 + Duration::from_secs(1), true));
+        assert!(sm.is_hidden());
+        assert!(sm.sample_frame(t0 + Duration::from_secs(1), true).is_none());
+
+        // Immediate dismiss clears active tooltip and resets warm window.
+        let t_later = t0 + Duration::from_secs(5);
+        let eff2 = sm.on_hover(sample_target("d", TooltipPlacement::Top), t_later, false);
+        let (_, gen2) = eff2.schedule_delay.expect("cold delay");
+        assert!(sm.on_delay_elapsed(gen2, t_later + TOOLTIP_COLD_DELAY, false));
+        assert!(sm.dismiss_immediately());
+        assert!(sm.is_hidden());
+        let after_dismiss = sm.on_hover(
+            sample_target("e", TooltipPlacement::Top),
+            t_later + TOOLTIP_COLD_DELAY + Duration::from_millis(50),
+            false,
+        );
+        assert_eq!(
+            after_dismiss.schedule_delay.map(|(d, _)| d),
+            Some(TOOLTIP_COLD_DELAY)
+        );
+    }
+
+    #[test]
+    fn scaled_tooltip_shadows_always_keep_non_zero_blur_radius() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for (op, scale) in [(0.0, 0.55), (0.5, 0.75), (1.0, 1.0)] {
+                let shadows = scaled_tooltip_shadows(mode, op, scale);
+                assert!(shadows.len() >= 2);
+                for shadow in shadows {
+                    assert!(
+                        shadow.blur_radius > px(0.0),
+                        "blur_radius must remain strictly > 0.0"
+                    );
+                }
+            }
+        }
     }
 }

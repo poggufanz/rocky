@@ -23,7 +23,9 @@ use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{TooltipSpec, mono_font, tooltip_spec_view, tooltip_view};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipSpec, mono_font, rocky_tooltip, with_rocky_tooltip,
+};
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
     theme: &'static ThemePalette,
@@ -330,10 +332,6 @@ fn panel<T: 'static>(
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
             }))
-            .tooltip({
-                let lines = vec![TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest))];
-                move |window, cx| tooltip_view(theme, lines.clone(), window, cx)
-            })
             .child(
                 div()
                     .min_w_0()
@@ -365,7 +363,13 @@ fn panel<T: 'static>(
                     .child(lane.short_id.clone()),
             );
         }
-        panel = panel.child(label);
+        panel = panel.child(rocky_tooltip(
+            format!("flow-lane-{i}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            vec![TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest))],
+            label,
+        ));
     }
 
     let file_count = graph.files.len();
@@ -398,43 +402,47 @@ fn panel<T: 'static>(
                 tip_spec.with_line(card_text(lang, &CardMsg::FlowReadBy { n: file.readers }));
         }
         tip_spec = tip_spec.with_line(card_text(lang, &CardMsg::FlowOpenLatest));
-        panel = panel.child(
-            file_row_shell(theme, file)
-                .id(SharedString::from(format!("flow-file-{i}")))
-                .tab_index(0)
-                .absolute()
-                .right_0()
-                .top(px(y - ROW_H / 2.0))
-                .w(relative(RIGHT_FRAC))
-                .h(px(ROW_H))
-                .flex()
-                .items_center()
-                .pl(px(14.0))
-                .pr(px(12.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                .focus(|s| theme.focus_style(s))
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    on_hover(this, FlowHover::File(i), *hovered, cx);
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
-                }))
-                .tooltip(move |window, cx| tooltip_spec_view(theme, tip_spec.clone(), window, cx))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono_font())
-                        .text_size(px(12.0))
-                        .text_color(rgb(if lit && changed {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        }))
-                        .child(file.label.clone()),
-                ),
-        );
+        let file_row = file_row_shell(theme, file)
+            .id(SharedString::from(format!("flow-file-{i}")))
+            .tab_index(0)
+            .absolute()
+            .right_0()
+            .top(px(y - ROW_H / 2.0))
+            .w(relative(RIGHT_FRAC))
+            .h(px(ROW_H))
+            .flex()
+            .items_center()
+            .pl(px(14.0))
+            .pr(px(12.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .focus(|s| theme.focus_style(s))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                on_hover(this, FlowHover::File(i), *hovered, cx);
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono_font())
+                    .text_size(px(12.0))
+                    .text_color(rgb(if lit && changed {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    }))
+                    .child(file.label.clone()),
+            );
+        panel = panel.child(with_rocky_tooltip(
+            format!("flow-file-{i}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            tip_spec,
+            file_row,
+        ));
     }
     panel.children(nodes)
 }

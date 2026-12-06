@@ -14,7 +14,7 @@ use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit::one_line;
 use crate::ui::status::status_pill;
 use crate::ui::theme::{HairlineExt, StatusColors, ThemePalette};
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
 use crate::view::{age_secs, short8};
 use rocky_proto::pipe::{Outcome, Status};
 
@@ -95,7 +95,6 @@ fn small_button(
     id: &'static str,
     label: String,
     enabled: bool,
-    tip: Option<&'static str>,
 ) -> Stateful<Div> {
     let mut btn = div()
         .id(SharedString::from(id))
@@ -130,10 +129,6 @@ fn small_button(
             .opacity(0.5)
             .cursor_default();
     }
-    if let Some(tip) = tip {
-        let line = TooltipLine::text(tip);
-        btn = btn.tooltip(move |window, cx| tooltip_view(theme, vec![line.clone()], window, cx));
-    }
     btn
 }
 
@@ -155,13 +150,23 @@ fn step_column<T: 'static>(
                   tip: Option<&'static str>,
                   action: AtlasAction,
                   cx: &mut Context<T>| {
-        let mut btn = small_button(theme, id, label, enabled, tip);
+        let mut btn = small_button(theme, id, label, enabled);
         if enabled {
             btn = btn.on_click(cx.listener(move |this, _, window, cx| {
                 on(this, action.clone(), window, cx);
             }));
         }
-        btn
+        if let Some(tip) = tip {
+            rocky_tooltip(
+                format!("{id}:tooltip"),
+                TooltipPlacement::Top,
+                theme,
+                vec![TooltipLine::text(tip)],
+                btn,
+            )
+        } else {
+            btn.into_any_element()
+        }
     };
     let copy_label = if copied {
         workspace_text(lang, "Copied", "Tersalin").to_string()

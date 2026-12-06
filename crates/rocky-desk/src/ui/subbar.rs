@@ -13,7 +13,7 @@ use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction, status_filters};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::live_tooltip;
+use crate::ui::tooltip::{TooltipPlacement, rocky_tooltip};
 
 /// Fixed height of the single-row workspace canvas subbar.
 pub const SUBBAR_H: f32 = 48.0;
@@ -117,8 +117,9 @@ fn subbar_icon_button<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, action.clone(), window, cx);
         }));
-    live_tooltip(
+    rocky_tooltip(
         SharedString::from(format!("{}:tooltip", spec.id)),
+        TooltipPlacement::Bottom,
         theme,
         vec![TooltipLine::text(spec.tooltip)],
         btn,

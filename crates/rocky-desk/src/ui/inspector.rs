@@ -18,7 +18,10 @@ use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{TooltipSpec, live_tooltip, live_tooltip_spec, mono_font, via_cmd_badge};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipSpec, live_tooltip, live_tooltip_spec, mono_font, rocky_tooltip,
+    via_cmd_badge, with_rocky_tooltip,
+};
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
 const CARD_INSET: f32 = 12.0;
@@ -243,8 +246,9 @@ fn close_button<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, CardAction::BackFromDetail, window, cx);
         }));
-    live_tooltip_spec(
+    with_rocky_tooltip(
         "inspector-close:tooltip",
+        TooltipPlacement::Bottom,
         theme,
         TooltipSpec::text(card_text(lang, &CardMsg::CloseCard)).with_shortcut("Esc"),
         button,
@@ -307,7 +311,13 @@ pub(crate) fn inspector<T: 'static>(
                 }),
             )
             .min_h(px(24.0));
-            live_tooltip("inspector-open-diff:tooltip", theme, vec![diff_tip], button)
+            rocky_tooltip(
+                "inspector-open-diff:tooltip",
+                TooltipPlacement::Bottom,
+                theme,
+                vec![diff_tip],
+                button,
+            )
         }));
 
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();

@@ -20,7 +20,7 @@ use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
 use crate::view::short8;
 
 pub mod constellation_view;
@@ -301,10 +301,22 @@ fn mode_segment<T: 'static>(
                     window,
                     cx,
                 );
-                let tip = live_tooltip(tooltip_key, theme, tooltip_lines, seg.track_focus(&focus));
+                let tip = rocky_tooltip(
+                    tooltip_key,
+                    TooltipPlacement::Bottom,
+                    theme,
+                    tooltip_lines,
+                    seg.track_focus(&focus),
+                );
                 nav.capture_item(index, false, tip).into_any_element()
             } else {
-                live_tooltip(tooltip_key, theme, tooltip_lines, seg).into_any_element()
+                rocky_tooltip(
+                    tooltip_key,
+                    TooltipPlacement::Bottom,
+                    theme,
+                    tooltip_lines,
+                    seg,
+                )
             }
         })
         .collect();
@@ -440,13 +452,13 @@ pub(crate) fn timeline_legend_control<T: 'static>(
     let button_el: AnyElement = if spec.legend_open {
         btn.into_any_element()
     } else {
-        live_tooltip(
+        rocky_tooltip(
             SharedString::from("atlas-legend-toggle:tooltip"),
+            TooltipPlacement::Bottom,
             theme,
             vec![TooltipLine::text(atlas_text(spec.lang, &AtlasMsg::Legend))],
             btn,
         )
-        .into_any_element()
     };
     let measured_button = div()
         .flex_none()

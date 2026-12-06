@@ -311,6 +311,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 diff_list: super::default_diff_list_state(),
                 diff_list_key: None,
                 subviews: None,
+                tooltip_overlay: None,
+                last_overlay_blocking_tooltips: false,
                 theme_pref,
                 os_theme,
                 theme_mode,

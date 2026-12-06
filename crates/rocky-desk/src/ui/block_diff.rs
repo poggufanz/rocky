@@ -1,7 +1,7 @@
 //! Render tree for the paged unified diff view of a change block.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, ListState, SharedString, Stateful, div, list, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, ListState, SharedString, div, list, px, rgb};
 use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 
 use crate::card_detail_model::{BlockView, DetailModel, DetailState, DiffModel, DiffState};
@@ -12,8 +12,8 @@ use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
-    DiffLineTone, card_container, card_header, code_block_container, diff_code_line,
-    path_symbol_text, tooltip_view,
+    DiffLineTone, TooltipPlacement, card_container, card_header, code_block_container,
+    diff_code_line, path_symbol_text, rocky_tooltip,
 };
 
 /// Renders the paged unified diff view inside a change card shell.
@@ -221,36 +221,38 @@ fn render_syntax_note_specs<T: 'static>(
         let index = spec.index;
         let title = spec.title.clone();
         let entity = entity.clone();
-        chips = chips.child(
-            div()
-                .id(SharedString::from(format!("syntax-note:{row}:{index}")))
-                .tab_index(0)
-                .flex()
-                .items_center()
-                .min_h(px(24.0))
-                .px_2()
-                .rounded_full()
-                .border_hairline()
-                .border_color(theme.border_subtle)
-                .bg(rgb(if spec.open {
-                    theme.bg_selected
-                } else {
-                    theme.bg_surface
-                }))
-                .text_color(rgb(theme.text_secondary))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-                .focus(|style| theme.focus_style(style))
-                .on_click(move |_, window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
-                    });
-                })
-                .tooltip(move |window, cx| {
-                    tooltip_view(theme, vec![TooltipLine::text(title.clone())], window, cx)
-                })
-                .child(spec.label.clone()),
-        );
+        let chip = div()
+            .id(SharedString::from(format!("syntax-note:{row}:{index}")))
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .min_h(px(24.0))
+            .px_2()
+            .rounded_full()
+            .border_hairline()
+            .border_color(theme.border_subtle)
+            .bg(rgb(if spec.open {
+                theme.bg_selected
+            } else {
+                theme.bg_surface
+            }))
+            .text_color(rgb(theme.text_secondary))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+            .focus(|style| theme.focus_style(style))
+            .on_click(move |_, window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
+                });
+            })
+            .child(spec.label.clone());
+        chips = chips.child(rocky_tooltip(
+            format!("syntax-note:{row}:{index}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            vec![TooltipLine::text(title)],
+            chip,
+        ));
         if spec.open {
             expanded = Some(
                 div()
@@ -373,7 +375,7 @@ fn page_arrow<T: 'static>(
     target_page: u32,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
-) -> Stateful<Div> {
+) -> AnyElement {
     let tip_line = TooltipLine::text(tip);
     let mut btn = div()
         .id(SharedString::from(id))
@@ -395,7 +397,6 @@ fn page_arrow<T: 'static>(
             theme.text_muted
         }))
         .focus(|s| theme.focus_style(s))
-        .tooltip(move |window, cx| tooltip_view(theme, vec![tip_line.clone()], window, cx))
         .child(symbol);
     if enabled {
         btn = btn
@@ -406,7 +407,13 @@ fn page_arrow<T: 'static>(
                 on_action(this, CardAction::DiffPage(target_page), window, cx);
             }));
     }
-    btn
+    rocky_tooltip(
+        format!("{id}:tooltip"),
+        TooltipPlacement::Top,
+        theme,
+        vec![tip_line],
+        btn,
+    )
 }
 
 fn diff_line_view(theme: &ThemePalette, line: &DiffLine) -> Div {
@@ -443,34 +450,36 @@ fn syntax_note_row<T: 'static>(
         let title = title.to_string();
         let open = model.open_syntax_note() == Some((row, index));
         let label = syntax_chip_label(&line.text, note, &title);
-        chips = chips.child(
-            div()
-                .id(SharedString::from(format!("syntax-note:{row}:{index}")))
-                .tab_index(0)
-                .flex()
-                .items_center()
-                .min_h(px(24.0))
-                .px_2()
-                .rounded_full()
-                .border_hairline()
-                .border_color(theme.border_subtle)
-                .bg(rgb(if open {
-                    theme.bg_selected
-                } else {
-                    theme.bg_surface
-                }))
-                .text_color(rgb(theme.text_secondary))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-                .focus(|style| theme.focus_style(style))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
-                }))
-                .tooltip(move |window, cx| {
-                    tooltip_view(theme, vec![TooltipLine::text(title.clone())], window, cx)
-                })
-                .child(label),
-        );
+        let chip = div()
+            .id(SharedString::from(format!("syntax-note:{row}:{index}")))
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .min_h(px(24.0))
+            .px_2()
+            .rounded_full()
+            .border_hairline()
+            .border_color(theme.border_subtle)
+            .bg(rgb(if open {
+                theme.bg_selected
+            } else {
+                theme.bg_surface
+            }))
+            .text_color(rgb(theme.text_secondary))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+            .focus(|style| theme.focus_style(style))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
+            }))
+            .child(label);
+        chips = chips.child(rocky_tooltip(
+            format!("syntax-note:{row}:{index}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            vec![TooltipLine::text(title)],
+            chip,
+        ));
         if open {
             expanded = Some(
                 div()

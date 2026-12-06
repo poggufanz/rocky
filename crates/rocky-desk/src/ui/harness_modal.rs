@@ -18,7 +18,7 @@ use crate::ui::setup_settings::{
 };
 use crate::ui::sidebar::control;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::tooltip_view;
+use crate::ui::tooltip::{TooltipPlacement, rocky_tooltip};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum HarnessModal {
@@ -244,11 +244,15 @@ fn harness_detail<T: 'static>(
     for (idx, path) in row.paths.iter().enumerate() {
         let short = home_short(path, data.home);
         let tip = TooltipLine::text(&short);
-        detail = detail.child(
-            kit::mono_line(theme, short)
-                .id(SharedString::from(format!("harness-path:{id}:{idx}")))
-                .tooltip(move |window, cx| tooltip_view(theme, vec![tip.clone()], window, cx)),
-        );
+        let line =
+            kit::mono_line(theme, short).id(SharedString::from(format!("harness-path:{id}:{idx}")));
+        detail = detail.child(rocky_tooltip(
+            format!("harness-path:{id}:{idx}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            vec![tip],
+            line,
+        ));
     }
     if let Some(version) = row.version_notice(lang) {
         detail = detail.child(kit::row(

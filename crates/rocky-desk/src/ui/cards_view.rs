@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ListState, ScrollHandle,
+    AnyElement, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ListState, ScrollHandle,
     SharedString, Stateful, StyleRefinement, Window, div, px, rgb, rgba, svg,
 };
 
@@ -23,7 +23,9 @@ use crate::ui::sidebar::{count_badge, filter_label, group_colors};
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{TooltipRow, TooltipSpec, mono_font, tooltip_spec_view, via_cmd_badge};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipRow, TooltipSpec, mono_font, via_cmd_badge, with_rocky_tooltip,
+};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -474,7 +476,7 @@ fn file_chip(
     card_id: &str,
     idx: usize,
     chip: &FileChip,
-) -> Stateful<Div> {
+) -> AnyElement {
     let mut el = div()
         .id(SharedString::from(format!("card-file:{card_id}:{idx}")))
         .flex()
@@ -527,9 +529,15 @@ fn file_chip(
             shortcut: None,
             rows,
         };
-        el = el.tooltip(move |window, cx| tooltip_spec_view(theme, spec.clone(), window, cx));
+        return with_rocky_tooltip(
+            format!("card-file:{card_id}:{idx}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            spec,
+            el,
+        );
     }
-    el
+    el.into_any_element()
 }
 
 fn empty_activity_copy(

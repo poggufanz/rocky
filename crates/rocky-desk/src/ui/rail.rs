@@ -10,7 +10,7 @@ use crate::ui::motion;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{TooltipSpec, TooltipTone, live_tooltip_spec};
+use crate::ui::tooltip::{TooltipPlacement, TooltipSpec, TooltipTone, with_rocky_tooltip};
 
 /// Width of the far-left icon rail.
 pub const RAIL_W: f32 = 54.0;
@@ -178,8 +178,9 @@ fn rail_button<T: 'static>(
         .badge
         .map(TooltipTone::from_status)
         .unwrap_or(TooltipTone::Neutral);
-    let btn = live_tooltip_spec(
+    let btn = with_rocky_tooltip(
         format!("tooltip:{id}"),
+        TooltipPlacement::Right,
         theme,
         TooltipSpec::from_lines(spec.tooltip).with_tone(tooltip_tone),
         btn,

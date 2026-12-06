@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationElement, AnimationExt, AnyElement, AnyView, App, Context, ElementId,
-    IntoElement, Render, RenderOnce, SharedString, Styled, Window, div, ease_out_quint,
-    pulsating_between, px, rgb,
+    Animation, AnimationElement, AnimationExt, AnyView, App, Context, ElementId, IntoElement,
+    Render, RenderOnce, SharedString, Styled, Window, div, ease_out_quint, pulsating_between, px,
+    rgb,
 };
 
 use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
@@ -20,8 +20,10 @@ const ENTER_STEP_MS: u32 = 20;
 const ENTER_OFFSET_PX: f32 = 6.0;
 const POPOVER_RUN_MS: u64 = 120;
 const POPOVER_OFFSET_PX: f32 = -4.0;
-const TOOLTIP_RUN_MS: u64 = 95;
-const TOOLTIP_OFFSET_PX: f32 = 2.0;
+pub(crate) const TOOLTIP_ENTER_MS: u64 = 220;
+pub(crate) const TOOLTIP_EXIT_MS: u64 = 130;
+pub(crate) const TOOLTIP_ENTER_TRAVEL_PX: f32 = 8.0;
+pub(crate) const TOOLTIP_EXIT_TRAVEL_PX: f32 = 4.0;
 const RAIL_INDICATOR_RUN_MS: u64 = 140;
 const MODAL_RUN_MS: u64 = 150;
 const EVIDENCE_FADE_RUN_MS: u64 = 120;
@@ -136,12 +138,45 @@ fn popover_frame(delta: f32, reduced: bool) -> (f32, f32) {
     }
 }
 
-fn tooltip_frame(delta: f32, reduced: bool) -> (f32, f32) {
+/// Smooth deceleration (`1 - (1 - t)^3`) for tooltip pop-up entrances.
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Smooth deceleration (`1 - (1 - t)^2`) for tooltip exit fades.
+pub(crate) fn ease_out_quad(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u
+}
+
+/// Evaluates `(opacity, travel_px, shadow_scale)` for a tooltip pop-up frame.
+pub(crate) fn tooltip_enter_frame(
+    raw_t: f32,
+    start_opacity: f32,
+    start_travel_frac: f32,
+    reduced: bool,
+) -> (f32, f32, f32) {
     if reduced {
-        (1.0, 0.0)
-    } else {
-        (delta, TOOLTIP_OFFSET_PX * (1.0 - delta))
+        return (1.0, 0.0, 1.0);
     }
+    let eased = ease_out_cubic(raw_t);
+    let opacity = (start_opacity + (1.0 - start_opacity) * eased).clamp(0.0, 1.0);
+    let travel = TOOLTIP_ENTER_TRAVEL_PX * start_travel_frac.clamp(0.0, 1.0) * (1.0 - eased);
+    let shadow_scale = 0.55 + 0.45 * eased;
+    (opacity, travel, shadow_scale)
+}
+
+/// Evaluates `(opacity, travel_px, shadow_scale)` for a tooltip exit frame.
+pub(crate) fn tooltip_exit_frame(raw_t: f32, start_opacity: f32, reduced: bool) -> (f32, f32, f32) {
+    if reduced {
+        return (0.0, 0.0, 0.55);
+    }
+    let eased = ease_out_quad(raw_t);
+    let opacity = (start_opacity * (1.0 - eased)).clamp(0.0, 1.0);
+    let travel = TOOLTIP_EXIT_TRAVEL_PX * eased;
+    let shadow_scale = 1.0 - 0.35 * eased;
+    (opacity, travel, shadow_scale)
 }
 
 fn evidence_frame(delta: f32, reduced: bool) -> f32 {
@@ -256,28 +291,6 @@ pub(crate) fn popover_enter<E: Styled + IntoElement + 'static>(
             el.opacity(opacity).mt(px(offset))
         },
     )
-}
-
-/// 95 ms ease-out-quint entrance (`opacity 0 -> 1`, `2px -> 0` vertical settle) for tooltips.
-///
-/// Renders immediately at full opacity and zero offset without wrapping in an animation element
-/// when OS reduced motion is enabled.
-pub(crate) fn tooltip_enter<E: Styled + IntoElement + 'static>(
-    el: E,
-    id: impl Into<ElementId>,
-) -> AnyElement {
-    if prefers_reduced_motion() {
-        return el.into_any_element();
-    }
-    el.with_animation(
-        id,
-        Animation::new(Duration::from_millis(TOOLTIP_RUN_MS)).with_easing(ease_out_quint()),
-        |el, delta| {
-            let (opacity, offset) = tooltip_frame(delta, false);
-            el.opacity(opacity).relative().top(px(offset))
-        },
-    )
-    .into_any_element()
 }
 
 /// 150 ms ease-out-quint opacity entrance for modal backdrops.
@@ -503,15 +516,23 @@ mod tests {
         for delta in [0.0, 0.25, 0.5, 1.0] {
             assert_eq!(enter_frame(delta, true), (1.0, 0.0));
             assert_eq!(popover_frame(delta, true), (1.0, 0.0));
-            assert_eq!(tooltip_frame(delta, true), (1.0, 0.0));
+            assert_eq!(tooltip_enter_frame(delta, 0.0, 1.0, true), (1.0, 0.0, 1.0));
+            assert_eq!(tooltip_exit_frame(delta, 1.0, true), (0.0, 0.0, 0.55));
             assert_eq!(evidence_frame(delta, true), 1.0);
             assert_eq!(slide_frame(delta, true), (1.0, 0.0));
             assert_eq!(pulse_opacity(delta, true), 1.0);
         }
         assert_eq!(enter_frame(0.0, false), (0.0, ENTER_OFFSET_PX));
         assert_eq!(popover_frame(0.0, false), (0.0, POPOVER_OFFSET_PX));
-        assert_eq!(tooltip_frame(0.0, false), (0.0, TOOLTIP_OFFSET_PX));
-        assert_eq!(tooltip_frame(1.0, false), (1.0, 0.0));
+        assert_eq!(
+            tooltip_enter_frame(0.0, 0.0, 1.0, false),
+            (0.0, TOOLTIP_ENTER_TRAVEL_PX, 0.55)
+        );
+        assert_eq!(tooltip_enter_frame(1.0, 0.0, 1.0, false), (1.0, 0.0, 1.0));
+        let (mid_op, mid_travel, mid_shadow) = tooltip_enter_frame(0.5, 0.0, 1.0, false);
+        assert!(mid_op > 0.5 && mid_op < 1.0);
+        assert!(mid_travel > 0.0 && mid_travel < TOOLTIP_ENTER_TRAVEL_PX);
+        assert!(mid_shadow > 0.55 && mid_shadow < 1.0);
         assert_eq!(evidence_frame(0.0, false), EVIDENCE_MIN_OPACITY);
         assert_eq!(evidence_frame(1.0, false), 1.0);
         assert_eq!(slide_frame(0.0, false), (0.0, SLIDE_RIGHT_OFFSET_PX));

@@ -639,7 +639,13 @@ fn timeline_step_row(
             .border_color(theme.border_control_rest)
             .py_0()
             .id(SharedString::from(format!("timeline-cmd:{card_id}:{idx}")));
-        meta = meta.child(command_edit_tooltip(theme, lang, step.edited_files, badge));
+        meta = meta.child(command_edit_tooltip(
+            format!("timeline-cmd:{card_id}:{idx}:tooltip"),
+            theme,
+            lang,
+            step.edited_files,
+            badge,
+        ));
     }
     if let Some(exit) = &step.exit {
         meta = meta.child(div().text_color(rgb(theme.diff_del_fg)).child(exit.clone()));

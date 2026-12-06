@@ -23,7 +23,9 @@ use crate::ui::settings_kit as kit;
 use crate::ui::status::dot_el;
 use crate::ui::theme::{HairlineExt, StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{TooltipSpec, TooltipTone, live_tooltip_spec, mono_font};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip_spec, mono_font, with_rocky_tooltip,
+};
 use crate::view::Conn;
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
@@ -908,8 +910,9 @@ fn daemon_indicator(theme: &'static ThemePalette, data: &Sidebar<'_>) -> impl In
                 .text_color(rgb(theme.text_secondary))
                 .child(summary.active.to_string()),
         );
-    live_tooltip_spec(
+    with_rocky_tooltip(
         "sidebar-daemon-footer:tooltip",
+        TooltipPlacement::Top,
         theme,
         TooltipSpec::from_lines(vec![TooltipLine::text(summary.tooltip)])
             .with_tone(daemon_tooltip_tone(summary.tone)),

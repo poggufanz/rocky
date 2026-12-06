@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
 use gpui::{
-    Bounds, Context, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Window,
+    Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Window,
     WindowAppearance, WindowHandle, px,
 };
 use gpui_tray::Tray;
@@ -339,6 +339,10 @@ struct DeskView {
     diff_list_key: Option<DiffListKey>,
     /// Isolated sub-entity views lazily created on first render.
     subviews: Option<subviews::DeskSubviews>,
+    /// Isolated per-window tooltip overlay lazily created on first render.
+    tooltip_overlay: Option<Entity<crate::ui::tooltip::TooltipOverlayView>>,
+    /// Tracks whether a modal or legend popover was open on the previous render so opening one dismisses tooltips.
+    last_overlay_blocking_tooltips: bool,
     theme_pref: ThemePreference,
     os_theme: ThemeMode,
     theme_mode: ThemeMode,

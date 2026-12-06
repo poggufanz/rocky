@@ -26,7 +26,7 @@ use crate::syntax_note_model::{FrameSlot, note_pack};
 use crate::ui::cards_view::OnCardAction;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
 
 /// Wire ids of the Rust path and import concepts (`rocky-facts` `SyntaxConceptId` 35 to 37).
 ///
@@ -248,7 +248,7 @@ fn relation_row(
     note_id: &str,
     idx: usize,
     row: &RelationRow,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let mut tip_parts = Vec::new();
     if !row.label.is_empty() {
         tip_parts.push(row.label.as_str());
@@ -268,8 +268,7 @@ fn relation_row(
         .items_center()
         .gap_2()
         .min_w_0()
-        .px_1()
-        .tooltip(move |window, cx| tooltip_view(theme, vec![tip.clone()], window, cx));
+        .px_1();
     // The label cell stays even when empty so a doc row lines up under the rows above it.
     line = line.child(
         div()
@@ -292,7 +291,7 @@ fn relation_row(
                 .child(row.head.clone()),
         );
     }
-    line.child(
+    let line = line.child(
         div()
             .flex_1()
             .min_w_0()
@@ -300,6 +299,13 @@ fn relation_row(
             .text_size(px(11.5))
             .text_color(rgb(theme.text_secondary))
             .child(row.detail.clone()),
+    );
+    rocky_tooltip(
+        format!("syntax-relation:{note_id}:{idx}:tooltip"),
+        TooltipPlacement::Top,
+        theme,
+        vec![tip],
+        line,
     )
 }
 

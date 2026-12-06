@@ -1074,6 +1074,8 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         diff_list: default_diff_list_state(),
         diff_list_key: None,
         subviews: None,
+        tooltip_overlay: None,
+        last_overlay_blocking_tooltips: false,
         theme_pref: ThemePreference::Auto,
         os_theme: ThemeMode::Dark,
         theme_mode: ThemeMode::Dark,
