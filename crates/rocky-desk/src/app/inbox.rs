@@ -258,6 +258,9 @@ impl DeskView {
             changed = true;
         }
         if changed {
+            self.display_now_ms = now;
+            self.detail_revision = self.detail_revision.wrapping_add(1);
+            self.syntax_revision = self.syntax_revision.wrapping_add(1);
             cx.notify();
         }
     }

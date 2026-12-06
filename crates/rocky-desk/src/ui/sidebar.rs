@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, SharedString, Stateful,
-    Window, div, point, px, rgb, svg,
+    UniformListScrollHandle, Window, div, point, px, rgb, svg, uniform_list,
 };
 
 use crate::atlas_model::ProjectId;
@@ -31,6 +31,8 @@ pub const COMPACT_BELOW: f32 = 640.0;
 pub const STACKED_SIDEBAR_MAX_H: f32 = 260.0;
 pub const SIDEBAR_AGENTS_MAX: usize = 8;
 const ROW_TEXT_SIZE: f32 = 13.5;
+const EARLIER_ROW_STRIDE: f32 = 32.0;
+const EARLIER_LIST_MAX_H: f32 = 320.0;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WorkspaceAction {
@@ -348,6 +350,7 @@ pub(crate) struct Sidebar<'a> {
     pub project: Option<&'a ProjectId>,
     pub session: Option<&'a str>,
     pub scroll: &'a ScrollHandle,
+    pub earlier_scroll: Option<&'a UniformListScrollHandle>,
     pub compact: bool,
     pub stacked_max_h: f32,
     pub show_projects: bool,
@@ -669,19 +672,60 @@ fn timeline_sections<T: 'static>(
                     .py(px(2.0))
                     .child(kit::note_line(theme, labels.earlier_note.into())),
             );
-            for session in &tabs.earlier {
-                earlier = earlier.child(timeline_session_row(
-                    theme,
-                    data.lang,
-                    &project.id,
-                    session,
-                    selected,
-                    nav,
-                    window,
-                    cx,
-                    on,
-                ));
+            let earlier_items: Rc<Vec<SessionTab>> =
+                Rc::new(tabs.earlier.iter().map(|s| (*s).clone()).collect());
+            let count = earlier_items.len();
+            let list_h = (count as f32 * EARLIER_ROW_STRIDE).min(EARLIER_LIST_MAX_H);
+            let project_id = project.id.clone();
+            let selected_owned = selected.map(str::to_owned);
+            let lang = data.lang;
+            let entity = cx.entity().downgrade();
+            let mut list_el =
+                uniform_list("flow-earlier-list", count, move |range, _window, _cx| {
+                    range
+                        .filter_map(|ix| earlier_items.get(ix))
+                        .map(|session| {
+                            let project_id = project_id.clone();
+                            let session_id = session.id.clone();
+                            let is_selected =
+                                selected_owned.as_deref() == Some(session_id.as_str());
+                            let kind = HarnessKind::from_id(session.harness.as_deref());
+                            let button_id = session_tab_button_id(&session_id);
+                            let tooltip_key = session_tab_tooltip_key(&session_id);
+                            let lines = session_tab_tooltip(lang, session);
+                            let entity = entity.clone();
+                            let row = sidebar_row(theme, button_id, is_selected)
+                                .h(px(EARLIER_ROW_STRIDE - 2.0))
+                                .child(harness_icon_with_theme(theme, &kind, px(14.0)))
+                                .child(row_text(theme, session.title.clone(), is_selected))
+                                .child(dot_el(theme.status_colors(session.status).dot))
+                                .on_click(move |_, window, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        on(
+                                            this,
+                                            WorkspaceAction::Session(
+                                                project_id.clone(),
+                                                session_id.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            div()
+                                .w_full()
+                                .h(px(EARLIER_ROW_STRIDE))
+                                .pb(px(2.0))
+                                .child(live_tooltip(tooltip_key, theme, lines, row))
+                        })
+                        .collect()
+                })
+                .w_full()
+                .h(px(list_h));
+            if let Some(handle) = data.earlier_scroll {
+                list_el = list_el.track_scroll(handle.clone());
             }
+            earlier = earlier.child(list_el);
         }
         sessions = sessions.child(earlier);
     }

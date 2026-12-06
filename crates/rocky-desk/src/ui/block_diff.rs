@@ -1,7 +1,7 @@
 //! Render tree for the paged unified diff view of a change block.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, px, rgb};
+use gpui::{Context, Div, FontWeight, ListState, SharedString, Stateful, div, list, px, rgb};
 use rocky_proto::pipe::{DiffLine, DiffLineKind, DiffSyntaxNote};
 
 use crate::card_detail_model::{BlockView, DetailModel, DetailState, DiffModel, DiffState};
@@ -17,12 +17,14 @@ use crate::ui::tooltip::{
 };
 
 /// Renders the paged unified diff view inside a change card shell.
+#[allow(clippy::too_many_arguments)]
 pub fn block_diff_view<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
     glossary: &SyntaxGlossaryModel,
+    list_state: &ListState,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
 ) -> impl IntoElement {
@@ -33,13 +35,11 @@ pub fn block_diff_view<T: 'static>(
 
     match diff.map(DiffModel::state) {
         None | Some(DiffState::Loading) => {
-            let loading = div()
-                .text_sm()
-                .text_color(rgb(theme.text_secondary))
-                .child(card_text(lang, &CardMsg::Loading));
-            out = out.child(motion::pulse(
-                loading,
-                SharedString::from(format!("diff-loading:{card_id}:{seq}:{page}")),
+            out = out.child(motion::isolated_pulse(
+                format!("diff-loading:{card_id}:{seq}:{page}"),
+                card_text(lang, &CardMsg::Loading),
+                theme,
+                false,
             ));
         }
         Some(DiffState::Missing) => {
@@ -60,7 +60,8 @@ pub fn block_diff_view<T: 'static>(
         }
         Some(DiffState::Page { lines, page, pages }) => {
             out = out.child(diff_card(
-                theme, detail, diff, glossary, lines, *page, *pages, lang, cx, on_action,
+                theme, detail, diff, glossary, list_state, lines, *page, *pages, lang, cx,
+                on_action,
             ));
         }
     }
@@ -68,12 +69,17 @@ pub fn block_diff_view<T: 'static>(
     motion::slide_from_right(out, SharedString::from(format!("diff:{card_id}:{seq}")))
 }
 
+const DIFF_LINE_ESTIMATE_H: f32 = 22.0;
+const DIFF_LIST_MAX_H: f32 = 520.0;
+const DIFF_LIST_MIN_H: f32 = 44.0;
+
 #[allow(clippy::too_many_arguments)]
 fn diff_card<T: 'static>(
     theme: &'static ThemePalette,
     detail: Option<&DetailModel>,
     diff: Option<&DiffModel>,
     glossary: &SyntaxGlossaryModel,
+    list_state: &ListState,
     lines: &[DiffLine],
     page: u32,
     pages: u32,
@@ -95,15 +101,53 @@ fn diff_card<T: 'static>(
     if block.is_some() {
         code = code.border_t_hairline().border_color(theme.border_subtle);
     }
-    for (row, line) in lines.iter().enumerate() {
-        code = code.child(diff_line_view(theme, line));
-        if let Some(model) = diff
-            && !model.syntax_notes(row).is_empty()
-            && let Some(notes) =
-                syntax_note_row(theme, lang, row, line, model, glossary, cx, on_action)
-        {
-            code = code.child(notes);
+    if lines.len() <= 24 {
+        for (row, line) in lines.iter().enumerate() {
+            code = code.child(diff_line_view(theme, line));
+            if let Some(model) = diff
+                && !model.syntax_notes(row).is_empty()
+                && let Some(notes) =
+                    syntax_note_row(theme, lang, row, line, model, glossary, cx, on_action)
+            {
+                code = code.child(notes);
+            }
         }
+    } else {
+        let rows: std::rc::Rc<Vec<DiffLine>> = std::rc::Rc::new(lines.to_vec());
+        let note_rows: std::rc::Rc<Vec<Option<Vec<SyntaxNoteSpec>>>> = std::rc::Rc::new(
+            lines
+                .iter()
+                .enumerate()
+                .map(|(row, line)| {
+                    diff.and_then(|model| {
+                        collect_syntax_note_specs(lang, row, line, model, glossary)
+                    })
+                })
+                .collect(),
+        );
+        let entity = cx.entity().downgrade();
+        let est_h =
+            (lines.len() as f32 * DIFF_LINE_ESTIMATE_H).clamp(DIFF_LIST_MIN_H, DIFF_LIST_MAX_H);
+        let virtual_lines = list(list_state.clone(), move |row, _window, _cx| {
+            let Some(line) = rows.get(row) else {
+                return div().into_any_element();
+            };
+            let mut item = div().flex().flex_col().child(diff_line_view(theme, line));
+            if let Some(Some(specs)) = note_rows.get(row) {
+                item = item.child(render_syntax_note_specs(
+                    theme,
+                    lang,
+                    row,
+                    specs,
+                    entity.clone(),
+                    on_action,
+                ));
+            }
+            item.into_any_element()
+        })
+        .w_full()
+        .h(px(est_h));
+        code = code.child(virtual_lines);
     }
     card = card.child(code);
 
@@ -118,6 +162,136 @@ fn diff_card<T: 'static>(
             .px(px(12.0))
             .child(pager(theme, page, pages, lang, cx, on_action)),
     )
+}
+
+struct SyntaxNoteSpec {
+    index: usize,
+    title: String,
+    label: String,
+    open: bool,
+    pack: String,
+    summary: String,
+    best_practice: String,
+}
+
+fn collect_syntax_note_specs(
+    lang: UiLang,
+    row: usize,
+    line: &DiffLine,
+    model: &DiffModel,
+    glossary: &SyntaxGlossaryModel,
+) -> Option<Vec<SyntaxNoteSpec>> {
+    if model.syntax_notes(row).is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (index, note) in model.visible_syntax_notes(row, glossary) {
+        let Some(entry) = glossary.entry(note.concept) else {
+            continue;
+        };
+        let Some((title, summary, best_practice)) = glossary.text(note.concept, lang) else {
+            continue;
+        };
+        let title_str = title.to_string();
+        let label = syntax_chip_label(&line.text, note, &title_str);
+        out.push(SyntaxNoteSpec {
+            index,
+            title: title_str,
+            label,
+            open: model.open_syntax_note() == Some((row, index)),
+            pack: entry.pack.clone(),
+            summary: summary.to_string(),
+            best_practice: best_practice.to_string(),
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn render_syntax_note_specs<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    row: usize,
+    specs: &[SyntaxNoteSpec],
+    entity: gpui::WeakEntity<T>,
+    on_action: OnCardAction<T>,
+) -> Div {
+    let mut chips = div().flex().flex_wrap().gap_1();
+    let mut expanded = None;
+    for spec in specs {
+        let index = spec.index;
+        let title = spec.title.clone();
+        let entity = entity.clone();
+        chips = chips.child(
+            div()
+                .id(SharedString::from(format!("syntax-note:{row}:{index}")))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .min_h(px(24.0))
+                .px_2()
+                .rounded_full()
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .bg(rgb(if spec.open {
+                    theme.bg_selected
+                } else {
+                    theme.bg_surface
+                }))
+                .text_color(rgb(theme.text_secondary))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+                .focus(|style| theme.focus_style(style))
+                .on_click(move |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        on_action(this, CardAction::ToggleSyntaxNote(row, index), window, cx);
+                    });
+                })
+                .tooltip(move |window, cx| {
+                    tooltip_view(theme, vec![TooltipLine::text(title.clone())], window, cx)
+                })
+                .child(spec.label.clone()),
+        );
+        if spec.open {
+            expanded = Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
+                    .bg(rgb(theme.bg_elevated))
+                    .text_color(rgb(theme.text_primary))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.text_secondary))
+                            .child(card_text(
+                                lang,
+                                &CardMsg::SyntaxNotePack {
+                                    pack: spec.pack.clone(),
+                                },
+                            )),
+                    )
+                    .child(div().child(spec.summary.clone()))
+                    .child(
+                        div()
+                            .text_color(rgb(theme.text_secondary))
+                            .child(spec.best_practice.clone()),
+                    ),
+            );
+        }
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .child(chips)
+        .children(expanded)
 }
 
 fn find_block<'a>(

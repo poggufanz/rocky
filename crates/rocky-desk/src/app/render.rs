@@ -9,15 +9,22 @@ use gpui::{
     rgb, size,
 };
 
+use super::subviews::{
+    ActivityFeedKey, DeskSubviews, InspectorKey, PulseBarKey, RailKey, SidebarKey, SubbarKey,
+    TitleBarKey, cached_style_activity_feed, cached_style_inspector, cached_style_pulse_bar,
+    cached_style_rail, cached_style_sidebar_docked, cached_style_subbar, cached_style_title_bar,
+    cached_view,
+};
 use super::{DeskView, now_ms};
-use crate::card_detail_model::DetailState;
+use crate::card_detail_model::{DetailState, DiffState};
 use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
+use crate::consent_view::autostart_banner_hidden;
 use crate::flow_model::session_tabs;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
-use crate::settings_view::View;
+use crate::settings_view::{View, show_autostart_banner};
 use crate::setup_lines::setup_status_summary;
 use crate::setup_settings::unassigned_connection_notices;
 use crate::theme_pref::ThemePreference;
@@ -31,37 +38,33 @@ use crate::ui::atlas::{
 };
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
-use crate::ui::cards_view::{Activity, ActivityNavigation, cards_section};
+use crate::ui::cards_view::{ActivityNavigation, OnCardAction};
 use crate::ui::consent::{ConsentAction, ConsentNavigation, consent_screen};
 use crate::ui::harness_modal::HarnessModal;
-use crate::ui::inspector::{
-    INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
-};
+use crate::ui::inspector::{INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_hint, live_body};
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::motion;
 use crate::ui::notices::setup_diagnostics;
-use crate::ui::pulse_bar::{PULSE_BAR_H, pulse_bar};
-use crate::ui::rail::{RAIL_W, connections_badge, rail};
+use crate::ui::pulse_bar::PULSE_BAR_H;
+use crate::ui::rail::{RAIL_W, connections_badge};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{
-    SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, Sidebar, SidebarNavigation, SidebarPlacement,
-    WorkspaceAction, sidebar, sidebar_placement, timeline_project_for_scope,
+    SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, SidebarNavigation, SidebarPlacement, WorkspaceAction,
+    sidebar_placement, timeline_project_for_scope,
 };
-use crate::ui::subbar::{
-    SUBBAR_H, activity_controls, activity_controls_fit_subbar, subbar, subbar_title,
-};
+use crate::ui::subbar::{SUBBAR_H, activity_controls_fit_subbar, subbar, subbar_title};
 use crate::ui::theme::{HairlineExt, ThemePalette, enter_frame_chrome, hairline};
-use crate::ui::title_bar::{TITLE_BAR_H, Tab, title_bar};
+use crate::ui::title_bar::{TITLE_BAR_H, Tab};
 use crate::ui::tooltip::back_button;
 
-const PAGE_PADDING: f32 = 12.0;
+pub(super) const PAGE_PADDING: f32 = 12.0;
 const PULSE_BAR_GAP: f32 = 4.0;
 const SHELL_INSET: f32 = 10.0;
 const SHELL_BORDER: f32 = 1.0;
 const SHELL_RADIUS: f32 = 10.0;
 const SHELL_CHROME_W: f32 = RAIL_W + SHELL_INSET + 2.0 * SHELL_BORDER;
-const MAX_CENTER_WIDTH: f32 = 1200.0;
+pub(super) const MAX_CENTER_WIDTH: f32 = 1200.0;
 /// Line box of 12 px control text under GPUI's default line height (phi, 1.618).
 const CONTROL_LINE_H: f32 = 12.0 * 1.618;
 /// Search box: its `min_h(26)` is outgrown by the line box plus 3 px vertical padding
@@ -345,7 +348,11 @@ impl Render for DeskView {
         let _motion = motion::enter_motion_live(motion_live);
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
-        let now = now_ms();
+        let wall_now = now_ms();
+        if self.display_now_ms == 0 || wall_now.saturating_sub(self.display_now_ms) >= 5_000 {
+            self.display_now_ms = wall_now;
+        }
+        let now = self.display_now_ms;
         let view = self.ctl.view;
         let (width, height) = {
             #[cfg(test)]
@@ -361,6 +368,13 @@ impl Render for DeskView {
                 (f32::from(viewport.width), f32::from(viewport.height))
             }
         };
+        let maximized = window.is_maximized();
+        self.last_render_width = width;
+        self.last_render_height = height;
+        self.last_motion_live = motion_live;
+        self.last_maximized = maximized;
+        self.ensure_subviews(cx);
+        self.sync_subviews(width, height, motion_live, maximized, cx);
         self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Consent | View::Removed);
@@ -398,7 +412,8 @@ impl Render for DeskView {
                     &self.ctl.rocky_home.display().to_string(),
                     self.setup.removed_cleanup_errors(),
                     self.setup.notes(),
-                    self.removed_copied_until.is_some_and(|until| now < until),
+                    self.removed_copied_until
+                        .is_some_and(|until| wall_now < until),
                     Self::copy_uninstall_command,
                     Self::finish_removed,
                     cx,
@@ -424,6 +439,14 @@ impl Render for DeskView {
             self.root_focus.focus(window);
         }
 
+        let title_bar_el = cached_view(
+            &self
+                .subviews
+                .as_ref()
+                .expect("subviews initialized")
+                .title_bar,
+            cached_style_title_bar(),
+        );
         let root_sized = div().relative().flex().flex_col();
         #[cfg(test)]
         let root_sized = if let Some((w, h)) = self.viewport_override {
@@ -446,17 +469,7 @@ impl Render for DeskView {
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 this.on_root_key(ev, &nav, window, cx);
             }))
-            .child(title_bar(
-                theme,
-                lang,
-                self.theme_mode,
-                view != View::Consent,
-                self.keyboard_nav,
-                window,
-                cx.listener(|this, _, window, cx| {
-                    this.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
-                }),
-            ))
+            .child(title_bar_el)
             // A focusable ancestor would claim mouse-down from the Windows caption area.
             .child(page);
 
@@ -470,6 +483,310 @@ impl Render for DeskView {
 }
 
 impl DeskView {
+    fn ensure_subviews(&mut self, cx: &mut Context<Self>) {
+        if self.subviews.is_some() {
+            return;
+        }
+        let desk = cx.entity().downgrade();
+        let subviews = DeskSubviews::new(
+            desk,
+            self.search_focus.clone(),
+            self.sidebar_scroll.clone(),
+            cx,
+        );
+        self.subviews = Some(subviews);
+        cx.observe_self(|desk, cx| desk.on_desk_notified(cx))
+            .detach();
+    }
+
+    fn on_desk_notified(&mut self, cx: &mut Context<Self>) {
+        let wall_now = now_ms();
+        if self.display_now_ms == 0 || wall_now.saturating_sub(self.display_now_ms) >= 5_000 {
+            self.display_now_ms = wall_now;
+        }
+        self.sync_subviews(
+            self.last_render_width,
+            self.last_render_height,
+            self.last_motion_live,
+            self.last_maximized,
+            cx,
+        );
+    }
+
+    fn has_activity_banners(&self) -> bool {
+        let conn = self.ctl.model.conn().banner_msg().is_some();
+        let autostart = !autostart_banner_hidden(self.ctl.view, self.consent.answered())
+            && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings());
+        let repos = !self.setup.pending().is_empty();
+        conn || autostart || repos
+    }
+
+    fn activity_banner_signature(&self) -> u64 {
+        let conn = self.ctl.model.conn() as u64;
+        let connecting = u64::from(self.ctl.state.is_connecting());
+        let autostart = u64::from(
+            !autostart_banner_hidden(self.ctl.view, self.consent.answered())
+                && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings()),
+        );
+        let autostart_fail = u64::from(self.ctl.autostart_failed);
+        let repos = self.setup.pending().len() as u64;
+        (conn << 16) | (connecting << 12) | (autostart << 10) | (autostart_fail << 8) | repos
+    }
+
+    pub(super) fn render_activity_banners(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut stack = div().flex().flex_col().gap_3().w_full();
+        if let Some(conn_banner) = self.conn_banner(cx) {
+            stack = stack.child(conn_banner);
+        }
+        if let Some(banner) = self.banner(cx) {
+            stack = stack.child(banner);
+        }
+        let (banners, _) = self.repo_banners(&[], cx);
+        stack.children(banners).into_any_element()
+    }
+
+    fn sync_subviews(
+        &mut self,
+        width: f32,
+        height: f32,
+        motion_live: bool,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sub) = self.subviews.as_ref() else {
+            return;
+        };
+        let title_bar_entity = sub.title_bar.clone();
+        let rail_entity = sub.rail.clone();
+        let sidebar_entity = sub.sidebar.clone();
+        let subbar_entity = sub.subbar.clone();
+        let pulse_bar_entity = sub.pulse_bar.clone();
+        let activity_feed_entity = sub.activity_feed.clone();
+        let inspector_entity = sub.inspector.clone();
+
+        let lang = self.ctl.ui_lang;
+        let now = self.display_now_ms;
+        let view = self.ctl.view;
+        let tab = self.active_tab();
+        let settings = tab == Tab::Settings;
+        let placement = self.workspace_state.inspector_placement(width, view);
+        let side_inspector = placement == Some(InspectorPlacement::Side);
+        let sidebar_layout = sidebar_placement(tab, width, self.sidebar_open);
+        let docked = sidebar_layout == Some(SidebarPlacement::Docked);
+        let compact = sidebar_layout == Some(SidebarPlacement::Stacked);
+        let controls_in_feed = self.activity_controls_in_feed(width);
+        let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
+        let conn = self.ctl.model.conn();
+
+        let title_key = TitleBarKey {
+            theme_mode: self.theme_mode,
+            lang,
+            show_brand: view != View::Consent,
+            keyboard_nav: self.keyboard_nav,
+            maximized,
+        };
+        title_bar_entity.update(cx, |v, cx| {
+            if v.sync(title_key) {
+                cx.notify();
+            }
+        });
+
+        if matches!(view, View::Consent | View::Removed) {
+            return;
+        }
+
+        let projects = self.projects_cache.projects(
+            &self.cards.history,
+            &self.ctl.model,
+            &self.linger,
+            now,
+            lang,
+        );
+        let projects_gen = self.projects_cache.generation();
+        let scope = self.workspace_state.project.clone();
+        let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
+        let session = self.workspace_state.session.as_deref();
+        let scope_name = scope.as_ref().map(|id| {
+            project
+                .and_then(|p| p.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    if id.0.is_empty() {
+                        tr(lang, &Msg::UnknownRepo)
+                    } else {
+                        crate::cards_model::last_path_segment(&id.0)
+                    }
+                })
+        });
+        let title = subbar_title(tab, lang, scope_name.as_deref());
+        let groups = self.activity_cache.groups(
+            &self.cards,
+            lang,
+            (scope.as_ref(), session),
+            self.ctl.model.agents(),
+            self.ctl.model.agents_revision(),
+            &self.linger,
+            now,
+        );
+        let activity_gen = self.activity_cache.generation();
+        let activity_pulse = (tab == Tab::Agents).then(|| {
+            self.pulse_cache.pulse(
+                &self.cards.history,
+                (scope.as_ref(), session),
+                self.ctl.model.agents(),
+                self.ctl.model.agents_revision(),
+                &self.linger,
+                now,
+            )
+        });
+        let selected = self.selected_activity(now);
+        let warnings = self.ctl.model.warnings(&clock::local_hhmm);
+        let connections = setup_status_summary(
+            lang,
+            self.ctl
+                .model
+                .editable()
+                .then_some(&self.ctl.model.health().setup),
+            self.setup.harness_off(),
+            warnings.len(),
+        );
+        let timeline_project = (tab == Tab::Flow)
+            .then(|| timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project))
+            .flatten()
+            .map(|p| p.id.clone());
+
+        let rail_key = RailKey {
+            theme_mode: self.theme_mode,
+            lang,
+            tab,
+            badge: connections_badge(warnings.len(), conn.is_inactive()),
+            connections,
+            keyboard_nav: self.keyboard_nav,
+            motion_live,
+        };
+        rail_entity.update(cx, |v, cx| {
+            if v.sync(rail_key) {
+                cx.notify();
+            }
+        });
+
+        if sidebar_layout.is_some() {
+            let stacked_max_h = stacked_sidebar_max_height(height, activity_pulse.is_some());
+            let sidebar_key = SidebarKey {
+                theme_mode: self.theme_mode,
+                lang,
+                active: tab,
+                conn,
+                active_agents: self.ctl.model.active_agent_count(),
+                projects_gen,
+                timeline_project,
+                project: scope.clone(),
+                session: self.workspace_state.session.clone(),
+                compact,
+                stacked_max_h_bits: stacked_max_h.to_bits(),
+                show_projects: self.compact_projects_open,
+                earlier_open: self.earlier_open,
+                now_ms: now,
+                keyboard_nav: self.keyboard_nav,
+            };
+            let projects_rc = Rc::clone(&projects);
+            sidebar_entity.update(cx, |v, cx| {
+                if v.sync(sidebar_key, projects_rc) {
+                    cx.notify();
+                }
+            });
+        }
+
+        if tab != Tab::Flow {
+            let subbar_key = SubbarKey {
+                theme_mode: self.theme_mode,
+                lang,
+                tab,
+                title,
+                sidebar_toggle: (!settings).then_some(self.sidebar_open),
+                inspector_toggle: (!settings).then_some(self.workspace_state.inspector_open),
+                align_max_w_bits: settings.then_some(880.0_f32.to_bits()),
+                controls_in_subbar,
+                filter: self.activity_filter,
+                group_counts: groups.counts_array(),
+                search_text: self.search.text.clone(),
+                keyboard_nav: self.keyboard_nav,
+            };
+            let groups_rc = Rc::clone(&groups);
+            let search = self.search.clone();
+            subbar_entity.update(cx, |v, cx| {
+                if v.sync(subbar_key, groups_rc, search) {
+                    cx.notify();
+                }
+            });
+        }
+
+        if let Some(pulse) = activity_pulse {
+            let pulse_key = PulseBarKey {
+                theme_mode: self.theme_mode,
+                lang,
+                pulse,
+                keyboard_nav: self.keyboard_nav,
+            };
+            pulse_bar_entity.update(cx, |v, cx| {
+                if v.sync(pulse_key) {
+                    cx.notify();
+                }
+            });
+
+            let list_model = self.cards.activity_list();
+            let content_w = workspace_content_width(width, !docked, side_inspector);
+            let feed_key = ActivityFeedKey {
+                theme_mode: self.theme_mode,
+                lang,
+                activity_gen,
+                selected: selected.clone(),
+                filter: self.activity_filter,
+                search_text: self.search.text.clone(),
+                controls_in_feed,
+                has_banners: self.has_activity_banners(),
+                banner_sig: self.activity_banner_signature(),
+                notes_hidden: placement == Some(InspectorPlacement::Overlay),
+                loading: list_model.loading() && !conn.is_inactive(),
+                empty: list_model.empty_msg_for_conn(scope.as_ref(), conn),
+                has_more: list_model.has_more(),
+                syntax_rev: self.syntax_revision,
+                now_ms: now,
+                keyboard_nav: self.keyboard_nav,
+                motion_live,
+                width_bucket: (content_w / 16.0).round() as u32,
+            };
+            let groups_rc = Rc::clone(&groups);
+            let search = self.search.clone();
+            activity_feed_entity.update(cx, |v, cx| {
+                if v.sync(feed_key, groups_rc, search) {
+                    cx.notify();
+                }
+            });
+        }
+
+        if side_inspector {
+            let inspector_key = InspectorKey {
+                theme_mode: self.theme_mode,
+                lang,
+                view,
+                selected,
+                activity_gen,
+                agents_rev: self.ctl.model.agents_revision(),
+                timelines_rev: self.ctl.model.timelines_revision(),
+                detail_rev: self.detail_revision,
+                now_ms: now,
+                keyboard_nav: self.keyboard_nav,
+                motion_live,
+            };
+            inspector_entity.update(cx, |v, cx| {
+                if v.sync(inspector_key) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     pub(super) fn on_pointer_down(&mut self, cx: &mut Context<Self>) {
         if self.keyboard_nav {
             self.keyboard_nav = false;
@@ -504,6 +821,9 @@ impl DeskView {
             let _ = step(self, TabStep::Modal);
         } else if step(self, TabStep::Workspace) && self.activity_controls_in_feed(width) {
             self.activity_scroll.set_offset(Default::default());
+            if let Some(sub) = self.subviews.as_ref() {
+                sub.scroll_activity_to_top();
+            }
         }
     }
 
@@ -638,7 +958,12 @@ impl DeskView {
                     } else {
                         window.focus_next();
                     }
-                    if let Some(sidebar) = nav.sidebar.as_ref() {
+                    if let Some(sidebar) = nav.sidebar.as_ref().or(this
+                        .subviews
+                        .as_ref()
+                        .and_then(|s| s.sidebar_nav.borrow().clone())
+                        .as_ref())
+                    {
                         sidebar.reveal_focused(&this.sidebar_scroll, window);
                     }
                     if let Some(timeline) = nav.timeline.as_ref() {
@@ -657,7 +982,14 @@ impl DeskView {
 
         let slash = ev.keystroke.key_char.as_deref() == Some("/");
         let selected = self.selected_activity(now_ms());
-        let activity = nav.activity.as_ref();
+        let live_activity = (self.active_tab() == Tab::Agents)
+            .then(|| {
+                self.subviews
+                    .as_ref()
+                    .map(|s| s.activity_nav.borrow().clone())
+            })
+            .flatten();
+        let activity = nav.activity.as_ref().or(live_activity.as_ref());
         let action = map_workspace_key(
             if slash { "/" } else { key },
             m.control || m.alt || m.platform || m.function || (m.shift && !slash),
@@ -689,7 +1021,7 @@ impl DeskView {
             Some(WorkspaceKeyAction::FocusActivity(row)) => {
                 self.keyboard_nav = true;
                 if let Some(activity) = activity {
-                    activity.focus_and_reveal(row, &self.activity_scroll, window);
+                    activity.focus_and_reveal(row, &self.activity_scroll, window, cx);
                     self.on_card_action(CardAction::open_activity(&activity.rows[row]), window, cx);
                 }
             }
@@ -733,6 +1065,7 @@ impl DeskView {
         cx: &mut Context<Self>,
     ) -> (AnyElement, WorkspaceNav) {
         self.sync_viewport_size(width, height);
+        self.ensure_subviews(cx);
         let theme = self.theme_mode.palette();
         let lang = self.ctl.ui_lang;
         let tab = self.active_tab();
@@ -743,226 +1076,189 @@ impl DeskView {
         let side_inspector = placement == Some(InspectorPlacement::Side);
         let canvas_width = workspace_canvas_width(width, !docked, side_inspector);
         let content_width = workspace_content_width(width, !docked, side_inspector);
-        let controls_in_feed = self.activity_controls_in_feed(width);
-        let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
         let timeline_controls_in_page =
             tab == Tab::Flow && !timeline_controls_fit_subbar(canvas_width);
-        let projects = self.projects_cache.projects(
-            &self.cards.history,
-            &self.ctl.model,
-            &self.linger,
-            now,
-            lang,
-        );
-        let scope = self.workspace_state.project.clone();
-        let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
-        let session = self.workspace_state.session.as_deref();
-        let scope_name = scope.as_ref().map(|id| {
-            project
-                .and_then(|p| p.name.clone())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| {
-                    if id.0.is_empty() {
-                        tr(lang, &Msg::UnknownRepo)
-                    } else {
-                        crate::cards_model::last_path_segment(&id.0)
-                    }
-                })
-        });
-        let title = subbar_title(tab, lang, scope_name.as_deref());
-        let groups = self.activity_cache.groups(
-            &self.cards,
-            lang,
-            (scope.as_ref(), session),
-            self.ctl.model.agents(),
-            self.ctl.model.agents_revision(),
-            &self.linger,
-            now,
-        );
-        let activity_pulse = (tab == Tab::Agents).then(|| {
-            self.pulse_cache.pulse(
+
+        let subviews = self.subviews.as_ref().expect("subviews initialized");
+        let rail_entity = subviews.rail.clone();
+        let sidebar_entity = subviews.sidebar.clone();
+        let subbar_entity = subviews.subbar.clone();
+        let pulse_bar_entity = subviews.pulse_bar.clone();
+        let activity_feed_entity = subviews.activity_feed.clone();
+        let inspector_entity = subviews.inspector.clone();
+        let activity_nav = (tab == Tab::Agents).then(|| subviews.activity_nav.borrow().clone());
+        let sidebar_nav = subviews.sidebar_nav.borrow().clone();
+
+        let mut timeline_nav = None;
+        let subbar_el: AnyElement;
+        let main_body: AnyElement;
+
+        if tab == Tab::Agents {
+            #[cfg(test)]
+            {
+                self.last_timeline_nav = None;
+                self.last_legend_hooks = None;
+            }
+            subbar_el = cached_view(&subbar_entity, cached_style_subbar()).into_any_element();
+            main_body =
+                cached_view(&activity_feed_entity, cached_style_activity_feed()).into_any_element();
+        } else {
+            let projects = self.projects_cache.projects(
                 &self.cards.history,
-                (scope.as_ref(), session),
-                self.ctl.model.agents(),
-                self.ctl.model.agents_revision(),
+                &self.ctl.model,
                 &self.linger,
                 now,
-            )
-        });
-        let selected = self.selected_activity(now);
-        let warnings = self.ctl.model.warnings(&clock::local_hhmm);
-        let connections = setup_status_summary(
-            lang,
-            self.ctl
-                .model
-                .editable()
-                .then_some(&self.ctl.model.health().setup),
-            self.setup.harness_off(),
-            warnings.len(),
-        );
-
-        let conn = self.ctl.model.conn();
-        let mut activity = None;
-        let mut timeline_nav = None;
-        let timeline_project = (tab == Tab::Flow)
-            .then(|| timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project))
-            .flatten();
-        let timeline_pill = timeline_project.map(|project| {
-            let active_session = self
-                .workspace_state
-                .session
-                .as_deref()
-                .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
-            let tabs = session_tabs(&project.sessions, active_session, now);
-            let resolved = super::atlas_wiring::resolve_timeline_session(&tabs).map(|(s, _)| s);
-            timeline_session_pill_text(lang, project, resolved)
-        });
-        let mut page = div().flex().flex_col().gap_3().w_full();
-        if controls_in_feed {
-            page = page.child(activity_controls(
-                theme,
                 lang,
-                &groups,
-                self.activity_filter,
-                &self.search,
-                &self.search_focus,
-                true,
-                cx,
-                Self::on_card_action,
-                Self::on_search_key,
-                Self::on_workspace_action,
-            ));
-        } else if timeline_controls_in_page {
-            let (controls_el, nav) = timeline_page_controls(
-                theme,
-                lang,
-                timeline_pill.as_deref(),
-                self.atlas.window,
-                self.atlas.layout,
-                window,
-                cx,
-                Self::on_atlas_action,
             );
-            timeline_nav = Some(nav);
-            page = page.child(controls_el);
-        }
-        #[cfg(test)]
-        {
-            self.last_timeline_nav = timeline_nav.clone();
-        }
-        if let Some(conn_banner) = self.conn_banner(cx) {
-            page = page.child(conn_banner);
-        }
-        if let Some(banner) = self.banner(cx) {
-            page = page.child(banner);
-        }
-        page = if settings {
-            page.child(self.settings_content(&warnings, connections.clone(), cx))
-        } else {
-            let (banners, _) = self.repo_banners(&[], cx);
-            page = page.children(banners);
-            if tab == Tab::Flow {
-                page.child(self.flow_content(timeline_project, content_width, now, cx))
-            } else {
-                let list = self.cards.activity_list();
-                let (section, navigation) = cards_section(
+            let scope = self.workspace_state.project.clone();
+            let project = projects.iter().find(|p| Some(&p.id) == scope.as_ref());
+            let scope_name = scope.as_ref().map(|id| {
+                project
+                    .and_then(|p| p.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| {
+                        if id.0.is_empty() {
+                            tr(lang, &Msg::UnknownRepo)
+                        } else {
+                            crate::cards_model::last_path_segment(&id.0)
+                        }
+                    })
+            });
+            let title = subbar_title(tab, lang, scope_name.as_deref());
+            let warnings = self.ctl.model.warnings(&clock::local_hhmm);
+            let connections = setup_status_summary(
+                lang,
+                self.ctl
+                    .model
+                    .editable()
+                    .then_some(&self.ctl.model.health().setup),
+                self.setup.harness_off(),
+                warnings.len(),
+            );
+            let timeline_project = (tab == Tab::Flow)
+                .then(|| {
+                    timeline_project_for_scope(&projects, scope.as_ref(), &mut self.flow_project)
+                })
+                .flatten();
+            let timeline_pill = timeline_project.map(|project| {
+                let active_session = self
+                    .workspace_state
+                    .session
+                    .as_deref()
+                    .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
+                let tabs = session_tabs(&project.sessions, active_session, now);
+                let resolved = super::atlas_wiring::resolve_timeline_session(&tabs).map(|(s, _)| s);
+                timeline_session_pill_text(lang, project, resolved)
+            });
+
+            let mut page = div().flex().flex_col().gap_3().w_full();
+            if timeline_controls_in_page {
+                let (controls_el, nav) = timeline_page_controls(
                     theme,
-                    Activity {
-                        lang,
-                        groups: &groups,
-                        selected: selected.as_ref(),
-                        filter: self.activity_filter,
-                        search_empty: self.search.text.is_empty(),
-                        syntax_note: &self.syntax_notes,
-                        syntax_glossary: &self.syntax_glossary,
-                        notes_hidden: placement == Some(InspectorPlacement::Overlay),
-                        loading: list.loading() && !conn.is_inactive(),
-                        empty: list.empty_msg_for_conn(scope.as_ref(), conn),
-                        has_more: list.has_more(),
-                        now_ms: now,
-                    },
+                    lang,
+                    timeline_pill.as_deref(),
+                    self.atlas.window,
+                    self.atlas.layout,
                     window,
                     cx,
-                    Self::on_card_action,
+                    Self::on_atlas_action,
                 );
-                activity = Some(navigation);
-                page.child(section)
+                timeline_nav = Some(nav);
+                page = page.child(controls_el);
             }
-        };
-        let max_width = px(if settings { 880.0 } else { MAX_CENTER_WIDTH });
-        let mut scroller = div()
-            .id(SharedString::from(format!("workspace:{tab:?}")))
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p(px(PAGE_PADDING))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(page.flex_none().max_w(max_width));
-        if tab == Tab::Agents {
-            scroller = scroller.track_scroll(&self.activity_scroll);
-        } else if tab == Tab::Flow {
-            scroller = scroller.track_scroll(&self.timeline_scroll);
-        }
-        #[cfg(test)]
-        let legend_hooks = (tab == Tab::Flow).then(LegendTestHooks::default);
-        #[cfg(test)]
-        {
-            self.last_legend_hooks = legend_hooks.clone();
-        }
-        let controls = if controls_in_subbar {
-            activity_controls(
-                theme,
-                lang,
-                &groups,
-                self.activity_filter,
-                &self.search,
-                &self.search_focus,
-                false,
-                cx,
-                Self::on_card_action,
-                Self::on_search_key,
-                Self::on_workspace_action,
-            )
-        } else if tab == Tab::Flow {
-            let legend = LegendControlSpec {
-                lang,
-                layout: self.atlas.layout,
-                legend_open: self.atlas.legend_open,
-                show_popover: self.legend_popover_visible(width),
-                popover_layout: self.timeline_legend_layout(height, stacked),
-                anchor_bounds: Rc::clone(&self.legend_anchor_bounds),
-                #[cfg(test)]
-                test_hooks: legend_hooks,
-            };
-            let handlers = TimelineHandlers {
-                on_atlas: Self::on_atlas_action,
-                on_legend_mouse_down: Self::on_legend_mouse_down,
-                on_legend_click: Self::on_legend_click,
-            };
-            if !timeline_controls_in_page {
-                timeline_controls(
-                    theme,
-                    TimelineControls {
-                        lang,
-                        session_pill: timeline_pill.as_deref(),
-                        window: self.atlas.window,
-                        layout: self.atlas.layout,
-                        legend,
-                    },
-                    cx,
-                    handlers,
-                )
+            #[cfg(test)]
+            {
+                self.last_timeline_nav = timeline_nav.clone();
+            }
+            if let Some(conn_banner) = self.conn_banner(cx) {
+                page = page.child(conn_banner);
+            }
+            if let Some(banner) = self.banner(cx) {
+                page = page.child(banner);
+            }
+            page = if settings {
+                page.child(self.settings_content(&warnings, connections, cx))
             } else {
-                timeline_legend_control(theme, legend, cx, handlers).into_any_element()
+                let (banners, _) = self.repo_banners(&[], cx);
+                page.children(banners).child(self.flow_content(
+                    timeline_project,
+                    content_width,
+                    now,
+                    cx,
+                ))
+            };
+            let max_width = px(if settings { 880.0 } else { MAX_CENTER_WIDTH });
+            let mut scroller = div()
+                .id(SharedString::from(format!("workspace:{tab:?}")))
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(PAGE_PADDING))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(page.flex_none().max_w(max_width));
+            if tab == Tab::Flow {
+                scroller = scroller.track_scroll(&self.timeline_scroll);
             }
-        } else {
-            div().into_any_element()
-        };
-        let sidebar_toggle = (!settings).then_some(self.sidebar_open);
-        let inspector_toggle = (!settings).then_some(self.workspace_state.inspector_open);
+            main_body = scroller.into_any_element();
+
+            #[cfg(test)]
+            let legend_hooks = (tab == Tab::Flow).then(LegendTestHooks::default);
+            #[cfg(test)]
+            {
+                self.last_legend_hooks = legend_hooks.clone();
+            }
+            subbar_el = if tab == Tab::Flow {
+                let legend = LegendControlSpec {
+                    lang,
+                    layout: self.atlas.layout,
+                    legend_open: self.atlas.legend_open,
+                    show_popover: self.legend_popover_visible(width),
+                    popover_layout: self.timeline_legend_layout(height, stacked),
+                    anchor_bounds: Rc::clone(&self.legend_anchor_bounds),
+                    #[cfg(test)]
+                    test_hooks: legend_hooks,
+                };
+                let handlers = TimelineHandlers {
+                    on_atlas: Self::on_atlas_action,
+                    on_legend_mouse_down: Self::on_legend_mouse_down,
+                    on_legend_click: Self::on_legend_click,
+                };
+                let controls = if !timeline_controls_in_page {
+                    timeline_controls(
+                        theme,
+                        TimelineControls {
+                            lang,
+                            session_pill: timeline_pill.as_deref(),
+                            window: self.atlas.window,
+                            layout: self.atlas.layout,
+                            legend,
+                        },
+                        cx,
+                        handlers,
+                    )
+                } else {
+                    timeline_legend_control(theme, legend, cx, handlers).into_any_element()
+                };
+                subbar(
+                    theme,
+                    lang,
+                    title,
+                    Some(self.sidebar_open),
+                    Some(self.workspace_state.inspector_open),
+                    None,
+                    controls,
+                    cx,
+                    Self::on_workspace_action,
+                )
+                .into_any_element()
+            } else {
+                cached_view(&subbar_entity, cached_style_subbar()).into_any_element()
+            };
+        }
+
         let mut canvas = div()
             .relative()
             .flex()
@@ -971,18 +1267,8 @@ impl DeskView {
             .min_w_0()
             .min_h_0()
             .bg(rgb(theme.bg_canvas))
-            .child(subbar(
-                theme,
-                lang,
-                title,
-                sidebar_toggle,
-                inspector_toggle,
-                settings.then_some(880.0),
-                controls,
-                cx,
-                Self::on_workspace_action,
-            ));
-        if let Some(activity_pulse) = activity_pulse {
+            .child(subbar_el);
+        if tab == Tab::Agents {
             canvas = canvas.child(
                 div()
                     .flex()
@@ -991,10 +1277,14 @@ impl DeskView {
                     .w_full()
                     .px(px(PAGE_PADDING))
                     .pb(px(PULSE_BAR_GAP))
-                    .child(pulse_bar(theme, lang, &activity_pulse).max_w(max_width)),
+                    .child(cached_view(
+                        &pulse_bar_entity,
+                        cached_style_pulse_bar(MAX_CENTER_WIDTH),
+                    )),
             );
         }
-        let canvas = canvas.child(scroller);
+        let canvas = canvas.child(main_body);
+
         let mut inner_shell = div()
             .relative()
             .flex()
@@ -1009,67 +1299,25 @@ impl DeskView {
         if stacked {
             inner_shell = inner_shell.flex_col();
         }
-        let mut sidebar_nav = None;
         if let Some(layout) = sidebar_layout {
-            let (side, nav) = sidebar(
-                Sidebar {
-                    mode: self.theme_mode,
-                    lang,
-                    active: tab,
-                    conn,
-                    active_agents: self.ctl.model.active_agent_count(),
-                    projects: &projects,
-                    timeline_project,
-                    project: scope.as_ref(),
-                    session: self.workspace_state.session.as_deref(),
-                    scroll: &self.sidebar_scroll,
-                    compact: layout == SidebarPlacement::Stacked,
-                    stacked_max_h: stacked_sidebar_max_height(height, activity_pulse.is_some()),
-                    show_projects: self.compact_projects_open,
-                    earlier_open: self.earlier_open,
-                    now_ms: now,
-                },
-                window,
-                cx,
-                Self::on_workspace_action,
-            );
-            sidebar_nav = Some(nav);
-            inner_shell = inner_shell.child(side);
+            if layout == SidebarPlacement::Docked {
+                inner_shell =
+                    inner_shell.child(cached_view(&sidebar_entity, cached_style_sidebar_docked()));
+            } else {
+                inner_shell = inner_shell.child(sidebar_entity);
+            }
         }
         inner_shell = inner_shell.child(canvas);
         if side_inspector {
-            let body = (self.ctl.view == View::CardDetail).then(|| {
-                let key = selected
-                    .as_ref()
-                    .map(|id| format!("{id:?}"))
-                    .unwrap_or_default();
-                (
-                    key,
-                    self.selected_inspector(theme, &groups, selected.as_ref(), now, cx),
-                )
-            });
-            inner_shell = inner_shell.child(inspector_column(
-                theme,
-                lang,
-                body,
-                cx,
-                Self::on_card_action,
-            ));
+            inner_shell =
+                inner_shell.child(cached_view(&inspector_entity, cached_style_inspector()));
         }
         inner_shell = inner_shell.child(shell_frame_overlay(
             theme.bg_shell,
             theme.border_subtle,
             SHELL_RADIUS,
         ));
-        let nav_rail = rail(
-            theme,
-            lang,
-            tab,
-            connections_badge(warnings.len(), conn.is_inactive()),
-            connections,
-            cx,
-            Self::on_workspace_action,
-        );
+        let nav_rail = cached_view(&rail_entity, cached_style_rail());
         let shell = div()
             .flex()
             .flex_1()
@@ -1091,7 +1339,7 @@ impl DeskView {
         (
             shell.into_any_element(),
             WorkspaceNav {
-                activity,
+                activity: activity_nav,
                 sidebar: sidebar_nav,
                 timeline: timeline_nav,
                 consent: None,
@@ -1256,13 +1504,14 @@ impl DeskView {
             .detail(&self.ctl.model, self.ctl.ui_lang, now)
     }
 
-    fn selected_inspector(
+    pub(super) fn build_inspector_body<T: 'static>(
         &self,
         theme: &'static ThemePalette,
         groups: &ActivityGroups,
         selected: Option<&ActivityId>,
         now: u64,
-        cx: &mut Context<Self>,
+        cx: &mut Context<T>,
+        on: OnCardAction<T>,
     ) -> Div {
         let preview = selected.and_then(|id| groups.find(id));
         let live = self.current_live_detail(now);
@@ -1293,16 +1542,56 @@ impl DeskView {
             },
             now,
             cx,
-            Self::on_card_action,
+            on,
         )
     }
 
+    fn sync_diff_list_state(&mut self) {
+        let next = self
+            .block_diff
+            .as_ref()
+            .and_then(|diff| match diff.state() {
+                DiffState::Page { lines, page, .. } => Some(super::DiffListKey {
+                    card_id: diff.card_id().to_owned(),
+                    seq: diff.seq(),
+                    page: *page,
+                    lines_len: lines.len(),
+                    open_syntax_note: diff.open_syntax_note(),
+                }),
+                _ => None,
+            });
+        if self.diff_list_key == next {
+            return;
+        }
+        match (&self.diff_list_key, &next) {
+            (Some(a), Some(b))
+                if a.card_id == b.card_id
+                    && a.seq == b.seq
+                    && a.page == b.page
+                    && a.lines_len == b.lines_len =>
+            {
+                // Same diff page, only a syntax note expanded/collapsed: remeasure while keeping scroll.
+                let top = self.diff_list.logical_scroll_top();
+                self.diff_list.splice(0..b.lines_len, b.lines_len);
+                self.diff_list.scroll_to(top);
+            }
+            (_, Some(b)) => {
+                self.diff_list.reset(b.lines_len);
+            }
+            (_, None) => {
+                self.diff_list.reset(0);
+            }
+        }
+        self.diff_list_key = next;
+    }
+
     fn card_overlay(
-        &self,
+        &mut self,
         theme: &'static ThemePalette,
         now: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.sync_diff_list_state();
         let lang = self.ctl.ui_lang;
         let live = self.current_live_detail(now);
         let key = self
@@ -1338,6 +1627,7 @@ impl DeskView {
                 self.card_detail.as_ref(),
                 self.block_diff.as_ref(),
                 &self.syntax_glossary,
+                &self.diff_list,
                 cx,
                 Self::on_card_action,
             )

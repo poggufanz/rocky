@@ -171,7 +171,7 @@ fn evidence_card_shell(theme: &ThemePalette) -> Div {
         .border_hairline()
         .border_color(theme.border_subtle)
         .rounded(px(CARD_RADIUS))
-        .shadow(vec![theme.float_shadow()])
+        .shadow(vec![theme.card_shadow()])
         .overflow_hidden()
 }
 
@@ -900,7 +900,7 @@ mod tests {
             );
             assert_eq!(
                 style.box_shadow.as_deref(),
-                Some(&[theme.float_shadow()][..])
+                Some(&[theme.card_shadow()][..])
             );
         }
     }

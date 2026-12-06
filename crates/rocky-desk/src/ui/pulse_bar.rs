@@ -204,7 +204,7 @@ pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> D
         .bg(rgba(theme.bg_frost))
         .border_hairline()
         .border_color(theme.border_subtle)
-        .shadow(vec![theme.float_shadow()])
+        .shadow(vec![theme.card_shadow()])
         .child(live_tooltip(
             "activity-pulse-bar:tooltip",
             theme,
@@ -267,7 +267,7 @@ mod tests {
             );
             assert_eq!(
                 style.box_shadow.as_deref(),
-                Some(&[theme.float_shadow()][..])
+                Some(&[theme.card_shadow()][..])
             );
         }
     }

@@ -134,20 +134,21 @@ pub fn flow_section<T: 'static>(
         } else {
             no_cards.unwrap_or(CardMsg::FlowEmpty)
         };
-        let note = div()
-            .px(px(14.0))
-            .py(px(18.0))
-            .rounded(px(8.0))
-            .bg(rgb(theme.bg_surface))
-            .border_hairline()
-            .border_color(theme.border_subtle)
-            .text_size(px(12.5))
-            .text_color(rgb(theme.text_secondary))
-            .child(card_text(lang, &copy));
         let note = if loading {
-            motion::pulse(note, SharedString::from("flow-loading")).into_any_element()
+            motion::isolated_pulse("flow-loading", card_text(lang, &copy), theme, true)
+                .into_any_element()
         } else {
-            note.into_any_element()
+            div()
+                .px(px(14.0))
+                .py(px(18.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .text_size(px(12.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(card_text(lang, &copy))
+                .into_any_element()
         };
         return section.child(note);
     }

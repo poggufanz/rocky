@@ -349,6 +349,39 @@ impl ThemePalette {
         }
     }
 
+    /// Tighter Gaussian shadow for docked/in-flow elevated cards (Evidence Card,
+    /// Pulse bar, selected Activity card) to minimize iGPU fragment fill-rate while
+    /// reserving the wider [`Self::float_shadow`] for floating overlays and modals.
+    pub fn card_shadow(&self) -> gpui::BoxShadow {
+        if self.is_dark() {
+            gpui::BoxShadow {
+                color: gpui::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.24,
+                }
+                .into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(1.5)),
+                blur_radius: gpui::px(5.0),
+                spread_radius: gpui::px(0.0),
+            }
+        } else {
+            gpui::BoxShadow {
+                color: gpui::Rgba {
+                    r: 50.0 / 255.0,
+                    g: 50.0 / 255.0,
+                    b: 93.0 / 255.0,
+                    a: 0.045,
+                }
+                .into(),
+                offset: gpui::point(gpui::px(0.0), gpui::px(1.5)),
+                blur_radius: gpui::px(4.0),
+                spread_radius: gpui::px(0.0),
+            }
+        }
+    }
+
     pub(crate) fn status_colors(&self, status: Status) -> StatusColors {
         match status {
             Status::NeedsYou => self.status_attention,
@@ -636,6 +669,11 @@ mod tests {
             assert!(
                 t.focus_ring().blur_radius > px(0.0),
                 "{mode:?} focus_ring blur_radius must be > 0 to avoid D3D11 NaN"
+            );
+            assert!(t.card_shadow().blur_radius > px(0.0));
+            assert!(
+                t.card_shadow().blur_radius < t.float_shadow().blur_radius,
+                "{mode:?} card_shadow should use a tighter blur radius than float_shadow"
             );
             for bg in [t.bg_shell, t.bg_canvas, t.bg_surface, t.bg_selected] {
                 let blended = composite_rgb(t.focus_border, bg);

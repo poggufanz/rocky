@@ -36,13 +36,11 @@ pub fn card_detail_view<T: 'static>(
         .map(|d| (d, d.state()))
     {
         None | Some((_, DetailState::Loading)) => {
-            let loading = div()
-                .text_sm()
-                .text_color(rgb(theme.text_secondary))
-                .child(card_text(lang, &CardMsg::Loading));
-            out = out.child(motion::pulse(
-                loading,
-                SharedString::from(format!("detail-loading:{card_id}")),
+            out = out.child(motion::isolated_pulse(
+                format!("detail-loading:{card_id}"),
+                card_text(lang, &CardMsg::Loading),
+                theme,
+                false,
             ));
         }
         Some((_, DetailState::NotFound)) => {

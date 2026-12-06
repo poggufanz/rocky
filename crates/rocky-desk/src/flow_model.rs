@@ -91,6 +91,7 @@ pub(crate) struct ProjectsCache {
     key: Option<ProjectsCacheKey>,
     valid_until: Option<u64>,
     projects: Rc<Vec<WorkspaceProject>>,
+    generation: u64,
     #[cfg(test)]
     rebuilds: usize,
 }
@@ -122,12 +123,17 @@ impl ProjectsCache {
             ));
             self.valid_until = linger.next_expiry_after(now_ms);
             self.key = Some(key);
+            self.generation = self.generation.wrapping_add(1);
             #[cfg(test)]
             {
                 self.rebuilds += 1;
             }
         }
         Rc::clone(&self.projects)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[cfg(test)]

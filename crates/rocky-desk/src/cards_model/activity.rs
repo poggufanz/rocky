@@ -96,6 +96,7 @@ pub(crate) struct ActivityCache {
     key: Option<ActivityCacheKey>,
     valid_until: Option<u64>,
     groups: Rc<ActivityGroups>,
+    generation: u64,
     #[cfg(test)]
     rebuilds: usize,
 }
@@ -139,11 +140,20 @@ impl ActivityCache {
                 session: scope.1.map(str::to_owned),
                 lang,
             });
+            self.generation = self.generation.wrapping_add(1);
             #[cfg(test)]
             {
                 self.rebuilds += 1;
             }
         }
+        Rc::clone(&self.groups)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn current(&self) -> Rc<ActivityGroups> {
         Rc::clone(&self.groups)
     }
 
@@ -201,6 +211,19 @@ impl ActivityGroups {
         StatusFilter::ALL
             .into_iter()
             .zip([live + failed + done, live, failed, done])
+    }
+
+    pub(crate) fn counts_array(&self) -> [usize; 4] {
+        let [live, failed, done] = self.groups.each_ref().map(Vec::len);
+        [live + failed + done, live, failed, done]
+    }
+
+    pub(crate) fn slice(&self, group: StatusFilter) -> &[ActivityRow] {
+        match group {
+            StatusFilter::Live => &self.groups[0],
+            StatusFilter::Failed => &self.groups[1],
+            StatusFilter::Done | StatusFilter::All => &self.groups[2],
+        }
     }
 
     pub(crate) fn visible(

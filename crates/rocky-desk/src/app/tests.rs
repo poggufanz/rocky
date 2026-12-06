@@ -1064,6 +1064,16 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         harness_modal: Default::default(),
         last_clock_minute: 0,
         last_slow_tick_ms: 0,
+        display_now_ms: 0,
+        detail_revision: 0,
+        syntax_revision: 0,
+        last_render_width: 1120.0,
+        last_render_height: 720.0,
+        last_motion_live: true,
+        last_maximized: false,
+        diff_list: default_diff_list_state(),
+        diff_list_key: None,
+        subviews: None,
         theme_pref: ThemePreference::Auto,
         os_theme: ThemeMode::Dark,
         theme_mode: ThemeMode::Dark,
@@ -3060,4 +3070,240 @@ fn slow_tick_notifies_only_when_visible_and_relative_age_changes() {
         // Another 5 seconds later (70s old -> still "1m ago") does not notify again.
         assert!(!desk.on_slow_tick(true, base + 60_000, cx));
     });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn subviews_isolate_activity_scroll_hover_and_virtualize_100_cards() {
+    use gpui::{AnyWindowHandle, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        desk.viewport_override = Some((1120.0, 720.0));
+                        desk.workspace_state.set_inspector_open(true);
+                        let req_id = match desk.cards.history.request_first_page(1) {
+                            ClientMsg::Cards { id, .. } => id,
+                            _ => unreachable!(),
+                        };
+                        let now = super::now_ms();
+                        let cards: Vec<Card> = (0..100)
+                            .map(|i| Card {
+                                v: 1,
+                                card_id: format!("c-{i:03}"),
+                                rev: 1,
+                                repo_id: "r".into(),
+                                session_id: format!("s-{}", i % 10),
+                                agent_id: String::new(),
+                                agent_type: String::new(),
+                                parent_card_id: None,
+                                root: format!("/repos/repo-{}", i % 3),
+                                main_root: None,
+                                branch: Some("main".into()),
+                                status: if i % 10 == 0 {
+                                    CardStatus::Failed
+                                } else {
+                                    CardStatus::Done
+                                },
+                                started_ms: now.saturating_sub((i as u64 + 1) * 10_000),
+                                ended_ms: Some(now.saturating_sub((i as u64 + 1) * 10_000)),
+                                prompt: format!("Activity item {i}"),
+                                prompt_truncated: false,
+                                importance: Importance::None,
+                                blocks: Vec::new(),
+                                more_count: 0,
+                                reads: Vec::new(),
+                                reads_more: 0,
+                                flow: Vec::new(),
+                                flow_more: 0,
+                                outside_count: 0,
+                                coverage: Coverage {
+                                    state: CoverageState::Full,
+                                    reasons: Vec::new(),
+                                },
+                                sequence: None,
+                            })
+                            .collect();
+                        desk.cards
+                            .history
+                            .on_cards(req_id, cards, Some("next".into()), vec![]);
+                        desk
+                    })
+                })
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            // Frame 1: initial draw renders every subview once, virtualizing the 100-card feed.
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+
+            let (title_bar, rail, sidebar, subbar, pulse_bar, activity_feed, inspector, feed_list) =
+                handle
+                    .read_with(cx, |desk, _| {
+                        let sub = desk.subviews.as_ref().expect("subviews created");
+                        (
+                            sub.title_bar.clone(),
+                            sub.rail.clone(),
+                            sub.sidebar.clone(),
+                            sub.subbar.clone(),
+                            sub.pulse_bar.clone(),
+                            sub.activity_feed.clone(),
+                            sub.inspector.clone(),
+                            sub.activity_list_state.clone(),
+                        )
+                    })
+                    .unwrap();
+
+            let counts = |cx: &gpui::App| {
+                (
+                    title_bar.read(cx).renders,
+                    rail.read(cx).renders,
+                    sidebar.read(cx).renders,
+                    subbar.read(cx).renders,
+                    pulse_bar.read(cx).renders,
+                    activity_feed.read(cx).renders,
+                    inspector.read(cx).renders,
+                )
+            };
+            let first = counts(cx);
+            assert_eq!(first, (1, 1, 1, 1, 1, 1, 1));
+            let rendered_items = activity_feed.read(cx).last_rendered_item_count.get();
+            assert!(
+                rendered_items > 0 && rendered_items < 35,
+                "expected O(visible) virtualization for 100 cards, rendered {rendered_items} items"
+            );
+
+            // Frame 2: simulate scroll/hover inside ActivityFeedView (only activity_feed notified).
+            activity_feed.update(cx, |_, cx| cx.notify());
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let after_scroll_hover = counts(cx);
+            assert_eq!(
+                after_scroll_hover,
+                (1, 1, 1, 1, 1, 2, 1),
+                "scroll/hover in ActivityFeedView must NOT re-render sibling cached views"
+            );
+            let rendered_items_2 = activity_feed.read(cx).last_rendered_item_count.get();
+            assert!(
+                rendered_items_2 > 0 && rendered_items_2 < 35,
+                "virtualization must remain O(visible) on scroll/hover, rendered {rendered_items_2}"
+            );
+
+            // Frame 3: selecting a card updates ActivityFeedView + InspectorView immediately,
+            // while TitleBar, Rail, Sidebar, Subbar, and PulseBar stay cached.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_card_action(CardAction::OpenDetail("c-005".into()), window, cx);
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let after_select = counts(cx);
+            assert_eq!(after_select.0, 1, "TitleBar stays cached on card select");
+            assert_eq!(after_select.1, 1, "Rail stays cached on card select");
+            assert_eq!(after_select.2, 1, "Sidebar stays cached on card select");
+            assert_eq!(after_select.4, 1, "PulseBar stays cached on card select");
+            assert_eq!(
+                after_select.5, 3,
+                "ActivityFeedView re-renders for selection"
+            );
+            assert_eq!(
+                after_select.6, 2,
+                "InspectorView re-renders for selected card"
+            );
+
+            // Keyboard reveal of an off-screen card scrolls ListState past item 0.
+            handle
+                .update(cx, |desk, window, cx| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .unwrap()
+                        .activity_nav
+                        .borrow()
+                        .clone();
+                    assert_eq!(nav.rows.len(), 100);
+                    nav.focus_and_reveal(80, &desk.activity_scroll, window, cx);
+                })
+                .unwrap();
+            assert!(
+                feed_list.logical_scroll_top().item_ix > 0,
+                "scroll_to_reveal_item must advance virtual list to reveal row 80"
+            );
+
+            // Frame 4: switching filter updates SubbarView and ActivityFeedView cleanly.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(
+                        WorkspaceAction::Filter(StatusFilter::Failed),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let after_filter = counts(cx);
+            assert!(
+                after_filter.3 > after_select.3,
+                "SubbarView updates on filter"
+            );
+            assert!(
+                after_filter.5 > after_select.5,
+                "ActivityFeedView updates on filter"
+            );
+            let filtered_rows = handle
+                .read_with(cx, |desk, _| {
+                    desk.subviews
+                        .as_ref()
+                        .unwrap()
+                        .activity_nav
+                        .borrow()
+                        .rows
+                        .len()
+                })
+                .unwrap();
+            assert_eq!(filtered_rows, 10, "10 of 100 cards are Failed");
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
 }

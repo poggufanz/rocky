@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
 use gpui::{
-    Bounds, Context, FocusHandle, Pixels, ScrollHandle, Window, WindowAppearance, WindowHandle,
+    Bounds, Context, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Window,
+    WindowAppearance, WindowHandle, px,
 };
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
@@ -65,6 +66,7 @@ mod notifications;
 mod panels;
 mod render;
 mod setup_wiring;
+mod subviews;
 mod syntax_wiring;
 mod translate_wiring;
 mod tray;
@@ -228,6 +230,15 @@ fn spawn_connect_worker(rocky_home: PathBuf, tx: mpsc::Sender<ConnectDone>) {
     });
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct DiffListKey {
+    pub card_id: String,
+    pub seq: u32,
+    pub page: u32,
+    pub lines_len: usize,
+    pub open_syntax_note: Option<(usize, usize)>,
+}
+
 struct DeskView {
     ctl: Controller,
     window: Option<WindowHandle<Self>>,
@@ -311,6 +322,23 @@ struct DeskView {
     harness_modal: HarnessModal,
     last_clock_minute: u64,
     last_slow_tick_ms: u64,
+    /// Stable timestamp shared with cached sub-entities so scroll/hover redraws
+    /// do not invalidate sibling panels on every millisecond tick.
+    display_now_ms: u64,
+    /// Monotonic counter bumped when card/live detail state changes.
+    detail_revision: u64,
+    /// Monotonic counter bumped when syntax note or glossary state changes.
+    syntax_revision: u64,
+    /// Last rendered viewport dimensions and chrome flags for selective subview sync.
+    last_render_width: f32,
+    last_render_height: f32,
+    last_motion_live: bool,
+    last_maximized: bool,
+    /// Virtualized list state for paged unified block diffs.
+    diff_list: ListState,
+    diff_list_key: Option<DiffListKey>,
+    /// Isolated sub-entity views lazily created on first render.
+    subviews: Option<subviews::DeskSubviews>,
     theme_pref: ThemePreference,
     os_theme: ThemeMode,
     theme_mode: ThemeMode,
@@ -429,6 +457,7 @@ impl DeskView {
         let should_notify = reduced_changed || self.slow_tick_has_visible_change(now);
         if should_notify {
             self.last_slow_tick_ms = now;
+            self.display_now_ms = now;
             cx.notify();
         }
         should_notify
@@ -482,6 +511,7 @@ impl DeskView {
 
     fn clear_detail(&mut self) {
         self.clear_live_detail();
+        self.detail_revision = self.detail_revision.wrapping_add(1);
         cards_nav::back_from_detail(
             &mut self.ctl.view,
             &mut self.card_detail,
@@ -491,6 +521,7 @@ impl DeskView {
 
     fn clear_live_detail(&mut self) {
         if self.live_detail.take().is_some() {
+            self.detail_revision = self.detail_revision.wrapping_add(1);
             self.ctl.set_inspected_timeline(None, now_ms());
         }
     }
@@ -651,8 +682,15 @@ impl DeskView {
         {
             self.send_card_msg(msg);
         }
+        if changed {
+            self.detail_revision = self.detail_revision.wrapping_add(1);
+        }
         changed
     }
+}
+
+pub(super) fn default_diff_list_state() -> ListState {
+    ListState::new(0, ListAlignment::Top, px(160.0))
 }
 
 fn apply_theme_pref(

@@ -4,10 +4,14 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationElement, AnimationExt, ElementId, IntoElement, Styled, ease_out_quint,
-    pulsating_between, px,
+    Animation, AnimationElement, AnimationExt, AnyView, App, Context, ElementId, IntoElement,
+    Render, RenderOnce, SharedString, Styled, Window, div, ease_out_quint, pulsating_between, px,
+    rgb,
 };
+
+use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
 
 const MAX_STAGGER_INDEX: usize = 8;
 const TIMELINE_MAX_STAGGER: usize = 4;
@@ -362,6 +366,100 @@ pub(crate) fn pulse<E: Styled + IntoElement + 'static>(
             .with_easing(pulsating_between(PULSE_MIN_OPACITY, PULSE_MAX_OPACITY)),
         |el, delta| el.opacity(pulse_opacity(delta, false)),
     )
+}
+
+struct IsolatedPulseView {
+    id: SharedString,
+    text: SharedString,
+    mode: ThemeMode,
+    boxed: bool,
+    motion_live: bool,
+}
+
+impl Render for IsolatedPulseView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let _motion = enter_motion_live(self.motion_live);
+        let theme = self.mode.palette();
+        let inner = if self.boxed {
+            div()
+                .px(px(14.0))
+                .py(px(18.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .text_size(px(12.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(self.text.clone())
+        } else {
+            div()
+                .text_sm()
+                .text_color(rgb(theme.text_secondary))
+                .child(self.text.clone())
+        };
+        pulse(inner, self.id.clone())
+    }
+}
+
+#[derive(IntoElement)]
+struct IsolatedPulse {
+    id: SharedString,
+    text: SharedString,
+    mode: ThemeMode,
+    boxed: bool,
+}
+
+impl RenderOnce for IsolatedPulse {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let motion_live = is_window_motion_live();
+        let state_key = SharedString::from(format!("isolated-pulse:{}", self.id));
+        let id = self.id.clone();
+        let text = self.text.clone();
+        let mode = self.mode;
+        let boxed = self.boxed;
+        let entity = window.use_keyed_state(state_key, cx, move |_, cx| {
+            cx.new(move |_| IsolatedPulseView {
+                id,
+                text,
+                mode,
+                boxed,
+                motion_live,
+            })
+        });
+        let view = entity.read(cx).clone();
+        view.update(cx, |v, cx| {
+            let changed = v.id != self.id
+                || v.text != self.text
+                || v.mode != self.mode
+                || v.boxed != self.boxed
+                || v.motion_live != motion_live;
+            if changed {
+                v.id = self.id;
+                v.text = self.text;
+                v.mode = self.mode;
+                v.boxed = self.boxed;
+                v.motion_live = motion_live;
+                cx.notify();
+            }
+        });
+        AnyView::from(view)
+    }
+}
+
+/// Renders a pulsing loading label inside its own small GPUI `Entity` so the
+/// repeating 60 fps animation never dirties sibling cached views.
+pub(crate) fn isolated_pulse(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    theme: &'static ThemePalette,
+    boxed: bool,
+) -> impl IntoElement {
+    IsolatedPulse {
+        id: id.into(),
+        text: text.into(),
+        mode: theme.mode(),
+        boxed,
+    }
 }
 
 #[cfg(test)]
