@@ -105,6 +105,8 @@ export interface KnowledgeSearchHit {
   standingPath?: string;
   /** Repo-invariant hits only: the `Id:` the invariant declares. */
   invariantId?: string;
+  /** Internal only (never serialized to wire JSON): true for code-cited `propose` rationale hits. */
+  anchoredPropose?: boolean;
 }
 
 // A caller can copy fields from a canonical hit, but cannot manufacture this
@@ -896,6 +898,7 @@ export function searchKnowledgeWithStanding(
         exclusiveWarning: standing.exclusiveWarning,
         witnessMatched: standing.witnessMatched,
         witnessTotal: standing.witnessTotal,
+        ...(record.source === "propose" && Array.isArray(record.citations) && record.citations.length > 0 ? { anchoredPropose: true } : {}),
       },
       hidden,
     });

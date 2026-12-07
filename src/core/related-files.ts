@@ -4,6 +4,7 @@ import { canonicalPath } from "./memory-read.js";
 
 const MAX_IMPORTS_PER_FILE = 64;
 const MAX_SPECIFIER_CHARS = 256;
+export const MAX_BARREL_IMPORTS = 8;
 
 const IMPORT_FROM_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]{0,240}?\s+from\s+)?["'](\.[^"'\r\n]+)["']/gu;
 const REQUIRE_CALL_RE = /\brequire\s*\(\s*["'](\.[^"'\r\n]+)["']\s*\)/gu;
@@ -11,6 +12,7 @@ const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*["'](\.[^"'\r\n]+)["']\s*\)/gu;
 
 const JS_LIKE_EXT_RE = /\.(?:m?js|cjs|jsx)$/iu;
 const HAS_EXT_RE = /\/[^/]+\.[A-Za-z0-9]+$/u;
+const BARREL_BASENAME_RE = /^index\.(?:ts|js|mts|mjs)$/iu;
 
 /** Extract up to MAX_IMPORTS_PER_FILE unique relative import/export specifiers from source text. */
 export function extractRelativeImports(content: string): string[] {
@@ -119,4 +121,21 @@ export function fileImportsTarget(
     }
   }
   return false;
+}
+
+/**
+ * True when `relPath` is a barrel file (`index.ts`/`index.js`/`index.mts`/`index.mjs`)
+ * that imports or re-exports more than `MAX_BARREL_IMPORTS` relative modules.
+ * Used to stop global barrels from acting as `imported_by` fan-out bridges.
+ */
+export function isHighFanOutBarrel(
+  cwd: string,
+  relPath: string,
+  fileCache: Map<string, CachedFileRead>,
+): boolean {
+  const clean = relPath.replace(/\\/gu, "/");
+  if (!BARREL_BASENAME_RE.test(posix.basename(clean))) return false;
+  const file = readBoundedFile(cwd, relPath, fileCache);
+  if (!file.exists || file.content.length === 0) return false;
+  return extractRelativeImports(file.content).length > MAX_BARREL_IMPORTS;
 }

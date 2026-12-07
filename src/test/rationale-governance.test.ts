@@ -643,8 +643,8 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
       const fileRes = rationalesForFileWithStanding([candidate, anchored], "a.ts", dir, Date.now(), 5);
       const { rationales } = projectWhyRationales(fileRes.entries, "sanitized");
       assert.deepEqual(rationales.map((r) => [r.source, r.tier, r.attribution, r.anchorStatus]), [
-        ["propose", "test-anchored", "Agent proposed (quoted in test file)", "drifted"],
-        ["propose", "candidate", "Agent proposed, not reviewed", "unanchored"],
+        ["propose", "test-anchored", "Test-anchored note (cited file changed since recorded; check source)", "drifted"],
+        ["propose", "candidate", "Unreviewed note (check current source before relying on it)", "unanchored"],
       ]);
       assert.equal(rationales.some((r) => "exclusiveWarning" in r), false);
       assert.equal(JSON.stringify(rationales).includes("assert.equal(BAR"), false, "sanitized projection must not quote code");
@@ -741,7 +741,7 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.equal(all.hiddenStale, 0);
         assert.deepEqual((all.items as Array<Record<string, unknown>>).map((i) => [i.tier, i.anchorStatus, i.attribution]), [
           ["human", "fresh", "Recorded by a person"],
-          ["candidate", "stale", "Agent proposed, not reviewed"],
+          ["candidate", "stale", "Stale note (cited code no longer matches disk)"],
         ]);
       });
     } finally {
@@ -820,8 +820,8 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.equal(repoIdx.length, 1);
         assert.equal(repoIdx[0]!.id, "r-env");
         assert.equal(repoIdx[0]!.anchorStatus, "fresh");
-        assert.equal(repoIdx[0]!.attribution, "Code-anchored convention (quotes verified on disk)");
-        assert.equal(related[0]!.attribution, "Code-anchored convention (quotes verified on disk)");
+        assert.equal(repoIdx[0]!.attribution, "Unreviewed note (check current source before relying on it)");
+        assert.equal(related[0]!.attribution, "Unreviewed note (check current source before relying on it)");
         assert.equal(JSON.stringify(htmlRes).includes(dir), false, "sanitized why_file must not leak cwd");
         assert.equal(JSON.stringify(htmlRes).includes("r-other-repo"), false, "cross-cwd record must never leak");
         assert.equal(JSON.stringify(htmlRes).includes("r-noise"), false, "notify noise must stay out of repoIndex");
@@ -839,6 +839,9 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.equal(rec.source, "propose");
         assert.match(String(rec.text), /redactEnvironment/);
         assert.deepEqual(rec.files, ["src/execution/environment.ts"]);
+        assert.equal(rec.tier, "candidate");
+        assert.equal(rec.anchorStatus, "fresh");
+        assert.equal(rec.attribution, "Unreviewed note (check current source before relying on it)");
         assert.equal(JSON.stringify(fetched).includes(dir), false, "sanitized fetch_record must not leak cwd");
       });
 
@@ -868,13 +871,192 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.equal(idx.length, 1);
         assert.equal(idx[0]!.tier, "test-anchored");
         assert.equal(idx[0]!.anchorStatus, "fresh");
-        assert.equal(idx[0]!.attribution, "Code- and test-anchored convention (anchors verified on disk)");
+        assert.equal(idx[0]!.attribution, "Active repo convention (cited code and test present on disk)");
         assert.equal(idx[0]!.summary, longClaim, "repoIndex must preserve full <=440-char claim without mid-sentence clipping");
       });
     } finally {
       process.chdir(prevCwd);
       rmSync(dir, { recursive: true, force: true });
       rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+
+  it("calibrates v12 MCP attribution across all standing combinations without leaking internal anchoredPropose", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-v12-calib-")));
+    const prevCwd = process.cwd();
+    try {
+      mkdirSync(join(dir, "src/test"), { recursive: true });
+      writeFileSync(join(dir, "src/core.ts"), "export function enforcePolicy(x: string): string { return x; }\n");
+      writeFileSync(join(dir, "src/test/core.test.ts"), "assert.equal(enforcePolicy('a'), 'a');\n");
+      writeFileSync(join(dir, "src/other.ts"), "export const OTHER = 1;\n");
+      writeFileSync(join(dir, "src/gone.ts"), "export const GONE = 1;\n");
+      const goneAnchor = computeFileAnchor(dir, "src/gone.ts")!;
+      rmSync(join(dir, "src/gone.ts"));
+
+      const longClaim =
+        "All diagnostic handlers across this repository must route text through enforcePolicy from src/core.ts so untrusted control bytes and malformed tokens never escape into terminal logs or build reports; unit tests in src/test/core.test.ts pin this invariant across every edge case.";
+      assert.ok(longClaim.length > 260 && longClaim.length <= 440);
+
+      const recTestFresh: RationaleRecord = {
+        kind: "rationale", id: "v12-ta-fresh", ts: 1700000005000, v: 1, cwd: dir,
+        agent: "generic", rationale_fidelity: "summary", source: "propose",
+        excerpt: longClaim,
+        files: ["src/core.ts", "src/test/core.test.ts"],
+        anchors: captureFileAnchors(dir, ["src/core.ts", "src/test/core.test.ts"]),
+        citations: [
+          { path: "src/core.ts", lineStart: 1, lineEnd: 1, snippetHash: "a".repeat(32), witnessTokens: ["enforcePolicy"] },
+          { path: "src/test/core.test.ts", lineStart: 1, lineEnd: 1, snippetHash: "b".repeat(32), witnessTokens: ["enforcePolicy"] },
+        ],
+      };
+      const recCodeFresh: RationaleRecord = {
+        kind: "rationale", id: "v12-code-fresh", ts: 1700000004000, v: 1, cwd: dir,
+        agent: "generic", rationale_fidelity: "summary", source: "propose",
+        excerpt: "enforcePolicy runs before serialization in src/core.ts.",
+        files: ["src/core.ts"],
+        anchors: captureFileAnchors(dir, ["src/core.ts"]),
+        citations: [{ path: "src/core.ts", lineStart: 1, lineEnd: 1, snippetHash: "a".repeat(32), witnessTokens: ["enforcePolicy"] }],
+      };
+      const recNotifyFresh: RationaleRecord = {
+        kind: "rationale", id: "v12-notify-fresh", ts: 1700000003000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "enforcePolicy note from notify lane without citations.",
+        files: ["src/core.ts"],
+        anchors: captureFileAnchors(dir, ["src/core.ts"]),
+      };
+      const recStale: RationaleRecord = {
+        kind: "rationale", id: "v12-stale", ts: 1700000002000, v: 1, cwd: dir,
+        agent: "generic", rationale_fidelity: "summary", source: "propose",
+        excerpt: "enforcePolicy legacy gone module rule.",
+        files: ["src/core.ts"],
+        anchors: [goneAnchor],
+        citations: [{ path: "src/gone.ts", lineStart: 1, lineEnd: 1, snippetHash: "c".repeat(32), witnessTokens: ["GONE"] }],
+      };
+
+      process.chdir(dir);
+      await withDurableRegistry([recTestFresh, recCodeFresh, recNotifyFresh, recStale], async (call) => {
+        // Direct why_file on src/core.ts
+        const direct = await call("why_file", { path: "src/core.ts", limit: 10 });
+        assert.equal(direct.hiddenStale, 1);
+        assert.equal(JSON.stringify(direct).includes("anchoredPropose"), false, "anchoredPropose must never leak on wire");
+        const rats = direct.rationales as Array<Record<string, unknown>>;
+        assert.deepEqual(rats.map((r) => [r.tier, r.anchorStatus, r.attribution]), [
+          ["test-anchored", "fresh", "Active repo convention (cited code and test present on disk)"],
+          ["candidate", "fresh", "Code-anchored repo convention (cited code present on disk; unreviewed)"],
+          ["candidate", "fresh", "Unreviewed note (check current source before relying on it)"],
+        ]);
+
+        // Cross-file repoIndex on src/other.ts preserves full <=440-char claim and calibrated attributions
+        const cross = await call("why_file", { path: "src/other.ts", limit: 10 });
+        assert.equal(JSON.stringify(cross).includes("anchoredPropose"), false);
+        const rel = cross.relatedRationales as Array<Record<string, unknown>> | undefined;
+        // src/other.ts is same_dir as src/core.ts, so test relatedRationales attribution too
+        assert.ok(rel && rel.length === 2);
+        assert.equal(rel[0]!.attribution, "Active repo convention (cited code and test present on disk)");
+        assert.equal(rel[1]!.attribution, "Code-anchored repo convention (cited code present on disk; unreviewed)");
+
+        // search_knowledge calibrated attributions & hiddenStale
+        const sk = await call("search_knowledge", { query: "enforcePolicy", kind: "rationale", limit: 10 });
+        assert.equal(sk.hiddenStale, 1);
+        assert.equal(JSON.stringify(sk).includes("anchoredPropose"), false);
+        const skItems = sk.items as Array<Record<string, unknown>>;
+        assert.deepEqual(skItems.map((i) => [i.id, i.tier, i.anchorStatus, i.attribution]), [
+          ["v12-ta-fresh", "test-anchored", "fresh", "Active repo convention (cited code and test present on disk)"],
+          ["v12-code-fresh", "candidate", "fresh", "Code-anchored repo convention (cited code present on disk; unreviewed)"],
+          ["v12-notify-fresh", "candidate", "fresh", "Unreviewed note (check current source before relying on it)"],
+        ]);
+
+        // fetch_record returns consistent tier, anchorStatus, and attribution across fresh and stale
+        const fTa = (await call("fetch_record", { id: "v12-ta-fresh" })).record as Record<string, unknown>;
+        assert.equal(fTa.tier, "test-anchored");
+        assert.equal(fTa.anchorStatus, "fresh");
+        assert.equal(fTa.attribution, "Active repo convention (cited code and test present on disk)");
+        const fCode = (await call("fetch_record", { id: "v12-code-fresh" })).record as Record<string, unknown>;
+        assert.equal(fCode.attribution, "Code-anchored repo convention (cited code present on disk; unreviewed)");
+        const fNotify = (await call("fetch_record", { id: "v12-notify-fresh" })).record as Record<string, unknown>;
+        assert.equal(fNotify.attribution, "Unreviewed note (check current source before relying on it)");
+        const fStale = (await call("fetch_record", { id: "v12-stale" })).record as Record<string, unknown>;
+        assert.equal(fStale.anchorStatus, "stale");
+        assert.equal(fStale.attribution, "Stale note (cited code no longer matches disk)");
+      });
+
+      // Verify repoIndex preserves full 440-char claim and enforces DEFAULT_REPO_INDEX_LIMIT = 10
+      mkdirSync(join(dir, "src/isolated"), { recursive: true });
+      writeFileSync(join(dir, "src/isolated/leaf.ts"), "export const LEAF = 1;\n");
+      const manyRecords: RationaleRecord[] = [recTestFresh];
+      for (let i = 0; i < 11; i += 1) {
+        const modRel = `src/mod${i}.ts`;
+        writeFileSync(join(dir, modRel), `export const M${i} = ${i};\n`);
+        manyRecords.push({
+          kind: "rationale", id: `v12-many-${i}`, ts: 1700000000000 + i, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: `Module M${i} invariant keeps numeric constant M${i} stable in ${modRel}.`,
+          files: [modRel],
+          anchors: captureFileAnchors(dir, [modRel]),
+          citations: [{ path: modRel, lineStart: 1, lineEnd: 1, snippetHash: "d".repeat(32), witnessTokens: [`M${i}`] }],
+        });
+      }
+      await withDurableRegistry(manyRecords, async (call) => {
+        const res = await call("why_file", { path: "src/isolated/leaf.ts" });
+        const idx = res.repoIndex as Array<Record<string, unknown>>;
+        assert.equal(idx.length, 10, "DEFAULT_REPO_INDEX_LIMIT must cap repoIndex at 10");
+        assert.equal(idx[0]!.id, "v12-ta-fresh");
+        assert.equal(idx[0]!.summary, longClaim, "repoIndex must keep full <=440-char claim without '...' clipping");
+        assert.equal(idx[0]!.attribution, "Active repo convention (cited code and test present on disk)");
+      });
+    } finally {
+      process.chdir(prevCwd);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks high-fan-out barrel index.ts (> 8 relative imports) from acting as an imported_by bridge", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-v12-barrel-")));
+    const prevCwd = process.cwd();
+    try {
+      mkdirSync(join(dir, "src/sub"), { recursive: true });
+      mkdirSync(join(dir, "src/consumers"), { recursive: true });
+      writeFileSync(join(dir, "src/sub/target.ts"), "export function targetFn() { return 1; }\n");
+      for (let i = 0; i < 8; i += 1) {
+        writeFileSync(join(dir, `src/sub/m${i}.ts`), `export const m${i} = ${i};\n`);
+      }
+      // Barrel with 9 relative re-exports (> 8) including ./sub/target.js
+      const barrelLines = [
+        `export { targetFn } from "./sub/target.js";`,
+        ...Array.from({ length: 8 }, (_, i) => `export { m${i} } from "./sub/m${i}.js";`),
+      ];
+      writeFileSync(join(dir, "src/index.ts"), barrelLines.join("\n") + "\n");
+      // Direct non-barrel consumer importing ../sub/target.js
+      writeFileSync(join(dir, "src/consumers/use-target.ts"), `import { targetFn } from "../sub/target.js";\nexport const v = targetFn();\n`);
+
+      const barrelRule: RationaleRecord = {
+        kind: "rationale", id: "r-barrel", ts: 1700000002000, v: 1, cwd: dir,
+        agent: "generic", rationale_fidelity: "summary", source: "propose",
+        excerpt: "Barrel src/index.ts re-exports public modules for package callers.",
+        files: ["src/index.ts"],
+        anchors: captureFileAnchors(dir, ["src/index.ts"]),
+        citations: [{ path: "src/index.ts", lineStart: 1, lineEnd: 1, snippetHash: "e".repeat(32), witnessTokens: ["targetFn"] }],
+      };
+      const consumerRule: RationaleRecord = {
+        kind: "rationale", id: "r-consumer", ts: 1700000001000, v: 1, cwd: dir,
+        agent: "generic", rationale_fidelity: "summary", source: "propose",
+        excerpt: "use-target.ts wraps targetFn output safely for downstream consumers.",
+        files: ["src/consumers/use-target.ts"],
+        anchors: captureFileAnchors(dir, ["src/consumers/use-target.ts"]),
+        citations: [{ path: "src/consumers/use-target.ts", lineStart: 1, lineEnd: 1, snippetHash: "f".repeat(32), witnessTokens: ["targetFn"] }],
+      };
+
+      process.chdir(dir);
+      await withDurableRegistry([barrelRule, consumerRule], async (call) => {
+        const res = await call("why_file", { path: "src/sub/target.ts" });
+        const related = (res.relatedRationales as Array<Record<string, unknown>> | undefined) ?? [];
+        const repoIdx = (res.repoIndex as Array<Record<string, unknown>> | undefined) ?? [];
+        assert.deepEqual(related.map((r) => [r.relation, r.viaFile]), [["imported_by", "src/consumers/use-target.ts"]]);
+        assert.equal(related.some((r) => r.viaFile === "src/index.ts"), false, "high-fan-out barrel must not bridge into relatedRationales");
+        assert.ok(repoIdx.some((e) => e.id === "r-barrel"), "barrel rule must still surface in repoIndex");
+      });
+    } finally {
+      process.chdir(prevCwd);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
