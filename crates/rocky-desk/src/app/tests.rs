@@ -2918,6 +2918,10 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
 fn keyboard_nav_flag_enables_on_tab_and_clears_on_mouse_down() {
     use gpui::AppContext as _;
     let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3011,6 +3015,10 @@ fn timeline_falls_back_to_latest_earlier_session_and_honors_active_sky_window() 
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
 fn slow_tick_notifies_only_when_visible_and_relative_age_changes() {
     use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
 
