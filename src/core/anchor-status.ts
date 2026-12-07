@@ -150,7 +150,7 @@ export function hasExclusiveQuantifier(text: string): boolean {
 }
 
 export function isTestFilePath(path: string): boolean {
-  return TEST_FILE_RE.test(path.replace(/\\/gu, "/"));
+  return TEST_FILE_RE.test(path.includes("\\") ? path.replace(/\\/gu, "/") : path);
 }
 
 function isAsciiWordChar(code: number): boolean {
@@ -197,8 +197,9 @@ function queryDirCache(cache: Map<string, CachedFileRead>): Map<string, string |
   return dirs;
 }
 
-function readBoundedFile(cwd: string, relPath: string, cache: Map<string, CachedFileRead>): CachedFileRead {
-  const key = `${cwd}\0${relPath.replace(/\\/gu, "/")}`;
+export function readBoundedFile(cwd: string, relPath: string, cache: Map<string, CachedFileRead>): CachedFileRead {
+  const norm = relPath.includes("\\") ? relPath.replace(/\\/gu, "/") : relPath;
+  const key = `${cwd}\0${norm}`;
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
   const read = readSafePrefix(queryRoot(cwd, cache), relPath, MAX_READ_ANCHOR_BYTES, true, queryDirCache(cache));
@@ -275,7 +276,10 @@ function checkCitation(citation: CodeCitation, cwd: string, cache: Map<string, C
   const total = citation.witnessTokens.length;
   if (!file.exists) return { exists: false, snippetMatched: false, matched: 0, total, intact: false };
   const snippetMatched = snippetMatches(citation, file);
-  const matched = citation.witnessTokens.filter((token) => file.content.includes(token)).length;
+  let matched = 0;
+  for (let i = 0; i < total; i += 1) {
+    if (file.content.includes(citation.witnessTokens[i]!)) matched += 1;
+  }
   const intact = snippetMatched || (total > 0 && matched * 2 >= total);
   return { exists: true, snippetMatched, matched, total, intact };
 }
@@ -306,14 +310,59 @@ export function evaluateRationaleStanding(
   }
 
   const anchors = record.anchors ?? [];
-  const anchorReads = anchors.map((anchor) => ({ anchor, file: readBoundedFile(cwd, anchor.path, fileCache) }));
-  const anchorsMissing = anchorReads.some(({ file }) => !file.exists);
-  const anchorsMatch = anchorReads.every(({ anchor, file }) => file.digest !== undefined && file.digest === anchor.digest);
-  const checks = (record.citations ?? []).map((citation) => ({ citation, check: checkCitation(citation, cwd, fileCache) }));
-  const witnessMatched = checks.reduce((sum, { check }) => sum + check.matched, 0);
-  const witnessTotal = checks.reduce((sum, { check }) => sum + check.total, 0);
+  const citations = record.citations ?? [];
+  let anchorsMissing = false;
+  let anchorsMatch = true;
+  let sourceAnchorCount = 0;
+  let sourceAnchorMissing = false;
+  let testAnchorMissing = false;
+  for (let i = 0; i < anchors.length; i += 1) {
+    const anchor = anchors[i]!;
+    const file = readBoundedFile(cwd, anchor.path, fileCache);
+    const isTest = isTestFilePath(anchor.path);
+    if (!isTest) sourceAnchorCount += 1;
+    if (!file.exists) {
+      anchorsMissing = true;
+      anchorsMatch = false;
+      if (isTest) testAnchorMissing = true;
+      else sourceAnchorMissing = true;
+    } else if (file.digest === undefined || file.digest !== anchor.digest) {
+      anchorsMatch = false;
+    }
+  }
 
-  const allIntact = checks.every(({ check }) => check.intact);
+  let witnessMatched = 0;
+  let witnessTotal = 0;
+  let allChecksIntact = true;
+  let allSnippets = true;
+  let sourceCheckCount = 0;
+  let sourceChecksIntact = true;
+  let testCheckIntactAny = false;
+  let testCheckBrokenAny = false;
+  for (let i = 0; i < citations.length; i += 1) {
+    const citation = citations[i]!;
+    const check = checkCitation(citation, cwd, fileCache);
+    witnessMatched += check.matched;
+    witnessTotal += check.total;
+    if (!check.intact) allChecksIntact = false;
+    if (!check.snippetMatched) allSnippets = false;
+    if (isTestFilePath(citation.path)) {
+      if (check.intact) testCheckIntactAny = true;
+      else testCheckBrokenAny = true;
+    } else {
+      sourceCheckCount += 1;
+      if (!check.intact) sourceChecksIntact = false;
+    }
+  }
+
+  // Separate primary source/contract anchors from auxiliary test anchors:
+  // a broken/missing source file always fails closed as stale (an intact test
+  // never masks dead production code), while a missing/moved test file alone
+  // degrades standing to drifted/candidate instead of hiding an intact contract.
+  const hasSourceEvidence = sourceAnchorCount > 0 || sourceCheckCount > 0;
+  const primaryAnchorsMissing = hasSourceEvidence ? sourceAnchorMissing : anchorsMissing;
+  const primaryChecksIntact = hasSourceEvidence ? sourceChecksIntact : allChecksIntact;
+  const testEvidenceDegraded = hasSourceEvidence && (testAnchorMissing || testCheckBrokenAny);
 
   // Any code symbol named in the claim itself that existed at write time must still
   // exist in at least one cited/anchored file; refactored-away helpers fail closed as stale.
@@ -321,8 +370,10 @@ export function evaluateRationaleStanding(
   const claimSymbols = record.claimSymbols ?? [];
   if (claimSymbols.length > 0 && !(anchors.length > 0 && !anchorsMissing && anchorsMatch)) {
     const filesForSymbols = new Map<string, CachedFileRead>();
-    for (const { anchor, file } of anchorReads) filesForSymbols.set(anchor.path, file);
-    for (const citation of record.citations ?? []) {
+    for (const anchor of anchors) {
+      filesForSymbols.set(anchor.path, readBoundedFile(cwd, anchor.path, fileCache));
+    }
+    for (const citation of citations) {
       if (!filesForSymbols.has(citation.path)) filesForSymbols.set(citation.path, readBoundedFile(cwd, citation.path, fileCache));
     }
     for (const relPath of record.files ?? []) {
@@ -337,12 +388,11 @@ export function evaluateRationaleStanding(
   }
 
   let status: AnchorStatus;
-  // Every citation must stand on its own: one intact citation never masks a dead
-  // one, and a citation with no witnesses stands only on its snippet hash.
-  if (anchorsMissing || !allIntact || !claimSymbolsIntact) {
+  if (primaryAnchorsMissing || !primaryChecksIntact || !claimSymbolsIntact) {
     status = "stale";
-  } else if (checks.length > 0) {
-    const allSnippets = checks.every(({ check }) => check.snippetMatched);
+  } else if (testEvidenceDegraded) {
+    status = "drifted";
+  } else if (citations.length > 0) {
     status = (anchors.length > 0 ? anchorsMatch : allSnippets) ? "fresh" : "drifted";
   } else if (anchors.length > 0) {
     status = anchorsMatch ? "fresh" : "drifted";
@@ -350,8 +400,7 @@ export function evaluateRationaleStanding(
     status = "unanchored";
   }
 
-  const testAnchored = record.source === "propose" && status !== "stale" && allIntact &&
-    checks.some(({ citation, check }) => isTestFilePath(citation.path) && check.intact);
+  const testAnchored = record.source === "propose" && status !== "stale" && primaryChecksIntact && testCheckIntactAny;
   const tier: RationaleTier = humanTier ? "human" : testAnchored ? "test-anchored" : "candidate";
 
   return {

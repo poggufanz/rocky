@@ -108,6 +108,128 @@ function existsInAnyFile(contents: ReadonlyMap<string, string>, symbol: string):
 }
 
 /**
+ * Single-pass O(N) stripper for comments, string/template literals, and regex
+ * literals so prose/string contents like `"[REDACTED]"` or regex fragments like
+ * `/private_?key/` are not mistaken for code identifiers.
+ */
+function stripLiteralsAndComments(source: string): string {
+  const out: string[] = [];
+  const len = source.length;
+  let i = 0;
+  let prevNonWs = "";
+  const regexAllowedAfter = new Set(["", "(", "[", "{", ",", ";", ":", "=", "!", "&", "|", "?", "+", "-", "*", "%", "^", "~", "<", ">", "\n"]);
+  while (i < len) {
+    const ch = source[i]!;
+    const next = i + 1 < len ? source[i + 1]! : "";
+    // Line comment
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < len && source[i] !== "\n") i += 1;
+      out.push(" ");
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      i = Math.min(len, i + 2);
+      out.push(" ");
+      continue;
+    }
+    // Single, double, or template string literal (for templates, keep `${...}` expressions)
+    if (ch === "'" || ch === "\"" || ch === "`") {
+      const quote = ch;
+      i += 1;
+      out.push(" ");
+      while (i < len) {
+        const c = source[i]!;
+        if (c === "\\") { i += 2; continue; }
+        if (quote === "`" && c === "$" && i + 1 < len && source[i + 1] === "{") {
+          i += 2;
+          let depth = 1;
+          while (i < len && depth > 0) {
+            const tc = source[i]!;
+            if (tc === "{") depth += 1;
+            else if (tc === "}") depth -= 1;
+            if (depth > 0) out.push(tc);
+            i += 1;
+          }
+          out.push(" ");
+          continue;
+        }
+        if (c === quote) { i += 1; break; }
+        i += 1;
+      }
+      prevNonWs = "\"";
+      continue;
+    }
+    // Heuristic regex literal when '/' follows an operator/delimiter
+    if (ch === "/" && regexAllowedAfter.has(prevNonWs)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < len && source[j] !== "\n" && source[j] !== "\r") {
+        const rc = source[j]!;
+        if (rc === "\\") { j += 2; continue; }
+        if (rc === "[") inClass = true;
+        else if (rc === "]") inClass = false;
+        else if (rc === "/" && !inClass) { closed = true; j += 1; break; }
+        j += 1;
+      }
+      if (closed) {
+        while (j < len && /[a-z]/iu.test(source[j]!)) j += 1;
+        out.push(" ");
+        i = j;
+        prevNonWs = "/";
+        continue;
+      }
+    }
+    out.push(ch);
+    if (!/\s/u.test(ch)) prevNonWs = ch;
+    else if (ch === "\n") prevNonWs = "\n";
+    i += 1;
+  }
+  return out.join("");
+}
+
+function existsAsCodeSymbol(strippedContents: readonly string[], symbol: string): boolean {
+  for (const content of strippedContents) {
+    if (hasWholeWord(content, symbol)) return true;
+  }
+  return false;
+}
+
+const EXPORT_DECL_RE = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gu;
+const EXPORT_LIST_RE = /\bexport\s*\{([^}]+)\}/gu;
+
+function extractExportedSymbols(content: string): Set<string> {
+  const exported = new Set<string>();
+  for (const m of content.matchAll(EXPORT_DECL_RE)) {
+    if (m[1]) exported.add(m[1]);
+  }
+  for (const m of content.matchAll(EXPORT_LIST_RE)) {
+    const body = m[1] ?? "";
+    for (const part of body.split(",")) {
+      const cleaned = part.replace(/\btype\s+/u, "").trim();
+      const asMatch = /\bas\s+([A-Za-z_$][\w$]*)$/u.exec(cleaned);
+      const name = asMatch ? asMatch[1] : /^([A-Za-z_$][\w$]*)$/u.exec(cleaned)?.[1];
+      if (name) exported.add(name);
+    }
+  }
+  return exported;
+}
+
+/**
+ * Stricter identifier rule for prose claim symbols: camelCase / PascalCase with
+ * an inner capital, or snake_case / UPPER_SNAKE_CASE containing `_`. Bare
+ * single-word ALLCAPS acronyms (ANSI, REDACTED, HTML, JSON, UTF8) are excluded.
+ */
+function isClaimIdentifier(word: string): boolean {
+  if (word.length < 4 || !/^[A-Za-z_$][\w$]*$/u.test(word) || KEYWORDS.has(word.toLowerCase())) return false;
+  return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word);
+}
+
+/**
  * Rejects explicit function calls (`foo()`) or backticked specific identifiers
  * (`\`fooBar\``) in the claim that do not appear in any of the cited files.
  */
@@ -127,7 +249,7 @@ function findUnknownExplicitClaimSymbol(excerpt: string, contents: ReadonlyMap<s
   }
   for (const match of excerpt.matchAll(BACKTICK_IDENT_RE)) {
     const sym = match[1]!;
-    if (!isSpecificIdentifier(sym) || RUNTIME_GLOBALS.has(sym) || KEYWORDS.has(sym.toLowerCase())) continue;
+    if (!isClaimIdentifier(sym) || RUNTIME_GLOBALS.has(sym) || KEYWORDS.has(sym.toLowerCase())) continue;
     if (!existsInAnyFile(contents, sym)) return `\`${sym}\``;
   }
   return undefined;
@@ -135,15 +257,18 @@ function findUnknownExplicitClaimSymbol(excerpt: string, contents: ReadonlyMap<s
 
 /**
  * Captures up to MAX_CLAIM_SYMBOLS specific code symbols named in `excerpt`
- * that actually exist in the cited files at write time, so read-time standing
- * fails closed as stale if a named helper or API is later removed or renamed.
+ * that actually exist as code identifiers (outside strings/regexes/comments) in
+ * the cited files at write time, so read-time standing fails closed as stale if
+ * a named helper or API is later removed or renamed without triggering false-stale
+ * on prose acronyms or string/regex fragments.
  */
 export function extractClaimSymbols(excerpt: string, contents: ReadonlyMap<string, string>): string[] {
+  const stripped = [...contents.values()].map(stripLiteralsAndComments);
   const out: string[] = [];
   const consider = (sym: string): void => {
     if (out.length >= MAX_CLAIM_SYMBOLS || sym.length > MAX_WITNESS_TOKEN_CHARS || out.includes(sym)) return;
     if (KEYWORDS.has(sym.toLowerCase()) || RUNTIME_GLOBALS.has(sym) || STD_METHODS.has(sym)) return;
-    if (existsInAnyFile(contents, sym)) out.push(sym);
+    if (existsAsCodeSymbol(stripped, sym)) out.push(sym);
   };
   for (const match of excerpt.matchAll(CALL_SYMBOL_RE)) {
     const raw = match[1]!;
@@ -151,7 +276,7 @@ export function extractClaimSymbols(excerpt: string, contents: ReadonlyMap<strin
     if (dot !== -1) {
       const base = raw.slice(0, dot);
       const member = raw.slice(dot + 1);
-      if (isSpecificIdentifier(base)) consider(base);
+      if (isClaimIdentifier(base)) consider(base);
       if (member.length >= 4 && !STD_METHODS.has(member)) consider(member);
     } else if (raw.length >= 4 && !STD_METHODS.has(raw)) {
       consider(raw);
@@ -159,7 +284,7 @@ export function extractClaimSymbols(excerpt: string, contents: ReadonlyMap<strin
   }
   for (const match of excerpt.matchAll(BARE_IDENT_RE)) {
     const ident = match[1]!;
-    if (isSpecificIdentifier(ident)) consider(ident);
+    if (isClaimIdentifier(ident)) consider(ident);
   }
   return out;
 }
@@ -179,6 +304,15 @@ function isSpecificIdentifier(word: string): boolean {
   return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word) || /^[A-Z][A-Z0-9]{3,}$/u.test(word);
 }
 
+/** True for brittle local-variable standard method calls like `s.trim`, `names.filter`, `safeSchemes.has`. */
+function isLocalStdMethodChain(pathToken: string): boolean {
+  if (pathToken.includes("/")) return false;
+  const parts = pathToken.split(".");
+  if (parts.length !== 2) return false;
+  const [base, member] = parts;
+  return base !== undefined && member !== undefined && /^[a-z_$]/u.test(base) && STD_METHODS.has(member);
+}
+
 function witnessCandidates(text: string): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(WITNESS_RE)) {
@@ -190,7 +324,7 @@ function witnessCandidates(text: string): string[] {
     } else if (numeric !== undefined) {
       token = numeric;
     } else if (path !== undefined) {
-      if (path.length >= 4 && /[A-Za-z]/u.test(path)) token = path;
+      if (path.length >= 4 && /[A-Za-z]/u.test(path) && !isLocalStdMethodChain(path)) token = path;
     } else if (ident !== undefined && isSpecificIdentifier(ident)) {
       token = ident;
     }
@@ -199,9 +333,20 @@ function witnessCandidates(text: string): string[] {
   return out;
 }
 
-/** 0..6 unique high-entropy tokens from a quote, in order of appearance. */
-export function extractWitnessTokens(quoteText: string): string[] {
-  return witnessCandidates(quoteText).slice(0, MAX_WITNESS_TOKENS);
+/** 0..6 unique high-entropy tokens from a quote, preferring exported contract symbols when available. */
+export function extractWitnessTokens(quoteText: string, exportedSymbols?: ReadonlySet<string>): string[] {
+  const candidates = witnessCandidates(quoteText);
+  if (exportedSymbols === undefined || exportedSymbols.size === 0 || candidates.length <= 1) {
+    return candidates.slice(0, MAX_WITNESS_TOKENS);
+  }
+  const preferred: string[] = [];
+  const rest: string[] = [];
+  for (const token of candidates) {
+    const isExported = exportedSymbols.has(token) || token.split(/[./]/u).some((part) => exportedSymbols.has(part));
+    if (isExported) preferred.push(token);
+    else rest.push(token);
+  }
+  return [...preferred, ...rest].slice(0, MAX_WITNESS_TOKENS);
 }
 
 /** Lowercased token plus its specific dotted/slashed parts, for claim-to-code overlap. */
@@ -422,11 +567,13 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     if (!read.ok) return reject(read.code, read.reason);
     contents.set(path, read.content);
   }
+  const exportedByFile = new Map<string, Set<string>>();
+  for (const [path, content] of contents) exportedByFile.set(path, extractExportedSymbols(content));
   const citations: CodeCitation[] = [];
   for (const quote of quotes) {
     const span = locateQuote(contents.get(quote.path)!, quote.text);
     if (span === undefined) return reject("quote_not_found", `quote not found verbatim in ${quote.path}`);
-    const witnessTokens = extractWitnessTokens(quote.text);
+    const witnessTokens = extractWitnessTokens(quote.text, exportedByFile.get(quote.path));
     if (witnessTokens.some((token) => token.includes("[redacted"))) {
       return reject("secret_in_quote", "a quote contains a secret");
     }
@@ -461,7 +608,13 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     return reject("unanchored_exclusive", "an exclusive claim needs a quote from a test file");
   }
 
-  const claimSymbols = extractClaimSymbols(excerpt, contents);
+  // Prefer source/contract files when binding claimSymbols so deleting or renaming
+  // a secondary test file never stales an intact production contract.
+  const sourceContents = new Map<string, string>();
+  for (const [path, content] of contents) {
+    if (!isTestFilePath(path)) sourceContents.set(path, content);
+  }
+  const claimSymbols = extractClaimSymbols(excerpt, sourceContents.size > 0 ? sourceContents : contents);
 
   return {
     ok: true,

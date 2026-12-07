@@ -449,4 +449,41 @@ describe("anchor-status engine coverage (M1-A fix round)", () => {
       assert.equal(evaluateRationaleStanding(rec, new Map(), dir, new Map()).status, "fresh");
     });
   });
+
+  it("degrades to drifted/candidate (not stale/hidden) when source contract is intact and only a secondary test file vanishes", () => {
+    withDir("rocky-m1a-test-missing-", (dir) => {
+      writeFileSync(join(dir, "output-paths.ts"), "export function isOutputPath(p: string) { return !p.includes('..'); }\n", "utf8");
+      writeFileSync(join(dir, "output-paths.test.ts"), "assert.equal(isOutputPath('dist/a.js'), true);\n", "utf8");
+      const srcAnchor = computeFileAnchor(dir, "output-paths.ts")!;
+      const testAnchor = computeFileAnchor(dir, "output-paths.test.ts")!;
+      const rec = makeRec({
+        cwd: dir,
+        files: ["output-paths.ts", "output-paths.test.ts"],
+        anchors: [srcAnchor, testAnchor],
+        citations: [
+          { path: "output-paths.ts", lineStart: 1, lineEnd: 1, snippetHash: explainContentHash("export function isOutputPath(p: string) { return !p.includes('..'); }"), witnessTokens: ["isOutputPath"] },
+          { path: "output-paths.test.ts", lineStart: 1, lineEnd: 1, snippetHash: explainContentHash("assert.equal(isOutputPath('dist/a.js'), true);"), witnessTokens: ["isOutputPath"] },
+        ],
+        claimSymbols: ["isOutputPath"],
+      });
+
+      const before = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(before.status, "fresh");
+      assert.equal(before.tier, "test-anchored");
+      assert.equal(before.hidden, false);
+
+      // Remove only the secondary test file: source contract stays intact -> drifted + candidate, still visible.
+      unlinkSync(join(dir, "output-paths.test.ts"));
+      const afterTestGone = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(afterTestGone.status, "drifted");
+      assert.equal(afterTestGone.tier, "candidate");
+      assert.equal(afterTestGone.hidden, false);
+
+      // Removing the source file too -> stale and hidden.
+      unlinkSync(join(dir, "output-paths.ts"));
+      const afterSrcGone = evaluateRationaleStanding(rec, new Map(), dir, new Map());
+      assert.equal(afterSrcGone.status, "stale");
+      assert.equal(afterSrcGone.hidden, true);
+    });
+  });
 });

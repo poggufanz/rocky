@@ -188,6 +188,9 @@ test("MCP source graph reaches only explicitly allowlisted read-only modules; wr
     "core/package-info.ts",
     // Audited pure sanitizer: no imports or filesystem side effects.
     "core/redact.ts",
+    // Audited read-only 1-hop import parser & path resolver: delegates bounded
+    // reads to core/anchor-status.ts, zero node:fs imports, never writes disk.
+    "core/related-files.ts",
     "core/state-paths.ts",
     "core/terminal-sanitize.ts",
     // Audited teach modules: teachLookup/teachFromCards/buildLadder/renderers

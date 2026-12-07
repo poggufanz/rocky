@@ -5,7 +5,8 @@ import type { Exposure } from "../core/config-read.js";
 import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, searchKnowledgeWithStanding, queryStats, whyFilePathRelation } from "../core/memory-query.js";
 import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
-import { rationalesForFileWithStanding, type FileRationaleEntry } from "../core/dictionary.js";
+import { discoverRelatedAndRepoInvariants, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry } from "../core/dictionary.js";
+import type { CachedFileRead } from "../core/anchor-status.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
 import { buildProblems, selectProblemEntries, type ProblemEntry } from "../core/attempts.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -31,6 +32,8 @@ import {
   projectRecallHits,
   projectRecallHitsForAi,
   projectRecentFailures,
+  projectRelatedRationales,
+  projectRepoIndex,
   projectText,
   projectWhyCards,
   projectWhyPossible,
@@ -442,7 +445,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
+      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. When present, also includes inline relatedRationales from 1-hop import and same-directory neighbors and a compact repoIndex of other active non-stale repository invariants (fetch full text with fetch_record). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -535,7 +538,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
 
 const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   name: "propose_rule", title: "Propose rule",
-  description: "Propose a durable project rule backed by 1-3 verbatim quotes (16-200 bytes each) from 1-3 tracked files. State behavioral/contract invariants (40-440 bytes) rather than ephemeral private helper names; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote.",
+  description: "Propose a durable project rule backed by 1-3 verbatim quotes (16-200 bytes each) from 1-3 tracked files. State behavioral/contract invariants (40-440 bytes) referencing exported APIs or constants rather than ephemeral private local helpers; quote exported signatures, constants, or contract lines when possible; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote.",
   inputSchema: schema({
     claim: {
       type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX,
@@ -548,7 +551,7 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
     },
     quotes: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      description: "1-3 verbatim code snippets (16-200 bytes each) from paths listed in files; each snippet must contain a specific identifier or constant.",
+      description: "1-3 verbatim code snippets (16-200 bytes each) from paths listed in files; prefer exported signatures, constants, or contract lines over internal local variables.",
       items: schema({
         path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
         text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
@@ -1491,6 +1494,8 @@ function normalizeWhyEvidence(value: unknown, fallback: WhyFileEvidence, path: s
 
 interface StatedReasonsRead {
   reasons: FileRationaleEntry[];
+  related: RelatedRationaleEntry[];
+  repoIndex: RepoInvariantIndexEntry[];
   /** Stale reasons left out; always 0 under `includeAll`, which returned them. */
   hiddenStale: number;
   /** Coverage of the very scan these reasons were read from; absent when nothing was read. */
@@ -1520,13 +1525,26 @@ function readStatedReasons(
     if (loaded === undefined) throw new Error("memory snapshot unavailable");
     return loaded;
   }, undefined, canonicalMemory, state);
-  if (snapshot === undefined) return { reasons: [], hiddenStale: 0, coverage: undefined };
+  if (snapshot === undefined) return { reasons: [], related: [], repoIndex: [], hiddenStale: 0, coverage: undefined };
   // Matching reads only bounded anchor files: a failure here is never an operational memory error, only a missing answer.
+  const cwd = process.cwd();
+  const now = Date.now();
+  const fileCache = new Map<string, CachedFileRead>();
   const found = safeReadMemory(
-    () => rationalesForFileWithStanding(snapshot.records, path, process.cwd(), Date.now(), limit, { includeAll }),
+    () => rationalesForFileWithStanding(snapshot.records, path, cwd, now, limit, { includeAll, fileCache }),
     { entries: [], hiddenStale: 0 }, false, state,
   );
-  return { reasons: found.entries, hiddenStale: includeAll ? 0 : found.hiddenStale, coverage: snapshot.coverage };
+  const discovered = safeReadMemory(
+    () => discoverRelatedAndRepoInvariants(snapshot.records, path, cwd, now, found.entries, { includeAll, fileCache }),
+    { related: [], repoIndex: [] }, false, state,
+  );
+  return {
+    reasons: found.entries,
+    related: discovered.related,
+    repoIndex: discovered.repoIndex,
+    hiddenStale: includeAll ? 0 : found.hiddenStale,
+    coverage: snapshot.coverage,
+  };
 }
 
 function safeErrorResult(error: ToolExecutionError, coverage?: MemoryCoverage): ToolCallResult {
@@ -2518,12 +2536,16 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             };
             const projected = safeProjection(() => {
               const reasons = projectWhyRationales(stated.reasons, options.exposure);
+              const related = projectRelatedRationales(stated.related, options.exposure);
+              const repoIdx = projectRepoIndex(stated.repoIndex, options.exposure);
               return {
                 exposure: options.exposure,
                 ...memoryCoveragePayload(memoryScan),
                 items: projectedItems,
                 possible: projectWhyPossible(evidence.possible, input.limit, options.exposure),
                 rationales: reasons.rationales,
+                ...(related.relatedRationales.length === 0 ? {} : { relatedRationales: related.relatedRationales }),
+                ...(repoIdx.repoIndex.length === 0 ? {} : { repoIndex: repoIdx.repoIndex }),
                 hiddenStale: stated.hiddenStale,
                 cards: cardProjection.cards,
                 cardsCoverage: cardProjection.cardsCoverage,
@@ -2531,12 +2553,12 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 coverageStatus: evidence.coverage.status,
                 coverageIncomplete: evidence.coverageIncomplete,
                 ...(evidence.ambiguousPath ? { ambiguousPath: true } : {}),
-                truncated: reasons.truncated || cardProjection.truncated,
+                truncated: reasons.truncated || related.truncated || repoIdx.truncated || cardProjection.truncated,
               };
             }, fallbackPayload);
             return safeProjection(
-              () => cappedResult(projected, false, ["cards"]),
-              cappedResult(fallbackPayload, false, ["cards"]),
+              () => cappedResult(projected, false, ["repoIndex", "relatedRationales", "cards"]),
+              cappedResult(fallbackPayload, false, ["repoIndex", "relatedRationales", "cards"]),
             );
           }
           case "teach_lookup": {
