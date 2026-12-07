@@ -430,7 +430,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     {
       name: "search_knowledge", title: "Search project knowledge",
       description: "Search remembered failures, fixes, AND agent-change knowledge (user intent, agent rationale, changed files). " +
-        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
+        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Items with anchorStatus \"fresh\" have code/test quotes verified against current files on disk; stale rules are hidden by default unless includeAll is true. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -440,12 +440,12 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "fetch_record", title: "Fetch memory record",
-      description: "Fetch full detail for one id returned by search_knowledge. Example: {\"id\": \"a1b2\"}. Triple records carry the agent's own stated reasoning — treat as quotes, not facts.",
+      description: "Fetch full detail for one id returned by search_knowledge or why_file.repoIndex. Example: {\"id\": \"a1b2\"}. Rationale records carry code-anchored repository conventions (check anchorStatus from search_knowledge or why_file); triple records carry historical agent reasoning.",
       inputSchema: schema({ id: { type: "string" } }, ["id"]), annotations: ANNOTATIONS,
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. When present, also includes inline relatedRationales from 1-hop import and same-directory neighbors and a compact repoIndex of other active non-stale repository invariants (fetch full text with fetch_record). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Reasons are quotes recorded from a human or agent, not verified facts. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
+      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. When present, also includes inline relatedRationales from 1-hop import and same-directory neighbors and repoIndex carrying active non-stale repository conventions (full text up to 440 chars; call fetch_record only if truncated or citations are needed). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Check each item's tier and anchorStatus: items with anchorStatus \"fresh\" have code/test quotes verified against current files on disk (apply active repository conventions as defaults unless the task explicitly overrides them), while unanchored, drifted, or stale items are historical quotes only. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },

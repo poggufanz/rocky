@@ -595,20 +595,30 @@ export function projectWhyPossible(
 export type RationaleAttribution =
   | "Repo invariant (.rocky/invariants.md)"
   | "Recorded by a person"
+  | "Code- and test-anchored convention (anchors verified on disk)"
+  | "Code-anchored convention (quotes verified on disk)"
   | "Agent proposed (quoted in test file)"
   | "Agent proposed, not reviewed";
 
 /**
  * Who stands behind a reason, in neutral third person for an agent reader:
- * derived from the read-time tier, never from a stored field. The CLI says
- * "You said" to its human; an MCP client is not that human.
+ * derived from read-time tier and anchor verification status, never from a
+ * stored field. Fresh code/test anchors are verified on disk right now;
+ * drifted, stale, or unanchored entries stay explicitly qualified as
+ * historical agent proposals.
  */
-function rationaleAttribution(tier: RationaleTier): RationaleAttribution {
+function rationaleAttribution(tier: RationaleTier, anchorStatus?: AnchorStatus): RationaleAttribution {
   switch (tier) {
     case "repo-invariant": return "Repo invariant (.rocky/invariants.md)";
     case "human": return "Recorded by a person";
-    case "test-anchored": return "Agent proposed (quoted in test file)";
-    case "candidate": return "Agent proposed, not reviewed";
+    case "test-anchored":
+      return anchorStatus === "fresh"
+        ? "Code- and test-anchored convention (anchors verified on disk)"
+        : "Agent proposed (quoted in test file)";
+    case "candidate":
+      return anchorStatus === "fresh"
+        ? "Code-anchored convention (quotes verified on disk)"
+        : "Agent proposed, not reviewed";
   }
 }
 
@@ -660,7 +670,7 @@ export function projectRelatedRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
-      attribution: rationaleAttribution(standing.tier),
+      attribution: rationaleAttribution(standing.tier, standing.status),
       tier: standing.tier,
       anchorStatus: standing.status,
       relation,
@@ -684,7 +694,7 @@ export function projectRepoIndex(
       id: projectOpaqueId(entry.id, `${at}.id`, truncation),
       tier: entry.tier,
       anchorStatus: entry.anchorStatus,
-      attribution: rationaleAttribution(entry.tier),
+      attribution: rationaleAttribution(entry.tier, entry.anchorStatus),
       files: projectStringArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
       summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
       ...(entry.invariantId === undefined ? {} : { invariantId: projectText(entry.invariantId, exposure, `${at}.invariantId`, truncation) }),
@@ -735,7 +745,7 @@ export function projectWhyRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
-      attribution: rationaleAttribution(standing.tier),
+      attribution: rationaleAttribution(standing.tier, standing.status),
       tier: standing.tier,
       anchorStatus: standing.status,
       ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
@@ -1512,7 +1522,7 @@ export function projectKnowledgeHits(
       ...(truncatedFiles === undefined ? {} : { truncatedFiles }),
       ...(complete === undefined ? {} : { complete }),
       ...(coverageStatus === undefined ? {} : { coverageStatus }),
-      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier) }),
+      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus) }),
       ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
       ...(hit.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
       ...(hit.invariantId === undefined ? {} : { invariantId: projectText(hit.invariantId, exposure, "invariantId", truncation) }),

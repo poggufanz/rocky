@@ -819,6 +819,9 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         );
         assert.equal(repoIdx.length, 1);
         assert.equal(repoIdx[0]!.id, "r-env");
+        assert.equal(repoIdx[0]!.anchorStatus, "fresh");
+        assert.equal(repoIdx[0]!.attribution, "Code-anchored convention (quotes verified on disk)");
+        assert.equal(related[0]!.attribution, "Code-anchored convention (quotes verified on disk)");
         assert.equal(JSON.stringify(htmlRes).includes(dir), false, "sanitized why_file must not leak cwd");
         assert.equal(JSON.stringify(htmlRes).includes("r-other-repo"), false, "cross-cwd record must never leak");
         assert.equal(JSON.stringify(htmlRes).includes("r-noise"), false, "notify noise must stay out of repoIndex");
@@ -837,6 +840,36 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.match(String(rec.text), /redactEnvironment/);
         assert.deepEqual(rec.files, ["src/execution/environment.ts"]);
         assert.equal(JSON.stringify(fetched).includes(dir), false, "sanitized fetch_record must not leak cwd");
+      });
+
+      // Fresh test-anchored proposals carry verified-on-disk attribution and preserve full <=440-char claims in repoIndex
+      mkdirSync(join(dir, "src/test"), { recursive: true });
+      writeFileSync(join(dir, "src/test/env.test.ts"), "assert.ok(redactEnvironment({ API_KEY: 'x' }));\n");
+      const longClaim =
+        "All diagnostic and log output modules across this repository must redact sensitive environment keys using redactEnvironment from src/execution/environment.ts so API keys, tokens, passwords, and private credentials never appear in plain text in stdout, stderr, or build logs; tests in src/test/env.test.ts verify this invariant.";
+      assert.ok(longClaim.length > 260 && longClaim.length <= 440);
+      const testAnchoredRecord: RationaleRecord = {
+        kind: "rationale",
+        id: "r-env-ta",
+        ts: 1700000001000,
+        v: 1,
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        excerpt: longClaim,
+        files: ["src/execution/environment.ts", "src/test/env.test.ts"],
+        anchors: captureFileAnchors(dir, ["src/execution/environment.ts", "src/test/env.test.ts"]),
+        citations: [{ path: "src/test/env.test.ts", lineStart: 1, lineEnd: 1, snippetHash: "e".repeat(32), witnessTokens: ["redactEnvironment"] }],
+      };
+      await withDurableRegistry([testAnchoredRecord], async (call) => {
+        const res = await call("why_file", { path: "src/logging/simple-logger.ts" });
+        const idx = res.repoIndex as Array<Record<string, unknown>>;
+        assert.equal(idx.length, 1);
+        assert.equal(idx[0]!.tier, "test-anchored");
+        assert.equal(idx[0]!.anchorStatus, "fresh");
+        assert.equal(idx[0]!.attribution, "Code- and test-anchored convention (anchors verified on disk)");
+        assert.equal(idx[0]!.summary, longClaim, "repoIndex must preserve full <=440-char claim without mid-sentence clipping");
       });
     } finally {
       process.chdir(prevCwd);
