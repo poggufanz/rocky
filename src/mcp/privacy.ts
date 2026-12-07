@@ -9,7 +9,7 @@ import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRec
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
 import type { ExplainRecord } from "../core/memory-read.js";
-import type { AnchorStatus, RationaleTier } from "../core/anchor-status.js";
+import type { AnchorStatus, RationaleStanding, RationaleTier } from "../core/anchor-status.js";
 import type { FileRationaleEntry, FileRelation, RelatedRationaleEntry, RepoInvariantIndexEntry } from "../core/dictionary.js";
 import { redactSecretsAtBoundary, replaceAnsiAndControls, stripInvisibleControls } from "../core/redact.js";
 import { configuredRockyHome } from "../core/state-paths.js";
@@ -595,31 +595,39 @@ export function projectWhyPossible(
 export type RationaleAttribution =
   | "Repo invariant (.rocky/invariants.md)"
   | "Recorded by a person"
-  | "Code- and test-anchored convention (anchors verified on disk)"
-  | "Code-anchored convention (quotes verified on disk)"
-  | "Agent proposed (quoted in test file)"
-  | "Agent proposed, not reviewed";
+  | "Active repo convention (cited code and test present on disk)"
+  | "Test-anchored note (cited file changed since recorded; check source)"
+  | "Code-anchored repo convention (cited code present on disk; unreviewed)"
+  | "Unreviewed note (check current source before relying on it)"
+  | "Stale note (cited code no longer matches disk)";
+
+function isAnchoredPropose(record: Pick<RationaleRecord, "source" | "citations">): boolean {
+  return record.source === "propose" && Array.isArray(record.citations) && record.citations.length > 0;
+}
 
 /**
  * Who stands behind a reason, in neutral third person for an agent reader:
- * derived from read-time tier and anchor verification status, never from a
- * stored field. Fresh code/test anchors are verified on disk right now;
- * drifted, stale, or unanchored entries stay explicitly qualified as
- * historical agent proposals.
+ * derived from read-time tier, anchor verification status, and citation
+ * presence, never from a stored field. Fresh code/test citations are checked
+ * present on disk right now; stale, drifted, notify, and unanchored entries
+ * stay explicitly qualified.
  */
-function rationaleAttribution(tier: RationaleTier, anchorStatus?: AnchorStatus): RationaleAttribution {
-  switch (tier) {
-    case "repo-invariant": return "Repo invariant (.rocky/invariants.md)";
-    case "human": return "Recorded by a person";
-    case "test-anchored":
-      return anchorStatus === "fresh"
-        ? "Code- and test-anchored convention (anchors verified on disk)"
-        : "Agent proposed (quoted in test file)";
-    case "candidate":
-      return anchorStatus === "fresh"
-        ? "Code-anchored convention (quotes verified on disk)"
-        : "Agent proposed, not reviewed";
+function rationaleAttribution(
+  tier: RationaleTier,
+  anchorStatus?: AnchorStatus,
+  anchoredPropose = false,
+): RationaleAttribution {
+  if (tier === "repo-invariant") return "Repo invariant (.rocky/invariants.md)";
+  if (tier === "human") return "Recorded by a person";
+  if (anchorStatus === "stale") return "Stale note (cited code no longer matches disk)";
+  if (tier === "test-anchored") {
+    return anchorStatus === "fresh"
+      ? "Active repo convention (cited code and test present on disk)"
+      : "Test-anchored note (cited file changed since recorded; check source)";
   }
+  return anchoredPropose && anchorStatus === "fresh"
+    ? "Code-anchored repo convention (cited code present on disk; unreviewed)"
+    : "Unreviewed note (check current source before relying on it)";
 }
 
 const RATIONALE_TIERS: ReadonlySet<unknown> = new Set<RationaleTier>(["repo-invariant", "human", "test-anchored", "candidate"]);
@@ -670,7 +678,7 @@ export function projectRelatedRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
-      attribution: rationaleAttribution(standing.tier, standing.status),
+      attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record)),
       tier: standing.tier,
       anchorStatus: standing.status,
       relation,
@@ -694,7 +702,7 @@ export function projectRepoIndex(
       id: projectOpaqueId(entry.id, `${at}.id`, truncation),
       tier: entry.tier,
       anchorStatus: entry.anchorStatus,
-      attribution: rationaleAttribution(entry.tier, entry.anchorStatus),
+      attribution: rationaleAttribution(entry.tier, entry.anchorStatus, entry.anchoredPropose === true),
       files: projectStringArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
       summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
       ...(entry.invariantId === undefined ? {} : { invariantId: projectText(entry.invariantId, exposure, `${at}.invariantId`, truncation) }),
@@ -745,7 +753,7 @@ export function projectWhyRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
-      attribution: rationaleAttribution(standing.tier, standing.status),
+      attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record)),
       tier: standing.tier,
       anchorStatus: standing.status,
       ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
@@ -1413,6 +1421,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const tier = RATIONALE_TIERS.has(rawTier) ? rawTier as RationaleTier : undefined;
     const anchorStatus = ANCHOR_STATUSES.has(rawAnchorStatus) ? rawAnchorStatus as AnchorStatus : undefined;
     const exclusiveWarning = kind === "rationale" && raw.exclusiveWarning === true;
+    const anchoredPropose = kind === "rationale" && raw.anchoredPropose === true;
     // Bounded before any scan. One char past twice the field cap lets projectText's input bound see and record the
     // clip even when sanitizing later collapses the text; a blank kept prefix carries no id and is dropped.
     const boundedInvariantId = tier === "repo-invariant" && typeof raw.invariantId === "string"
@@ -1432,6 +1441,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
       ...(tier === undefined ? {} : { tier }),
       ...(anchorStatus === undefined ? {} : { anchorStatus }),
       ...(exclusiveWarning ? { exclusiveWarning } : {}),
+      ...(anchoredPropose ? { anchoredPropose: true } : {}),
       ...(invariantId === undefined ? {} : { invariantId }),
       ...(filesCovered === undefined ? {} : { filesCovered }),
       ...(rawTruncatedFiles === undefined && filesCoveredOmitted === 0 || !truncatedValid ? {} : { truncatedFiles: reportedTruncatedFiles }),
@@ -1522,7 +1532,7 @@ export function projectKnowledgeHits(
       ...(truncatedFiles === undefined ? {} : { truncatedFiles }),
       ...(complete === undefined ? {} : { complete }),
       ...(coverageStatus === undefined ? {} : { coverageStatus }),
-      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus) }),
+      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus, hit.anchoredPropose === true) }),
       ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
       ...(hit.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
       ...(hit.invariantId === undefined ? {} : { invariantId: projectText(hit.invariantId, exposure, "invariantId", truncation) }),
@@ -1662,7 +1672,12 @@ function projectFixRecord(fix: FixRecord, exposure: Exposure, sanitizeIds = fals
   return projected;
 }
 
-function projectRationaleRecord(rationale: RationaleRecord, exposure: Exposure, sanitizeIds = false): Record<string, unknown> {
+function projectRationaleRecord(
+  rationale: RationaleRecord,
+  exposure: Exposure,
+  sanitizeIds = false,
+  standing?: RationaleStanding,
+): Record<string, unknown> {
   const truncation: Truncation = { fields: [] };
   const projected: Record<string, unknown> = {
     kind: "rationale",
@@ -1672,6 +1687,14 @@ function projectRationaleRecord(rationale: RationaleRecord, exposure: Exposure, 
     agent: rationale.agent,
     text: projectText(rationale.excerpt, exposure, "record.text", truncation),
     files: projectStringArray(canonicalNamedFiles(rationale.files ?? []), exposure, "record.files", truncation),
+    ...(standing === undefined
+      ? {}
+      : {
+          tier: standing.tier,
+          anchorStatus: standing.status,
+          attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(rationale)),
+          ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
+        }),
     truncatedFields: truncation.fields,
   };
   if (Array.isArray(rationale.citations) && rationale.citations.length > 0) {
@@ -1690,11 +1713,16 @@ function projectRationaleRecord(rationale: RationaleRecord, exposure: Exposure, 
   return projected;
 }
 
-export function projectMemoryRecord(record: MemoryRecord, exposure: Exposure, sanitizeIds = false): Record<string, unknown> | undefined {
+export function projectMemoryRecord(
+  record: MemoryRecord,
+  exposure: Exposure,
+  sanitizeIds = false,
+  rationaleStanding?: RationaleStanding,
+): Record<string, unknown> | undefined {
   if (record.kind === "failure") return projectFailureRecord(record, exposure, sanitizeIds);
   if (record.kind === "fix") return projectFixRecord(record, exposure, sanitizeIds);
   if (record.kind === "triple") return projectTriple(record, exposure, sanitizeIds) as unknown as Record<string, unknown>;
-  if (record.kind === "rationale") return projectRationaleRecord(record, exposure, sanitizeIds);
+  if (record.kind === "rationale") return projectRationaleRecord(record, exposure, sanitizeIds, rationaleStanding);
   return undefined;
 }
 

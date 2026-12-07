@@ -16,7 +16,7 @@ import {
   type RationaleTier,
 } from "./anchor-status.js";
 import { invariantRationale, loadRepoInvariants, matchesGlob, promotedInvariantIds, repoRelativePath } from "./invariants.js";
-import { fileImportsTarget, outgoingImportTargets, toRepoRelative } from "./related-files.js";
+import { fileImportsTarget, isHighFanOutBarrel, outgoingImportTargets, toRepoRelative } from "./related-files.js";
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const QUIZ_MIN_AGE_MS = 24 * 60 * 60 * 1000;
@@ -94,6 +94,8 @@ export interface RepoInvariantIndexEntry {
   files: string[];
   summary: string;
   invariantId?: string;
+  /** Internal only (never serialized to wire JSON): true for code-cited `propose` records. */
+  anchoredPropose?: boolean;
 }
 export interface DiscoveryResult {
   related: RelatedRationaleEntry[];
@@ -101,7 +103,7 @@ export interface DiscoveryResult {
 }
 
 const DEFAULT_RELATED_LIMIT = 3;
-const DEFAULT_REPO_INDEX_LIMIT = 15;
+const DEFAULT_REPO_INDEX_LIMIT = 10;
 const MAX_REPO_INDEX_SUMMARY_CHARS = 440;
 const MAX_INCOMING_SCAN_FILES = 32;
 const MAX_DISCOVERY_EVALS = 64;
@@ -248,6 +250,10 @@ export function discoverRelatedAndRepoInvariants(
       return false;
     }
     incomingScanned += 1;
+    if (isHighFanOutBarrel(recCwd, relFile, fileCache)) {
+      incomingCache.set(key, false);
+      return false;
+    }
     const res = fileImportsTarget(recCwd, relFile, target, fileCache);
     incomingCache.set(key, res);
     return res;
@@ -336,6 +342,7 @@ export function discoverRelatedAndRepoInvariants(
       files: record.files ?? [],
       summary: compactSummary(record.excerpt),
       ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+      ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),
     }));
 
   return { related: keptRelated, repoIndex };

@@ -6,7 +6,7 @@ import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySn
 import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
 import { discoverRelatedAndRepoInvariants, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry } from "../core/dictionary.js";
-import type { CachedFileRead } from "../core/anchor-status.js";
+import { evaluateRationaleStanding, foldRationaleLifecycle, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
 import { buildProblems, selectProblemEntries, type ProblemEntry } from "../core/attempts.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -440,12 +440,12 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "fetch_record", title: "Fetch memory record",
-      description: "Fetch full detail for one id returned by search_knowledge or why_file.repoIndex. Example: {\"id\": \"a1b2\"}. Rationale records carry code-anchored repository conventions (check anchorStatus from search_knowledge or why_file); triple records carry historical agent reasoning.",
+      description: "Fetch full detail for one id returned by search_knowledge or a truncated why_file repoIndex entry. Example: {\"id\": \"a1b2\"}. For rationale records, check tier and anchorStatus: 'fresh' entries cite code/tests currently present on disk; unanchored triple records carry recorded agent reasoning.",
       inputSchema: schema({ id: { type: "string" } }, ["id"]), annotations: ANNOTATIONS,
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, plus possible ones whose path may be omitted) and the reasons a human or agent stated for it (rationales), newest first, with separate incomplete-coverage disclosure. When present, also includes inline relatedRationales from 1-hop import and same-directory neighbors and repoIndex carrying active non-stale repository conventions (full text up to 440 chars; call fetch_record only if truncated or citations are needed). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Check each item's tier and anchorStatus: items with anchorStatus \"fresh\" have code/test quotes verified against current files on disk (apply active repository conventions as defaults unless the task explicitly overrides them), while unanchored, drifted, or stale items are historical quotes only. Notes from the repository's .rocky/invariants.md that guard the file come first, with tier repo-invariant.",
+      description: "Remembered triples that touched one file (items, possible), recorded rationales for the file, inline relatedRationales from 1-hop import/same-directory neighbors, and repoIndex of other active non-stale repository conventions (full text up to 440 bytes; call fetch_record only when a summary ends with '...'). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Entries from .rocky/invariants.md (tier repo-invariant) rank first, followed by human and test-anchored conventions. Entries with anchorStatus 'fresh' cite code/tests currently present on disk; treat 'drifted' or unanchored notes as advisory.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -538,7 +538,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
 
 const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   name: "propose_rule", title: "Propose rule",
-  description: "Propose a durable project rule backed by 1-3 verbatim quotes (16-200 bytes each) from 1-3 tracked files. State behavioral/contract invariants (40-440 bytes) referencing exported APIs or constants rather than ephemeral private local helpers; quote exported signatures, constants, or contract lines when possible; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote.",
+  description: "Propose a durable project rule backed by 1-3 verbatim quotes (16-200 bytes each) from 1-3 tracked files. State behavioral/contract invariants (40-440 bytes) referencing exported APIs or constants rather than ephemeral private local helpers; quote exported signatures, constants, or contract lines when possible; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote. Include a test-file quote whenever tests cover the contract so the rule earns test-anchored tier.",
   inputSchema: schema({
     claim: {
       type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX,
@@ -2439,7 +2439,19 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ? safeProviderFixRecord(record, recordKind)
                 : undefined;
               if (normalized === undefined || normalized.kind === "note") return notFoundResult(coverage);
-              const projected = projectMemoryRecord(normalized, options.exposure, options.exposure === "sanitized");
+              let rationaleStanding: RationaleStanding | undefined;
+              if (normalized.kind === "rationale" && canonicalMemory) {
+                const snapshot = safeReadMemory(
+                  () => (hasDurableMemoryQueries(options.memory) ? loadDurableMemorySnapshot(options.memory) : undefined),
+                  undefined,
+                );
+                const lifecycle = foldRationaleLifecycle(snapshot?.records ?? [normalized]);
+                rationaleStanding = safeProjection(
+                  () => evaluateRationaleStanding(normalized, lifecycle, normalized.cwd || process.cwd(), new Map()),
+                  undefined,
+                );
+              }
+              const projected = projectMemoryRecord(normalized, options.exposure, options.exposure === "sanitized", rationaleStanding);
               if (projected === undefined) return notFoundResult(coverage);
               return boundedSingleResult(
                 { exposure: options.exposure, record: projected, truncated: false, ...memoryCoveragePayload(coverage) },
