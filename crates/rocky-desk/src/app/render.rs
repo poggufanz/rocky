@@ -50,8 +50,8 @@ use crate::ui::rail::{RAIL_W, connections_badge};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{
-    SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, SidebarNavigation, SidebarPlacement, WorkspaceAction,
-    sidebar_placement, timeline_project_for_scope,
+    SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, SidebarNavigation, SidebarPlacement,
+    VirtualEarlierKeyOutcome, WorkspaceAction, sidebar_placement, timeline_project_for_scope,
 };
 use crate::ui::subbar::{SUBBAR_H, activity_controls_fit_subbar, subbar, subbar_title};
 use crate::ui::theme::{HairlineExt, ThemePalette, enter_frame_chrome, hairline};
@@ -989,24 +989,38 @@ impl DeskView {
         }
         if key == "tab" {
             let modal_open = self.is_modal_open_at_width(width);
+            let mut sidebar_moved = false;
             self.handle_tab_navigation(width, modal_open, |this, step| match step {
                 TabStep::Modal => {
                     this.step_modal_focus(m.shift, window, cx);
                     false
                 }
                 TabStep::Workspace => {
-                    if m.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                    if let Some(sidebar) = nav.sidebar.as_ref().or(this
+                    let sidebar = this
                         .subviews
                         .as_ref()
                         .and_then(|s| s.sidebar_nav.borrow().clone())
-                        .as_ref())
-                    {
-                        sidebar.reveal_focused(&this.sidebar_scroll, window);
+                        .or_else(|| nav.sidebar.clone());
+                    let handled_virtual = sidebar
+                        .as_ref()
+                        .is_some_and(|s| s.step_virtual_tab(m.shift, &this.sidebar_scroll, window));
+                    if handled_virtual {
+                        sidebar_moved = true;
+                    } else {
+                        if m.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        if let Some(sidebar) = sidebar.as_ref()
+                            && sidebar.reveal_focused_after_tab(
+                                m.shift,
+                                &this.sidebar_scroll,
+                                window,
+                            )
+                        {
+                            sidebar_moved = true;
+                        }
                     }
                     if let Some(timeline) = nav.timeline.as_ref() {
                         timeline.reveal_focused(&this.timeline_scroll, window);
@@ -1017,9 +1031,39 @@ impl DeskView {
                     this.search_focus.is_focused(window)
                 }
             });
+            if sidebar_moved && let Some(sub) = self.subviews.as_ref() {
+                sub.sidebar.update(cx, |_, cx| cx.notify());
+            }
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+
+        if !(m.control || m.alt || m.platform || m.function || m.shift) {
+            let sidebar = self
+                .subviews
+                .as_ref()
+                .and_then(|s| s.sidebar_nav.borrow().clone())
+                .or_else(|| nav.sidebar.clone());
+            if let Some(outcome) = sidebar
+                .as_ref()
+                .and_then(|s| s.handle_virtual_earlier_key(key, &self.sidebar_scroll, window))
+            {
+                self.keyboard_nav = true;
+                match outcome {
+                    VirtualEarlierKeyOutcome::Moved => {
+                        if let Some(sub) = self.subviews.as_ref() {
+                            sub.sidebar.update(cx, |_, cx| cx.notify());
+                        }
+                        cx.notify();
+                    }
+                    VirtualEarlierKeyOutcome::Activate(action) => {
+                        self.on_workspace_action(action, window, cx);
+                    }
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
 
         let slash = ev.keystroke.key_char.as_deref() == Some("/");

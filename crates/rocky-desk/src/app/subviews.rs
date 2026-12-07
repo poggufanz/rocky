@@ -524,6 +524,10 @@ impl ActivityFeedView {
         search: SearchInput,
     ) -> bool {
         let changed = self.key.as_ref() != Some(&next) || self.search != search;
+        let reset_scroll = self
+            .key
+            .as_ref()
+            .is_some_and(|prev| prev.filter != next.filter || prev.search_text != next.search_text);
         let structure_changed = self.key.as_ref().is_none_or(|prev| {
             prev.activity_gen != next.activity_gen
                 || prev.filter != next.filter
@@ -543,7 +547,7 @@ impl ActivityFeedView {
                 next.has_banners,
                 next.has_more,
             );
-            self.sync_list_items(next_items);
+            self.sync_list_items(next_items, reset_scroll);
             let mut nav = self.nav.borrow_mut();
             nav.rows = rows;
             nav.row_to_feed_index = row_to_feed_index;
@@ -565,25 +569,8 @@ impl ActivityFeedView {
         changed
     }
 
-    fn sync_list_items(&mut self, next_items: Vec<FeedItem>) {
-        if self.items == next_items {
-            return;
-        }
-        let prefix_len = self
-            .items
-            .iter()
-            .zip(&next_items)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let old_len = self.items.len();
-        let new_len = next_items.len();
-        if old_len > 0 && prefix_len >= old_len.saturating_sub(1) && prefix_len > 0 {
-            self.list_state
-                .splice(prefix_len..old_len, new_len - prefix_len);
-        } else {
-            self.list_state.reset(new_len);
-        }
-        self.items = next_items;
+    fn sync_list_items(&mut self, next_items: Vec<FeedItem>, reset_scroll: bool) {
+        apply_feed_list_sync(&self.list_state, &mut self.items, next_items, reset_scroll);
     }
 
     fn on_card_action(&mut self, action: CardAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -963,4 +950,291 @@ pub(super) fn cached_style_inspector() -> StyleRefinement {
 
 pub(super) fn cached_view<V: Render>(view: &Entity<V>, style: StyleRefinement) -> AnyView {
     AnyView::from(view.clone()).cached(style)
+}
+
+fn feed_item_same_slot(a: &FeedItem, b: &FeedItem) -> bool {
+    a == b
+        || matches!(
+            (a, b),
+            (
+                FeedItem::GroupHeading { group: ga, .. },
+                FeedItem::GroupHeading { group: gb, .. }
+            ) if ga == gb
+        )
+}
+
+fn feed_item_matches_identity(a: &FeedItem, b: &FeedItem) -> bool {
+    match (a, b) {
+        (FeedItem::ControlsInFeed, FeedItem::ControlsInFeed)
+        | (FeedItem::Banners, FeedItem::Banners)
+        | (FeedItem::EmptyState, FeedItem::EmptyState)
+        | (FeedItem::LoadMore, FeedItem::LoadMore) => true,
+        (FeedItem::GroupHeading { group: ga, .. }, FeedItem::GroupHeading { group: gb, .. }) => {
+            ga == gb
+        }
+        (FeedItem::Card { row_id: ra, .. }, FeedItem::Card { row_id: rb, .. }) => ra == rb,
+        _ => false,
+    }
+}
+
+fn restored_scroll_offset(
+    old_items: &[FeedItem],
+    next_items: &[FeedItem],
+    prev_top: ListOffset,
+) -> Option<ListOffset> {
+    if old_items.is_empty() || next_items.is_empty() {
+        return None;
+    }
+    if prev_top.item_ix == 0 && prev_top.offset_in_item <= px(0.0) {
+        return Some(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+    }
+    let anchor_ix = prev_top.item_ix.min(old_items.len() - 1);
+    let anchor = &old_items[anchor_ix];
+    if let Some(new_ix) = next_items
+        .iter()
+        .position(|candidate| feed_item_matches_identity(anchor, candidate))
+    {
+        return Some(ListOffset {
+            item_ix: new_ix,
+            offset_in_item: prev_top.offset_in_item,
+        });
+    }
+    for neighbor in old_items[anchor_ix + 1..]
+        .iter()
+        .chain(old_items[..anchor_ix].iter().rev())
+    {
+        if let Some(new_ix) = next_items
+            .iter()
+            .position(|candidate| feed_item_matches_identity(neighbor, candidate))
+        {
+            return Some(ListOffset {
+                item_ix: new_ix,
+                offset_in_item: px(0.0),
+            });
+        }
+    }
+    Some(ListOffset {
+        item_ix: prev_top.item_ix.min(next_items.len() - 1),
+        offset_in_item: px(0.0),
+    })
+}
+
+fn apply_feed_list_sync(
+    list_state: &ListState,
+    items: &mut Vec<FeedItem>,
+    next_items: Vec<FeedItem>,
+    reset_scroll: bool,
+) {
+    if *items == next_items {
+        return;
+    }
+    let old_len = items.len();
+    let new_len = next_items.len();
+    if reset_scroll || old_len == 0 || new_len == 0 {
+        list_state.reset(new_len);
+        *items = next_items;
+        return;
+    }
+    let prev_top = list_state.logical_scroll_top();
+    let restored = restored_scroll_offset(items, &next_items, prev_top);
+
+    // Fast path: unchanged prefix modulo GroupHeading count/first_section updates,
+    // plus a tail append or trim (e.g. Load more).
+    let slot_prefix = items
+        .iter()
+        .zip(&next_items)
+        .take_while(|(a, b)| feed_item_same_slot(a, b))
+        .count();
+    if slot_prefix > 0 && slot_prefix >= old_len.saturating_sub(1) {
+        for ix in 0..slot_prefix {
+            if items[ix] != next_items[ix] {
+                list_state.splice(ix..ix + 1, 1);
+            }
+        }
+        if slot_prefix < old_len || slot_prefix < new_len {
+            list_state.splice(slot_prefix..old_len, new_len - slot_prefix);
+        }
+    } else {
+        let prefix = items
+            .iter()
+            .zip(&next_items)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_suffix = old_len.min(new_len) - prefix;
+        let suffix = items[prefix..]
+            .iter()
+            .rev()
+            .zip(next_items[prefix..].iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        list_state.splice(prefix..(old_len - suffix), new_len - prefix - suffix);
+    }
+    if let Some(target) = restored {
+        list_state.scroll_to(target);
+    }
+    *items = next_items;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offset_pair(off: ListOffset) -> (usize, f32) {
+        (off.item_ix, f32::from(off.offset_in_item))
+    }
+
+    fn done_card(index: usize, id: &str) -> FeedItem {
+        FeedItem::Card {
+            group: StatusFilter::Done,
+            group_index: index,
+            row_id: ActivityId::Card(id.to_owned()),
+        }
+    }
+
+    #[test]
+    fn sync_list_items_preserves_scroll_on_done_load_more_and_incoming_cards() {
+        let initial = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Done,
+                count: 3,
+                first_section: true,
+            },
+            done_card(0, "c1"),
+            done_card(1, "c2"),
+            done_card(2, "c3"),
+            FeedItem::LoadMore,
+        ];
+        let list_state = ListState::new(0, ListAlignment::Top, px(FEED_OVERDRAW_PX));
+        let mut feed_items = Vec::new();
+
+        apply_feed_list_sync(&list_state, &mut feed_items, initial, false);
+
+        // User scrolls down to card c2 with an in-item offset.
+        let scrolled = ListOffset {
+            item_ix: 2,
+            offset_in_item: px(14.0),
+        };
+        list_state.scroll_to(scrolled);
+        assert_eq!(offset_pair(list_state.logical_scroll_top()), (2, 14.0));
+
+        // Load more appends c4 and c5 and updates GroupHeading.count 3 -> 5.
+        let after_load_more = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Done,
+                count: 5,
+                first_section: true,
+            },
+            done_card(0, "c1"),
+            done_card(1, "c2"),
+            done_card(2, "c3"),
+            done_card(3, "c4"),
+            done_card(4, "c5"),
+            FeedItem::LoadMore,
+        ];
+        apply_feed_list_sync(&list_state, &mut feed_items, after_load_more, false);
+        assert_eq!(
+            offset_pair(list_state.logical_scroll_top()),
+            (2, 14.0),
+            "Load more in a Done-only feed must keep the scrolled card in place"
+        );
+
+        // Incoming card c0 prepends above c1 while the user is reading c2.
+        let after_incoming = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Done,
+                count: 6,
+                first_section: true,
+            },
+            done_card(0, "c0"),
+            done_card(1, "c1"),
+            done_card(2, "c2"),
+            done_card(3, "c3"),
+            done_card(4, "c4"),
+            done_card(5, "c5"),
+            FeedItem::LoadMore,
+        ];
+        apply_feed_list_sync(&list_state, &mut feed_items, after_incoming, false);
+        assert_eq!(
+            offset_pair(list_state.logical_scroll_top()),
+            (3, 14.0),
+            "Incoming cards must anchor to the visible card's new index instead of jumping to top"
+        );
+
+        // Switching filter (reset_scroll = true) resets scroll to top.
+        let filtered = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Live,
+                count: 1,
+                first_section: true,
+            },
+            FeedItem::Card {
+                group: StatusFilter::Live,
+                group_index: 0,
+                row_id: ActivityId::Card("live1".to_owned()),
+            },
+        ];
+        apply_feed_list_sync(&list_state, &mut feed_items, filtered, true);
+        assert_eq!(offset_pair(list_state.logical_scroll_top()), (0, 0.0));
+
+        // When already at top (0, 0px), incoming cards keep scroll at top.
+        let with_new_live = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Live,
+                count: 2,
+                first_section: true,
+            },
+            FeedItem::Card {
+                group: StatusFilter::Live,
+                group_index: 0,
+                row_id: ActivityId::Card("live2".to_owned()),
+            },
+            FeedItem::Card {
+                group: StatusFilter::Live,
+                group_index: 1,
+                row_id: ActivityId::Card("live1".to_owned()),
+            },
+        ];
+        apply_feed_list_sync(&list_state, &mut feed_items, with_new_live, false);
+        assert_eq!(offset_pair(list_state.logical_scroll_top()), (0, 0.0));
+    }
+
+    #[test]
+    fn restored_scroll_offset_falls_back_to_surviving_neighbor_when_anchor_removed() {
+        let old = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Done,
+                count: 2,
+                first_section: true,
+            },
+            done_card(0, "c1"),
+            done_card(1, "c2"),
+            FeedItem::LoadMore,
+        ];
+        let next = vec![
+            FeedItem::GroupHeading {
+                group: StatusFilter::Done,
+                count: 2,
+                first_section: true,
+            },
+            done_card(0, "c1"),
+            done_card(1, "c2"),
+        ];
+        // Anchor was LoadMore (index 3), which disappeared -> falls back to c2 (index 2).
+        assert_eq!(
+            restored_scroll_offset(
+                &old,
+                &next,
+                ListOffset {
+                    item_ix: 3,
+                    offset_in_item: px(8.0),
+                },
+            )
+            .map(offset_pair),
+            Some((2, 0.0))
+        );
+    }
 }

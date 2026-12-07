@@ -3309,3 +3309,228 @@ fn subviews_isolate_activity_scroll_hover_and_virtualize_100_cards() {
         });
     assert!(done.get());
 }
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn earlier_virtual_list_supports_full_keyboard_navigation_and_activation() {
+    use super::render::WorkspaceNav;
+    use gpui::{
+        AnyWindowHandle, AppContext, Application, Bounds, KeyDownEvent, Keystroke, WindowBounds,
+        WindowOptions, px, size,
+    };
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let now = super::now_ms();
+            let old_base = now.saturating_sub(2 * 60 * 60 * 1000);
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(1100.0), px(720.0)),
+                            cx,
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        cx.new(|cx| {
+                            let mut desk = build_test_desk_view(&dir, cx);
+                            desk.viewport_override = Some((1100.0, 720.0));
+                            let req_id = match desk.cards.history.request_first_page(1) {
+                                ClientMsg::Cards { id, .. } => id,
+                                _ => unreachable!(),
+                            };
+                            let cards: Vec<Card> = (0..18)
+                                .map(|i| Card {
+                                    v: 1,
+                                    card_id: format!("old-{i:02}"),
+                                    rev: 1,
+                                    repo_id: "r".into(),
+                                    session_id: format!("earlier-{i:02}"),
+                                    agent_id: String::new(),
+                                    agent_type: "claude-code".into(),
+                                    parent_card_id: None,
+                                    root: "/repos/rocky".into(),
+                                    main_root: None,
+                                    branch: Some("main".into()),
+                                    status: CardStatus::Done,
+                                    started_ms: old_base.saturating_sub(i as u64 * 60_000),
+                                    ended_ms: Some(old_base.saturating_sub(i as u64 * 60_000)),
+                                    prompt: format!("Earlier session {i:02}"),
+                                    prompt_truncated: false,
+                                    importance: Importance::None,
+                                    blocks: Vec::new(),
+                                    more_count: 0,
+                                    reads: Vec::new(),
+                                    reads_more: 0,
+                                    flow: Vec::new(),
+                                    flow_more: 0,
+                                    outside_count: 0,
+                                    coverage: Coverage {
+                                        state: CoverageState::Full,
+                                        reasons: Vec::new(),
+                                    },
+                                    sequence: None,
+                                })
+                                .collect();
+                            desk.cards.history.on_cards(req_id, cards, None, vec![]);
+                            desk.select_tab(Tab::Flow, window, cx);
+                            desk
+                        })
+                    },
+                )
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+            // Frame 1 initializes Timeline's active project; then toggle Earlier open like a user.
+            draw(cx);
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::ToggleEarlier, window, cx);
+                })
+                .unwrap();
+            draw(cx);
+
+            let (toggle_focus, earlier_handles) = handle
+                .read_with(cx, |desk, _| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .expect("subviews")
+                        .sidebar_nav
+                        .borrow()
+                        .clone()
+                        .expect("sidebar nav");
+                    let toggle = nav
+                        .focus_handle_of("sidebar-focus:flow-earlier-toggle")
+                        .expect("toggle handle")
+                        .clone();
+                    let handles = nav.earlier_focus_handles().to_vec();
+                    (toggle, handles)
+                })
+                .unwrap();
+            assert_eq!(
+                earlier_handles.len(),
+                18,
+                "all 18 Earlier sessions must have focus handles"
+            );
+
+            let send_key = |key: &str, shift: bool, cx: &mut gpui::App| {
+                let mut stroke = Keystroke::parse(key).unwrap();
+                stroke.modifiers.shift = shift;
+                let ev = KeyDownEvent {
+                    keystroke: stroke,
+                    is_held: false,
+                };
+                handle
+                    .update(cx, |desk, window, cx| {
+                        let nav = WorkspaceNav::default();
+                        desk.on_root_key_at_width(&ev, &nav, 1100.0, window, cx);
+                    })
+                    .unwrap();
+                draw(cx);
+            };
+
+            // Focus toggle, then Tab through every single Earlier session (including off-screen 10..18).
+            any_window
+                .update(cx, |_, window, _| toggle_focus.focus(window))
+                .unwrap();
+            draw(cx);
+
+            for (expected, earlier_handle) in earlier_handles.iter().enumerate() {
+                send_key("tab", false, cx);
+                let focused = any_window
+                    .update(cx, |_, window, _| earlier_handle.is_focused(window))
+                    .unwrap();
+                assert!(
+                    focused,
+                    "Tab step {expected} must focus Earlier session {expected}"
+                );
+            }
+
+            // ArrowUp steps backward inside the virtual list; Home jumps to first; Shift+Tab returns to toggle.
+            send_key("up", false, cx);
+            let prev_focused = any_window
+                .update(cx, |_, window, _| earlier_handles[16].is_focused(window))
+                .unwrap();
+            assert!(prev_focused, "ArrowUp must focus Earlier[16]");
+
+            send_key("home", false, cx);
+            let first_focused = any_window
+                .update(cx, |_, window, _| earlier_handles[0].is_focused(window))
+                .unwrap();
+            assert!(first_focused, "Home must focus the first Earlier session");
+
+            send_key("tab", true, cx);
+            let toggle_focused = any_window
+                .update(cx, |_, window, _| toggle_focus.is_focused(window))
+                .unwrap();
+            assert!(
+                toggle_focused,
+                "Shift+Tab from Earlier[0] must return to toggle"
+            );
+
+            // Re-enter via Tab, jump to End (off-screen Earlier[17]), and activate via Enter.
+            send_key("tab", false, cx);
+            send_key("end", false, cx);
+            let last_focused = any_window
+                .update(cx, |_, window, _| earlier_handles[17].is_focused(window))
+                .unwrap();
+            assert!(last_focused, "End must focus the last Earlier session");
+
+            // Backwards Tab landing on an earlier rendered row redirects to the true final session.
+            any_window
+                .update(cx, |_, window, _| earlier_handles[3].focus(window))
+                .unwrap();
+            handle
+                .update(cx, |desk, window, _| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .unwrap()
+                        .sidebar_nav
+                        .borrow()
+                        .clone()
+                        .unwrap();
+                    assert!(nav.reveal_focused_after_tab(true, &desk.sidebar_scroll, window));
+                    assert!(earlier_handles[17].is_focused(window));
+                })
+                .unwrap();
+
+            send_key("enter", false, cx);
+            let selected_session = handle
+                .read_with(cx, |desk, _| desk.workspace_state.session.clone())
+                .unwrap();
+            assert_eq!(
+                selected_session.as_deref(),
+                Some("earlier-17"),
+                "Enter on the focused off-screen Earlier session must select it"
+            );
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}

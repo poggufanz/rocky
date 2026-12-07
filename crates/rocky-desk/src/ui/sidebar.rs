@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, SharedString, Stateful,
-    UniformListScrollHandle, Window, div, point, px, rgb, svg, uniform_list,
+    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, ScrollStrategy,
+    SharedString, Stateful, UniformListScrollHandle, Window, div, point, px, rgb, svg,
+    uniform_list,
 };
 
 use crate::atlas_model::ProjectId;
@@ -134,11 +135,81 @@ pub(crate) fn reveal_focused_offset(
 #[cfg(test)]
 pub(crate) type RecordedClick = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
 
+/// Result of handling a keyboard navigation or activation key while focus is in the virtual Earlier list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VirtualEarlierKeyOutcome {
+    Moved,
+    Activate(WorkspaceAction),
+}
+
+fn virtual_earlier_outer_band(
+    container: Range<f32>,
+    viewport: Range<f32>,
+    item_ix: usize,
+    item_count: usize,
+) -> Range<f32> {
+    let container_h = container.end - container.start;
+    let viewport_h = viewport.end - viewport.start;
+    if container_h <= viewport_h || item_count == 0 {
+        return container;
+    }
+    let stride = EARLIER_ROW_STRIDE;
+    let max_top = (container.end - stride).max(container.start);
+    let row_top = if item_ix + 1 == item_count {
+        max_top
+    } else {
+        (container.start + item_ix as f32 * stride).min(max_top)
+    };
+    row_top..(row_top + stride).min(container.end)
+}
+
+#[derive(Clone)]
+struct VirtualEarlierNav {
+    toggle_focus: FocusHandle,
+    container_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    scroll: Option<UniformListScrollHandle>,
+    handles: Rc<Vec<FocusHandle>>,
+    actions: Rc<Vec<WorkspaceAction>>,
+}
+
+impl VirtualEarlierNav {
+    fn focused_index(&self, window: &Window) -> Option<usize> {
+        self.handles
+            .iter()
+            .position(|handle| handle.is_focused(window))
+    }
+
+    fn reveal_item(&self, ix: usize, strategy: ScrollStrategy, outer_scroll: &ScrollHandle) {
+        if let Some(scroll) = self.scroll.as_ref() {
+            scroll.scroll_to_item(ix, strategy);
+        }
+        if let Some(rect) = *self.container_bounds.borrow() {
+            let viewport = outer_scroll.bounds();
+            let offset = outer_scroll.offset();
+            let viewport_range = f32::from(viewport.top())..f32::from(viewport.bottom());
+            let band = virtual_earlier_outer_band(
+                f32::from(rect.top())..f32::from(rect.bottom()),
+                viewport_range.clone(),
+                ix,
+                self.handles.len(),
+            );
+            let y = reveal_row_offset(
+                band,
+                viewport_range,
+                f32::from(offset.y),
+                f32::from(outer_scroll.max_offset().height),
+            );
+            outer_scroll.set_offset(point(offset.x, px(y)));
+        }
+    }
+}
+
 /// Tracks sidebar focus handles and unscrolled row bounds so Tab/Shift+Tab reveals off-screen rows.
 #[derive(Default, Clone)]
 pub(crate) struct SidebarNavigation {
     focus: Vec<FocusHandle>,
     bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    virtual_earlier: Option<VirtualEarlierNav>,
     #[cfg(test)]
     keys: Vec<SharedString>,
     #[cfg(test)]
@@ -262,6 +333,144 @@ impl SidebarNavigation {
         };
         scroll.set_offset(point(offset.x, px(y)));
         true
+    }
+
+    fn register_virtual_earlier(
+        &mut self,
+        toggle_focus: FocusHandle,
+        container_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        scroll: Option<UniformListScrollHandle>,
+        handles: Rc<Vec<FocusHandle>>,
+        actions: Rc<Vec<WorkspaceAction>>,
+    ) {
+        self.virtual_earlier = Some(VirtualEarlierNav {
+            toggle_focus,
+            container_bounds,
+            scroll,
+            handles,
+            actions,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn earlier_focus_handles(&self) -> &[FocusHandle] {
+        self.virtual_earlier
+            .as_ref()
+            .map(|nav| nav.handles.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Steps Tab / Shift+Tab across the virtualized Earlier list so off-screen sessions remain reachable.
+    ///
+    /// Returns `true` when focus moved inside the Earlier list (or back to its toggle),
+    /// or `false` when normal window focus traversal should run (e.g. leaving the last item).
+    pub(crate) fn step_virtual_tab(
+        &self,
+        backwards: bool,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+    ) -> bool {
+        let Some(earlier) = self.virtual_earlier.as_ref() else {
+            return false;
+        };
+        if earlier.handles.is_empty() {
+            return false;
+        }
+        if !backwards && earlier.toggle_focus.is_focused(window) {
+            earlier.handles[0].focus(window);
+            earlier.reveal_item(0, ScrollStrategy::Top, outer_scroll);
+            return true;
+        }
+        let Some(ix) = earlier.focused_index(window) else {
+            return false;
+        };
+        if backwards {
+            if ix > 0 {
+                earlier.handles[ix - 1].focus(window);
+                earlier.reveal_item(ix - 1, ScrollStrategy::Top, outer_scroll);
+            } else {
+                earlier.toggle_focus.focus(window);
+                self.reveal_focused(outer_scroll, window);
+            }
+            true
+        } else if ix + 1 < earlier.handles.len() {
+            earlier.handles[ix + 1].focus(window);
+            earlier.reveal_item(ix + 1, ScrollStrategy::Bottom, outer_scroll);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reveals the focused sidebar row after a window-level Tab/Shift+Tab step.
+    ///
+    /// When Shift+Tab enters the virtualized Earlier list from after the sidebar,
+    /// redirects focus from whichever visible row happened to render last to the true final session.
+    pub(crate) fn reveal_focused_after_tab(
+        &self,
+        backwards: bool,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+    ) -> bool {
+        if let Some(earlier) = self.virtual_earlier.as_ref()
+            && let Some(ix) = earlier.focused_index(window)
+        {
+            if backwards && !earlier.handles.is_empty() {
+                let last = earlier.handles.len() - 1;
+                earlier.handles[last].focus(window);
+                earlier.reveal_item(last, ScrollStrategy::Bottom, outer_scroll);
+            } else {
+                earlier.reveal_item(ix, ScrollStrategy::Top, outer_scroll);
+            }
+            return true;
+        }
+        self.reveal_focused(outer_scroll, window)
+    }
+
+    /// Handles ArrowUp/ArrowDown/Home/End/Enter/Space when focus is on a virtualized Earlier session.
+    pub(crate) fn handle_virtual_earlier_key(
+        &self,
+        key: &str,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+    ) -> Option<VirtualEarlierKeyOutcome> {
+        let earlier = self.virtual_earlier.as_ref()?;
+        let ix = earlier.focused_index(window)?;
+        let len = earlier.handles.len();
+        if len == 0 {
+            return None;
+        }
+        match key {
+            "down" => {
+                let next = (ix + 1).min(len - 1);
+                earlier.handles[next].focus(window);
+                earlier.reveal_item(next, ScrollStrategy::Bottom, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "up" => {
+                let prev = ix.saturating_sub(1);
+                earlier.handles[prev].focus(window);
+                earlier.reveal_item(prev, ScrollStrategy::Top, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "home" => {
+                earlier.handles[0].focus(window);
+                earlier.reveal_item(0, ScrollStrategy::Top, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "end" => {
+                let last = len - 1;
+                earlier.handles[last].focus(window);
+                earlier.reveal_item(last, ScrollStrategy::Bottom, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "enter" | "space" => earlier
+                .actions
+                .get(ix)
+                .cloned()
+                .map(VirtualEarlierKeyOutcome::Activate),
+            _ => None,
+        }
     }
 }
 
@@ -658,9 +867,9 @@ fn timeline_sections<T: 'static>(
     }
 
     if !tabs.earlier.is_empty() {
-        let (index, focus) = nav.register("flow-earlier-toggle", window, cx);
+        let (index, toggle_focus) = nav.register("flow-earlier-toggle", window, cx);
         let toggle = sidebar_row(theme, "flow-earlier-toggle", data.earlier_open)
-            .track_focus(&focus)
+            .track_focus(&toggle_focus)
             .justify_between()
             .child(
                 div()
@@ -689,16 +898,40 @@ fn timeline_sections<T: 'static>(
             let earlier_items: Rc<Vec<SessionTab>> =
                 Rc::new(tabs.earlier.iter().map(|s| (*s).clone()).collect());
             let count = earlier_items.len();
+            let earlier_handles: Rc<Vec<FocusHandle>> = Rc::new(
+                earlier_items
+                    .iter()
+                    .map(|session| {
+                        let key = SharedString::from(format!(
+                            "sidebar-focus:{}",
+                            session_focus_id(&project.id.0, &session.id)
+                        ));
+                        window
+                            .use_keyed_state(key, cx, |_, cx| {
+                                cx.focus_handle().tab_index(0).tab_stop(true)
+                            })
+                            .read(cx)
+                            .clone()
+                    })
+                    .collect(),
+            );
+            let earlier_actions: Rc<Vec<WorkspaceAction>> = Rc::new(
+                earlier_items
+                    .iter()
+                    .map(|session| WorkspaceAction::Session(project.id.clone(), session.id.clone()))
+                    .collect(),
+            );
             let list_h = (count as f32 * EARLIER_ROW_STRIDE).min(EARLIER_LIST_MAX_H);
             let project_id = project.id.clone();
             let selected_owned = selected.map(str::to_owned);
             let lang = data.lang;
             let entity = cx.entity().downgrade();
+            let list_handles = Rc::clone(&earlier_handles);
             let mut list_el =
                 uniform_list("flow-earlier-list", count, move |range, _window, _cx| {
                     range
-                        .filter_map(|ix| earlier_items.get(ix))
-                        .map(|session| {
+                        .filter_map(|ix| earlier_items.get(ix).zip(list_handles.get(ix)))
+                        .map(|(session, focus)| {
                             let project_id = project_id.clone();
                             let session_id = session.id.clone();
                             let is_selected =
@@ -711,6 +944,7 @@ fn timeline_sections<T: 'static>(
                             let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
                             let entity = entity.clone();
                             let row = sidebar_row(theme, button_id, is_selected)
+                                .track_focus(focus)
                                 .h(px(EARLIER_ROW_STRIDE - 2.0))
                                 .child(harness_icon_with_theme(theme, &kind, px(14.0)))
                                 .child(row_text(theme, short_title, is_selected))
@@ -741,7 +975,26 @@ fn timeline_sections<T: 'static>(
             if let Some(handle) = data.earlier_scroll {
                 list_el = list_el.track_scroll(handle.clone());
             }
-            earlier = earlier.child(list_el);
+            let container_bounds = Rc::new(RefCell::new(None));
+            let captured_bounds = Rc::clone(&container_bounds);
+            let list_wrap = div()
+                .w_full()
+                .min_w_0()
+                .on_children_prepainted(move |children, window, _| {
+                    if let Some(mut rect) = children.into_iter().next() {
+                        rect.origin -= window.element_offset();
+                        *captured_bounds.borrow_mut() = Some(rect);
+                    }
+                })
+                .child(list_el);
+            nav.register_virtual_earlier(
+                toggle_focus,
+                container_bounds,
+                data.earlier_scroll.cloned(),
+                earlier_handles,
+                earlier_actions,
+            );
+            earlier = earlier.child(list_wrap);
         }
         sessions = sessions.child(earlier);
     }
@@ -1412,6 +1665,27 @@ mod tests {
         assert_eq!(
             reveal_focused_offset(Some(1), &rows, viewport, -200.0, 400.0),
             Some(-32.0)
+        );
+    }
+
+    #[test]
+    fn virtual_earlier_outer_band_handles_tall_and_short_sidebars() {
+        // When the capped Earlier list fits inside the sidebar viewport, reveal the full list.
+        let container = 200.0..520.0;
+        assert_eq!(
+            virtual_earlier_outer_band(container.clone(), 0.0..600.0, 14, 20),
+            container
+        );
+
+        // In a short stacked sidebar, reveal the focused row's band inside the container.
+        let short_viewport = 0.0..220.0;
+        assert_eq!(
+            virtual_earlier_outer_band(container.clone(), short_viewport.clone(), 0, 20),
+            200.0..(200.0 + EARLIER_ROW_STRIDE)
+        );
+        assert_eq!(
+            virtual_earlier_outer_band(container.clone(), short_viewport, 19, 20),
+            (520.0 - EARLIER_ROW_STRIDE)..520.0
         );
     }
 
