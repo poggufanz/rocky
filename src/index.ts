@@ -115,6 +115,9 @@ usage:
                             [--quote ...] [--supersedes <id>]
                             propose a rule about cited code. Seven checks run
                             first; only pointers to the quoted code are kept.
+  rocky why --proposals [--stale] [--limit <n>]
+                            list unreviewed proposals and stale rules in this
+                            repository (read-only).
   rocky teach <file>[:<line>] [--ladder]
                             explain why this code exists, from a witness record
                             or local evidence.
@@ -249,8 +252,10 @@ usage:
                             agent failures and fixes; stdout is always {}.
   rocky hook note-expectation
                             private MCP endpoint that records an agent expectation.
-  rocky hook propose-rule   private MCP endpoint for agent rule proposals; off
-                            unless ROCKY_PROPOSE_RULE=on or ~/.rocky/propose-rule-on.
+  rocky hook propose-rule   private MCP endpoint for agent rule proposals; on by
+                            default unless ROCKY_PROPOSE_RULE=off,
+                            ~/.rocky/propose-rule-off, ROCKY_MCP_WRITE=off, or
+                            ~/.rocky/mcp-write-off.
 
 Memory lives in ~/.rocky/memory.jsonl. There is no telemetry. Outside calls:
 rocky check asks registry.npmjs.org whether a package exists (package name only,

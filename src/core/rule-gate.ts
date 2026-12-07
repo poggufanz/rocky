@@ -36,7 +36,7 @@ export const MAX_QUOTES = 3;
 export const MAX_WITNESS_TOKENS = 6;
 export const DEDUP_JACCARD_THRESHOLD = 0.75;
 export const DEFAULT_CAP_WINDOW_MS = 24 * 60 * 60 * 1000;
-export const DEFAULT_MAX_IN_WINDOW = 100;
+export const DEFAULT_MAX_IN_WINDOW = 15;
 
 export interface ProposalQuoteInput { path: string; text: string }
 export interface ProposalInput {

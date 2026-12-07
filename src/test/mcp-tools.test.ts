@@ -133,12 +133,16 @@ test("new tool descriptions are concrete and schemas expose their bounds", () =>
       snippet: { type: "string", maxLength: MAX_FIELD_BYTES },
     },
   });
+  const includeAllSchema = {
+    type: "boolean",
+    description: "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.",
+  };
   assert.deepEqual(search.inputSchema, {
     type: "object", additionalProperties: false, required: ["query"], properties: {
       query: { type: "string", minLength: 1, maxLength: 500 },
       kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
       limit: { type: "integer", minimum: 1, maximum: 20 },
-      includeAll: { type: "boolean" },
+      includeAll: includeAllSchema,
     },
   });
   assert.deepEqual(fetch.inputSchema, {
@@ -147,7 +151,7 @@ test("new tool descriptions are concrete and schemas expose their bounds", () =>
   assert.deepEqual(why.inputSchema, {
     type: "object", additionalProperties: false, required: ["path"], properties: {
       path: { type: "string", maxLength: MAX_FIELD_BYTES }, limit: { type: "integer", minimum: 1, maximum: 10 },
-      diff: { type: "boolean" }, includeAll: { type: "boolean" },
+      diff: { type: "boolean" }, includeAll: includeAllSchema,
     },
   });
 });
@@ -1921,7 +1925,7 @@ async function whyFromDurable(
   });
 }
 
-test("why_file returns the reason a human stated for the file and keeps every existing key", async () => {
+test("why_file returns the reason a human stated for the file and omits empty optional keys", async () => {
   const reason = statedReason("human-1", Date.now() - 1_000, "keep the retry cap at three because the upstream rate-limits", ["src/a.ts"]);
 
   const content = await whyFromDurable([JSON.stringify(reason)], { path: "src/a.ts" });
@@ -1933,9 +1937,12 @@ test("why_file returns the reason a human stated for the file and keeps every ex
     source: "human", agent: "human", ts: reason.ts, text: reason.excerpt, files: ["src/a.ts"],
     attribution: "Recorded by a person", tier: "human", anchorStatus: "unanchored",
   });
-  assert.equal(content.hiddenStale, 0);
+  assert.equal("hiddenStale" in content, false);
+  assert.equal("possible" in content, false);
+  assert.equal("cards" in content, false);
+  assert.equal("cardsCoverage" in content, false);
   for (const key of [
-    "exposure", "items", "possible", "coverage", "coverageStatus", "coverageIncomplete", "truncated",
+    "exposure", "items", "rationales", "coverage", "coverageStatus", "coverageIncomplete", "truncated",
     "memoryCoverage", "memoryCoverageIncomplete", "memoryVersion",
   ]) assert.ok(key in content, `why_file must keep ${key}`);
   assert.equal(content.truncated, false);
@@ -2158,9 +2165,18 @@ test("why_file returns change cards when present or absent and strips stored cod
     () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
   ).call("why_file", { path: "src/a.ts" }, signal);
   assert.equal(empty.isError, undefined);
-  assert.deepEqual(empty.structuredContent.cards, []);
-  assert.deepEqual(empty.structuredContent.cardsCoverage, { complete: true, skipped: 0 });
+  assert.equal("cards" in empty.structuredContent, false);
+  assert.equal("cardsCoverage" in empty.structuredContent, false);
+  assert.equal("possible" in empty.structuredContent, false);
+  assert.equal("hiddenStale" in empty.structuredContent, false);
+  assert.deepEqual(JSON.parse(empty.content[0].text), empty.structuredContent);
   assert.equal(empty.structuredContent.truncated, false);
+
+  const skippedEmpty = await cardRegistry(
+    () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 1 } }),
+  ).call("why_file", { path: "src/a.ts" }, signal);
+  assert.equal("cards" in skippedEmpty.structuredContent, false);
+  assert.deepEqual(skippedEmpty.structuredContent.cardsCoverage, { complete: true, skipped: 1 });
 
   const seenCalls: Array<{ path: string; limit: number }> = [];
   const twelveMatching = Array.from({ length: 12 }, (_, idx) => sampleStoredBlock(idx + 1, {
@@ -2502,7 +2518,7 @@ test("why_file handles cards reader failure without failing tool or altering exi
     return res.structuredContent;
   });
 
-  assert.deepEqual(content.cards, []);
+  assert.equal("cards" in content, false);
   assert.deepEqual(content.cardsCoverage, { complete: false, skipped: 0 });
   assert.equal((content.rationales as WhyReason[]).length, 1);
   assert.equal(content.truncated, false);
@@ -2697,8 +2713,8 @@ test("registry helper isolates why_file from ambient ROCKY_HOME desk change card
     );
     process.env.ROCKY_HOME = home;
     const res = await registry().call("why_file", { path: target }, new AbortController().signal);
-    assert.deepEqual(res.structuredContent.cards, []);
-    assert.deepEqual(res.structuredContent.cardsCoverage, { complete: true, skipped: 0 });
+    assert.equal("cards" in res.structuredContent, false);
+    assert.equal("cardsCoverage" in res.structuredContent, false);
   } finally {
     if (prevHome === undefined) delete process.env.ROCKY_HOME;
     else process.env.ROCKY_HOME = prevHome;
@@ -3240,7 +3256,7 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
   assert.deepEqual(names.slice(-2), ["note_expectation", "propose_rule"]);
   const definition = tools.list().find(({ name }) => name === "propose_rule");
   assert.ok(definition);
-  assert.deepEqual(definition.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
+  assert.deepEqual(definition.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
   assert.deepEqual((definition.inputSchema as { required: string[] }).required, ["claim", "files", "quotes"]);
   assert.ok(Object.isFrozen(definition.inputSchema));
 
@@ -3326,6 +3342,67 @@ test("propose_rule in sanitized exposure keeps safe ids and redacts unsafe ones"
     proposeRuleBroker: { async propose() { return { recorded: true, id: "has space", files: [], citations: 0 }; } },
   });
   assert.equal((await raw.call("propose_rule", proposeArgs, signal)).structuredContent.id, "has space");
+});
+
+test("propose_rule enforces a 5-recorded-proposal per-session budget without counting declines", async () => {
+  const signal = new AbortController().signal;
+  let brokerCalls = 0;
+  let reply: ProposeRuleBrokerResult = { recorded: false, reason: "duplicate", existingId: "r-0" };
+  const tools = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    proposeRuleBroker: {
+      async propose() {
+        brokerCalls += 1;
+        return reply;
+      },
+    },
+  });
+
+  // Duplicates and gate rejections do not consume session budget.
+  for (let i = 0; i < 3; i += 1) {
+    const declined = await tools.call("propose_rule", proposeArgs, signal);
+    assert.equal(declined.isError, undefined);
+    assert.equal(declined.structuredContent.recorded, false);
+    assert.equal(declined.structuredContent.reason, "duplicate");
+  }
+  assert.equal(brokerCalls, 3);
+
+  // Five recorded proposals succeed.
+  for (let i = 1; i <= 5; i += 1) {
+    reply = { recorded: true, id: `r-${i}`, files: ["src/retry.ts"], citations: 1 };
+    const ok = await tools.call("propose_rule", proposeArgs, signal);
+    assert.equal(ok.isError, undefined);
+    assert.equal(ok.structuredContent.recorded, true);
+    assert.equal(ok.structuredContent.id, `r-${i}`);
+  }
+  assert.equal(brokerCalls, 8);
+
+  // 6th call short-circuits before calling the broker and returns a non-error structured decline.
+  const capped = await tools.call("propose_rule", proposeArgs, signal);
+  assert.equal(brokerCalls, 8, "broker must not be invoked after session budget is exhausted");
+  assert.equal(capped.isError, undefined);
+  assert.deepEqual(capped.structuredContent, {
+    recorded: false,
+    reason: "rate_limited",
+    detail: "session proposal budget reached (max 5 per session)",
+  });
+  assert.deepEqual(JSON.parse(capped.content[0].text), capped.structuredContent);
+
+  // Invalid parameters still fail schema validation even when budget is reached.
+  await assert.rejects(tools.call("propose_rule", { claim: "short", files: [], quotes: [] }, signal), McpInvalidParamsError);
+});
+
+test("why_file and search_knowledge schemas document includeAll as audit/debug only", () => {
+  const expected = "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.";
+  const definitions = registry().list();
+  for (const name of ["why_file", "search_knowledge"] as const) {
+    const tool = definitions.find((entry) => entry.name === name);
+    assert.ok(tool, `${name} must be listed`);
+    const props = (tool.inputSchema as { properties: Record<string, Record<string, unknown>> }).properties;
+    assert.equal(props.includeAll?.type, "boolean");
+    assert.equal(props.includeAll?.description, expected);
+  }
 });
 
 test("propose_rule without a broker declines instead of throwing", async () => {

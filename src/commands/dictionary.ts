@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { dictionaryRankPortFromConfig, type DictionaryRankPort } from "../ai/dictionary-ai.js";
 import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
-import { csConceptCounts, digestBuckets, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
+import { csConceptCounts, digestBuckets, listProposalTriageEntries, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
 import { rationaleStandingPath, type AnchorStatus, type RationaleTier } from "../core/anchor-status.js";
 import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, SAFE_ID_PATTERN, sameCwd, tailReadable } from "../core/memory-read.js";
 import type { ProposalInput } from "../core/rule-gate.js";
@@ -724,7 +724,7 @@ function newestLinkTarget(memory: readonly MemoryRecord[], cwd: string, now: num
 const WHY_ADD_USAGE = 'rocky why --add "<text>" [--files a.ts,b.ts]';
 // Another `why` mode's flag after --add is a mistake, not reason text.
 const WHY_ADD_CONFLICTS: ReadonlySet<string> = new Set([
-  "--propose", "--quote", "--supersedes", "--retire", "--accept", "--supersede",
+  "--propose", "--proposals", "--quote", "--supersedes", "--retire", "--accept", "--supersede",
 ]);
 
 /**
@@ -813,7 +813,7 @@ function whyAddAgent(env: NodeJS.ProcessEnv): Exclude<RationaleRecord["agent"], 
 }
 
 const WHY_PROPOSE_USAGE = "rocky why --propose \"<claim>\" --files a.ts[,b.ts] --quote '<path>:<text>' [--quote ...] [--supersedes <id>]";
-const PROPOSE_CONFLICTS: ReadonlySet<string> = new Set(["--add", "--retire", "--accept", "--supersede"]);
+const PROPOSE_CONFLICTS: ReadonlySet<string> = new Set(["--add", "--proposals", "--retire", "--accept", "--supersede"]);
 
 function proposeValue(args: readonly string[], index: number, message: string): string {
   const value = args[index + 1];
@@ -901,6 +901,98 @@ function whyPropose(args: readonly string[], sinks: Pick<Sinks, "speak" | "suppo
   speak(`Rule proposal recorded with ${count} citation${count === 1 ? "" : "s"}, pending review.`);
   // Record ids are internal: shown only under ROCKY_VERBOSE=1, like the rest of `why`.
   if (isVerbose()) support(`Record id ${terminalSafe(outcome.record.id, MAX_OUTPUT_LINE_BYTES)}.`);
+  return 0;
+}
+
+const WHY_PROPOSALS_USAGE = "rocky why --proposals [--stale] [--limit <n>]";
+const DEFAULT_PROPOSALS_LIMIT = 20;
+const MAX_PROPOSALS_LIMIT = 50;
+
+function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; limit: number } {
+  let showStale = false;
+  let limit: number | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "--stale") {
+      if (showStale) throw new CliUsageError("unexpected option: --stale", WHY_PROPOSALS_USAGE);
+      showStale = true;
+      continue;
+    }
+    if (arg === "--limit") {
+      if (limit !== undefined) throw new CliUsageError("unexpected option: --limit", WHY_PROPOSALS_USAGE);
+      const raw = args[i + 1];
+      if (raw === undefined || !/^\d+$/u.test(raw)) {
+        throw new CliUsageError(`--limit must be an integer between 1 and ${MAX_PROPOSALS_LIMIT}`, WHY_PROPOSALS_USAGE);
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_PROPOSALS_LIMIT) {
+        throw new CliUsageError(`--limit must be an integer between 1 and ${MAX_PROPOSALS_LIMIT}`, WHY_PROPOSALS_USAGE);
+      }
+      limit = parsed;
+      i += 1;
+      continue;
+    }
+    throw new CliUsageError(arg.startsWith("--") ? `unexpected option: ${arg}` : `unexpected argument: ${arg}`, WHY_PROPOSALS_USAGE);
+  }
+  return { showStale, limit: limit ?? DEFAULT_PROPOSALS_LIMIT };
+}
+
+function formatProposalTriageEntry(entry: FileRationaleEntry): [string, string] {
+  const safeId = terminalSafe(entry.record.id, MAX_OUTPUT_LINE_BYTES);
+  const filesText = entry.record.files && entry.record.files.length > 0
+    ? entry.record.files.join(", ")
+    : (rationaleStandingPath(entry.record) ?? "(no files)");
+  const safeFiles = terminalSafe(filesText, MAX_PATH_DISPLAY_BYTES);
+  const safeExcerpt = terminalSafe(entry.record.excerpt.replace(/\s+/gu, " ").trim(), MAX_RATIONALE_DISPLAY_BYTES);
+  return [
+    terminalSafe(`  ${safeId}  [${entry.standing.tier} | ${entry.standing.status}]  ${safeFiles}`, MAX_OUTPUT_LINE_BYTES),
+    terminalSafe(`          ${safeExcerpt}`, MAX_OUTPUT_LINE_BYTES),
+  ];
+}
+
+/**
+ * `why --proposals`: read-only drain queue of unreviewed proposals and stale
+ * rules in the current repository, printing record ids for direct triage.
+ */
+function whyProposals(
+  args: readonly string[],
+  sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage">,
+  now: number,
+): number {
+  const { speak, support } = sinks;
+  let parsed: { showStale: boolean; limit: number };
+  try {
+    parsed = parseWhyProposalsArgs(args);
+  } catch (error) {
+    const code = reportCliUsage(error, speak, support);
+    if (code !== undefined) return code;
+    throw error;
+  }
+  const scan = sinks.coverage();
+  const memory = sinks.records();
+  const { pending, stale } = listProposalTriageEntries(memory, process.cwd(), now, parsed.limit);
+  if (scan !== undefined && coverageIncomplete(scan)) support(coverageLine(scan, memory.length));
+  if (pending.length === 0 && stale.length === 0) {
+    speak("No pending proposals or stale rules in this repository.");
+    return 0;
+  }
+  if (pending.length > 0) {
+    speak(`Pending proposals in this repository (${pending.length}):`);
+    for (const entry of pending) {
+      const [header, excerpt] = formatProposalTriageEntry(entry);
+      support(header);
+      support(excerpt);
+    }
+  }
+  if (stale.length > 0 || parsed.showStale) {
+    speak(`Stale rules hidden from default reads (${stale.length}):`);
+    for (const entry of stale) {
+      const [header, excerpt] = formatProposalTriageEntry(entry);
+      support(header);
+      support(excerpt);
+    }
+  }
+  support("Actions: rocky why --accept <id> | rocky why --retire <id> | rocky invariants --promote <id>");
   return 0;
 }
 
@@ -1216,6 +1308,9 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   }
   if (argv[0] === "--propose") {
     return whyPropose(argv.slice(1), { speak, support, records, coverage }, deps.now ?? Date.now());
+  }
+  if (argv[0] === "--proposals") {
+    return whyProposals(argv.slice(1), { speak, support, records, coverage }, deps.now ?? Date.now());
   }
   if (argv[0] === "--retire" || argv[0] === "--accept" || argv[0] === "--supersede") {
     return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage });

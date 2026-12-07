@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { CliUsageError } from "../commands/cli-args.js";
 import { why } from "../commands/dictionary.js";
 import { PROPOSE_RULE_STDIN_CAP_BYTES, proposeRuleHook } from "../commands/propose-rule.js";
-import { proposeRuleEnabled } from "../core/mcp-write-input.js";
+import { listProposalTriageEntries } from "../core/dictionary.js";
+import { proposeRuleDisabled, proposeRuleEnabled } from "../core/mcp-write-input.js";
 import { loadMemory, type RationaleRecord } from "../core/memory-read.js";
 import { validateOutputLine } from "../ui/phrases.js";
 
@@ -46,7 +47,7 @@ function fixture(t: TestContext) {
   });
   const rationales = () => (existsSync(memory) ? loadMemory(memory) : [])
     .filter((record): record is RationaleRecord => record.kind === "rationale");
-  const hook = (input: unknown, env: NodeJS.ProcessEnv = { ROCKY_HOME: home, ROCKY_PROPOSE_RULE: "on" }) =>
+  const hook = (input: unknown, env: NodeJS.ProcessEnv = { ROCKY_HOME: home }) =>
     JSON.parse(proposeRuleHook(
       Buffer.isBuffer(input) ? input : Buffer.from(JSON.stringify(input)),
       { now: NOW, cwd: repo, env },
@@ -64,22 +65,39 @@ function fixture(t: TestContext) {
 
 const payload = { claim: CLAIM, files: ["src/cache.ts"], quotes: [{ path: "src/cache.ts", text: QUOTE }] };
 
-test("proposeRuleEnabled is off by default and honors env, file, and the MCP write kill switch", (t) => {
+test("proposeRuleEnabled is on by default and honors per-tool and MCP write kill switches", (t) => {
   const { home } = fixture(t);
-  assert.equal(proposeRuleEnabled({}, home), false);
-  assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "1" }, home), false);
+  assert.equal(proposeRuleDisabled({}, home), false);
+  assert.equal(proposeRuleEnabled({}, home), true);
   assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "on" }, home), true);
-  assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "on", ROCKY_MCP_WRITE: "off" }, home), false);
   writeFileSync(join(home, "propose-rule-on"), "");
   assert.equal(proposeRuleEnabled({}, home), true);
+
+  assert.equal(proposeRuleDisabled({ ROCKY_PROPOSE_RULE: "off" }, home), true);
+  assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "off" }, home), false);
+  assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "on", ROCKY_MCP_WRITE: "off" }, home), false);
+
+  writeFileSync(join(home, "propose-rule-off"), "");
+  assert.equal(proposeRuleDisabled({}, home), true);
+  assert.equal(proposeRuleEnabled({}, home), false);
+  assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "on" }, home), false);
+  rmSync(join(home, "propose-rule-off"));
+  assert.equal(proposeRuleEnabled({}, home), true);
+
   writeFileSync(join(home, "mcp-write-off"), "");
   assert.equal(proposeRuleEnabled({}, home), false);
+  assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "on" }, home), false);
 });
 
-test("hook declines when disabled and writes nothing", (t) => {
+test("hook declines when disabled by kill switch and writes nothing", (t) => {
   const { home, memory, hook } = fixture(t);
-  assert.deepEqual(hook(payload, { ROCKY_HOME: home }), { recorded: false, reason: "disabled" });
+  assert.deepEqual(hook(payload, { ROCKY_HOME: home, ROCKY_PROPOSE_RULE: "off" }), { recorded: false, reason: "disabled" });
   assert.deepEqual(hook(payload, { ROCKY_HOME: home, ROCKY_PROPOSE_RULE: "on", ROCKY_MCP_WRITE: "off" }), { recorded: false, reason: "disabled" });
+  writeFileSync(join(home, "propose-rule-off"), "");
+  assert.deepEqual(hook(payload, { ROCKY_HOME: home }), { recorded: false, reason: "disabled" });
+  rmSync(join(home, "propose-rule-off"));
+  writeFileSync(join(home, "mcp-write-off"), "");
+  assert.deepEqual(hook(payload, { ROCKY_HOME: home }), { recorded: false, reason: "disabled" });
   assert.equal(existsSync(memory), false);
 });
 
@@ -189,7 +207,7 @@ test("why --propose hides the record id by default and shows it under ROCKY_VERB
 
 test("why --add refuses another mode's flags before -- and keeps them as text after --", (t) => {
   const { rationales, cli } = fixture(t);
-  for (const flag of ["--propose", "--quote", "--supersedes", "--retire", "--accept", "--supersede"]) {
+  for (const flag of ["--propose", "--proposals", "--quote", "--supersedes", "--retire", "--accept", "--supersede"]) {
     assert.throws(
       () => cli(["--add", "foo", flag, "bar"]),
       (error: unknown) => error instanceof CliUsageError && error.message === `--add cannot be combined with ${flag}`,
@@ -216,7 +234,7 @@ test("rocky why --add ... --propose ... exits 2 from the CLI and records nothing
 test("why --propose rejects bad flag combinations and shapes with exit 2", (t) => {
   const { rationales, cli } = fixture(t);
   const base = ["--propose", CLAIM, "--files", "src/cache.ts", "--quote", `src/cache.ts:${QUOTE}`];
-  for (const extra of [["--add", "x"], ["--retire", "rat-1"], ["--accept", "rat-1"], ["--supersede", "a", "b"]]) {
+  for (const extra of [["--add", "x"], ["--proposals"], ["--retire", "rat-1"], ["--accept", "rat-1"], ["--supersede", "a", "b"]]) {
     assert.equal(cli([...base, ...extra]).code, 2, extra.join(" "));
   }
   assert.equal(cli(["--propose", CLAIM, "--quote", `src/cache.ts:${QUOTE}`]).code, 2, "missing --files");
@@ -224,4 +242,167 @@ test("why --propose rejects bad flag combinations and shapes with exit 2", (t) =
   assert.equal(cli(["--propose", CLAIM, "--files", "src/cache.ts", "--quote", "no-colon-here"]).code, 2, "quote without path");
   assert.equal(cli(["--propose", "--files", "src/cache.ts", "--quote", `src/cache.ts:${QUOTE}`]).code, 2, "missing claim");
   assert.equal(rationales().length, 0);
+});
+
+test("why --proposals prints empty state cleanly without writing memory.jsonl", (t) => {
+  const { memory, cli } = fixture(t);
+  const { code, spoken } = cli(["--proposals"]);
+  assert.equal(code, 0);
+  assert.deepEqual(spoken, ["No pending proposals or stale rules in this repository."]);
+  assert.equal(existsSync(memory), false);
+  for (const line of spoken) assert.deepEqual(validateOutputLine(line), [], line);
+});
+
+test("listProposalTriageEntries and why --proposals partition, order, filter, and stay read-only", (t) => {
+  const { repo, memory, cli } = fixture(t);
+  const tsBase = Date.now() - 60_000;
+  writeFileSync(join(repo, "src", "cache.test.ts"), "assert.equal(shouldRemind(21, 10), true);\n", "utf8");
+  const otherRepo = join(repo, "..", "other-repo");
+  mkdirSync(join(otherRepo, "src"), { recursive: true });
+  writeFileSync(join(otherRepo, "src", "other.ts"), "export const OTHER = 1;\n", "utf8");
+
+  const records: RationaleRecord[] = [
+    // Candidate fresh (older)
+    {
+      kind: "rationale", id: "r-cand-old", ts: tsBase - 5_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "shouldRemind keeps cache threshold aligned with cacheMaxEntries.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries"] }],
+    },
+    // Candidate fresh (newer)
+    {
+      kind: "rationale", id: "r-cand-new", ts: tsBase - 1_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "OVER_LIMIT_MARKER path stays under .spindle directory.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["OVER_LIMIT_MARKER"] }],
+    },
+    // Test-anchored (should sort before candidates even though older than r-cand-new)
+    {
+      kind: "rationale", id: "r-test-1", ts: tsBase - 3_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "shouldRemind fires past 2 * cacheMaxEntries per test.",
+      files: ["src/cache.ts", "src/cache.test.ts"],
+      citations: [
+        { path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries"] },
+        { path: "src/cache.test.ts", snippetHash: "0".repeat(32), witnessTokens: ["shouldRemind"] },
+      ],
+    },
+    // Accepted proposal -> excluded from pending
+    {
+      kind: "rationale", id: "r-accepted", ts: tsBase - 2_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Accepted proposal stays out of pending queue.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries"] }],
+    },
+    {
+      kind: "rationale", id: "ev-accept", ts: tsBase - 1_500, v: 1, cwd: repo,
+      agent: "human", rationale_fidelity: "none", source: "accept", excerpt: "Accepted.", target: "r-accepted",
+    },
+    // Retired proposal -> excluded
+    {
+      kind: "rationale", id: "r-retired", ts: tsBase - 2_500, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Retired proposal stays out of queue.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries"] }],
+    },
+    {
+      kind: "rationale", id: "ev-retire", ts: tsBase - 2_400, v: 1, cwd: repo,
+      agent: "human", rationale_fidelity: "none", source: "retire", excerpt: "Retired.", target: "r-retired",
+    },
+    // Superseded proposal -> excluded
+    {
+      kind: "rationale", id: "r-superseded", ts: tsBase - 2_600, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Superseded proposal stays out of queue.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["GONE_TOKEN"] }],
+    },
+    {
+      kind: "rationale", id: "ev-supersede", ts: tsBase - 2_300, v: 1, cwd: repo,
+      agent: "human", rationale_fidelity: "none", source: "supersede", excerpt: "Superseded.", target: "r-superseded", supersededBy: "r-cand-new",
+    },
+    // Promoted proposal -> excluded
+    {
+      kind: "rationale", id: "r-promoted", ts: tsBase - 2_700, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Promoted proposal stays out of queue.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries"] }],
+    },
+    {
+      kind: "rationale", id: "ev-promote", ts: tsBase - 2_200, v: 1, cwd: repo,
+      agent: "human", rationale_fidelity: "none", source: "promote", excerpt: "Promoted.", target: "r-promoted",
+    },
+    // Stale rules (newest first)
+    {
+      kind: "rationale", id: "r-stale-old", ts: tsBase - 9_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Legacy old cache hook removed.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["REMOVED_OLD_SYMBOL"] }],
+    },
+    {
+      kind: "rationale", id: "r-stale-new", ts: tsBase - 4_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Legacy new cache hook removed.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["REMOVED_NEW_SYMBOL"] }],
+    },
+    // Other repository -> excluded
+    {
+      kind: "rationale", id: "r-other-repo", ts: tsBase - 500, v: 1, cwd: otherRepo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Other repo proposal must not appear.",
+      files: ["src/other.ts"],
+      citations: [{ path: "src/other.ts", snippetHash: "0".repeat(32), witnessTokens: ["OTHER"] }],
+    },
+  ];
+
+  const triage = listProposalTriageEntries(records, repo, tsBase, 20);
+  assert.deepEqual(triage.pending.map((e) => e.record.id), ["r-test-1", "r-cand-new", "r-cand-old"]);
+  assert.deepEqual(triage.stale.map((e) => e.record.id), ["r-stale-new", "r-stale-old"]);
+
+  const limited = listProposalTriageEntries(records, repo, tsBase, 1);
+  assert.deepEqual(limited.pending.map((e) => e.record.id), ["r-test-1"]);
+  assert.deepEqual(limited.stale.map((e) => e.record.id), ["r-stale-new"]);
+
+  const rawMemory = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+  writeFileSync(memory, rawMemory, "utf8");
+
+  const { code, spoken } = cli(["--proposals"]);
+  assert.equal(code, 0, spoken.join("\n"));
+  assert.equal(readFileSync(memory, "utf8"), rawMemory, "why --proposals must be strictly read-only");
+  assert.ok(spoken.includes("Pending proposals in this repository (3):"), spoken.join("\n"));
+  assert.ok(spoken.includes("Stale rules hidden from default reads (2):"), spoken.join("\n"));
+  assert.ok(spoken.some((l) => l.includes("r-test-1") && l.includes("[test-anchored |") && l.includes("src/cache.ts, src/cache.test.ts")), spoken.join("\n"));
+  assert.ok(spoken.some((l) => l.includes("r-stale-new") && l.includes("[candidate | stale]")), spoken.join("\n"));
+  assert.ok(spoken.includes("Actions: rocky why --accept <id> | rocky why --retire <id> | rocky invariants --promote <id>"), spoken.join("\n"));
+  assert.equal(spoken.some((l) => l.includes("r-other-repo") || l.includes("r-accepted") || l.includes("r-retired") || l.includes("r-superseded") || l.includes("r-promoted")), false);
+  for (const line of spoken) assert.deepEqual(validateOutputLine(line), [], line);
+
+  const bounded = cli(["--proposals", "--limit", "1"]);
+  assert.equal(bounded.code, 0);
+  assert.ok(bounded.spoken.includes("Pending proposals in this repository (1):"));
+  assert.ok(bounded.spoken.includes("Stale rules hidden from default reads (1):"));
+
+  // Pending only: --stale explicitly prints the 0-count stale header, plain omits it.
+  writeFileSync(memory, `${JSON.stringify(records[0])}\n`, "utf8");
+  const pendingOnly = cli(["--proposals"]);
+  assert.equal(pendingOnly.code, 0);
+  assert.ok(pendingOnly.spoken.includes("Pending proposals in this repository (1):"));
+  assert.equal(pendingOnly.spoken.some((l) => l.startsWith("Stale rules hidden")), false);
+
+  const pendingWithStaleFlag = cli(["--proposals", "--stale"]);
+  assert.equal(pendingWithStaleFlag.code, 0);
+  assert.ok(pendingWithStaleFlag.spoken.includes("Pending proposals in this repository (1):"));
+  assert.ok(pendingWithStaleFlag.spoken.includes("Stale rules hidden from default reads (0):"));
+
+  // Usage errors exit 2.
+  for (const bad of [["--proposals", "--limit", "0"], ["--proposals", "--limit", "51"], ["--proposals", "--limit", "abc"], ["--proposals", "--bogus"], ["--proposals", "extra"]]) {
+    assert.equal(cli(bad).code, 2, bad.join(" "));
+  }
 });

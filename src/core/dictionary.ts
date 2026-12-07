@@ -1,15 +1,17 @@
 import { posix } from "node:path";
 import { similarity, tokens } from "./fingerprint.js";
-import { boundTripleRecord, canonicalPath, isOperationalMemoryRecord, sameCwd } from "./memory-read.js";
+import { boundTripleRecord, canonicalPath, isLifecycleRationaleSource, isOperationalMemoryRecord, sameCwd } from "./memory-read.js";
 import { whyFile } from "./memory-query.js";
 import type { MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { matchConcepts } from "./concepts.js";
 import { CS_CONCEPT_IDS } from "./cs-explain.js";
 import {
   compareRationaleStandings,
+  createProposedReplacementChecker,
   evaluateRationaleStanding,
   foldRationaleLifecycle,
   isTestFilePath,
+  tierRank,
   type AnchorStatus,
   type CachedFileRead,
   type RationaleStanding,
@@ -81,6 +83,10 @@ export function triplesForFile(records: readonly MemoryRecord[], path: string, l
 
 export interface FileRationaleEntry { record: RationaleRecord; standing: RationaleStanding }
 export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenStale: number }
+export interface ProposalTriageResult {
+  pending: FileRationaleEntry[];
+  stale: FileRationaleEntry[];
+}
 
 export type FileRelation = "imports" | "imported_by" | "same_dir";
 export interface RelatedRationaleEntry extends FileRationaleEntry {
@@ -165,6 +171,7 @@ export function rationalesForFileWithStanding(
   }
   // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
   const promotedIds = promotedInvariantIds(repo?.notes);
+  const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, cwd, now, fileCache);
   for (const record of records) {
     if (record.kind !== "rationale") continue;
     if (record.source !== "human" && record.source !== "notify" && record.source !== "propose") continue;
@@ -175,7 +182,12 @@ export function rationalesForFileWithStanding(
       if (options?.includeAll === true) entries.push({ record, standing: { ...standing, hidden: true } });
       continue;
     }
-    if (standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
+    if (
+      standing.status === "stale"
+      && !standing.lifecycle.retired
+      && !standing.lifecycle.promoted
+      && !hasActiveReplacement(record)
+    ) hiddenStale += 1;
     if (standing.hidden && options?.includeAll !== true) continue;
     entries.push({ record, standing });
   }
@@ -346,6 +358,66 @@ export function discoverRelatedAndRepoInvariants(
     }));
 
   return { related: keptRelated, repoIndex };
+}
+
+/**
+ * Read-only triage queue for the current repository (`cwd` only):
+ *  1. `pending`: unreviewed `source === "propose"` records (excluding retired,
+ *     superseded, accepted, promoted, and stale), ordered `test-anchored` first,
+ *     then `candidate`, newest first.
+ *  2. `stale`: non-retired, non-superseded, non-promoted `stale` records hidden
+ *     from default reads, newest first.
+ */
+export function listProposalTriageEntries(
+  records: readonly MemoryRecord[],
+  cwd: string,
+  now: number,
+  limit = 20,
+  options?: { fileCache?: Map<string, CachedFileRead> },
+): ProposalTriageResult {
+  const cap = Math.max(0, limit);
+  const lifecycle = foldRationaleLifecycle(records);
+  const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
+  const repo = loadRepoInvariants(cwd);
+  const promotedIds = promotedInvariantIds(repo?.notes);
+  const seen = new Set<string>();
+  const pending: FileRationaleEntry[] = [];
+  const stale: FileRationaleEntry[] = [];
+
+  for (const record of records) {
+    if (record.kind !== "rationale" || isLifecycleRationaleSource(record.source)) continue;
+    if (seen.has(record.id)) continue;
+    seen.add(record.id);
+    if (!isOperationalMemoryRecord(record, now)) continue;
+    if (!sameCwd(record.cwd, cwd, process.platform)) continue;
+    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+    if (
+      standing.lifecycle.retired
+      || standing.lifecycle.supersededBy !== undefined
+      || standing.lifecycle.promoted
+      || promotedIds.has(record.id)
+    ) continue;
+    if (standing.status === "stale") {
+      stale.push({ record, standing });
+      continue;
+    }
+    if (record.source === "propose" && !standing.lifecycle.accepted) {
+      pending.push({ record, standing });
+    }
+  }
+
+  pending.sort((a, b) =>
+    tierRank(a.standing.tier) - tierRank(b.standing.tier)
+    || b.record.ts - a.record.ts
+    || a.record.id.localeCompare(b.record.id));
+  stale.sort((a, b) =>
+    b.record.ts - a.record.ts
+    || a.record.id.localeCompare(b.record.id));
+
+  return {
+    pending: pending.slice(0, cap),
+    stale: stale.slice(0, cap),
+  };
 }
 
 /** Records-only view of `rationalesForFileWithStanding`, for callers that render no standing. */

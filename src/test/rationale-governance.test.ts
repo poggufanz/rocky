@@ -714,7 +714,7 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.equal(JSON.stringify(shown).includes(dir), false, "sanitized why_file must not leak cwd");
 
         const all = await call("why_file", { path, includeAll: true });
-        assert.equal(all.hiddenStale, 0);
+        assert.equal("hiddenStale" in all, false);
         assert.deepEqual((all.rationales as Array<Record<string, unknown>>).map((r) => [r.tier, r.anchorStatus]), [
           ["human", "fresh"],
           ["candidate", "stale"],
@@ -738,7 +738,7 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         ]);
 
         const all = await call("search_knowledge", { query: "quota ceiling", kind: "rationale", includeAll: true });
-        assert.equal(all.hiddenStale, 0);
+        assert.equal("hiddenStale" in all, false);
         assert.deepEqual((all.items as Array<Record<string, unknown>>).map((i) => [i.tier, i.anchorStatus, i.attribution]), [
           ["human", "fresh", "Recorded by a person"],
           ["candidate", "stale", "Stale note (cited code no longer matches disk)"],
@@ -746,6 +746,75 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
       });
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("suppresses hiddenStale teaser when a stale rule is covered by an active proposedSupersedes replacement in the same repo", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-post-drift-"));
+    const otherDir = mkdtempSync(join(tmpdir(), "rocky-post-drift-other-"));
+    try {
+      writeFileSync(join(dir, "a.ts"), "export const QUOTA = 5;\n", "utf8");
+      writeFileSync(join(otherDir, "a.ts"), "export const QUOTA = 5;\n", "utf8");
+      const freshAnchor = computeFileAnchor(dir, "a.ts")!;
+      const otherAnchor = computeFileAnchor(otherDir, "a.ts")!;
+
+      const stale: RationaleRecord = {
+        kind: "rationale", id: "stale-old", ts: Date.now() - 5_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+        excerpt: "quota ceiling was previously three via LEGACY_QUOTA_THREE.",
+        files: ["a.ts"],
+        citations: [{ path: "a.ts", snippetHash: "e".repeat(32), witnessTokens: ["LEGACY_QUOTA_THREE"] }],
+      };
+      const replacement: RationaleRecord = {
+        kind: "rationale", id: "fresh-new", ts: Date.now() - 1_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+        excerpt: "quota ceiling is now five via QUOTA constant in a.ts.",
+        files: ["a.ts"],
+        anchors: [freshAnchor],
+        citations: [{ path: "a.ts", snippetHash: "0".repeat(32), witnessTokens: ["QUOTA"] }],
+        proposedSupersedes: stale.id,
+      };
+
+      // Covered by fresh active replacement in same repo -> hiddenStale is 0 and omitted from MCP responses.
+      const fileCovered = rationalesForFileWithStanding([stale, replacement], "a.ts", dir, Date.now(), 5);
+      assert.equal(fileCovered.hiddenStale, 0);
+      assert.deepEqual(fileCovered.entries.map((e) => e.record.id), ["fresh-new"]);
+
+      const searchCovered = searchKnowledgeWithStanding([stale, replacement], { query: "quota ceiling", cwd: dir, kind: "rationale" });
+      assert.equal(searchCovered.hiddenStale, 0);
+      assert.deepEqual(searchCovered.hits.map((h) => h.id), ["fresh-new"]);
+
+      await withDurableRegistry([stale, replacement], async (call) => {
+        const whyRes = await call("why_file", { path: join(dir, "a.ts") });
+        assert.equal("hiddenStale" in whyRes, false);
+        const searchRes = await call("search_knowledge", { query: "quota ceiling", kind: "rationale" });
+        assert.equal("hiddenStale" in searchRes, false);
+      });
+
+      // Replacement in a different repo does NOT suppress hiddenStale.
+      const otherRepoReplacement: RationaleRecord = { ...replacement, id: "other-new", cwd: otherDir, anchors: [otherAnchor] };
+      assert.equal(rationalesForFileWithStanding([stale, otherRepoReplacement], "a.ts", dir, Date.now(), 5).hiddenStale, 1);
+      assert.equal(searchKnowledgeWithStanding([stale, otherRepoReplacement], { query: "quota ceiling", cwd: dir, kind: "rationale" }).hiddenStale, 1);
+
+      // Stale replacement does NOT suppress hiddenStale.
+      const staleReplacement: RationaleRecord = {
+        ...replacement,
+        id: "stale-rep",
+        anchors: undefined,
+        citations: [{ path: "a.ts", snippetHash: "0".repeat(32), witnessTokens: ["MISSING_REPLACEMENT_TOKEN"] }],
+      };
+      assert.equal(rationalesForFileWithStanding([stale, staleReplacement], "a.ts", dir, Date.now(), 5).hiddenStale, 2);
+
+      // Retired replacement does NOT suppress hiddenStale.
+      const retireReplacement: RationaleRecord = {
+        kind: "rationale", id: "ret-rep", ts: Date.now(), v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "none", source: "retire", excerpt: "Retired.", target: replacement.id,
+      };
+      assert.equal(rationalesForFileWithStanding([stale, replacement, retireReplacement], "a.ts", dir, Date.now(), 5).hiddenStale, 1);
+      assert.equal(searchKnowledgeWithStanding([stale, replacement, retireReplacement], { query: "quota ceiling", cwd: dir, kind: "rationale" }).hiddenStale, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(otherDir, { recursive: true, force: true });
     }
   });
 

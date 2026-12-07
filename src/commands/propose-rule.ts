@@ -78,7 +78,7 @@ function parsePayload(stdin: Buffer): ProposalInput | undefined {
   return value as ProposalInput;
 }
 
-/** `rocky hook propose-rule`: the MCP write bridge. Default off; never throws. */
+/** `rocky hook propose-rule`: the MCP write bridge. Default on; never throws. */
 export function proposeRuleHook(stdin: Buffer, opts: { now: number; cwd: string; env: NodeJS.ProcessEnv }): string {
   try {
     const { now, cwd, env } = opts;
