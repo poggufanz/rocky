@@ -1,4 +1,36 @@
-//! The desk's icon resource and the shipped `.ico` the toast reuses.
+//! The desk's icon resource, tray icons, and the shipped `.ico` the toast reuses.
+
+use rocky_desk::icons::{TRAY_ICON_SIZE, tray_icon, tray_icon_rgba};
+use rocky_proto::pipe::Status;
+
+#[test]
+fn tray_icons_decode_embedded_rocky_mark_for_every_status() {
+    let expected_bytes = (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize;
+    for status in [
+        Status::Working,
+        Status::NeedsYou,
+        Status::Failed,
+        Status::Done,
+        Status::Idle,
+        Status::Ended,
+    ] {
+        let rgba = tray_icon_rgba(status);
+        assert_eq!(rgba.len(), expected_bytes);
+        let _ = tray_icon(status);
+    }
+    assert_ne!(
+        tray_icon_rgba(Status::Working),
+        tray_icon_rgba(Status::Failed)
+    );
+    assert_ne!(
+        tray_icon_rgba(Status::Working),
+        tray_icon_rgba(Status::NeedsYou)
+    );
+    assert_ne!(
+        tray_icon_rgba(Status::Working),
+        tray_icon_rgba(Status::Idle)
+    );
+}
 
 /// ICONDIR: reserved 0, type 1 (icon), count 4, then the entry widths.
 #[test]
