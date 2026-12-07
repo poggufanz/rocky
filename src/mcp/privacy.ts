@@ -5,7 +5,7 @@ import type { Exposure } from "../core/config-read.js";
 import { safeOpaqueIdentifier } from "../core/mcp-write-input.js";
 import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isSafeNonNegativeInteger, isTripleAgent, MAX_TRIPLE_FILES, RATIONALE_SOURCE_PATTERN } from "../core/memory-read.js";
 import { canonicalPath } from "../core/memory-read.js";
-import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRecord, TripleRecord } from "../core/memory-read.js";
+import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
 import type { ExplainRecord } from "../core/memory-read.js";
@@ -1652,10 +1652,39 @@ function projectFixRecord(fix: FixRecord, exposure: Exposure, sanitizeIds = fals
   return projected;
 }
 
+function projectRationaleRecord(rationale: RationaleRecord, exposure: Exposure, sanitizeIds = false): Record<string, unknown> {
+  const truncation: Truncation = { fields: [] };
+  const projected: Record<string, unknown> = {
+    kind: "rationale",
+    id: projectOpaqueId(rationale.id, "record.id", truncation, sanitizeIds),
+    ts: rationale.ts,
+    source: rationale.source,
+    agent: rationale.agent,
+    text: projectText(rationale.excerpt, exposure, "record.text", truncation),
+    files: projectStringArray(canonicalNamedFiles(rationale.files ?? []), exposure, "record.files", truncation),
+    truncatedFields: truncation.fields,
+  };
+  if (Array.isArray(rationale.citations) && rationale.citations.length > 0) {
+    const bound = Math.min(rationale.citations.length, MAX_NESTED_ITEMS);
+    if (rationale.citations.length > bound) truncation.fields.push("record.citations");
+    projected.citations = rationale.citations.slice(0, bound).map((c, idx) => ({
+      path: projectText(canonicalPath(c.path, { platform: "unknown" }) || c.path, exposure, `record.citations[${idx}].path`, truncation),
+      lineStart: c.lineStart,
+      lineEnd: c.lineEnd,
+    }));
+  }
+  if (Array.isArray(rationale.claimSymbols) && rationale.claimSymbols.length > 0) {
+    projected.claimSymbols = projectStringArray(rationale.claimSymbols, exposure, "record.claimSymbols", truncation);
+  }
+  if (exposure === "raw") projected.cwd = projectText(rationale.cwd, exposure, "record.cwd", truncation);
+  return projected;
+}
+
 export function projectMemoryRecord(record: MemoryRecord, exposure: Exposure, sanitizeIds = false): Record<string, unknown> | undefined {
   if (record.kind === "failure") return projectFailureRecord(record, exposure, sanitizeIds);
   if (record.kind === "fix") return projectFixRecord(record, exposure, sanitizeIds);
   if (record.kind === "triple") return projectTriple(record, exposure, sanitizeIds) as unknown as Record<string, unknown>;
+  if (record.kind === "rationale") return projectRationaleRecord(record, exposure, sanitizeIds);
   return undefined;
 }
 

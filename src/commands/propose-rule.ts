@@ -92,7 +92,13 @@ export function proposeRuleHook(stdin: Buffer, opts: { now: number; cwd: string;
     const vendor = agentStampFromEnv(env)?.vendor;
     const agent = vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
     const outcome = recordProposal(input, { cwd, now, records, agent, paths });
-    if (!outcome.ok) return decline(outcome.code, outcome.existingId, SAFE_DECLINE_DETAILS[outcome.code]);
+    if (!outcome.ok) {
+      const baseDetail = SAFE_DECLINE_DETAILS[outcome.code];
+      const detail = outcome.code === "quote_not_found" && outcome.quoteIndex !== undefined
+        ? `quote #${outcome.quoteIndex} did not appear verbatim (ignoring whitespace runs) in its named file`
+        : baseDetail;
+      return decline(outcome.code, outcome.existingId, detail);
+    }
     return JSON.stringify({ recorded: true, id: outcome.record.id, files: outcome.files, citations: outcome.citations });
   } catch {
     return decline("memory_unavailable");
