@@ -108,7 +108,7 @@ pub fn desktop_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=rocky\n\
+         Name=Rocky\n\
          Exec={exec}\n\
          X-GNOME-Autostart-enabled=true\n"
     )

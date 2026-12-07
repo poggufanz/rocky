@@ -1940,7 +1940,7 @@ mod tests {
 
     #[test]
     fn tooltip_spec_supports_multiline_mono_and_semantic_tones() {
-        let spec = TooltipSpec::text("rockyd connected")
+        let spec = TooltipSpec::text("Rocky connected")
             .with_tone(TooltipTone::Ok)
             .with_shortcut("Ctrl+R")
             .with_line("2 active agents")
@@ -1952,7 +1952,7 @@ mod tests {
             spec.rows,
             vec![
                 TooltipRow::Text {
-                    text: "rockyd connected".into(),
+                    text: "Rocky connected".into(),
                     code: None,
                 },
                 TooltipRow::Text {

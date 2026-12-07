@@ -83,6 +83,8 @@ pub fn title_bar(
     bar
 }
 
+pub(crate) const BRAND_WORDMARK: &str = "Rocky";
+
 fn brand(theme: &ThemePalette) -> Div {
     div()
         .flex()
@@ -104,7 +106,7 @@ fn brand(theme: &ThemePalette) -> Div {
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
-                .child("rocky"),
+                .child(BRAND_WORDMARK),
         )
 }
 

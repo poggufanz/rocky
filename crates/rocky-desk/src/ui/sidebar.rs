@@ -314,7 +314,7 @@ pub fn daemon_summary(conn: &Conn, active: usize, lang: UiLang) -> DaemonSummary
         Conn::Connected => (DaemonTone::Ok, tr(lang, &Msg::DaemonConnected { active })),
         Conn::Connecting => (
             DaemonTone::Attention,
-            workspace_text(lang, "Connecting to rockyd", "Menghubungkan ke rockyd").into(),
+            workspace_text(lang, "Connecting to Rocky", "Menghubungkan ke Rocky").into(),
         ),
         other => {
             let tone = if other.is_inactive() {
@@ -1227,15 +1227,15 @@ mod tests {
         let ok = daemon_summary(&Conn::Connected, 2, UiLang::En);
         assert_eq!(
             (ok.tone, ok.tooltip.as_str()),
-            (DaemonTone::Ok, "rockyd connected \u{00b7} 2 active agents")
+            (DaemonTone::Ok, "Rocky connected \u{00b7} 2 active agents")
         );
         assert_eq!(
             daemon_summary(&Conn::Connected, 1, UiLang::En).tooltip,
-            "rockyd connected \u{00b7} 1 active agent"
+            "Rocky connected \u{00b7} 1 active agent"
         );
         assert_eq!(
             daemon_summary(&Conn::Connected, 2, UiLang::Id).tooltip,
-            "rockyd terhubung \u{00b7} 2 agen aktif"
+            "Rocky terhubung \u{00b7} 2 agen aktif"
         );
         assert_eq!(
             daemon_summary(&Conn::Connecting, 0, UiLang::En).tone,
@@ -1251,11 +1251,11 @@ mod tests {
     fn daemon_summary_covers_connecting_and_banner_states() {
         assert_eq!(
             daemon_summary(&Conn::Connecting, 0, UiLang::En).tooltip,
-            "Connecting to rockyd"
+            "Connecting to Rocky"
         );
         assert_eq!(
             daemon_summary(&Conn::Connecting, 0, UiLang::Id).tooltip,
-            "Menghubungkan ke rockyd"
+            "Menghubungkan ke Rocky"
         );
         let tied = daemon_summary(&Conn::TiedToJob, 1, UiLang::En);
         assert_eq!(tied.tone, DaemonTone::Attention);

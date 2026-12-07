@@ -60,7 +60,7 @@ fn tooltip_counts() {
             idle: 0
         }
     );
-    assert_eq!(en(&m.tooltip()), "rocky: idle");
+    assert_eq!(en(&m.tooltip()), "Rocky: idle");
     let mut m = Model::new();
     m.apply(snapshot(vec![
         agent("S1", "", Status::Working),
@@ -77,7 +77,7 @@ fn tooltip_counts() {
             idle: 0
         }
     );
-    assert_eq!(en(&m.tooltip()), "rocky: 2 working, 1 needs you");
+    assert_eq!(en(&m.tooltip()), "Rocky: 2 working, 1 needs you");
 }
 
 #[test]

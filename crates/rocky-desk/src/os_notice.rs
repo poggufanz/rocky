@@ -56,7 +56,7 @@ impl OsNotices {
         #[cfg(windows)]
         {
             let icon = crate::toast::ensure_icon_file(&self.rocky_home)?;
-            crate::toast::register_aumid("rocky", Some(&icon))
+            crate::toast::register_aumid("Rocky", Some(&icon))
         }
         #[cfg(target_os = "linux")]
         {
@@ -271,7 +271,7 @@ fn post(
         let notifications = NotificationsProxy::new(connection).await?;
         notifications
             .notify(
-                "rocky",
+                "Rocky",
                 replaces_id,
                 icon,
                 &notice.title,

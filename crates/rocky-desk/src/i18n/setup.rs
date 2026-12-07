@@ -447,7 +447,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
             format!("{path} changed while Rocky was writing it. Trying again.")
         }
         SetupMsg::Foreign { harness, path } => format!(
-            "{path} has a rocky server Rocky did not write, so Rocky leaves {harness} alone."
+            "{path} has a Rocky server Rocky did not write, so Rocky leaves {harness} alone."
         ),
         SetupMsg::Refused { path, error } => {
             format!("Rocky will not write {path}{}.", error_suffix(error))
@@ -519,7 +519,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::SettingsAgentTools => "Agent tools".to_string(),
         SetupMsg::HarnessOk => "connected".to_string(),
         SetupMsg::HarnessRestored { time } => format!("restored at {time}"),
-        SetupMsg::HarnessForeign => "other rocky entry".to_string(),
+        SetupMsg::HarnessForeign => "other Rocky entry".to_string(),
         SetupMsg::HarnessFailed { error } => format!("failed{}", error_suffix(error)),
         SetupMsg::HarnessOff => "off".to_string(),
         SetupMsg::HarnessNotInstalled => "not installed".to_string(),
@@ -649,7 +649,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
             "Translation is off. Turn it on and try again.".to_string()
         }
         SetupMsg::TranslateEngineError => {
-            "Could not start the rocky CLI that runs translation. Check that rocky is installed."
+            "Could not start the Rocky CLI that runs translation. Check that Rocky is installed."
                 .to_string()
         }
         SetupMsg::TranslateRemoveError => {
@@ -686,7 +686,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
             format!("{path} berubah saat Rocky menulisnya. Mencoba lagi.")
         }
         SetupMsg::Foreign { harness, path } => format!(
-            "{path} punya server rocky yang bukan tulisan Rocky, jadi Rocky tidak menyentuh {harness}."
+            "{path} punya server Rocky yang bukan tulisan Rocky, jadi Rocky tidak menyentuh {harness}."
         ),
         SetupMsg::Refused { path, error } => {
             format!("Rocky tidak mau menulis {path}{}.", error_suffix(error))
@@ -755,7 +755,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::SettingsAgentTools => "Alat agen".to_string(),
         SetupMsg::HarnessOk => "terhubung".to_string(),
         SetupMsg::HarnessRestored { time } => format!("dipulihkan pukul {time}"),
-        SetupMsg::HarnessForeign => "entri rocky lain".to_string(),
+        SetupMsg::HarnessForeign => "entri Rocky lain".to_string(),
         SetupMsg::HarnessFailed { error } => format!("gagal{}", error_suffix(error)),
         SetupMsg::HarnessOff => "mati".to_string(),
         SetupMsg::HarnessNotInstalled => "belum terpasang".to_string(),
@@ -883,7 +883,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
             "Terjemahan sedang mati. Nyalakan lalu coba lagi.".to_string()
         }
         SetupMsg::TranslateEngineError => {
-            "CLI rocky untuk terjemahan tidak bisa dijalankan. Pastikan rocky terpasang.".to_string()
+            "CLI Rocky untuk terjemahan tidak bisa dijalankan. Pastikan Rocky terpasang.".to_string()
         }
         SetupMsg::TranslateRemoveError => {
             "File unduhan tidak bisa dihapus. Tutup program yang memakainya lalu coba lagi."

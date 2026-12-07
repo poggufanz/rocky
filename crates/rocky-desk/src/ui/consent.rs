@@ -674,7 +674,7 @@ fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
                         .text_size(px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("rocky"),
+                        .child(crate::ui::title_bar::BRAND_WORDMARK),
                 ),
         )
         .child(pill)

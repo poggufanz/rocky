@@ -322,7 +322,7 @@ pub fn en(m: &Msg) -> String {
             ["working", "needs you", "failed", "done", "idle"],
             "idle",
         ),
-        Msg::MenuOpen => "Open rocky".to_string(),
+        Msg::MenuOpen => "Open Rocky".to_string(),
         Msg::MenuStop => "Stop recording".to_string(),
         Msg::MenuQuit => "Quit".to_string(),
         Msg::BadFiles { n } => format!("{n} bad spool files."),
@@ -351,9 +351,9 @@ pub fn en(m: &Msg) -> String {
         Msg::ConnDisconnected => "daemon disconnected.".to_string(),
         Msg::ConnTiedToJob => "daemon tied to launcher job.".to_string(),
         Msg::ConnKeepsCrashing => "daemon keeps crashing.".to_string(),
-        Msg::ConnUnresponsive => "rockyd is not responding.".to_string(),
+        Msg::ConnUnresponsive => "Rocky is not responding.".to_string(),
         Msg::DaemonConnected { active } => format!(
-            "rockyd connected \u{00b7} {active} active {}",
+            "Rocky connected \u{00b7} {active} active {}",
             plural(*active as u64, "agent", "agents")
         ),
         Msg::SidebarMoreAgents { n } => format!("+{n} more"),
@@ -370,20 +370,20 @@ pub fn en(m: &Msg) -> String {
         Msg::LangAuto => "Auto".to_string(),
         Msg::LangEn => "English".to_string(),
         Msg::LangId => "Indonesia".to_string(),
-        Msg::Autostart => "Start rocky when you sign in".to_string(),
+        Msg::Autostart => "Start Rocky when you sign in".to_string(),
         Msg::ViewAgents => "Activity".to_string(),
         Msg::ViewFlow => "Timeline".to_string(),
         Msg::ViewSettings => "Settings".to_string(),
         Msg::UseLightTheme => "Use light theme".to_string(),
         Msg::UseDarkTheme => "Use dark theme".to_string(),
-        Msg::SettingsReadOnly => "Settings are read-only while rockyd is not connected.".to_string(),
+        Msg::SettingsReadOnly => "Settings are read-only while Rocky is not connected.".to_string(),
         Msg::ToolTextHistoryNote => {
             "Old history keeps tool text until it ages out after 24 hours. Turn off history to delete it now."
                 .to_string()
         }
         Msg::SetFailed { reason } => format!("Could not save setting: {reason}"),
         Msg::AutostartFailed => "Could not change the sign-in setting.".to_string(),
-        Msg::AutostartQuestion => "Start rocky when you sign in?".to_string(),
+        Msg::AutostartQuestion => "Start Rocky when you sign in?".to_string(),
         Msg::Yes => "Yes".to_string(),
         Msg::No => "No".to_string(),
         Msg::NoticeNeedsYou { agent, summary } => needs_you_en(agent, summary.as_deref()),
@@ -431,7 +431,7 @@ pub fn id(m: &Msg) -> String {
             ["bekerja", "perlu Anda", "gagal", "selesai", "tidak aktif"],
             "tidak aktif",
         ),
-        Msg::MenuOpen => "Buka rocky".to_string(),
+        Msg::MenuOpen => "Buka Rocky".to_string(),
         Msg::MenuStop => "Hentikan perekaman".to_string(),
         Msg::MenuQuit => "Keluar".to_string(),
         Msg::BadFiles { n } => format!("{n} berkas spool rusak."),
@@ -458,9 +458,9 @@ pub fn id(m: &Msg) -> String {
         Msg::ConnDisconnected => "daemon terputus.".to_string(),
         Msg::ConnTiedToJob => "daemon terikat ke proses peluncur.".to_string(),
         Msg::ConnKeepsCrashing => "daemon terus crash.".to_string(),
-        Msg::ConnUnresponsive => "rockyd tidak merespons.".to_string(),
+        Msg::ConnUnresponsive => "Rocky tidak merespons.".to_string(),
         Msg::DaemonConnected { active } => {
-            format!("rockyd terhubung \u{00b7} {active} agen aktif")
+            format!("Rocky terhubung \u{00b7} {active} agen aktif")
         }
         Msg::SidebarMoreAgents { n } => format!("+{n} lainnya"),
         Msg::PulseSummary { total, failed } => {
@@ -475,14 +475,14 @@ pub fn id(m: &Msg) -> String {
         Msg::LangAuto => "Otomatis".to_string(),
         Msg::LangEn => "English".to_string(),
         Msg::LangId => "Indonesia".to_string(),
-        Msg::Autostart => "Jalankan rocky saat Anda masuk".to_string(),
+        Msg::Autostart => "Jalankan Rocky saat Anda masuk".to_string(),
         Msg::ViewAgents => "Aktivitas".to_string(),
         Msg::ViewFlow => "Linimasa".to_string(),
         Msg::ViewSettings => "Pengaturan".to_string(),
         Msg::UseLightTheme => "Gunakan tema terang".to_string(),
         Msg::UseDarkTheme => "Gunakan tema gelap".to_string(),
         Msg::SettingsReadOnly => {
-            "Pengaturan hanya-baca selama rockyd tidak terhubung.".to_string()
+            "Pengaturan hanya-baca selama Rocky tidak terhubung.".to_string()
         }
         Msg::ToolTextHistoryNote => {
             "Riwayat lama tetap menyimpan teks tool sampai hilang setelah 24 jam. Matikan riwayat untuk menghapusnya sekarang."
@@ -490,7 +490,7 @@ pub fn id(m: &Msg) -> String {
         }
         Msg::SetFailed { reason } => format!("Tidak dapat menyimpan pengaturan: {reason}"),
         Msg::AutostartFailed => "Tidak dapat mengubah pengaturan masuk otomatis.".to_string(),
-        Msg::AutostartQuestion => "Jalankan rocky saat Anda masuk?".to_string(),
+        Msg::AutostartQuestion => "Jalankan Rocky saat Anda masuk?".to_string(),
         Msg::Yes => "Ya".to_string(),
         Msg::No => "Tidak".to_string(),
         Msg::NoticeNeedsYou { agent, summary } => needs_you_id(agent, summary.as_deref()),
@@ -614,9 +614,9 @@ fn tooltip(counts: [u64; 5], names: [&str; 5], empty: &str) -> String {
         .map(|(c, name)| format!("{c} {name}"))
         .collect();
     if segs.is_empty() {
-        format!("rocky: {empty}")
+        format!("Rocky: {empty}")
     } else {
-        format!("rocky: {}", segs.join(", "))
+        format!("Rocky: {}", segs.join(", "))
     }
 }
 

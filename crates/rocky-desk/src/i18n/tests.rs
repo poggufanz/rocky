@@ -48,7 +48,7 @@ fn m0_english_copy_is_unchanged() {
             done: 0,
             idle: 0
         }),
-        "rocky: 2 working, 1 needs you"
+        "Rocky: 2 working, 1 needs you"
     );
     assert_eq!(
         en(&Msg::Tooltip {
@@ -58,7 +58,7 @@ fn m0_english_copy_is_unchanged() {
             done: 0,
             idle: 0
         }),
-        "rocky: idle"
+        "Rocky: idle"
     );
     assert_eq!(en(&Msg::Age { secs: 130 }), "2m");
     assert_eq!(en(&Msg::NoAgents), "No agents recorded yet.");

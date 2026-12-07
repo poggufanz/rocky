@@ -351,7 +351,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                         // Windows: the desk draws its own bar (`ui::title_bar`), so the
                         // system one is hidden. Elsewhere the system bar stays.
                         titlebar: Some(TitlebarOptions {
-                            title: Some(SharedString::from("rocky")),
+                            title: Some(SharedString::from(crate::ui::title_bar::BRAND_WORDMARK)),
                             appears_transparent: crate::ui::title_bar::custom_caption(),
                             traffic_light_position: None,
                         }),
