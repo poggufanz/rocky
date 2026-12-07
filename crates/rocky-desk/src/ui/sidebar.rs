@@ -147,6 +147,8 @@ fn virtual_earlier_outer_band(
     viewport: Range<f32>,
     item_ix: usize,
     item_count: usize,
+    inner_scroll_top: f32,
+    strategy: ScrollStrategy,
 ) -> Range<f32> {
     let container_h = container.end - container.start;
     let viewport_h = viewport.end - viewport.start;
@@ -154,12 +156,22 @@ fn virtual_earlier_outer_band(
         return container;
     }
     let stride = EARLIER_ROW_STRIDE;
-    let max_top = (container.end - stride).max(container.start);
-    let row_top = if item_ix + 1 == item_count {
-        max_top
+    let max_inner_scroll = (item_count as f32 * stride - container_h).max(0.0);
+    let inner_top = inner_scroll_top.clamp(0.0, max_inner_scroll);
+    let item_top = item_ix as f32 * stride;
+    let item_bottom = item_top + stride;
+    let next_inner_top = if item_top >= inner_top && item_bottom <= inner_top + container_h {
+        inner_top
     } else {
-        (container.start + item_ix as f32 * stride).min(max_top)
+        match strategy {
+            ScrollStrategy::Top => item_top,
+            ScrollStrategy::Bottom => (item_bottom - container_h).max(0.0),
+            ScrollStrategy::Center => (item_top - (container_h - stride) * 0.5).max(0.0),
+        }
+        .clamp(0.0, max_inner_scroll)
     };
+    let rel_top = (item_top - next_inner_top).clamp(0.0, (container_h - stride).max(0.0));
+    let row_top = container.start + rel_top;
     row_top..(row_top + stride).min(container.end)
 }
 
@@ -180,6 +192,11 @@ impl VirtualEarlierNav {
     }
 
     fn reveal_item(&self, ix: usize, strategy: ScrollStrategy, outer_scroll: &ScrollHandle) {
+        let inner_scroll_top = self
+            .scroll
+            .as_ref()
+            .map(|scroll| (-f32::from(scroll.0.borrow().base_handle.offset().y)).max(0.0))
+            .unwrap_or(0.0);
         if let Some(scroll) = self.scroll.as_ref() {
             scroll.scroll_to_item(ix, strategy);
         }
@@ -192,6 +209,8 @@ impl VirtualEarlierNav {
                 viewport_range.clone(),
                 ix,
                 self.handles.len(),
+                inner_scroll_top,
+                strategy,
             );
             let y = reveal_row_offset(
                 band,
@@ -1673,20 +1692,71 @@ mod tests {
         // When the capped Earlier list fits inside the sidebar viewport, reveal the full list.
         let container = 200.0..520.0;
         assert_eq!(
-            virtual_earlier_outer_band(container.clone(), 0.0..600.0, 14, 20),
+            virtual_earlier_outer_band(
+                container.clone(),
+                0.0..600.0,
+                14,
+                20,
+                0.0,
+                ScrollStrategy::Bottom,
+            ),
             container
         );
 
-        // In a short stacked sidebar, reveal the focused row's band inside the container.
-        let short_viewport = 0.0..220.0;
+        // In a short stacked sidebar with inner scroll 0, reveal the focused row's band.
+        let short_viewport = 0.0..260.0;
         assert_eq!(
-            virtual_earlier_outer_band(container.clone(), short_viewport.clone(), 0, 20),
+            virtual_earlier_outer_band(
+                container.clone(),
+                short_viewport.clone(),
+                0,
+                30,
+                0.0,
+                ScrollStrategy::Top,
+            ),
             200.0..(200.0 + EARLIER_ROW_STRIDE)
         );
         assert_eq!(
-            virtual_earlier_outer_band(container.clone(), short_viewport, 19, 20),
+            virtual_earlier_outer_band(
+                container.clone(),
+                short_viewport.clone(),
+                29,
+                30,
+                0.0,
+                ScrollStrategy::Bottom,
+            ),
             (520.0 - EARLIER_ROW_STRIDE)..520.0
         );
+
+        // Stacked sidebar with scrolled inner list (inner_scroll_top = 512 => items 16..26 visible):
+        // pressing Up to session 16 keeps inner scroll at 512, so session 16 sits at the TOP
+        // of the container (60..92), causing outer reveal to scroll up from -120 to -60.
+        let stacked_container = 60.0..380.0;
+        let band_16 = virtual_earlier_outer_band(
+            stacked_container.clone(),
+            short_viewport.clone(),
+            16,
+            30,
+            512.0,
+            ScrollStrategy::Top,
+        );
+        assert_eq!(band_16, 60.0..92.0);
+        assert_eq!(
+            reveal_row_offset(band_16, short_viewport.clone(), -120.0, 200.0),
+            -60.0
+        );
+
+        // Pressing Down to off-screen session 26 advances inner scroll to 544, placing row 26
+        // at the bottom of the container (348..380).
+        let band_26 = virtual_earlier_outer_band(
+            stacked_container,
+            short_viewport,
+            26,
+            30,
+            512.0,
+            ScrollStrategy::Bottom,
+        );
+        assert_eq!(band_26, 348.0..380.0);
     }
 
     #[test]
