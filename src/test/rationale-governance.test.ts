@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -759,6 +759,81 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.ok(result instanceof Error || (result as { isError?: boolean }).isError === true, `${name} must reject includeAll`);
       }
     });
+  });
+
+  it("why_file surfaces 1-hop imports/imported_by/same_dir relatedRationales and cross-cutting repoIndex without leaking cwd", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-v9-disc-")));
+    const otherDir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-v9-other-")));
+    const prevCwd = process.cwd();
+    try {
+      mkdirSync(join(dir, "src", "emitters"), { recursive: true });
+      mkdirSync(join(dir, "src", "filters"), { recursive: true });
+      mkdirSync(join(dir, "src", "execution"), { recursive: true });
+      mkdirSync(join(dir, "src", "logging"), { recursive: true });
+      mkdirSync(join(otherDir, "src"), { recursive: true });
+
+      writeFileSync(join(dir, "src", "emitters", "output.ts"), "export function sanitizeOutputText(s: string) { return s; }\n", "utf8");
+      writeFileSync(join(dir, "src", "filters", "url.ts"), "export function isSafeUrl(u: string) { return true; }\n", "utf8");
+      writeFileSync(join(dir, "src", "filters", "html.ts"), "import { sanitizeOutputText } from '../emitters/output.js';\nexport const h = sanitizeOutputText;\n", "utf8");
+      writeFileSync(join(dir, "src", "filters", "consumer.ts"), "import { h } from './html.js';\nexport const c = h;\n", "utf8");
+      writeFileSync(join(dir, "src", "execution", "environment.ts"), "export function redactEnvironment(e: Record<string, string>) { return e; }\n", "utf8");
+      writeFileSync(join(dir, "src", "logging", "simple-logger.ts"), "export function logLine(s: string) { return s; }\n", "utf8");
+      writeFileSync(join(otherDir, "src", "other.ts"), "export const x = 1;\n", "utf8");
+
+      const mkPropose = (id: string, rel: string, excerpt: string, cwd = dir, source: "propose" | "notify" = "propose"): RationaleRecord => ({
+        kind: "rationale",
+        id,
+        ts: 1700000000000,
+        v: 1,
+        cwd,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source,
+        excerpt,
+        files: [rel],
+        anchors: captureFileAnchors(cwd, [rel]),
+      });
+
+      const records: RationaleRecord[] = [
+        mkPropose("r-out", "src/emitters/output.ts", "Plain-text filters must strip NUL and ANSI CSI via sanitizeOutputText."),
+        mkPropose("r-sib", "src/filters/url.ts", "HTML link filters must validate URLs via isSafeUrl."),
+        mkPropose("r-in", "src/filters/consumer.ts", "Consumer wraps html.ts helpers safely."),
+        mkPropose("r-env", "src/execution/environment.ts", "Logging env dumps must redact secret keys via redactEnvironment."),
+        mkPropose("r-noise", "src/execution/environment.ts", "Noisy notify log should stay out of repoIndex.", dir, "notify"),
+        mkPropose("r-other-repo", "src/other.ts", "Other repository rule must never leak across cwd.", otherDir),
+      ];
+
+      process.chdir(dir);
+      await withDurableRegistry(records, async (call) => {
+        // Query src/filters/html.ts: sees imports (output.ts), imported_by (consumer.ts), same_dir (url.ts), and cross-cutting repoIndex (environment.ts)
+        const htmlRes = await call("why_file", { path: "src/filters/html.ts" });
+        const related = htmlRes.relatedRationales as Array<Record<string, unknown>>;
+        const repoIdx = htmlRes.repoIndex as Array<Record<string, unknown>>;
+        assert.deepEqual(
+          related.map((r) => [r.relation, r.viaFile]),
+          [
+            ["imports", "src/emitters/output.ts"],
+            ["imported_by", "src/filters/consumer.ts"],
+            ["same_dir", "src/filters/url.ts"],
+          ],
+        );
+        assert.equal(repoIdx.length, 1);
+        assert.equal(repoIdx[0]!.id, "r-env");
+        assert.equal(JSON.stringify(htmlRes).includes(dir), false, "sanitized why_file must not leak cwd");
+        assert.equal(JSON.stringify(htmlRes).includes("r-other-repo"), false, "cross-cwd record must never leak");
+        assert.equal(JSON.stringify(htmlRes).includes("r-noise"), false, "notify noise must stay out of repoIndex");
+
+        // Query src/logging/simple-logger.ts (no imports, different dir): cross-cutting r-env appears in repoIndex
+        const logRes = await call("why_file", { path: "src/logging/simple-logger.ts" });
+        assert.equal(logRes.relatedRationales, undefined);
+        const logIdx = logRes.repoIndex as Array<Record<string, unknown>>;
+        assert.ok(logIdx.some((e) => e.id === "r-env"), "cross-cutting env rule surfaces in repoIndex");
+      });
+    } finally {
+      process.chdir(prevCwd);
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(otherDir, { recursive: true, force: true });
+    }
   });
 });
 

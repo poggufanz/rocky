@@ -347,4 +347,34 @@ describe("rule gate (M3-A)", () => {
     );
     assert.deepEqual(syms, ["formatNumeric"]);
   });
+
+  it("extractClaimSymbols ignores ALLCAPS prose acronyms and string/regex fragments like REDACTED, ANSI, private_key", () => {
+    const files = new Map([
+      ["src/env.ts", [
+        "const SENSITIVE_KEY = /(?:secret|token|private_?key|api_?key)/i;",
+        "export function isSensitiveEnvKey(key: string) { return SENSITIVE_KEY.test(key); }",
+        "export function redactEnvironment(env: Record<string, string>) { return Object.fromEntries(Object.entries(env).map(([k, v]) => [k, isSensitiveEnvKey(k) ? '[REDACTED]' : v])); }",
+        "// Strips ANSI CSI sequences and JSON BOM",
+      ].join("\n")],
+    ]);
+    const syms = extractClaimSymbols(
+      "Logging helpers must redact private_key values to REDACTED via redactEnvironment and isSensitiveEnvKey without leaking ANSI or JSON.",
+      files,
+    );
+    assert.deepEqual(syms, ["redactEnvironment", "isSensitiveEnvKey"]);
+  });
+
+  it("extractWitnessTokens drops brittle local-variable std method chains while keeping exported contract symbols first", () => {
+    const tokens = extractWitnessTokens("if (controlCharacters.test(url) || safeSchemes.has(s.trim())) return LocalCache.set(x);");
+    assert.equal(tokens.includes("controlCharacters.test"), false);
+    assert.equal(tokens.includes("safeSchemes.has"), false);
+    assert.equal(tokens.includes("s.trim"), false);
+    assert.equal(tokens.includes("LocalCache.set"), true);
+
+    const ordered = extractWitnessTokens(
+      "const tmp = localHelper(isSafeUrl(rawInput));",
+      new Set(["isSafeUrl"]),
+    );
+    assert.equal(ordered[0], "isSafeUrl");
+  });
 });

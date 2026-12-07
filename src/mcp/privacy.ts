@@ -10,7 +10,7 @@ import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
 import type { ExplainRecord } from "../core/memory-read.js";
 import type { AnchorStatus, RationaleTier } from "../core/anchor-status.js";
-import type { FileRationaleEntry } from "../core/dictionary.js";
+import type { FileRationaleEntry, FileRelation, RelatedRationaleEntry, RepoInvariantIndexEntry } from "../core/dictionary.js";
 import { redactSecretsAtBoundary, replaceAnsiAndControls, stripInvisibleControls } from "../core/redact.js";
 import { configuredRockyHome } from "../core/state-paths.js";
 import { classifyPrompt, promptTitle, type PromptKind } from "../desk/card-text.js";
@@ -627,6 +627,70 @@ export interface ProjectedWhyRationale {
   exclusiveWarning?: true;
   /** Repo-invariant tier only: the invariant's declared `Id:`. */
   invariantId?: string;
+}
+
+export interface ProjectedRelatedRationale extends ProjectedWhyRationale {
+  relation: FileRelation;
+  viaFile: string;
+}
+
+export interface ProjectedRepoIndexEntry {
+  id: string;
+  tier: RationaleTier;
+  anchorStatus: AnchorStatus;
+  attribution: RationaleAttribution;
+  files: string[];
+  summary: string;
+  invariantId?: string;
+}
+
+export function projectRelatedRationales(
+  entries: readonly RelatedRationaleEntry[],
+  exposure: Exposure,
+): { relatedRationales: ProjectedRelatedRationale[]; truncated: boolean } {
+  const truncation: Truncation = { fields: [] };
+  const relatedRationales: ProjectedRelatedRationale[] = [];
+  for (const { record, standing, relation, viaFile } of entries) {
+    if (record.source !== "human" && record.source !== "notify" && record.source !== "propose") continue;
+    const at = `relatedRationales[${relatedRationales.length}]`;
+    const canonVia = canonicalPath(viaFile, { platform: "unknown" }) || viaFile;
+    relatedRationales.push({
+      source: record.source,
+      agent: record.agent,
+      ts: record.ts,
+      text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
+      files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
+      attribution: rationaleAttribution(standing.tier),
+      tier: standing.tier,
+      anchorStatus: standing.status,
+      relation,
+      viaFile: projectText(canonVia, exposure, `${at}.viaFile`, truncation),
+      ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
+      ...(standing.invariantId === undefined ? {} : { invariantId: projectText(standing.invariantId, exposure, `${at}.invariantId`, truncation) }),
+    });
+  }
+  return { relatedRationales, truncated: truncation.fields.length > 0 };
+}
+
+export function projectRepoIndex(
+  entries: readonly RepoInvariantIndexEntry[],
+  exposure: Exposure,
+): { repoIndex: ProjectedRepoIndexEntry[]; truncated: boolean } {
+  const truncation: Truncation = { fields: [] };
+  const repoIndex: ProjectedRepoIndexEntry[] = [];
+  for (const entry of entries) {
+    const at = `repoIndex[${repoIndex.length}]`;
+    repoIndex.push({
+      id: projectOpaqueId(entry.id, `${at}.id`, truncation),
+      tier: entry.tier,
+      anchorStatus: entry.anchorStatus,
+      attribution: rationaleAttribution(entry.tier),
+      files: projectStringArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
+      summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
+      ...(entry.invariantId === undefined ? {} : { invariantId: projectText(entry.invariantId, exposure, `${at}.invariantId`, truncation) }),
+    });
+  }
+  return { repoIndex, truncated: truncation.fields.length > 0 };
 }
 
 /**

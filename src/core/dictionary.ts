@@ -1,5 +1,6 @@
+import { posix } from "node:path";
 import { similarity, tokens } from "./fingerprint.js";
-import { boundTripleRecord, canonicalPath, isOperationalMemoryRecord } from "./memory-read.js";
+import { boundTripleRecord, canonicalPath, isOperationalMemoryRecord, sameCwd } from "./memory-read.js";
 import { whyFile } from "./memory-query.js";
 import type { MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { matchConcepts } from "./concepts.js";
@@ -8,10 +9,14 @@ import {
   compareRationaleStandings,
   evaluateRationaleStanding,
   foldRationaleLifecycle,
+  isTestFilePath,
+  type AnchorStatus,
   type CachedFileRead,
   type RationaleStanding,
+  type RationaleTier,
 } from "./anchor-status.js";
 import { invariantRationale, loadRepoInvariants, matchesGlob, promotedInvariantIds, repoRelativePath } from "./invariants.js";
+import { fileImportsTarget, outgoingImportTargets, toRepoRelative } from "./related-files.js";
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const QUIZ_MIN_AGE_MS = 24 * 60 * 60 * 1000;
@@ -77,6 +82,40 @@ export function triplesForFile(records: readonly MemoryRecord[], path: string, l
 export interface FileRationaleEntry { record: RationaleRecord; standing: RationaleStanding }
 export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenStale: number }
 
+export type FileRelation = "imports" | "imported_by" | "same_dir";
+export interface RelatedRationaleEntry extends FileRationaleEntry {
+  relation: FileRelation;
+  viaFile: string;
+}
+export interface RepoInvariantIndexEntry {
+  id: string;
+  tier: RationaleTier;
+  anchorStatus: AnchorStatus;
+  files: string[];
+  summary: string;
+  invariantId?: string;
+}
+export interface DiscoveryResult {
+  related: RelatedRationaleEntry[];
+  repoIndex: RepoInvariantIndexEntry[];
+}
+
+const DEFAULT_RELATED_LIMIT = 3;
+const DEFAULT_REPO_INDEX_LIMIT = 15;
+const MAX_REPO_INDEX_SUMMARY_CHARS = 220;
+const MAX_INCOMING_SCAN_FILES = 32;
+const MAX_DISCOVERY_EVALS = 64;
+
+function relationRank(relation: FileRelation): number {
+  return relation === "imports" ? 0 : relation === "imported_by" ? 1 : 2;
+}
+
+function compactSummary(text: string): string {
+  const single = text.replace(/\s+/gu, " ").trim();
+  if (single.length <= MAX_REPO_INDEX_SUMMARY_CHARS) return single;
+  return `${single.slice(0, MAX_REPO_INDEX_SUMMARY_CHARS - 3).trimEnd()}...`;
+}
+
 /**
  * Stated reasons (the human's `why --add --files`, the notify lane's `--files`,
  * and agent proposals) whose file list names `path`, ranked by derived standing:
@@ -104,12 +143,12 @@ export function rationalesForFileWithStanding(
   cwd: string,
   now: number,
   limit: number,
-  options?: { includeAll?: boolean },
+  options?: { includeAll?: boolean; fileCache?: Map<string, CachedFileRead> },
 ): FileRationalesResult {
   const target = canonicalPath(path, { cwd });
   if (target.length === 0) return { entries: [], hiddenStale: 0 };
   const lifecycle = foldRationaleLifecycle(records);
-  const fileCache = new Map<string, CachedFileRead>();
+  const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
   let hiddenStale = 0;
   const entries: FileRationaleEntry[] = [];
   // Tier 0: the repository's own `.rocky/invariants.md`, read live, never stored.
@@ -142,6 +181,164 @@ export function rationalesForFileWithStanding(
     || b.record.ts - a.record.ts
     || a.record.id.localeCompare(b.record.id));
   return { entries: entries.slice(0, Math.max(0, limit)), hiddenStale };
+}
+
+/**
+ * Discovers cross-file context for `why_file` strictly within the same `cwd`:
+ *  1. `related`: inline rationales (cap 3) on 1-hop bidirectional import neighbors
+ *     (`imports`, `imported_by`) and same-directory siblings (`same_dir`).
+ *  2. `repoIndex`: compact 1-line index (cap 15) of remaining active non-stale
+ *     repo invariants and human/proposed rationales in the same repository.
+ *
+ * Bounded per query (`MAX_INCOMING_SCAN_FILES`, `MAX_DISCOVERY_EVALS`) and reuses
+ * the caller's bounded `fileCache` so 500-record stores stay within a few ms.
+ */
+export function discoverRelatedAndRepoInvariants(
+  records: readonly MemoryRecord[],
+  path: string,
+  cwd: string,
+  now: number,
+  directEntries: readonly FileRationaleEntry[],
+  options?: {
+    includeAll?: boolean;
+    relatedLimit?: number;
+    repoIndexLimit?: number;
+    fileCache?: Map<string, CachedFileRead>;
+  },
+): DiscoveryResult {
+  const target = canonicalPath(path, { cwd });
+  if (target.length === 0) return { related: [], repoIndex: [] };
+  const relatedLimit = Math.max(0, options?.relatedLimit ?? DEFAULT_RELATED_LIMIT);
+  const repoIndexLimit = Math.max(0, options?.repoIndexLimit ?? DEFAULT_REPO_INDEX_LIMIT);
+  const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
+  const lifecycle = foldRationaleLifecycle(records);
+
+  const directIds = new Set(directEntries.map((e) => e.record.id));
+  const targetRel = toRepoRelative(cwd, path);
+  const targetDir = posix.dirname(target);
+  const outgoingTargets = targetRel === undefined
+    ? new Set<string>()
+    : outgoingImportTargets(cwd, targetRel, fileCache);
+
+  const repo = loadRepoInvariants(cwd);
+  const promotedIds = promotedInvariantIds(repo?.notes);
+
+  // Collect high-signal same-cwd candidates (human + propose; exclude notify noise) newest-first.
+  const candidates: RationaleRecord[] = [];
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const record = records[i]!;
+    if (record.kind !== "rationale") continue;
+    if (record.source !== "human" && record.source !== "propose") continue;
+    if (directIds.has(record.id) || promotedIds.has(record.id)) continue;
+    if (!Array.isArray(record.files) || record.files.length === 0) continue;
+    if (!isOperationalMemoryRecord(record, now)) continue;
+    if (!sameCwd(record.cwd, cwd, process.platform)) continue;
+    candidates.push(record);
+  }
+
+  // Lazy incoming-import check cache across distinct candidate source files.
+  const incomingCache = new Map<string, boolean>();
+  let incomingScanned = 0;
+  const importsTarget = (recCwd: string, relFile: string): boolean => {
+    const key = `${recCwd}\0${relFile}`;
+    const hit = incomingCache.get(key);
+    if (hit !== undefined) return hit;
+    if (incomingScanned >= MAX_INCOMING_SCAN_FILES || isTestFilePath(relFile)) {
+      incomingCache.set(key, false);
+      return false;
+    }
+    incomingScanned += 1;
+    const res = fileImportsTarget(recCwd, relFile, target, fileCache);
+    incomingCache.set(key, res);
+    return res;
+  };
+
+  const classifyRecord = (record: RationaleRecord): { relation: FileRelation; viaFile: string } | undefined => {
+    const recCwd = record.cwd || cwd;
+    let best: { relation: FileRelation; viaFile: string } | undefined;
+    for (const rawFile of record.files ?? []) {
+      const canon = canonicalPath(rawFile, { cwd: recCwd });
+      if (canon.length === 0 || canon === target) continue;
+      if (outgoingTargets.has(canon)) {
+        return { relation: "imports", viaFile: rawFile };
+      }
+      if (best === undefined && importsTarget(recCwd, rawFile)) {
+        best = { relation: "imported_by", viaFile: rawFile };
+      } else if (best === undefined && posix.dirname(canon) === targetDir && !isTestFilePath(rawFile)) {
+        best = { relation: "same_dir", viaFile: rawFile };
+      }
+    }
+    return best;
+  };
+
+  const related: RelatedRationaleEntry[] = [];
+  const repoPool: FileRationaleEntry[] = [];
+
+  // Include non-direct repo invariants from `.rocky/invariants.md` in repoIndex (and related if literal path matches).
+  if (repo !== undefined) {
+    for (const note of repo.notes) {
+      const virtual = invariantRationale(note, repo.root, note.guardedBy[0] ?? "", fileCache, now);
+      if (directIds.has(virtual.record.id)) continue;
+      let relMatch: { relation: FileRelation; viaFile: string } | undefined;
+      for (const pattern of note.guardedBy) {
+        if (pattern.includes("*") || pattern.includes("?")) continue;
+        const canon = canonicalPath(pattern, { cwd: repo.root });
+        if (canon.length === 0 || canon === target) continue;
+        if (outgoingTargets.has(canon)) {
+          relMatch = { relation: "imports", viaFile: pattern };
+          break;
+        }
+        if (relMatch === undefined && importsTarget(repo.root, pattern)) {
+          relMatch = { relation: "imported_by", viaFile: pattern };
+        } else if (relMatch === undefined && posix.dirname(canon) === targetDir && !isTestFilePath(pattern)) {
+          relMatch = { relation: "same_dir", viaFile: pattern };
+        }
+      }
+      if (relMatch !== undefined) related.push({ ...virtual, ...relMatch });
+      else repoPool.push(virtual);
+    }
+  }
+
+  let evalCount = 0;
+  for (const record of candidates) {
+    if (evalCount >= MAX_DISCOVERY_EVALS) break;
+    evalCount += 1;
+    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+    if (standing.hidden && options?.includeAll !== true) continue;
+    const relMatch = classifyRecord(record);
+    if (relMatch !== undefined) {
+      related.push({ record, standing, ...relMatch });
+    } else {
+      repoPool.push({ record, standing });
+    }
+  }
+
+  related.sort((a, b) =>
+    relationRank(a.relation) - relationRank(b.relation)
+    || compareRationaleStandings(a.standing, b.standing)
+    || b.record.ts - a.record.ts
+    || a.record.id.localeCompare(b.record.id));
+  const keptRelated = related.slice(0, relatedLimit);
+  // Any related entries beyond relatedLimit still belong in the compact repoIndex.
+  const overflowRelated = related.slice(relatedLimit);
+  const allRepoCandidates = [...repoPool, ...overflowRelated];
+  allRepoCandidates.sort((a, b) =>
+    compareRationaleStandings(a.standing, b.standing)
+    || b.record.ts - a.record.ts
+    || a.record.id.localeCompare(b.record.id));
+
+  const repoIndex: RepoInvariantIndexEntry[] = allRepoCandidates
+    .slice(0, repoIndexLimit)
+    .map(({ record, standing }) => ({
+      id: record.id,
+      tier: standing.tier,
+      anchorStatus: standing.status,
+      files: record.files ?? [],
+      summary: compactSummary(record.excerpt),
+      ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+    }));
+
+  return { related: keptRelated, repoIndex };
 }
 
 /** Records-only view of `rationalesForFileWithStanding`, for callers that render no standing. */
