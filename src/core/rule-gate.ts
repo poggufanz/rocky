@@ -601,6 +601,7 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     const quote = quotes[qi]!;
     const span = locateQuote(contents.get(quote.path)!, quote.text);
     if (span === undefined) return reject("quote_not_found", `quote #${qi + 1} not found verbatim in ${quote.path}`, undefined, qi + 1);
+    if (quoteContainsSecret(span.matchedText)) return reject("secret_in_quote", "a quote contains a secret");
     const witnessTokens = extractWitnessTokens(span.matchedText, exportedByFile.get(quote.path));
     if (witnessTokens.some((token) => token.includes("[redacted"))) {
       return reject("secret_in_quote", "a quote contains a secret");

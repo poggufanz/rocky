@@ -427,4 +427,17 @@ describe("rule gate (M3-A)", () => {
       assert.equal(missed.quoteIndex, 2);
     });
   });
+
+  it("blocks credentials in matched source span even when caller uses mixed quote delimiters", () => {
+    withRepo((dir) => {
+      writeFileSync(join(dir, "src", "secrets.ts"), "export const API_KEY = \"correct-horse-battery-staple\";\n", "utf8");
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const res = validateRuleProposal({
+        claim: "Configuration exports API_KEY from src/secrets.ts for integration wiring.",
+        files: ["src/secrets.ts"],
+        quotes: [{ path: "src/secrets.ts", text: "export const API_KEY = 'correct-horse-battery-staple\";" }],
+      }, ctx);
+      assert.equal(rejectCode(res), "secret_in_quote");
+    });
+  });
 });
