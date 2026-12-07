@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -762,8 +762,8 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
   });
 
   it("why_file surfaces 1-hop imports/imported_by/same_dir relatedRationales and cross-cutting repoIndex without leaking cwd", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "rocky-v9-disc-"));
-    const otherDir = mkdtempSync(join(tmpdir(), "rocky-v9-other-"));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-v9-disc-")));
+    const otherDir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-v9-other-")));
     const prevCwd = process.cwd();
     try {
       mkdirSync(join(dir, "src", "emitters"), { recursive: true });
