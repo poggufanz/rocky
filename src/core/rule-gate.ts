@@ -59,7 +59,7 @@ export type RuleGateResult =
       claimSymbols?: string[];
       proposedSupersedes?: string;
     }
-  | { ok: false; code: RuleGateRejectCode; reason: string; existingId?: string };
+  | { ok: false; code: RuleGateRejectCode; reason: string; existingId?: string; quoteIndex?: number };
 export interface RuleGateContext {
   cwd: string;
   records: readonly MemoryRecord[];
@@ -374,8 +374,29 @@ function claimIsSpecific(excerpt: string, citations: readonly CodeCitation[]): b
   return witnessCandidates(excerpt).some((token) => !citedNames.has(token.toLowerCase()) && isSpecificIdentifier(token));
 }
 
-function reject(code: RuleGateRejectCode, reason: string, existingId?: string): RuleGateResult {
-  return existingId === undefined ? { ok: false, code, reason } : { ok: false, code, reason, existingId };
+function reject(code: RuleGateRejectCode, reason: string, existingId?: string, quoteIndex?: number): RuleGateResult {
+  return {
+    ok: false,
+    code,
+    reason,
+    ...(existingId === undefined ? {} : { existingId }),
+    ...(quoteIndex === undefined ? {} : { quoteIndex }),
+  };
+}
+
+/**
+ * True when a quote contains a real secret or forbidden control characters.
+ * Literal already-redacted placeholders like `"[REDACTED]"` (common in redaction
+ * tests such as `API_KEY: "[REDACTED]"`) are neutralized before running the
+ * boundary redactor so they do not false-positive as live credentials.
+ */
+const REDACTED_ASSIGNMENT_RE = /\b[A-Za-z_$][\w$]*\s*[:=]\s*(['"`])(?:\[REDACTED\]|<REDACTED>)\1/giu;
+const FORBIDDEN_QUOTE_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u;
+
+function quoteContainsSecret(text: string): boolean {
+  if (FORBIDDEN_QUOTE_CONTROL_RE.test(text)) return true;
+  const probe = text.replace(REDACTED_ASSIGNMENT_RE, "placeholder: \"ok\"");
+  return redactSecretsAtBoundary(probe) !== probe;
 }
 
 function bytes(text: string): number {
@@ -448,10 +469,12 @@ function readRepoFile(root: string, relPath: string): FileRead {
 }
 
 /**
- * Whitespace-collapsed literal search. Returns the 1-indexed line span of the
- * first match in the original content, or undefined when absent.
+ * Whitespace-collapsed literal search. Returns the 1-indexed line span and
+ * matched source slice of the first match in the original content, or undefined
+ * when absent. Falls back to quote-delimiter (`'` <-> `"`) normalization only
+ * when an exact match misses, hashing the matched file bytes rather than caller text.
  */
-function locateQuote(content: string, quote: string): { lineStart: number; lineEnd: number } | undefined {
+function locateQuote(content: string, quote: string): { lineStart: number; lineEnd: number; matchedText: string } | undefined {
   const needle = quote.replace(/\s+/gu, " ").trim();
   if (needle.length === 0) return undefined;
   let collapsed = "";
@@ -465,12 +488,16 @@ function locateQuote(content: string, quote: string): { lineStart: number; lineE
     }
     origin.push(i);
   }
-  const at = collapsed.indexOf(needle);
+  let at = collapsed.indexOf(needle);
+  if (at === -1 && (needle.includes("\"") || needle.includes("'"))) {
+    const foldQuotes = (s: string): string => s.replace(/'/gu, "\"");
+    at = foldQuotes(collapsed).indexOf(foldQuotes(needle));
+  }
   if (at === -1) return undefined;
   const start = origin[at]!;
   const end = origin[at + needle.length - 1]!;
   const lineOf = (index: number): number => content.slice(0, index).split("\n").length;
-  return { lineStart: lineOf(start), lineEnd: lineOf(end) };
+  return { lineStart: lineOf(start), lineEnd: lineOf(end), matchedText: content.slice(start, end + 1) };
 }
 
 function recordFiles(record: { files?: string[]; anchors?: RationaleFileAnchor[]; citations?: CodeCitation[] }): string[] {
@@ -536,7 +563,7 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
   // G1: privacy. A quote that redaction would change is refused, never stored redacted.
   if (typeof input.claim !== "string") return reject("invalid_claim_bounds", "claim must be a string");
   for (const quote of Array.isArray(input.quotes) ? input.quotes : []) {
-    if (typeof quote?.text === "string" && redactSecretsAtBoundary(quote.text) !== quote.text) {
+    if (typeof quote?.text === "string" && quoteContainsSecret(quote.text)) {
       return reject("secret_in_quote", "a quote contains a secret or hidden control characters");
     }
   }
@@ -570,15 +597,16 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
   const exportedByFile = new Map<string, Set<string>>();
   for (const [path, content] of contents) exportedByFile.set(path, extractExportedSymbols(content));
   const citations: CodeCitation[] = [];
-  for (const quote of quotes) {
+  for (let qi = 0; qi < quotes.length; qi += 1) {
+    const quote = quotes[qi]!;
     const span = locateQuote(contents.get(quote.path)!, quote.text);
-    if (span === undefined) return reject("quote_not_found", `quote not found verbatim in ${quote.path}`);
-    const witnessTokens = extractWitnessTokens(quote.text, exportedByFile.get(quote.path));
+    if (span === undefined) return reject("quote_not_found", `quote #${qi + 1} not found verbatim in ${quote.path}`, undefined, qi + 1);
+    const witnessTokens = extractWitnessTokens(span.matchedText, exportedByFile.get(quote.path));
     if (witnessTokens.some((token) => token.includes("[redacted"))) {
       return reject("secret_in_quote", "a quote contains a secret");
     }
-    if (witnessTokens.length === 0) return reject("low_specificity", `quote in ${quote.path} names no specific identifier or constant`);
-    citations.push({ path: quote.path, ...span, snippetHash: explainContentHash(quote.text), witnessTokens });
+    if (witnessTokens.length === 0) return reject("low_specificity", `quote #${qi + 1} in ${quote.path} names no specific identifier or constant`, undefined, qi + 1);
+    citations.push({ path: quote.path, lineStart: span.lineStart, lineEnd: span.lineEnd, snippetHash: explainContentHash(span.matchedText), witnessTokens });
   }
 
   // G4: the claim must name something the cited code actually contains,

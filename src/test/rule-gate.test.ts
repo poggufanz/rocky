@@ -377,4 +377,54 @@ describe("rule gate (M3-A)", () => {
     );
     assert.equal(ordered[0], "isSafeUrl");
   });
+
+  it("allows already-redacted placeholders like API_KEY: \"[REDACTED]\" in quotes while blocking real secrets", () => {
+    withRepo((dir) => {
+      writeFileSync(
+        join(dir, "src", "env.test.ts"),
+        "export const expected = {\n  API_KEY: \"[REDACTED]\",\n  SAFE: \"ok\",\n};\n",
+        "utf8",
+      );
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const okRes = validateRuleProposal({
+        claim: "Environment redaction keeps expected masks like API_KEY set to [REDACTED] in src/env.test.ts.",
+        files: ["src/env.test.ts"],
+        quotes: [{ path: "src/env.test.ts", text: "API_KEY: \"[REDACTED]\"," }],
+      }, ctx);
+      assert.equal(okRes.ok, true, JSON.stringify(okRes));
+
+      const secretRes = validateRuleProposal({
+        claim: "Environment redaction keeps expected masks like API_KEY set in src/env.test.ts.",
+        files: ["src/env.test.ts"],
+        quotes: [{ path: "src/env.test.ts", text: "API_KEY: \"sk-live-secret-token-value-123456\"," }],
+      }, ctx);
+      assert.equal(rejectCode(secretRes), "secret_in_quote");
+    });
+  });
+
+  it("matches single-vs-double quoted JS imports/exports and reports 1-indexed quoteIndex on genuine mismatch", () => {
+    withRepo((dir) => {
+      writeFileSync(join(dir, "src", "index.ts"), "export { shouldRemind } from './cache.js';\n", "utf8");
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const matched = validateRuleProposal({
+        claim: "The public index re-exports shouldRemind from src/index.ts for downstream callers.",
+        files: ["src/index.ts"],
+        quotes: [{ path: "src/index.ts", text: "export { shouldRemind } from \"./cache.js\";" }],
+      }, ctx);
+      assert.equal(matched.ok, true, JSON.stringify(matched));
+
+      const missed = validateRuleProposal({
+        claim: "The public index re-exports shouldRemind from src/index.ts for downstream callers.",
+        files: ["src/index.ts"],
+        quotes: [
+          { path: "src/index.ts", text: "export { shouldRemind } from './cache.js';" },
+          { path: "src/index.ts", text: "export { nonexistentSymbol } from './cache.js';" },
+        ],
+      }, ctx);
+      assert.equal(missed.ok, false);
+      if (missed.ok) return;
+      assert.equal(missed.code, "quote_not_found");
+      assert.equal(missed.quoteIndex, 2);
+    });
+  });
 });

@@ -828,6 +828,15 @@ describe("MCP standing projection and neutral attribution (M1-C)", () => {
         assert.equal(logRes.relatedRationales, undefined);
         const logIdx = logRes.repoIndex as Array<Record<string, unknown>>;
         assert.ok(logIdx.some((e) => e.id === "r-env"), "cross-cutting env rule surfaces in repoIndex");
+
+        // fetch_record resolves rationale IDs returned by repoIndex/search_knowledge without leaking cwd
+        const fetched = await call("fetch_record", { id: "r-env" });
+        const rec = fetched.record as Record<string, unknown>;
+        assert.equal(rec.kind, "rationale");
+        assert.equal(rec.source, "propose");
+        assert.match(String(rec.text), /redactEnvironment/);
+        assert.deepEqual(rec.files, ["src/execution/environment.ts"]);
+        assert.equal(JSON.stringify(fetched).includes(dir), false, "sanitized fetch_record must not leak cwd");
       });
     } finally {
       process.chdir(prevCwd);
