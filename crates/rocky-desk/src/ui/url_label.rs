@@ -89,6 +89,14 @@ pub enum TextPart<'a> {
     Url(&'a str),
 }
 
+/// Segment returned by [`split_inline_urls_and_paths`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineTargetPart<'a> {
+    Plain(&'a str),
+    Url(&'a str),
+    Path(&'a str),
+}
+
 /// Text styling options for [`inline_url_text`].
 #[derive(Clone, Copy)]
 pub(crate) struct InlineTextStyle {
@@ -509,6 +517,237 @@ pub fn format_url_or_path(raw: &str) -> Option<FormattedTarget> {
     format_url(raw).or_else(|| format_local_repo_path(raw))
 }
 
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_hex_or_uuid_segment(seg: &str) -> bool {
+    let hex_count = seg.bytes().filter(|b| b.is_ascii_hexdigit()).count();
+    let only_hex_dash = seg
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_');
+    only_hex_dash && hex_count >= 12
+}
+
+fn is_noise_parent_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "." | ".."
+                | "~"
+                | "users"
+                | "home"
+                | "tmp"
+                | "temp"
+                | "var"
+                | "opt"
+                | "appdata"
+                | "local"
+                | "roaming"
+                | "scratchpad"
+                | "claude"
+                | "workspaces"
+                | "work"
+        )
+        || is_windows_drive_segment(seg)
+        || is_hex_or_uuid_segment(seg)
+}
+
+fn is_user_home_root_segment(segments: &[&str], idx: usize) -> bool {
+    idx > 0
+        && matches!(
+            segments[idx - 1].to_ascii_lowercase().as_str(),
+            "users" | "home"
+        )
+}
+
+fn normalized_local_path_segments(raw: &str) -> Option<(Vec<&str>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .or_else(|| trimmed.strip_prefix("folder:"))
+        .unwrap_or(trimmed);
+    let clean = strip_query_and_fragment(normalized).trim_end_matches(['/', '\\']);
+    let segments: Vec<&str> = clean.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let leaf = *segments.last()?;
+    if is_windows_drive_segment(leaf) || leaf == "~" {
+        return None;
+    }
+    let tooltip_url = trimmed
+        .strip_prefix("folder:")
+        .unwrap_or(trimmed)
+        .to_string();
+    Some((segments, tooltip_url))
+}
+
+fn looks_like_file_leaf(leaf: &str) -> bool {
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 8 {
+        return false;
+    }
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "rs"
+            | "py"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "cmd"
+            | "bat"
+            | "log"
+            | "md"
+            | "txt"
+            | "db"
+            | "sqlite"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "exe"
+    )
+}
+
+fn is_generic_config_filename(leaf: &str) -> bool {
+    matches!(
+        leaf.to_ascii_lowercase().as_str(),
+        "settings.json"
+            | "config.json"
+            | "config.toml"
+            | "mcp.json"
+            | "hooks.json"
+            | "index.js"
+            | "profile.ps1"
+            | "microsoft.powershell_profile.ps1"
+    )
+}
+
+/// Formats a Settings repository root path into a crisp short-title chip target
+/// (e.g. `rocky-cli/rocky` when the parent adds useful context, or `fixture-repo`
+/// when inside a temp/scratchpad/home root), keeping the exact full path in `tooltip_url`.
+pub fn format_settings_repo_path(raw: &str) -> Option<FormattedTarget> {
+    if let Some(url) = format_url(raw) {
+        return Some(url);
+    }
+    let (segments, tooltip_url) = normalized_local_path_segments(raw)?;
+    let leaf = strip_git_suffix(segments.last()?).trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let parent_idx = segments.len().checked_sub(2);
+    let short_title = match parent_idx {
+        Some(idx) => {
+            let parent = segments[idx];
+            let candidate = format!("{parent}/{leaf}");
+            if !is_noise_parent_segment(parent)
+                && !is_user_home_root_segment(&segments, idx)
+                && !parent.eq_ignore_ascii_case(leaf)
+                && candidate.chars().count() <= MAX_WEB_SHORT_TITLE_CHARS
+            {
+                candidate
+            } else {
+                leaf.to_string()
+            }
+        }
+        None => leaf.to_string(),
+    };
+    Some(FormattedTarget {
+        context_title: short_title.clone(),
+        short_title,
+        compact_title: leaf.to_string(),
+        tooltip_url,
+        open_url: None,
+        kind: UrlKind::LocalPath,
+    })
+}
+
+/// Lowercased leaf folder key used to detect duplicate worktree basenames under one repo.
+pub fn worktree_basename_key(raw: &str) -> Option<String> {
+    let (segments, _) = normalized_local_path_segments(raw)?;
+    let leaf = strip_git_suffix(segments.last()?).trim();
+    (!leaf.is_empty()).then(|| leaf.to_ascii_lowercase())
+}
+
+/// Formats an indented Settings worktree path into its clean worktree folder name
+/// (e.g. `droid-adapter-remediation`, `benchmark-v5`, `rocky-desk-polish`), adding the
+/// immediate parent (e.g. `.worktrees/benchmark-v5`) only when `disambiguate_parent` is true.
+pub fn format_worktree_path(raw: &str, disambiguate_parent: bool) -> Option<FormattedTarget> {
+    let (segments, tooltip_url) = normalized_local_path_segments(raw)?;
+    let leaf = strip_git_suffix(segments.last()?).trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let parent = segments.len().checked_sub(2).map(|idx| segments[idx]);
+    let disambiguated = if disambiguate_parent {
+        parent
+            .filter(|p| {
+                !p.is_empty()
+                    && *p != "~"
+                    && !is_windows_drive_segment(p)
+                    && !is_hex_or_uuid_segment(p)
+            })
+            .map(|p| format!("{p}/{leaf}"))
+    } else {
+        None
+    };
+    let short_title = disambiguated.unwrap_or_else(|| leaf.to_string());
+    Some(FormattedTarget {
+        context_title: short_title.clone(),
+        short_title,
+        compact_title: leaf.to_string(),
+        tooltip_url,
+        open_url: None,
+        kind: UrlKind::LocalPath,
+    })
+}
+
+/// Formats a local path embedded inside Settings notices, harness config paths, or
+/// diagnostics into a compact short title with the exact full path in `tooltip_url`.
+pub fn format_local_notice_path(raw: &str) -> Option<FormattedTarget> {
+    let (segments, tooltip_url) = normalized_local_path_segments(raw)?;
+    let leaf = strip_git_suffix(segments.last()?).trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    let short_title = if is_generic_config_filename(leaf)
+        && let Some(idx) = segments.len().checked_sub(2)
+        && !is_noise_parent_segment(segments[idx])
+        && !is_user_home_root_segment(&segments, idx)
+    {
+        format!("{}/{leaf}", segments[idx])
+    } else {
+        leaf.to_string()
+    };
+    Some(FormattedTarget {
+        context_title: short_title.clone(),
+        short_title,
+        compact_title: leaf.to_string(),
+        tooltip_url,
+        open_url: None,
+        kind: UrlKind::LocalPath,
+    })
+}
+
 fn looks_like_path_or_url(raw: &str) -> bool {
     let t = raw.trim();
     t.starts_with("http://")
@@ -710,6 +949,168 @@ pub fn split_inline_urls(text: &str) -> Vec<TextPart<'_>> {
     parts
 }
 
+fn find_next_local_path_start(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        let boundary_ok = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(is_url_boundary_before);
+        if boundary_ok {
+            let rest = &text[i..];
+            // `file://` URI
+            if rest.starts_with("file://") {
+                return Some(i);
+            }
+            // Windows drive path: `c:/...` or `C:\...`
+            if bytes.len().saturating_sub(i) >= 3
+                && bytes[i].is_ascii_alphabetic()
+                && bytes[i + 1] == b':'
+                && matches!(bytes[i + 2], b'/' | b'\\')
+            {
+                return Some(i);
+            }
+            // Home-prefixed path: `~/...` or `~\...`
+            if bytes.len().saturating_sub(i) >= 3
+                && bytes[i] == b'~'
+                && matches!(bytes[i + 1], b'/' | b'\\')
+                && !bytes[i + 2].is_ascii_whitespace()
+            {
+                return Some(i);
+            }
+            // POSIX absolute path with at least two segments: `/seg1/seg2...`
+            if bytes[i] == b'/'
+                && bytes.len().saturating_sub(i) >= 4
+                && matches!(
+                    bytes[i + 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-'
+                )
+            {
+                let token_end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+                    .unwrap_or(rest.len());
+                let token = trim_trailing_url_punctuation(&rest[..token_end]);
+                if token[1..].contains('/') && !token.starts_with("//") {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+        while i < text.len() && !text.is_char_boundary(i) {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Fast-path check for whether `text` may contain an inline URL or local absolute/home path.
+pub fn contains_inline_url_or_path(text: &str) -> bool {
+    contains_inline_url(text) || find_next_local_path_start(text, 0).is_some()
+}
+
+/// Splits `text` into plain prose runs, inline URLs, and inline local absolute/home paths
+/// (`c:/...`, `C:\...`, `~/...`, `/Users/...`, `file://...`), preserving trailing sentence
+/// punctuation outside the chip span.
+pub fn split_inline_urls_and_paths(text: &str) -> Vec<InlineTargetPart<'_>> {
+    if !contains_inline_url_or_path(text) {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![InlineTargetPart::Plain(text)]
+        };
+    }
+
+    let mut parts = Vec::new();
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+
+    loop {
+        let next_url = find_next_url_start(text, search_from);
+        let next_path = find_next_local_path_start(text, search_from);
+        let (start, is_url) = match (next_url, next_path) {
+            (Some(u), Some(p)) if u <= p => (u, true),
+            (Some(u), None) => (u, true),
+            (_, Some(p)) => (p, false),
+            (None, None) => break,
+        };
+
+        let boundary_ok = start == 0
+            || text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_url_boundary_before);
+        if !boundary_ok {
+            search_from = start + 1;
+            while search_from < text.len() && !text.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+            continue;
+        }
+
+        let rest = &text[start..];
+        let raw_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(rest.len());
+        let candidate = trim_trailing_url_punctuation(&rest[..raw_end]);
+        let matched = if is_url {
+            (!candidate.is_empty() && format_url(candidate).is_some())
+                .then_some(InlineTargetPart::Url(candidate))
+        } else {
+            (!candidate.is_empty() && format_local_notice_path(candidate).is_some())
+                .then_some(InlineTargetPart::Path(candidate))
+        };
+
+        if let Some(part) = matched {
+            if start > cursor {
+                parts.push(InlineTargetPart::Plain(&text[cursor..start]));
+            }
+            parts.push(part);
+            cursor = start + candidate.len();
+            search_from = cursor;
+        } else {
+            search_from = start + raw_end.max(1);
+            while search_from < text.len() && !text.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+
+    if cursor < text.len() {
+        parts.push(InlineTargetPart::Plain(&text[cursor..]));
+    }
+    parts
+}
+
+/// Like [`split_inline_urls_and_paths`], but also recognizes an exact `known_path` verbatim
+/// even when the path contains spaces (e.g. `C:/Program Files/My Repo`).
+pub fn split_inline_urls_and_paths_with_known<'a>(
+    text: &'a str,
+    known_path: Option<&str>,
+) -> Vec<InlineTargetPart<'a>> {
+    let Some(known) = known_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && format_local_notice_path(p).is_some())
+    else {
+        return split_inline_urls_and_paths(text);
+    };
+    let Some(pos) = text.find(known) else {
+        return split_inline_urls_and_paths(text);
+    };
+    let mut parts = Vec::new();
+    let before = &text[..pos];
+    if !before.is_empty() {
+        parts.extend(split_inline_urls_and_paths(before));
+    }
+    parts.push(InlineTargetPart::Path(&text[pos..pos + known.len()]));
+    let after = &text[pos + known.len()..];
+    if !after.is_empty() {
+        parts.extend(split_inline_urls_and_paths_with_known(after, Some(known)));
+    }
+    parts
+}
+
 /// Replaces inline URLs in a single-line string with their short titles and returns
 /// all extracted [`FormattedTarget`]s so callers can attach a full-URL tooltip.
 pub fn shorten_inline_urls_text(text: &str) -> (String, Vec<FormattedTarget>) {
@@ -850,17 +1251,33 @@ pub(crate) fn url_chip(
         .text_size(px(size_px))
         .font_weight(FontWeight::MEDIUM)
         .line_height(relative(1.3))
-        .text_color(rgb(theme.text_primary))
-        .child(
-            div()
-                .min_w_0()
-                .whitespace_nowrap()
-                .truncate()
-                .child(target.short_title.clone()),
+        .text_color(rgb(theme.text_primary));
+
+    let icon_size = (size_px - 1.5).clamp(10.0, 12.0);
+    if target.kind == UrlKind::LocalPath {
+        let icon_path = if looks_like_file_leaf(&target.compact_title) {
+            "icons/file.svg"
+        } else {
+            "icons/folder.svg"
+        };
+        chip = chip.child(
+            svg()
+                .path(icon_path)
+                .size(px(icon_size))
+                .flex_shrink_0()
+                .text_color(rgb(theme.text_secondary)),
         );
+    }
+
+    chip = chip.child(
+        div()
+            .min_w_0()
+            .whitespace_nowrap()
+            .truncate()
+            .child(target.short_title.clone()),
+    );
 
     if clickable {
-        let icon_size = (size_px - 1.5).clamp(10.0, 12.0);
         chip = chip.child(
             svg()
                 .path("icons/external-link.svg")
@@ -884,6 +1301,8 @@ pub(crate) fn url_chip(
                 cx.stop_propagation();
                 cx.open_url(&open_url);
             });
+    } else if target.kind == UrlKind::LocalPath {
+        chip = chip.hover(move |s| s.bg(rgb(bg_hover)).border_color(theme.border_control_hover));
     }
 
     with_rocky_tooltip(
@@ -976,6 +1395,132 @@ pub(crate) fn inline_url_text(
                     } else {
                         row = row.child(
                             apply_text(div().min_w_0().max_w_full()).child(raw_url.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        block = block.child(row);
+    }
+
+    block
+}
+
+/// Renders prose text where inline URLs and local absolute/home paths (`c:/...`, `C:\...`,
+/// `~/...`, `/Users/...`) become short-title chips with full-path animated Rocky tooltips.
+pub(crate) fn inline_url_or_path_text(
+    id_prefix: &str,
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    text: &str,
+    style: InlineTextStyle,
+) -> Div {
+    inline_url_or_path_text_with_known(id_prefix, theme, lang, text, None, style)
+}
+
+/// Like [`inline_url_or_path_text`], with an optional known path hint so paths containing
+/// spaces remain a single chip.
+pub(crate) fn inline_url_or_path_text_with_known(
+    id_prefix: &str,
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    text: &str,
+    known_path: Option<&str>,
+    style: InlineTextStyle,
+) -> Div {
+    let apply_text = |mut el: Div| {
+        el = el
+            .text_size(px(style.size_px))
+            .font_weight(style.weight)
+            .text_color(rgb(style.color));
+        if let Some(lh) = style.line_height {
+            el = el.line_height(relative(lh));
+        }
+        if style.italic {
+            el = el.italic();
+        }
+        el
+    };
+
+    let has_known = known_path
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && text.contains(p));
+    if !has_known && !contains_inline_url_or_path(text) {
+        return apply_text(div()).child(text.to_string());
+    }
+
+    let chip_size = (style.size_px - 1.0).clamp(11.0, 12.5);
+    let mut block = div().flex().flex_col().gap(px(4.0)).min_w_0();
+    let mut target_idx = 0usize;
+
+    for raw_line in text.split('\n') {
+        if raw_line.trim().is_empty() {
+            block = block.child(div().h(px(6.0)));
+            continue;
+        }
+        let parts = split_inline_urls_and_paths_with_known(raw_line, known_path);
+        let has_target = parts
+            .iter()
+            .any(|p| matches!(p, InlineTargetPart::Url(_) | InlineTargetPart::Path(_)));
+        if !has_target {
+            block = block.child(apply_text(div().min_w_0()).child(raw_line.to_string()));
+            continue;
+        }
+
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap_x(px(4.5))
+            .gap_y(px(3.0));
+        for part in parts {
+            match part {
+                InlineTargetPart::Plain(plain) => {
+                    for word in plain.split_whitespace() {
+                        let token = if word.chars().count() <= 28 {
+                            apply_text(div().flex_none().whitespace_nowrap())
+                                .child(word.to_string())
+                        } else {
+                            apply_text(div().min_w_0().max_w_full()).child(word.to_string())
+                        };
+                        row = row.child(token);
+                    }
+                }
+                InlineTargetPart::Url(raw_url) => {
+                    if let Some(target) = format_url(raw_url) {
+                        let chip_id = SharedString::from(format!("{id_prefix}:url:{target_idx}"));
+                        target_idx += 1;
+                        row = row.child(url_chip(
+                            chip_id,
+                            theme,
+                            lang,
+                            &target,
+                            TooltipPlacement::Top,
+                            chip_size,
+                        ));
+                    } else {
+                        row = row.child(
+                            apply_text(div().min_w_0().max_w_full()).child(raw_url.to_string()),
+                        );
+                    }
+                }
+                InlineTargetPart::Path(raw_path) => {
+                    if let Some(target) = format_local_notice_path(raw_path) {
+                        let chip_id = SharedString::from(format!("{id_prefix}:path:{target_idx}"));
+                        target_idx += 1;
+                        row = row.child(url_chip(
+                            chip_id,
+                            theme,
+                            lang,
+                            &target,
+                            TooltipPlacement::Top,
+                            chip_size,
+                        ));
+                    } else {
+                        row = row.child(
+                            apply_text(div().min_w_0().max_w_full()).child(raw_path.to_string()),
                         );
                     }
                 }
@@ -1198,5 +1743,124 @@ mod tests {
             en.rows[1],
             TooltipRow::Mono("https://github.com/poggufanz/rocky/pull/125".into())
         );
+    }
+
+    #[test]
+    fn split_inline_urls_and_paths_handles_windows_home_posix_and_ignores_prose_slashes() {
+        let notice_a =
+            "Capture for c:/sharreddata/project/rocky-cli failed: Git could not list the files.";
+        assert_eq!(
+            split_inline_urls_and_paths(notice_a),
+            vec![
+                InlineTargetPart::Plain("Capture for "),
+                InlineTargetPart::Path("c:/sharreddata/project/rocky-cli"),
+                InlineTargetPart::Plain(" failed: Git could not list the files."),
+            ]
+        );
+
+        let notice_b = "Capture for c:/users/mfaiq/appdata/local/temp/claude/1f84881f362c56c6/2c2ea3c3-13b6-4a75-a1ae-2ea63899549e/scratchpad/fixture-repo failed: The repo folder cannot be read.";
+        assert_eq!(
+            split_inline_urls_and_paths(notice_b),
+            vec![
+                InlineTargetPart::Plain("Capture for "),
+                InlineTargetPart::Path(
+                    "c:/users/mfaiq/appdata/local/temp/claude/1f84881f362c56c6/2c2ea3c3-13b6-4a75-a1ae-2ea63899549e/scratchpad/fixture-repo"
+                ),
+                InlineTargetPart::Plain(" failed: The repo folder cannot be read."),
+            ]
+        );
+
+        let mixed = r"Check C:\Users\me\.claude\settings.json, ~/orca/workspaces/rocky/rocky-desk-polish, /Users/faiq/work/demo, and https://github.com/poggufanz/rocky.";
+        assert_eq!(
+            split_inline_urls_and_paths(mixed),
+            vec![
+                InlineTargetPart::Plain("Check "),
+                InlineTargetPart::Path(r"C:\Users\me\.claude\settings.json"),
+                InlineTargetPart::Plain(", "),
+                InlineTargetPart::Path("~/orca/workspaces/rocky/rocky-desk-polish"),
+                InlineTargetPart::Plain(", "),
+                InlineTargetPart::Path("/Users/faiq/work/demo"),
+                InlineTargetPart::Plain(", and "),
+                InlineTargetPart::Url("https://github.com/poggufanz/rocky"),
+                InlineTargetPart::Plain("."),
+            ]
+        );
+
+        let prose_only = "Read and/or write 24/7 (A/B) with 1 late event.";
+        assert_eq!(
+            split_inline_urls_and_paths(prose_only),
+            vec![InlineTargetPart::Plain(prose_only)]
+        );
+
+        let with_spaces = "Capture for C:/Program Files/My Repo failed: permission denied.";
+        assert_eq!(
+            split_inline_urls_and_paths_with_known(with_spaces, Some("C:/Program Files/My Repo")),
+            vec![
+                InlineTargetPart::Plain("Capture for "),
+                InlineTargetPart::Path("C:/Program Files/My Repo"),
+                InlineTargetPart::Plain(" failed: permission denied."),
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_repo_and_worktree_path_formatters_stay_short_and_keep_exact_full_paths() {
+        let rocky_main =
+            format_settings_repo_path("c:/sharreddata/project/rocky-cli/rocky").expect("rocky");
+        assert_eq!(rocky_main.short_title, "rocky-cli/rocky");
+        assert_eq!(
+            rocky_main.tooltip_url,
+            "c:/sharreddata/project/rocky-cli/rocky"
+        );
+
+        let temp_fixture = format_settings_repo_path(
+            "c:/users/mfaiq/appdata/local/temp/claude/1f84881f362c56c6/2c2ea3c3-13b6-4a75-a1ae-2ea63899549e/scratchpad/fixture-repo",
+        )
+        .expect("fixture");
+        assert_eq!(temp_fixture.short_title, "fixture-repo");
+        assert_eq!(
+            temp_fixture.tooltip_url,
+            "c:/users/mfaiq/appdata/local/temp/claude/1f84881f362c56c6/2c2ea3c3-13b6-4a75-a1ae-2ea63899549e/scratchpad/fixture-repo"
+        );
+
+        let home_direct = format_settings_repo_path(r"C:\Users\mfaiq\rocky").expect("home");
+        assert_eq!(home_direct.short_title, "rocky");
+
+        let wt1 = format_worktree_path(
+            "C:/SharredData/project/rocky-cli/.superpowers/droid-adapter-remediation",
+            false,
+        )
+        .expect("wt1");
+        assert_eq!(wt1.short_title, "droid-adapter-remediation");
+        assert_eq!(
+            wt1.tooltip_url,
+            "C:/SharredData/project/rocky-cli/.superpowers/droid-adapter-remediation"
+        );
+
+        let wt2 = format_worktree_path(
+            "C:/SharredData/project/rocky-cli/.worktrees/benchmark-v5",
+            false,
+        )
+        .expect("wt2");
+        assert_eq!(wt2.short_title, "benchmark-v5");
+
+        let wt_dup = format_worktree_path(
+            "C:/SharredData/project/rocky-cli/.worktrees/benchmark-v5",
+            true,
+        )
+        .expect("wt_dup");
+        assert_eq!(wt_dup.short_title, ".worktrees/benchmark-v5");
+
+        let wt_home =
+            format_worktree_path("~/orca/workspaces/rocky/rocky-desk-polish", false).expect("wt3");
+        assert_eq!(wt_home.short_title, "rocky-desk-polish");
+        assert_eq!(
+            wt_home.tooltip_url,
+            "~/orca/workspaces/rocky/rocky-desk-polish"
+        );
+
+        let cfg = format_local_notice_path(r"C:\Users\me\.claude\settings.json").expect("cfg");
+        assert_eq!(cfg.short_title, ".claude/settings.json");
+        assert_eq!(cfg.tooltip_url, r"C:\Users\me\.claude\settings.json");
     }
 }

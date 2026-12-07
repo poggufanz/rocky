@@ -82,6 +82,16 @@ fn english_counts_of_one_are_singular() {
     );
     assert_eq!(en(&Msg::EarlierGaps { n: 1 }), "1 earlier gap");
     assert_eq!(en(&Msg::SpoolPending { n: 1 }), "1 spool file pending.");
+    assert_eq!(en(&Msg::SpoolDropped { n: 1 }), "1 spool file dropped.");
+    assert_eq!(en(&Msg::SpoolDropped { n: 2 }), "2 spool files dropped.");
+    assert_eq!(en(&Msg::BadFiles { n: 1 }), "1 bad spool file.");
+    assert_eq!(en(&Msg::BadFiles { n: 2 }), "2 bad spool files.");
+    assert_eq!(en(&Msg::DroppedEvents { n: 1 }), "1 dropped event.");
+    assert_eq!(en(&Msg::DroppedEvents { n: 2 }), "2 dropped events.");
+    assert_eq!(en(&Msg::LateEvents { n: 1 }), "1 late event.");
+    assert_eq!(en(&Msg::LateEvents { n: 2 }), "2 late events.");
+    assert_eq!(id(&Msg::LateEvents { n: 1 }), "1 peristiwa terlambat.");
+    assert_eq!(id(&Msg::LateEvents { n: 2 }), "2 peristiwa terlambat.");
     assert_eq!(
         id(&Msg::SubagentsStillWorking { n: 1 }),
         "1 subagen masih bekerja"

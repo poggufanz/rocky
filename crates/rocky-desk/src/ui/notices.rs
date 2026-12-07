@@ -4,22 +4,48 @@ use gpui::prelude::*;
 use gpui::{Div, div};
 
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
-use crate::setup_settings::home_short_text;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::ThemePalette;
+use crate::ui::url_label::{InlineTextStyle, inline_url_or_path_text_with_known};
+
+pub(crate) fn notice_known_path(warning: &Msg) -> Option<&str> {
+    match warning {
+        Msg::Setup(SetupMsg::CliMissing { path }) => path.as_deref(),
+        Msg::Setup(SetupMsg::Repairing { path })
+        | Msg::Setup(SetupMsg::RepairFailed { path, .. })
+        | Msg::Setup(SetupMsg::Changed { path })
+        | Msg::Setup(SetupMsg::Foreign { path, .. })
+        | Msg::Setup(SetupMsg::Refused { path, .. })
+        | Msg::Setup(SetupMsg::Fighting { path, .. }) => Some(path.as_str()),
+        Msg::Setup(SetupMsg::Failed { root, .. }) | Msg::Setup(SetupMsg::Polling { root }) => {
+            Some(root.as_str())
+        }
+        _ => None,
+    }
+}
 
 /// Renders the diagnostic messages with their paths in Settings.
 pub fn setup_diagnostics(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     warnings: &[Msg],
-    home: Option<&str>,
+    _home: Option<&str>,
 ) -> Div {
+    let style = InlineTextStyle::body(13.0, theme.text_primary);
     let rows = warnings
         .iter()
-        .map(|warning| {
-            let text = home_short_text(&tr(lang, warning), home);
-            kit::row(theme, text, None, None).into_any_element()
+        .enumerate()
+        .map(|(idx, warning)| {
+            let text = tr(lang, warning);
+            let label = inline_url_or_path_text_with_known(
+                &format!("settings-notice:{idx}"),
+                theme,
+                lang,
+                &text,
+                notice_known_path(warning),
+                style,
+            );
+            kit::row(theme, label, None, None).into_any_element()
         })
         .collect();
     let title = tr(

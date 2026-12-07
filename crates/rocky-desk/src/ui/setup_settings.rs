@@ -1,6 +1,8 @@
 //! Render trees for the Settings setup sections and the final removed screen.
 //! Every decision comes from `setup_settings`; buttons only name an action.
 
+use std::collections::HashMap;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, IntoElement, SharedString, Stateful, div, px, rgb,
@@ -15,7 +17,10 @@ use crate::setup_settings::{
 use crate::ui::settings_kit::{self as kit, Weight};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{TooltipPlacement, TooltipTone, mono_font, with_rocky_tooltip};
-use crate::ui::url_label::{format_repo_display, repo_tooltip_spec};
+use crate::ui::url_label::{
+    InlineTextStyle, format_repo_display, format_settings_repo_path, format_worktree_path,
+    inline_url_or_path_text, repo_tooltip_spec, url_chip, worktree_basename_key,
+};
 
 const REMOVED_MAX_W: f32 = 640.0;
 
@@ -239,18 +244,49 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         } else {
             repo_head.into_any_element()
         };
+    let main_meta = match format_settings_repo_path(&row.main) {
+        Some(target) => div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .min_w_0()
+            .pt(px(2.0))
+            .child(url_chip(
+                format!("settings-repo-path:{}", row.main),
+                c.theme,
+                c.lang,
+                &target,
+                TooltipPlacement::Top,
+                11.5,
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(c.theme.text_secondary))
+                    .whitespace_nowrap()
+                    .child(format!("\u{00b7} {}", row.size)),
+            ),
+        None => kit::mono_line(
+            c.theme,
+            format!("{} \u{b7} {}", c.short(&row.main), row.size),
+        ),
+    };
     let mut label = div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .child(repo_head_el)
-        .child(kit::mono_line(
-            c.theme,
-            format!("{} \u{b7} {}", c.short(&row.main), row.size),
-        ));
+        .child(main_meta);
     if let Some(error) = &row.capture_error {
-        label = label.child(kit::error_text(c.theme, error.clone()));
+        label = label.child(inline_url_or_path_text(
+            &format!("settings-repo-err:{}", row.main),
+            c.theme,
+            c.lang,
+            error,
+            InlineTextStyle::body(12.0, c.theme.status_failed.fg),
+        ));
     }
     if let Some(error) = c.model.error(&control) {
         label = label.child(error_line(c.theme, c.lang, error));
@@ -300,13 +336,54 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
             label = label.child(below);
         }
     }
+    let mut wt_counts: HashMap<String, usize> = HashMap::new();
     for wt in &row.worktrees {
-        let mut line = div().flex().flex_col().pl(px(12.0)).child(kit::mono_line(
-            c.theme,
-            format!("{} \u{b7} {}", c.short(&wt.root), wt.size),
-        ));
+        if let Some(key) = worktree_basename_key(&wt.root) {
+            *wt_counts.entry(key).or_default() += 1;
+        }
+    }
+    for (wt_idx, wt) in row.worktrees.iter().enumerate() {
+        let duplicate = worktree_basename_key(&wt.root)
+            .and_then(|k| wt_counts.get(&k).copied())
+            .is_some_and(|n| n > 1);
+        let wt_target = format_worktree_path(&wt.root, duplicate);
+        let wt_short_name = wt_target
+            .as_ref()
+            .map(|t| t.short_title.clone())
+            .unwrap_or_else(|| c.short(&wt.root));
+        let wt_meta = match wt_target {
+            Some(target) => div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(url_chip(
+                    format!("settings-wt:{}:{wt_idx}", row.main),
+                    c.theme,
+                    c.lang,
+                    &target,
+                    TooltipPlacement::Top,
+                    11.5,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(c.theme.text_secondary))
+                        .whitespace_nowrap()
+                        .child(format!("\u{00b7} {}", wt.size)),
+                ),
+            None => kit::mono_line(c.theme, format!("{} \u{b7} {}", c.short(&wt.root), wt.size)),
+        };
+        let mut line = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .pl(px(12.0))
+            .pt(px(2.0))
+            .child(wt_meta);
         if wt.offers_delete() {
-            let purge = purge_parts(c, &wt.root, &wt.root, cx);
+            let purge = purge_parts(c, &wt.root, &wt_short_name, cx);
             let mut gone = div()
                 .flex()
                 .items_center()
@@ -444,8 +521,14 @@ pub fn setup_sections<T: 'static>(
             ))
             .child(kit::group(theme, rows));
     }
-    for note in model.notes() {
-        out = out.child(div().text_sm().child(note.clone()));
+    for (idx, note) in model.notes().iter().enumerate() {
+        out = out.child(inline_url_or_path_text(
+            &format!("settings-setup-note:{idx}"),
+            theme,
+            lang,
+            note,
+            InlineTextStyle::body(13.0, theme.text_primary),
+        ));
     }
     out.child(remove_section(&c, cx))
 }
