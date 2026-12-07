@@ -5,7 +5,9 @@ import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
 import {
   isLifecycleRationaleSource,
+  isOperationalMemoryRecord,
   isSafeRepoRelativePath,
+  sameCwd,
   type CodeCitation,
   type MemoryRecord,
   type RationaleFileAnchor,
@@ -448,4 +450,44 @@ export function driftRank(status: AnchorStatus): number {
 
 export function compareRationaleStandings(a: RationaleStanding, b: RationaleStanding): number {
   return tierRank(a.tier) - tierRank(b.tier) || driftRank(a.status) - driftRank(b.status);
+}
+
+/**
+ * Builds a lazy predicate reporting whether a stale rationale id is already
+ * covered by an active, non-stale replacement (`proposedSupersedes`) in the
+ * same repository (`cwd`), so `hiddenStale` does not emit a teaser for
+ * resolved drift. Performs no extra file reads when no record carries
+ * `proposedSupersedes`.
+ */
+export function createProposedReplacementChecker(
+  records: readonly MemoryRecord[],
+  lifecycle: ReadonlyMap<string, LifecycleState>,
+  fallbackCwd: string,
+  now: number,
+  fileCache: Map<string, CachedFileRead>,
+): (staleRecord: RationaleRecord) => boolean {
+  let byTarget: Map<string, RationaleRecord[]> | undefined;
+  return (staleRecord: RationaleRecord): boolean => {
+    if (byTarget === undefined) {
+      byTarget = new Map();
+      for (const candidate of records) {
+        if (candidate.kind !== "rationale" || isLifecycleRationaleSource(candidate.source)) continue;
+        if (candidate.proposedSupersedes === undefined || !isOperationalMemoryRecord(candidate, now)) continue;
+        const list = byTarget.get(candidate.proposedSupersedes);
+        if (list === undefined) byTarget.set(candidate.proposedSupersedes, [candidate]);
+        else list.push(candidate);
+      }
+    }
+    const replacements = byTarget.get(staleRecord.id);
+    if (replacements === undefined) return false;
+    const staleCwd = staleRecord.cwd || fallbackCwd;
+    for (const replacement of replacements) {
+      if (replacement.id === staleRecord.id) continue;
+      const repCwd = replacement.cwd || fallbackCwd;
+      if (!sameCwd(repCwd, staleCwd, process.platform)) continue;
+      const standing = evaluateRationaleStanding(replacement, lifecycle, repCwd, fileCache);
+      if (!standing.lifecycle.retired && standing.status !== "stale") return true;
+    }
+    return false;
+  };
 }

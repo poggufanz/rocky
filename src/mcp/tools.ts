@@ -131,7 +131,7 @@ export interface CreateToolRegistryOptions {
   recallWithAi: RecallWithAiPort;
   writeToolsEnabled: boolean;
   expectationBroker?: ExpectationBroker;
-  /** Default off; listed only when write tools are also enabled. */
+  /** Enabled by `proposeRuleEnabled()` in `rocky mcp`; listed only when write tools are also enabled. */
   proposeRuleEnabled?: boolean;
   proposeRuleBroker?: ProposeRuleBroker;
   cards?: (path: string, limit: number) => CardsForFile;
@@ -185,6 +185,8 @@ function parseExpectationArgs(args: unknown) {
     ...(failureId === undefined ? {} : { failureId }),
   };
 }
+
+export const MAX_PROPOSALS_PER_MCP_SESSION = 5;
 
 const PROPOSE_CLAIM_MIN = 40;
 const PROPOSE_CLAIM_MAX = 440;
@@ -400,6 +402,9 @@ function withCwd(exposure: Exposure, properties: Record<string, unknown>): Recor
   return exposure === "raw" ? { ...properties, cwd: { type: "string" } } : properties;
 }
 
+const INCLUDE_ALL_DESCRIPTION =
+  "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.";
+
 function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
   const definitions: readonly McpToolDefinition[] = [
     {
@@ -435,7 +440,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
         limit: { type: "integer", minimum: 1, maximum: 20 },
-        includeAll: { type: "boolean" },
+        includeAll: { type: "boolean", description: INCLUDE_ALL_DESCRIPTION },
       }, ["query"]), annotations: ANNOTATIONS,
     },
     {
@@ -450,7 +455,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
         diff: { type: "boolean" },
-        includeAll: { type: "boolean" },
+        includeAll: { type: "boolean", description: INCLUDE_ALL_DESCRIPTION },
       }, ["path"]), annotations: ANNOTATIONS,
     },
     {
@@ -559,7 +564,7 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
     },
     supersedes: { type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX },
   }, ["claim", "files", "quotes"]),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
 
 function freezeDeep<T>(value: T): T {
@@ -2154,6 +2159,8 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
       knowledgeHandleBytes += entry.bytes;
     }
   };
+  let sessionRecordedProposals = 0;
+  let sessionInFlightProposals = 0;
   const resolveKnowledgeId = (value: string): string => knowledgeHandles.get(value)?.raw ?? value;
   return {
     list: () => definitions,
@@ -2176,17 +2183,30 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
       }
       if (name === "propose_rule") {
         const input = parseProposeRuleArgs(args);
-        const reply = await options.proposeRuleBroker?.propose(input, signal) ?? { recorded: false, reason: "broker_failed" };
-        const opaque = (id: string, path: string): string =>
-          options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
-        return buildResult(reply.recorded
-          ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
-          : {
+        if (sessionRecordedProposals + sessionInFlightProposals >= MAX_PROPOSALS_PER_MCP_SESSION) {
+          return buildResult({
             recorded: false,
-            reason: reply.reason,
-            ...(reply.detail === undefined ? {} : { detail: reply.detail }),
-            ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
+            reason: "rate_limited",
+            detail: `session proposal budget reached (max ${MAX_PROPOSALS_PER_MCP_SESSION} per session)`,
           });
+        }
+        sessionInFlightProposals += 1;
+        try {
+          const reply = await options.proposeRuleBroker?.propose(input, signal) ?? { recorded: false, reason: "broker_failed" };
+          if (reply.recorded) sessionRecordedProposals += 1;
+          const opaque = (id: string, path: string): string =>
+            options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
+          return buildResult(reply.recorded
+            ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
+            : {
+              recorded: false,
+              reason: reply.reason,
+              ...(reply.detail === undefined ? {} : { detail: reply.detail }),
+              ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
+            });
+        } finally {
+          sessionInFlightProposals -= 1;
+        }
       }
       let pairedCoverage: MemoryCoverage | undefined;
       try {
@@ -2392,13 +2412,19 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             );
             const enriched = {
               ...projected,
-              hiddenStale,
+              ...(hiddenStale > 0 ? { hiddenStale } : {}),
               ...memoryCoveragePayload(coverage),
               ...(readState.failed ? { truncated: true } : {}),
             };
             const result = safeProjection(
               () => cappedResult(enriched),
-              cappedResult({ exposure: options.exposure, items: [], hiddenStale, truncated: true, ...memoryCoveragePayload(coverage) }),
+              cappedResult({
+                exposure: options.exposure,
+                items: [],
+                ...(hiddenStale > 0 ? { hiddenStale } : {}),
+                truncated: true,
+                ...memoryCoveragePayload(coverage),
+              }),
             );
             safeProjection(() => {
               const items = (result.structuredContent as { items?: unknown[] } | undefined)?.items;
@@ -2536,10 +2562,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               exposure: options.exposure,
               ...memoryCoveragePayload(memoryScan),
               items: [],
-              possible: [],
               rationales: [],
-              hiddenStale: 0,
-              cards: [],
               cardsCoverage: { complete: false, skipped: 0 },
               coverage: { status: "unknown" as const, complete: false, filesCovered: 0, truncatedFiles: 0 },
               coverageStatus: "unknown" as const,
@@ -2550,17 +2573,21 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               const reasons = projectWhyRationales(stated.reasons, options.exposure);
               const related = projectRelatedRationales(stated.related, options.exposure);
               const repoIdx = projectRepoIndex(stated.repoIndex, options.exposure);
+              const possible = projectWhyPossible(evidence.possible, input.limit, options.exposure);
+              const omitCardsCoverage = cardProjection.cards.length === 0
+                && cardProjection.cardsCoverage.complete === true
+                && cardProjection.cardsCoverage.skipped === 0;
               return {
                 exposure: options.exposure,
                 ...memoryCoveragePayload(memoryScan),
                 items: projectedItems,
-                possible: projectWhyPossible(evidence.possible, input.limit, options.exposure),
+                ...(possible.length === 0 ? {} : { possible }),
                 rationales: reasons.rationales,
                 ...(related.relatedRationales.length === 0 ? {} : { relatedRationales: related.relatedRationales }),
                 ...(repoIdx.repoIndex.length === 0 ? {} : { repoIndex: repoIdx.repoIndex }),
-                hiddenStale: stated.hiddenStale,
-                cards: cardProjection.cards,
-                cardsCoverage: cardProjection.cardsCoverage,
+                ...(stated.hiddenStale > 0 ? { hiddenStale: stated.hiddenStale } : {}),
+                ...(cardProjection.cards.length === 0 ? {} : { cards: cardProjection.cards }),
+                ...(omitCardsCoverage ? {} : { cardsCoverage: cardProjection.cardsCoverage }),
                 coverage: evidence.coverage,
                 coverageStatus: evidence.coverage.status,
                 coverageIncomplete: evidence.coverageIncomplete,

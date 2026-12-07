@@ -13,6 +13,7 @@ import {
 } from "./fingerprint.js";
 import { isAgentEnvelopeText } from "./envelope.js";
 import {
+  createProposedReplacementChecker,
   evaluateRationaleStanding,
   foldRationaleLifecycle,
   rationaleStandingPath,
@@ -870,13 +871,15 @@ export function searchKnowledgeWithStanding(
   const fileCache = new Map<string, CachedFileRead>();
   let hiddenStale = 0;
   const scored: Array<{ hit: KnowledgeSearchHit; hidden: boolean }> = [];
+  const now = input.now ?? Date.now();
   const repo = input.kind === undefined || input.kind === "rationale"
     ? loadRepoInvariants(input.cwd || process.cwd())
     : undefined;
-  const invariantHits = repo === undefined ? [] : repoInvariantHits(repo, input.query, fileCache, input.now ?? Date.now());
+  const invariantHits = repo === undefined ? [] : repoInvariantHits(repo, input.query, fileCache, now);
   for (const hit of invariantHits) scored.push({ hit, hidden: false });
   // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
   const promotedIds = promotedInvariantIds(repo?.notes);
+  const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, input.cwd || process.cwd(), now, fileCache);
   for (const hit of ranked.hits.slice(0, Math.max(ranked.limit * 3, STANDING_WINDOW_MIN))) {
     const record = hit.kind === "rationale" ? ranked.rationales.get(hit.id) : undefined;
     if (record === undefined) {
@@ -885,7 +888,13 @@ export function searchKnowledgeWithStanding(
     }
     const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
     const promotedToRepo = promotedIds.has(record.id);
-    if (!promotedToRepo && standing.status === "stale" && !standing.lifecycle.retired && !standing.lifecycle.promoted) hiddenStale += 1;
+    if (
+      !promotedToRepo
+      && standing.status === "stale"
+      && !standing.lifecycle.retired
+      && !standing.lifecycle.promoted
+      && !hasActiveReplacement(record)
+    ) hiddenStale += 1;
     const hidden = standing.hidden || promotedToRepo;
     if (hidden && input.includeAll !== true) continue;
     const standingPath = rationaleStandingPath(record);

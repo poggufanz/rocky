@@ -144,13 +144,19 @@ class McpCliProcess {
   private readonly stderrChunks: Buffer[] = [];
   private readonly closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
-  constructor(home: string, exposure = "sanitized", preload?: string, writeSetting?: "off") {
+  constructor(home: string, exposure = "sanitized", preload?: string, writeSetting?: "off", proposeRuleSetting?: "off") {
     this.child = spawn(process.execPath, [
       ...(preload === undefined ? [] : ["--require", preload]),
       cli, "mcp",
     ], {
       cwd: repoRoot,
-      env: { ...process.env, ROCKY_HOME: home, ROCKY_MCP_EXPOSURE: exposure, ROCKY_MCP_WRITE: writeSetting },
+      env: {
+        ...process.env,
+        ROCKY_HOME: home,
+        ROCKY_MCP_EXPOSURE: exposure,
+        ROCKY_MCP_WRITE: writeSetting,
+        ...(proposeRuleSetting === undefined ? {} : { ROCKY_PROPOSE_RULE: proposeRuleSetting }),
+      },
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.lineIterator = createInterface({ input: this.child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
@@ -232,7 +238,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 function assertToolCatalog(response: JsonRpcResponse): void {
   assert.deepEqual((response.result?.tools as { name: string }[]).map((tool) => tool.name), [
     "recall", "recent_failures", "stats", "recall_with_ai", "search_knowledge", "fetch_record", "why_file", "teach_lookup",
-    "activity_recent", "activity_for_file", "bundles_list", "bundle_get", "session_timeline", "attempt_history", "note_expectation",
+    "activity_recent", "activity_for_file", "bundles_list", "bundle_get", "session_timeline", "attempt_history", "note_expectation", "propose_rule",
   ]);
   assert.equal(JSON.stringify(response).includes('"cwd"'), false);
 }
@@ -285,21 +291,49 @@ test("compiled CLI serves modern discovery, listing, and every read-only tool wi
   assert.deepEqual(snapshotTree(home), before);
 });
 
-test("compiled MCP command honors both write toggles and wires the enabled broker", { timeout: PROCESS_HANG_GUARD_MS * 3 }, async (t) => {
-  for (const setting of ["enabled", "environment", "sentinel"] as const) {
+test("compiled MCP command honors both write toggles and propose_rule kill switches", { timeout: PROCESS_HANG_GUARD_MS * 4 }, async (t) => {
+  for (const setting of ["enabled", "environment", "sentinel", "propose-env-off", "propose-sentinel-off"] as const) {
     await t.test(setting, async (subtest) => {
       const home = seedHome(subtest);
       if (setting === "sentinel") writeFileSync(join(home, "mcp-write-off"), "");
+      if (setting === "propose-sentinel-off") writeFileSync(join(home, "propose-rule-off"), "");
       const before = snapshotTree(home);
-      const server = new McpCliProcess(home, "sanitized", undefined, setting === "environment" ? "off" : undefined);
+      const server = new McpCliProcess(
+        home,
+        "sanitized",
+        undefined,
+        setting === "environment" ? "off" : undefined,
+        setting === "propose-env-off" ? "off" : undefined,
+      );
       try {
         const { result } = await server.request(modernRequest("list", "tools/list"));
         const definitions = result?.tools as { name: string }[];
-        assert.equal(definitions.length, setting === "enabled" ? 15 : 14);
+        const names = definitions.map((d) => d.name);
+        if (setting === "enabled") {
+          assert.equal(definitions.length, 16);
+          assert.equal(names.includes("propose_rule"), true);
+        } else if (setting === "propose-env-off" || setting === "propose-sentinel-off") {
+          assert.equal(definitions.length, 15);
+          assert.equal(names.includes("note_expectation"), true);
+          assert.equal(names.includes("propose_rule"), false);
+          const proposeRes = await server.request(modernRequest("propose", "tools/call", {
+            name: "propose_rule",
+            arguments: {
+              claim: "Retries stay capped at three because the upstream API bans bursts.",
+              files: ["src/retry.ts"],
+              quotes: [{ path: "src/retry.ts", text: "const MAX_RETRIES = 3;" }],
+            },
+          }));
+          assert.deepEqual(proposeRes.error, { code: -32602, message: "Invalid params" });
+        } else {
+          assert.equal(definitions.length, 14);
+          assert.equal(names.includes("note_expectation"), false);
+          assert.equal(names.includes("propose_rule"), false);
+        }
         const response = await server.request(modernRequest("note", "tools/call", {
           name: "note_expectation", arguments: { text: "The next run should pass." },
         }));
-        if (setting === "enabled") {
+        if (setting === "enabled" || setting === "propose-env-off" || setting === "propose-sentinel-off") {
           assert.equal(structured(response).recorded, true);
         } else {
           assert.deepEqual(response.error, { code: -32602, message: "Invalid params" });

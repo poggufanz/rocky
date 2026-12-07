@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { computeFileAnchor } from "../core/anchor-status.js";
 import type { MemoryRecord, RationaleRecord } from "../core/memory-read.js";
-import { extractClaimSymbols, extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
+import { DEFAULT_MAX_IN_WINDOW, extractClaimSymbols, extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
 import { explainContentHash } from "../core/teach.js";
 
 const NOW = 1_800_000_000_000;
@@ -271,7 +271,8 @@ describe("rule gate (M3-A)", () => {
     });
   });
 
-  it("G6: caps propose records per cwd in the window", () => {
+  it("G6: caps propose records per cwd in the window (default 15 per 24h)", () => {
+    assert.equal(DEFAULT_MAX_IN_WINDOW, 15);
     withRepo((dir) => {
       const recent = [1, 2, 3].map((n) => rationale(dir, { id: `p${n}`, excerpt: `unrelated note ${n}`, files: ["x.ts"] }));
       const ctx = { cwd: dir, now: NOW, maxInWindow: 3 };
@@ -282,6 +283,11 @@ describe("rule gate (M3-A)", () => {
       assert.equal(validateRuleProposal(proposal(), { ...ctx, records: elsewhere }).ok, true);
       const human = recent.map((r) => ({ ...r, source: "human" }));
       assert.equal(validateRuleProposal(proposal(), { ...ctx, records: human }).ok, true);
+
+      const fourteen = Array.from({ length: 14 }, (_, i) => rationale(dir, { id: `d${i}`, excerpt: `unrelated note ${i}`, files: ["x.ts"] }));
+      assert.equal(validateRuleProposal(proposal(), { cwd: dir, now: NOW, records: fourteen }).ok, true);
+      const fifteen = [...fourteen, rationale(dir, { id: "d14", excerpt: "unrelated note 14", files: ["x.ts"] })];
+      assert.equal(rejectCode(validateRuleProposal(proposal(), { cwd: dir, now: NOW, records: fifteen })), "rate_limited");
     });
   });
 

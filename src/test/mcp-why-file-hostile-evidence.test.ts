@@ -207,7 +207,7 @@ test("MCP legacy why fallback discloses missing-platform coverage conservatively
   });
   const result = await registry.call("why_file", { path: "src/missing.ts" }, new AbortController().signal);
   const payload = result.structuredContent as Record<string, unknown>;
-  assert.deepEqual(payload.possible, []);
+  assert.equal("possible" in payload, false);
   assert.equal(payload.coverageIncomplete, true);
   assert.equal(payload.coverageStatus, "unknown");
 });
@@ -713,7 +713,7 @@ test("MCP why_file skips forged card file lines with wrong types and handles hos
     cards: () => hostile,
   }).call("why_file", { path: "src/app.ts" }, new AbortController().signal);
   assert.equal(fallbackRes.isError, undefined);
-  assert.deepEqual(fallbackRes.structuredContent.cards, []);
+  assert.equal("cards" in fallbackRes.structuredContent, false);
   assert.deepEqual(fallbackRes.structuredContent.cardsCoverage, { complete: false, skipped: 0 });
 });
 
