@@ -3393,6 +3393,63 @@ test("propose_rule enforces a 5-recorded-proposal per-session budget without cou
   await assert.rejects(tools.call("propose_rule", { claim: "short", files: [], quotes: [] }, signal), McpInvalidParamsError);
 });
 
+test("propose_rule reserves session budget across concurrent calls and releases declines", async () => {
+  const signal = new AbortController().signal;
+  let brokerCalls = 0;
+  let releasePending: ((reply: ProposeRuleBrokerResult) => void) | undefined;
+  let nextReply: ProposeRuleBrokerResult | "defer" = { recorded: true, id: "r-init", files: ["src/retry.ts"], citations: 1 };
+  const tools = proposeRegistry({
+    writeToolsEnabled: true,
+    proposeRuleEnabled: true,
+    proposeRuleBroker: {
+      async propose() {
+        brokerCalls += 1;
+        if (nextReply === "defer") {
+          return await new Promise<ProposeRuleBrokerResult>((resolve) => {
+            releasePending = resolve;
+          });
+        }
+        return nextReply;
+      },
+    },
+  });
+
+  // Record 4 proposals, leaving 1 slot in the session budget.
+  for (let i = 1; i <= 4; i += 1) {
+    nextReply = { recorded: true, id: `r-${i}`, files: ["src/retry.ts"], citations: 1 };
+    const ok = await tools.call("propose_rule", proposeArgs, signal);
+    assert.equal(ok.structuredContent.recorded, true);
+  }
+  assert.equal(brokerCalls, 4);
+
+  // Fire 2 concurrent proposals for the 5th slot: the second must be rate-limited immediately.
+  nextReply = "defer";
+  const firstPending = tools.call("propose_rule", proposeArgs, signal);
+  const secondConcurrent = await tools.call("propose_rule", proposeArgs, signal);
+  assert.equal(brokerCalls, 5, "concurrent overflow call must not invoke broker");
+  assert.equal(secondConcurrent.isError, undefined);
+  assert.equal(secondConcurrent.structuredContent.recorded, false);
+  assert.equal(secondConcurrent.structuredContent.reason, "rate_limited");
+
+  // Resolve the in-flight call as a decline: its reservation must be released so the 5th slot stays available.
+  releasePending!({ recorded: false, reason: "duplicate", existingId: "r-4" });
+  const firstResult = await firstPending;
+  assert.equal(firstResult.structuredContent.recorded, false);
+  assert.equal(firstResult.structuredContent.reason, "duplicate");
+
+  // Now the 5th slot succeeds, and the 6th is rate-limited.
+  nextReply = { recorded: true, id: "r-5", files: ["src/retry.ts"], citations: 1 };
+  const fifth = await tools.call("propose_rule", proposeArgs, signal);
+  assert.equal(fifth.structuredContent.recorded, true);
+  assert.equal(fifth.structuredContent.id, "r-5");
+  assert.equal(brokerCalls, 6);
+
+  const sixth = await tools.call("propose_rule", proposeArgs, signal);
+  assert.equal(brokerCalls, 6);
+  assert.equal(sixth.structuredContent.recorded, false);
+  assert.equal(sixth.structuredContent.reason, "rate_limited");
+});
+
 test("why_file and search_knowledge schemas document includeAll as audit/debug only", () => {
   const expected = "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.";
   const definitions = registry().list();

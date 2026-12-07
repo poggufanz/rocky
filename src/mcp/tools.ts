@@ -2160,6 +2160,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
     }
   };
   let sessionRecordedProposals = 0;
+  let sessionInFlightProposals = 0;
   const resolveKnowledgeId = (value: string): string => knowledgeHandles.get(value)?.raw ?? value;
   return {
     list: () => definitions,
@@ -2182,25 +2183,30 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
       }
       if (name === "propose_rule") {
         const input = parseProposeRuleArgs(args);
-        if (sessionRecordedProposals >= MAX_PROPOSALS_PER_MCP_SESSION) {
+        if (sessionRecordedProposals + sessionInFlightProposals >= MAX_PROPOSALS_PER_MCP_SESSION) {
           return buildResult({
             recorded: false,
             reason: "rate_limited",
             detail: `session proposal budget reached (max ${MAX_PROPOSALS_PER_MCP_SESSION} per session)`,
           });
         }
-        const reply = await options.proposeRuleBroker?.propose(input, signal) ?? { recorded: false, reason: "broker_failed" };
-        if (reply.recorded) sessionRecordedProposals += 1;
-        const opaque = (id: string, path: string): string =>
-          options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
-        return buildResult(reply.recorded
-          ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
-          : {
-            recorded: false,
-            reason: reply.reason,
-            ...(reply.detail === undefined ? {} : { detail: reply.detail }),
-            ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
-          });
+        sessionInFlightProposals += 1;
+        try {
+          const reply = await options.proposeRuleBroker?.propose(input, signal) ?? { recorded: false, reason: "broker_failed" };
+          if (reply.recorded) sessionRecordedProposals += 1;
+          const opaque = (id: string, path: string): string =>
+            options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
+          return buildResult(reply.recorded
+            ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
+            : {
+              recorded: false,
+              reason: reply.reason,
+              ...(reply.detail === undefined ? {} : { detail: reply.detail }),
+              ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
+            });
+        } finally {
+          sessionInFlightProposals -= 1;
+        }
       }
       let pairedCoverage: MemoryCoverage | undefined;
       try {
