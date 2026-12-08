@@ -1089,6 +1089,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         atlas: Default::default(),
         last_viewport_size: None,
         viewport_override: None,
+        custom_caption_override: None,
         legend_anchor_bounds: Default::default(),
         legend_closing_click: false,
         help_popover_open: false,
@@ -1766,6 +1767,129 @@ fn onboarding_rendered_buttons_dispatch_distinct_outcomes_on_click() {
             assert!(sent.is_empty());
         },
     );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn onboarding_version_mismatch_and_native_chrome_render_cleanly() {
+    use crate::i18n::{SetupMsg, UiLang};
+    use crate::onboarding_view::{CheckStatus, OnboardingStep, PlanFailure};
+    use crate::ui::onboarding::OnboardingAction;
+    use crate::ui::theme::ThemeMode;
+    use gpui::{AnyWindowHandle, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+    use rocky_proto::pipe::PROTOCOL_VERSION;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        // Simulate native OS title bar (Linux / macOS): Onboarding must omit the outer strip.
+                        desk.custom_caption_override = Some(false);
+                        desk.ctl.view = View::Onboarding;
+                        desk.ctl.model.set_conn(Conn::VersionMismatch);
+                        desk.onboarding
+                            .open_reopen(OnboardingStep::Verify, 1, View::Agents);
+                        desk.onboarding.plan_not_sent(false);
+                        desk
+                    })
+                })
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            // Draw in both EN and ID and at split (1120 px) & narrow (640 px) widths under native chrome.
+            for (lang, width) in [(UiLang::En, 1120.0), (UiLang::Id, 640.0)] {
+                handle
+                    .update(cx, |desk, _window, cx| {
+                        desk.ctl.ui_lang = lang;
+                        desk.viewport_override = Some((width, 720.0));
+                        assert_eq!(
+                            desk.onboarding.plan_failure,
+                            Some(PlanFailure::NotConnected)
+                        );
+                        let rows = desk.onboarding_checklist();
+                        assert_eq!(rows[0].status, CheckStatus::Failed);
+                        assert_eq!(
+                            rows[0].detail,
+                            SetupMsg::OnboardingDaemonVersionMismatch {
+                                expected: PROTOCOL_VERSION,
+                            }
+                        );
+                        cx.notify();
+                    })
+                    .unwrap();
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            }
+
+            // Under native chrome (`custom_caption == false`), Onboarding never renders the outer TitleBarView.
+            let title_bar = handle
+                .read_with(cx, |desk, _| {
+                    desk.subviews
+                        .as_ref()
+                        .expect("subviews created")
+                        .title_bar
+                        .clone()
+                })
+                .unwrap();
+            assert_eq!(
+                title_bar.read(cx).renders,
+                0,
+                "native-titlebar Onboarding must not render the redundant outer title bar"
+            );
+
+            // ToggleTheme action remains wired and updates theme_mode.
+            handle
+                .update(cx, |desk, _window, cx| {
+                    let initial_mode = desk.theme_mode;
+                    desk.on_onboarding_action(OnboardingAction::ToggleTheme, cx);
+                    assert_eq!(desk.theme_mode, initial_mode.toggle());
+                    assert_ne!(desk.theme_mode, ThemeMode::Dark);
+                    // Switching to custom caption (Windows) renders the outer title bar on Onboarding.
+                    desk.custom_caption_override = Some(true);
+                    cx.notify();
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            assert_eq!(
+                title_bar.read(cx).renders,
+                1,
+                "custom-caption Onboarding (Windows) must still render the outer title bar"
+            );
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
 }
 
 #[test]

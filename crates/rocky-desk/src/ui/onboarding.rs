@@ -5,15 +5,15 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, FontWeight, IntoElement, PathBuilder, ScrollHandle,
-    SharedString, Stateful, Window, canvas, div, img, point, px, relative, rgb, svg,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, IntoElement, ScrollHandle, SharedString,
+    Stateful, Window, div, img, px, relative, rgb, svg,
 };
 
 use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr};
 use crate::onboarding_view::{
     CheckRetryAction, CheckRow, CheckStatus, LegacyHookRow, OnboardingMode, OnboardingModel,
     OnboardingStep, PlanFailure, PlanRow, Stage, TourTab, checklist_has_partial_issue,
-    consent_notes, legacy_hook_label, plan_failure_msg, whats_new_entries,
+    consent_notes, legacy_hook_label, plan_failure_msg_for_conn, whats_new_entries,
 };
 use crate::setup_settings::{Tone, harness_name, home_short};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
@@ -21,9 +21,10 @@ use crate::ui::motion;
 use crate::ui::settings_kit::{self as kit, toggle_row};
 use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::status::dot_el;
-use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::title_bar::mark;
+use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
+use crate::ui::title_bar::{mark, theme_toggle};
 use crate::ui::tooltip::{TooltipSpec, live_tooltip_spec, mono_font};
+use crate::view::Conn;
 
 /// Window width below which the onboarding screen hides the right-hand preview panel.
 pub const ONBOARDING_SPLIT_BELOW: f32 = 820.0;
@@ -33,8 +34,13 @@ const EXAMPLE_CARD_MAX_W: f32 = 380.0;
 const BRAND_MARK_SIZE: f32 = 30.0;
 const CTA_HEIGHT: f32 = 40.0;
 const CTA_RADIUS: f32 = 8.0;
-const STEP_MARKER_SIZE: f32 = 14.0;
-const FAILED_CROSS_BAR_W: f32 = 1.5;
+/// Odd pixel geometry keeps the marker circle, inner dot/SVG icon, and 1 px vertical
+/// connector centered on the exact same integer pixel axis without half-pixel drift.
+const STEP_RAIL_W: f32 = 15.0;
+const STEP_MARKER_SIZE: f32 = 15.0;
+const STEP_DOT_SIZE: f32 = 3.0;
+const STEP_ICON_SIZE: f32 = 9.0;
+const STEP_CONNECTOR_W: f32 = 1.0;
 const PLAN_PATH_MIN_CHARS: usize = 16;
 const MONO_CHAR_ADVANCE_PX: f32 = 7.2;
 /// Group border (2) + row horizontal padding (24) + harness icon (16) + gap (10) + scrollbar reserve (12).
@@ -44,11 +50,45 @@ const FILENAME_TAIL_STEM_CHARS: usize = 4;
 /// Reuses the workspace sidebar's focus-and-bounds reveal tracker for the editorial scroll.
 pub(crate) type OnboardingNavigation = SidebarNavigation;
 
+/// Window chrome and connection context passed into [`onboarding_screen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OnboardingChrome {
+    pub conn: Conn,
+    pub theme_mode: ThemeMode,
+    pub keyboard_nav: bool,
+    pub has_outer_title_bar: bool,
+}
+
+/// Where Onboarding places the theme toggle button depending on platform chrome and split width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnboardingThemeTogglePlacement {
+    /// Already rendered in the outer custom title bar (Windows).
+    TitleBar,
+    /// Anchored in the top-right corner of the split preview pane (Linux/macOS >= 820 px).
+    PreviewCorner,
+    /// Aligned on the right side of the brand header when unsplit (Linux/macOS < 820 px).
+    HeaderInline,
+}
+
+pub(crate) const fn onboarding_theme_toggle_placement(
+    has_outer_title_bar: bool,
+    split: bool,
+) -> OnboardingThemeTogglePlacement {
+    if has_outer_title_bar {
+        OnboardingThemeTogglePlacement::TitleBar
+    } else if split {
+        OnboardingThemeTogglePlacement::PreviewCorner
+    } else {
+        OnboardingThemeTogglePlacement::HeaderInline
+    }
+}
+
 /// Actions the onboarding screen's interactive controls invoke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnboardingAction {
     ToggleAutostart,
     ToggleProposeRule,
+    ToggleTheme,
     ToggleHarness { harness: String, enabled: bool },
     Agree,
     UpgradeApply,
@@ -300,12 +340,12 @@ pub(crate) fn example_evidence(lang: UiLang) -> ExampleEvidence {
     }
 }
 
-fn failed_cross_segments(size: f32) -> [((f32, f32), (f32, f32)); 2] {
-    let center = size / 2.0;
-    let half = size * 0.22;
-    let near = center - half;
-    let far = center + half;
-    [((near, near), (far, far)), ((near, far), (far, near))]
+pub(crate) const fn step_icon_path(kind: ExampleStepKind) -> Option<&'static str> {
+    match kind {
+        ExampleStepKind::Edit | ExampleStepKind::Fix => None,
+        ExampleStepKind::Failed => Some("icons/x.svg"),
+        ExampleStepKind::Pass => Some("icons/check.svg"),
+    }
 }
 
 fn cta_button(
@@ -429,7 +469,7 @@ fn track_control(
         .into_any_element()
 }
 
-fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
+fn brand_header(theme: &ThemePalette, lang: UiLang, trailing: Option<AnyElement>) -> Div {
     let pill = div()
         .flex()
         .flex_none()
@@ -449,7 +489,7 @@ fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
                 .whitespace_nowrap()
                 .child(text(lang, SetupMsg::ConsentLocalOnly)),
         );
-    div()
+    let left = div()
         .flex()
         .flex_wrap()
         .items_center()
@@ -469,7 +509,18 @@ fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
                         .child(crate::ui::title_bar::BRAND_WORDMARK),
                 ),
         )
-        .child(pill)
+        .child(pill);
+    let mut row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .w_full()
+        .child(left);
+    if let Some(trailing) = trailing {
+        row = row.child(div().flex_none().child(trailing));
+    }
+    row
 }
 
 fn plan_row(
@@ -750,70 +801,44 @@ fn propose_rule_group<T: 'static>(
 }
 
 fn step_marker(theme: &ThemePalette, kind: ExampleStepKind) -> Div {
+    let base = div()
+        .size(px(STEP_MARKER_SIZE))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .border_hairline();
     match kind {
-        ExampleStepKind::Edit | ExampleStepKind::Fix => div()
-            .size(px(STEP_MARKER_SIZE))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_none()
+        ExampleStepKind::Edit | ExampleStepKind::Fix => base
             .bg(rgb(theme.bg_surface))
-            .border_hairline()
             .border_color(rgb(theme.border_strong))
             .child(
                 div()
-                    .size(px(4.0))
+                    .size(px(STEP_DOT_SIZE))
                     .rounded_full()
                     .bg(rgb(theme.text_secondary)),
             ),
-        ExampleStepKind::Failed => {
-            let color = rgb(theme.status_failed.fg);
-            div()
-                .relative()
-                .size(px(STEP_MARKER_SIZE))
-                .rounded_full()
-                .flex_none()
-                .bg(rgb(theme.bg_surface))
-                .border(px(1.5))
-                .border_color(color)
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, (), window, _| {
-                            let at =
-                                |(x, y)| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
-                            for (a, b) in failed_cross_segments(STEP_MARKER_SIZE) {
-                                let mut path = PathBuilder::stroke(px(FAILED_CROSS_BAR_W));
-                                path.move_to(at(a));
-                                path.line_to(at(b));
-                                if let Ok(path) = path.build() {
-                                    window.paint_path(path, color);
-                                }
-                            }
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size(px(STEP_MARKER_SIZE)),
-                )
-        }
-        ExampleStepKind::Pass => div()
-            .size(px(STEP_MARKER_SIZE))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_none()
+        ExampleStepKind::Failed => base
+            .bg(rgb(theme.status_failed.bg))
+            .border_color(rgb(theme.status_failed.dot))
+            .child(
+                svg()
+                    .path(step_icon_path(kind).expect("failed step has SVG icon"))
+                    .size(px(STEP_ICON_SIZE))
+                    .flex_none()
+                    .text_color(rgb(theme.status_failed.fg)),
+            ),
+        ExampleStepKind::Pass => base
             .bg(rgb(theme.status_done.bg))
-            .border_hairline()
             .border_color(rgb(theme.status_done.dot))
-            .text_size(px(9.0))
-            .line_height(relative(1.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme.status_done.fg))
-            .child("\u{2713}"),
+            .child(
+                svg()
+                    .path(step_icon_path(kind).expect("pass step has SVG icon"))
+                    .size(px(STEP_ICON_SIZE))
+                    .flex_none()
+                    .text_color(rgb(theme.status_done.fg)),
+            ),
     }
 }
 
@@ -844,7 +869,7 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
             ExampleStepKind::Edit | ExampleStepKind::Fix => theme.text_primary,
         };
         let mut rail = div()
-            .w(px(16.0))
+            .w(px(STEP_RAIL_W))
             .flex_none()
             .flex()
             .flex_col()
@@ -853,7 +878,7 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         if has_line {
             rail = rail.child(
                 div()
-                    .w(px(1.0))
+                    .w(px(STEP_CONNECTOR_W))
                     .flex_1()
                     .min_h(px(10.0))
                     .bg(rgb(theme.border_strong)),
@@ -864,10 +889,11 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
             div()
                 .font_family(mono_font())
                 .text_size(px(11.5))
+                .line_height(px(STEP_MARKER_SIZE))
                 .text_color(rgb(label_color)),
         ));
         if has_line {
-            text_cell = text_cell.pb(px(8.0));
+            text_cell = text_cell.pb(px(10.0));
         }
         steps = steps.child(div().flex().gap(px(8.0)).child(rail).child(text_cell));
     }
@@ -1165,7 +1191,12 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
     }
 }
 
-fn preview_panel(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) -> Div {
+fn preview_panel(
+    theme: &ThemePalette,
+    model: &OnboardingModel,
+    lang: UiLang,
+    corner_control: Option<AnyElement>,
+) -> Div {
     let card = match model.step {
         OnboardingStep::Tour => tour_preview_card(theme, lang, model.tour_tab),
         OnboardingStep::WhatsNew => tour_preview_card(theme, lang, TourTab::AttentionRules),
@@ -1180,7 +1211,7 @@ fn preview_panel(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) ->
             model.step, model.tour_tab
         )),
     );
-    div()
+    let mut panel = div()
         .relative()
         .flex()
         .flex_none()
@@ -1195,7 +1226,17 @@ fn preview_panel(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) ->
         .bg(rgb(theme.bg_shell))
         .border_l_hairline()
         .border_color(theme.border_subtle)
-        .child(card)
+        .child(card);
+    if let Some(control) = corner_control {
+        panel = panel.child(
+            div()
+                .absolute()
+                .top(px(12.0))
+                .right(px(12.0))
+                .child(control),
+        );
+    }
+    panel
 }
 
 fn editorial_panel_shell(
@@ -1266,6 +1307,7 @@ fn heading_block(theme: &ThemePalette, title: String, subtitle: String) -> Div {
 fn plan_failure_banner<T: 'static>(
     theme: &'static ThemePalette,
     model: &OnboardingModel,
+    conn: Conn,
     lang: UiLang,
     nav: &mut OnboardingNavigation,
     window: &mut Window,
@@ -1277,13 +1319,28 @@ fn plan_failure_banner<T: 'static>(
         div()
             .text_size(px(13.5))
             .text_color(rgb(theme.status_failed.fg))
-            .child(text(lang, plan_failure_msg(failure))),
+            .child(text(lang, plan_failure_msg_for_conn(failure, conn))),
     );
-    if failure == PlanFailure::TimedOut {
-        let click = make_click(OnboardingAction::RetryPlan, cx, on_action);
+    let banner_retry = if failure == PlanFailure::TimedOut {
+        Some(("onboarding-retry-plan", OnboardingAction::RetryPlan))
+    } else if failure == PlanFailure::NotConnected
+        && conn.is_inactive()
+        && model.mode == OnboardingMode::Fresh
+        && model.step == OnboardingStep::Setup
+    {
+        // Fresh Step 1 has no checklist rows yet, so offer Retry directly beside the error copy.
+        Some((
+            "onboarding-retry-connect",
+            OnboardingAction::RetryCheck(CheckRetryAction::Reconnect),
+        ))
+    } else {
+        None
+    };
+    if let Some((btn_id, action)) = banner_retry {
+        let click = make_click(action, cx, on_action);
         let btn = kit::button(
             theme,
-            SharedString::from("onboarding-retry-plan"),
+            SharedString::from(btn_id),
             text(lang, SetupMsg::RemoveRetry),
             kit::Weight::Normal,
             true,
@@ -1292,14 +1349,7 @@ fn plan_failure_banner<T: 'static>(
         .min_h(px(28.0))
         .min_w(px(24.0));
         row = row.child(track_control(
-            "onboarding-retry-plan",
-            true,
-            false,
-            btn,
-            click,
-            nav,
-            window,
-            cx,
+            btn_id, true, false, btn, click, nav, window, cx,
         ));
     }
     Some(row)
@@ -1474,6 +1524,7 @@ pub(crate) fn onboarding_screen<T: 'static>(
     theme: &'static ThemePalette,
     model: &OnboardingModel,
     checklist: &[CheckRow; 4],
+    chrome: OnboardingChrome,
     lang: UiLang,
     width: f32,
     home: Option<&str>,
@@ -1485,6 +1536,18 @@ pub(crate) fn onboarding_screen<T: 'static>(
     let split = onboarding_split(width);
     let path_budget = plan_path_budget(width);
     let mut nav = OnboardingNavigation::default();
+    let toggle_placement = onboarding_theme_toggle_placement(chrome.has_outer_title_bar, split);
+    let make_theme_toggle = |cx: &mut Context<T>| {
+        theme_toggle(
+            lang,
+            chrome.theme_mode,
+            chrome.keyboard_nav,
+            cx.listener(move |this, _, _, cx| on_action(this, OnboardingAction::ToggleTheme, cx)),
+        )
+        .into_any_element()
+    };
+    let header_trailing = (toggle_placement == OnboardingThemeTogglePlacement::HeaderInline)
+        .then(|| make_theme_toggle(cx));
 
     let mut content = div()
         .flex()
@@ -1493,7 +1556,7 @@ pub(crate) fn onboarding_screen<T: 'static>(
         .w_full()
         .max_w(px(EDITORIAL_MAX_W))
         .gap(px(14.0))
-        .child(brand_header(theme, lang));
+        .child(brand_header(theme, lang, header_trailing));
 
     if model.mode == OnboardingMode::Reopen {
         content = content
@@ -1531,7 +1594,16 @@ pub(crate) fn onboarding_screen<T: 'static>(
         content = content.child(heading_block(theme, heading, subtitle));
     }
 
-    if let Some(fail) = plan_failure_banner(theme, model, lang, &mut nav, window, cx, on_action) {
+    if let Some(fail) = plan_failure_banner(
+        theme,
+        model,
+        chrome.conn,
+        lang,
+        &mut nav,
+        window,
+        cx,
+        on_action,
+    ) {
         content = content.child(fail);
     }
     if matches!(model.step, OnboardingStep::Setup | OnboardingStep::Verify)
@@ -2084,7 +2156,9 @@ pub(crate) fn onboarding_screen<T: 'static>(
         content,
     ));
     if split {
-        root = root.child(preview_panel(theme, model, lang));
+        let corner_control = (toggle_placement == OnboardingThemeTogglePlacement::PreviewCorner)
+            .then(|| make_theme_toggle(cx));
+        root = root.child(preview_panel(theme, model, lang, corner_control));
     }
     (root, nav)
 }
@@ -2184,6 +2258,77 @@ mod tests {
                 for tab in TourTab::ALL {
                     let _ = tour_preview_card(theme, lang, tab);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn onboarding_theme_toggle_placement_covers_native_and_custom_titlebars() {
+        // Linux / macOS (native OS title bar -> no outer custom title bar strip on Onboarding).
+        assert_eq!(
+            onboarding_theme_toggle_placement(false, true),
+            OnboardingThemeTogglePlacement::PreviewCorner
+        );
+        assert_eq!(
+            onboarding_theme_toggle_placement(false, false),
+            OnboardingThemeTogglePlacement::HeaderInline
+        );
+        // Windows (custom title bar owns the theme toggle alongside window buttons).
+        assert_eq!(
+            onboarding_theme_toggle_placement(true, true),
+            OnboardingThemeTogglePlacement::TitleBar
+        );
+        assert_eq!(
+            onboarding_theme_toggle_placement(true, false),
+            OnboardingThemeTogglePlacement::TitleBar
+        );
+    }
+
+    #[test]
+    fn example_card_markers_and_connector_share_exact_integer_center_axis() {
+        use gpui::AssetSource;
+
+        // Odd-width geometry guarantees exact integer offsets around one shared center pixel.
+        assert_eq!(STEP_RAIL_W, STEP_MARKER_SIZE);
+        let marker_offset = (STEP_RAIL_W - STEP_MARKER_SIZE) / 2.0;
+        let connector_offset = (STEP_RAIL_W - STEP_CONNECTOR_W) / 2.0;
+        let inner_box = STEP_MARKER_SIZE - 2.0;
+        let dot_offset = (inner_box - STEP_DOT_SIZE) / 2.0;
+        let icon_offset = (inner_box - STEP_ICON_SIZE) / 2.0;
+
+        assert_eq!(marker_offset.fract(), 0.0);
+        assert_eq!(connector_offset.fract(), 0.0);
+        assert_eq!(dot_offset.fract(), 0.0);
+        assert_eq!(icon_offset.fract(), 0.0);
+
+        let axis = STEP_RAIL_W / 2.0;
+        assert_eq!(marker_offset + STEP_MARKER_SIZE / 2.0, axis);
+        assert_eq!(connector_offset + STEP_CONNECTOR_W / 2.0, axis);
+        assert_eq!(1.0 + dot_offset + STEP_DOT_SIZE / 2.0, axis);
+        assert_eq!(1.0 + icon_offset + STEP_ICON_SIZE / 2.0, axis);
+
+        // Failed and Pass steps use crisp embedded SVGs instead of clipped canvas paths or font glyphs.
+        for (kind, expected_path) in [
+            (ExampleStepKind::Edit, None),
+            (ExampleStepKind::Fix, None),
+            (ExampleStepKind::Failed, Some("icons/x.svg")),
+            (ExampleStepKind::Pass, Some("icons/check.svg")),
+        ] {
+            assert_eq!(step_icon_path(kind), expected_path);
+            if let Some(path) = expected_path {
+                let bytes = crate::assets::DeskAssets
+                    .load(path)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing embedded asset {path}"));
+                let svg_src = std::str::from_utf8(&bytes).unwrap();
+                assert!(svg_src.contains("<svg"), "{path} must be valid SVG");
+                assert!(svg_src.contains("viewBox=\"0 0 24 24\""));
+            }
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let mut marker = step_marker(mode.palette(), kind);
+                let style = marker.style();
+                assert_eq!(style.size.width, Some(px(STEP_MARKER_SIZE).into()));
+                assert_eq!(style.size.height, Some(px(STEP_MARKER_SIZE).into()));
             }
         }
     }

@@ -360,6 +360,8 @@ struct DeskView {
     last_viewport_size: Option<(f32, f32)>,
     #[cfg(test)]
     viewport_override: Option<(f32, f32)>,
+    #[cfg(test)]
+    custom_caption_override: Option<bool>,
     /// Measured window bounds of the `?` legend button for popover placement.
     legend_anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// True when the current left mouse-down on `?` started while the legend was open.

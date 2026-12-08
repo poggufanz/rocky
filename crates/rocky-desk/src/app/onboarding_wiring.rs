@@ -262,6 +262,10 @@ impl DeskView {
                     cx.notify();
                 }
             }
+            OnboardingAction::ToggleTheme => {
+                self.set_theme_pref(crate::theme_pref::explicit(self.theme_mode.toggle()));
+                cx.notify();
+            }
             OnboardingAction::ToggleHarness { harness, enabled } => {
                 let kind = SetupSettings::harness_request(&harness, enabled);
                 self.start_request(kind);

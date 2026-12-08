@@ -39,6 +39,16 @@ pub const fn custom_caption() -> bool {
     cfg!(windows)
 }
 
+/// Whether the outer top bar should be rendered above the current view.
+///
+/// Platforms with a custom caption (Windows) always keep the bar for its drag
+/// handle and window buttons. Platforms with a native OS title bar (Linux and
+/// macOS) omit the top bar when the view suppresses the bar brand (Onboarding)
+/// so no empty dark strip sits underneath the native OS title bar.
+pub const fn show_title_bar(show_brand: bool, has_custom_caption: bool) -> bool {
+    has_custom_caption || show_brand
+}
+
 /// The mark from the app icon, decoded once.
 pub(crate) fn mark() -> Arc<Image> {
     static MARK: OnceLock<Arc<Image>> = OnceLock::new();
@@ -76,7 +86,12 @@ pub fn title_bar(
     }
     bar = bar
         .child(drag(div().id("title-drag").flex_1().h_full(), caption))
-        .child(theme_toggle(lang, theme_mode, keyboard_nav, on_toggle));
+        .child(div().flex_none().mr(px(8.0)).child(theme_toggle(
+            lang,
+            theme_mode,
+            keyboard_nav,
+            on_toggle,
+        )));
     if caption {
         bar = bar.child(caption_buttons(theme, window));
     }
@@ -124,7 +139,7 @@ fn theme_toggle_id(mode: ThemeMode) -> SharedString {
     })
 }
 
-fn theme_toggle(
+pub(crate) fn theme_toggle(
     lang: UiLang,
     mode: ThemeMode,
     keyboard_nav: bool,
@@ -168,7 +183,6 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeTo
         .tab_index(0)
         .track_focus(focus.read(cx))
         .size(px(28.0))
-        .mr(px(8.0))
         .px_0()
         .flex()
         .items_center()
@@ -279,5 +293,16 @@ mod tests {
             theme_toggle_id(ThemeMode::Dark),
             theme_toggle_id(ThemeMode::Light)
         );
+    }
+
+    #[test]
+    fn title_bar_visibility_skips_empty_strip_on_native_titlebar_onboarding() {
+        // Native OS title bar (Linux / macOS): omit bar on Onboarding (`show_brand = false`)
+        // to avoid a double-titlebar gap, keep it on Workspace / Removed (`show_brand = true`).
+        assert!(!show_title_bar(false, false));
+        assert!(show_title_bar(true, false));
+        // Custom caption (Windows): always keep bar for drag strip and window buttons.
+        assert!(show_title_bar(false, true));
+        assert!(show_title_bar(true, true));
     }
 }

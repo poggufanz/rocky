@@ -47,7 +47,7 @@ use crate::ui::inspector::{INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::motion;
 use crate::ui::notices::setup_diagnostics;
-use crate::ui::onboarding::{OnboardingNavigation, onboarding_screen};
+use crate::ui::onboarding::{OnboardingChrome, OnboardingNavigation, onboarding_screen};
 use crate::ui::pulse_bar::PULSE_BAR_H;
 use crate::ui::rail::{RAIL_W, connections_badge, help_popover};
 use crate::ui::settings_kit as kit;
@@ -58,7 +58,7 @@ use crate::ui::sidebar::{
 };
 use crate::ui::subbar::{SUBBAR_H, activity_controls_fit_subbar, subbar, subbar_title};
 use crate::ui::theme::{HairlineExt, ThemePalette, enter_frame_chrome, hairline};
-use crate::ui::title_bar::{TITLE_BAR_H, Tab};
+use crate::ui::title_bar::{TITLE_BAR_H, Tab, custom_caption, show_title_bar};
 use crate::ui::tooltip::{TooltipOverlayView, back_button, dismiss_tooltip};
 
 pub(super) const PAGE_PADDING: f32 = 12.0;
@@ -391,6 +391,8 @@ impl Render for DeskView {
             tooltip_overlay.update(cx, |v, _| v.dismiss_silently());
         }
         self.last_overlay_blocking_tooltips = overlay_blocking;
+        let show_brand = view != View::Onboarding;
+        let has_outer_title_bar = show_title_bar(show_brand, self.has_custom_caption());
         let (body, nav) = match view {
             View::Onboarding => {
                 let checklist = self.onboarding_checklist();
@@ -398,6 +400,12 @@ impl Render for DeskView {
                     theme,
                     &self.onboarding,
                     &checklist,
+                    OnboardingChrome {
+                        conn: self.ctl.model.conn(),
+                        theme_mode: self.theme_mode,
+                        keyboard_nav: self.keyboard_nav,
+                        has_outer_title_bar,
+                    },
                     lang,
                     width,
                     self.home_dir.as_deref(),
@@ -452,14 +460,6 @@ impl Render for DeskView {
             self.root_focus.focus(window);
         }
 
-        let title_bar_el = cached_view(
-            &self
-                .subviews
-                .as_ref()
-                .expect("subviews initialized")
-                .title_bar,
-            cached_style_title_bar(),
-        );
         let root_sized = div().relative().flex().flex_col();
         #[cfg(test)]
         let root_sized = if let Some((w, h)) = self.viewport_override {
@@ -482,10 +482,20 @@ impl Render for DeskView {
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 this.on_root_key(ev, &nav, window, cx);
-            }))
-            .child(title_bar_el)
-            // A focusable ancestor would claim mouse-down from the Windows caption area.
-            .child(page);
+            }));
+        if has_outer_title_bar {
+            let title_bar_el = cached_view(
+                &self
+                    .subviews
+                    .as_ref()
+                    .expect("subviews initialized")
+                    .title_bar,
+                cached_style_title_bar(),
+            );
+            root = root.child(title_bar_el);
+        }
+        // A focusable ancestor would claim mouse-down from the Windows caption area.
+        root = root.child(page);
 
         if harness_open {
             root = root.child(self.harness_dialog(window, cx));
@@ -507,6 +517,17 @@ impl Render for DeskView {
 }
 
 impl DeskView {
+    fn has_custom_caption(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.custom_caption_override.unwrap_or_else(custom_caption)
+        }
+        #[cfg(not(test))]
+        {
+            custom_caption()
+        }
+    }
+
     fn ensure_tooltip_overlay(
         &mut self,
         window: &mut Window,
@@ -709,18 +730,21 @@ impl DeskView {
         let controls_in_subbar = tab == Tab::Agents && !controls_in_feed && !inbox_focus;
         let conn = self.ctl.model.conn();
 
-        let title_key = TitleBarKey {
-            theme_mode: self.theme_mode,
-            lang,
-            show_brand: view != View::Onboarding,
-            keyboard_nav: self.keyboard_nav,
-            maximized,
-        };
-        title_bar_entity.update(cx, |v, cx| {
-            if v.sync(title_key) {
-                cx.notify();
-            }
-        });
+        let show_brand = view != View::Onboarding;
+        if show_title_bar(show_brand, self.has_custom_caption()) {
+            let title_key = TitleBarKey {
+                theme_mode: self.theme_mode,
+                lang,
+                show_brand,
+                keyboard_nav: self.keyboard_nav,
+                maximized,
+            };
+            title_bar_entity.update(cx, |v, cx| {
+                if v.sync(title_key) {
+                    cx.notify();
+                }
+            });
+        }
 
         if matches!(view, View::Onboarding | View::Removed) {
             return;
