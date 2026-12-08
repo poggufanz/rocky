@@ -34,6 +34,7 @@ use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
 use crate::desklog::LogOnce;
 use crate::flow_model::ProjectsCache;
 use crate::i18n::{Msg, UiLang, resolve_lang};
+use crate::inbox_model::InboxModel;
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
 use crate::now_model::{LiveSelection, SessionLinger, TimelineFetch};
@@ -61,6 +62,7 @@ mod atlas_wiring;
 mod autostart_wiring;
 mod cards_wiring;
 mod inbox;
+mod inbox_wiring;
 mod notifications;
 mod onboarding_wiring;
 mod panels;
@@ -271,6 +273,8 @@ struct DeskView {
     last_target: Option<QuoteLang>,
     /// Paginated, searchable change cards list state.
     cards: WorkspaceCards,
+    /// Protocol v10 two-lane Inbox attention router state.
+    attention: InboxModel,
     /// Cached scoped timestamps/statuses driving the two-hour Pulse bar.
     pulse_cache: PulseCache,
     /// Revision-memoized workspace project & session projection.
@@ -502,6 +506,7 @@ impl DeskView {
 
     fn clear_detail(&mut self) {
         self.clear_live_detail();
+        self.attention.clear_selection();
         self.detail_revision = self.detail_revision.wrapping_add(1);
         cards_nav::back_from_detail(
             &mut self.ctl.view,
@@ -548,10 +553,15 @@ impl DeskView {
             WorkspaceAction::Filter(filter) => {
                 self.activity_filter = filter;
                 self.select_tab(Tab::Agents, window, cx);
+                self.sync_inbox_scope_after_filter();
             }
             WorkspaceAction::Project(project) => self.select_scope(project, None, window),
             WorkspaceAction::Session(project, session) => {
                 self.select_scope(Some(project), Some(session), window);
+            }
+            WorkspaceAction::InboxFocus => {
+                self.enter_inbox_focus(window, cx);
+                return;
             }
             WorkspaceAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             WorkspaceAction::ToggleProjects => {
@@ -634,8 +644,14 @@ impl DeskView {
             self.flow_project.clone_from(&project);
         }
         self.workspace_state
-            .select_scope(project, session, &mut self.ctl.view);
+            .select_scope(project.clone(), session, &mut self.ctl.view);
         self.clear_detail();
+        if self
+            .attention
+            .set_repo_scope(project.as_ref().map(|p| p.0.clone()))
+        {
+            self.request_inbox_query();
+        }
         self.harness_modal = HarnessModal::Closed;
         self.atlas.session = None;
         self.atlas.step = None;

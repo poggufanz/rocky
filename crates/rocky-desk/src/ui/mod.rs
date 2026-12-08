@@ -7,6 +7,7 @@ pub mod cards_view;
 pub mod flow_view;
 pub mod harness;
 pub mod harness_modal;
+pub mod inbox_dock;
 pub mod inspector;
 pub mod modal;
 pub mod motion;

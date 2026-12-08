@@ -152,6 +152,7 @@ pub(crate) struct Selection<'a> {
     pub preview: Option<&'a ActivitySummary>,
     pub harness: Option<&'a str>,
     pub grace: Option<GraceState>,
+    pub inbox_banner: Option<AnyElement>,
 }
 
 fn side_slot(theme: &ThemePalette) -> Div {
@@ -350,6 +351,11 @@ pub(crate) fn inspector<T: 'static>(
         }));
 
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
+
+    // 1b. Optional Inbox Risky Change action strip when opened from Lane 1.
+    if let Some(banner) = selection.inbox_banner {
+        content = content.child(banner);
+    }
 
     // 2. Properties.
     if let Some(summary) = summary {

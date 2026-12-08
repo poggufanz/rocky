@@ -14,6 +14,7 @@ pub mod desklog;
 pub mod flow_model;
 pub mod i18n;
 pub mod icons;
+pub mod inbox_model;
 pub mod notified;
 pub mod notify;
 pub mod now_model;

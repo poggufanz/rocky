@@ -55,6 +55,7 @@ pub(crate) struct Activity<'a> {
 pub(crate) enum FeedItem {
     ControlsInFeed,
     Banners,
+    InboxDock,
     GroupHeading {
         group: StatusFilter,
         count: usize,
@@ -76,16 +77,24 @@ pub(crate) fn build_feed_items(
     filter: StatusFilter,
     controls_in_feed: bool,
     has_banners: bool,
+    has_inbox_dock: bool,
+    inbox_focus: bool,
     has_more: bool,
 ) -> (Vec<FeedItem>, Vec<ActivityId>, Vec<usize>) {
     let mut items = Vec::new();
     let mut rows = Vec::new();
     let mut row_to_feed_index = Vec::new();
-    if controls_in_feed {
+    if controls_in_feed && !inbox_focus {
         items.push(FeedItem::ControlsInFeed);
     }
     if has_banners {
         items.push(FeedItem::Banners);
+    }
+    if has_inbox_dock {
+        items.push(FeedItem::InboxDock);
+    }
+    if inbox_focus {
+        return (items, rows, row_to_feed_index);
     }
     let mut first_section = true;
     for (group, group_rows) in groups.visible(filter) {
@@ -782,5 +791,41 @@ mod tests {
             ),
             card_text(UiLang::En, &CardMsg::Loading)
         );
+    }
+
+    #[test]
+    fn build_feed_items_places_inbox_dock_above_feed_and_hides_feed_in_focus_mode() {
+        let groups = ActivityGroups::default();
+
+        // Auto-hidden when has_inbox_dock is false.
+        let (hidden, _, _) = build_feed_items(
+            &groups,
+            StatusFilter::All,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(hidden, vec![FeedItem::EmptyState]);
+
+        // Placed before normal feed items when visible.
+        let (with_dock, _, _) =
+            build_feed_items(&groups, StatusFilter::All, true, true, true, false, false);
+        assert_eq!(
+            with_dock,
+            vec![
+                FeedItem::ControlsInFeed,
+                FeedItem::Banners,
+                FeedItem::InboxDock,
+                FeedItem::EmptyState,
+            ]
+        );
+
+        // Inbox focus mode shows only banners + dock (no normal feed cards or activity controls).
+        let (focused, rows, _) =
+            build_feed_items(&groups, StatusFilter::All, true, true, true, true, true);
+        assert_eq!(focused, vec![FeedItem::Banners, FeedItem::InboxDock]);
+        assert!(rows.is_empty());
     }
 }

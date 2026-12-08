@@ -9,7 +9,7 @@ use gpui::{
 use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
-use crate::i18n::{Msg, SetupMsg, UiLang, tr};
+use crate::i18n::{InboxMsg, Msg, SetupMsg, UiLang, inbox_text, tr};
 use crate::ui::motion;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
 use crate::ui::theme::{HairlineExt, ThemePalette};
@@ -80,6 +80,12 @@ pub fn connections_badge(notices: usize, conn_error: bool) -> Option<Status> {
     }
 }
 
+/// Lightweight attention indicator shown on the Activity rail icon when
+/// `risky_count + triage_count > 0`.
+pub fn activity_badge(risky_count: u32, triage_count: u32) -> Option<Status> {
+    (risky_count.saturating_add(triage_count) > 0).then_some(Status::NeedsYou)
+}
+
 fn rail_id(item: RailItem) -> &'static str {
     match item {
         RailItem::Activity => "rail-activity",
@@ -122,9 +128,15 @@ fn rail_tooltip_lines(
     lang: UiLang,
     badge: Option<Status>,
     summary: &str,
+    inbox_count: u32,
 ) -> Vec<TooltipLine> {
     let mut lines = vec![TooltipLine::text(rail_tooltip(item, lang, summary))];
-    if item == RailItem::Connections
+    if item == RailItem::Activity && inbox_count > 0 {
+        lines.push(TooltipLine::text(inbox_text(
+            lang,
+            &InboxMsg::RailAttentionTooltip { n: inbox_count },
+        )));
+    } else if item == RailItem::Connections
         && let Some(status) = badge
     {
         lines.push(TooltipLine::text(tr(lang, &Msg::Status(status))));
@@ -261,6 +273,7 @@ pub fn rail<T: 'static>(
     lang: UiLang,
     tab: Tab,
     badge: Option<Status>,
+    activity_inbox_count: u32,
     summary: String,
     help_open: bool,
     cx: &mut Context<T>,
@@ -270,7 +283,11 @@ pub fn rail<T: 'static>(
     let mut top = div().flex().flex_col().items_center().w_full().gap(px(4.0));
     let mut bottom = div().flex().flex_col().items_center().w_full().gap(px(4.0));
     for item in rail_items() {
-        let item_badge = (item == RailItem::Connections).then_some(badge).flatten();
+        let item_badge = match item {
+            RailItem::Activity => activity_badge(activity_inbox_count, 0),
+            RailItem::Connections => badge,
+            _ => None,
+        };
         let row = rail_button(
             theme,
             RailButton {
@@ -278,7 +295,7 @@ pub fn rail<T: 'static>(
                 active: item == active,
                 highlight: item == RailItem::Help && help_open,
                 badge: item_badge,
-                tooltip: rail_tooltip_lines(item, lang, item_badge, &summary),
+                tooltip: rail_tooltip_lines(item, lang, item_badge, &summary, activity_inbox_count),
             },
             cx,
             on,
@@ -480,6 +497,47 @@ mod tests {
     }
 
     #[test]
+    fn activity_badge_and_tooltip_reflect_inbox_attention_counts() {
+        assert_eq!(activity_badge(0, 0), None);
+        assert_eq!(activity_badge(1, 0), Some(Status::NeedsYou));
+        assert_eq!(activity_badge(0, 2), Some(Status::NeedsYou));
+        assert_eq!(activity_badge(3, 2), Some(Status::NeedsYou));
+
+        let en_clear = rail_tooltip_lines(RailItem::Activity, UiLang::En, None, "", 0);
+        assert_eq!(en_clear, vec![TooltipLine::text("Activity")]);
+
+        let en_busy = rail_tooltip_lines(
+            RailItem::Activity,
+            UiLang::En,
+            Some(Status::NeedsYou),
+            "",
+            3,
+        );
+        assert_eq!(
+            en_busy,
+            vec![
+                TooltipLine::text("Activity"),
+                TooltipLine::text("3 items need attention"),
+            ]
+        );
+
+        let id_busy = rail_tooltip_lines(
+            RailItem::Activity,
+            UiLang::Id,
+            Some(Status::NeedsYou),
+            "",
+            2,
+        );
+        assert_eq!(
+            id_busy,
+            vec![
+                TooltipLine::text("Aktivitas"),
+                TooltipLine::text("2 item perlu perhatianmu"),
+            ]
+        );
+    }
+
+    #[test]
     fn rail_items_order_and_tooltips_match_user_facing_labels() {
         assert_eq!(
             rail_items(),
@@ -548,11 +606,21 @@ mod tests {
                 "gagal",
             ),
         ] {
-            let clean = rail_tooltip_lines(RailItem::Connections, lang, None, summary);
-            let notice =
-                rail_tooltip_lines(RailItem::Connections, lang, Some(Status::NeedsYou), summary);
-            let failed =
-                rail_tooltip_lines(RailItem::Connections, lang, Some(Status::Failed), summary);
+            let clean = rail_tooltip_lines(RailItem::Connections, lang, None, summary, 0);
+            let notice = rail_tooltip_lines(
+                RailItem::Connections,
+                lang,
+                Some(Status::NeedsYou),
+                summary,
+                0,
+            );
+            let failed = rail_tooltip_lines(
+                RailItem::Connections,
+                lang,
+                Some(Status::Failed),
+                summary,
+                0,
+            );
 
             assert_eq!(clean.len(), 1);
             assert_eq!(notice.len(), 2);

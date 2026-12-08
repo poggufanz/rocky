@@ -17,7 +17,7 @@ use crate::cards_model::{ActivityGroups, StatusFilter, TooltipLine};
 use crate::cards_nav::reveal_row_offset;
 use crate::clock::relative_time;
 use crate::flow_model::{SessionTab, WorkspaceProject, remember_flow_project, session_tabs};
-use crate::i18n::{Msg, UiLang, tr, workspace_text};
+use crate::i18n::{InboxMsg, Msg, UiLang, inbox_text, tr, workspace_text};
 use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme, session_badge_tooltip};
 use crate::ui::settings_kit as kit;
@@ -47,6 +47,7 @@ pub enum WorkspaceAction {
     Filter(StatusFilter),
     Project(Option<ProjectId>),
     Session(ProjectId, String),
+    InboxFocus,
     ToggleSidebar,
     ToggleProjects,
     ToggleEarlier,
@@ -589,6 +590,10 @@ pub(crate) struct Sidebar<'a> {
     pub conn: Conn,
     /// Agents the daemon reports as active, independent of the Activity search and scope.
     pub active_agents: usize,
+    /// Global active inbox attention count (`risky_count + triage_count`).
+    pub inbox_count: u32,
+    /// True when the user opened Inbox focus mode from the top Activity sidebar shortcut.
+    pub inbox_focus: bool,
     pub projects: &'a [WorkspaceProject],
     pub timeline_project: Option<&'a WorkspaceProject>,
     pub project: Option<&'a ProjectId>,
@@ -677,6 +682,65 @@ fn sidebar_labels(lang: UiLang) -> SidebarLabels {
     }
 }
 
+/// Formatted bilingual label for the top Activity sidebar Inbox shortcut.
+pub fn inbox_shortcut_label(lang: UiLang, count: u32) -> String {
+    inbox_text(lang, &InboxMsg::NeedsAttentionCount { n: count })
+}
+
+fn inbox_shortcut_row<T: 'static>(
+    data: &Sidebar<'_>,
+    theme: &'static ThemePalette,
+    nav: &mut SidebarNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let selected = data.active == Tab::Agents && data.inbox_focus;
+    let (index, focus) = nav.register("workspace-inbox-focus", window, cx);
+    let dot_color = if data.inbox_count > 0 {
+        theme.status_attention.dot
+    } else {
+        theme.text_muted
+    };
+    let count_fg = if data.inbox_count > 0 {
+        theme.status_attention.fg
+    } else {
+        theme.text_secondary
+    };
+    let tooltip_lines = if data.inbox_count > 0 {
+        vec![TooltipLine::text(inbox_shortcut_label(
+            data.lang,
+            data.inbox_count,
+        ))]
+    } else {
+        vec![
+            TooltipLine::text(inbox_shortcut_label(data.lang, 0)),
+            TooltipLine::text(inbox_text(data.lang, &InboxMsg::SidebarFocusTooltipClear)),
+        ]
+    };
+    let tooltip = TooltipSpec::from_lines(tooltip_lines).with_tone(if data.inbox_count > 0 {
+        TooltipTone::Live
+    } else {
+        TooltipTone::Neutral
+    });
+    let row = sidebar_row(theme, "workspace-inbox-focus", selected)
+        .track_focus(&focus)
+        .child(dot_el(dot_color))
+        .child(row_text(
+            theme,
+            inbox_text(data.lang, &InboxMsg::NeedsAttention),
+            selected,
+        ))
+        .child(count_badge(theme, count_fg, data.inbox_count as usize))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(this, WorkspaceAction::InboxFocus, window, cx);
+        }));
+    nav.capture_row(
+        index,
+        live_tooltip_spec("workspace-inbox-focus:tooltip", theme, tooltip, row),
+    )
+}
+
 fn activity_sections<T: 'static>(
     data: &Sidebar<'_>,
     theme: &'static ThemePalette,
@@ -712,13 +776,19 @@ fn activity_sections<T: 'static>(
                 )
                 .child(daemon_indicator(theme, data)),
         );
-    } else {
-        repos = repos.child(heading(theme, repos_label));
     }
 
     let mut body = div().flex().flex_col().gap(px(12.0));
     if !data.compact || data.show_projects {
-        let all_selected = data.active != Tab::Settings && data.project.is_none();
+        let inbox_row = inbox_shortcut_row(data, theme, nav, window, cx, on);
+        if data.compact {
+            repos = repos.child(inbox_row);
+        } else {
+            body = body.child(div().flex().flex_col().gap(px(2.0)).child(inbox_row));
+            repos = repos.child(heading(theme, repos_label));
+        }
+        let all_selected =
+            data.active != Tab::Settings && !data.inbox_focus && data.project.is_none();
         let (index, focus) = nav.register("workspace-all-projects", window, cx);
         let all_row = sidebar_row(theme, "workspace-all-projects", all_selected)
             .track_focus(&focus)
@@ -729,6 +799,7 @@ fn activity_sections<T: 'static>(
         repos = repos.child(nav.capture_row(index, all_row));
         for project in data.projects {
             let selected = data.active != Tab::Settings
+                && !data.inbox_focus
                 && data.project == Some(&project.id)
                 && data.session.is_none();
             repos = repos.child(repo_row(
@@ -1895,5 +1966,13 @@ mod tests {
             assert!(tip.sync(dark, &lines));
             assert!(!tip.sync(dark, &lines));
         }
+    }
+
+    #[test]
+    fn inbox_shortcut_label_renders_bilingual_counts() {
+        assert_eq!(inbox_shortcut_label(UiLang::En, 0), "Needs attention (0)");
+        assert_eq!(inbox_shortcut_label(UiLang::En, 4), "Needs attention (4)");
+        assert_eq!(inbox_shortcut_label(UiLang::Id, 0), "Perlu perhatianmu (0)");
+        assert_eq!(inbox_shortcut_label(UiLang::Id, 4), "Perlu perhatianmu (4)");
     }
 }

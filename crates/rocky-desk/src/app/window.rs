@@ -22,6 +22,7 @@ use crate::connect::ConnectDone;
 use crate::desklog::LogOnce;
 use crate::i18n::{Msg, detect_ui_lang, tr};
 use crate::icons::tray_icon;
+use crate::inbox_model::InboxModel;
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
 use crate::now_model::TimelineFetch;
@@ -270,6 +271,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 translate: TranslateFlow::default(),
                 last_target: None,
                 cards: Default::default(),
+                attention: InboxModel::new(),
                 pulse_cache: Default::default(),
                 projects_cache: Default::default(),
                 activity_cache: Default::default(),
