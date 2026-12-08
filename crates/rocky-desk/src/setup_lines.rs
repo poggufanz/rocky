@@ -149,6 +149,7 @@ mod tests {
             cli_missing: None,
             version_mismatch: false,
             targets,
+            ..SetupHealth::default()
         }
     }
 

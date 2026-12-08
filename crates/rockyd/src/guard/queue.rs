@@ -123,6 +123,7 @@ impl Guard {
             Ok(result) => result,
             Err(err) => return vec![ack_error(token, id, &err)],
         };
+        self.record_propose_rule(&result);
         let msg = match action {
             SetupAction::Plan => ServerMsg::ConsentPlan {
                 id,
@@ -130,6 +131,9 @@ impl Guard {
                 targets: result.targets,
                 harness_off: result.harness_off,
                 shell_hook: result.shell_hook,
+                propose_rule_enabled: result.propose_rule_enabled,
+                propose_rule_env_override: result.propose_rule_env_override,
+                legacy_hooks: result.legacy_hooks,
             },
             SetupAction::RepoList => ServerMsg::RepoList {
                 id,
@@ -143,6 +147,7 @@ impl Guard {
                 None => ack(id, Ok(())),
             },
             SetupAction::ShellOn | SetupAction::ShellOff => ack(id, Ok(())),
+            SetupAction::ProposeRule { .. } => setup_ack(id, Ok(()), 0, result.notes),
             SetupAction::Remove => {
                 let outcome = removal_outcome(&result.targets);
                 self.targets = result.targets;
@@ -263,6 +268,7 @@ impl Guard {
     ) -> Vec<Effect> {
         match out {
             Ok(result) => {
+                self.record_propose_rule(&result);
                 self.targets = result.targets;
                 let count = result.notes.len();
                 if count == 0 {

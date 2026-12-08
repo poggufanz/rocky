@@ -295,3 +295,40 @@ fn syntax_notes_live_defaults_on_and_persists_off() {
         Err("invalid value")
     );
 }
+
+#[test]
+fn onboarding_versions_default_zero_validate_strictly_and_persist() {
+    let tmp = home();
+    let path = settings_path(tmp.path());
+    write(&path, br#"{"v":1,"history":false}"#);
+    let legacy = load(&path);
+    assert!(!legacy.unreadable);
+    assert_eq!(legacy.settings.onboarding_version, 0);
+    assert_eq!(legacy.settings.onboarding_dismissed_version, 0);
+
+    for name in ["onboarding_version", "onboarding_dismissed_version"] {
+        for bad in [
+            json!(-1),
+            json!(1.0),
+            json!(1.5),
+            json!("1"),
+            json!(true),
+            json!(null),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert_eq!(
+                apply_set(&legacy.settings, name, &bad),
+                Err("invalid value"),
+                "{name} should reject {bad}"
+            );
+        }
+    }
+
+    let updated = apply_set(&legacy.settings, "onboarding_version", &json!(1)).unwrap();
+    let updated = apply_set(&updated, "onboarding_dismissed_version", &json!(u32::MAX)).unwrap();
+    save(&path, &updated).unwrap();
+    let loaded = load(&path);
+    assert!(!loaded.unreadable);
+    assert_eq!(loaded.settings.onboarding_version, 1);
+    assert_eq!(loaded.settings.onboarding_dismissed_version, u32::MAX);
+}

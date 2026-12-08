@@ -54,6 +54,10 @@ interface AutoJson {
   targets?: TargetJson[];
   notes?: string[];
   harness_off?: string[];
+  shell_hook?: boolean;
+  propose_rule_enabled?: boolean;
+  propose_rule_env_override?: boolean;
+  legacy_hooks?: Array<{ kind: string; path: string }>;
   repo?: { key: string; main: string; decision: string };
   error?: string;
 }
@@ -1001,4 +1005,131 @@ test("auto command: remove reports card data it could not delete", async (t) => 
     (res.json.notes ?? []).some((note) => note.includes("1") && /card data/i.test(note)),
     JSON.stringify(res.json.notes),
   );
+});
+
+test("auto command: propose-rule toggles marker file, cleans stale on-marker, and reports env overrides", async (t) => {
+  const f = fixture(t);
+  const offMarker = join(f.rh, "propose-rule-off");
+  const staleOnMarker = join(f.rh, "propose-rule-on");
+  writeFileSync(staleOnMarker, "");
+
+  const initial = await run(f, ["plan", "--json"]);
+  assert.equal(initial.code, 0);
+  assert.equal(initial.json.propose_rule_enabled, true);
+  assert.equal("propose_rule_env_override" in initial.json, false);
+  assert.deepEqual(initial.json.legacy_hooks, []);
+
+  const disabled = await run(f, ["propose-rule", "off", "--json"]);
+  assert.equal(disabled.code, 0);
+  assert.equal(disabled.json.action, "propose-rule off");
+  assert.equal(disabled.json.propose_rule_enabled, false);
+  assert.equal("propose_rule_env_override" in disabled.json, false);
+  assert.equal(existsSync(offMarker), true);
+  assert.equal(existsSync(staleOnMarker), false);
+
+  const enabled = await run(f, ["propose-rule", "on", "--json"]);
+  assert.equal(enabled.code, 0);
+  assert.equal(enabled.json.action, "propose-rule on");
+  assert.equal(enabled.json.propose_rule_enabled, true);
+  assert.equal(existsSync(offMarker), false);
+
+  // Env overrides are reflected honestly in AutoResult.
+  f.ctx.detect.env = { ROCKY_PROPOSE_RULE: "off" };
+  const envOff = await run(f, ["plan", "--json"]);
+  assert.equal(envOff.json.propose_rule_enabled, false);
+  assert.equal(envOff.json.propose_rule_env_override, false);
+
+  f.ctx.detect.env = { ROCKY_PROPOSE_RULE: "on" };
+  const envOn = await run(f, ["plan", "--json"]);
+  assert.equal(envOn.json.propose_rule_enabled, true);
+  assert.equal(envOn.json.propose_rule_env_override, true);
+
+  f.ctx.detect.env = { ROCKY_MCP_WRITE: "off", ROCKY_PROPOSE_RULE: "on" };
+  const mcpOff = await run(f, ["plan", "--json"]);
+  assert.equal(mcpOff.json.propose_rule_enabled, false);
+  assert.equal(mcpOff.json.propose_rule_env_override, false);
+});
+
+test("auto command: propose-rule off creates missing rocky home and refuses symlinks", async (t) => {
+  const f = fixture(t);
+  const missingHome = join(f.root, "nested", "rocky-home");
+  f.ctx.rockyHome = missingHome;
+
+  const off = await run(f, ["propose-rule", "off", "--json"]);
+  assert.equal(off.code, 0);
+  assert.equal(off.json.propose_rule_enabled, false);
+  assert.equal(existsSync(join(missingHome, "propose-rule-off")), true);
+
+  const outside = join(f.root, "outside");
+  mkdirSync(outside);
+  const linkedHome = join(f.root, "linked-home");
+  try {
+    symlinkSync(outside, linkedHome, "junction");
+  } catch {
+    t.skip("the platform cannot create a directory symlink");
+    return;
+  }
+  f.ctx.rockyHome = linkedHome;
+  const refused = await run(f, ["propose-rule", "off", "--json"]);
+  assert.equal(refused.code, 1);
+  assert.equal(existsSync(join(outside, "propose-rule-off")), false);
+});
+
+test("auto command: legacy_hooks detects canonical and bare Claude agent-event hooks and clears after apply", async (t) => {
+  const f = fixture(t);
+  const claudeDir = join(f.home, ".claude");
+  mkdirSync(claudeDir, { recursive: true });
+  const settingsPath = claudeSettings(f);
+
+  // Bare legacy spelling + foreign echo mentioning the marker.
+  writeFileSync(settingsPath, JSON.stringify({
+    hooks: {
+      UserPromptSubmit: [
+        { hooks: [{ type: "command", command: "rocky hook agent-event claude-code" }] },
+        { hooks: [{ type: "command", command: "echo \"hook agent-event claude-code\"" }] },
+      ],
+    },
+  }));
+
+  const barePlan = await run(f, ["plan", "--json"]);
+  assert.equal(barePlan.code, 0);
+  assert.deepEqual(barePlan.json.legacy_hooks, [{ kind: "claude_code_agent_event", path: settingsPath }]);
+
+  // Canonical spelling in a second profile alongside ~/.claude/settings.json.
+  const profileDir = join(f.home, ".claude-alt");
+  mkdirSync(profileDir, { recursive: true });
+  const altSettingsPath = join(profileDir, "settings.json");
+  const canonical = rockyHookCommand("claude-code", f.ctx.paths.nodePath, f.ctx.paths.entryPath);
+  writeFileSync(altSettingsPath, JSON.stringify({
+    hooks: {
+      Stop: [{ hooks: [{ type: "command", command: canonical }] }],
+    },
+  }));
+  f.ctx.detect.env = { CLAUDE_CONFIG_DIR: profileDir };
+
+  const bothPlan = await run(f, ["plan", "--json"]);
+  assert.equal(bothPlan.code, 0);
+  assert.deepEqual(bothPlan.json.legacy_hooks, [
+    { kind: "claude_code_agent_event", path: altSettingsPath },
+    { kind: "claude_code_agent_event", path: settingsPath },
+  ]);
+
+  // Apply with a valid rocky-hook binary retires legacy agent-event hooks in both files.
+  const binDir = join(f.rh, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const hookBin = hookBinPath(f.rh, process.platform);
+  writeFileSync(hookBin, "stub");
+  f.ctx.paths.deskHookBin = hookBin;
+
+  const approved = await run(f, ["consent", "approve", "--json"]);
+  assert.equal(approved.code, 0);
+  assert.deepEqual(approved.json.legacy_hooks, []);
+
+  const afterPlan = await run(f, ["plan", "--json"]);
+  assert.equal(afterPlan.code, 0);
+  assert.deepEqual(afterPlan.json.legacy_hooks, []);
+
+  // Foreign hook with the marker string in an echo argument stays untouched and is not reported.
+  const rawAfter = JSON.parse(readFileSync(settingsPath, "utf8")) as { hooks?: Record<string, unknown> };
+  assert.equal(JSON.stringify(rawAfter).includes("echo \\\"hook agent-event claude-code\\\""), true);
 });

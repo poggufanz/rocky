@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use rocky_proto::pipe::{ConsentState, RepoDecisionState, RepoEntry, SetupTarget, TargetState};
+use rocky_proto::pipe::{
+    ConsentState, LegacyHook, RepoDecisionState, RepoEntry, SetupTarget, TargetState,
+};
 use serde::Deserialize;
 
 use super::records::CliRecord;
@@ -61,6 +63,12 @@ pub struct AutoResult {
     pub harness_off: Vec<String>,
     /// Whether the shell hook is on. True without a consent record.
     pub shell_hook: bool,
+    /// Whether MCP `propose_rule` is currently enabled.
+    pub propose_rule_enabled: bool,
+    /// Env-var lock on `propose_rule`, if one is active.
+    pub propose_rule_env_override: Option<bool>,
+    /// Legacy hooks still present in inspected host settings files.
+    pub legacy_hooks: Vec<LegacyHook>,
     /// Repo decisions from `repo list`. Empty on every other result.
     pub repos: Vec<RepoEntry>,
 }
@@ -117,6 +125,12 @@ struct RawResult {
     #[serde(default = "default_true")]
     shell_hook: bool,
     #[serde(default)]
+    propose_rule_enabled: bool,
+    #[serde(default)]
+    propose_rule_env_override: Option<bool>,
+    #[serde(default)]
+    legacy_hooks: Vec<LegacyHook>,
+    #[serde(default)]
     repos: Vec<RepoEntry>,
 }
 
@@ -162,6 +176,9 @@ impl RawResult {
             repo: self.repo,
             harness_off: self.harness_off,
             shell_hook: self.shell_hook,
+            propose_rule_enabled: self.propose_rule_enabled,
+            propose_rule_env_override: self.propose_rule_env_override,
+            legacy_hooks: self.legacy_hooks,
             repos: self.repos,
         }
     }
@@ -399,7 +416,22 @@ mod tests {
         let plain = parse_output(VALID, Some(0)).expect("plain result parses");
         assert!(plain.harness_off.is_empty());
         assert!(plain.shell_hook);
+        assert!(!plain.propose_rule_enabled);
+        assert_eq!(plain.propose_rule_env_override, None);
+        assert!(plain.legacy_hooks.is_empty());
         assert!(plain.repos.is_empty());
+
+        let with_v9 = r#"{"v":1,"action":"plan","consent":"approved","targets":[],"notes":[],"propose_rule_enabled":true,"propose_rule_env_override":false,"legacy_hooks":[{"kind":"claude_code_agent_event","path":"/home/.claude/settings.json"}]}"#;
+        let parsed = parse_output(with_v9, Some(0)).expect("v9 fields parse");
+        assert!(parsed.propose_rule_enabled);
+        assert_eq!(parsed.propose_rule_env_override, Some(false));
+        assert_eq!(
+            parsed.legacy_hooks,
+            vec![LegacyHook {
+                kind: "claude_code_agent_event".into(),
+                path: "/home/.claude/settings.json".into(),
+            }]
+        );
 
         let bad = VALID.replace("\"extra\":true", "\"repos\":[{\"key\":1}]");
         assert!(matches!(

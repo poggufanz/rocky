@@ -45,7 +45,7 @@ import {
   type ExpectedRecord,
   type AutoHarnessId,
 } from "./state.js";
-import type { AutoTargetReport } from "./types.js";
+import type { AutoTargetReport, LegacyHookReport } from "./types.js";
 
 /** A recorded config location that stays absent this long is forgotten. */
 export const CONFIG_LOCATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -65,6 +65,9 @@ export interface AutoResult {
   cleanup_errors?: number;
   harness_off: string[];
   shell_hook: boolean;
+  propose_rule_enabled: boolean;
+  propose_rule_env_override?: boolean;
+  legacy_hooks: LegacyHookReport[];
   repo?: { key: string; main: string; decision: "allowed" | "declined" | "undecided" };
   repos?: RepoListEntry[];
 }

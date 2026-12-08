@@ -149,6 +149,8 @@ fn setup_args(action: &SetupAction) -> Vec<String> {
         SetupAction::ShellOff => to_args(&["shell", "off"]),
         SetupAction::RepoList => to_args(&["repo", "list"]),
         SetupAction::RepoPurge { root } => to_args(&["repo", "purge", root.as_str()]),
+        SetupAction::ProposeRule { enabled: true } => to_args(&["propose-rule", "on"]),
+        SetupAction::ProposeRule { enabled: false } => to_args(&["propose-rule", "off"]),
     }
 }
 
@@ -177,6 +179,10 @@ pub struct Guard {
     observed: Observation,
     /// Targets from the last successful apply.
     targets: Vec<SetupTarget>,
+    /// Whether `propose_rule` is enabled, as Node's last setup run reported it.
+    propose_rule_enabled: bool,
+    /// Env-var lock on `propose_rule`, as Node's last setup run reported it.
+    propose_rule_env_override: Option<bool>,
     /// Earliest time an apply may run when nothing else is pending.
     next_detect: u64,
     /// The CLI record the last apply ran under. `None` until an apply has run.
@@ -218,6 +224,8 @@ impl Guard {
             brake,
             observed: unobserved(),
             targets: Vec::new(),
+            propose_rule_enabled: false,
+            propose_rule_env_override: None,
             next_detect: now_ms,
             applied_under: None,
             changed_streak: 0,
@@ -355,6 +363,8 @@ impl Guard {
             cli_missing: self.observed.cli_missing.clone(),
             version_mismatch: self.observed.version_mismatch,
             targets,
+            propose_rule_enabled: self.propose_rule_enabled,
+            propose_rule_env_override: self.propose_rule_env_override,
         }
     }
 
@@ -436,7 +446,13 @@ impl Guard {
         })
     }
 
+    pub(super) fn record_propose_rule(&mut self, result: &AutoResult) {
+        self.propose_rule_enabled = result.propose_rule_enabled;
+        self.propose_rule_env_override = result.propose_rule_env_override;
+    }
+
     fn apply_succeeded(&mut self, result: AutoResult, now_ms: u64) {
+        self.record_propose_rule(&result);
         let changed = result
             .targets
             .iter()

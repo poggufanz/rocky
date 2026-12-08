@@ -3,14 +3,18 @@
  * or daemon calls. It never reads stdin, prints exactly one JSON object to
  * stdout, and writes only under an approved consent record (except `remove`).
  */
-import { existsSync, lstatSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { NO_FOLLOW_FLAG } from "../../core/fs-safety.js";
+import { proposeRuleEnabled, proposeRuleEnvOverride } from "../../core/mcp-write-input.js";
 import { resolveRockyPaths } from "../../core/state-paths.js";
 import { purgeRepoCapture, setRepoCapture } from "../../listening/consent.js";
 import { readRepoDecision } from "../../listening/repo-consent-read.js";
 import { defaultAgentHooksEntryPath } from "../agent-hooks.js";
 import { CODEX_HOOK_TRUST_NOTICE } from "../codex-hooks.js";
 import { resolveMcpRegistration } from "../registration.js";
+import { detectClaudeLegacyHooks } from "./claude-settings.js";
 import { legacyCodexMcpRemovalNotes } from "./codex-hooks.js";
 import { AUTO_HARNESSES, detectHarnesses, validateConfigLocation, type DetectEnv } from "./detect.js";
 import {
@@ -46,6 +50,7 @@ type Parsed =
   | { kind: "consent"; decision: "approve" | "later"; label: string }
   | { kind: "harness"; harness: AutoHarnessId; enabled: boolean; label: string }
   | { kind: "shell"; enabled: boolean; label: string }
+  | { kind: "propose-rule"; enabled: boolean; label: string }
   | { kind: "repo-list"; label: string }
   | { kind: "config-dir"; harness: AutoHarnessId; location: string; label: string }
   | { kind: "repo"; action: RepoAction; root: string; label: string };
@@ -79,6 +84,9 @@ function parseAutoArgs(argv: readonly string[]): Parsed | undefined {
   }
   if (first === "shell" && args.length === 2 && (second === "on" || second === "off")) {
     return { kind: "shell", enabled: second === "on", label };
+  }
+  if (first === "propose-rule" && args.length === 2 && (second === "on" || second === "off")) {
+    return { kind: "propose-rule", enabled: second === "on", label };
   }
   if (first === "repo" && args.length === 2 && second === "list") {
     return { kind: "repo-list", label };
@@ -122,6 +130,7 @@ export async function runAutoCommand(
   }
   const read = readConsentRecord(ctx.rockyHome);
   const record = read.status === "valid" ? read.record : undefined;
+  const initialEnvOverride = proposeRuleEnvOverride(ctx.detect.env);
   const result: AutoResult = {
     v: 1,
     action: parsed.label,
@@ -130,6 +139,9 @@ export async function runAutoCommand(
     notes: [],
     harness_off: record === undefined ? [] : [...record.harness_off],
     shell_hook: record?.shell_hook ?? true,
+    propose_rule_enabled: proposeRuleEnabled(ctx.detect.env, ctx.rockyHome),
+    ...(initialEnvOverride === undefined ? {} : { propose_rule_env_override: initialEnvOverride }),
+    legacy_hooks: [],
   };
 
   try {
@@ -168,6 +180,8 @@ export async function runAutoSetup(
       targets: [],
       harness_off: [],
       shell_hook: true,
+      propose_rule_enabled: false,
+      legacy_hooks: [],
       notes: [`internal error: ${error instanceof Error ? error.message : String(error)}`],
     }));
     return 1;
@@ -187,6 +201,89 @@ function syncScopeFields(ctx: AutoContext, result: AutoResult): void {
     result.harness_off = [...new Set([...result.harness_off, ...off])];
   }
   result.shell_hook = record?.shell_hook ?? true;
+  result.propose_rule_enabled = proposeRuleEnabled(ctx.detect.env, ctx.rockyHome);
+  const envOverride = proposeRuleEnvOverride(ctx.detect.env);
+  if (envOverride === undefined) delete result.propose_rule_env_override;
+  else result.propose_rule_env_override = envOverride;
+  result.legacy_hooks = record?.harness_off.includes("claude-code")
+    ? []
+    : detectClaudeLegacyHooks(ctx, (record?.config_dirs["claude-code"] ?? []).map((entry) => entry.location));
+}
+
+function ensureRealDirectory(dir: string): void {
+  const existing = lstatSync(dir, { throwIfNoEntry: false });
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new Error("Rocky home path must be a real directory");
+    }
+    return;
+  }
+  let cursor = dirname(dir);
+  while (cursor !== dirname(cursor)) {
+    const stat = lstatSync(cursor, { throwIfNoEntry: false });
+    if (stat !== undefined) {
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error("Rocky home parent must be a real directory");
+      }
+      break;
+    }
+    cursor = dirname(cursor);
+  }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const created = lstatSync(dir);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new Error("Rocky home path must be a real directory");
+  }
+}
+
+function removeRegularMarker(path: string, label: string): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return;
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`${label} must be a regular file`);
+  }
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function setProposeRuleMarker(rockyHome: string, enabled: boolean): void {
+  const offMarker = join(rockyHome, "propose-rule-off");
+  const staleOnMarker = join(rockyHome, "propose-rule-on");
+  if (enabled) {
+    const homeStat = lstatSync(rockyHome, { throwIfNoEntry: false });
+    if (homeStat === undefined) return;
+    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
+      throw new Error("Rocky home path must be a real directory");
+    }
+    removeRegularMarker(offMarker, "propose-rule-off");
+    return;
+  }
+  ensureRealDirectory(rockyHome);
+  const existing = lstatSync(offMarker, { throwIfNoEntry: false });
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error("propose-rule-off must be a regular file");
+    }
+  } else {
+    try {
+      const fd = openSync(
+        offMarker,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | NO_FOLLOW_FLAG,
+        0o600,
+      );
+      closeSync(fd);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const raced = lstatSync(offMarker);
+      if (raced.isSymbolicLink() || !raced.isFile()) {
+        throw new Error("propose-rule-off must be a regular file");
+      }
+    }
+  }
+  removeRegularMarker(staleOnMarker, "propose-rule-on");
 }
 
 async function applyScope(ctx: AutoContext, result: AutoResult, record: ConsentRecord): Promise<void> {
@@ -284,6 +381,9 @@ async function executeAction(
       result.targets = applyShellOnly(ctx);
       break;
     }
+    case "propose-rule":
+      setProposeRuleMarker(ctx.rockyHome, parsed.enabled);
+      break;
     case "repo-list":
       result.repos = listRepos(ctx.rockyHome);
       break;

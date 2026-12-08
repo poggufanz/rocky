@@ -116,6 +116,7 @@ impl Requests {
                 targets,
                 harness_off,
                 shell_hook,
+                ..
             } => (
                 *id,
                 Outcome::Plan {
@@ -244,6 +245,9 @@ mod tests {
             targets: Vec::new(),
             harness_off: vec!["codex".into()],
             shell_hook: false,
+            propose_rule_enabled: true,
+            propose_rule_env_override: None,
+            legacy_hooks: Vec::new(),
         };
         let Some((
             RequestKind::Plan,

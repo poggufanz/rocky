@@ -18,6 +18,13 @@ export function proposeRuleDisabled(env: NodeJS.ProcessEnv, rockyHome: string): 
   return env.ROCKY_PROPOSE_RULE === "off" || existsSync(join(rockyHome, "propose-rule-off"));
 }
 
+/** Env-var override for `propose_rule`, or `undefined` when controlled by local state. */
+export function proposeRuleEnvOverride(env: NodeJS.ProcessEnv): boolean | undefined {
+  if (env.ROCKY_MCP_WRITE === "off" || env.ROCKY_PROPOSE_RULE === "off") return false;
+  if (env.ROCKY_PROPOSE_RULE === "on") return true;
+  return undefined;
+}
+
 /** Rule proposals over the MCP bridge are enabled by default unless a write or rule kill switch disables them. */
 export function proposeRuleEnabled(env: NodeJS.ProcessEnv, rockyHome: string): boolean {
   if (mcpWriteDisabled(env, rockyHome)) return false;
