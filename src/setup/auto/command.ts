@@ -5,7 +5,7 @@
  */
 import { closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { NO_FOLLOW_FLAG } from "../../core/fs-safety.js";
 import { proposeRuleEnabled, proposeRuleEnvOverride } from "../../core/mcp-write-input.js";
 import { resolveRockyPaths } from "../../core/state-paths.js";
@@ -210,28 +210,34 @@ function syncScopeFields(ctx: AutoContext, result: AutoResult): void {
     : detectClaudeLegacyHooks(ctx, (record?.config_dirs["claude-code"] ?? []).map((entry) => entry.location));
 }
 
+function validateRockyHomeAncestors(rockyHome: string): { exists: boolean } {
+  const chain: string[] = [];
+  for (let current = resolve(rockyHome); ; current = dirname(current)) {
+    chain.push(current);
+    if (dirname(current) === current) break;
+  }
+  let missingStarted = false;
+  let existingCount = 0;
+  for (const dir of chain.reverse()) {
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat === undefined) {
+      if (existingCount === 0) throw new Error("Rocky home path must be a real directory");
+      missingStarted = true;
+      continue;
+    }
+    if (missingStarted || stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error("Rocky home path must not traverse symbolic links");
+    }
+    existingCount += 1;
+  }
+  return { exists: !missingStarted };
+}
+
 function ensureRealDirectory(dir: string): void {
-  const existing = lstatSync(dir, { throwIfNoEntry: false });
-  if (existing !== undefined) {
-    if (existing.isSymbolicLink() || !existing.isDirectory()) {
-      throw new Error("Rocky home path must be a real directory");
-    }
-    return;
-  }
-  let cursor = dirname(dir);
-  while (cursor !== dirname(cursor)) {
-    const stat = lstatSync(cursor, { throwIfNoEntry: false });
-    if (stat !== undefined) {
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new Error("Rocky home parent must be a real directory");
-      }
-      break;
-    }
-    cursor = dirname(cursor);
-  }
+  const { exists } = validateRockyHomeAncestors(dir);
+  if (exists) return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const created = lstatSync(dir);
-  if (created.isSymbolicLink() || !created.isDirectory()) {
+  if (!validateRockyHomeAncestors(dir).exists) {
     throw new Error("Rocky home path must be a real directory");
   }
 }
@@ -250,18 +256,16 @@ function removeRegularMarker(path: string, label: string): void {
 }
 
 function setProposeRuleMarker(rockyHome: string, enabled: boolean): void {
-  const offMarker = join(rockyHome, "propose-rule-off");
-  const staleOnMarker = join(rockyHome, "propose-rule-on");
+  const resolvedHome = resolve(rockyHome);
+  const offMarker = join(resolvedHome, "propose-rule-off");
+  const staleOnMarker = join(resolvedHome, "propose-rule-on");
   if (enabled) {
-    const homeStat = lstatSync(rockyHome, { throwIfNoEntry: false });
-    if (homeStat === undefined) return;
-    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) {
-      throw new Error("Rocky home path must be a real directory");
-    }
+    const { exists } = validateRockyHomeAncestors(resolvedHome);
+    if (!exists) return;
     removeRegularMarker(offMarker, "propose-rule-off");
     return;
   }
-  ensureRealDirectory(rockyHome);
+  ensureRealDirectory(resolvedHome);
   const existing = lstatSync(offMarker, { throwIfNoEntry: false });
   if (existing !== undefined) {
     if (existing.isSymbolicLink() || !existing.isFile()) {

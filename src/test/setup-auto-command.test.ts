@@ -1073,6 +1073,20 @@ test("auto command: propose-rule off creates missing rocky home and refuses syml
   const refused = await run(f, ["propose-rule", "off", "--json"]);
   assert.equal(refused.code, 1);
   assert.equal(existsSync(join(outside, "propose-rule-off")), false);
+
+  // Symlinked ancestor directory with an existing target child must be refused for both off and on.
+  const nestedReal = join(outside, "rocky");
+  mkdirSync(nestedReal);
+  const nestedViaLink = join(linkedHome, "rocky");
+  f.ctx.rockyHome = nestedViaLink;
+  const refusedNestedOff = await run(f, ["propose-rule", "off", "--json"]);
+  assert.equal(refusedNestedOff.code, 1);
+  assert.equal(existsSync(join(nestedReal, "propose-rule-off")), false);
+
+  writeFileSync(join(nestedReal, "propose-rule-off"), "");
+  const refusedNestedOn = await run(f, ["propose-rule", "on", "--json"]);
+  assert.equal(refusedNestedOn.code, 1);
+  assert.equal(existsSync(join(nestedReal, "propose-rule-off")), true);
 });
 
 test("auto command: legacy_hooks detects canonical and bare Claude agent-event hooks and clears after apply", async (t) => {
