@@ -35,7 +35,7 @@ impl WorkspaceState {
     }
 
     pub(crate) fn select_tab(&mut self, tab: Tab, view: &mut View) -> bool {
-        if matches!(*view, View::Consent | View::Removed) || self.active_tab(*view) == tab {
+        if matches!(*view, View::Onboarding | View::Removed) || self.active_tab(*view) == tab {
             return false;
         }
         *view = match tab {
@@ -80,7 +80,7 @@ impl WorkspaceState {
 
     pub(crate) fn inspector_placement(&self, width: f32, view: View) -> Option<InspectorPlacement> {
         match view {
-            View::Consent | View::Removed | View::Settings => None,
+            View::Onboarding | View::Removed | View::Settings => None,
             View::BlockDiff => Some(InspectorPlacement::Overlay),
             _ => self
                 .inspector_open

@@ -137,14 +137,32 @@ pub fn set_translate_quotes(id: u64, on: bool) -> ClientMsg {
     }
 }
 
+/// `set` message recording the completed onboarding version.
+pub fn set_onboarding_version(id: u64, version: u32) -> ClientMsg {
+    ClientMsg::Set {
+        id,
+        name: "onboarding_version".to_string(),
+        value: serde_json::json!(version),
+    }
+}
+
+/// `set` message recording the dismissed upgrade onboarding version.
+pub fn set_onboarding_dismissed_version(id: u64, version: u32) -> ClientMsg {
+    ClientMsg::Set {
+        id,
+        name: "onboarding_dismissed_version".to_string(),
+        value: serde_json::json!(version),
+    }
+}
+
 /// The panels the window shows. The header button switches Agents and
-/// Settings; the consent screen replaces the whole window until answered.
+/// Settings; the onboarding screen replaces the whole window while open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum View {
     #[default]
     Agents,
     Settings,
-    Consent,
+    Onboarding,
     /// Shown after Remove Rocky finished; closing it quits the desk.
     Removed,
     CardDetail,

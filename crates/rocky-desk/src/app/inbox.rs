@@ -26,7 +26,7 @@ impl DeskView {
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut outcomes = Vec::new();
-        let mut open_consent = false;
+        let mut open_onboarding: Option<crate::onboarding_view::OnboardingMode> = None;
         let mut health_seen = false;
         let mut pending_lang = None;
         let mut live_handoff = None;
@@ -136,8 +136,13 @@ impl DeskView {
                             &for_notify
                         {
                             health_seen = true;
-                            let consent = health.setup.consent_state;
-                            open_consent |= self.consent.on_health(consent, self.ctl.tray_start);
+                            if let Some(mode) = self.onboarding.on_health(
+                                &health.setup,
+                                self.ctl.model.settings(),
+                                self.ctl.tray_start,
+                            ) {
+                                open_onboarding = Some(mode);
+                            }
                         }
                         if show {
                             self.show_requested = true;
@@ -178,11 +183,17 @@ impl DeskView {
         for (kind, outcome) in outcomes {
             self.on_outcome(kind, outcome);
         }
-        if open_consent {
-            self.open_consent(cx);
+        if let Some(mode) = open_onboarding {
+            match mode {
+                crate::onboarding_view::OnboardingMode::Fresh => self.open_onboarding_fresh(cx),
+                crate::onboarding_view::OnboardingMode::Upgrade => self.open_onboarding_upgrade(cx),
+                crate::onboarding_view::OnboardingMode::Reopen => {
+                    self.open_onboarding_reopen(crate::onboarding_view::OnboardingStep::Verify, cx)
+                }
+            }
         } else if health_seen
-            && self.ctl.view == View::Consent
-            && self.consent.retry_plan_on_health()
+            && self.ctl.view == View::Onboarding
+            && self.onboarding.retry_plan_on_health()
         {
             // Back from an unreachable daemon: ask for the plan again.
             self.request_plan();

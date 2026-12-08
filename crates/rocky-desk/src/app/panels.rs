@@ -6,16 +6,16 @@ use rocky_proto::settings::Lang;
 use rocky_proto::translate::TranslatePair;
 
 use super::DeskView;
-use crate::consent_view::{autostart_banner_hidden, show_install_row};
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
+use crate::onboarding_view::{autostart_banner_hidden, show_install_row};
 use crate::requests::RequestKind;
 use crate::settings_view::{SettingId, View, show_autostart_banner, syntax_packs_note};
 use crate::translate_model::{
     StatusLine, TranslateAction, TranslateError, quote_lang, status_line,
 };
-use crate::ui::consent::install_row;
 use crate::ui::harness_modal::{HarnessModal, HarnessPanel, harness_modal, harness_modal_leading};
 use crate::ui::modal::card_modal;
+use crate::ui::onboarding::install_row;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
@@ -27,7 +27,7 @@ impl DeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.ctl.view, View::Consent | View::Removed) {
+        if matches!(self.ctl.view, View::Onboarding | View::Removed) {
             return;
         }
         if modal == HarnessModal::Closed {
@@ -142,8 +142,8 @@ impl DeskView {
 
     /// The one-time sign-in question, shown while it is unanswered.
     pub(super) fn banner(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        // The consent screen carries the sign-in question itself.
-        if autostart_banner_hidden(self.ctl.view, self.consent.answered())
+        // The onboarding screen carries the sign-in question itself.
+        if autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
             || !show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings())
         {
             return None;
@@ -283,7 +283,7 @@ impl DeskView {
                     .into_any_element(),
             );
         }
-        if show_install_row(self.consent.consent()) {
+        if show_install_row(self.onboarding.consent()) {
             general.push(
                 kit::row(
                     theme,
@@ -293,7 +293,7 @@ impl DeskView {
                         install_row(
                             theme,
                             lang,
-                            cx.listener(|this, _, _, cx| this.open_consent(cx)),
+                            cx.listener(|this, _, _, cx| this.open_onboarding_fresh(cx)),
                         )
                         .into_any_element(),
                     ),

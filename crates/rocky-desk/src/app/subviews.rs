@@ -110,6 +110,7 @@ pub(super) struct RailKey {
     pub tab: Tab,
     pub badge: Option<Status>,
     pub connections: String,
+    pub help_open: bool,
     pub keyboard_nav: bool,
     pub motion_live: bool,
 }
@@ -168,6 +169,7 @@ impl Render for RailView {
             key.tab,
             key.badge,
             key.connections.clone(),
+            key.help_open,
             cx,
             Self::on_workspace_action,
         )

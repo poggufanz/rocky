@@ -19,13 +19,13 @@ use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurf
 use crate::autostart::RunOptions;
 use crate::conn::ConnState;
 use crate::connect::ConnectDone;
-use crate::consent_view::ConsentModel;
 use crate::desklog::LogOnce;
 use crate::i18n::{Msg, detect_ui_lang, tr};
 use crate::icons::tray_icon;
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
 use crate::now_model::TimelineFetch;
+use crate::onboarding_view::OnboardingModel;
 use crate::os_notice::OsNotices;
 use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
@@ -265,7 +265,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 notified,
                 notified_path,
                 requests: Requests::default(),
-                consent: ConsentModel::default(),
+                onboarding: OnboardingModel::default(),
                 setup: SetupSettings::default(),
                 translate: TranslateFlow::default(),
                 last_target: None,
@@ -285,9 +285,9 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 activity_scroll: Default::default(),
                 sidebar_scroll: Default::default(),
                 timeline_scroll: Default::default(),
-                consent_scroll: Default::default(),
+                onboarding_scroll: Default::default(),
                 #[cfg(test)]
-                last_consent_nav: None,
+                last_onboarding_nav: None,
                 #[cfg(test)]
                 last_timeline_nav: None,
                 #[cfg(test)]
@@ -324,6 +324,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 viewport_override: None,
                 legend_anchor_bounds: Default::default(),
                 legend_closing_click: false,
+                help_popover_open: false,
+                help_shortcuts_open: false,
+                help_closing_click: false,
+                upgrade_banner_dismissed: false,
                 atlas_copied_until: None,
                 removed_copied_until: None,
                 modal_focus: cx.focus_handle().tab_stop(false),

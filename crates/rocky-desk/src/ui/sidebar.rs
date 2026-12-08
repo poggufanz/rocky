@@ -54,6 +54,8 @@ pub enum WorkspaceAction {
     ToggleTheme,
     SetTheme(ThemePreference),
     Connections,
+    HelpMouseDown,
+    HelpClick { is_mouse: bool },
 }
 
 pub type OnWorkspaceAction<T> = fn(&mut T, WorkspaceAction, &mut Window, &mut Context<T>);

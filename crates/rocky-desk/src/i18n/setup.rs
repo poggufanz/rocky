@@ -215,6 +215,104 @@ pub enum SetupMsg {
     TranslateRequestFailed {
         reason: String,
     },
+    OnboardingInstallVerify,
+    OnboardingLater,
+    OnboardingQuickTour,
+    OnboardingGoToWorkspace,
+    OnboardingStartUsing,
+    OnboardingUpgradeHeading,
+    OnboardingUpgradeSubtitle,
+    OnboardingUpdateVerify,
+    OnboardingSeeWhatsNew,
+    OnboardingContinueWorkspace,
+    OnboardingOpenQuickTour,
+    OnboardingReopenHeading,
+    OnboardingReopenSubtitle,
+    OnboardingTabVerify,
+    OnboardingTabTour,
+    OnboardingTabWhatsNew,
+    OnboardingChecklistHeading,
+    OnboardingCheckDaemon,
+    OnboardingCheckHooks,
+    OnboardingCheckMcp,
+    OnboardingCheckActivity,
+    OnboardingCheckOptional,
+    OnboardingStatusPending,
+    OnboardingStatusChecking,
+    OnboardingStatusOk,
+    OnboardingStatusWarning,
+    OnboardingStatusFailed,
+    OnboardingDaemonRunning {
+        version: String,
+    },
+    OnboardingDaemonConnected,
+    OnboardingDaemonWaiting,
+    OnboardingHooksReady {
+        count: usize,
+    },
+    OnboardingHooksNone,
+    OnboardingHooksLegacyRemaining {
+        count: usize,
+    },
+    OnboardingHooksAttention {
+        count: usize,
+    },
+    OnboardingMcpReady,
+    OnboardingMcpProposeOff,
+    OnboardingMcpAttention,
+    OnboardingActivityDetected,
+    OnboardingActivityWaiting,
+    OnboardingLegacyHeading,
+    OnboardingLegacyClaudeEvent,
+    OnboardingLegacyGeneric {
+        kind: String,
+    },
+    OnboardingLegacyPending,
+    OnboardingLegacyCleaned,
+    OnboardingHarnessesHeading,
+    OnboardingProposeRuleLabel,
+    OnboardingProposeRuleNote,
+    OnboardingProposeRuleLockedOn,
+    OnboardingProposeRuleLockedOff,
+    OnboardingTourHeading,
+    OnboardingTourSubtitle,
+    OnboardingTourTabActivity,
+    OnboardingTourTabActivityDesc,
+    OnboardingTourTabTimeline,
+    OnboardingTourTabTimelineDesc,
+    OnboardingTourTabSyntax,
+    OnboardingTourTabSyntaxDesc,
+    OnboardingTourTabAttention,
+    OnboardingTourTabAttentionDesc,
+    OnboardingWhatsNewHeading,
+    OnboardingWhatsNewSubtitle,
+    OnboardingWhatsNewWorkspaceTitle,
+    OnboardingWhatsNewWorkspaceDesc,
+    OnboardingWhatsNewHarnessesTitle,
+    OnboardingWhatsNewHarnessesDesc,
+    OnboardingWhatsNewCardsTitle,
+    OnboardingWhatsNewCardsDesc,
+    OnboardingWhatsNewSyntaxTitle,
+    OnboardingWhatsNewSyntaxDesc,
+    OnboardingWhatsNewRulesTitle,
+    OnboardingWhatsNewRulesDesc,
+    OnboardingPartialFailureNote,
+    HelpButton,
+    HelpSetupCheckTour,
+    HelpWhatsNew,
+    HelpKeyboardShortcuts,
+    HelpShortcutSearch,
+    HelpShortcutNavigate,
+    HelpShortcutDiff,
+    HelpShortcutTheme,
+    HelpShortcutEscape,
+    HelpShortcutFocus,
+    SettingsSetupGuide,
+    SettingsSetupGuideNote,
+    SettingsSetupGuideOpen,
+    UpgradeBannerMessage,
+    UpgradeBannerAction,
+    UpgradeBannerDismiss,
 }
 
 #[cfg(test)]
@@ -423,6 +521,98 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::TranslateRequestFailed {
             reason: "disk full".into(),
         },
+        SetupMsg::OnboardingInstallVerify,
+        SetupMsg::OnboardingLater,
+        SetupMsg::OnboardingQuickTour,
+        SetupMsg::OnboardingGoToWorkspace,
+        SetupMsg::OnboardingStartUsing,
+        SetupMsg::OnboardingUpgradeHeading,
+        SetupMsg::OnboardingUpgradeSubtitle,
+        SetupMsg::OnboardingUpdateVerify,
+        SetupMsg::OnboardingSeeWhatsNew,
+        SetupMsg::OnboardingContinueWorkspace,
+        SetupMsg::OnboardingOpenQuickTour,
+        SetupMsg::OnboardingReopenHeading,
+        SetupMsg::OnboardingReopenSubtitle,
+        SetupMsg::OnboardingTabVerify,
+        SetupMsg::OnboardingTabTour,
+        SetupMsg::OnboardingTabWhatsNew,
+        SetupMsg::OnboardingChecklistHeading,
+        SetupMsg::OnboardingCheckDaemon,
+        SetupMsg::OnboardingCheckHooks,
+        SetupMsg::OnboardingCheckMcp,
+        SetupMsg::OnboardingCheckActivity,
+        SetupMsg::OnboardingCheckOptional,
+        SetupMsg::OnboardingStatusPending,
+        SetupMsg::OnboardingStatusChecking,
+        SetupMsg::OnboardingStatusOk,
+        SetupMsg::OnboardingStatusWarning,
+        SetupMsg::OnboardingStatusFailed,
+        SetupMsg::OnboardingDaemonRunning {
+            version: "0.7.5".into(),
+        },
+        SetupMsg::OnboardingDaemonConnected,
+        SetupMsg::OnboardingDaemonWaiting,
+        SetupMsg::OnboardingHooksReady { count: 2 },
+        SetupMsg::OnboardingHooksNone,
+        SetupMsg::OnboardingHooksLegacyRemaining { count: 1 },
+        SetupMsg::OnboardingHooksAttention { count: 1 },
+        SetupMsg::OnboardingMcpReady,
+        SetupMsg::OnboardingMcpProposeOff,
+        SetupMsg::OnboardingMcpAttention,
+        SetupMsg::OnboardingActivityDetected,
+        SetupMsg::OnboardingActivityWaiting,
+        SetupMsg::OnboardingLegacyHeading,
+        SetupMsg::OnboardingLegacyClaudeEvent,
+        SetupMsg::OnboardingLegacyGeneric {
+            kind: "legacy_hook".into(),
+        },
+        SetupMsg::OnboardingLegacyPending,
+        SetupMsg::OnboardingLegacyCleaned,
+        SetupMsg::OnboardingHarnessesHeading,
+        SetupMsg::OnboardingProposeRuleLabel,
+        SetupMsg::OnboardingProposeRuleNote,
+        SetupMsg::OnboardingProposeRuleLockedOn,
+        SetupMsg::OnboardingProposeRuleLockedOff,
+        SetupMsg::OnboardingTourHeading,
+        SetupMsg::OnboardingTourSubtitle,
+        SetupMsg::OnboardingTourTabActivity,
+        SetupMsg::OnboardingTourTabActivityDesc,
+        SetupMsg::OnboardingTourTabTimeline,
+        SetupMsg::OnboardingTourTabTimelineDesc,
+        SetupMsg::OnboardingTourTabSyntax,
+        SetupMsg::OnboardingTourTabSyntaxDesc,
+        SetupMsg::OnboardingTourTabAttention,
+        SetupMsg::OnboardingTourTabAttentionDesc,
+        SetupMsg::OnboardingWhatsNewHeading,
+        SetupMsg::OnboardingWhatsNewSubtitle,
+        SetupMsg::OnboardingWhatsNewWorkspaceTitle,
+        SetupMsg::OnboardingWhatsNewWorkspaceDesc,
+        SetupMsg::OnboardingWhatsNewHarnessesTitle,
+        SetupMsg::OnboardingWhatsNewHarnessesDesc,
+        SetupMsg::OnboardingWhatsNewCardsTitle,
+        SetupMsg::OnboardingWhatsNewCardsDesc,
+        SetupMsg::OnboardingWhatsNewSyntaxTitle,
+        SetupMsg::OnboardingWhatsNewSyntaxDesc,
+        SetupMsg::OnboardingWhatsNewRulesTitle,
+        SetupMsg::OnboardingWhatsNewRulesDesc,
+        SetupMsg::OnboardingPartialFailureNote,
+        SetupMsg::HelpButton,
+        SetupMsg::HelpSetupCheckTour,
+        SetupMsg::HelpWhatsNew,
+        SetupMsg::HelpKeyboardShortcuts,
+        SetupMsg::HelpShortcutSearch,
+        SetupMsg::HelpShortcutNavigate,
+        SetupMsg::HelpShortcutDiff,
+        SetupMsg::HelpShortcutTheme,
+        SetupMsg::HelpShortcutEscape,
+        SetupMsg::HelpShortcutFocus,
+        SetupMsg::SettingsSetupGuide,
+        SetupMsg::SettingsSetupGuideNote,
+        SetupMsg::SettingsSetupGuideOpen,
+        SetupMsg::UpgradeBannerMessage,
+        SetupMsg::UpgradeBannerAction,
+        SetupMsg::UpgradeBannerDismiss,
     ]
 }
 
@@ -658,6 +848,159 @@ pub fn setup_en(m: &SetupMsg) -> String {
         }
         SetupMsg::TranslateUnknownError => "Request failed.".to_string(),
         SetupMsg::TranslateRequestFailed { reason } => format!("Request failed: {reason}"),
+        SetupMsg::OnboardingInstallVerify => "Install & Verify".to_string(),
+        SetupMsg::OnboardingLater => "Later".to_string(),
+        SetupMsg::OnboardingQuickTour => "Quick Tour (30s)".to_string(),
+        SetupMsg::OnboardingGoToWorkspace => "Go to Workspace".to_string(),
+        SetupMsg::OnboardingStartUsing => "Start Using Rocky".to_string(),
+        SetupMsg::OnboardingUpgradeHeading => "Rocky updated — checking your setup".to_string(),
+        SetupMsg::OnboardingUpgradeSubtitle => {
+            "Review legacy hook cleanup, new agent tools, and MCP readiness before continuing."
+                .to_string()
+        }
+        SetupMsg::OnboardingUpdateVerify => "Update & Verify".to_string(),
+        SetupMsg::OnboardingSeeWhatsNew => "What's New".to_string(),
+        SetupMsg::OnboardingContinueWorkspace => "Continue to Workspace".to_string(),
+        SetupMsg::OnboardingOpenQuickTour => "Open Quick Tour".to_string(),
+        SetupMsg::OnboardingReopenHeading => "Setup check & guide".to_string(),
+        SetupMsg::OnboardingReopenSubtitle => {
+            "Inspect live setup status, revisit the quick tour, or review recent updates."
+                .to_string()
+        }
+        SetupMsg::OnboardingTabVerify => "Setup Check".to_string(),
+        SetupMsg::OnboardingTabTour => "Quick Tour".to_string(),
+        SetupMsg::OnboardingTabWhatsNew => "What's New".to_string(),
+        SetupMsg::OnboardingChecklistHeading => "Live verification".to_string(),
+        SetupMsg::OnboardingCheckDaemon => "Daemon (rockyd)".to_string(),
+        SetupMsg::OnboardingCheckHooks => "Harness hooks & legacy cleanup".to_string(),
+        SetupMsg::OnboardingCheckMcp => "MCP server & propose_rule".to_string(),
+        SetupMsg::OnboardingCheckActivity => "First activity or repo".to_string(),
+        SetupMsg::OnboardingCheckOptional => "Optional".to_string(),
+        SetupMsg::OnboardingStatusPending => "Pending".to_string(),
+        SetupMsg::OnboardingStatusChecking => "Checking\u{2026}".to_string(),
+        SetupMsg::OnboardingStatusOk => "Ready".to_string(),
+        SetupMsg::OnboardingStatusWarning => "Needs attention".to_string(),
+        SetupMsg::OnboardingStatusFailed => "Failed".to_string(),
+        SetupMsg::OnboardingDaemonRunning { version } => {
+            format!("Connected to rockyd {version}")
+        }
+        SetupMsg::OnboardingDaemonConnected => "Connected to rockyd".to_string(),
+        SetupMsg::OnboardingDaemonWaiting => "Waiting for rockyd connection".to_string(),
+        SetupMsg::OnboardingHooksReady { count } => format!(
+            "{count} hook {} verified; no legacy hooks left",
+            plural(*count as u64, "target", "targets")
+        ),
+        SetupMsg::OnboardingHooksNone => "No harness hook targets detected yet".to_string(),
+        SetupMsg::OnboardingHooksLegacyRemaining { count } => format!(
+            "{count} legacy {} pending cleanup",
+            plural(*count as u64, "hook", "hooks")
+        ),
+        SetupMsg::OnboardingHooksAttention { count } => format!(
+            "{count} hook {} need attention",
+            plural(*count as u64, "target", "targets")
+        ),
+        SetupMsg::OnboardingMcpReady => "MCP connected and propose_rule enabled".to_string(),
+        SetupMsg::OnboardingMcpProposeOff => "MCP ready; propose_rule is off".to_string(),
+        SetupMsg::OnboardingMcpAttention => "MCP setup needs attention".to_string(),
+        SetupMsg::OnboardingActivityDetected => "Workspace activity or repo detected".to_string(),
+        SetupMsg::OnboardingActivityWaiting => {
+            "Will populate as soon as an agent runs in a repo".to_string()
+        }
+        SetupMsg::OnboardingLegacyHeading => "Legacy hooks to clean".to_string(),
+        SetupMsg::OnboardingLegacyClaudeEvent => {
+            "Legacy Claude Code hook (agent-event)".to_string()
+        }
+        SetupMsg::OnboardingLegacyGeneric { kind } => format!("Legacy hook ({kind})"),
+        SetupMsg::OnboardingLegacyPending => "Will clean".to_string(),
+        SetupMsg::OnboardingLegacyCleaned => "Cleaned".to_string(),
+        SetupMsg::OnboardingHarnessesHeading => "Detected agent tools".to_string(),
+        SetupMsg::OnboardingProposeRuleLabel => "Rule proposals (propose_rule)".to_string(),
+        SetupMsg::OnboardingProposeRuleNote => {
+            "Allow agents to propose candidate project rules via MCP for your review.".to_string()
+        }
+        SetupMsg::OnboardingProposeRuleLockedOn => {
+            "Locked on by environment variable (ROCKY_PROPOSE_RULE).".to_string()
+        }
+        SetupMsg::OnboardingProposeRuleLockedOff => {
+            "Locked off by environment variable (ROCKY_PROPOSE_RULE or ROCKY_MCP_WRITE)."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourHeading => "Quick tour of Rocky".to_string(),
+        SetupMsg::OnboardingTourSubtitle => {
+            "Explore any view in any order before entering your workspace.".to_string()
+        }
+        SetupMsg::OnboardingTourTabActivity => "Activity & Change Cards".to_string(),
+        SetupMsg::OnboardingTourTabActivityDesc => {
+            "Track every live agent turn and inspect structured file diffs in one feed.".to_string()
+        }
+        SetupMsg::OnboardingTourTabTimeline => "Timeline & Turn Steps".to_string(),
+        SetupMsg::OnboardingTourTabTimelineDesc => {
+            "Follow session cadence across Timeline and Turn steps views to spot retries quickly."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourTabSyntax => "Live Syntax Notes".to_string(),
+        SetupMsg::OnboardingTourTabSyntaxDesc => {
+            "See inline syntax explanations and recall prompts right as agents edit your code."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourTabAttention => "Attention & Rules".to_string(),
+        SetupMsg::OnboardingTourTabAttentionDesc => {
+            "Catch risky edits early and review MCP rule proposals before adopting them."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewHeading => "What's new in Rocky".to_string(),
+        SetupMsg::OnboardingWhatsNewSubtitle => {
+            "Key improvements since your previous Rocky version.".to_string()
+        }
+        SetupMsg::OnboardingWhatsNewWorkspaceTitle => "3-column workspace".to_string(),
+        SetupMsg::OnboardingWhatsNewWorkspaceDesc => {
+            "Far-left rail, project sidebar, live canvas, and slide-in inspector keep context visible."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewHarnessesTitle => "Multi-harness support".to_string(),
+        SetupMsg::OnboardingWhatsNewHarnessesDesc => {
+            "Connect Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor, and more from Connections."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewCardsTitle => "Change Cards & Inspector".to_string(),
+        SetupMsg::OnboardingWhatsNewCardsDesc => {
+            "Structured per-turn summaries, paged diffs, and offline quote translation."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewSyntaxTitle => "Live Syntax Notes".to_string(),
+        SetupMsg::OnboardingWhatsNewSyntaxDesc => {
+            "Non-intrusive syntax explanations and recall cues while agents edit unfamiliar code."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewRulesTitle => "Rule governance".to_string(),
+        SetupMsg::OnboardingWhatsNewRulesDesc => {
+            "Agents can propose test-anchored project rules via propose_rule for your explicit review."
+                .to_string()
+        }
+        SetupMsg::OnboardingPartialFailureNote => {
+            "You can still enter the workspace now and fix remaining items later in Connections."
+                .to_string()
+        }
+        SetupMsg::HelpButton => "Help".to_string(),
+        SetupMsg::HelpSetupCheckTour => "Setup Check & Tour".to_string(),
+        SetupMsg::HelpWhatsNew => "What's New".to_string(),
+        SetupMsg::HelpKeyboardShortcuts => "Keyboard Shortcuts".to_string(),
+        SetupMsg::HelpShortcutSearch => "Focus search in Activity".to_string(),
+        SetupMsg::HelpShortcutNavigate => "Move across Activity rows".to_string(),
+        SetupMsg::HelpShortcutDiff => "Open diff in Inspector".to_string(),
+        SetupMsg::HelpShortcutTheme => "Toggle light / dark theme".to_string(),
+        SetupMsg::HelpShortcutEscape => "Close popover, modal, or Inspector".to_string(),
+        SetupMsg::HelpShortcutFocus => "Move keyboard focus".to_string(),
+        SetupMsg::SettingsSetupGuide => "Setup Check & Guide".to_string(),
+        SetupMsg::SettingsSetupGuideNote => {
+            "Verify daemon, hooks, MCP, or revisit the quick tour.".to_string()
+        }
+        SetupMsg::SettingsSetupGuideOpen => "Open".to_string(),
+        SetupMsg::UpgradeBannerMessage => {
+            "Rocky was updated. Verify your setup and review what's new.".to_string()
+        }
+        SetupMsg::UpgradeBannerAction => "Verify & Tour".to_string(),
+        SetupMsg::UpgradeBannerDismiss => "Dismiss".to_string(),
     }
 }
 
@@ -891,5 +1234,161 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::TranslateUnknownError => "Permintaan gagal.".to_string(),
         SetupMsg::TranslateRequestFailed { reason } => format!("Permintaan gagal: {reason}"),
+        SetupMsg::OnboardingInstallVerify => "Pasang & Verifikasi".to_string(),
+        SetupMsg::OnboardingLater => "Nanti".to_string(),
+        SetupMsg::OnboardingQuickTour => "Lihat Tur Singkat (30 dtk)".to_string(),
+        SetupMsg::OnboardingGoToWorkspace => "Langsung ke Workspace".to_string(),
+        SetupMsg::OnboardingStartUsing => "Mulai Pakai Rocky".to_string(),
+        SetupMsg::OnboardingUpgradeHeading => {
+            "Rocky diperbarui — memeriksa setup lama".to_string()
+        }
+        SetupMsg::OnboardingUpgradeSubtitle => {
+            "Tinjau pembersihan hook lama, alat agen baru, dan kesiapan MCP sebelum lanjut."
+                .to_string()
+        }
+        SetupMsg::OnboardingUpdateVerify => "Perbarui & Verifikasi".to_string(),
+        SetupMsg::OnboardingSeeWhatsNew => "Apa yang Baru".to_string(),
+        SetupMsg::OnboardingContinueWorkspace => "Lanjut ke Workspace".to_string(),
+        SetupMsg::OnboardingOpenQuickTour => "Buka Tur Singkat".to_string(),
+        SetupMsg::OnboardingReopenHeading => "Cek setup & panduan".to_string(),
+        SetupMsg::OnboardingReopenSubtitle => {
+            "Periksa status setup langsung, buka ulang tur singkat, atau lihat pembaruan terbaru."
+                .to_string()
+        }
+        SetupMsg::OnboardingTabVerify => "Cek Setup".to_string(),
+        SetupMsg::OnboardingTabTour => "Tur Singkat".to_string(),
+        SetupMsg::OnboardingTabWhatsNew => "Apa yang Baru".to_string(),
+        SetupMsg::OnboardingChecklistHeading => "Verifikasi langsung".to_string(),
+        SetupMsg::OnboardingCheckDaemon => "Daemon (rockyd)".to_string(),
+        SetupMsg::OnboardingCheckHooks => "Hook harness & pembersihan lama".to_string(),
+        SetupMsg::OnboardingCheckMcp => "Server MCP & propose_rule".to_string(),
+        SetupMsg::OnboardingCheckActivity => "Aktivitas atau repo pertama".to_string(),
+        SetupMsg::OnboardingCheckOptional => "Opsional".to_string(),
+        SetupMsg::OnboardingStatusPending => "Menunggu".to_string(),
+        SetupMsg::OnboardingStatusChecking => "Memeriksa\u{2026}".to_string(),
+        SetupMsg::OnboardingStatusOk => "Siap".to_string(),
+        SetupMsg::OnboardingStatusWarning => "Perlu perhatian".to_string(),
+        SetupMsg::OnboardingStatusFailed => "Gagal".to_string(),
+        SetupMsg::OnboardingDaemonRunning { version } => {
+            format!("Terhubung ke rockyd {version}")
+        }
+        SetupMsg::OnboardingDaemonConnected => "Terhubung ke rockyd".to_string(),
+        SetupMsg::OnboardingDaemonWaiting => "Menunggu koneksi rockyd".to_string(),
+        SetupMsg::OnboardingHooksReady { count } => {
+            format!("{count} target hook terverifikasi; tidak ada hook lama tersisa")
+        }
+        SetupMsg::OnboardingHooksNone => "Belum ada target hook harness terdeteksi".to_string(),
+        SetupMsg::OnboardingHooksLegacyRemaining { count } => {
+            format!("{count} hook lama menunggu dibersihkan")
+        }
+        SetupMsg::OnboardingHooksAttention { count } => {
+            format!("{count} target hook perlu perhatian")
+        }
+        SetupMsg::OnboardingMcpReady => "MCP terhubung dan propose_rule aktif".to_string(),
+        SetupMsg::OnboardingMcpProposeOff => "MCP siap; propose_rule sedang mati".to_string(),
+        SetupMsg::OnboardingMcpAttention => "Setup MCP perlu perhatian".to_string(),
+        SetupMsg::OnboardingActivityDetected => {
+            "Aktivitas workspace atau repo terdeteksi".to_string()
+        }
+        SetupMsg::OnboardingActivityWaiting => {
+            "Akan terisi otomatis saat agen berjalan di repo".to_string()
+        }
+        SetupMsg::OnboardingLegacyHeading => "Hook lama yang dibersihkan".to_string(),
+        SetupMsg::OnboardingLegacyClaudeEvent => {
+            "Hook lama Claude Code (agent-event)".to_string()
+        }
+        SetupMsg::OnboardingLegacyGeneric { kind } => format!("Hook lama ({kind})"),
+        SetupMsg::OnboardingLegacyPending => "Akan dibersihkan".to_string(),
+        SetupMsg::OnboardingLegacyCleaned => "Dibersihkan".to_string(),
+        SetupMsg::OnboardingHarnessesHeading => "Alat agen terdeteksi".to_string(),
+        SetupMsg::OnboardingProposeRuleLabel => "Usulan aturan (propose_rule)".to_string(),
+        SetupMsg::OnboardingProposeRuleNote => {
+            "Izinkan agen mengusulkan kandidat aturan proyek lewat MCP untuk Anda tinjau."
+                .to_string()
+        }
+        SetupMsg::OnboardingProposeRuleLockedOn => {
+            "Dikunci aktif oleh variabel lingkungan (ROCKY_PROPOSE_RULE).".to_string()
+        }
+        SetupMsg::OnboardingProposeRuleLockedOff => {
+            "Dikunci mati oleh variabel lingkungan (ROCKY_PROPOSE_RULE atau ROCKY_MCP_WRITE)."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourHeading => "Tur singkat Rocky".to_string(),
+        SetupMsg::OnboardingTourSubtitle => {
+            "Jelajahi tiap tampilan secara bebas sebelum masuk ke workspace.".to_string()
+        }
+        SetupMsg::OnboardingTourTabActivity => "Aktivitas & Change Cards".to_string(),
+        SetupMsg::OnboardingTourTabActivityDesc => {
+            "Pantau setiap giliran agen secara langsung dan periksa diff file dalam satu feed."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourTabTimeline => "Linimasa & Langkah Turn".to_string(),
+        SetupMsg::OnboardingTourTabTimelineDesc => {
+            "Ikuti ritme sesi lewat tampilan Linimasa dan Langkah turn untuk mendeteksi pengulangan."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourTabSyntax => "Catatan Sintaks Langsung".to_string(),
+        SetupMsg::OnboardingTourTabSyntaxDesc => {
+            "Lihat penjelasan sintaks dan pertanyaan recall tepat saat agen mengedit kode."
+                .to_string()
+        }
+        SetupMsg::OnboardingTourTabAttention => "Perlu Perhatianmu & Aturan".to_string(),
+        SetupMsg::OnboardingTourTabAttentionDesc => {
+            "Tangkap perubahan berisiko lebih awal dan tinjau usulan aturan MCP sebelum dipakai."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewHeading => "Apa yang baru di Rocky".to_string(),
+        SetupMsg::OnboardingWhatsNewSubtitle => {
+            "Peningkatan utama sejak versi Rocky sebelumnya.".to_string()
+        }
+        SetupMsg::OnboardingWhatsNewWorkspaceTitle => "Workspace 3 kolom".to_string(),
+        SetupMsg::OnboardingWhatsNewWorkspaceDesc => {
+            "Rail kiri, sidebar proyek, kanvas utama, dan inspektor menjaga konteks tetap terlihat."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewHarnessesTitle => "Dukungan multi-harness".to_string(),
+        SetupMsg::OnboardingWhatsNewHarnessesDesc => {
+            "Hubungkan Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor, dan lainnya dari Koneksi."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewCardsTitle => "Change Cards & Inspektor".to_string(),
+        SetupMsg::OnboardingWhatsNewCardsDesc => {
+            "Ringkasan terstruktur per giliran, diff per halaman, dan terjemahan kutipan offline."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewSyntaxTitle => "Catatan Sintaks Langsung".to_string(),
+        SetupMsg::OnboardingWhatsNewSyntaxDesc => {
+            "Penjelasan sintaks dan pemicu recall yang tenang saat agen mengedit kode baru."
+                .to_string()
+        }
+        SetupMsg::OnboardingWhatsNewRulesTitle => "Tata kelola aturan".to_string(),
+        SetupMsg::OnboardingWhatsNewRulesDesc => {
+            "Agen dapat mengusulkan aturan proyek bertumpu tes lewat propose_rule untuk Anda tinjau."
+                .to_string()
+        }
+        SetupMsg::OnboardingPartialFailureNote => {
+            "Anda tetap bisa masuk ke workspace sekarang dan memperbaiki sisanya nanti di Koneksi."
+                .to_string()
+        }
+        SetupMsg::HelpButton => "Panduan".to_string(),
+        SetupMsg::HelpSetupCheckTour => "Cek Setup & Tur".to_string(),
+        SetupMsg::HelpWhatsNew => "Apa yang Baru".to_string(),
+        SetupMsg::HelpKeyboardShortcuts => "Pintasan Keyboard".to_string(),
+        SetupMsg::HelpShortcutSearch => "Fokus pencarian di Aktivitas".to_string(),
+        SetupMsg::HelpShortcutNavigate => "Pindah antar baris Aktivitas".to_string(),
+        SetupMsg::HelpShortcutDiff => "Buka diff di Inspektor".to_string(),
+        SetupMsg::HelpShortcutTheme => "Ganti tema terang / gelap".to_string(),
+        SetupMsg::HelpShortcutEscape => "Tutup popover, modal, atau Inspektor".to_string(),
+        SetupMsg::HelpShortcutFocus => "Pindahkan fokus keyboard".to_string(),
+        SetupMsg::SettingsSetupGuide => "Cek Setup & Panduan".to_string(),
+        SetupMsg::SettingsSetupGuideNote => {
+            "Periksa daemon, hook, MCP, atau buka ulang tur singkat.".to_string()
+        }
+        SetupMsg::SettingsSetupGuideOpen => "Buka".to_string(),
+        SetupMsg::UpgradeBannerMessage => {
+            "Rocky telah diperbarui. Periksa setup Anda dan lihat apa yang baru.".to_string()
+        }
+        SetupMsg::UpgradeBannerAction => "Periksa & Tur".to_string(),
+        SetupMsg::UpgradeBannerDismiss => "Tutup".to_string(),
     }
 }

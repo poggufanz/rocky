@@ -1031,7 +1031,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         notified: NotifiedStore::default(),
         notified_path: dir.path().join("notified.json"),
         requests: Requests::default(),
-        consent: ConsentModel::default(),
+        onboarding: OnboardingModel::default(),
         setup: SetupSettings::default(),
         translate: TranslateFlow::default(),
         last_target: None,
@@ -1051,8 +1051,8 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         activity_scroll: Default::default(),
         sidebar_scroll: Default::default(),
         timeline_scroll: Default::default(),
-        consent_scroll: Default::default(),
-        last_consent_nav: None,
+        onboarding_scroll: Default::default(),
+        last_onboarding_nav: None,
         last_timeline_nav: None,
         last_legend_hooks: None,
         workspace_state: Default::default(),
@@ -1086,6 +1086,10 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         viewport_override: None,
         legend_anchor_bounds: Default::default(),
         legend_closing_click: false,
+        help_popover_open: false,
+        help_shortcuts_open: false,
+        help_closing_click: false,
+        upgrade_banner_dismissed: false,
         atlas_copied_until: None,
         removed_copied_until: None,
         modal_focus: cx.focus_handle().tab_stop(false),
@@ -1408,8 +1412,8 @@ fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
 }
 
 #[test]
-fn open_consent_resets_scroll_offset_after_reopen() {
-    use crate::ui::consent::ConsentAction;
+fn open_onboarding_resets_scroll_offset_after_reopen() {
+    use crate::ui::onboarding::OnboardingAction;
     use gpui::AppContext;
 
     let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1419,20 +1423,20 @@ fn open_consent_resets_scroll_offset_after_reopen() {
         let dir = tempfile::TempDir::new().unwrap();
         let entity = cx.new(|cx| build_test_desk_view(&dir, cx));
         entity.update(cx, |desk, cx| {
-            desk.open_consent(cx);
-            assert_eq!(desk.ctl.view, View::Consent);
+            desk.open_onboarding_fresh(cx);
+            assert_eq!(desk.ctl.view, View::Onboarding);
 
             // Scroll the editorial panel down, then dismiss via Later.
             let scrolled = gpui::point(gpui::px(0.0), gpui::px(-180.0));
-            desk.consent_scroll.set_offset(scrolled);
-            assert_eq!(desk.consent_scroll.offset(), scrolled);
-            desk.on_consent_action(ConsentAction::Later, cx);
+            desk.onboarding_scroll.set_offset(scrolled);
+            assert_eq!(desk.onboarding_scroll.offset(), scrolled);
+            desk.on_onboarding_action(OnboardingAction::Later, cx);
             assert_eq!(desk.ctl.view, View::Agents);
 
-            // Reopening consent from Settings resets the editorial scroll offset to zero.
-            desk.open_consent(cx);
-            assert_eq!(desk.ctl.view, View::Consent);
-            assert_eq!(desk.consent_scroll.offset(), Default::default());
+            // Reopening onboarding from Settings resets the editorial scroll offset to zero.
+            desk.open_onboarding_fresh(cx);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            assert_eq!(desk.onboarding_scroll.offset(), Default::default());
         });
         done_inner.set(true);
         cx.spawn(async move |cx| {
@@ -1449,16 +1453,17 @@ fn open_consent_resets_scroll_offset_after_reopen() {
     target_os = "linux",
     ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
 )]
-fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
-    use crate::consent_view::{PlanFailure, Stage};
+fn onboarding_rendered_buttons_dispatch_distinct_outcomes_on_click() {
+    use crate::onboarding_view::{OnboardingStep, PlanFailure, Stage, TourTab};
     use crate::requests::{Outcome, RequestKind};
     use gpui::{
         AnyWindowHandle, AppContext, Bounds, ClickEvent, Modifiers, MouseButton, MouseClickEvent,
         MouseDownEvent, MouseUpEvent, WindowBounds, WindowOptions, px, size,
     };
     use rocky_proto::pipe::{
-        ClientMsg, CmdName, ConsentState, SetupAction, SetupTarget, TargetState,
+        ClientMsg, CmdName, ConsentState, LegacyHook, SetupAction, SetupTarget, TargetState,
     };
+    use rocky_proto::settings::CURRENT_ONBOARDING_VERSION;
     use std::sync::mpsc;
 
     fn run_fresh_click(
@@ -1491,7 +1496,7 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
                         cx.new(|cx| {
                             let mut desk = build_test_desk_view(&dir, cx);
                             desk.ctl.outbox = Some(tx);
-                            desk.ctl.view = View::Consent;
+                            desk.ctl.view = View::Onboarding;
                             if let Some(setup) = setup.take() {
                                 setup(&mut desk);
                             }
@@ -1500,8 +1505,6 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
                     })
                     .unwrap();
                 let any_window: AnyWindowHandle = handle.into();
-                // Draw once so GPUI runs DeskView::render, lays out, prepaints, and records each
-                // rendered control's bounds and attached click closure in ConsentNavigation.
                 any_window
                     .update(cx, |_, window, cx| {
                         window.draw(cx).clear();
@@ -1510,9 +1513,9 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
                 let (button_bounds, click_handler) = handle
                     .read_with(cx, |desk, _| {
                         let nav = desk
-                            .last_consent_nav
+                            .last_onboarding_nav
                             .as_ref()
-                            .expect("consent view should record navigation bounds");
+                            .expect("onboarding view should record navigation bounds");
                         let bounds = nav
                             .bounds_of(control_key)
                             .unwrap_or_else(|| panic!("missing rendered bounds for {control_key}"));
@@ -1522,15 +1525,11 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
                         (bounds, handler)
                     })
                     .unwrap();
-                // Headless GPUI windows report a 0 px viewport width, so check the rendered height.
                 assert!(
                     f32::from(button_bounds.size.height) >= 24.0,
                     "rendered hit height too small for {control_key}: {button_bounds:?}"
                 );
                 let pos = button_bounds.center();
-                // GPUI 0.2.2 without `test-support` cannot call `Window::dispatch_event` from
-                // outside `gpui` because its return type `DispatchEventResult` is `pub(crate)`.
-                // Invoke the exact Rc click closure attached to the rendered button instead.
                 let click = ClickEvent::Mouse(MouseClickEvent {
                     down: MouseDownEvent {
                         button: MouseButton::Left,
@@ -1582,32 +1581,34 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
     // 1. Fresh state: clicking autostart toggles autostart without answering or sending Approve/Later.
     run_fresh_click(
         move |desk| {
-            desk.consent.open();
-            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
-            assert!(desk.consent.autostart);
+            desk.onboarding.open_fresh(View::Agents);
+            desk.onboarding
+                .on_plan(&[sample_target(TargetState::Missing)], &[], true, None, &[]);
+            assert!(desk.onboarding.autostart);
         },
-        "consent-focus:consent-autostart",
+        "onboarding-focus:onboarding-autostart",
         |desk, sent| {
-            assert!(!desk.consent.autostart);
-            assert_eq!(desk.consent.stage, Stage::Ready);
-            assert_eq!(desk.ctl.view, View::Consent);
-            assert!(!desk.consent.answered());
+            assert!(!desk.onboarding.autostart);
+            assert_eq!(desk.onboarding.stage, Stage::Ready);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            assert!(!desk.onboarding.answered());
             assert!(sent.is_empty());
         },
     );
 
-    // 2. Fresh state: clicking Agree starts applying and sends ConsentApprove.
+    // 2. Fresh state: clicking Install & Verify starts applying and sends ConsentApprove.
     run_fresh_click(
         move |desk| {
-            desk.consent.open();
-            desk.consent.autostart = false; // keep OS sign-in registry untouched
-            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+            desk.onboarding.open_fresh(View::Agents);
+            desk.onboarding.autostart = false;
+            desk.onboarding
+                .on_plan(&[sample_target(TargetState::Missing)], &[], true, None, &[]);
         },
-        "consent-focus:consent-agree",
+        "onboarding-focus:onboarding-install-verify",
         |desk, sent| {
-            assert_eq!(desk.consent.stage, Stage::Applying);
-            assert_eq!(desk.ctl.view, View::Consent);
-            assert!(!desk.consent.answered());
+            assert_eq!(desk.onboarding.stage, Stage::Applying);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            assert!(!desk.onboarding.answered());
             assert!(sent.iter().any(|m| matches!(
                 m,
                 ClientMsg::Setup {
@@ -1625,17 +1626,18 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
         },
     );
 
-    // 3. Fresh state: clicking Later dismisses Consent without applying or approving.
+    // 3. Fresh state: clicking Later dismisses onboarding without approving.
     run_fresh_click(
         move |desk| {
-            desk.consent.open();
-            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
+            desk.onboarding.open_fresh(View::Agents);
+            desk.onboarding
+                .on_plan(&[sample_target(TargetState::Missing)], &[], true, None, &[]);
         },
-        "consent-focus:consent-later",
+        "onboarding-focus:onboarding-later",
         |desk, sent| {
             assert_eq!(desk.ctl.view, View::Agents);
-            assert_eq!(desk.consent.stage, Stage::Ready);
-            assert_eq!(desk.consent.consent(), ConsentState::None);
+            assert_eq!(desk.onboarding.stage, Stage::Ready);
+            assert_eq!(desk.onboarding.consent(), ConsentState::None);
             assert!(sent.iter().any(|m| matches!(
                 m,
                 ClientMsg::Setup {
@@ -1653,14 +1655,15 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
         },
     );
 
-    // 4. Fresh state in Stage::Result (never clicked Later): clicking Done closes Consent.
+    // 4. Fresh Verify step: clicking Go to Workspace persists onboarding_version and closes.
     run_fresh_click(
         move |desk| {
-            desk.consent.open();
-            desk.consent.autostart = false;
-            desk.consent.on_plan(&[sample_target(TargetState::Missing)]);
-            desk.consent.begin_agree(&mut || Ok(()));
-            desk.consent.route(
+            desk.onboarding.open_fresh(View::Agents);
+            desk.onboarding.autostart = false;
+            desk.onboarding
+                .on_plan(&[sample_target(TargetState::Missing)], &[], true, None, &[]);
+            desk.onboarding.begin_agree(&mut || Ok(()));
+            desk.onboarding.route(
                 RequestKind::Approve,
                 Outcome::Done {
                     ok: true,
@@ -1670,30 +1673,34 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
                 },
                 "late",
             );
-            desk.consent.on_plan(&[sample_target(TargetState::Ok)]);
-            assert_eq!(desk.consent.stage, Stage::Result);
+            desk.onboarding
+                .on_plan(&[sample_target(TargetState::Ok)], &[], true, None, &[]);
+            assert_eq!(desk.onboarding.step, OnboardingStep::Verify);
         },
-        "consent-focus:consent-done",
+        "onboarding-focus:onboarding-go-workspace",
         |desk, sent| {
             assert_eq!(desk.ctl.view, View::Agents);
-            assert_eq!(desk.consent.stage, Stage::Result);
-            assert!(sent.is_empty());
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Set { name, value, .. }
+                    if name == "onboarding_version" && *value == serde_json::json!(CURRENT_ONBOARDING_VERSION)
+            )));
         },
     );
 
-    // 5. Fresh state after TimedOut plan failure: clicking Retry clears TimedOut and requests Plan.
+    // 5. Fresh TimedOut plan failure: clicking Retry clears TimedOut and requests Plan.
     run_fresh_click(
         move |desk| {
-            desk.consent.open();
-            desk.consent
+            desk.onboarding.open_fresh(View::Agents);
+            desk.onboarding
                 .route(RequestKind::Plan, Outcome::Expired, "late");
-            assert_eq!(desk.consent.plan_failure, Some(PlanFailure::TimedOut));
+            assert_eq!(desk.onboarding.plan_failure, Some(PlanFailure::TimedOut));
         },
-        "consent-focus:consent-retry",
+        "onboarding-focus:onboarding-retry-plan",
         |desk, sent| {
-            assert_eq!(desk.consent.plan_failure, None);
-            assert_eq!(desk.consent.stage, Stage::Loading);
-            assert_eq!(desk.ctl.view, View::Consent);
+            assert_eq!(desk.onboarding.plan_failure, None);
+            assert_eq!(desk.onboarding.stage, Stage::Loading);
+            assert_eq!(desk.ctl.view, View::Onboarding);
             assert!(sent.iter().any(|m| matches!(
                 m,
                 ClientMsg::Setup {
@@ -1710,6 +1717,321 @@ fn consent_rendered_buttons_dispatch_distinct_outcomes_on_click() {
             )));
         },
     );
+
+    // 6. Upgrade mode: clicking Update & Verify sends SetupAction::Apply (not ConsentApprove).
+    run_fresh_click(
+        move |desk| {
+            desk.onboarding.open_upgrade(0, View::Agents);
+            desk.onboarding.on_plan(
+                &[sample_target(TargetState::Stale)],
+                &[],
+                true,
+                None,
+                &[LegacyHook {
+                    kind: "claude_code_agent_event".into(),
+                    path: "C:/Users/me/.claude/settings.json".into(),
+                }],
+            );
+        },
+        "onboarding-focus:onboarding-update-verify",
+        |desk, sent| {
+            assert_eq!(desk.onboarding.stage, Stage::Applying);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::Apply,
+                    ..
+                }
+            )));
+        },
+    );
+
+    // 7. Tour tab clicks freely switch tabs without linear locking.
+    run_fresh_click(
+        move |desk| {
+            desk.onboarding
+                .open_reopen(OnboardingStep::Tour, 1, View::Agents);
+            desk.onboarding.on_plan(&[], &[], true, None, &[]);
+        },
+        "onboarding-focus:tour-tab-syntax",
+        |desk, sent| {
+            assert_eq!(desk.onboarding.tour_tab, TourTab::LiveSyntaxNotes);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            assert!(sent.is_empty());
+        },
+    );
+}
+
+#[test]
+fn upgrade_later_persists_dismissed_version_and_shows_dismissible_activity_banner() {
+    use crate::ui::onboarding::OnboardingAction;
+    use gpui::AppContext;
+    use rocky_proto::pipe::{ConsentState, SetupHealth};
+    use rocky_proto::settings::CURRENT_ONBOARDING_VERSION;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, rx) = mpsc::channel::<ClientMsg>();
+        let entity = cx.new(|cx| {
+            let mut desk = build_test_desk_view(&dir, cx);
+            desk.ctl.outbox = Some(tx);
+            desk.ctl.model.set_conn(Conn::Connected);
+            let health = Health {
+                setup: SetupHealth {
+                    consent_state: ConsentState::Approved,
+                    cli_found: true,
+                    propose_rule_enabled: true,
+                    ..SetupHealth::default()
+                },
+                ..Health::default()
+            };
+            desk.ctl.model.apply(ServerMsg::Snapshot {
+                agents: Vec::new(),
+                aggregate: Status::Idle,
+                health,
+                settings: Settings::default(),
+                repo_pending: Vec::new(),
+                translate: TranslateStatus::default(),
+                syntax: Default::default(),
+            });
+            desk
+        });
+        entity.update(cx, |desk, cx| {
+            desk.open_onboarding_upgrade(cx);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            desk.onboarding.on_plan(&[], &[], true, None, &[]);
+            desk.on_onboarding_action(OnboardingAction::Later, cx);
+            assert_eq!(desk.ctl.view, View::Agents);
+
+            let sent: Vec<ClientMsg> = rx.try_iter().collect();
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Set { name, value, .. }
+                    if name == "onboarding_dismissed_version"
+                        && *value == serde_json::json!(CURRENT_ONBOARDING_VERSION)
+            )));
+
+            // Apply the Settings broadcast back and verify Activity upgrade banner appears.
+            desk.ctl.model.apply(ServerMsg::Settings {
+                settings: Settings {
+                    onboarding_version: 0,
+                    onboarding_dismissed_version: CURRENT_ONBOARDING_VERSION,
+                    ..Settings::default()
+                },
+            });
+            assert!(desk.has_activity_banners());
+            assert!(desk.upgrade_banner_visible());
+
+            // Session dismissal hides the banner cleanly.
+            desk.upgrade_banner_dismissed = true;
+            assert!(!desk.upgrade_banner_visible());
+        });
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}
+
+#[test]
+fn settings_propose_rule_action_respects_env_override_and_sends_setup_action() {
+    use crate::ui::setup_settings::SettingsAction;
+    use gpui::AppContext;
+    use rocky_proto::pipe::{ConsentState, SetupAction, SetupHealth};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, rx) = mpsc::channel::<ClientMsg>();
+        let entity = cx.new(|cx| {
+            let mut desk = build_test_desk_view(&dir, cx);
+            desk.ctl.outbox = Some(tx);
+            desk.ctl.model.set_conn(Conn::Connected);
+            let health = Health {
+                setup: SetupHealth {
+                    consent_state: ConsentState::Approved,
+                    propose_rule_enabled: false,
+                    propose_rule_env_override: Some(false),
+                    ..SetupHealth::default()
+                },
+                ..Health::default()
+            };
+            desk.ctl.model.apply(ServerMsg::Health { health });
+            desk
+        });
+        entity.update(cx, |desk, cx| {
+            // Locked by env override -> clicking does NOT send SetupAction::ProposeRule.
+            desk.handle_setup_action(SettingsAction::ProposeRule { enabled: true }, cx);
+            assert!(rx.try_iter().next().is_none());
+
+            // Unlocked -> sends SetupAction::ProposeRule { enabled: false }.
+            let health = Health {
+                setup: SetupHealth {
+                    consent_state: ConsentState::Approved,
+                    propose_rule_enabled: true,
+                    propose_rule_env_override: None,
+                    ..SetupHealth::default()
+                },
+                ..Health::default()
+            };
+            desk.ctl.model.apply(ServerMsg::Health { health });
+            desk.handle_setup_action(SettingsAction::ProposeRule { enabled: false }, cx);
+            let sent: Vec<ClientMsg> = rx.try_iter().collect();
+            assert!(sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Setup {
+                    action: SetupAction::ProposeRule { enabled: false },
+                    ..
+                }
+            )));
+
+            // Setup Check & Guide opens Reopen mode non-destructively.
+            desk.ctl.view = View::Settings;
+            desk.handle_setup_action(SettingsAction::OpenSetupGuide, cx);
+            assert_eq!(desk.ctl.view, View::Onboarding);
+            assert_eq!(
+                desk.onboarding.mode,
+                crate::onboarding_view::OnboardingMode::Reopen
+            );
+            desk.close_reopen_onboarding(cx);
+            assert_eq!(desk.ctl.view, View::Settings);
+        });
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn help_popover_and_reopen_onboarding_dismiss_cleanly_on_escape() {
+    use super::render::WorkspaceNav;
+    use crate::onboarding_view::{OnboardingMode, OnboardingStep};
+    use crate::ui::rail::HelpPopoverAction;
+    use gpui::{
+        AnyWindowHandle, AppContext, Application, Bounds, KeyDownEvent, Keystroke, WindowBounds,
+        WindowOptions, px, size,
+    };
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (tx, rx) = mpsc::channel::<ClientMsg>();
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(1120.0), px(720.0)),
+                            cx,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_window, cx| {
+                        cx.new(|cx| {
+                            let mut desk = build_test_desk_view(&dir, cx);
+                            desk.ctl.outbox = Some(tx);
+                            desk.viewport_override = Some((1120.0, 720.0));
+                            desk
+                        })
+                    },
+                )
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+            let send_esc = |cx: &mut gpui::App| {
+                let ev = KeyDownEvent {
+                    keystroke: Keystroke::parse("escape").unwrap(),
+                    is_held: false,
+                };
+                handle
+                    .update(cx, |desk, window, cx| {
+                        let nav = WorkspaceNav::default();
+                        desk.on_root_key_at_width(&ev, &nav, 1120.0, window, cx);
+                    })
+                    .unwrap();
+                draw(cx);
+            };
+
+            draw(cx);
+            // Open Help popover -> toggle shortcuts -> Esc closes Help popover.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(
+                        WorkspaceAction::HelpClick { is_mouse: false },
+                        window,
+                        cx,
+                    );
+                    assert!(desk.help_popover_open);
+                    desk.on_help_action(HelpPopoverAction::ToggleShortcuts, window, cx);
+                    assert!(desk.help_shortcuts_open);
+                })
+                .unwrap();
+            draw(cx);
+            send_esc(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert!(!desk.help_popover_open);
+                    assert!(!desk.help_shortcuts_open);
+                })
+                .unwrap();
+
+            // Open What's New from Help popover -> Reopen mode -> Esc closes without Set(onboarding_version).
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_help_action(HelpPopoverAction::OpenWhatsNew, window, cx);
+                    assert_eq!(desk.ctl.view, View::Onboarding);
+                    assert_eq!(desk.onboarding.mode, OnboardingMode::Reopen);
+                    assert_eq!(desk.onboarding.step, OnboardingStep::WhatsNew);
+                })
+                .unwrap();
+            draw(cx);
+            send_esc(cx);
+            handle
+                .read_with(cx, |desk, _| {
+                    assert_eq!(desk.ctl.view, View::Agents);
+                })
+                .unwrap();
+            let sent: Vec<ClientMsg> = rx.try_iter().collect();
+            assert!(
+                !sent.iter().any(|m| matches!(m, ClientMsg::Set { .. })),
+                "Reopen mode must never mutate settings: {sent:?}"
+            );
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
 }
 
 // GPUI 0.2.2's Linux headless backend rejects `open_window` (no windows); Windows CI covers this test.

@@ -20,10 +20,10 @@ use crate::card_detail_model::{DetailState, DiffState};
 use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness_for};
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
-use crate::consent_view::autostart_banner_hidden;
 use crate::flow_model::session_tabs;
-use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
+use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::LiveDetail;
+use crate::onboarding_view::{OnboardingMode, autostart_banner_hidden, show_upgrade_banner};
 use crate::settings_view::{View, show_autostart_banner};
 use crate::setup_lines::setup_status_summary;
 use crate::setup_settings::unassigned_connection_notices;
@@ -39,14 +39,14 @@ use crate::ui::atlas::{
 use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{ActivityNavigation, OnCardAction};
-use crate::ui::consent::{ConsentAction, ConsentNavigation, consent_screen};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inspector::{INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_hint, live_body};
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::motion;
 use crate::ui::notices::setup_diagnostics;
+use crate::ui::onboarding::{OnboardingNavigation, onboarding_screen};
 use crate::ui::pulse_bar::PULSE_BAR_H;
-use crate::ui::rail::{RAIL_W, connections_badge};
+use crate::ui::rail::{RAIL_W, connections_badge, help_popover};
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::removed_screen;
 use crate::ui::sidebar::{
@@ -145,7 +145,7 @@ pub(super) struct WorkspaceNav {
     pub(super) activity: Option<ActivityNavigation>,
     pub(super) sidebar: Option<SidebarNavigation>,
     pub(super) timeline: Option<TimelineNavigation>,
-    pub(super) consent: Option<ConsentNavigation>,
+    pub(super) onboarding: Option<OnboardingNavigation>,
 }
 
 struct ShellFrameGeometry {
@@ -378,36 +378,39 @@ impl Render for DeskView {
         self.sync_subviews(width, height, motion_live, maximized, cx);
         let viewport_resized = self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
-        let workspace = !matches!(view, View::Consent | View::Removed);
+        let workspace = !matches!(view, View::Onboarding | View::Removed);
         let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
+        let help_open = self.help_popover_visible(width);
         let overlay_blocking =
-            harness_open || inspector_overlay || self.legend_popover_visible(width);
+            harness_open || inspector_overlay || self.legend_popover_visible(width) || help_open;
         if viewport_resized || (overlay_blocking && !self.last_overlay_blocking_tooltips) {
             tooltip_overlay.update(cx, |v, _| v.dismiss_silently());
         }
         self.last_overlay_blocking_tooltips = overlay_blocking;
         let (body, nav) = match view {
-            View::Consent => {
-                let (el, nav) = consent_screen(
+            View::Onboarding => {
+                let checklist = self.onboarding_checklist();
+                let (el, nav) = onboarding_screen(
                     theme,
-                    &self.consent,
+                    &self.onboarding,
+                    &checklist,
                     lang,
                     width,
                     self.home_dir.as_deref(),
-                    &self.consent_scroll,
+                    &self.onboarding_scroll,
                     window,
                     cx,
-                    Self::on_consent_action,
+                    Self::on_onboarding_action,
                 );
                 #[cfg(test)]
                 {
-                    self.last_consent_nav = Some(nav.clone());
+                    self.last_onboarding_nav = Some(nav.clone());
                 }
                 (
                     el.into_any_element(),
                     WorkspaceNav {
-                        consent: Some(nav),
+                        onboarding: Some(nav),
                         ..Default::default()
                     },
                 )
@@ -485,6 +488,14 @@ impl Render for DeskView {
             root = root.child(self.harness_dialog(window, cx));
         } else if inspector_overlay {
             root = root.child(self.card_overlay(theme, now, cx));
+        } else if help_open {
+            root = root.child(help_popover(
+                theme,
+                lang,
+                self.help_shortcuts_open,
+                cx,
+                Self::on_help_action,
+            ));
         }
         root.child(
             deferred(div().absolute().inset_0().child(tooltip_overlay)).with_priority(usize::MAX),
@@ -535,30 +546,104 @@ impl DeskView {
         );
     }
 
-    fn has_activity_banners(&self) -> bool {
+    pub(super) fn upgrade_banner_visible(&self) -> bool {
+        show_upgrade_banner(
+            self.ctl.model.health().setup.consent_state,
+            self.ctl.model.settings(),
+            self.upgrade_banner_dismissed,
+        )
+    }
+
+    pub(super) fn has_activity_banners(&self) -> bool {
         let conn = self.ctl.model.conn().banner_msg().is_some();
-        let autostart = !autostart_banner_hidden(self.ctl.view, self.consent.answered())
+        let autostart = !autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
             && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings());
+        let upgrade = self.upgrade_banner_visible();
         let repos = !self.setup.pending().is_empty();
-        conn || autostart || repos
+        conn || autostart || upgrade || repos
     }
 
     fn activity_banner_signature(&self) -> u64 {
         let conn = self.ctl.model.conn() as u64;
         let connecting = u64::from(self.ctl.state.is_connecting());
+        let upgrade = u64::from(self.upgrade_banner_visible());
         let autostart = u64::from(
-            !autostart_banner_hidden(self.ctl.view, self.consent.answered())
+            !autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
                 && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings()),
         );
         let autostart_fail = u64::from(self.ctl.autostart_failed);
         let repos = self.setup.pending().len() as u64;
-        (conn << 16) | (connecting << 12) | (autostart << 10) | (autostart_fail << 8) | repos
+        (conn << 16)
+            | (connecting << 12)
+            | (upgrade << 11)
+            | (autostart << 10)
+            | (autostart_fail << 8)
+            | repos
+    }
+
+    fn upgrade_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if !self.upgrade_banner_visible() {
+            return None;
+        }
+        let theme = self.theme_mode.palette();
+        let lang = self.ctl.ui_lang;
+        Some(
+            div()
+                .id("upgrade-onboarding-banner")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(rgb(theme.text_primary))
+                        .child(tr(lang, &Msg::Setup(SetupMsg::UpgradeBannerMessage))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(kit::button(
+                            theme,
+                            SharedString::from("upgrade-banner-open"),
+                            tr(lang, &Msg::Setup(SetupMsg::UpgradeBannerAction)),
+                            kit::Weight::Normal,
+                            true,
+                            cx.listener(|this, _, _, cx| this.open_onboarding_upgrade(cx)),
+                        ))
+                        .child(kit::button(
+                            theme,
+                            SharedString::from("upgrade-banner-dismiss"),
+                            tr(lang, &Msg::Setup(SetupMsg::UpgradeBannerDismiss)),
+                            kit::Weight::Quiet,
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.upgrade_banner_dismissed = true;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
     }
 
     pub(super) fn render_activity_banners(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut stack = div().flex().flex_col().gap_3().w_full();
         if let Some(conn_banner) = self.conn_banner(cx) {
             stack = stack.child(conn_banner);
+        }
+        if let Some(upgrade_banner) = self.upgrade_banner(cx) {
+            stack = stack.child(upgrade_banner);
         }
         if let Some(banner) = self.banner(cx) {
             stack = stack.child(banner);
@@ -603,7 +688,7 @@ impl DeskView {
         let title_key = TitleBarKey {
             theme_mode: self.theme_mode,
             lang,
-            show_brand: view != View::Consent,
+            show_brand: view != View::Onboarding,
             keyboard_nav: self.keyboard_nav,
             maximized,
         };
@@ -613,7 +698,7 @@ impl DeskView {
             }
         });
 
-        if matches!(view, View::Consent | View::Removed) {
+        if matches!(view, View::Onboarding | View::Removed) {
             return;
         }
 
@@ -697,6 +782,7 @@ impl DeskView {
             tab,
             badge: connections_badge(warnings.len(), conn.is_inactive()),
             connections,
+            help_open: self.help_popover_visible(width),
             keyboard_nav: self.keyboard_nav,
             motion_live,
         };
@@ -892,20 +978,14 @@ impl DeskView {
         self.modal_focus.focus(window);
     }
 
-    pub(super) fn on_consent_action(&mut self, action: ConsentAction, cx: &mut Context<Self>) {
-        match action {
-            ConsentAction::ToggleAutostart => {
-                self.consent.autostart = !self.consent.autostart;
-                cx.notify();
-            }
-            ConsentAction::Agree => self.agree_consent(cx),
-            ConsentAction::Later => self.later_consent(cx),
-            ConsentAction::Done => self.toggle_view(cx),
-            ConsentAction::Retry => self.retry_consent_plan(cx),
-        }
+    /// True when the rail Help popover should paint and receive Escape.
+    pub(super) fn help_popover_visible(&self, width: f32) -> bool {
+        !matches!(self.ctl.view, View::Onboarding | View::Removed)
+            && self.help_popover_open
+            && !self.is_modal_open_at_width(width)
     }
 
-    /// Closes the legend popover and clears its stored anchor whenever the window size changes.
+    /// Closes transient popovers and clears stored anchors whenever the window size changes.
     pub(super) fn sync_viewport_size(&mut self, width: f32, height: f32) -> bool {
         let current = (width, height);
         let resized = self.last_viewport_size.is_some_and(|prev| prev != current);
@@ -914,6 +994,11 @@ impl DeskView {
             if self.atlas.legend_open {
                 self.atlas.legend_open = false;
                 self.legend_closing_click = false;
+            }
+            if self.help_popover_open {
+                self.help_popover_open = false;
+                self.help_shortcuts_open = false;
+                self.help_closing_click = false;
             }
         }
         self.last_viewport_size = Some(current);
@@ -1025,8 +1110,8 @@ impl DeskView {
                     if let Some(timeline) = nav.timeline.as_ref() {
                         timeline.reveal_focused(&this.timeline_scroll, window);
                     }
-                    if let Some(consent) = nav.consent.as_ref() {
-                        consent.reveal_focused(&this.consent_scroll, window);
+                    if let Some(onboarding) = nav.onboarding.as_ref() {
+                        onboarding.reveal_focused(&this.onboarding_scroll, window);
                     }
                     this.search_focus.is_focused(window)
                 }
@@ -1095,8 +1180,11 @@ impl DeskView {
                             })),
                 modal_panel_focused: self.modal_focus.is_focused(window),
                 harness_open: self.harness_modal != HarnessModal::Closed,
+                help_open: self.help_popover_visible(width),
                 inspector_open: self.workspace_state.inspector_open,
                 legend_open: self.legend_popover_visible(width),
+                onboarding_reopen: self.ctl.view == View::Onboarding
+                    && self.onboarding.mode == OnboardingMode::Reopen,
             },
         );
         match action {
@@ -1115,9 +1203,20 @@ impl DeskView {
                 self.keyboard_nav = true;
                 self.show_harness_modal(HarnessModal::Closed, window, cx);
             }
+            Some(WorkspaceKeyAction::CloseHelp) => {
+                self.keyboard_nav = true;
+                self.help_popover_open = false;
+                self.help_shortcuts_open = false;
+                self.help_closing_click = false;
+                cx.notify();
+            }
             Some(WorkspaceKeyAction::CloseLegend) => {
                 self.keyboard_nav = true;
                 self.on_atlas_action(AtlasAction::SetLegend(false), window, cx);
+            }
+            Some(WorkspaceKeyAction::CloseOnboardingReopen) => {
+                self.keyboard_nav = true;
+                self.close_reopen_onboarding(cx);
             }
             Some(WorkspaceKeyAction::LeaveSearch) => {
                 self.keyboard_nav = true;
@@ -1439,7 +1538,7 @@ impl DeskView {
                 activity: activity_nav,
                 sidebar: sidebar_nav,
                 timeline: timeline_nav,
-                consent: None,
+                onboarding: None,
             },
         )
     }

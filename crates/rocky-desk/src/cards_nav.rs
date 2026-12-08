@@ -52,7 +52,9 @@ pub(crate) enum WorkspaceKeyAction {
     Card(CardAction),
     FocusActivity(usize),
     CloseHarness,
+    CloseHelp,
     CloseLegend,
+    CloseOnboardingReopen,
     LeaveSearch,
     ToggleTheme,
 }
@@ -68,8 +70,10 @@ pub(crate) struct WorkspaceKeyState<'a> {
     pub page_or_row_focused: bool,
     pub modal_panel_focused: bool,
     pub harness_open: bool,
+    pub help_open: bool,
     pub inspector_open: bool,
     pub legend_open: bool,
+    pub onboarding_reopen: bool,
 }
 
 pub(crate) fn map_workspace_key(
@@ -79,7 +83,8 @@ pub(crate) fn map_workspace_key(
     state: WorkspaceKeyState<'_>,
 ) -> Option<WorkspaceKeyAction> {
     use WorkspaceKeyAction::{
-        Card, CloseHarness, CloseLegend, FocusActivity, LeaveSearch, ToggleTheme,
+        Card, CloseHarness, CloseHelp, CloseLegend, CloseOnboardingReopen, FocusActivity,
+        LeaveSearch, ToggleTheme,
     };
 
     if modified {
@@ -87,15 +92,17 @@ pub(crate) fn map_workspace_key(
     }
     Some(match key {
         "escape" if !held => match state.view {
+            View::Onboarding if state.onboarding_reopen => CloseOnboardingReopen,
             View::Settings if state.harness_open => CloseHarness,
             View::BlockDiff => Card(CardAction::BackFromDiff),
+            _ if state.help_open => CloseHelp,
             _ if state.legend_open => CloseLegend,
             _ if state.search_focused => LeaveSearch,
             _ if state.inspector_open => Card(CardAction::BackFromDetail),
             _ => return None,
         },
         _ if state.search_focused => return None,
-        "t" if !held => ToggleTheme,
+        "t" if !held && !matches!(state.view, View::Onboarding | View::Removed) => ToggleTheme,
         "enter" if !state.page_or_row_focused && !state.modal_panel_focused => return None,
         "enter" | "d" if state.view == View::CardDetail && state.inspector_open && !held => {
             let model = state.detail.filter(|detail| !detail.revision_is_stale())?;

@@ -1,0 +1,2190 @@
+//! Render tree for the onboarding, upgrade verification, interactive tour,
+//! and Settings install/guide controls.
+
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, IntoElement, PathBuilder, ScrollHandle,
+    SharedString, Stateful, Window, canvas, div, img, point, px, relative, rgb, svg,
+};
+
+use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr};
+use crate::onboarding_view::{
+    CheckRetryAction, CheckRow, CheckStatus, LegacyHookRow, OnboardingMode, OnboardingModel,
+    OnboardingStep, PlanFailure, PlanRow, Stage, TourTab, checklist_has_partial_issue,
+    consent_notes, legacy_hook_label, plan_failure_msg, whats_new_entries,
+};
+use crate::setup_settings::{Tone, harness_name, home_short};
+use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
+use crate::ui::motion;
+use crate::ui::settings_kit::{self as kit, toggle_row};
+use crate::ui::sidebar::SidebarNavigation;
+use crate::ui::status::dot_el;
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::title_bar::mark;
+use crate::ui::tooltip::{TooltipSpec, live_tooltip_spec, mono_font};
+
+/// Window width below which the onboarding screen hides the right-hand preview panel.
+pub const ONBOARDING_SPLIT_BELOW: f32 = 820.0;
+
+const EDITORIAL_MAX_W: f32 = 540.0;
+const EXAMPLE_CARD_MAX_W: f32 = 380.0;
+const BRAND_MARK_SIZE: f32 = 30.0;
+const CTA_HEIGHT: f32 = 40.0;
+const CTA_RADIUS: f32 = 8.0;
+const STEP_MARKER_SIZE: f32 = 14.0;
+const FAILED_CROSS_BAR_W: f32 = 1.5;
+const PLAN_PATH_MIN_CHARS: usize = 16;
+const MONO_CHAR_ADVANCE_PX: f32 = 7.2;
+/// Group border (2) + row horizontal padding (24) + harness icon (16) + gap (10) + scrollbar reserve (12).
+const PLAN_ROW_CHROME_PX: f32 = 64.0;
+const FILENAME_TAIL_STEM_CHARS: usize = 4;
+
+/// Reuses the workspace sidebar's focus-and-bounds reveal tracker for the editorial scroll.
+pub(crate) type OnboardingNavigation = SidebarNavigation;
+
+/// Actions the onboarding screen's interactive controls invoke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnboardingAction {
+    ToggleAutostart,
+    ToggleProposeRule,
+    ToggleHarness { harness: String, enabled: bool },
+    Agree,
+    UpgradeApply,
+    Later,
+    RetryPlan,
+    RetryCheck(CheckRetryAction),
+    GoStep(OnboardingStep),
+    SelectTourTab(TourTab),
+    CompleteToWorkspace,
+    CloseReopen,
+}
+
+pub type OnOnboardingAction<T> = fn(&mut T, OnboardingAction, &mut Context<T>);
+
+/// True when the onboarding screen shows the 52/48 split with the right-hand preview panel.
+pub fn onboarding_split(width: f32) -> bool {
+    width >= ONBOARDING_SPLIT_BELOW
+}
+
+fn text(lang: UiLang, m: SetupMsg) -> String {
+    tr(lang, &Msg::Setup(m))
+}
+
+/// One-line display text (preserving the filename) and full tooltip path for a config path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OnboardingPathDisplay {
+    pub display: String,
+    pub tooltip: String,
+}
+
+/// Derives the plan-row monospace character budget from the window width so the row fits without
+/// end-clipping the filename at both 480 px unsplit and 820+ px split layouts.
+pub(crate) fn plan_path_budget(window_width: f32) -> usize {
+    if !window_width.is_finite() || window_width <= 0.0 {
+        return PLAN_PATH_MIN_CHARS;
+    }
+    let split = onboarding_split(window_width);
+    let panel_w = if split {
+        window_width * 0.52
+    } else {
+        window_width
+    };
+    let pad_x = if split { 64.0 } else { 40.0 };
+    let content_w = (panel_w - pad_x).min(EDITORIAL_MAX_W);
+    let avail_w = (content_w - PLAN_ROW_CHROME_PX).max(0.0);
+    ((avail_w / MONO_CHAR_ADVANCE_PX).floor() as usize).max(PLAN_PATH_MIN_CHARS)
+}
+
+fn cell_width(c: char) -> usize {
+    match c {
+        _ if c.is_ascii() || c == '\u{2026}' => 1,
+        '\u{0300}'..='\u{036F}' | '\u{200D}' | '\u{20E3}' | '\u{FE00}'..='\u{FE0F}' => 0,
+        '\u{2600}'..='\u{27BF}' | '\u{1F000}'.. => 3,
+        _ => 2,
+    }
+}
+
+fn text_cells(s: &str) -> usize {
+    s.chars().map(cell_width).sum()
+}
+
+fn middle_truncate_filename(name: &str, budget: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let cells = text_cells(name);
+    if cells <= budget {
+        return name.to_string();
+    }
+    if budget == 0 {
+        return String::new();
+    }
+    if budget == 1 {
+        return "\u{2026}".to_string();
+    }
+
+    let available = budget - 1;
+    let ext_cells = chars
+        .iter()
+        .rposition(|&c| c == '.')
+        .filter(|&dot| dot > 0 && dot + 1 < chars.len())
+        .map(|dot| chars[dot..].iter().copied().map(cell_width).sum())
+        .unwrap_or(0);
+
+    let tail_target = if ext_cells > 0 && ext_cells <= available {
+        let min_head = (available - ext_cells).min(FILENAME_TAIL_STEM_CHARS);
+        (ext_cells + FILENAME_TAIL_STEM_CHARS).min(available - min_head)
+    } else if ext_cells > available {
+        available
+    } else {
+        (available / 3).max(FILENAME_TAIL_STEM_CHARS).min(available)
+    };
+
+    let mut tail_len = 0;
+    let mut tail_used = 0;
+    for &c in chars.iter().rev() {
+        if tail_used + cell_width(c) > tail_target {
+            break;
+        }
+        tail_used += cell_width(c);
+        tail_len += 1;
+    }
+    let mut head_len = 0;
+    let mut head_used = 0;
+    for &c in &chars[..chars.len() - tail_len] {
+        if head_used + cell_width(c) > available - tail_used {
+            break;
+        }
+        head_used += cell_width(c);
+        head_len += 1;
+    }
+    let splits = |i: usize| {
+        i > 0 && i < chars.len() && (cell_width(chars[i]) == 0 || chars[i - 1] == '\u{200D}')
+    };
+    while tail_len > 0 && splits(chars.len() - tail_len) {
+        tail_len -= 1;
+    }
+    while head_len > 0 && splits(head_len) {
+        head_len -= 1;
+    }
+
+    let mut out = String::with_capacity(name.len());
+    out.extend(&chars[..head_len]);
+    out.push('\u{2026}');
+    out.extend(&chars[chars.len() - tail_len..]);
+    out
+}
+
+/// Formats a setup target or legacy hook path for one-line display while preserving the full
+/// original path for bespoke Rocky tooltips.
+pub(crate) fn format_plan_path(
+    path: &str,
+    home: Option<&str>,
+    budget: usize,
+) -> OnboardingPathDisplay {
+    let tooltip = path.to_string();
+    let short = home_short(path, home);
+    if text_cells(&short) <= budget {
+        return OnboardingPathDisplay {
+            display: short,
+            tooltip,
+        };
+    }
+
+    let sep = if short.contains('\\') { '\\' } else { '/' };
+    let segments: Vec<&str> = short.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return OnboardingPathDisplay {
+            display: middle_truncate_filename(&short, budget),
+            tooltip,
+        };
+    }
+    if segments.len() == 1 {
+        return OnboardingPathDisplay {
+            display: middle_truncate_filename(segments[0], budget),
+            tooltip,
+        };
+    }
+
+    let filename = *segments.last().unwrap();
+    let prefix_len = 2;
+    if prefix_len + text_cells(filename) > budget {
+        let display = if budget > prefix_len + 2 {
+            let truncated = middle_truncate_filename(filename, budget - prefix_len);
+            if filename.contains('.') && !truncated.contains('.') {
+                middle_truncate_filename(filename, budget)
+            } else {
+                format!("\u{2026}{sep}{truncated}")
+            }
+        } else {
+            middle_truncate_filename(filename, budget)
+        };
+        return OnboardingPathDisplay { display, tooltip };
+    }
+
+    let mut kept = vec![filename];
+    let mut used = prefix_len + text_cells(filename);
+    for segment in segments[..segments.len() - 1].iter().rev() {
+        let added = 1 + text_cells(segment);
+        if used + added > budget {
+            break;
+        }
+        kept.push(*segment);
+        used += added;
+    }
+    kept.reverse();
+    let mut display = String::from("\u{2026}");
+    display.push(sep);
+    display.push_str(&kept.join(&sep.to_string()));
+    OnboardingPathDisplay { display, tooltip }
+}
+
+/// Localized note explaining the current `propose_rule` toggle state.
+pub fn propose_rule_note(lang: UiLang, env_override: Option<bool>) -> String {
+    match env_override {
+        Some(true) => text(lang, SetupMsg::OnboardingProposeRuleLockedOn),
+        Some(false) => text(lang, SetupMsg::OnboardingProposeRuleLockedOff),
+        None => text(lang, SetupMsg::OnboardingProposeRuleNote),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExampleStepKind {
+    Edit,
+    Failed,
+    Fix,
+    Pass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExampleStep {
+    pub kind: ExampleStepKind,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExampleEvidence {
+    pub tag: String,
+    pub steps: [ExampleStep; 4],
+    pub recorded_label: String,
+    pub recorded_text: String,
+    pub agent_said_label: String,
+    pub agent_said_text: String,
+}
+
+pub(crate) fn example_evidence(lang: UiLang) -> ExampleEvidence {
+    ExampleEvidence {
+        tag: text(lang, SetupMsg::ConsentExampleTag),
+        steps: [
+            ExampleStep {
+                kind: ExampleStepKind::Edit,
+                label: text(lang, SetupMsg::ConsentExampleStepEdit),
+            },
+            ExampleStep {
+                kind: ExampleStepKind::Failed,
+                label: text(lang, SetupMsg::ConsentExampleStepFail),
+            },
+            ExampleStep {
+                kind: ExampleStepKind::Fix,
+                label: text(lang, SetupMsg::ConsentExampleStepFix),
+            },
+            ExampleStep {
+                kind: ExampleStepKind::Pass,
+                label: text(lang, SetupMsg::ConsentExampleStepPass),
+            },
+        ],
+        recorded_label: text(lang, SetupMsg::ConsentExampleRecordedLabel),
+        recorded_text: text(lang, SetupMsg::ConsentExampleRecordedDetail),
+        agent_said_label: card_text(lang, &CardMsg::AgentSaid),
+        agent_said_text: text(lang, SetupMsg::ConsentExampleAgentQuote),
+    }
+}
+
+fn failed_cross_segments(size: f32) -> [((f32, f32), (f32, f32)); 2] {
+    let center = size / 2.0;
+    let half = size * 0.22;
+    let near = center - half;
+    let far = center + half;
+    [((near, near), (far, far)), ((near, far), (far, near))]
+}
+
+fn cta_button(
+    theme: &ThemePalette,
+    id: impl Into<SharedString>,
+    label: String,
+    enabled: bool,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut b = div()
+        .id(id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(CTA_HEIGHT))
+        .min_w(px(24.0))
+        .px(px(16.0))
+        .rounded(px(CTA_RADIUS))
+        .border_hairline()
+        .border_color(gpui::transparent_black())
+        .bg(rgb(theme.cta_bg))
+        .text_color(rgb(theme.cta_fg))
+        .text_size(px(13.5))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .focus(|s| theme.focus_style(s))
+        .child(label);
+    if enabled {
+        b = b
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.9))
+            .on_click(handler);
+    } else {
+        b = b.opacity(0.5);
+    }
+    b
+}
+
+fn secondary_button(
+    theme: &ThemePalette,
+    id: impl Into<SharedString>,
+    label: String,
+    enabled: bool,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut b = div()
+        .id(id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(CTA_HEIGHT))
+        .min_w(px(24.0))
+        .px(px(14.0))
+        .rounded(px(CTA_RADIUS))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
+        .bg(rgb(theme.bg_surface))
+        .text_color(rgb(theme.text_primary))
+        .text_size(px(13.5))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .focus(|s| theme.focus_style(s))
+        .child(label);
+    if enabled {
+        b = b
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(rgb(theme.bg_surface_hover))
+                    .border_color(theme.border_control_hover)
+            })
+            .on_click(handler);
+    } else {
+        b = b.opacity(0.5);
+    }
+    b
+}
+
+type SharedClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+fn make_click<T: 'static>(
+    action: OnboardingAction,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> SharedClickHandler {
+    Rc::new(cx.listener(move |this, _, _, cx| on_action(this, action.clone(), cx)))
+}
+
+fn invoke_shared(
+    handler: &SharedClickHandler,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let handler = Rc::clone(handler);
+    move |ev, window, cx| handler(ev, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_control(
+    id: &str,
+    enabled: bool,
+    full_width: bool,
+    element: Stateful<Div>,
+    click: SharedClickHandler,
+    nav: &mut OnboardingNavigation,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if !enabled {
+        let _ = click;
+        return element.into_any_element();
+    }
+    let key = SharedString::from(format!("onboarding-focus:{id}"));
+    let (index, focus) = nav.register_keyed(key, window, cx);
+    #[cfg(test)]
+    nav.record_click(index, click);
+    #[cfg(not(test))]
+    let _ = click;
+    nav.capture_item(index, full_width, element.track_focus(&focus))
+        .into_any_element()
+}
+
+fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
+    let pill = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(rgb(theme.bg_surface))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .child(dot_el(theme.status_done.dot).size(px(6.0)))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary))
+                .whitespace_nowrap()
+                .child(text(lang, SetupMsg::ConsentLocalOnly)),
+        );
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .child(img(mark()).size(px(BRAND_MARK_SIZE)).flex_none())
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text_primary))
+                        .child(crate::ui::title_bar::BRAND_WORDMARK),
+                ),
+        )
+        .child(pill)
+}
+
+fn plan_row(
+    theme: &'static ThemePalette,
+    idx: usize,
+    row: &PlanRow,
+    lang: UiLang,
+    home: Option<&str>,
+    path_budget: usize,
+) -> Div {
+    let kind = HarnessKind::from_id(Some(row.harness.as_str()));
+    let path = format_plan_path(&row.path, home, path_budget);
+    let mut head = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+        div()
+            .text_size(px(13.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_primary))
+            .child(format!("{} \u{00b7} {}", kind.display_name(), row.kind)),
+    );
+    if row.installed {
+        head = head.child(
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.status_done.fg))
+                .child(text(lang, SetupMsg::ConsentInstalled)),
+        );
+    }
+    let path_cell = live_tooltip_spec(
+        format!("onboarding-plan-path:{idx}:tooltip"),
+        theme,
+        TooltipSpec::mono(&path.tooltip),
+        div()
+            .id(SharedString::from(format!("onboarding-plan-path:{idx}")))
+            .w_full()
+            .min_w_0()
+            .child(kit::mono_line(theme, path.display)),
+    );
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(3.0))
+        .child(head)
+        .child(path_cell);
+    if let Some(failure) = &row.failure {
+        body = body.child(kit::error_text(theme, tr(lang, failure)));
+    }
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .min_w_0()
+        .child(
+            div()
+                .pt(px(2.0))
+                .flex_none()
+                .child(harness_icon_with_theme(theme, &kind, px(16.0))),
+        )
+        .child(body)
+}
+
+fn legacy_hook_row(
+    theme: &'static ThemePalette,
+    idx: usize,
+    hook: &LegacyHookRow,
+    lang: UiLang,
+    home: Option<&str>,
+    path_budget: usize,
+) -> Div {
+    let path = format_plan_path(&hook.path, home, path_budget);
+    let (chip_label, chip_tone) = if hook.cleaned {
+        (text(lang, SetupMsg::OnboardingLegacyCleaned), Tone::Ok)
+    } else {
+        (text(lang, SetupMsg::OnboardingLegacyPending), Tone::Warn)
+    };
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_primary))
+                .child(text(lang, legacy_hook_label(&hook.kind))),
+        )
+        .child(kit::chip(theme, chip_label, chip_tone));
+    let path_cell = live_tooltip_spec(
+        format!("onboarding-legacy-path:{idx}:tooltip"),
+        theme,
+        TooltipSpec::mono(&path.tooltip),
+        div()
+            .id(SharedString::from(format!("onboarding-legacy-path:{idx}")))
+            .w_full()
+            .min_w_0()
+            .child(kit::mono_line(theme, path.display)),
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .min_w_0()
+        .child(head)
+        .child(path_cell)
+}
+
+fn check_status_chip(theme: &ThemePalette, lang: UiLang, status: CheckStatus) -> Div {
+    let (msg, tone) = match status {
+        CheckStatus::Pending => (SetupMsg::OnboardingStatusPending, Tone::Neutral),
+        CheckStatus::Checking => (SetupMsg::OnboardingStatusChecking, Tone::Neutral),
+        CheckStatus::Ok => (SetupMsg::OnboardingStatusOk, Tone::Ok),
+        CheckStatus::Warning => (SetupMsg::OnboardingStatusWarning, Tone::Warn),
+        CheckStatus::Failed => (SetupMsg::OnboardingStatusFailed, Tone::Bad),
+    };
+    kit::chip(theme, text(lang, msg), tone)
+}
+
+fn check_dot_color(theme: &ThemePalette, status: CheckStatus) -> u32 {
+    match status {
+        CheckStatus::Ok => theme.status_done.dot,
+        CheckStatus::Warning => theme.status_attention.dot,
+        CheckStatus::Failed => theme.status_failed.dot,
+        CheckStatus::Checking => theme.status_running.dot,
+        CheckStatus::Pending => theme.text_muted,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checklist_section<T: 'static>(
+    theme: &'static ThemePalette,
+    rows: &[CheckRow; 4],
+    lang: UiLang,
+    nav: &mut OnboardingNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> Div {
+    let mut rendered: Vec<AnyElement> = Vec::with_capacity(4);
+    for row in rows {
+        let mut title_line = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(dot_el(check_dot_color(theme, row.status)).size(px(7.0)))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_primary))
+                    .child(text(lang, row.title.clone())),
+            );
+        if !row.blocking {
+            title_line = title_line.child(kit::chip(
+                theme,
+                text(lang, SetupMsg::OnboardingCheckOptional),
+                Tone::Neutral,
+            ));
+        }
+
+        let left = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.0))
+            .child(title_line)
+            .child(kit::note_line(theme, text(lang, row.detail.clone())));
+
+        let mut right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .child(check_status_chip(theme, lang, row.status));
+
+        if let Some(retry_action) = &row.retry {
+            let btn_id = format!("onboarding-retry-{}", row.id.id());
+            let click = make_click(
+                OnboardingAction::RetryCheck(retry_action.clone()),
+                cx,
+                on_action,
+            );
+            let btn = kit::button(
+                theme,
+                SharedString::from(btn_id.clone()),
+                text(lang, SetupMsg::RemoveRetry),
+                kit::Weight::Normal,
+                true,
+                invoke_shared(&click),
+            );
+            right = right.child(track_control(
+                &btn_id, true, false, btn, click, nav, window, cx,
+            ));
+        }
+
+        rendered.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .child(left)
+                .child(right)
+                .into_any_element(),
+        );
+    }
+
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_secondary))
+                .child(text(lang, SetupMsg::OnboardingChecklistHeading)),
+        )
+        .child(kit::group(theme, rendered));
+
+    if checklist_has_partial_issue(rows) {
+        section = section.child(kit::note_line(
+            theme,
+            text(lang, SetupMsg::OnboardingPartialFailureNote),
+        ));
+    }
+    section
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propose_rule_group<T: 'static>(
+    theme: &'static ThemePalette,
+    model: &OnboardingModel,
+    lang: UiLang,
+    nav: &mut OnboardingNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> Div {
+    let enabled = model.can_toggle_propose_rule();
+    let click = make_click(OnboardingAction::ToggleProposeRule, cx, on_action);
+    let row = toggle_row(
+        theme,
+        SharedString::from("onboarding-propose-rule"),
+        text(lang, SetupMsg::OnboardingProposeRuleLabel),
+        Some(propose_rule_note(lang, model.propose_rule_env_override)),
+        model.propose_rule_enabled,
+        enabled,
+        invoke_shared(&click),
+    );
+    kit::group(
+        theme,
+        vec![track_control(
+            "onboarding-propose-rule",
+            enabled,
+            true,
+            row,
+            click,
+            nav,
+            window,
+            cx,
+        )],
+    )
+    .flex_shrink_0()
+}
+
+fn step_marker(theme: &ThemePalette, kind: ExampleStepKind) -> Div {
+    match kind {
+        ExampleStepKind::Edit | ExampleStepKind::Fix => div()
+            .size(px(STEP_MARKER_SIZE))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .bg(rgb(theme.bg_surface))
+            .border_hairline()
+            .border_color(rgb(theme.border_strong))
+            .child(
+                div()
+                    .size(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(theme.text_secondary)),
+            ),
+        ExampleStepKind::Failed => {
+            let color = rgb(theme.status_failed.fg);
+            div()
+                .relative()
+                .size(px(STEP_MARKER_SIZE))
+                .rounded_full()
+                .flex_none()
+                .bg(rgb(theme.bg_surface))
+                .border(px(1.5))
+                .border_color(color)
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let at =
+                                |(x, y)| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+                            for (a, b) in failed_cross_segments(STEP_MARKER_SIZE) {
+                                let mut path = PathBuilder::stroke(px(FAILED_CROSS_BAR_W));
+                                path.move_to(at(a));
+                                path.line_to(at(b));
+                                if let Ok(path) = path.build() {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(px(STEP_MARKER_SIZE)),
+                )
+        }
+        ExampleStepKind::Pass => div()
+            .size(px(STEP_MARKER_SIZE))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .bg(rgb(theme.status_done.bg))
+            .border_hairline()
+            .border_color(rgb(theme.status_done.dot))
+            .text_size(px(9.0))
+            .line_height(relative(1.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.status_done.fg))
+            .child("\u{2713}"),
+    }
+}
+
+fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
+    let tag = div().flex().items_start().child(
+        div()
+            .flex_none()
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .bg(rgb(theme.bg_surface_hover))
+            .border_hairline()
+            .border_color(theme.border_subtle)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_secondary))
+            .whitespace_nowrap()
+            .child(example.tag.clone()),
+    );
+
+    let last = example.steps.len().saturating_sub(1);
+    let mut steps = div().flex().flex_col();
+    for (idx, step) in example.steps.iter().enumerate() {
+        let has_line = idx < last;
+        let label_color = match step.kind {
+            ExampleStepKind::Failed => theme.status_failed.fg,
+            ExampleStepKind::Pass => theme.status_done.fg,
+            ExampleStepKind::Edit | ExampleStepKind::Fix => theme.text_primary,
+        };
+        let mut rail = div()
+            .w(px(16.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(step_marker(theme, step.kind));
+        if has_line {
+            rail = rail.child(
+                div()
+                    .w(px(1.0))
+                    .flex_1()
+                    .min_h(px(10.0))
+                    .bg(rgb(theme.border_strong)),
+            );
+        }
+        let mut text_cell = div().flex_1().min_w_0().child(kit::one_line(
+            step.label.clone(),
+            div()
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(label_color)),
+        ));
+        if has_line {
+            text_cell = text_cell.pb(px(8.0));
+        }
+        steps = steps.child(div().flex().gap(px(8.0)).child(rail).child(text_cell));
+    }
+
+    let recorded = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .pt(px(10.0))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    svg()
+                        .path("icons/shield.svg")
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(rgb(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_primary))
+                        .child(example.recorded_label.clone()),
+                ),
+        )
+        .child(kit::one_line(
+            example.recorded_text.clone(),
+            div()
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_secondary)),
+        ));
+
+    let agent_said = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .pt(px(10.0))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    svg()
+                        .path("icons/quote.svg")
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(rgb(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_primary))
+                        .child(example.agent_said_label.clone()),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(8.0))
+                .border_l_2()
+                .border_color(rgb(theme.border_strong))
+                .text_size(px(12.0))
+                .italic()
+                .text_color(rgb(theme.text_secondary))
+                .child(example.agent_said_text.clone()),
+        );
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(EXAMPLE_CARD_MAX_W))
+        .gap(px(12.0))
+        .p(px(16.0))
+        .rounded(px(9.0))
+        .bg(rgb(theme.bg_elevated))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .shadow(vec![theme.float_shadow()])
+        .child(tag)
+        .child(steps)
+        .child(recorded)
+        .child(agent_said)
+}
+
+fn preview_card_shell(theme: &ThemePalette, icon_path: &'static str, tag: String) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(EXAMPLE_CARD_MAX_W))
+        .gap(px(12.0))
+        .p(px(16.0))
+        .rounded(px(9.0))
+        .bg(rgb(theme.bg_elevated))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .shadow(vec![theme.float_shadow()])
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    svg()
+                        .path(icon_path)
+                        .size(px(15.0))
+                        .flex_none()
+                        .text_color(rgb(theme.text_secondary)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_primary))
+                        .child(tag),
+                ),
+        )
+}
+
+/// Structured, quiet visual preview for each Tour tab (minimal/no emoji, hairline borders).
+pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab) -> Div {
+    let title = text(lang, tab.title());
+    match tab {
+        TourTab::ActivityCards => example_card(theme, &example_evidence(lang)),
+        TourTab::TimelineAtlas => preview_card_shell(theme, "icons/timeline.svg", title)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.text_secondary))
+                            .child("rocky \u{00b7} 30m"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(dot_el(theme.status_running.dot).size(px(7.0)))
+                            .child(dot_el(theme.status_failed.dot).size(px(7.0)))
+                            .child(dot_el(theme.status_done.dot).size(px(7.0)))
+                            .child(dot_el(theme.status_done.dot).size(px(7.0))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .pt(px(8.0))
+                    .border_t_hairline()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(kit::note_line(
+                                theme,
+                                crate::i18n::atlas_text(lang, &crate::i18n::AtlasMsg::SkyChart),
+                            ))
+                            .child(kit::chip(
+                                theme,
+                                crate::i18n::workspace_text(lang, "Live", "Langsung").into(),
+                                Tone::Ok,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(kit::note_line(
+                                theme,
+                                crate::i18n::atlas_text(
+                                    lang,
+                                    &crate::i18n::AtlasMsg::Constellation,
+                                ),
+                            ))
+                            .child(kit::chip(theme, "4 turns".into(), Tone::Neutral)),
+                    ),
+            ),
+        TourTab::LiveSyntaxNotes => preview_card_shell(theme, "icons/book.svg", title)
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
+                    .font_family(mono_font())
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_primary))
+                    .child("let value = map.get(&key)?;"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .pt(px(8.0))
+                    .border_t_hairline()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(kit::chip(theme, "Result / ?".into(), Tone::Neutral))
+                            .child(kit::note_line(theme, "src/guard.rs:42".into())),
+                    )
+                    .child(kit::note_line(
+                        theme,
+                        crate::i18n::workspace_text(
+                            lang,
+                            "Returns early on None or Err without nesting.",
+                            "Mengembalikan lebih awal saat None atau Err tanpa bersarang.",
+                        )
+                        .into(),
+                    )),
+            ),
+        TourTab::AttentionRules => preview_card_shell(theme, "icons/shield.svg", title)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child("propose_rule"),
+                            )
+                            .child(kit::chip(theme, "test-anchored".into(), Tone::Ok)),
+                    )
+                    .child(kit::note_line(
+                        theme,
+                        crate::i18n::workspace_text(
+                            lang,
+                            "Keep pipe writes non-blocking before subscribing.",
+                            "Jaga tulis pipe tetap non-blocking sebelum subscribe.",
+                        )
+                        .into(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(kit::chip(
+                        theme,
+                        crate::i18n::workspace_text(lang, "Review required", "Perlu tinjauan")
+                            .into(),
+                        Tone::Warn,
+                    ))
+                    .child(kit::chip(theme, "Local only".into(), Tone::Neutral)),
+            ),
+    }
+}
+
+fn preview_panel(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) -> Div {
+    let card = match model.step {
+        OnboardingStep::Tour => tour_preview_card(theme, lang, model.tour_tab),
+        OnboardingStep::WhatsNew => tour_preview_card(theme, lang, TourTab::AttentionRules),
+        OnboardingStep::Setup | OnboardingStep::Verify => {
+            example_card(theme, &example_evidence(lang))
+        }
+    };
+    let card = motion::evidence_fade(
+        card,
+        SharedString::from(format!(
+            "onboarding-preview:{:?}:{:?}",
+            model.step, model.tour_tab
+        )),
+    );
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(relative(0.48))
+        .h_full()
+        .min_h_0()
+        .min_w_0()
+        .p(px(24.0))
+        .overflow_hidden()
+        .bg(rgb(theme.bg_shell))
+        .border_l_hairline()
+        .border_color(theme.border_subtle)
+        .child(card)
+}
+
+fn editorial_panel_shell(
+    theme: &ThemePalette,
+    split: bool,
+    scroll: Option<&ScrollHandle>,
+    content: Div,
+) -> Stateful<Div> {
+    let mut panel = div()
+        .id(SharedString::from("onboarding-editorial"))
+        .flex()
+        .flex_col()
+        .items_start()
+        .h_full()
+        .min_h_0()
+        .min_w_0()
+        .overflow_y_scroll()
+        .bg(rgb(theme.bg_canvas))
+        .px(px(if split { 32.0 } else { 20.0 }))
+        .py(px(if split { 28.0 } else { 14.0 }))
+        .child(content);
+    if let Some(scroll) = scroll {
+        panel = panel.track_scroll(scroll);
+    }
+    if split {
+        panel.w(relative(0.52)).flex_none()
+    } else {
+        panel.w_full().flex_1()
+    }
+}
+
+fn onboarding_screen_shell(theme: &ThemePalette) -> Stateful<Div> {
+    div()
+        .id(SharedString::from("onboarding"))
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .size_full()
+        .bg(rgb(theme.bg_canvas))
+        .text_color(rgb(theme.text_primary))
+}
+
+fn heading_block(theme: &ThemePalette, title: String, subtitle: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(26.0))
+                .font_weight(FontWeight::MEDIUM)
+                .line_height(relative(1.22))
+                .text_color(rgb(theme.text_primary))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(13.5))
+                .line_height(relative(1.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(subtitle),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_failure_banner<T: 'static>(
+    theme: &'static ThemePalette,
+    model: &OnboardingModel,
+    lang: UiLang,
+    nav: &mut OnboardingNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> Option<Div> {
+    let failure = model.plan_failure?;
+    let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+        div()
+            .text_size(px(13.5))
+            .text_color(rgb(theme.status_failed.fg))
+            .child(text(lang, plan_failure_msg(failure))),
+    );
+    if failure == PlanFailure::TimedOut {
+        let click = make_click(OnboardingAction::RetryPlan, cx, on_action);
+        let btn = kit::button(
+            theme,
+            SharedString::from("onboarding-retry-plan"),
+            text(lang, SetupMsg::RemoveRetry),
+            kit::Weight::Normal,
+            true,
+            invoke_shared(&click),
+        )
+        .min_h(px(28.0))
+        .min_w(px(24.0));
+        row = row.child(track_control(
+            "onboarding-retry-plan",
+            true,
+            false,
+            btn,
+            click,
+            nav,
+            window,
+            cx,
+        ));
+    }
+    Some(row)
+}
+
+fn stage_notice_el(theme: &ThemePalette, stage: &Stage, lang: UiLang) -> Option<Div> {
+    let (msg, is_error) = match stage {
+        Stage::Loading => (text(lang, SetupMsg::ConsentLoading), false),
+        Stage::Applying => (text(lang, SetupMsg::ConsentApplying), false),
+        Stage::Failed(error) => (
+            text(
+                lang,
+                SetupMsg::ConsentFailed {
+                    error: error.clone(),
+                },
+            ),
+            true,
+        ),
+        Stage::Ready | Stage::Result => return None,
+    };
+    Some(
+        div()
+            .text_size(px(13.5))
+            .text_color(rgb(if is_error {
+                theme.status_failed.fg
+            } else {
+                theme.text_secondary
+            }))
+            .child(msg),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reopen_tabs<T: 'static>(
+    theme: &'static ThemePalette,
+    active: OnboardingStep,
+    lang: UiLang,
+    nav: &mut OnboardingNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> Div {
+    let tabs = [
+        (
+            "reopen-tab-verify",
+            OnboardingStep::Verify,
+            SetupMsg::OnboardingTabVerify,
+        ),
+        (
+            "reopen-tab-tour",
+            OnboardingStep::Tour,
+            SetupMsg::OnboardingTabTour,
+        ),
+        (
+            "reopen-tab-whatsnew",
+            OnboardingStep::WhatsNew,
+            SetupMsg::OnboardingTabWhatsNew,
+        ),
+    ];
+    let items: Vec<AnyElement> = tabs
+        .into_iter()
+        .map(|(id, step, label)| {
+            let selected = active == step;
+            let click = make_click(OnboardingAction::GoStep(step), cx, on_action);
+            let seg = kit::segment(
+                theme,
+                SharedString::from(id),
+                text(lang, label),
+                selected,
+                true,
+                invoke_shared(&click),
+            );
+            track_control(id, true, false, seg, click, nav, window, cx)
+        })
+        .collect();
+    div().flex().child(kit::segments(theme, items))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tour_body<T: 'static>(
+    theme: &'static ThemePalette,
+    model: &OnboardingModel,
+    lang: UiLang,
+    split: bool,
+    nav: &mut OnboardingNavigation,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> Div {
+    let mut tab_rows: Vec<AnyElement> = Vec::with_capacity(4);
+    for tab in TourTab::ALL {
+        let selected = model.tour_tab == tab;
+        let click = make_click(OnboardingAction::SelectTourTab(tab), cx, on_action);
+        let row = div()
+            .id(SharedString::from(tab.id()))
+            .tab_index(0)
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .cursor_pointer()
+            .when(selected, |el| el.bg(rgb(theme.bg_selected)))
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .focus(|s| theme.focus_style(s))
+            .on_click(invoke_shared(&click))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(theme.text_primary))
+                    .child(text(lang, tab.title())),
+            )
+            .child(kit::note_line(theme, text(lang, tab.description())));
+        tab_rows.push(track_control(
+            tab.id(),
+            true,
+            true,
+            row,
+            click,
+            nav,
+            window,
+            cx,
+        ));
+    }
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(12.0))
+        .child(kit::group(theme, tab_rows));
+    if !split {
+        body = body.child(tour_preview_card(theme, lang, model.tour_tab));
+    }
+    body
+}
+
+fn render_whats_new_body(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) -> Div {
+    let entries = whats_new_entries(model.upgrade_from_version, model.mode);
+    let rows: Vec<AnyElement> = entries
+        .into_iter()
+        .map(|entry| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_primary))
+                        .child(text(lang, entry.title)),
+                )
+                .child(kit::note_line(theme, text(lang, entry.description)))
+                .into_any_element()
+        })
+        .collect();
+    kit::group(theme, rows).flex_shrink_0()
+}
+
+/// The complete onboarding screen: 52/48 editorial + preview split at >= 820 px,
+/// collapsing cleanly to a scrollable editorial panel on narrower windows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn onboarding_screen<T: 'static>(
+    theme: &'static ThemePalette,
+    model: &OnboardingModel,
+    checklist: &[CheckRow; 4],
+    lang: UiLang,
+    width: f32,
+    home: Option<&str>,
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    on_action: OnOnboardingAction<T>,
+) -> (Stateful<Div>, OnboardingNavigation) {
+    let split = onboarding_split(width);
+    let path_budget = plan_path_budget(width);
+    let mut nav = OnboardingNavigation::default();
+
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .max_w(px(EDITORIAL_MAX_W))
+        .gap(px(14.0))
+        .child(brand_header(theme, lang));
+
+    if model.mode == OnboardingMode::Reopen {
+        content = content
+            .child(heading_block(
+                theme,
+                text(lang, SetupMsg::OnboardingReopenHeading),
+                text(lang, SetupMsg::OnboardingReopenSubtitle),
+            ))
+            .child(render_reopen_tabs(
+                theme, model.step, lang, &mut nav, window, cx, on_action,
+            ));
+    } else {
+        let (heading, subtitle) = match (model.mode, model.step) {
+            (OnboardingMode::Fresh, OnboardingStep::Setup | OnboardingStep::Verify) => (
+                text(lang, SetupMsg::ConsentHeading),
+                text(lang, SetupMsg::ConsentSubtitle),
+            ),
+            (OnboardingMode::Upgrade, OnboardingStep::Setup | OnboardingStep::Verify) => (
+                text(lang, SetupMsg::OnboardingUpgradeHeading),
+                text(lang, SetupMsg::OnboardingUpgradeSubtitle),
+            ),
+            (OnboardingMode::Reopen, OnboardingStep::Setup | OnboardingStep::Verify) => (
+                text(lang, SetupMsg::OnboardingReopenHeading),
+                text(lang, SetupMsg::OnboardingReopenSubtitle),
+            ),
+            (_, OnboardingStep::WhatsNew) => (
+                text(lang, SetupMsg::OnboardingWhatsNewHeading),
+                text(lang, SetupMsg::OnboardingWhatsNewSubtitle),
+            ),
+            (_, OnboardingStep::Tour) => (
+                text(lang, SetupMsg::OnboardingTourHeading),
+                text(lang, SetupMsg::OnboardingTourSubtitle),
+            ),
+        };
+        content = content.child(heading_block(theme, heading, subtitle));
+    }
+
+    if let Some(fail) = plan_failure_banner(theme, model, lang, &mut nav, window, cx, on_action) {
+        content = content.child(fail);
+    }
+    if matches!(model.step, OnboardingStep::Setup | OnboardingStep::Verify)
+        && let Some(notice) = stage_notice_el(theme, &model.stage, lang)
+    {
+        content = content.child(notice);
+    }
+
+    match (model.mode, model.step) {
+        // Fresh Step 1: Setup & Consent
+        (OnboardingMode::Fresh, OnboardingStep::Setup) => {
+            let mut scope = div().flex().flex_col().flex_shrink_0().gap(px(8.0)).child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_secondary))
+                    .child(text(lang, SetupMsg::ConsentScopeHeading)),
+            );
+            if !model.rows.is_empty() {
+                let rows = model
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, row)| {
+                        plan_row(theme, idx, row, lang, home, path_budget).into_any_element()
+                    })
+                    .collect();
+                scope = scope.child(kit::group(theme, rows));
+            }
+            content = content.child(scope);
+
+            content = content.child(propose_rule_group(
+                theme, model, lang, &mut nav, window, cx, on_action,
+            ));
+
+            let auto_enabled = model.can_agree();
+            let auto_click = make_click(OnboardingAction::ToggleAutostart, cx, on_action);
+            let auto_row = toggle_row(
+                theme,
+                SharedString::from("onboarding-autostart"),
+                text(lang, SetupMsg::ConsentAutostart),
+                None,
+                model.autostart,
+                auto_enabled,
+                invoke_shared(&auto_click),
+            );
+            content = content.child(
+                kit::group(
+                    theme,
+                    vec![track_control(
+                        "onboarding-autostart",
+                        auto_enabled,
+                        true,
+                        auto_row,
+                        auto_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    )],
+                )
+                .flex_shrink_0(),
+            );
+
+            let notes_list: Vec<String> = model
+                .setup_notes
+                .iter()
+                .cloned()
+                .chain(consent_notes(lang))
+                .collect();
+            if !notes_list.is_empty() {
+                let mut notes = div().flex().flex_col().flex_shrink_0().gap(px(4.0));
+                for note in notes_list {
+                    notes = notes.child(kit::note_line(theme, note));
+                }
+                content = content.child(notes);
+            }
+
+            let install_enabled = model.can_agree();
+            let install_click = make_click(OnboardingAction::Agree, cx, on_action);
+            let install_btn = cta_button(
+                theme,
+                "onboarding-install-verify",
+                text(lang, SetupMsg::OnboardingInstallVerify),
+                install_enabled,
+                invoke_shared(&install_click),
+            );
+            let later_enabled = model.can_later();
+            let later_click = make_click(OnboardingAction::Later, cx, on_action);
+            let later_btn = secondary_button(
+                theme,
+                "onboarding-later",
+                text(lang, SetupMsg::OnboardingLater),
+                later_enabled,
+                invoke_shared(&later_click),
+            );
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(track_control(
+                        "onboarding-install-verify",
+                        install_enabled,
+                        false,
+                        install_btn,
+                        install_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    ))
+                    .child(track_control(
+                        "onboarding-later",
+                        later_enabled,
+                        false,
+                        later_btn,
+                        later_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+
+        // Fresh Step 2: Live Verification Checklist
+        (OnboardingMode::Fresh, OnboardingStep::Verify) => {
+            content = content.child(checklist_section(
+                theme, checklist, lang, &mut nav, window, cx, on_action,
+            ));
+
+            if !model.setup_notes.is_empty() {
+                let mut notes = div().flex().flex_col().flex_shrink_0().gap(px(4.0));
+                for note in &model.setup_notes {
+                    notes = notes.child(kit::note_line(theme, note.clone()));
+                }
+                content = content.child(notes);
+            }
+
+            let ready = model.stage != Stage::Applying;
+            let tour_click = make_click(
+                OnboardingAction::GoStep(OnboardingStep::Tour),
+                cx,
+                on_action,
+            );
+            let tour_btn = cta_button(
+                theme,
+                "onboarding-quick-tour",
+                text(lang, SetupMsg::OnboardingQuickTour),
+                ready,
+                invoke_shared(&tour_click),
+            );
+            let ws_click = make_click(OnboardingAction::CompleteToWorkspace, cx, on_action);
+            let ws_btn = secondary_button(
+                theme,
+                "onboarding-go-workspace",
+                text(lang, SetupMsg::OnboardingGoToWorkspace),
+                ready,
+                invoke_shared(&ws_click),
+            );
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(track_control(
+                        "onboarding-quick-tour",
+                        ready,
+                        false,
+                        tour_btn,
+                        tour_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    ))
+                    .child(track_control(
+                        "onboarding-go-workspace",
+                        ready,
+                        false,
+                        ws_btn,
+                        ws_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+
+        // Upgrade Step 1: Upgrade Verification & Cleanup
+        (OnboardingMode::Upgrade, OnboardingStep::Setup | OnboardingStep::Verify) => {
+            let legacy_rows = model.legacy_hook_rows();
+            if !legacy_rows.is_empty() {
+                let rendered: Vec<AnyElement> = legacy_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, hook)| {
+                        legacy_hook_row(theme, idx, hook, lang, home, path_budget)
+                            .into_any_element()
+                    })
+                    .collect();
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.text_secondary))
+                                .child(text(lang, SetupMsg::OnboardingLegacyHeading)),
+                        )
+                        .child(kit::group(theme, rendered)),
+                );
+            }
+
+            let harnesses = model.upgrade_harnesses();
+            if !harnesses.is_empty() {
+                let busy = model.stage == Stage::Applying;
+                let rows: Vec<AnyElement> = harnesses
+                    .into_iter()
+                    .map(|h| {
+                        let id = format!("onboarding-harness:{}", h.harness);
+                        let click = make_click(
+                            OnboardingAction::ToggleHarness {
+                                harness: h.harness.clone(),
+                                enabled: h.enabled,
+                            },
+                            cx,
+                            on_action,
+                        );
+                        let note = if !h.enabled {
+                            text(lang, SetupMsg::HarnessOff)
+                        } else if h.installed {
+                            text(lang, SetupMsg::HarnessOk)
+                        } else {
+                            text(lang, SetupMsg::HarnessNotInstalled)
+                        };
+                        let row = toggle_row(
+                            theme,
+                            SharedString::from(id.clone()),
+                            harness_name(&h.harness),
+                            Some(note),
+                            h.enabled,
+                            !busy,
+                            invoke_shared(&click),
+                        );
+                        track_control(&id, !busy, true, row, click, &mut nav, window, cx)
+                    })
+                    .collect();
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.text_secondary))
+                                .child(text(lang, SetupMsg::OnboardingHarnessesHeading)),
+                        )
+                        .child(kit::group(theme, rows)),
+                );
+            }
+
+            content = content.child(propose_rule_group(
+                theme, model, lang, &mut nav, window, cx, on_action,
+            ));
+            content = content.child(checklist_section(
+                theme, checklist, lang, &mut nav, window, cx, on_action,
+            ));
+
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(10.0));
+            if !model.applied_this_pass {
+                let can_update = model.can_agree();
+                let update_click = make_click(OnboardingAction::UpgradeApply, cx, on_action);
+                let update_btn = cta_button(
+                    theme,
+                    "onboarding-update-verify",
+                    text(lang, SetupMsg::OnboardingUpdateVerify),
+                    can_update,
+                    invoke_shared(&update_click),
+                );
+                let can_later = model.can_later();
+                let later_click = make_click(OnboardingAction::Later, cx, on_action);
+                let later_btn = secondary_button(
+                    theme,
+                    "onboarding-later",
+                    text(lang, SetupMsg::OnboardingLater),
+                    can_later,
+                    invoke_shared(&later_click),
+                );
+                actions = actions
+                    .child(track_control(
+                        "onboarding-update-verify",
+                        can_update,
+                        false,
+                        update_btn,
+                        update_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    ))
+                    .child(track_control(
+                        "onboarding-later",
+                        can_later,
+                        false,
+                        later_btn,
+                        later_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    ));
+            } else {
+                let ready = model.stage != Stage::Applying;
+                let whats_click = make_click(
+                    OnboardingAction::GoStep(OnboardingStep::WhatsNew),
+                    cx,
+                    on_action,
+                );
+                let whats_btn = cta_button(
+                    theme,
+                    "onboarding-see-whats-new",
+                    text(lang, SetupMsg::OnboardingSeeWhatsNew),
+                    ready,
+                    invoke_shared(&whats_click),
+                );
+                let cont_click = make_click(OnboardingAction::CompleteToWorkspace, cx, on_action);
+                let cont_btn = secondary_button(
+                    theme,
+                    "onboarding-continue-workspace",
+                    text(lang, SetupMsg::OnboardingContinueWorkspace),
+                    ready,
+                    invoke_shared(&cont_click),
+                );
+                actions = actions
+                    .child(track_control(
+                        "onboarding-see-whats-new",
+                        ready,
+                        false,
+                        whats_btn,
+                        whats_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    ))
+                    .child(track_control(
+                        "onboarding-continue-workspace",
+                        ready,
+                        false,
+                        cont_btn,
+                        cont_click,
+                        &mut nav,
+                        window,
+                        cx,
+                    ));
+            }
+            content = content.child(actions);
+        }
+
+        // What's New (Upgrade Step 2 or Reopen tab)
+        (mode, OnboardingStep::WhatsNew) => {
+            content = content.child(render_whats_new_body(theme, model, lang));
+            if mode == OnboardingMode::Reopen {
+                let close_click = make_click(OnboardingAction::CloseReopen, cx, on_action);
+                let close_btn = secondary_button(
+                    theme,
+                    "onboarding-close",
+                    text(lang, SetupMsg::RemovedClose),
+                    true,
+                    invoke_shared(&close_click),
+                );
+                content = content.child(div().flex().child(track_control(
+                    "onboarding-close",
+                    true,
+                    false,
+                    close_btn,
+                    close_click,
+                    &mut nav,
+                    window,
+                    cx,
+                )));
+            } else {
+                let cont_click = make_click(OnboardingAction::CompleteToWorkspace, cx, on_action);
+                let cont_btn = cta_button(
+                    theme,
+                    "onboarding-continue-workspace",
+                    text(lang, SetupMsg::OnboardingContinueWorkspace),
+                    true,
+                    invoke_shared(&cont_click),
+                );
+                let tour_click = make_click(
+                    OnboardingAction::GoStep(OnboardingStep::Tour),
+                    cx,
+                    on_action,
+                );
+                let tour_btn = secondary_button(
+                    theme,
+                    "onboarding-open-quick-tour",
+                    text(lang, SetupMsg::OnboardingOpenQuickTour),
+                    true,
+                    invoke_shared(&tour_click),
+                );
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(track_control(
+                            "onboarding-continue-workspace",
+                            true,
+                            false,
+                            cont_btn,
+                            cont_click,
+                            &mut nav,
+                            window,
+                            cx,
+                        ))
+                        .child(track_control(
+                            "onboarding-open-quick-tour",
+                            true,
+                            false,
+                            tour_btn,
+                            tour_click,
+                            &mut nav,
+                            window,
+                            cx,
+                        )),
+                );
+            }
+        }
+
+        // Interactive 1-Screen Tour (Fresh Step 3, Upgrade optional, Reopen tab)
+        (mode, OnboardingStep::Tour) => {
+            content = content.child(render_tour_body(
+                theme, model, lang, split, &mut nav, window, cx, on_action,
+            ));
+            if mode == OnboardingMode::Reopen {
+                let close_click = make_click(OnboardingAction::CloseReopen, cx, on_action);
+                let close_btn = secondary_button(
+                    theme,
+                    "onboarding-close",
+                    text(lang, SetupMsg::RemovedClose),
+                    true,
+                    invoke_shared(&close_click),
+                );
+                content = content.child(div().flex().child(track_control(
+                    "onboarding-close",
+                    true,
+                    false,
+                    close_btn,
+                    close_click,
+                    &mut nav,
+                    window,
+                    cx,
+                )));
+            } else {
+                let start_click = make_click(OnboardingAction::CompleteToWorkspace, cx, on_action);
+                let start_btn = cta_button(
+                    theme,
+                    "onboarding-start-using",
+                    text(lang, SetupMsg::OnboardingStartUsing),
+                    true,
+                    invoke_shared(&start_click),
+                );
+                content = content.child(div().flex().child(track_control(
+                    "onboarding-start-using",
+                    true,
+                    false,
+                    start_btn,
+                    start_click,
+                    &mut nav,
+                    window,
+                    cx,
+                )));
+            }
+        }
+
+        // Reopen Verify tab (non-destructive live verification)
+        (OnboardingMode::Reopen, OnboardingStep::Setup | OnboardingStep::Verify) => {
+            let legacy_rows = model.legacy_hook_rows();
+            if !legacy_rows.is_empty() {
+                let rendered: Vec<AnyElement> = legacy_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, hook)| {
+                        legacy_hook_row(theme, idx, hook, lang, home, path_budget)
+                            .into_any_element()
+                    })
+                    .collect();
+                content = content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.text_secondary))
+                                .child(text(lang, SetupMsg::OnboardingLegacyHeading)),
+                        )
+                        .child(kit::group(theme, rendered)),
+                );
+            }
+            content = content.child(checklist_section(
+                theme, checklist, lang, &mut nav, window, cx, on_action,
+            ));
+            content = content.child(propose_rule_group(
+                theme, model, lang, &mut nav, window, cx, on_action,
+            ));
+            let close_click = make_click(OnboardingAction::CloseReopen, cx, on_action);
+            let close_btn = secondary_button(
+                theme,
+                "onboarding-close",
+                text(lang, SetupMsg::RemovedClose),
+                true,
+                invoke_shared(&close_click),
+            );
+            content = content.child(div().flex().child(track_control(
+                "onboarding-close",
+                true,
+                false,
+                close_btn,
+                close_click,
+                &mut nav,
+                window,
+                cx,
+            )));
+        }
+    }
+
+    let mut root = onboarding_screen_shell(theme).child(editorial_panel_shell(
+        theme,
+        split,
+        Some(scroll),
+        content,
+    ));
+    if split {
+        root = root.child(preview_panel(theme, model, lang));
+    }
+    (root, nav)
+}
+
+/// The Settings row that opens the fresh setup onboarding screen.
+pub fn install_row(
+    theme: &ThemePalette,
+    lang: UiLang,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    kit::button(
+        theme,
+        SharedString::from("settings-install"),
+        text(lang, SetupMsg::ConsentInstall),
+        kit::Weight::Normal,
+        true,
+        handler,
+    )
+    .min_h(px(24.0))
+    .min_w(px(24.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Overflow, Styled};
+
+    use super::*;
+    use crate::ui::theme::ThemeMode;
+
+    #[test]
+    fn onboarding_preview_hides_on_narrow_windows() {
+        assert!(onboarding_split(1120.0));
+        assert!(onboarding_split(820.0));
+        assert!(!onboarding_split(819.0));
+    }
+
+    #[test]
+    fn onboarding_editorial_panel_scrolls_at_small_widths() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut narrow = editorial_panel_shell(theme, false, None, div());
+            let style = narrow.style();
+            assert_eq!(style.overflow.y, Some(Overflow::Scroll));
+            assert_eq!(style.min_size.height, Some(px(0.0).into()));
+            assert_eq!(style.size.width, Some(relative(1.0).into()));
+
+            let mut split = editorial_panel_shell(theme, true, None, div());
+            let split_style = split.style();
+            assert_eq!(split_style.overflow.y, Some(Overflow::Scroll));
+            assert_eq!(split_style.size.width, Some(relative(0.52).into()));
+
+            let mut root = onboarding_screen_shell(theme);
+            let root_style = root.style();
+            assert_eq!(root_style.flex_grow, Some(1.0));
+            assert_eq!(root_style.min_size.height, Some(px(0.0).into()));
+        }
+    }
+
+    #[test]
+    fn onboarding_plan_path_preserves_full_tooltip_and_truncates_cleanly() {
+        let budget_820 = plan_path_budget(820.0);
+        let short_win = format_plan_path(
+            r"C:\Users\me\.claude\settings.json",
+            Some(r"C:\Users\me"),
+            budget_820,
+        );
+        assert_eq!(short_win.display, r"~\.claude\settings.json");
+        assert_eq!(short_win.tooltip, r"C:\Users\me\.claude\settings.json");
+
+        let long_unix = "/Users/developer-with-a-very-long-account-name/Library/Application Support/Code/User/settings.json";
+        let unix_display = format_plan_path(long_unix, None, budget_820);
+        assert_eq!(unix_display.tooltip, long_unix);
+        assert!(unix_display.display.starts_with("\u{2026}/"));
+        assert!(unix_display.display.ends_with("/settings.json"));
+        assert!(text_cells(&unix_display.display) <= budget_820);
+    }
+
+    #[test]
+    fn propose_rule_note_explains_env_override_in_both_languages() {
+        for lang in [UiLang::En, UiLang::Id] {
+            let editable = propose_rule_note(lang, None);
+            let locked_on = propose_rule_note(lang, Some(true));
+            let locked_off = propose_rule_note(lang, Some(false));
+            assert_ne!(editable, locked_on);
+            assert_ne!(editable, locked_off);
+            assert_ne!(locked_on, locked_off);
+            assert!(locked_on.contains("ROCKY_PROPOSE_RULE"));
+            assert!(locked_off.contains("ROCKY_MCP_WRITE"));
+        }
+    }
+
+    #[test]
+    fn tour_preview_builds_for_every_tab_and_theme() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            for lang in [UiLang::En, UiLang::Id] {
+                for tab in TourTab::ALL {
+                    let _ = tour_preview_card(theme, lang, tab);
+                }
+            }
+        }
+    }
+}

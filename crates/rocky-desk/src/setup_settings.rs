@@ -232,6 +232,7 @@ impl RepoRow {
 pub enum Control {
     Harness(String),
     Shell,
+    ProposeRule,
     Reinstall,
     /// Allow and Revoke for one main root.
     Repo(String),
@@ -247,6 +248,12 @@ impl Control {
                 RequestKind::HarnessOff(h.clone()),
             ],
             Control::Shell => vec![RequestKind::ShellOn, RequestKind::ShellOff],
+            Control::ProposeRule => {
+                vec![
+                    RequestKind::ProposeRule(true),
+                    RequestKind::ProposeRule(false),
+                ]
+            }
             Control::Reinstall => vec![RequestKind::Apply],
             Control::Repo(root) => vec![
                 RequestKind::RepoAllow(root.clone()),
@@ -290,7 +297,7 @@ pub enum CloseAction {
 pub fn close_action(view: View) -> CloseAction {
     match view {
         View::Removed => CloseAction::Quit,
-        View::Agents | View::Settings | View::Consent | View::CardDetail | View::BlockDiff => {
+        View::Agents | View::Settings | View::Onboarding | View::CardDetail | View::BlockDiff => {
             CloseAction::Hide
         }
     }
@@ -714,6 +721,11 @@ impl SetupSettings {
         }
     }
 
+    /// The request for the `propose_rule` switch's next state: the opposite of `on`.
+    pub fn propose_rule_request(on: bool) -> RequestKind {
+        RequestKind::ProposeRule(!on)
+    }
+
     /// The agent tools section (harness rows, shell, reinstall) shows only once
     /// the owner approved setup.
     pub fn shows_agent_tools(&self) -> bool {
@@ -840,6 +852,7 @@ impl SetupSettings {
                     targets,
                     harness_off,
                     shell_hook,
+                    ..
                 },
             ) => {
                 self.plan = Some(Plan {
@@ -909,6 +922,7 @@ fn control_of(kind: &RequestKind) -> Option<Control> {
     match kind {
         RequestKind::HarnessOn(h) | RequestKind::HarnessOff(h) => Some(Control::Harness(h.clone())),
         RequestKind::ShellOn | RequestKind::ShellOff => Some(Control::Shell),
+        RequestKind::ProposeRule(_) => Some(Control::ProposeRule),
         RequestKind::Apply => Some(Control::Reinstall),
         RequestKind::RepoAllow(r) | RequestKind::RepoDecline(r) => Some(Control::Repo(r.clone())),
         RequestKind::RepoPurge(r) => Some(Control::Purge(r.clone())),
