@@ -8,8 +8,9 @@ use std::time::Duration;
 use gpui::WindowHandle;
 use gpui::prelude::*;
 use gpui::{
-    App, Application, Bounds, Entity, FocusHandle, MenuItem, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, px, size,
+    App, Application, Bounds, Entity, FocusHandle, MenuItem, Pixels, SharedString, Tiling,
+    TitlebarOptions, Window, WindowBounds, WindowControls, WindowDecorations, WindowOptions, px,
+    size,
 };
 use gpui_tray::Tray;
 use rocky_proto::paths::desk_dir;
@@ -39,6 +40,7 @@ use crate::theme_pref;
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
 use crate::ui::theme::ThemeMode;
+use crate::ui::title_bar::{CaptionMode, caption_mode, client_content_size};
 use crate::view::Model;
 
 /// Restore and focus the desk window. Call it outside any `view.update`: the
@@ -90,7 +92,7 @@ pub(crate) fn window_visible(window: &Window) -> bool {
 /// Hide or show the desk window. gpui 0.2.2 has no hide on Windows, so close
 /// (vetoed) hides the HWND directly; the tray and the show relay bring it back.
 #[cfg(windows)]
-fn set_visible(window: &Window, visible: bool) {
+pub(super) fn set_visible(window: &Window, visible: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, ShowWindow,
@@ -121,7 +123,7 @@ fn set_visible(window: &Window, visible: bool) {
 }
 
 #[cfg(not(windows))]
-fn set_visible(window: &Window, visible: bool) {
+pub(super) fn set_visible(window: &Window, visible: bool) {
     if !visible {
         window.minimize_window();
     }
@@ -187,6 +189,54 @@ fn retry_tray_minimize(view: &Entity<DeskView>, window: WindowHandle<DeskView>, 
 pub(crate) const WINDOW_MIN_W: f32 = 480.0;
 /// Minimum supported desk window height in pixels.
 pub(crate) const WINDOW_MIN_H: f32 = 420.0;
+
+/// Platform window decorations requested when opening the desk window.
+///
+/// Linux requests client-side decorations (`WindowDecorations::Client`) so the
+/// desk draws a themed title bar that matches its dark/light palette; compositors
+/// or WMs that enforce server-side decorations are handled at runtime via
+/// `window.window_decorations()`. Windows and macOS leave this unset (`None`).
+pub(crate) const fn window_decorations_for_platform(is_linux: bool) -> Option<WindowDecorations> {
+    if is_linux {
+        Some(WindowDecorations::Client)
+    } else {
+        None
+    }
+}
+
+/// Titlebar options configured when opening the desk window.
+///
+/// Windows and Linux request a transparent title bar so Rocky's custom title bar
+/// renders cleanly at the top edge; macOS keeps its native system title bar.
+pub(crate) fn titlebar_options_for_platform(is_windows: bool, is_linux: bool) -> TitlebarOptions {
+    TitlebarOptions {
+        title: Some(SharedString::from(crate::ui::title_bar::BRAND_WORDMARK)),
+        appears_transparent: is_windows || is_linux,
+        traffic_light_position: None,
+    }
+}
+
+/// Builds the [`WindowOptions`] used to open the main desk window.
+pub(crate) fn desk_window_options(
+    tray: bool,
+    bounds: Bounds<Pixels>,
+    is_windows: bool,
+    is_linux: bool,
+) -> WindowOptions {
+    WindowOptions {
+        // Windows can open straight into the tray; elsewhere the
+        // window is opened and then minimized, since a window that
+        // was never shown has no surface to minimize.
+        show: !tray || !is_windows,
+        // The consent and settings views scroll when the window is small.
+        is_resizable: true,
+        titlebar: Some(titlebar_options_for_platform(is_windows, is_linux)),
+        window_decorations: window_decorations_for_platform(is_linux),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(WINDOW_MIN_W), px(WINDOW_MIN_H))),
+        ..Default::default()
+    }
+}
 
 pub(crate) fn search_focus_handle(cx: &App) -> FocusHandle {
     cx.focus_handle().tab_index(0).tab_stop(true)
@@ -310,6 +360,13 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_render_height: 720.0,
                 last_motion_live: true,
                 last_maximized: false,
+                last_caption_mode: if cfg!(windows) {
+                    CaptionMode::Windows
+                } else {
+                    CaptionMode::Native
+                },
+                last_tiling: Tiling::default(),
+                last_window_controls: WindowControls::default(),
                 diff_list: super::default_diff_list_state(),
                 diff_list_key: None,
                 subviews: None,
@@ -325,7 +382,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 #[cfg(test)]
                 viewport_override: None,
                 #[cfg(test)]
-                custom_caption_override: None,
+                caption_override: None,
                 legend_anchor_bounds: Default::default(),
                 legend_closing_click: false,
                 help_popover_open: false,
@@ -347,30 +404,15 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 user_shown: false,
             });
 
+            let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
             let window = cx
                 .open_window(
-                    WindowOptions {
-                        // Windows can open straight into the tray; elsewhere the
-                        // window is opened and then minimized, since a window that
-                        // was never shown has no surface to minimize.
-                        show: !opts.tray || cfg!(not(windows)),
-                        // The consent and settings views scroll when the window is small.
-                        is_resizable: true,
-                        // Windows: the desk draws its own bar (`ui::title_bar`), so the
-                        // system one is hidden. Elsewhere the system bar stays.
-                        titlebar: Some(TitlebarOptions {
-                            title: Some(SharedString::from(crate::ui::title_bar::BRAND_WORDMARK)),
-                            appears_transparent: crate::ui::title_bar::custom_caption(),
-                            traffic_light_position: None,
-                        }),
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                            None,
-                            size(px(1120.), px(720.)),
-                            cx,
-                        ))),
-                        window_min_size: Some(size(px(WINDOW_MIN_W), px(WINDOW_MIN_H))),
-                        ..Default::default()
-                    },
+                    desk_window_options(
+                        opts.tray,
+                        bounds,
+                        cfg!(windows),
+                        cfg!(target_os = "linux"),
+                    ),
                     |_, _| view.clone(),
                 )
                 .expect("open window");
@@ -410,17 +452,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             if let Err(e) = window.update(cx, |_, window, cx| {
                 let view = view.clone();
                 window.on_window_should_close(&*cx, move |window, cx| {
-                    let quitting = view.update(cx, |v, cx| {
-                        let quitting = v.on_close_request(cx);
-                        if !quitting {
-                            v.window_visible = false;
-                            cx.notify();
-                        }
-                        quitting
-                    });
-                    if !quitting {
-                        set_visible(window, false);
-                    }
+                    view.update(cx, |v, cx| v.handle_close_request(window, cx));
                     false
                 });
             }) {
@@ -524,11 +556,20 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 let (active, surface) = handle
                                     .and_then(|h| {
                                         h.update(cx, |_, window, _| {
+                                            let viewport = window.viewport_size();
+                                            let (width, _) = client_content_size(
+                                                (
+                                                    f32::from(viewport.width),
+                                                    f32::from(viewport.height),
+                                                ),
+                                                caption_mode(window),
+                                                window.window_decorations(),
+                                            );
                                             (
                                                 window.is_window_active(),
                                                 WindowSurface {
                                                     visible: window_visible(window),
-                                                    width: f32::from(window.viewport_size().width),
+                                                    width,
                                                 },
                                             )
                                         })

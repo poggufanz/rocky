@@ -11,8 +11,8 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, AnyView, Context, Entity, FocusHandle, KeyDownEvent, ListAlignment, ListOffset,
-    ListState, Render, ScrollHandle, StyleRefinement, UniformListScrollHandle, WeakEntity, Window,
-    div, list, px,
+    ListState, Render, ScrollHandle, StyleRefinement, Tiling, UniformListScrollHandle, WeakEntity,
+    Window, WindowControls, div, list, px,
 };
 use rocky_proto::pipe::Status;
 
@@ -36,7 +36,7 @@ use crate::ui::rail::{RAIL_W, rail};
 use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, SidebarNavigation, WorkspaceAction, sidebar};
 use crate::ui::subbar::{SUBBAR_H, activity_controls, subbar};
 use crate::ui::theme::{ThemeMode, enter_frame_chrome};
-use crate::ui::title_bar::{TITLE_BAR_H, Tab, title_bar};
+use crate::ui::title_bar::{CaptionMode, TITLE_BAR_H, Tab, TitleBarProps, title_bar};
 use crate::view::Conn;
 
 const FEED_OVERDRAW_PX: f32 = 220.0;
@@ -48,6 +48,9 @@ pub(super) struct TitleBarKey {
     pub show_brand: bool,
     pub keyboard_nav: bool,
     pub maximized: bool,
+    pub caption_mode: CaptionMode,
+    pub tiling: Tiling,
+    pub window_controls: WindowControls,
 }
 
 pub(super) struct TitleBarView {
@@ -87,16 +90,27 @@ impl Render for TitleBarView {
         };
         let _chrome = enter_frame_chrome(key.keyboard_nav, window);
         let desk = self.desk.clone();
+        let desk_close = self.desk.clone();
         title_bar(
             key.theme_mode.palette(),
-            key.lang,
-            key.theme_mode,
-            key.show_brand,
-            key.keyboard_nav,
+            TitleBarProps {
+                lang: key.lang,
+                theme_mode: key.theme_mode,
+                show_brand: key.show_brand,
+                keyboard_nav: key.keyboard_nav,
+                caption_mode: key.caption_mode,
+                tiling: key.tiling,
+                window_controls: key.window_controls,
+            },
             window,
             move |_, window, cx| {
                 let _ = desk.update(cx, |this, cx| {
                     this.on_workspace_action(WorkspaceAction::ToggleTheme, window, cx);
+                });
+            },
+            move |window, cx| {
+                let _ = desk_close.update(cx, |this, cx| {
+                    this.handle_close_request(window, cx);
                 });
             },
         )

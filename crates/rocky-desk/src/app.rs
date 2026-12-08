@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
+#[cfg(test)]
+use gpui::Decorations;
 use gpui::{
-    Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Window,
-    WindowAppearance, WindowHandle, px,
+    Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Tiling,
+    Window, WindowAppearance, WindowControls, WindowHandle, px,
 };
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
@@ -54,7 +56,7 @@ use crate::ui::flow_view::FlowHover;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::sidebar::WorkspaceAction;
 use crate::ui::theme::ThemeMode;
-use crate::ui::title_bar::Tab;
+use crate::ui::title_bar::{CaptionMode, Tab};
 use crate::view::{Conn, Model};
 use crate::workspace_model::WorkspaceState;
 
@@ -339,6 +341,9 @@ struct DeskView {
     last_render_height: f32,
     last_motion_live: bool,
     last_maximized: bool,
+    last_caption_mode: CaptionMode,
+    last_tiling: Tiling,
+    last_window_controls: WindowControls,
     /// Virtualized list state for paged unified block diffs.
     diff_list: ListState,
     diff_list_key: Option<DiffListKey>,
@@ -361,7 +366,7 @@ struct DeskView {
     #[cfg(test)]
     viewport_override: Option<(f32, f32)>,
     #[cfg(test)]
-    custom_caption_override: Option<bool>,
+    caption_override: Option<(CaptionMode, Decorations)>,
     /// Measured window bounds of the `?` legend button for popover placement.
     legend_anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// True when the current left mouse-down on `?` started while the legend was open.
