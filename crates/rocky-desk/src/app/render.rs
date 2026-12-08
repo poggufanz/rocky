@@ -517,7 +517,7 @@ impl Render for DeskView {
         let viewport_resized = self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Onboarding | View::Removed);
-        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let harness_open = self.is_harness_modal_open();
         let inspector_overlay = placement == Some(InspectorPlacement::Overlay);
         let help_open = self.help_popover_visible(width);
         let overlay_blocking =
@@ -988,6 +988,7 @@ impl DeskView {
             badge: connections_badge(warnings.len(), conn.is_inactive()),
             inbox_count,
             connections,
+            connections_open: self.is_harness_modal_open(),
             help_open: self.help_popover_visible(width),
             keyboard_nav: self.keyboard_nav,
             motion_live,
@@ -1222,7 +1223,7 @@ impl DeskView {
     /// True when the Timeline legend popover should paint and receive Escape (never over a modal or diff).
     pub(super) fn legend_popover_visible(&self, width: f32) -> bool {
         let view = self.ctl.view;
-        let modal_open = (view == View::Settings && self.harness_modal != HarnessModal::Closed)
+        let modal_open = self.is_harness_modal_open()
             || self.workspace_state.inspector_placement(width, view)
                 == Some(InspectorPlacement::Overlay);
         self.active_tab() == Tab::Flow
@@ -1253,7 +1254,7 @@ impl DeskView {
 
     fn is_modal_open_at_width(&self, width: f32) -> bool {
         let view = self.ctl.view;
-        let harness_open = view == View::Settings && self.harness_modal != HarnessModal::Closed;
+        let harness_open = self.is_harness_modal_open();
         let inspector_overlay = self.workspace_state.inspector_placement(width, view)
             == Some(InspectorPlacement::Overlay);
         harness_open || inspector_overlay
@@ -1393,7 +1394,7 @@ impl DeskView {
                                 activity.selected_has_focus(selected, window)
                             })),
                 modal_panel_focused: self.modal_focus.is_focused(window),
-                harness_open: self.harness_modal != HarnessModal::Closed,
+                harness_open: self.is_harness_modal_open(),
                 help_open: self.help_popover_visible(width),
                 inspector_open: self.workspace_state.inspector_open,
                 legend_open: self.legend_popover_visible(width),

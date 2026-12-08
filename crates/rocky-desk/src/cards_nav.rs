@@ -93,7 +93,9 @@ pub(crate) fn map_workspace_key(
     Some(match key {
         "escape" if !held => match state.view {
             View::Onboarding if state.onboarding_reopen => CloseOnboardingReopen,
-            View::Settings if state.harness_open => CloseHarness,
+            _ if state.harness_open && !matches!(state.view, View::Onboarding | View::Removed) => {
+                CloseHarness
+            }
             View::BlockDiff => Card(CardAction::BackFromDiff),
             _ if state.help_open => CloseHelp,
             _ if state.legend_open => CloseLegend,
@@ -103,6 +105,7 @@ pub(crate) fn map_workspace_key(
         },
         _ if state.search_focused => return None,
         "t" if !held && !matches!(state.view, View::Onboarding | View::Removed) => ToggleTheme,
+        _ if state.harness_open => return None,
         "enter" if !state.page_or_row_focused && !state.modal_panel_focused => return None,
         "enter" | "d" if state.view == View::CardDetail && state.inspector_open && !held => {
             let model = state.detail.filter(|detail| !detail.revision_is_stale())?;

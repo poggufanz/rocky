@@ -202,6 +202,18 @@ fn workspace_escape_closes_one_layer_per_press() {
         Some(WorkspaceKeyAction::CloseHarness)
     );
     assert_eq!(
+        escape(View::Agents, true, true),
+        Some(WorkspaceKeyAction::CloseHarness)
+    );
+    assert_eq!(
+        escape(View::CardDetail, true, true),
+        Some(WorkspaceKeyAction::CloseHarness)
+    );
+    assert_eq!(
+        escape(View::BlockDiff, true, true),
+        Some(WorkspaceKeyAction::CloseHarness)
+    );
+    assert_eq!(
         escape(View::Settings, false, true),
         Some(WorkspaceKeyAction::Card(CardAction::BackFromDetail))
     );
@@ -313,7 +325,7 @@ fn escape_closes_the_legend_before_search_and_inspector() {
         Some(WorkspaceKeyAction::Card(CardAction::BackFromDiff))
     );
     let harness = WorkspaceKeyState {
-        view: View::Settings,
+        view: View::Agents,
         harness_open: true,
         legend_open: true,
         search_focused: true,
@@ -324,6 +336,20 @@ fn escape_closes_the_legend_before_search_and_inspector() {
         map_workspace_key("escape", false, false, harness),
         Some(WorkspaceKeyAction::CloseHarness)
     );
+    let harness_blocks_bg = WorkspaceKeyState {
+        view: View::Agents,
+        activity_rows: Some(&[crate::cards_model::ActivityId::Card("c1".into())]),
+        harness_open: true,
+        inspector_open: true,
+        ..Default::default()
+    };
+    for key in ["j", "k", "down", "up", "/", "d", "enter"] {
+        assert_eq!(
+            map_workspace_key(key, false, false, harness_blocks_bg),
+            None,
+            "key {key} should be blocked while Connections modal is open"
+        );
+    }
     let search_only = WorkspaceKeyState {
         legend_open: false,
         search_focused: true,
