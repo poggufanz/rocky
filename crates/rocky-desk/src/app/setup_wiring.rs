@@ -52,6 +52,22 @@ impl DeskView {
             SettingsAction::Shell { on } => {
                 self.start_control(Control::Shell, SetupSettings::shell_request(on));
             }
+            SettingsAction::ProposeRule { enabled } => {
+                if self
+                    .ctl
+                    .model
+                    .health()
+                    .setup
+                    .propose_rule_env_override
+                    .is_none()
+                {
+                    self.start_control(Control::ProposeRule, RequestKind::ProposeRule(enabled));
+                }
+            }
+            SettingsAction::OpenSetupGuide => {
+                self.open_onboarding_reopen(crate::onboarding_view::OnboardingStep::Verify, cx);
+                return;
+            }
             SettingsAction::Reinstall => self.start_control(Control::Reinstall, RequestKind::Apply),
             SettingsAction::RepoAllow(root) => {
                 self.start_control(Control::Repo(root.clone()), RequestKind::RepoAllow(root));

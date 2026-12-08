@@ -14,6 +14,7 @@ use crate::requests::Requests;
 use crate::setup_settings::{
     Control, RemoveFlow, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, home_short, repo_rows,
 };
+use crate::ui::onboarding::propose_rule_note;
 use crate::ui::settings_kit::{self as kit, Weight};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{TooltipPlacement, TooltipTone, mono_font, with_rocky_tooltip};
@@ -35,6 +36,11 @@ pub enum SettingsAction {
     Shell {
         on: bool,
     },
+    /// `enabled` is the desired next value of `propose_rule`.
+    ProposeRule {
+        enabled: bool,
+    },
+    OpenSetupGuide,
     Reinstall,
     RepoAllow(String),
     RepoRevoke(String),
@@ -510,6 +516,63 @@ pub fn setup_sections<T: 'static>(
         home,
     };
     let mut out = div().flex().flex_col().gap_2();
+
+    // Setup Check & Guide + propose_rule switch (driven live from SetupHealth).
+    let propose_busy = Control::ProposeRule.busy(requests);
+    let propose_on = health.setup.propose_rule_enabled;
+    let propose_override = health.setup.propose_rule_env_override;
+    let propose_enabled = propose_override.is_none() && !propose_busy;
+    let propose_next = !propose_on;
+    let mut propose_block = div().flex().flex_col().child(kit::toggle_row(
+        theme,
+        SharedString::from("setting:propose_rule"),
+        text(lang, SetupMsg::OnboardingProposeRuleLabel),
+        Some(propose_rule_note(lang, propose_override)),
+        propose_on,
+        propose_enabled,
+        cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_action(
+                this,
+                SettingsAction::ProposeRule {
+                    enabled: propose_next,
+                },
+                cx,
+            );
+        }),
+    ));
+    if let Some(error) = model.error(&Control::ProposeRule) {
+        propose_block = propose_block.child(
+            div()
+                .px(px(14.0))
+                .pb(px(8.0))
+                .child(error_line(theme, lang, error)),
+        );
+    }
+    let guide_row = kit::row(
+        theme,
+        text(lang, SetupMsg::SettingsSetupGuide),
+        Some(text(lang, SetupMsg::SettingsSetupGuideNote)),
+        Some(
+            action_button(
+                theme,
+                "settings-setup-guide".to_string(),
+                text(lang, SetupMsg::SettingsSetupGuideOpen),
+                true,
+                SettingsAction::OpenSetupGuide,
+                cx,
+                on_action,
+            )
+            .into_any_element(),
+        ),
+    );
+    out = out.child(kit::group(
+        theme,
+        vec![
+            guide_row.into_any_element(),
+            propose_block.into_any_element(),
+        ],
+    ));
+
     let repos = repo_rows(model.repos(), model.pending(), &health.capture);
     if !repos.is_empty() {
         let rows: Vec<AnyElement> = repos.iter().map(|r| repo_row(&c, r, cx)).collect();

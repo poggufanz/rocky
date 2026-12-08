@@ -180,6 +180,16 @@ pub fn connect_and_subscribe(
     tx: Sender<Option<ServerMsg>>,
     hello_timeout: Duration,
 ) -> Result<Outbox, ConnectError> {
+    connect_and_subscribe_with_version(rocky_home, tx, hello_timeout).map(|(outbox, _)| outbox)
+}
+
+/// Same as [`connect_and_subscribe`], also returning the `daemon_version` from `ServerMsg::Hello`.
+#[cfg(windows)]
+pub fn connect_and_subscribe_with_version(
+    rocky_home: &Path,
+    tx: Sender<Option<ServerMsg>>,
+    hello_timeout: Duration,
+) -> Result<(Outbox, String), ConnectError> {
     use interprocess::os::windows::named_pipe::PipeStream;
     use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
 
@@ -192,12 +202,12 @@ pub fn connect_and_subscribe(
         interprocess::ConnectWaitMode::Timeout(std::time::Duration::ZERO),
     )?;
     verify_server(stream.as_raw_handle())?;
-    let stream = hello_and_subscribe(stream, hello_timeout)?;
+    let (stream, daemon_version) = hello_and_subscribe(stream, hello_timeout)?;
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientMsg>();
     let (recv, send) = stream.split();
     thread::spawn(move || client_loop(recv, send, tx, cmd_rx));
-    Ok(cmd_tx)
+    Ok((cmd_tx, daemon_version))
 }
 
 /// Connect to the daemon unix socket, verify the peer is this user, shake
@@ -210,6 +220,16 @@ pub fn connect_and_subscribe(
     tx: Sender<Option<ServerMsg>>,
     hello_timeout: Duration,
 ) -> Result<Outbox, ConnectError> {
+    connect_and_subscribe_with_version(rocky_home, tx, hello_timeout).map(|(outbox, _)| outbox)
+}
+
+/// Same as [`connect_and_subscribe`], also returning the `daemon_version` from `ServerMsg::Hello`.
+#[cfg(unix)]
+pub fn connect_and_subscribe_with_version(
+    rocky_home: &Path,
+    tx: Sender<Option<ServerMsg>>,
+    hello_timeout: Duration,
+) -> Result<(Outbox, String), ConnectError> {
     use std::os::unix::net::UnixStream;
 
     use rocky_proto::paths::socket_path;
@@ -222,18 +242,18 @@ pub fn connect_and_subscribe(
     if !same_user(peer_uid(&stream)) {
         return Err(ConnectError::Unverified);
     }
-    let stream = hello_and_subscribe(stream, hello_timeout)?;
+    let (stream, daemon_version) = hello_and_subscribe(stream, hello_timeout)?;
 
     // Reading and writing on clones is safe: each fd is its own handle on the
     // same socket, and the reader only reads while the writer only writes.
     let recv = stream.try_clone()?;
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientMsg>();
     thread::spawn(move || client_loop(recv, stream, tx, cmd_rx));
-    Ok(cmd_tx)
+    Ok((cmd_tx, daemon_version))
 }
 
 /// Write `hello`, read the daemon reply under `hello_timeout`, then send
-/// `subscribe`. Shared by both transports; returns the stream for the reader.
+/// `subscribe`. Shared by both transports; returns the stream and daemon version.
 ///
 /// The daemon answers hello before it will read a subscribe line (on pipes the
 /// reply is also a read barrier), so subscribing first would deadlock both
@@ -241,7 +261,7 @@ pub fn connect_and_subscribe(
 fn hello_and_subscribe<S: Read + Write + Send + 'static>(
     mut stream: S,
     hello_timeout: Duration,
-) -> Result<S, ConnectError> {
+) -> Result<(S, String), ConnectError> {
     write_msg(
         &mut stream,
         &ClientMsg::Hello {
@@ -249,9 +269,9 @@ fn hello_and_subscribe<S: Read + Write + Send + 'static>(
             version: env!("CARGO_PKG_VERSION").to_string(),
         },
     )?;
-    let mut stream = hello_handshake(stream, hello_timeout)?;
+    let (mut stream, daemon_version) = hello_handshake(stream, hello_timeout)?;
     write_msg(&mut stream, &ClientMsg::Subscribe)?;
-    Ok(stream)
+    Ok((stream, daemon_version))
 }
 
 fn write_msg<W: Write>(stream: &mut W, msg: &ClientMsg) -> io::Result<()> {
@@ -303,9 +323,9 @@ fn read_hello_line<R: Read>(r: &mut R) -> Result<String, ConnectError> {
     })
 }
 
-fn check_hello_line(text: &str) -> Result<(), ConnectError> {
+fn check_hello_line(text: &str) -> Result<String, ConnectError> {
     match decode::<ServerMsg>(text) {
-        Ok(ServerMsg::Hello { .. }) => Ok(()),
+        Ok(ServerMsg::Hello { daemon_version, .. }) => Ok(daemon_version),
         Ok(ServerMsg::Error { code }) if code == "version" => Err(ConnectError::VersionMismatch),
         Ok(_) => Err(ConnectError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -322,11 +342,11 @@ fn check_hello_line(text: &str) -> Result<(), ConnectError> {
 /// Hello read with a bounded wait. The one-line read runs on a helper thread
 /// (the stream moves there and back through channels); on timeout the stream
 /// stays with the helper — dropped when its read ends, the attempt fails now.
-/// Returns the stream on success.
+/// Returns the stream and daemon version on success.
 fn hello_handshake<S: Read + Send + 'static>(
     mut stream: S,
     hello_timeout: Duration,
-) -> Result<S, ConnectError> {
+) -> Result<(S, String), ConnectError> {
     let (done_tx, done_rx) = mpsc::channel::<Result<String, ConnectError>>();
     let (back_tx, back_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -336,13 +356,14 @@ fn hello_handshake<S: Read + Send + 'static>(
     });
     match done_rx.recv_timeout(hello_timeout) {
         Ok(Ok(text)) => {
-            check_hello_line(&text)?;
-            back_rx.recv().map_err(|_| {
+            let daemon_version = check_hello_line(&text)?;
+            let stream = back_rx.recv().map_err(|_| {
                 ConnectError::Io(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "hello helper lost the stream",
                 ))
-            })
+            })?;
+            Ok((stream, daemon_version))
         }
         Ok(Err(e)) => {
             // Helper finished with an error; reclaim the stream to close it.

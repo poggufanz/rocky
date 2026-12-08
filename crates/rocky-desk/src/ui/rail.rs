@@ -1,7 +1,11 @@
-//! Far-left icon rail for switching workspace pages and opening Connections.
+//! Far-left icon rail for switching workspace pages, opening Connections,
+//! and accessing the anchored Help / Panduan popover.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, SharedString, div, px, rgb, svg};
+use gpui::{
+    AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, SharedString, Window, deferred,
+    div, px, rgb, svg,
+};
 use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
@@ -10,7 +14,9 @@ use crate::ui::motion;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{TooltipPlacement, TooltipSpec, TooltipTone, with_rocky_tooltip};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipSpec, TooltipTone, mono_font, with_rocky_tooltip,
+};
 
 /// Width of the far-left icon rail.
 pub const RAIL_W: f32 = 54.0;
@@ -20,6 +26,7 @@ const ICON_SIZE: f32 = 16.0;
 const ACTIVE_BAR_W: f32 = 2.5;
 const ACTIVE_BAR_H: f32 = 18.0;
 const BADGE_SIZE: f32 = 6.0;
+const HELP_POPOVER_W: f32 = 264.0;
 
 /// Destinations on the far-left workspace rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,15 +34,28 @@ pub enum RailItem {
     Activity,
     Timeline,
     Connections,
+    Help,
     Settings,
 }
 
-/// Ordered rail items: top navigation group, then bottom utility group.
-pub fn rail_items() -> [RailItem; 4] {
+/// Actions emitted by the anchored Help popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpPopoverAction {
+    OpenSetupCheck,
+    OpenWhatsNew,
+    ToggleShortcuts,
+    Close,
+}
+
+pub type OnHelpAction<T> = fn(&mut T, HelpPopoverAction, &mut Window, &mut Context<T>);
+
+/// Ordered rail items: top navigation group, then bottom utility group (Help above Settings).
+pub fn rail_items() -> [RailItem; 5] {
     [
         RailItem::Activity,
         RailItem::Timeline,
         RailItem::Connections,
+        RailItem::Help,
         RailItem::Settings,
     ]
 }
@@ -65,6 +85,7 @@ fn rail_id(item: RailItem) -> &'static str {
         RailItem::Activity => "rail-activity",
         RailItem::Timeline => "rail-timeline",
         RailItem::Connections => "rail-connections",
+        RailItem::Help => "rail-help",
         RailItem::Settings => "rail-settings",
     }
 }
@@ -74,16 +95,8 @@ fn rail_icon(item: RailItem) -> &'static str {
         RailItem::Activity => "icons/activity.svg",
         RailItem::Timeline => "icons/timeline.svg",
         RailItem::Connections => "icons/shield.svg",
+        RailItem::Help => "icons/help.svg",
         RailItem::Settings => "icons/gear.svg",
-    }
-}
-
-fn rail_action(item: RailItem) -> WorkspaceAction {
-    match item {
-        RailItem::Activity => WorkspaceAction::Navigate(Tab::Agents),
-        RailItem::Timeline => WorkspaceAction::Navigate(Tab::Flow),
-        RailItem::Connections => WorkspaceAction::Connections,
-        RailItem::Settings => WorkspaceAction::Navigate(Tab::Settings),
     }
 }
 
@@ -99,6 +112,7 @@ fn rail_tooltip(item: RailItem, lang: UiLang, summary: &str) -> String {
                 format!("{base} \u{00b7} {summary}")
             }
         }
+        RailItem::Help => tr(lang, &Msg::Setup(SetupMsg::HelpButton)),
         RailItem::Settings => tr(lang, &Msg::ViewSettings),
     }
 }
@@ -121,6 +135,7 @@ fn rail_tooltip_lines(
 struct RailButton {
     item: RailItem,
     active: bool,
+    highlight: bool,
     badge: Option<Status>,
     tooltip: Vec<TooltipLine>,
 }
@@ -132,8 +147,7 @@ fn rail_button<T: 'static>(
     on: OnWorkspaceAction<T>,
 ) -> Div {
     let id = rail_id(spec.item);
-    let action = rail_action(spec.item);
-    let icon_color = if spec.active {
+    let icon_color = if spec.active || spec.highlight {
         theme.text_primary
     } else {
         theme.text_secondary
@@ -149,7 +163,9 @@ fn rail_button<T: 'static>(
         .rounded(px(8.0))
         .border_hairline()
         .border_color(gpui::transparent_black())
-        .when(spec.active, |el| el.bg(rgb(theme.bg_surface_hover)))
+        .when(spec.active || spec.highlight, |el| {
+            el.bg(rgb(theme.bg_surface_hover))
+        })
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
         .focus(|s| theme.focus_style(s))
@@ -159,10 +175,38 @@ fn rail_button<T: 'static>(
                 .size(px(ICON_SIZE))
                 .flex_shrink_0()
                 .text_color(rgb(icon_color)),
-        )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, action.clone(), window, cx);
-        }));
+        );
+    btn = match spec.item {
+        RailItem::Help => btn
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    on(this, WorkspaceAction::HelpMouseDown, window, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                on(
+                    this,
+                    WorkspaceAction::HelpClick {
+                        is_mouse: matches!(ev, ClickEvent::Mouse(_)),
+                    },
+                    window,
+                    cx,
+                );
+            })),
+        other => {
+            let action = match other {
+                RailItem::Activity => WorkspaceAction::Navigate(Tab::Agents),
+                RailItem::Timeline => WorkspaceAction::Navigate(Tab::Flow),
+                RailItem::Connections => WorkspaceAction::Connections,
+                RailItem::Settings => WorkspaceAction::Navigate(Tab::Settings),
+                RailItem::Help => unreachable!(),
+            };
+            btn.on_click(cx.listener(move |this, _, window, cx| {
+                on(this, action.clone(), window, cx);
+            }))
+        }
+    };
     if let Some(status) = spec.badge {
         btn = btn.child(
             div()
@@ -211,12 +255,14 @@ fn rail_button<T: 'static>(
 }
 
 /// Renders the far-left shell rail with top navigation and bottom utility controls.
+#[allow(clippy::too_many_arguments)]
 pub fn rail<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     tab: Tab,
     badge: Option<Status>,
     summary: String,
+    help_open: bool,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
@@ -230,6 +276,7 @@ pub fn rail<T: 'static>(
             RailButton {
                 item,
                 active: item == active,
+                highlight: item == RailItem::Help && help_open,
                 badge: item_badge,
                 tooltip: rail_tooltip_lines(item, lang, item_badge, &summary),
             },
@@ -238,7 +285,9 @@ pub fn rail<T: 'static>(
         );
         match item {
             RailItem::Activity | RailItem::Timeline => top = top.child(row),
-            RailItem::Connections | RailItem::Settings => bottom = bottom.child(row),
+            RailItem::Connections | RailItem::Help | RailItem::Settings => {
+                bottom = bottom.child(row)
+            }
         }
     }
     div()
@@ -253,6 +302,159 @@ pub fn rail<T: 'static>(
         .child(top)
         .child(div().flex_1())
         .child(bottom)
+}
+
+/// Compact inline keyboard shortcut reference rows shown inside the Help popover.
+pub fn keyboard_shortcuts(lang: UiLang) -> Vec<(&'static str, String)> {
+    [
+        ("/", SetupMsg::HelpShortcutSearch),
+        ("j / k", SetupMsg::HelpShortcutNavigate),
+        ("Enter / d", SetupMsg::HelpShortcutDiff),
+        ("t", SetupMsg::HelpShortcutTheme),
+        ("Esc", SetupMsg::HelpShortcutEscape),
+        ("Tab", SetupMsg::HelpShortcutFocus),
+    ]
+    .into_iter()
+    .map(|(keys, msg)| (keys, tr(lang, &Msg::Setup(msg))))
+    .collect()
+}
+
+fn popover_menu_row<T: 'static>(
+    theme: &ThemePalette,
+    id: &'static str,
+    label: String,
+    action: HelpPopoverAction,
+    active: bool,
+    cx: &mut Context<T>,
+    on: OnHelpAction<T>,
+) -> Div {
+    div().w_full().child(
+        div()
+            .id(SharedString::from(id))
+            .tab_index(0)
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(6.0))
+            .border_hairline()
+            .border_color(gpui::transparent_black())
+            .when(active, |el| el.bg(rgb(theme.bg_surface_hover)))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_primary))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .focus(|s| theme.focus_style(s))
+            .child(label)
+            .on_click(cx.listener(move |this, _, window, cx| on(this, action, window, cx))),
+    )
+}
+
+/// Anchored popover rendered beside the bottom-left Help rail icon.
+pub fn help_popover<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    shortcuts_open: bool,
+    cx: &mut Context<T>,
+    on: OnHelpAction<T>,
+) -> AnyElement {
+    let mut panel = div()
+        .id("rail-help-popover")
+        .occlude()
+        .absolute()
+        .left(px(RAIL_W + 6.0))
+        .bottom(px(46.0))
+        .w(px(HELP_POPOVER_W))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .p(px(8.0))
+        .rounded(px(9.0))
+        .bg(rgb(theme.bg_elevated))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .shadow(vec![theme.float_shadow()])
+        .on_mouse_down_out(cx.listener(move |this, _, window, cx| {
+            on(this, HelpPopoverAction::Close, window, cx);
+        }))
+        .child(popover_menu_row(
+            theme,
+            "help-item-setup-tour",
+            tr(lang, &Msg::Setup(SetupMsg::HelpSetupCheckTour)),
+            HelpPopoverAction::OpenSetupCheck,
+            false,
+            cx,
+            on,
+        ))
+        .child(popover_menu_row(
+            theme,
+            "help-item-whats-new",
+            tr(lang, &Msg::Setup(SetupMsg::HelpWhatsNew)),
+            HelpPopoverAction::OpenWhatsNew,
+            false,
+            cx,
+            on,
+        ))
+        .child(popover_menu_row(
+            theme,
+            "help-item-shortcuts",
+            tr(lang, &Msg::Setup(SetupMsg::HelpKeyboardShortcuts)),
+            HelpPopoverAction::ToggleShortcuts,
+            shortcuts_open,
+            cx,
+            on,
+        ));
+
+    if shortcuts_open {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .mt(px(4.0))
+            .pt(px(8.0))
+            .px(px(6.0))
+            .pb(px(4.0))
+            .border_t_hairline()
+            .border_color(theme.border_subtle);
+        for (keys, desc) in keyboard_shortcuts(lang) {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme.text_secondary))
+                            .child(desc),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(theme.bg_tooltip_kbd))
+                            .border_hairline()
+                            .border_color(theme.border_tooltip_kbd)
+                            .font_family(mono_font())
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_tooltip_kbd))
+                            .child(keys),
+                    ),
+            );
+        }
+        panel = panel.child(list);
+    }
+
+    let animated = motion::popover_enter(panel, SharedString::from("rail-help-popover-enter"));
+    deferred(animated).with_priority(2).into_any_element()
 }
 
 #[cfg(test)]
@@ -285,6 +487,7 @@ mod tests {
                 RailItem::Activity,
                 RailItem::Timeline,
                 RailItem::Connections,
+                RailItem::Help,
                 RailItem::Settings,
             ]
         );
@@ -311,11 +514,22 @@ mod tests {
             ),
             "Koneksi \u{00b7} 2 agen terhubung \u{00b7} 0 catatan"
         );
+        assert_eq!(rail_tooltip(RailItem::Help, UiLang::En, ""), "Help");
+        assert_eq!(rail_tooltip(RailItem::Help, UiLang::Id, ""), "Panduan");
         assert_eq!(rail_tooltip(RailItem::Settings, UiLang::En, ""), "Settings");
         assert_eq!(
             rail_tooltip(RailItem::Settings, UiLang::Id, ""),
             "Pengaturan"
         );
+    }
+
+    #[test]
+    fn keyboard_shortcuts_render_in_both_languages() {
+        for lang in [UiLang::En, UiLang::Id] {
+            let rows = keyboard_shortcuts(lang);
+            assert_eq!(rows.len(), 6);
+            assert!(rows.iter().all(|(k, d)| !k.is_empty() && !d.is_empty()));
+        }
     }
 
     #[test]

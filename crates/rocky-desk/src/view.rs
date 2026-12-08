@@ -68,6 +68,7 @@ pub struct Model {
     timelines_revision: u64,
     health: Health,
     conn: Conn,
+    daemon_version: Option<String>,
     settings: Option<Settings>,
     /// Timeline entries last received per agent.
     timelines: BTreeMap<AgentKey, Vec<TimelineEntry>>,
@@ -93,6 +94,10 @@ impl Model {
     /// on the spot and are not requested again.
     pub fn apply(&mut self, msg: ServerMsg) -> Vec<AgentKey> {
         match msg {
+            ServerMsg::Hello { daemon_version, .. } => {
+                self.daemon_version = Some(daemon_version);
+                Vec::new()
+            }
             ServerMsg::Snapshot {
                 agents,
                 health,
@@ -226,10 +231,21 @@ impl Model {
 
     pub fn set_conn(&mut self, c: Conn) {
         self.conn = c;
+        if c != Conn::Connected {
+            self.daemon_version = None;
+        }
     }
 
     pub fn conn(&self) -> Conn {
         self.conn
+    }
+
+    pub fn set_daemon_version(&mut self, version: Option<String>) {
+        self.daemon_version = version;
+    }
+
+    pub fn daemon_version(&self) -> Option<&str> {
+        self.daemon_version.as_deref()
     }
 
     /// The daemon's last health report.

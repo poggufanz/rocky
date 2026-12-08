@@ -496,7 +496,7 @@ fn removed_view_quits_on_close() {
     for view in [
         View::Agents,
         View::Settings,
-        View::Consent,
+        View::Onboarding,
         View::CardDetail,
         View::BlockDiff,
     ] {
@@ -550,6 +550,9 @@ fn agent_tools_show_only_after_an_approved_plan() {
                 targets: Vec::new(),
                 harness_off: Vec::new(),
                 shell_hook: true,
+                propose_rule_enabled: true,
+                propose_rule_env_override: None,
+                legacy_hooks: Vec::new(),
             },
             "",
         );

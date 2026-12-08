@@ -1,7 +1,9 @@
 //! Tracks setup requests sent to the daemon: one in flight per kind, replies
 //! matched by id, and a timeout so no control waits forever.
 
-use rocky_proto::pipe::{ClientMsg, ConsentState, RepoEntry, ServerMsg, SetupAction, SetupTarget};
+use rocky_proto::pipe::{
+    ClientMsg, ConsentState, LegacyHook, RepoEntry, ServerMsg, SetupAction, SetupTarget,
+};
 use rocky_proto::translate::TranslatePair;
 
 /// Node's 120 s guard plus slack.
@@ -16,6 +18,7 @@ pub enum RequestKind {
     Remove,
     ShellOn,
     ShellOff,
+    ProposeRule(bool),
     HarnessOn(String),
     HarnessOff(String),
     RepoList,
@@ -33,6 +36,9 @@ pub enum Outcome {
         targets: Vec<SetupTarget>,
         harness_off: Vec<String>,
         shell_hook: bool,
+        propose_rule_enabled: bool,
+        propose_rule_env_override: Option<bool>,
+        legacy_hooks: Vec<LegacyHook>,
     },
     Repos(Vec<RepoEntry>),
     Done {
@@ -55,6 +61,7 @@ pub fn client_msg(kind: &RequestKind, id: u64) -> ClientMsg {
         RequestKind::Remove => setup(SetupAction::Remove),
         RequestKind::ShellOn => setup(SetupAction::ShellOn),
         RequestKind::ShellOff => setup(SetupAction::ShellOff),
+        RequestKind::ProposeRule(enabled) => setup(SetupAction::ProposeRule { enabled: *enabled }),
         RequestKind::RepoList => setup(SetupAction::RepoList),
         RequestKind::HarnessOn(harness) => setup(SetupAction::HarnessOn {
             harness: harness.clone(),
@@ -116,7 +123,9 @@ impl Requests {
                 targets,
                 harness_off,
                 shell_hook,
-                ..
+                propose_rule_enabled,
+                propose_rule_env_override,
+                legacy_hooks,
             } => (
                 *id,
                 Outcome::Plan {
@@ -124,6 +133,9 @@ impl Requests {
                     targets: targets.clone(),
                     harness_off: harness_off.clone(),
                     shell_hook: *shell_hook,
+                    propose_rule_enabled: *propose_rule_enabled,
+                    propose_rule_env_override: *propose_rule_env_override,
+                    legacy_hooks: legacy_hooks.clone(),
                 },
             ),
             ServerMsg::RepoList { id, repos } => (*id, Outcome::Repos(repos.clone())),
@@ -306,6 +318,14 @@ mod tests {
             (RequestKind::Remove, setup(SetupAction::Remove)),
             (RequestKind::ShellOn, setup(SetupAction::ShellOn)),
             (RequestKind::ShellOff, setup(SetupAction::ShellOff)),
+            (
+                RequestKind::ProposeRule(true),
+                setup(SetupAction::ProposeRule { enabled: true }),
+            ),
+            (
+                RequestKind::ProposeRule(false),
+                setup(SetupAction::ProposeRule { enabled: false }),
+            ),
             (RequestKind::RepoList, setup(SetupAction::RepoList)),
             (
                 RequestKind::HarnessOn("h".into()),

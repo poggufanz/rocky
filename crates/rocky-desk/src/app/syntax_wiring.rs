@@ -374,7 +374,7 @@ mod tests {
         for view in [
             View::BlockDiff,
             View::Settings,
-            View::Consent,
+            View::Onboarding,
             View::Removed,
         ] {
             for tab in [Tab::Agents, Tab::Flow, Tab::Settings] {

@@ -18,6 +18,8 @@ pub struct ConnectDone {
     pub outcome: ConnectOutcome,
     /// Present on `Connected`: the live outbox + inbox.
     pub live: Option<(Outbox, Receiver<Option<ServerMsg>>)>,
+    /// Daemon version reported in `ServerMsg::Hello`, when connected.
+    pub daemon_version: Option<String>,
     /// True when the daemon was spawned without breakaway (sticky warning).
     pub tied_to_job: bool,
 }
@@ -27,6 +29,7 @@ impl ConnectDone {
         ConnectDone {
             outcome,
             live: None,
+            daemon_version: None,
             tied_to_job: false,
         }
     }
@@ -58,11 +61,12 @@ pub fn connect_attempt(
         // keeps the total within one second of the budget.
         let hello_timeout = remaining.max(Duration::from_secs(1)).min(HELLO_TIMEOUT);
         let (tx, rx) = mpsc::channel();
-        match client::connect_and_subscribe(rocky_home, tx, hello_timeout) {
-            Ok(outbox) => {
+        match client::connect_and_subscribe_with_version(rocky_home, tx, hello_timeout) {
+            Ok((outbox, daemon_version)) => {
                 return ConnectDone {
                     outcome: ConnectOutcome::Connected,
                     live: Some((outbox, rx)),
+                    daemon_version: Some(daemon_version),
                     tied_to_job: tied,
                 };
             }

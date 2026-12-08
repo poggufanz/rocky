@@ -31,13 +31,13 @@ use crate::client::Outbox;
 use crate::clock::relative_time_bucket;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
-use crate::consent_view::ConsentModel;
 use crate::desklog::LogOnce;
 use crate::flow_model::ProjectsCache;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
 use crate::now_model::{LiveSelection, SessionLinger, TimelineFetch};
+use crate::onboarding_view::OnboardingModel;
 use crate::os_notice::OsNotices;
 use crate::requests::Requests;
 use crate::search_input::{Debounce, SearchInput};
@@ -60,9 +60,9 @@ use crate::workspace_model::WorkspaceState;
 mod atlas_wiring;
 mod autostart_wiring;
 mod cards_wiring;
-mod consent_wiring;
 mod inbox;
 mod notifications;
+mod onboarding_wiring;
 mod panels;
 mod render;
 mod setup_wiring;
@@ -208,6 +208,7 @@ impl Controller {
                 // `Connected` maps to `Action::None`; still update the chip.
                 if done.outcome == ConnectOutcome::Connected {
                     self.set_conn(Conn::Connected);
+                    self.model.set_daemon_version(done.daemon_version);
                 }
             }
         }
@@ -260,8 +261,8 @@ struct DeskView {
     notified_path: PathBuf,
     /// Setup requests in flight, matched to their replies by id.
     requests: Requests,
-    /// First-use consent screen state.
-    consent: ConsentModel,
+    /// Onboarding, upgrade verification, and interactive tour state.
+    onboarding: OnboardingModel,
     /// Settings setup sections: switches, repos and Remove Rocky.
     setup: SetupSettings,
     /// Quote translation download consent, status, and request error state.
@@ -295,9 +296,9 @@ struct DeskView {
     activity_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     timeline_scroll: ScrollHandle,
-    consent_scroll: ScrollHandle,
+    onboarding_scroll: ScrollHandle,
     #[cfg(test)]
-    last_consent_nav: Option<crate::ui::consent::ConsentNavigation>,
+    last_onboarding_nav: Option<crate::ui::onboarding::OnboardingNavigation>,
     #[cfg(test)]
     last_timeline_nav: Option<crate::ui::atlas::TimelineNavigation>,
     #[cfg(test)]
@@ -359,6 +360,12 @@ struct DeskView {
     legend_anchor_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// True when the current left mouse-down on `?` started while the legend was open.
     legend_closing_click: bool,
+    /// Rail Help / Panduan popover state.
+    help_popover_open: bool,
+    help_shortcuts_open: bool,
+    help_closing_click: bool,
+    /// Session-scoped dismissal of the Activity upgrade-reminder banner.
+    upgrade_banner_dismissed: bool,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on atlas step copy.
     atlas_copied_until: Option<u64>,
     /// Expiry timestamp (ms) for temporary "Copied" feedback on removed screen uninstall copy.
@@ -426,26 +433,6 @@ impl DeskView {
         );
     }
 
-    fn toggle_view(&mut self, cx: &mut Context<Self>) {
-        self.ctl.view = match self.ctl.view {
-            View::Agents | View::CardDetail | View::BlockDiff => {
-                self.clear_detail();
-                View::Settings
-            }
-            View::Settings | View::Consent => View::Agents,
-            View::Removed => View::Removed,
-        };
-        self.workspace_state.set_inspector_open(false);
-        self.harness_modal = HarnessModal::Closed;
-        self.atlas.legend_open = false;
-        self.legend_closing_click = false;
-        if self.ctl.view == View::Settings {
-            self.read_autostart();
-            self.refresh_setup();
-        }
-        cx.notify();
-    }
-
     fn active_tab(&self) -> Tab {
         self.workspace_state.active_tab(self.ctl.view)
     }
@@ -468,7 +455,7 @@ impl DeskView {
     }
 
     fn slow_tick_has_visible_change(&self, now: u64) -> bool {
-        if matches!(self.ctl.view, View::Consent | View::Removed) {
+        if matches!(self.ctl.view, View::Onboarding | View::Removed) {
             return false;
         }
         let tab = self.active_tab();
@@ -538,6 +525,9 @@ impl DeskView {
         self.harness_modal = HarnessModal::Closed;
         self.atlas.legend_open = false;
         self.legend_closing_click = false;
+        self.help_popover_open = false;
+        self.help_shortcuts_open = false;
+        self.help_closing_click = false;
         self.flow_hover = None;
         if tab == Tab::Settings {
             self.read_autostart();
@@ -574,10 +564,61 @@ impl DeskView {
             }
             WorkspaceAction::SetTheme(pref) => self.set_theme_pref(pref),
             WorkspaceAction::Connections => {
+                self.help_popover_open = false;
+                self.help_shortcuts_open = false;
+                self.help_closing_click = false;
                 self.show_harness_modal(HarnessModal::Picker, window, cx)
+            }
+            WorkspaceAction::HelpMouseDown => {
+                self.help_closing_click = self.help_popover_open;
+                return;
+            }
+            WorkspaceAction::HelpClick { is_mouse } => {
+                let closing = std::mem::take(&mut self.help_closing_click);
+                let next = if is_mouse && closing {
+                    false
+                } else {
+                    !self.help_popover_open
+                };
+                self.help_popover_open = next;
+                if !next {
+                    self.help_shortcuts_open = false;
+                } else {
+                    self.atlas.legend_open = false;
+                    self.legend_closing_click = false;
+                }
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn on_help_action(
+        &mut self,
+        action: crate::ui::rail::HelpPopoverAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::onboarding_view::OnboardingStep;
+        use crate::ui::rail::HelpPopoverAction;
+        match action {
+            HelpPopoverAction::OpenSetupCheck => {
+                self.open_onboarding_reopen(OnboardingStep::Verify, cx);
+            }
+            HelpPopoverAction::OpenWhatsNew => {
+                self.open_onboarding_reopen(OnboardingStep::WhatsNew, cx);
+            }
+            HelpPopoverAction::ToggleShortcuts => {
+                self.help_shortcuts_open = !self.help_shortcuts_open;
+                cx.notify();
+            }
+            HelpPopoverAction::Close => {
+                if self.help_popover_open {
+                    self.help_popover_open = false;
+                    self.help_shortcuts_open = false;
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn select_scope(
