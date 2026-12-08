@@ -278,6 +278,24 @@ impl CardStore {
         self.latest_card(card_id).cloned()
     }
 
+    /// Returns up to `limit` newest card revisions with `card_sort_key(card) >= since_ms`,
+    /// sorted newest first.
+    pub fn recent_since(&mut self, since_ms: u64, limit: usize) -> Vec<Card> {
+        let _ = self.refresh_cache();
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut matched: Vec<&Card> = self
+            .latest_cards()
+            .into_iter()
+            .filter(|card| card_sort_key(card) >= since_ms)
+            .collect();
+        matched.sort_by(|a, b| {
+            (card_sort_key(b), b.card_id.as_str()).cmp(&(card_sort_key(a), a.card_id.as_str()))
+        });
+        matched.into_iter().take(limit).cloned().collect()
+    }
+
     fn latest_card(&self, card_id: &str) -> Option<&Card> {
         let mut best: Option<&Card> = None;
         for cached in self.files.values() {

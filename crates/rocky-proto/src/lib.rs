@@ -3,6 +3,7 @@ pub mod cards;
 pub mod failure;
 pub mod history;
 pub mod hook;
+pub mod inbox;
 pub mod paths;
 #[cfg(unix)]
 pub mod peer;

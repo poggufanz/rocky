@@ -107,6 +107,10 @@ pub fn cards_none_file(rocky_home: &Path) -> PathBuf {
     cards_dir(rocky_home).join("_none.jsonl")
 }
 
+pub fn inbox_state_path(rocky_home: &Path) -> PathBuf {
+    rocky_home.join("inbox-state.jsonl")
+}
+
 fn ansi_or_osc_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -305,8 +309,8 @@ mod tests {
     use super::{
         absolutize, bad_dir, bin_dir, binaries_record_path, cards_dir, cards_file, cards_none_file,
         cards_off_marker, cli_record_path, consent_path, desk_mutex_name, expected_path,
-        history_dir, home_hash, listening_dir, listening_store_dir, log_path, pipe_name,
-        repo_consents_path, rocky_home_from, settings_path, setup_dir, spool_dir,
+        history_dir, home_hash, inbox_state_path, listening_dir, listening_store_dir, log_path,
+        pipe_name, repo_consents_path, rocky_home_from, settings_path, setup_dir, spool_dir,
         tool_text_off_marker,
     };
 
@@ -409,6 +413,7 @@ mod tests {
             cards.join("abcdef0123456789abcdef0123456789.jsonl")
         );
         assert_eq!(cards_none_file(p), cards.join("_none.jsonl"));
+        assert_eq!(inbox_state_path(p), p.join("inbox-state.jsonl"));
     }
 
     #[test]

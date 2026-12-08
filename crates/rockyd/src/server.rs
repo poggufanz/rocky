@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::thread;
 use std::thread::JoinHandle;
 
+use rocky_proto::inbox::{InboxAction, InboxLane};
 use rocky_proto::pipe::CLIENT_QUEUE_CAP;
 use rocky_proto::pipe::{
     AgentKey, ClientMsg, CmdName, LINE_CAP, ServerMsg, SetupAction, WireError, decode, encode,
@@ -114,6 +115,33 @@ pub enum Control {
     },
     /// A desk's live syntax note ack. The loop logs it; no reply is owed.
     SyntaxNoteAck { ack: ClientMsg },
+    /// An `inbox_query` request; the daemon replies with `ServerMsg::InboxSnapshot`.
+    InboxQuery {
+        id: u64,
+        repo_key: Option<String>,
+        include_snoozed: bool,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// An `inbox_act` request; the daemon replies with `ServerMsg::Ack`.
+    InboxAct {
+        id: u64,
+        item_id: String,
+        lane: InboxLane,
+        action: InboxAction,
+        snooze_ms: Option<u64>,
+        reason: Option<String>,
+        repo_key: Option<String>,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// An `inbox_batch_act` request; the daemon replies with `ServerMsg::Ack`.
+    InboxBatchAct {
+        id: u64,
+        item_ids: Vec<String>,
+        action: InboxAction,
+        reason: Option<String>,
+        repo_key: Option<String>,
+        reply: SyncSender<ServerMsg>,
+    },
 }
 
 /// Broadcast hub: one bounded queue per subscribed client. `broadcast` never
@@ -524,6 +552,62 @@ fn handle_client<S>(
                 Ok(ack @ ClientMsg::SyntaxNoteAck { .. }) => {
                     // No reply is owed, so a gone daemon simply ends this client.
                     if control.send(Control::SyntaxNoteAck { ack }).is_err() {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::InboxQuery {
+                    id,
+                    repo_key,
+                    include_snoozed,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::InboxQuery {
+                        id,
+                        repo_key,
+                        include_snoozed,
+                        reply,
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::InboxAct {
+                    id,
+                    item_id,
+                    lane,
+                    action,
+                    snooze_ms,
+                    reason,
+                    repo_key,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::InboxAct {
+                        id,
+                        item_id,
+                        lane,
+                        action,
+                        snooze_ms,
+                        reason,
+                        repo_key,
+                        reply,
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::InboxBatchAct {
+                    id,
+                    item_ids,
+                    action,
+                    reason,
+                    repo_key,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| {
+                        Control::InboxBatchAct {
+                            id,
+                            item_ids,
+                            action,
+                            reason,
+                            repo_key,
+                            reply,
+                        }
+                    }) {
                         break;
                     }
                 }

@@ -412,7 +412,156 @@ test("listProposalTriageEntries and why --proposals partition, order, filter, an
   assert.ok(pendingWithStaleFlag.spoken.includes("Stale rules hidden from default reads (0):"));
 
   // Usage errors exit 2.
-  for (const bad of [["--proposals", "--limit", "0"], ["--proposals", "--limit", "51"], ["--proposals", "--limit", "abc"], ["--proposals", "--bogus"], ["--proposals", "extra"]]) {
+  for (const bad of [["--proposals", "--limit", "0"], ["--proposals", "--limit", "51"], ["--proposals", "--limit", "abc"], ["--proposals", "--bogus"], ["--proposals", "extra"], ["--proposals", "--json", "--json"]]) {
     assert.equal(cli(bad).code, 2, bad.join(" "));
   }
+});
+
+test("why --proposals --json prints one bounded JSON line, stays read-only, and never leaks citations", (t) => {
+  const { home, repo, memory } = fixture(t);
+  writeFileSync(join(repo, "src", "cache.test.ts"), "assert.equal(shouldRemind(21, 10), true);\n", "utf8");
+  const runJson = (argv: string[]) => {
+    process.chdir(repo);
+    process.env.ROCKY_HOME = home;
+    delete process.env.ROCKY_AGENT_SESSION;
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    const code = why(argv, {
+      say: (line) => stderrLines.push(line),
+      out: (line) => stderrLines.push(line),
+      stdout: (line) => stdoutLines.push(line),
+    });
+    return { code, stdoutLines, stderrLines };
+  };
+
+  // Empty state still emits one valid JSON line and writes nothing.
+  const empty = runJson(["--proposals", "--json"]);
+  assert.equal(empty.code, 0);
+  assert.equal(empty.stderrLines.length, 0);
+  assert.equal(empty.stdoutLines.length, 1);
+  assert.deepEqual(JSON.parse(empty.stdoutLines[0]!), { v: 1, cwd: repo, pending: [], stale: [] });
+  assert.equal(existsSync(memory), false);
+
+  const tsBase = Date.now() - 30_000;
+  const longExcerpt = `shouldRemind keeps cache threshold aligned with cacheMaxEntries ${"x".repeat(600)}`;
+  const records: RationaleRecord[] = [
+    {
+      kind: "rationale", id: "r-test-json", ts: tsBase - 2_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: longExcerpt,
+      files: ["src/cache.ts", "src/cache.test.ts"],
+      citations: [
+        { path: "src/cache.ts", snippetHash: "a".repeat(32), witnessTokens: ["cacheMaxEntries"] },
+        { path: "src/cache.test.ts", snippetHash: "b".repeat(32), witnessTokens: ["shouldRemind"] },
+      ],
+    },
+    {
+      kind: "rationale", id: "r-stale-json", ts: tsBase - 1_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Legacy cache flag removed.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "c".repeat(32), witnessTokens: ["MISSING_TOKEN_XYZ"] }],
+    },
+  ];
+  const rawMemory = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+  writeFileSync(memory, rawMemory, "utf8");
+
+  const full = runJson(["--proposals", "--stale", "--limit", "10", "--json"]);
+  assert.equal(full.code, 0);
+  assert.equal(full.stderrLines.length, 0);
+  assert.equal(full.stdoutLines.length, 1);
+  assert.equal(readFileSync(memory, "utf8"), rawMemory, "why --proposals --json must stay read-only");
+  const parsed = JSON.parse(full.stdoutLines[0]!) as {
+    v: number;
+    cwd: string;
+    pending: Array<{ id: string; tier: string; anchorStatus: string; files: string[]; excerpt: string; ts: number }>;
+    stale: Array<{ id: string; tier: string; anchorStatus: string; files: string[]; excerpt: string; ts: number }>;
+  };
+  assert.equal(parsed.v, 1);
+  assert.equal(parsed.cwd, repo);
+  assert.equal(parsed.pending.length, 1);
+  assert.equal(parsed.stale.length, 1);
+  assert.deepEqual(Object.keys(parsed.pending[0]!).sort(), ["anchorStatus", "excerpt", "files", "id", "tier", "ts"]);
+  assert.equal(parsed.pending[0]!.id, "r-test-json");
+  assert.equal(parsed.pending[0]!.tier, "test-anchored");
+  assert.equal(parsed.pending[0]!.anchorStatus, "drifted");
+  assert.deepEqual(parsed.pending[0]!.files, ["src/cache.ts", "src/cache.test.ts"]);
+  assert.ok(Buffer.byteLength(parsed.pending[0]!.excerpt, "utf8") <= 440, "excerpt must be bounded");
+  assert.equal(parsed.pending[0]!.ts, tsBase - 2_000);
+  assert.equal(full.stdoutLines[0]!.includes("snippetHash"), false, "citations must not leak");
+  assert.equal(full.stdoutLines[0]!.includes("return size >"), false, "raw code must not leak");
+  assert.equal(parsed.stale[0]!.id, "r-stale-json");
+  assert.equal(parsed.stale[0]!.anchorStatus, "stale");
+});
+
+test("CLI proposals json and human lifecycle commands work when agent session env vars are stripped", (t) => {
+  const { home, repo, memory } = fixture(t);
+  const git = (...args: string[]) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  assert.equal(git("init", "-q").status, 0);
+  assert.equal(git("config", "user.email", "t@example.com").status, 0);
+  assert.equal(git("config", "user.name", "t").status, 0);
+
+  const tsBase = Date.now() - 10_000;
+  const records: RationaleRecord[] = [
+    {
+      kind: "rationale", id: "r-accept-cli", ts: tsBase - 3_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "shouldRemind fires past 2 * cacheMaxEntries.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["cacheMaxEntries"] }],
+    },
+    {
+      kind: "rationale", id: "r-promote-cli", ts: tsBase - 2_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "OVER_LIMIT_MARKER stays under .spindle.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["OVER_LIMIT_MARKER"] }],
+    },
+    {
+      kind: "rationale", id: "r-retire-cli", ts: tsBase - 1_000, v: 1, cwd: repo,
+      agent: "claude-code", rationale_fidelity: "raw", source: "propose",
+      excerpt: "Old removed cache token.",
+      files: ["src/cache.ts"],
+      citations: [{ path: "src/cache.ts", snippetHash: "0".repeat(32), witnessTokens: ["REMOVED_TOKEN"] }],
+    },
+  ];
+  writeFileSync(memory, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+  const humanEnv: NodeJS.ProcessEnv = { ...process.env, ROCKY_HOME: home };
+  delete humanEnv.ROCKY_AGENT_SESSION;
+  delete humanEnv.ROCKY_WRAPPED_AGENT;
+
+  const list = spawnSync(process.execPath, [entry, "why", "--proposals", "--stale", "--json"], {
+    cwd: repo, env: humanEnv, encoding: "utf8",
+  });
+  assert.equal(list.status, 0, list.stderr);
+  const listed = JSON.parse(list.stdout.trim()) as { v: number; pending: Array<{ id: string }>; stale: Array<{ id: string }> };
+  assert.equal(listed.v, 1);
+  assert.deepEqual(listed.pending.map((e) => e.id), ["r-promote-cli", "r-accept-cli"]);
+  assert.deepEqual(listed.stale.map((e) => e.id), ["r-retire-cli"]);
+
+  const accept = spawnSync(process.execPath, [entry, "why", "--accept", "r-accept-cli"], {
+    cwd: repo, env: humanEnv, encoding: "utf8",
+  });
+  assert.equal(accept.status, 0, accept.stderr);
+
+  const promote = spawnSync(process.execPath, [entry, "invariants", "--promote", "r-promote-cli", "--yes"], {
+    cwd: repo, env: humanEnv, encoding: "utf8",
+  });
+  assert.equal(promote.status, 0, promote.stderr);
+  assert.equal(existsSync(join(repo, ".rocky", "invariants.md")), true);
+
+  const retire = spawnSync(process.execPath, [entry, "why", "--retire", "r-retire-cli"], {
+    cwd: repo, env: humanEnv, encoding: "utf8",
+  });
+  assert.equal(retire.status, 0, retire.stderr);
+
+  // Queue is now empty.
+  const after = spawnSync(process.execPath, [entry, "why", "--proposals", "--stale", "--json"], {
+    cwd: repo, env: humanEnv, encoding: "utf8",
+  });
+  assert.equal(after.status, 0, after.stderr);
+  const afterParsed = JSON.parse(after.stdout.trim()) as { pending: unknown[]; stale: unknown[] };
+  assert.deepEqual(afterParsed.pending, []);
+  assert.deepEqual(afterParsed.stale, []);
 });

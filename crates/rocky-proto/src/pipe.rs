@@ -1,13 +1,14 @@
-//! Pipe protocol v9 between rockyd and rocky-desk: one JSON object per line.
+//! Pipe protocol v10 between rockyd and rocky-desk: one JSON object per line.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::inbox::{InboxAction, InboxLane, InboxSummary, RiskyChangeLane, RuleTriageLane};
 use crate::settings::Settings;
 use crate::syntax::{NoteEvent, NoteMode, SyntaxNote};
 use crate::translate::{QuoteLang, QuoteTranslation, TranslatePair, TranslateStatus};
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 pub const LINE_CAP: usize = 64 * 1024;
 pub const CLIENT_QUEUE_CAP: usize = 1024;
 /// Limit for [`TargetHealth::fights_10m`].
@@ -397,6 +398,37 @@ pub enum ClientMsg {
         #[serde(default)]
         mode: NoteMode,
     },
+    /// Query the two-lane desktop inbox snapshot.
+    InboxQuery {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_key: Option<String>,
+        #[serde(default)]
+        include_snoozed: bool,
+    },
+    /// Execute one action on a single inbox item.
+    InboxAct {
+        id: u64,
+        item_id: String,
+        lane: InboxLane,
+        action: InboxAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snooze_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_key: Option<String>,
+    },
+    /// Execute a batch triage action on up to 20 Lane 2 rule items.
+    InboxBatchAct {
+        id: u64,
+        item_ids: Vec<String>,
+        action: InboxAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_key: Option<String>,
+    },
 }
 
 /// One localized pair of strings. `en` is always present; `id` carries the
@@ -460,6 +492,8 @@ pub enum ServerMsg {
         translate: TranslateStatus,
         #[serde(default)]
         syntax: SyntaxGlossary,
+        #[serde(default)]
+        inbox: InboxSummary,
     },
     Status {
         op: StatusOp,
@@ -561,6 +595,17 @@ pub enum ServerMsg {
     /// A live syntax note for one place in a card's file.
     SyntaxNote {
         note: SyntaxNote,
+    },
+    /// Reply to `ClientMsg::InboxQuery` with both isolated inbox lanes.
+    InboxSnapshot {
+        id: u64,
+        revision: u64,
+        risky_changes: RiskyChangeLane,
+        rule_triage: RuleTriageLane,
+    },
+    /// Lightweight badge count update broadcast whenever inbox state changes.
+    InboxUpdated {
+        summary: InboxSummary,
     },
 }
 
@@ -720,9 +765,9 @@ mod tests {
     }
 
     #[test]
-    fn encode_uses_v9() {
+    fn encode_uses_v10() {
         let s = encode(&ClientMsg::Subscribe);
-        assert_eq!(s, "{\"v\":9,\"type\":\"subscribe\"}\n");
+        assert_eq!(s, "{\"v\":10,\"type\":\"subscribe\"}\n");
     }
     #[test]
     fn v1_line_is_a_version_error() {
@@ -734,14 +779,14 @@ mod tests {
     #[test]
     fn decode_rejects_other_major_before_body() {
         assert!(matches!(
-            decode::<ClientMsg>(r#"{"v":10,"type":"brand_new"}"#),
-            Err(WireError::Version(10))
+            decode::<ClientMsg>(r#"{"v":11,"type":"brand_new"}"#),
+            Err(WireError::Version(11))
         ));
     }
     #[test]
     fn decode_rejects_long_line() {
         let line = format!(
-            r#"{{"v":9,"type":"hello","client":"{}","version":"x"}}"#,
+            r#"{{"v":10,"type":"hello","client":"{}","version":"x"}}"#,
             "a".repeat(LINE_CAP)
         );
         assert!(matches!(
@@ -751,7 +796,7 @@ mod tests {
     }
     #[test]
     fn show_wire_shape() {
-        assert_eq!(encode(&ServerMsg::Show), "{\"v\":9,\"type\":\"show\"}\n");
+        assert_eq!(encode(&ServerMsg::Show), "{\"v\":10,\"type\":\"show\"}\n");
     }
     #[test]
     fn every_client_msg_roundtrips() {
@@ -904,6 +949,7 @@ mod tests {
                 repo_pending: Vec::new(),
                 translate: crate::translate::TranslateStatus::default(),
                 syntax: SyntaxGlossary::default(),
+                inbox: crate::inbox::InboxSummary::default(),
             },
             ServerMsg::Snapshot {
                 agents: Vec::new(),
@@ -913,6 +959,11 @@ mod tests {
                 repo_pending: vec![pending_repo()],
                 translate: crate::translate::TranslateStatus::default(),
                 syntax: SyntaxGlossary::default(),
+                inbox: crate::inbox::InboxSummary {
+                    revision: 4,
+                    risky_count: 2,
+                    triage_count: 1,
+                },
             },
             ServerMsg::ConsentPlan {
                 id: 14,
@@ -964,7 +1015,7 @@ mod tests {
             assert_eq!(decode::<ServerMsg>(encode(&m).trim_end()).unwrap(), m);
         }
         let legacy: ServerMsg =
-            decode(r#"{"v":9,"type":"ack","id":8,"ok":true,"error":null}"#).unwrap();
+            decode(r#"{"v":10,"type":"ack","id":8,"ok":true,"error":null}"#).unwrap();
         assert_eq!(
             legacy,
             ServerMsg::Ack {
@@ -988,16 +1039,16 @@ mod tests {
         );
     }
     #[test]
-    fn quit_messages_round_trip_at_protocol_9() {
+    fn quit_messages_round_trip_at_protocol_10() {
         assert_eq!(
             encode(&ClientMsg::Cmd {
                 name: CmdName::Quit,
                 id: 7,
             }),
-            "{\"v\":9,\"type\":\"cmd\",\"name\":\"quit\",\"id\":7}\n"
+            "{\"v\":10,\"type\":\"cmd\",\"name\":\"quit\",\"id\":7}\n"
         );
         assert_eq!(
-            decode::<ServerMsg>(r#"{"v":9,"type":"quit"}"#).unwrap(),
+            decode::<ServerMsg>(r#"{"v":10,"type":"quit"}"#).unwrap(),
             ServerMsg::Quit
         );
     }
@@ -1024,6 +1075,10 @@ mod tests {
             decode::<ClientMsg>(r#"{"v":8,"type":"subscribe"}"#),
             Err(WireError::Version(8))
         ));
+        assert!(matches!(
+            decode::<ClientMsg>(r#"{"v":9,"type":"subscribe"}"#),
+            Err(WireError::Version(9))
+        ));
     }
 
     #[test]
@@ -1047,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_messages_round_trip_at_protocol_9() {
+    fn setup_messages_round_trip_at_protocol_10() {
         let setup = ClientMsg::Setup {
             id: 4,
             action: SetupAction::HarnessOn {
@@ -1056,7 +1111,7 @@ mod tests {
         };
         assert_eq!(
             encode(&setup),
-            "{\"v\":9,\"type\":\"setup\",\"id\":4,\"action\":{\"name\":\"harness_on\",\"harness\":\"codex\"}}\n"
+            "{\"v\":10,\"type\":\"setup\",\"id\":4,\"action\":{\"name\":\"harness_on\",\"harness\":\"codex\"}}\n"
         );
         let propose_rule = ClientMsg::Setup {
             id: 6,
@@ -1064,7 +1119,7 @@ mod tests {
         };
         assert_eq!(
             encode(&propose_rule),
-            "{\"v\":9,\"type\":\"setup\",\"id\":6,\"action\":{\"name\":\"propose_rule\",\"enabled\":false}}\n"
+            "{\"v\":10,\"type\":\"setup\",\"id\":6,\"action\":{\"name\":\"propose_rule\",\"enabled\":false}}\n"
         );
         let client = [
             setup,
@@ -1100,6 +1155,7 @@ mod tests {
                 repo_pending: vec![pending_repo()],
                 translate: crate::translate::TranslateStatus::default(),
                 syntax: SyntaxGlossary::default(),
+                inbox: crate::inbox::InboxSummary::default(),
             },
         ];
         for m in server {
@@ -1147,18 +1203,20 @@ mod tests {
             repo_pending: Vec::new(),
             translate: crate::translate::TranslateStatus::default(),
             syntax: glossary,
+            inbox: crate::inbox::InboxSummary::default(),
         };
         assert_eq!(
             decode::<ServerMsg>(encode(&snapshot).trim_end()).unwrap(),
             snapshot
         );
 
-        // Old snapshots without syntax decode as no packs, no entries.
-        let old = r#"{"v":9,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
-        let ServerMsg::Snapshot { syntax, .. } = decode::<ServerMsg>(old).unwrap() else {
+        // Old snapshots without syntax or inbox decode with defaults.
+        let old = r#"{"v":10,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        let ServerMsg::Snapshot { syntax, inbox, .. } = decode::<ServerMsg>(old).unwrap() else {
             panic!("expected Snapshot");
         };
         assert_eq!(syntax, SyntaxGlossary::default());
+        assert_eq!(inbox, crate::inbox::InboxSummary::default());
     }
 
     #[test]
@@ -1222,7 +1280,7 @@ mod tests {
 
     #[test]
     fn consent_plan_without_new_fields_decodes() {
-        let old = r#"{"v":9,"type":"consent_plan","id":1,"consent":"approved","targets":[]}"#;
+        let old = r#"{"v":10,"type":"consent_plan","id":1,"consent":"approved","targets":[]}"#;
         let ServerMsg::ConsentPlan {
             harness_off,
             shell_hook,
@@ -1291,13 +1349,13 @@ mod tests {
 
     #[test]
     fn health_without_setup_decodes_to_default() {
-        let bare = r#"{"v":9,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false}}"#;
+        let bare = r#"{"v":10,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(bare).unwrap() else {
             panic!("expected a health frame");
         };
         assert_eq!(health.setup, SetupHealth::default());
 
-        let with_target = r#"{"v":9,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"setup":{"targets":[{"harness":"codex","kind":"mcp","path":"p","state":"foreign"}]}}}"#;
+        let with_target = r#"{"v":10,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"setup":{"targets":[{"harness":"codex","kind":"mcp","path":"p","state":"foreign"}]}}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(with_target).unwrap() else {
             panic!("expected a health frame");
         };
@@ -1339,7 +1397,7 @@ mod tests {
 
     #[test]
     fn health_without_capture_decodes_to_empty() {
-        let wire = r#"{"v":9,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"settings_unreadable":false,"setup":{}}}"#;
+        let wire = r#"{"v":10,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"settings_unreadable":false,"setup":{}}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(wire).unwrap() else {
             panic!("expected a health frame");
         };
@@ -1486,7 +1544,7 @@ mod tests {
         ];
         for msg in &client_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":9,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
             let back: ClientMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
@@ -1562,7 +1620,7 @@ mod tests {
         ];
         for msg in &server_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":9,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
             let back: ServerMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
@@ -1615,7 +1673,7 @@ mod tests {
             ],
         };
         let line = encode(&msg);
-        assert!(line.starts_with("{\"v\":9,\"type\":\"related_attempts\""));
+        assert!(line.starts_with("{\"v\":10,\"type\":\"related_attempts\""));
         assert!(!line.contains("\"files\":[]"));
         assert!(!line.contains("\"more\":0"));
         assert_eq!(decode::<ServerMsg>(line.trim_end()).unwrap(), msg);
@@ -1647,7 +1705,7 @@ mod tests {
     fn agent_status_prompt_round_trips_and_omits_when_none() {
         use crate::pipe::PromptText;
 
-        let legacy = r#"{"v":9,"type":"status","op":"upsert","agent":{"key":{"session_id":"s1","agent_id":""},"agent_type":null,"status":"working","action":null,"summary":null,"failures":0,"last_event_ms":10,"quiet_10m":false,"repo":{"root":null,"name":"rocky","branch":null}}}"#;
+        let legacy = r#"{"v":10,"type":"status","op":"upsert","agent":{"key":{"session_id":"s1","agent_id":""},"agent_type":null,"status":"working","action":null,"summary":null,"failures":0,"last_event_ms":10,"quiet_10m":false,"repo":{"root":null,"name":"rocky","branch":null}}}"#;
         let ServerMsg::Status { agent: decoded, .. } = decode::<ServerMsg>(legacy).unwrap() else {
             panic!("expected status frame");
         };
@@ -1680,7 +1738,7 @@ mod tests {
 
     #[test]
     fn timeline_entry_dur_ms_round_trips_and_omits_when_none() {
-        let legacy = r#"{"v":9,"type":"timeline","id":1,"key":{"session_id":"s1","agent_id":""},"entries":[{"ms":100,"kind":"tool","tool_name":"Read","text":"a.rs","outcome":"ok"}]}"#;
+        let legacy = r#"{"v":10,"type":"timeline","id":1,"key":{"session_id":"s1","agent_id":""},"entries":[{"ms":100,"kind":"tool","tool_name":"Read","text":"a.rs","outcome":"ok"}]}"#;
         let ServerMsg::Timeline { entries, .. } = decode::<ServerMsg>(legacy).unwrap() else {
             panic!("expected timeline frame");
         };
@@ -1752,7 +1810,7 @@ mod tests {
         };
 
         // Old ClientMsg::Cards without translate_to parses with None.
-        let old_cards_req = r#"{"v":9,"type":"cards","id":5,"limit":20}"#;
+        let old_cards_req = r#"{"v":10,"type":"cards","id":5,"limit":20}"#;
         assert_eq!(
             decode::<ClientMsg>(old_cards_req).unwrap(),
             ClientMsg::Cards {
@@ -1777,7 +1835,7 @@ mod tests {
         );
 
         // Old ClientMsg::CardDetail without translate_to parses with None.
-        let old_req = r#"{"v":9,"type":"card_detail","id":1,"card_id":"c1"}"#;
+        let old_req = r#"{"v":10,"type":"card_detail","id":1,"card_id":"c1"}"#;
         assert_eq!(
             decode::<ClientMsg>(old_req).unwrap(),
             ClientMsg::CardDetail {
@@ -1824,7 +1882,7 @@ mod tests {
         }
 
         // Old ServerMsg::Cards without translations parses with empty Vec.
-        let old_cards = r#"{"v":9,"type":"cards","id":10,"items":[]}"#;
+        let old_cards = r#"{"v":10,"type":"cards","id":10,"items":[]}"#;
         assert_eq!(
             decode::<ServerMsg>(old_cards).unwrap(),
             ServerMsg::Cards {
@@ -1849,7 +1907,7 @@ mod tests {
         // Old ServerMsg::CardDetail without translations or pending parses with empty Vecs.
         let card_json = serde_json::to_string(&sample_card).unwrap();
         let old_detail =
-            format!(r#"{{"v":9,"type":"card_detail","id":12,"card":{card_json},"snippets":[]}}"#);
+            format!(r#"{{"v":10,"type":"card_detail","id":12,"card":{card_json},"snippets":[]}}"#);
         assert_eq!(
             decode::<ServerMsg>(&old_detail).unwrap(),
             ServerMsg::CardDetail {
@@ -1873,16 +1931,20 @@ mod tests {
             "unexpected pending key: {encoded_empty_detail}"
         );
 
-        // Old ServerMsg::Snapshot without translate or syntax parses with defaults.
-        let old_snap = r#"{"v":9,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        // Old ServerMsg::Snapshot without translate, syntax, or inbox parses with defaults.
+        let old_snap = r#"{"v":10,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
         let ServerMsg::Snapshot {
-            translate, syntax, ..
+            translate,
+            syntax,
+            inbox,
+            ..
         } = decode::<ServerMsg>(old_snap).unwrap()
         else {
             panic!("expected Snapshot");
         };
         assert_eq!(translate, TranslateStatus::default());
         assert_eq!(syntax, SyntaxGlossary::default());
+        assert_eq!(inbox, crate::inbox::InboxSummary::default());
 
         // Round-trip new and updated ServerMsg variants.
         let qt = QuoteTranslation {
@@ -1933,6 +1995,7 @@ mod tests {
                 repo_pending: Vec::new(),
                 translate: status,
                 syntax: SyntaxGlossary::default(),
+                inbox: crate::inbox::InboxSummary::default(),
             },
         ];
         for msg in &server_msgs {
@@ -1943,9 +2006,131 @@ mod tests {
         // QuoteSettled requires `to` (no serde default).
         assert!(matches!(
             decode::<ServerMsg>(
-                r#"{"v":9,"type":"quote_settled","card_id":"c1","quote_key":"cafebabe"}"#
+                r#"{"v":10,"type":"quote_settled","card_id":"c1","quote_key":"cafebabe"}"#
             ),
             Err(WireError::Malformed)
         ));
+    }
+
+    #[test]
+    fn inbox_protocol_v10_messages_round_trip() {
+        use crate::inbox::{
+            INBOX_RISKY_CAP, INBOX_TRIAGE_CAP, InboxAction, InboxLane, InboxSummary,
+            RiskyChangeItem, RiskyChangeLane, RiskySeverity, RuleTriageItem, RuleTriageKind,
+            RuleTriageLane,
+        };
+
+        let client_msgs = [
+            ClientMsg::InboxQuery {
+                id: 30,
+                repo_key: None,
+                include_snoozed: false,
+            },
+            ClientMsg::InboxQuery {
+                id: 31,
+                repo_key: Some("c:/work/rocky".into()),
+                include_snoozed: true,
+            },
+            ClientMsg::InboxAct {
+                id: 32,
+                item_id: "risky:c1".into(),
+                lane: InboxLane::RiskyChange,
+                action: InboxAction::Snooze,
+                snooze_ms: Some(14_400_000),
+                reason: None,
+                repo_key: Some("c:/work/rocky".into()),
+            },
+            ClientMsg::InboxBatchAct {
+                id: 33,
+                item_ids: vec!["triage:r1".into(), "triage:r2".into()],
+                action: InboxAction::Retire,
+                reason: Some("No longer applies.".into()),
+                repo_key: Some("c:/work/rocky".into()),
+            },
+        ];
+        for msg in &client_msgs {
+            let wire = encode(msg);
+            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
+            assert_eq!(&decode::<ClientMsg>(wire.trim_end()).unwrap(), msg);
+        }
+
+        let minimal_query = r#"{"v":10,"type":"inbox_query","id":40}"#;
+        assert_eq!(
+            decode::<ClientMsg>(minimal_query).unwrap(),
+            ClientMsg::InboxQuery {
+                id: 40,
+                repo_key: None,
+                include_snoozed: false,
+            }
+        );
+
+        let server_msgs = [
+            ServerMsg::InboxSnapshot {
+                id: 30,
+                revision: 7,
+                risky_changes: RiskyChangeLane {
+                    cap: INBOX_RISKY_CAP,
+                    items: vec![RiskyChangeItem {
+                        id: "risky:c1".into(),
+                        repo_key: "c:/work/rocky".into(),
+                        repo_name: "rocky".into(),
+                        session_id: "s1".into(),
+                        card_id: "c1".into(),
+                        title: "Remove fallback catch".into(),
+                        reason_code: "error_handling_removed".into(),
+                        reason_summary: "Removed error handling in src/auth.rs.".into(),
+                        severity: RiskySeverity::High,
+                        affected_paths: vec!["src/auth.rs".into()],
+                        created_ms: 1_700_000_000_000,
+                        snoozed_until_ms: None,
+                        available_actions: vec![
+                            InboxAction::Acknowledge,
+                            InboxAction::Snooze,
+                            InboxAction::NotUseful,
+                        ],
+                    }],
+                    overflow_count: 1,
+                    snoozed_count: 2,
+                },
+                rule_triage: RuleTriageLane {
+                    cap: INBOX_TRIAGE_CAP,
+                    items: vec![RuleTriageItem {
+                        id: "triage:rat-1".into(),
+                        rule_id: "rat-1".into(),
+                        repo_key: "c:/work/rocky".into(),
+                        repo_name: "rocky".into(),
+                        kind: RuleTriageKind::Proposal,
+                        tier: "test-anchored".into(),
+                        anchor_status: "fresh".into(),
+                        statement: "Keep cache threshold aligned with cacheMaxEntries.".into(),
+                        files: vec!["src/cache.ts".into()],
+                        created_ms: 1_700_000_000_500,
+                        snoozed_until_ms: Some(1_700_014_400_500),
+                        available_actions: vec![
+                            InboxAction::Accept,
+                            InboxAction::Promote,
+                            InboxAction::Retire,
+                            InboxAction::Snooze,
+                            InboxAction::NotUseful,
+                        ],
+                    }],
+                    overflow_count: 0,
+                    snoozed_count: 1,
+                    batchable: true,
+                },
+            },
+            ServerMsg::InboxUpdated {
+                summary: InboxSummary {
+                    revision: 8,
+                    risky_count: 4,
+                    triage_count: 2,
+                },
+            },
+        ];
+        for msg in &server_msgs {
+            let wire = encode(msg);
+            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
+            assert_eq!(&decode::<ServerMsg>(wire.trim_end()).unwrap(), msg);
+        }
     }
 }

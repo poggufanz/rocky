@@ -640,6 +640,7 @@ mod tests {
             repo_pending: Vec::new(),
             translate: Default::default(),
             syntax,
+            inbox: Default::default(),
         }
     }
 
@@ -665,6 +666,7 @@ mod tests {
             repo_pending: Vec::new(),
             translate: Default::default(),
             syntax: Default::default(),
+            inbox: Default::default(),
         }
     }
 

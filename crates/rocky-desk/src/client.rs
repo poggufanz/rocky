@@ -500,6 +500,7 @@ mod tests {
             repo_pending: Vec::new(),
             translate: rocky_proto::translate::TranslateStatus::default(),
             syntax: Default::default(),
+            inbox: Default::default(),
         };
         let line = encode(&msg);
         assert!(line.len() > LINE_CAP, "fixture must exceed 64 KiB");
