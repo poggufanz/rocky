@@ -226,6 +226,8 @@ pub struct ChecklistContext<'a> {
     pub daemon_version: Option<&'a str>,
     pub setup_health: &'a SetupHealth,
     pub plan_targets: &'a [SetupTarget],
+    /// True when the latest `SetupHealth` arrived after the latest `ConsentPlan`.
+    pub health_newer_than_plan: bool,
     pub harness_off: &'a [String],
     pub legacy_hooks: &'a [LegacyHook],
     pub propose_rule_enabled: bool,
@@ -239,36 +241,62 @@ pub struct ChecklistContext<'a> {
 struct TargetSample<'a> {
     harness: &'a str,
     kind: &'a str,
+    path: &'a str,
     state: TargetState,
 }
 
 fn active_target_samples<'a>(
     health: &'a SetupHealth,
     plan_targets: &'a [SetupTarget],
+    health_newer_than_plan: bool,
     harness_off: &[String],
 ) -> Vec<TargetSample<'a>> {
-    let from_health: Vec<TargetSample<'a>> = health
-        .targets
+    let keep = |harness: &str| !harness_off.iter().any(|off| off == harness);
+    let plan_samples: Vec<TargetSample<'a>> = plan_targets
         .iter()
-        .filter(|t| !harness_off.iter().any(|off| off == &t.harness))
+        .filter(|t| keep(&t.harness))
         .map(|t| TargetSample {
             harness: t.harness.as_str(),
             kind: t.kind.as_str(),
+            path: t.path.as_str(),
             state: t.state,
         })
         .collect();
-    if !from_health.is_empty() {
-        return from_health;
-    }
-    plan_targets
+    let health_samples: Vec<TargetSample<'a>> = health
+        .targets
         .iter()
-        .filter(|t| !harness_off.iter().any(|off| off == &t.harness))
+        .filter(|t| keep(&t.harness))
         .map(|t| TargetSample {
             harness: t.harness.as_str(),
             kind: t.kind.as_str(),
+            path: t.path.as_str(),
             state: t.state,
         })
-        .collect()
+        .collect();
+
+    if plan_samples.is_empty() {
+        return health_samples;
+    }
+    if health_samples.is_empty() || !health_newer_than_plan {
+        // Fresh ConsentPlan inspection overrides stale cached SetupHealth entries
+        // and includes newly detected targets absent from the cached health list.
+        return plan_samples;
+    }
+
+    // Health arrived after the last Plan: start from plan_samples so newly detected
+    // targets stay visible, then overlay fresher states (and any extra entries) from health.
+    let mut merged = plan_samples;
+    for h in health_samples {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|p| p.harness == h.harness && p.kind == h.kind && p.path == h.path)
+        {
+            existing.state = h.state;
+        } else {
+            merged.push(h);
+        }
+    }
+    merged
 }
 
 fn is_target_ok(state: TargetState) -> bool {
@@ -286,7 +314,12 @@ fn is_target_failed(state: TargetState) -> bool {
 pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
     let checking_setup =
         ctx.busy_apply || ctx.busy_plan || matches!(ctx.stage, Stage::Loading | Stage::Applying);
-    let samples = active_target_samples(ctx.setup_health, ctx.plan_targets, ctx.harness_off);
+    let samples = active_target_samples(
+        ctx.setup_health,
+        ctx.plan_targets,
+        ctx.health_newer_than_plan,
+        ctx.harness_off,
+    );
 
     // (a) Daemon rockyd running & connected
     let daemon = match ctx.conn {
@@ -628,6 +661,8 @@ pub struct OnboardingModel {
     pub applied_this_pass: bool,
     pub upgrade_from_version: u32,
     pub return_view: View,
+    /// Tracks whether the latest `SetupHealth` arrived after the latest `ConsentPlan`.
+    pub health_newer_than_plan: bool,
     consent: ConsentState,
     auto_decided: bool,
     answered: bool,
@@ -653,6 +688,7 @@ impl Default for OnboardingModel {
             applied_this_pass: false,
             upgrade_from_version: 0,
             return_view: View::Agents,
+            health_newer_than_plan: false,
             consent: ConsentState::None,
             auto_decided: false,
             answered: false,
@@ -711,6 +747,7 @@ impl OnboardingModel {
         self.consent = setup.consent_state;
         self.propose_rule_enabled = setup.propose_rule_enabled;
         self.propose_rule_env_override = setup.propose_rule_env_override;
+        self.health_newer_than_plan = true;
         if self.auto_decided {
             return None;
         }
@@ -892,6 +929,7 @@ impl OnboardingModel {
         self.propose_rule_enabled = propose_rule_enabled;
         self.propose_rule_env_override = propose_rule_env_override;
         self.legacy_hooks = legacy_hooks.to_vec();
+        self.health_newer_than_plan = false;
         if !self.applied_this_pass {
             for hook in legacy_hooks {
                 if !self.legacy_snapshot.contains(hook) {
@@ -1390,6 +1428,7 @@ mod tests {
             daemon_version: Some("0.7.5"),
             setup_health: &setup_health,
             plan_targets: &[],
+            health_newer_than_plan: true,
             harness_off: &[],
             legacy_hooks: &[],
             propose_rule_enabled: true,
@@ -1412,6 +1451,76 @@ mod tests {
     }
 
     #[test]
+    fn checklist_prefers_fresher_plan_inspection_over_stale_cached_health_and_merges_newer_health()
+    {
+        // Stale cached SetupHealth reports MCP Error and omits a newly detected Codex hook.
+        let stale_health = SetupHealth {
+            consent_state: ConsentState::Approved,
+            cli_found: true,
+            targets: vec![
+                health_target("claude-code", "hooks", TargetState::Ok),
+                health_target("claude-code", "mcp", TargetState::Error),
+            ],
+            propose_rule_enabled: true,
+            ..SetupHealth::default()
+        };
+        // Fresh ConsentPlan after manual repair shows MCP Ok and adds Codex hook.
+        let fresh_plan = vec![
+            target("claude-code", "hooks", TargetState::Ok),
+            target("codex", "hooks", TargetState::Ok),
+            target("claude-code", "mcp", TargetState::Ok),
+        ];
+        let rows = build_checklist(&ChecklistContext {
+            conn: Conn::Connected,
+            daemon_version: Some("0.7.5"),
+            setup_health: &stale_health,
+            plan_targets: &fresh_plan,
+            health_newer_than_plan: false,
+            harness_off: &[],
+            legacy_hooks: &[],
+            propose_rule_enabled: true,
+            has_activity: false,
+            busy_plan: false,
+            busy_apply: false,
+            stage: &Stage::Ready,
+        });
+        assert_eq!(rows[1].status, CheckStatus::Ok);
+        assert_eq!(rows[1].detail, SetupMsg::OnboardingHooksReady { count: 2 });
+        assert_eq!(rows[2].status, CheckStatus::Ok);
+        assert_eq!(rows[2].retry, None);
+
+        // When a newer SetupHealth arrives after Plan, its target states overlay matching entries
+        // while preserving extra targets from the Plan.
+        let newer_health = SetupHealth {
+            consent_state: ConsentState::Approved,
+            cli_found: true,
+            targets: vec![health_target("claude-code", "mcp", TargetState::Refused)],
+            propose_rule_enabled: true,
+            ..SetupHealth::default()
+        };
+        let merged = build_checklist(&ChecklistContext {
+            conn: Conn::Connected,
+            daemon_version: Some("0.7.5"),
+            setup_health: &newer_health,
+            plan_targets: &fresh_plan,
+            health_newer_than_plan: true,
+            harness_off: &[],
+            legacy_hooks: &[],
+            propose_rule_enabled: true,
+            has_activity: false,
+            busy_plan: false,
+            busy_apply: false,
+            stage: &Stage::Ready,
+        });
+        assert_eq!(merged[1].status, CheckStatus::Ok);
+        assert_eq!(
+            merged[1].detail,
+            SetupMsg::OnboardingHooksReady { count: 2 }
+        );
+        assert_eq!(merged[2].status, CheckStatus::Failed);
+    }
+
+    #[test]
     fn checklist_flags_legacy_hooks_and_propose_rule_off_as_warnings() {
         let setup_health = SetupHealth {
             consent_state: ConsentState::Approved,
@@ -1429,6 +1538,7 @@ mod tests {
             daemon_version: Some("0.7.5"),
             setup_health: &setup_health,
             plan_targets: &[],
+            health_newer_than_plan: true,
             harness_off: &[],
             legacy_hooks: &legacy,
             propose_rule_enabled: false,

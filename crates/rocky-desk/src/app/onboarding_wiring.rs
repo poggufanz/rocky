@@ -132,6 +132,7 @@ impl DeskView {
             daemon_version: self.ctl.model.daemon_version(),
             setup_health: &self.ctl.model.health().setup,
             plan_targets: &self.onboarding.plan_targets,
+            health_newer_than_plan: self.onboarding.health_newer_than_plan,
             harness_off: &self.onboarding.harness_off,
             legacy_hooks: &self.onboarding.legacy_hooks,
             propose_rule_enabled: self.onboarding.propose_rule_enabled,
