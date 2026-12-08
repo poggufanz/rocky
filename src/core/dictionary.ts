@@ -373,9 +373,10 @@ export function listProposalTriageEntries(
   cwd: string,
   now: number,
   limit = 20,
-  options?: { fileCache?: Map<string, CachedFileRead> },
+  options?: { fileCache?: Map<string, CachedFileRead>; offset?: number },
 ): ProposalTriageResult {
   const cap = Math.max(0, limit);
+  const offset = Math.max(0, options?.offset ?? 0);
   const lifecycle = foldRationaleLifecycle(records);
   const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
   const repo = loadRepoInvariants(cwd);
@@ -415,8 +416,8 @@ export function listProposalTriageEntries(
     || a.record.id.localeCompare(b.record.id));
 
   return {
-    pending: pending.slice(0, cap),
-    stale: stale.slice(0, cap),
+    pending: pending.slice(offset, offset + cap),
+    stale: stale.slice(offset, offset + cap),
   };
 }
 

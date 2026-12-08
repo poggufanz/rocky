@@ -25,12 +25,16 @@ const state = fs.existsSync(statePath)
   : { pending: [], stale: [] };
 
 if (args[0] === "why" && args[1] === "--proposals") {
+  const limitIdx = args.indexOf("--limit");
+  const offsetIdx = args.indexOf("--offset");
+  const limit = limitIdx >= 0 ? Number(args[limitIdx + 1]) : 20;
+  const offset = offsetIdx >= 0 ? Number(args[offsetIdx + 1]) : 0;
   console.log(
     JSON.stringify({
       v: 1,
       cwd: process.cwd(),
-      pending: state.pending,
-      stale: state.stale,
+      pending: state.pending.slice(offset, offset + limit),
+      stale: state.stale.slice(offset, offset + limit),
     }),
   );
   process.exit(0);

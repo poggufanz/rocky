@@ -36,7 +36,6 @@ use rockyd::cards::{Engine, EngineCtx, FlushRequest};
 use rockyd::gaps::Gaps;
 use rockyd::guard::records::startup_setup;
 use rockyd::history::{HISTORY_CAP_BYTES, History, replay};
-use rockyd::inbox::risky::classify_card;
 use rockyd::inbox::worker::InboxWorker;
 use rockyd::inbox::{InboxActRequest, InboxBatchActRequest};
 use rockyd::log::RotatingLog;
@@ -289,7 +288,6 @@ fn main() {
     cards.set_enabled(settings.cards);
     let mut queries = CardQueryLoop::new(home.clone(), cards.worker_count());
     let inbox = InboxWorker::new(home.clone());
-    inbox.refresh_risky(now_ms());
     // Live syntax notes always run; the live setting and pack coverage gate what they send.
     let mut syntax = SyntaxNotes::new(home.clone());
 
@@ -307,6 +305,7 @@ fn main() {
         None,
     );
     guards.check(&shared, &hub, &log);
+    inbox.refresh_all(known_inbox_roots(&shared, &guards), now_ms());
     let mut config_dirs = claude_config_dirs(&home);
     let mut captures = CaptureLoop::new(home.clone(), &log);
     captures.check(&guards.allowed_roots());
@@ -445,7 +444,7 @@ fn main() {
             guards.check(&shared, &hub, &log);
             captures.check(&guards.allowed_roots());
             config_dirs = claude_config_dirs(&home);
-            inbox.refresh_risky(now_ms());
+            inbox.refresh_all(known_inbox_roots(&shared, &guards), now_ms());
         }
 
         guards.service(&shared, &hub, &log);
@@ -937,9 +936,9 @@ fn service_cards(
     if errs > 0 {
         log.line(&format!("cards: {errs} append errors"));
     }
-    let has_risky = appended.iter().any(|card| classify_card(card).is_some());
+    let has_changes = !appended.is_empty();
     broadcast_appended_cards(appended, hub, log);
-    has_risky
+    has_changes
 }
 
 fn broadcast_appended_cards(appended: Vec<rocky_proto::cards::Card>, hub: &Hub, log: &RotatingLog) {

@@ -905,9 +905,10 @@ function whyPropose(args: readonly string[], sinks: Pick<Sinks, "speak" | "suppo
   return 0;
 }
 
-const WHY_PROPOSALS_USAGE = "rocky why --proposals [--stale] [--limit <n>] [--json]";
+const WHY_PROPOSALS_USAGE = "rocky why --proposals [--stale] [--limit <n>] [--offset <n>] [--json]";
 const DEFAULT_PROPOSALS_LIMIT = 20;
 const MAX_PROPOSALS_LIMIT = 50;
+const MAX_PROPOSALS_OFFSET = 500;
 const MAX_PROPOSAL_JSON_FILES = 16;
 
 interface ProposalTriageJsonEntry {
@@ -919,10 +920,11 @@ interface ProposalTriageJsonEntry {
   ts: number;
 }
 
-function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; limit: number; json: boolean } {
+function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; limit: number; offset: number; json: boolean } {
   let showStale = false;
   let json = false;
   let limit: number | undefined;
+  let offset: number | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === "--stale") {
@@ -949,9 +951,23 @@ function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; l
       i += 1;
       continue;
     }
+    if (arg === "--offset") {
+      if (offset !== undefined) throw new CliUsageError("unexpected option: --offset", WHY_PROPOSALS_USAGE);
+      const raw = args[i + 1];
+      if (raw === undefined || !/^\d+$/u.test(raw)) {
+        throw new CliUsageError(`--offset must be an integer between 0 and ${MAX_PROPOSALS_OFFSET}`, WHY_PROPOSALS_USAGE);
+      }
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_PROPOSALS_OFFSET) {
+        throw new CliUsageError(`--offset must be an integer between 0 and ${MAX_PROPOSALS_OFFSET}`, WHY_PROPOSALS_USAGE);
+      }
+      offset = parsed;
+      i += 1;
+      continue;
+    }
     throw new CliUsageError(arg.startsWith("--") ? `unexpected option: ${arg}` : `unexpected argument: ${arg}`, WHY_PROPOSALS_USAGE);
   }
-  return { showStale, limit: limit ?? DEFAULT_PROPOSALS_LIMIT, json };
+  return { showStale, limit: limit ?? DEFAULT_PROPOSALS_LIMIT, offset: offset ?? 0, json };
 }
 
 function proposalTriageJsonEntry(entry: FileRationaleEntry): ProposalTriageJsonEntry {
@@ -999,7 +1015,7 @@ function whyProposals(
   now: number,
 ): number {
   const { speak, support, stdout } = sinks;
-  let parsed: { showStale: boolean; limit: number; json: boolean };
+  let parsed: { showStale: boolean; limit: number; offset: number; json: boolean };
   try {
     parsed = parseWhyProposalsArgs(args);
   } catch (error) {
@@ -1010,7 +1026,7 @@ function whyProposals(
   const scan = sinks.coverage();
   const memory = sinks.records();
   const cwd = process.cwd();
-  const { pending, stale } = listProposalTriageEntries(memory, cwd, now, parsed.limit);
+  const { pending, stale } = listProposalTriageEntries(memory, cwd, now, parsed.limit, { offset: parsed.offset });
   if (parsed.json) {
     stdout(JSON.stringify({
       v: 1,

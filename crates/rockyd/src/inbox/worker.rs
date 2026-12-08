@@ -42,6 +42,10 @@ enum Work {
     RefreshRisky {
         now_ms: u64,
     },
+    RefreshAll {
+        known_roots: Vec<String>,
+        now_ms: u64,
+    },
 }
 
 /// Non-blocking handle owned by the daemon main loop.
@@ -120,6 +124,16 @@ impl InboxWorker {
                                 let _ = upd_tx.send(summary);
                             }
                         }
+                        Work::RefreshAll {
+                            known_roots,
+                            now_ms,
+                        } => {
+                            let cards = recent_cards(&mut store, now_ms);
+                            if let Some(summary) = router.refresh_all(&cards, &known_roots, now_ms)
+                            {
+                                let _ = upd_tx.send(summary);
+                            }
+                        }
                     }
                 }
             });
@@ -182,6 +196,13 @@ impl InboxWorker {
 
     pub fn refresh_risky(&self, now_ms: u64) {
         let _ = self.tx.send(Work::RefreshRisky { now_ms });
+    }
+
+    pub fn refresh_all(&self, known_roots: Vec<String>, now_ms: u64) {
+        let _ = self.tx.send(Work::RefreshAll {
+            known_roots,
+            now_ms,
+        });
     }
 
     /// Drains any pending summary updates produced by the worker.
