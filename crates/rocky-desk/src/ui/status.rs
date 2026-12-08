@@ -27,14 +27,14 @@ pub(crate) fn status_pill(theme: &ThemePalette, lang: UiLang, status: Status) ->
         .bg(rgb(bg))
         .text_color(rgb(fg))
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .child(tr(lang, &Msg::Status(status)))
 }
 
 pub(crate) fn failures_chip(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .py(px(2.0))
         .px(px(6.0))
         .rounded(px(4.0))

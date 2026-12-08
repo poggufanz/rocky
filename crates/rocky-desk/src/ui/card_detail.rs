@@ -13,11 +13,12 @@ use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::settings_kit::one_line;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 use crate::ui::tooltip::{
     DiffLineTone, card_container, card_header, chip_badge, code_block_container,
     command_edit_tooltip, diff_code_line, mono_font, path_symbol_text, seq_badge, via_cmd_badge,
 };
+use crate::ui::url_label::{InlineTextStyle, inline_url_text};
 
 /// Renders the full detail screen for an opened change card.
 pub fn card_detail_view<T: 'static>(
@@ -36,13 +37,11 @@ pub fn card_detail_view<T: 'static>(
         .map(|d| (d, d.state()))
     {
         None | Some((_, DetailState::Loading)) => {
-            let loading = div()
-                .text_sm()
-                .text_color(rgb(theme.text_secondary))
-                .child(card_text(lang, &CardMsg::Loading));
-            out = out.child(motion::pulse(
-                loading,
-                SharedString::from(format!("detail-loading:{card_id}")),
+            out = out.child(motion::isolated_pulse(
+                format!("detail-loading:{card_id}"),
+                card_text(lang, &CardMsg::Loading),
+                theme,
+                false,
             ));
         }
         Some((_, DetailState::NotFound)) => {
@@ -70,18 +69,18 @@ fn ready_card<T: 'static>(
     on_action: OnCardAction<T>,
 ) -> Div {
     let card_id = detail.card_id();
-    let prompt_line = div().text_size(px(14.0));
-    let prompt_line = if view.prompt_is_notice {
-        prompt_line
-            .font_weight(FontWeight::NORMAL)
-            .italic()
-            .text_color(rgb(theme.text_secondary))
+    let prompt_style = if view.prompt_is_notice {
+        InlineTextStyle::body(14.0, theme.text_secondary).with_italic(true)
     } else {
-        prompt_line
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme.text_primary))
-    }
-    .child(view.prompt.clone());
+        InlineTextStyle::medium(14.0, theme.text_primary)
+    };
+    let prompt_line = inline_url_text(
+        &format!("detail-prompt:{card_id}"),
+        theme,
+        lang,
+        &view.prompt,
+        prompt_style,
+    );
 
     let mut card = card_container(theme).child(
         card_header()
@@ -98,7 +97,7 @@ fn ready_card<T: 'static>(
     for (idx, group) in view.groups.iter().enumerate() {
         let display = detail.quote_display(group, lang);
         card = card.child(quote_group_view(
-            theme, lang, idx, display, group, cx, on_action,
+            theme, lang, card_id, idx, display, group, cx, on_action,
         ));
     }
     if let Some(empty) = view.file_empty_text(lang) {
@@ -143,8 +142,8 @@ fn ready_card<T: 'static>(
         .justify_between()
         .items_start()
         .gap_2()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .py(px(8.0))
         .px(px(12.0))
         .text_size(px(12.0))
@@ -159,14 +158,16 @@ fn ready_card<T: 'static>(
 fn small_label(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme.text_secondary))
         .child(text.to_uppercase())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quote_group_view<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
+    card_id: &str,
     idx: usize,
     display: QuoteDisplay,
     group: &QuoteGroup,
@@ -177,8 +178,8 @@ fn quote_group_view<T: 'static>(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .pt(px(9.0))
         .px(px(12.0))
         .pb(px(10.0));
@@ -196,15 +197,23 @@ fn quote_group_view<T: 'static>(
             .gap(px(1.0))
             .child(quote_label_row(theme, lang, idx, &display, cx, on_action));
     }
-    let text_div = div()
-        .text_size(px(12.5))
-        .line_height(relative(1.45))
-        .child(display.text);
-    let text_div = if display.is_dim {
-        text_div.italic().text_color(rgb(theme.text_secondary))
-    } else {
-        text_div.text_color(rgb(theme.text_primary))
-    };
+    let quote_style = InlineTextStyle::body(
+        12.5,
+        if display.is_dim {
+            theme.text_secondary
+        } else {
+            theme.text_primary
+        },
+    )
+    .with_line_height(1.45)
+    .with_italic(display.is_dim);
+    let text_div = inline_url_text(
+        &format!("detail-quote:{card_id}:{idx}"),
+        theme,
+        lang,
+        &display.text,
+        quote_style,
+    );
     quote = quote.child(text_div);
     out = out.child(quote);
 
@@ -253,9 +262,12 @@ pub(super) fn quote_label_row<T: 'static>(
                 div()
                     .id(SharedString::from(format!("quote-toggle:{idx}")))
                     .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .min_h(px(24.0))
                     .px_1()
                     .rounded(px(4.0))
-                    .border_1()
+                    .border_hairline()
                     .border_color(gpui::transparent_black())
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -263,7 +275,13 @@ pub(super) fn quote_label_row<T: 'static>(
                     .underline()
                     .cursor_pointer()
                     .hover(|s| s.underline())
-                    .focus(|s| s.border_color(rgb(theme.accent)).underline())
+                    .focus(|s| {
+                        if keyboard_focus_visible() {
+                            theme.focus_style(s).underline()
+                        } else {
+                            s
+                        }
+                    })
                     .child(card_text(lang, link_msg))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_action(this, CardAction::ToggleOriginal(key.clone()), window, cx);
@@ -338,17 +356,26 @@ fn block_view<T: 'static>(
                 div()
                     .id(SharedString::from(format!("diff-link:{seq}")))
                     .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .min_h(px(24.0))
                     .px_1()
                     .rounded(px(4.0))
-                    .border_1()
+                    .border_hairline()
                     .border_color(gpui::transparent_black())
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme.accent))
                     .underline()
                     .cursor_pointer()
                     .hover(|s| s.underline())
-                    .focus(|s| s.border_color(rgb(theme.accent)).underline())
+                    .focus(|s| {
+                        if keyboard_focus_visible() {
+                            theme.focus_style(s).underline()
+                        } else {
+                            s
+                        }
+                    })
                     .child(card_text(lang, &CardMsg::ViewFullDiff))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_action(this, CardAction::OpenDiff(seq), window, cx);
@@ -406,8 +433,8 @@ pub(super) fn timeline_section(
     let mut section = div()
         .flex()
         .flex_col()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .pt(px(8.0))
         .px(px(section_pad_x(inset)))
         .pb(px(10.0));
@@ -416,7 +443,7 @@ pub(super) fn timeline_section(
         div()
             .mb(px(6.0))
             .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_secondary))
             .child(workspace_text(lang, "Timeline", "Linimasa")),
     );
@@ -501,8 +528,8 @@ pub(super) fn related_section(
         .flex()
         .flex_col()
         .gap_1()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .pt(px(8.0))
         .px(px(section_pad_x(inset)))
         .pb(px(10.0))
@@ -510,7 +537,7 @@ pub(super) fn related_section(
             div()
                 .mb(px(4.0))
                 .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::RelatedHeading)),
         );
@@ -534,13 +561,10 @@ pub(super) fn related_section(
                     .child(row.outcome.clone()),
             );
         if let Some(files) = &row.files {
-            line = line.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(theme.text_secondary))
-                    .child(files.clone()),
-            );
+            line = line.child(div().flex_1().min_w_0().child(one_line(
+                files.clone(),
+                div().text_color(rgb(theme.text_secondary)),
+            )));
         }
         section = section.child(motion::timeline_enter(
             line,
@@ -583,7 +607,7 @@ fn timeline_step_row(
         .bg(rgb(colors.bg))
         .text_size(px(9.0))
         .line_height(relative(1.0))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(colors.fg))
         .child(mark);
 
@@ -598,14 +622,13 @@ fn timeline_step_row(
         rail = rail.child(div().w(px(1.0)).flex_1().bg(rgb(theme.border_strong)));
     }
 
-    let title = div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .text_size(px(12.0))
-        .font_family(mono_font())
-        .text_color(rgb(theme.text_primary))
-        .child(step.title.clone());
+    let title = div().flex_1().min_w_0().child(one_line(
+        step.title.clone(),
+        div()
+            .text_size(px(12.0))
+            .font_family(mono_font())
+            .text_color(rgb(theme.text_primary)),
+    ));
 
     let mut content = div().flex().flex_col().flex_1().min_w_0().gap(px(2.0));
     if has_line_below {
@@ -623,11 +646,17 @@ fn timeline_step_row(
     if step.edited_files > 0 {
         let badge = chip_badge(theme, "cmd".into(), false)
             .rounded_full()
-            .border_1()
-            .border_color(rgb(theme.accent))
+            .border_hairline()
+            .border_color(theme.border_control_rest)
             .py_0()
             .id(SharedString::from(format!("timeline-cmd:{card_id}:{idx}")));
-        meta = meta.child(command_edit_tooltip(theme, lang, step.edited_files, badge));
+        meta = meta.child(command_edit_tooltip(
+            format!("timeline-cmd:{card_id}:{idx}:tooltip"),
+            theme,
+            lang,
+            step.edited_files,
+            badge,
+        ));
     }
     if let Some(exit) = &step.exit {
         meta = meta.child(div().text_color(rgb(theme.diff_del_fg)).child(exit.clone()));
@@ -683,24 +712,27 @@ fn timeline_step_row(
                             .flex_shrink_0(),
                     )
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme.text_secondary))
-                            .child(sub_label.clone()),
+                        div().flex_1().min_w_0().child(one_line(
+                            sub_label.clone(),
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.text_secondary)),
+                        )),
                     ),
             );
         if !fact.is_empty() {
             sub = sub.child(
                 div()
+                    .flex_shrink_0()
+                    .max_w(px(160.0))
                     .min_w_0()
-                    .truncate()
-                    .text_right()
-                    .text_size(px(11.0))
-                    .font_family(mono_font())
-                    .text_color(rgb(theme.text_secondary))
-                    .child(fact.clone()),
+                    .child(one_line(
+                        fact.clone(),
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(mono_font())
+                            .text_color(rgb(theme.text_secondary)),
+                    )),
             );
         }
         content = content.child(sub);

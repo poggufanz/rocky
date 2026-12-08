@@ -14,10 +14,18 @@ use crate::ui::card_detail::{SectionInset, quote_label_row, related_section, tim
 use crate::ui::cards_view::{CardAction, OnCardAction, activity_status};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::modal::modal_title;
+use crate::ui::motion;
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::control;
-use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{live_tooltip, mono_font, via_cmd_badge};
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::tooltip::{
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip,
+    live_tooltip_spec, mono_font, rocky_tooltip, via_cmd_badge, with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    InlineTextStyle, TOOLTIP_URL_WRAP_COLS, format_repo_display, format_url, inline_url_text,
+    repo_tooltip_spec, shorten_inline_urls_text, url_chip, wrap_url_for_tooltip,
+};
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
 const CARD_INSET: f32 = 12.0;
@@ -146,7 +154,7 @@ pub(crate) struct Selection<'a> {
     pub grace: Option<GraceState>,
 }
 
-fn side_slot() -> Div {
+fn side_slot(theme: &ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -155,6 +163,7 @@ fn side_slot() -> Div {
         .h_full()
         .min_h_0()
         .p(px(CARD_INSET))
+        .bg(rgb(theme.bg_canvas))
 }
 
 fn evidence_card_shell(theme: &ThemePalette) -> Div {
@@ -166,23 +175,26 @@ fn evidence_card_shell(theme: &ThemePalette) -> Div {
         .min_h_0()
         .min_w_0()
         .bg(rgb(theme.bg_elevated))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .rounded(px(CARD_RADIUS))
-        .shadow(vec![theme.float_shadow()])
+        .shadow(vec![theme.card_shadow()])
         .overflow_hidden()
 }
 
 pub(crate) fn inspector_column<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
-    body: Option<Div>,
+    body: Option<(String, Div)>,
     cx: &mut Context<T>,
     on: OnCardAction<T>,
 ) -> Div {
     let card = evidence_card_shell(theme);
     let card = match body {
-        Some(body) => card.child(body),
+        Some((key, body)) => card.child(motion::evidence_fade(
+            body,
+            SharedString::from(format!("evidence-fade:{key}")),
+        )),
         None => card
             .child(
                 div()
@@ -201,7 +213,7 @@ pub(crate) fn inspector_column<T: 'static>(
                     .child(inspector_hint(theme, lang)),
             ),
     };
-    side_slot().child(card)
+    side_slot(theme).child(card)
 }
 
 pub(crate) fn inspector_hint(theme: &ThemePalette, lang: UiLang) -> Div {
@@ -238,10 +250,11 @@ fn close_button<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, CardAction::BackFromDetail, window, cx);
         }));
-    live_tooltip(
+    with_rocky_tooltip(
         "inspector-close:tooltip",
+        TooltipPlacement::Bottom,
         theme,
-        vec![TooltipLine::text(card_text(lang, &CardMsg::CloseCard))],
+        TooltipSpec::text(card_text(lang, &CardMsg::CloseCard)).with_shortcut("Esc"),
         button,
     )
 }
@@ -269,6 +282,31 @@ pub(crate) fn inspector<T: 'static>(
         .filter(|(model, _)| !model.revision_is_stale())
         .and_then(|(_, view)| view.first_diff_seq());
 
+    let (short_title, title_urls) = shorten_inline_urls_text(&title);
+    let header_title_box = div()
+        .id("inspector-header-title")
+        .flex_1()
+        .min_w_0()
+        .child(modal_title(theme, short_title.clone()));
+    let header_title_el = if !title_urls.is_empty() {
+        let mut spec = TooltipSpec::text(short_title).with_max_width(TOOLTIP_URL_MAX_W_PX);
+        for target in title_urls.iter().take(2) {
+            spec = spec.with_mono(wrap_url_for_tooltip(
+                &target.tooltip_url,
+                TOOLTIP_URL_WRAP_COLS,
+            ));
+        }
+        with_rocky_tooltip(
+            "inspector-header-title:tooltip",
+            TooltipPlacement::Bottom,
+            theme,
+            spec,
+            header_title_box,
+        )
+    } else {
+        header_title_box.into_any_element()
+    };
+
     // 1. Header: title via modal_title, close, View full diff (d).
     let header = div()
         .flex()
@@ -276,14 +314,14 @@ pub(crate) fn inspector<T: 'static>(
         .flex_none()
         .gap_2()
         .p_3()
-        .border_b_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_b_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().flex_1().min_w_0().child(modal_title(theme, title)))
+                .child(header_title_el)
                 .child(close_button(theme, lang, cx, on)),
         )
         .child(div().flex().child({
@@ -302,7 +340,13 @@ pub(crate) fn inspector<T: 'static>(
                 }),
             )
             .min_h(px(24.0));
-            live_tooltip("inspector-open-diff:tooltip", theme, vec![diff_tip], button)
+            rocky_tooltip(
+                "inspector-open-diff:tooltip",
+                TooltipPlacement::Bottom,
+                theme,
+                vec![diff_tip],
+                button,
+            )
         }));
 
     let mut content = div().flex().flex_col().gap(px(12.0)).p_3();
@@ -328,7 +372,13 @@ pub(crate) fn inspector<T: 'static>(
             theme,
             workspace_text(lang, "What was asked", "Yang diminta"),
         )
-        .child(div().text_size(px(13.5)).child(view.prompt.clone()));
+        .child(inline_url_text(
+            &format!("inspector-prompt:{}", model.card_id()),
+            theme,
+            lang,
+            &view.prompt,
+            InlineTextStyle::body(13.5, theme.text_primary),
+        ));
         content = content.child(asked);
 
         // 4. Recorded timeline (existing timeline_section, preserving run highlights).
@@ -363,11 +413,10 @@ pub(crate) fn inspector<T: 'static>(
             .into_iter()
             .enumerate()
         {
-            let path_tip = TooltipLine::text(&file.tooltip);
-            let path_cell = live_tooltip(
+            let path_cell = live_tooltip_spec(
                 format!("inspector-file-path:{row_idx}:tooltip"),
                 theme,
-                vec![path_tip],
+                TooltipSpec::mono(&file.tooltip),
                 div()
                     .id(SharedString::from(format!("inspector-file-path:{row_idx}")))
                     .w_full()
@@ -392,8 +441,8 @@ pub(crate) fn inspector<T: 'static>(
                 .py(px(6.0))
                 .rounded(px(6.0))
                 .bg(rgb(theme.bg_surface))
-                .border_1()
-                .border_color(rgb(theme.border_subtle))
+                .border_hairline()
+                .border_color(theme.border_subtle)
                 .child(
                     div()
                         .flex()
@@ -474,7 +523,13 @@ pub(crate) fn inspector<T: 'static>(
                         display.translated_from.is_some() || display.translating,
                         |quote| quote.child(quote_label_row(theme, lang, idx, &display, cx, on)),
                     )
-                    .child(div().text_size(px(13.5)).child(display.text)),
+                    .child(inline_url_text(
+                        &format!("inspector-quote:{}:{idx}", model.card_id()),
+                        theme,
+                        lang,
+                        &display.text,
+                        InlineTextStyle::body(13.5, theme.text_primary),
+                    )),
             );
         }
         if view.groups.iter().all(|group| group.quote.is_none()) {
@@ -546,8 +601,8 @@ fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Opt
         .p(px(10.0))
         .rounded(px(8.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -596,8 +651,8 @@ fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div 
         .flex()
         .flex_none()
         .items_center()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .px_3()
         .py(px(6.0))
         .child(live_tooltip(
@@ -609,7 +664,7 @@ fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div 
 }
 
 fn properties(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     summary: &ActivitySummary,
     harness: Option<&str>,
@@ -624,6 +679,46 @@ fn properties(
         local_hhmmss(summary.updated_ms)
     );
     let changes = files.unwrap_or_else(|| "—".to_string());
+    let repo_locator = summary
+        .project_locator
+        .as_deref()
+        .or(Some(summary.project_id.0.as_str()));
+    let project_el: AnyElement = if let Some(url_target) = summary
+        .project
+        .as_deref()
+        .and_then(format_url)
+        .or_else(|| repo_locator.and_then(format_url))
+    {
+        url_chip(
+            "inspector-prop-project-url",
+            theme,
+            lang,
+            &url_target,
+            TooltipPlacement::Top,
+            12.0,
+        )
+    } else if let Some(display) =
+        format_repo_display(summary.project.as_deref(), repo_locator, false)
+    {
+        let label_el = div()
+            .id("inspector-prop-project")
+            .min_w_0()
+            .truncate()
+            .child(display.label.clone());
+        if let Some(target) = display.tooltip_target.as_deref() {
+            with_rocky_tooltip(
+                "inspector-prop-project:tooltip",
+                TooltipPlacement::Top,
+                theme,
+                repo_tooltip_spec(display.context_title, Some(target), TooltipTone::Neutral),
+                label_el,
+            )
+        } else {
+            label_el.into_any_element()
+        }
+    } else {
+        div().child(tr(lang, &Msg::UnknownRepo)).into_any_element()
+    };
     let rows: [(&str, AnyElement); 5] = [
         (
             "Status",
@@ -639,17 +734,7 @@ fn properties(
                 .child(agent.display_name())
                 .into_any_element(),
         ),
-        (
-            workspace_text(lang, "Project", "Proyek"),
-            div()
-                .child(
-                    summary
-                        .project
-                        .clone()
-                        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
-                )
-                .into_any_element(),
-        ),
+        (workspace_text(lang, "Project", "Proyek"), project_el),
         (
             workspace_text(lang, "Time", "Waktu"),
             div().child(stamp).into_any_element(),
@@ -666,8 +751,8 @@ fn properties(
         .p_2()
         .rounded(px(8.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .text_size(px(12.0))
         .children(rows.into_iter().map(|(label, value)| {
             div()
@@ -707,18 +792,34 @@ pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'st
     }
 }
 
-pub(crate) fn live_body(theme: &ThemePalette, lang: UiLang, live: &LiveDetail) -> Div {
+pub(crate) fn live_body(theme: &'static ThemePalette, lang: UiLang, live: &LiveDetail) -> Div {
+    let live_id = format!(
+        "{}:{}",
+        live.summary.key.session_id, live.summary.key.agent_id
+    );
     let asked = section(
         theme,
         workspace_text(lang, "What was asked", "Yang diminta"),
     )
-    .child(div().text_size(px(13.5)).child(live.prompt.clone()));
+    .child(inline_url_text(
+        &format!("live-prompt:{live_id}"),
+        theme,
+        lang,
+        &live.prompt,
+        InlineTextStyle::body(13.5, theme.text_primary),
+    ));
     let note = live.status_note.as_ref().map(|note| {
         section(
             theme,
             workspace_text(lang, "Activity note", "Catatan aktivitas"),
         )
-        .child(div().text_size(px(13.5)).child(note.clone()))
+        .child(inline_url_text(
+            &format!("live-note:{live_id}"),
+            theme,
+            lang,
+            note,
+            InlineTextStyle::body(13.5, theme.text_primary),
+        ))
     });
     let mut timeline = section(theme, workspace_text(lang, "Timeline", "Linimasa"));
     for (at, step) in live.steps.iter().flatten() {
@@ -770,8 +871,8 @@ fn section(theme: &ThemePalette, label: &str) -> Div {
         .flex_col()
         .gap_1()
         .pt_2()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .text_size(px(12.0))
@@ -787,8 +888,8 @@ fn section_with_icon(theme: &ThemePalette, icon_path: &'static str, label: &str)
         .flex_col()
         .gap_1()
         .pt_2()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -871,7 +972,7 @@ mod tests {
     fn side_evidence_card_is_solid_elevated_with_shadow_radius_and_inset() {
         assert_eq!(INSPECTOR_WIDTH, 390.0);
         assert_eq!(INSPECTOR_SLOT_WIDTH, INSPECTOR_WIDTH + 2.0 * CARD_INSET);
-        let mut slot = side_slot();
+        let mut slot = side_slot(ThemeMode::Dark.palette());
         let slot_style = slot.style();
         assert_eq!(slot_style.size.width, Some(px(INSPECTOR_SLOT_WIDTH).into()));
         assert_eq!(slot_style.padding.top, Some(px(CARD_INSET).into()));
@@ -895,7 +996,7 @@ mod tests {
             );
             assert_eq!(
                 style.box_shadow.as_deref(),
-                Some(&[theme.float_shadow()][..])
+                Some(&[theme.card_shadow()][..])
             );
         }
     }

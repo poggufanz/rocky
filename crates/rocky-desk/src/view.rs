@@ -65,6 +65,7 @@ pub struct RepoGroup {
 pub struct Model {
     agents: BTreeMap<AgentKey, AgentStatus>,
     agents_revision: u64,
+    timelines_revision: u64,
     health: Health,
     conn: Conn,
     settings: Option<Settings>,
@@ -152,6 +153,7 @@ impl Model {
             ServerMsg::Timeline { key, entries, .. } => {
                 if self.accepts_timeline(&key) {
                     self.timelines.insert(key, entries);
+                    self.timelines_revision = self.timelines_revision.wrapping_add(1);
                 }
                 Vec::new()
             }
@@ -275,15 +277,24 @@ impl Model {
         self.agents_revision
     }
 
+    /// Monotonic counter incremented whenever stored agent timelines change.
+    pub(crate) fn timelines_revision(&self) -> u64 {
+        self.timelines_revision
+    }
+
     pub(crate) fn timeline(&self, key: &AgentKey) -> Option<&[TimelineEntry]> {
         self.timelines.get(key).map(Vec::as_slice)
     }
 
     fn retain_timelines(&mut self) {
         let active = self.active_primary_keys();
+        let before = self.timelines.len();
         self.timelines.retain(|k, _| {
             active.contains(k) || self.wanted.contains(k) || self.inspected.as_ref() == Some(k)
         });
+        if self.timelines.len() != before {
+            self.timelines_revision = self.timelines_revision.wrapping_add(1);
+        }
     }
 
     pub(crate) fn accepts_timeline(&self, key: &AgentKey) -> bool {

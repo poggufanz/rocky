@@ -13,8 +13,8 @@ use crate::i18n::{AtlasMsg, Msg, UiLang, atlas_text, tr, workspace_text};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit::one_line;
 use crate::ui::status::status_pill;
-use crate::ui::theme::{StatusColors, ThemePalette};
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::theme::{HairlineExt, StatusColors, ThemePalette};
+use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
 use crate::view::{age_secs, short8};
 use rocky_proto::pipe::{Outcome, Status};
 
@@ -38,7 +38,7 @@ fn chip(text: String, bg: u32, fg: u32) -> Div {
         .px(px(8.0))
         .rounded(px(99.0))
         .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .bg(rgb(bg))
         .text_color(rgb(fg))
         .child(text)
@@ -85,7 +85,7 @@ fn outcome_chip(theme: &ThemePalette, lang: UiLang, outcome: &StepOutcome, now_m
 fn field_label(theme: &ThemePalette, text: String) -> Div {
     div()
         .text_size(px(10.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme.text_secondary))
         .child(text)
 }
@@ -95,7 +95,6 @@ fn small_button(
     id: &'static str,
     label: String,
     enabled: bool,
-    tip: Option<&'static str>,
 ) -> Stateful<Div> {
     let mut btn = div()
         .id(SharedString::from(id))
@@ -109,30 +108,26 @@ fn small_button(
         .py(px(3.0))
         .px(px(9.0))
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_control))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if enabled {
         btn = btn
             .tab_index(0)
             .text_color(rgb(theme.text_primary))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)));
+            .hover(|s| {
+                s.bg(rgb(theme.bg_surface_hover))
+                    .border_color(theme.border_control_hover)
+            });
     } else {
         btn = btn
             .text_color(rgb(theme.text_muted))
             .opacity(0.5)
             .cursor_default();
-    }
-    if let Some(tip) = tip {
-        let line = TooltipLine::text(tip);
-        btn = btn.tooltip(move |window, cx| tooltip_view(theme, vec![line.clone()], window, cx));
     }
     btn
 }
@@ -155,13 +150,23 @@ fn step_column<T: 'static>(
                   tip: Option<&'static str>,
                   action: AtlasAction,
                   cx: &mut Context<T>| {
-        let mut btn = small_button(theme, id, label, enabled, tip);
+        let mut btn = small_button(theme, id, label, enabled);
         if enabled {
             btn = btn.on_click(cx.listener(move |this, _, window, cx| {
                 on(this, action.clone(), window, cx);
             }));
         }
-        btn
+        if let Some(tip) = tip {
+            rocky_tooltip(
+                format!("{id}:tooltip"),
+                TooltipPlacement::Top,
+                theme,
+                vec![TooltipLine::text(tip)],
+                btn,
+            )
+        } else {
+            btn.into_any_element()
+        }
     };
     let copy_label = if copied {
         workspace_text(lang, "Copied", "Tersalin").to_string()
@@ -214,7 +219,7 @@ fn step_column<T: 'static>(
             div()
                 .font_family(mono_font())
                 .text_size(px(13.0))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary)),
         ))
         .child(
@@ -243,20 +248,20 @@ fn session_row(theme: &ThemePalette, d: &StepDetail) -> Div {
         .child(harness_icon_with_theme(theme, &kind, px(HARNESS_ICON)))
         .child(
             div()
-                .min_w_0()
-                .truncate()
+                .flex_none()
+                .whitespace_nowrap()
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_primary))
                 .child(kind.display_name()),
         )
         .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(mono_font())
-                .text_size(px(11.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(tail),
+            div().flex_1().min_w_0().child(one_line(
+                tail,
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_secondary)),
+            )),
         )
 }
 

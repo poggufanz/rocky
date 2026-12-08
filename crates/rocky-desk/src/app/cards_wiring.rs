@@ -33,6 +33,9 @@ impl DeskView {
         }
         if self.activity_controls_in_feed(width) {
             self.activity_scroll.set_offset(Default::default());
+            if let Some(sub) = self.subviews.as_ref() {
+                sub.scroll_activity_to_top();
+            }
         }
         effect(self, FocusSearchEffect::FocusInput);
     }
@@ -100,6 +103,7 @@ impl DeskView {
                     self.send_card_msg(msg);
                 }
                 self.workspace_state.set_inspector_open(true);
+                self.detail_revision = self.detail_revision.wrapping_add(1);
                 self.focus_card(window);
                 cx.notify();
             }
@@ -113,6 +117,7 @@ impl DeskView {
                 self.live_detail = Some(live);
                 self.ctl.view = View::CardDetail;
                 self.workspace_state.set_inspector_open(true);
+                self.detail_revision = self.detail_revision.wrapping_add(1);
                 self.focus_card(window);
                 cx.notify();
             }
@@ -172,16 +177,22 @@ impl DeskView {
             }
             CardAction::ToggleSyntaxConcept { note_id, concept } => {
                 if self.syntax_notes.toggle_concept(&note_id, concept) {
+                    self.syntax_revision = self.syntax_revision.wrapping_add(1);
                     cx.notify();
                 }
             }
             CardAction::RevealSyntaxAnswer { note_id } => {
+                self.syntax_revision = self.syntax_revision.wrapping_add(1);
                 self.reveal_syntax_answer(&note_id, window, cx);
             }
-            CardAction::CloseSyntaxNote(note_id) => self.close_syntax_note(&note_id, window, cx),
+            CardAction::CloseSyntaxNote(note_id) => {
+                self.syntax_revision = self.syntax_revision.wrapping_add(1);
+                self.close_syntax_note(&note_id, window, cx);
+            }
             CardAction::ToggleOriginal(quote_key) => {
                 if let Some(detail) = self.card_detail.as_mut() {
                     detail.toggle_original(&quote_key);
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
                     cx.notify();
                 }
             }
@@ -189,7 +200,18 @@ impl DeskView {
     }
 
     fn focus_card(&self, window: &mut Window) {
-        let width = f32::from(window.viewport_size().width);
+        let width = {
+            #[cfg(test)]
+            {
+                self.viewport_override
+                    .map(|(w, _)| w)
+                    .unwrap_or_else(|| f32::from(window.viewport_size().width))
+            }
+            #[cfg(not(test))]
+            {
+                f32::from(window.viewport_size().width)
+            }
+        };
         if InspectorPlacement::for_window(width, false) == InspectorPlacement::Overlay {
             self.modal_focus.focus(window);
         } else if self.modal_focus.is_focused(window) {

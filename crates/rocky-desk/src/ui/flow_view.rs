@@ -22,8 +22,12 @@ use crate::ui::card_detail::{SectionInset, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction};
 use crate::ui::motion;
 use crate::ui::sidebar::control;
-use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::tooltip::{
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, mono_font, rocky_tooltip,
+    with_rocky_tooltip,
+};
+use crate::ui::url_label::{TOOLTIP_URL_WRAP_COLS, shorten_inline_urls_text, wrap_url_for_tooltip};
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
     theme: &'static ThemePalette,
@@ -35,7 +39,7 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
     let mut content = div().flex().flex_col().gap_2().child(
         div()
             .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .child(workspace_text(
                 lang,
                 "Recorded timeline",
@@ -44,31 +48,49 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
     );
     for turn in turns {
         let card_id = turn.card_id.clone();
+        let (short_title, url_targets) = shorten_inline_urls_text(&turn.title);
+        let row = control(theme, format!("flow-turn:{card_id}"), false)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(local_hhmmss(turn.started_ms)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(short_title.clone()),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on(this, CardAction::OpenDetail(card_id.clone()), window, cx);
+            }));
+        let header_el = if !url_targets.is_empty() {
+            let mut spec = TooltipSpec::text(short_title).with_max_width(TOOLTIP_URL_MAX_W_PX);
+            for target in url_targets.iter().take(2) {
+                spec = spec.with_mono(wrap_url_for_tooltip(
+                    &target.tooltip_url,
+                    TOOLTIP_URL_WRAP_COLS,
+                ));
+            }
+            with_rocky_tooltip(
+                format!("flow-turn:{}:tooltip", turn.card_id),
+                TooltipPlacement::Top,
+                theme,
+                spec,
+                row,
+            )
+        } else {
+            row.into_any_element()
+        };
         let mut card = div()
             .rounded(px(8.0))
             .bg(rgb(theme.bg_surface))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_hairline()
+            .border_color(theme.border_subtle)
             .p_2()
-            .child(
-                control(theme, format!("flow-turn:{card_id}"), false)
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(rgb(theme.text_secondary))
-                            .child(local_hhmmss(turn.started_ms)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(turn.title.clone()),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on(this, CardAction::OpenDetail(card_id.clone()), window, cx);
-                    })),
-            );
+            .child(header_el);
         if !turn.steps.is_empty() || turn.more.is_some() {
             card = card.child(timeline_section(
                 theme,
@@ -120,7 +142,13 @@ pub fn flow_section<T: 'static>(
     on_action: OnCardAction<T>,
     on_hover: OnFlowHover<T>,
 ) -> Div {
-    let mut section = div().flex().flex_col().gap(px(10.0)).pt(px(4.0));
+    let mut section = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .pt(px(4.0));
 
     if graph.lanes.is_empty() {
         let copy = if loading {
@@ -128,20 +156,21 @@ pub fn flow_section<T: 'static>(
         } else {
             no_cards.unwrap_or(CardMsg::FlowEmpty)
         };
-        let note = div()
-            .px(px(14.0))
-            .py(px(18.0))
-            .rounded(px(8.0))
-            .bg(rgb(theme.bg_surface))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
-            .text_size(px(12.5))
-            .text_color(rgb(theme.text_secondary))
-            .child(card_text(lang, &copy));
         let note = if loading {
-            motion::pulse(note, SharedString::from("flow-loading")).into_any_element()
+            motion::isolated_pulse("flow-loading", card_text(lang, &copy), theme, true)
+                .into_any_element()
         } else {
-            note.into_any_element()
+            div()
+                .px(px(14.0))
+                .py(px(18.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .text_size(px(12.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(card_text(lang, &copy))
+                .into_any_element()
         };
         return section.child(note);
     }
@@ -180,6 +209,8 @@ pub fn flow_section<T: 'static>(
 
 fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
@@ -188,7 +219,8 @@ fn header(theme: &ThemePalette, lang: UiLang, turns: usize) -> Div {
         .px(px(2.0))
         .child(
             div()
-                .min_w_0()
+                .flex_1()
+                .min_w(px(180.0))
                 .text_size(px(12.5))
                 .text_color(rgb(theme.text_secondary))
                 .child(card_text(lang, &CardMsg::FlowCaption { turns })),
@@ -257,8 +289,8 @@ fn panel<T: 'static>(
         .w_full()
         .h(px(height))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .rounded(px(8.0))
         .overflow_hidden()
         .child(
@@ -309,21 +341,17 @@ fn panel<T: 'static>(
             .gap(px(6.0))
             .pl(px(12.0 + indent))
             .pr(px(12.0))
-            .border_1()
+            .border_hairline()
             .border_color(gpui::transparent_black())
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-            .focus(|s| s.border_color(rgb(theme.accent)))
+            .focus(|s| theme.focus_style(s))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 on_hover(this, FlowHover::Lane(i), *hovered, cx);
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
             }))
-            .tooltip({
-                let lines = vec![TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest))];
-                move |window, cx| tooltip_view(theme, lines.clone(), window, cx)
-            })
             .child(
                 div()
                     .min_w_0()
@@ -355,7 +383,13 @@ fn panel<T: 'static>(
                     .child(lane.short_id.clone()),
             );
         }
-        panel = panel.child(label);
+        panel = panel.child(rocky_tooltip(
+            format!("flow-lane-{i}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            vec![TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest))],
+            label,
+        ));
     }
 
     let file_count = graph.files.len();
@@ -376,67 +410,66 @@ fn panel<T: 'static>(
             lit,
         ));
         let card_id = file.latest_card.clone();
-        let mut lines = vec![TooltipLine::text(&file.full)];
+        let mut tip_spec = TooltipSpec::mono(&file.full);
         if file.changers > 0 {
-            lines.push(TooltipLine::text(card_text(
+            tip_spec = tip_spec.with_line(card_text(
                 lang,
                 &CardMsg::FlowChangedBy { n: file.changers },
-            )));
+            ));
         }
         if file.readers > 0 {
-            lines.push(TooltipLine::text(card_text(
-                lang,
-                &CardMsg::FlowReadBy { n: file.readers },
-            )));
+            tip_spec =
+                tip_spec.with_line(card_text(lang, &CardMsg::FlowReadBy { n: file.readers }));
         }
-        lines.push(TooltipLine::text(card_text(lang, &CardMsg::FlowOpenLatest)));
-        panel = panel.child(
-            file_row_shell(theme, file)
-                .id(SharedString::from(format!("flow-file-{i}")))
-                .tab_index(0)
-                .absolute()
-                .right_0()
-                .top(px(y - ROW_H / 2.0))
-                .w(relative(RIGHT_FRAC))
-                .h(px(ROW_H))
-                .flex()
-                .items_center()
-                .pl(px(14.0))
-                .pr(px(12.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                .focus(|s| {
-                    s.border_color(rgb(theme.accent))
-                        .shadow(vec![theme.focus_ring()])
-                })
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    on_hover(this, FlowHover::File(i), *hovered, cx);
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
-                }))
-                .tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono_font())
-                        .text_size(px(12.0))
-                        .text_color(rgb(if lit && changed {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        }))
-                        .child(file.label.clone()),
-                ),
-        );
+        tip_spec = tip_spec.with_line(card_text(lang, &CardMsg::FlowOpenLatest));
+        let file_row = file_row_shell(theme, file)
+            .id(SharedString::from(format!("flow-file-{i}")))
+            .tab_index(0)
+            .absolute()
+            .right_0()
+            .top(px(y - ROW_H / 2.0))
+            .w(relative(RIGHT_FRAC))
+            .h(px(ROW_H))
+            .flex()
+            .items_center()
+            .pl(px(14.0))
+            .pr(px(12.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .focus(|s| theme.focus_style(s))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                on_hover(this, FlowHover::File(i), *hovered, cx);
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_action(this, CardAction::OpenDetail(card_id.clone()), window, cx);
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono_font())
+                    .text_size(px(12.0))
+                    .text_color(rgb(if lit && changed {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    }))
+                    .child(file.label.clone()),
+            );
+        panel = panel.child(with_rocky_tooltip(
+            format!("flow-file-{i}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            tip_spec,
+            file_row,
+        ));
     }
     panel.children(nodes)
 }
 
 fn file_row_shell(theme: &ThemePalette, file: &FileNode) -> Div {
     let hotspot = is_shared_hotspot(file);
-    let mut row = div().border_1();
+    let mut row = div().border_hairline();
     row = if hotspot {
         row.rounded(px(6.0)).border_color(rgb(theme.brand))
     } else {
@@ -454,7 +487,7 @@ enum NodeSide {
 /// A node dot on the strand edge. Filled for agents and changed files,
 /// a ring for files only read.
 fn node(theme: &ThemePalette, side: NodeSide, y: f32, color: u32, filled: bool, lit: bool) -> Div {
-    let color = if lit { color } else { theme.border_subtle };
+    let color = if lit { color } else { theme.subtle_line_rgb() };
     let el = div()
         .absolute()
         .top(px(y - NODE / 2.0))
@@ -524,7 +557,7 @@ fn strand_specs(
                 color: if lit {
                     theme.text_muted
                 } else {
-                    theme.border_subtle
+                    theme.subtle_line_rgb()
                 },
                 branch: true,
             });
@@ -545,7 +578,7 @@ fn strand_specs(
             EdgeKind::Change => (1.6, theme.text_primary),
         };
         let color = match (lit, lane.working) {
-            (false, _) => theme.border_subtle,
+            (false, _) => theme.subtle_line_rgb(),
             (true, true) => theme.status_running.fg,
             (true, false) => base,
         };

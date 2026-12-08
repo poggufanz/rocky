@@ -1,16 +1,16 @@
 //! Search and grouped Activity cards.
 
+use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Stateful, StyleRefinement, Window, div, point, px, rgb, rgba, svg,
+    AnyElement, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ListState, ScrollHandle,
+    SharedString, Stateful, StyleRefinement, Window, div, px, rgb, rgba, svg,
 };
 
 use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
 pub use crate::cards_nav::CardAction;
-use crate::cards_nav::reveal_row_offset;
 use crate::clock::relative_time;
 use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::GraceState;
@@ -22,15 +22,20 @@ use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{count_badge, filter_label, group_colors};
 use crate::ui::status::{dot_el, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
-use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{mono_font, tooltip_view, via_cmd_badge};
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::tooltip::{
+    TooltipPlacement, TooltipRow, TooltipSpec, TooltipTone, mono_font, via_cmd_badge,
+    with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    InlineTextStyle, format_repo_display, inline_url_text, repo_tooltip_spec,
+};
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
 pub type OnSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
 
 pub(crate) struct Activity<'a> {
     pub lang: UiLang,
-    pub groups: &'a ActivityGroups,
     pub selected: Option<&'a ActivityId>,
     pub filter: StatusFilter,
     pub search_empty: bool,
@@ -42,151 +47,192 @@ pub(crate) struct Activity<'a> {
     pub notes_hidden: bool,
     pub loading: bool,
     pub empty: CardMsg,
-    pub has_more: bool,
     pub now_ms: u64,
 }
 
-#[derive(Default)]
+/// Flattened item in the virtualized Activity `gpui::list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FeedItem {
+    ControlsInFeed,
+    Banners,
+    GroupHeading {
+        group: StatusFilter,
+        count: usize,
+        first_section: bool,
+    },
+    Card {
+        group: StatusFilter,
+        group_index: usize,
+        row_id: ActivityId,
+    },
+    EmptyState,
+    LoadMore,
+}
+
+/// Flattens grouped Activity cards and surrounding chrome into a linear item list
+/// for `gpui::list(ListState)`, returning `(feed_items, row_ids, row_to_feed_index)`.
+pub(crate) fn build_feed_items(
+    groups: &ActivityGroups,
+    filter: StatusFilter,
+    controls_in_feed: bool,
+    has_banners: bool,
+    has_more: bool,
+) -> (Vec<FeedItem>, Vec<ActivityId>, Vec<usize>) {
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut row_to_feed_index = Vec::new();
+    if controls_in_feed {
+        items.push(FeedItem::ControlsInFeed);
+    }
+    if has_banners {
+        items.push(FeedItem::Banners);
+    }
+    let mut first_section = true;
+    for (group, group_rows) in groups.visible(filter) {
+        items.push(FeedItem::GroupHeading {
+            group,
+            count: group_rows.len(),
+            first_section,
+        });
+        first_section = false;
+        for (group_index, row) in group_rows.iter().enumerate() {
+            let feed_ix = items.len();
+            items.push(FeedItem::Card {
+                group,
+                group_index,
+                row_id: row.id.clone(),
+            });
+            rows.push(row.id.clone());
+            row_to_feed_index.push(feed_ix);
+        }
+    }
+    if rows.is_empty() {
+        items.push(FeedItem::EmptyState);
+    }
+    if has_more {
+        items.push(FeedItem::LoadMore);
+    }
+    (items, rows, row_to_feed_index)
+}
+
+#[derive(Default, Clone)]
 pub(crate) struct ActivityNavigation {
     pub rows: Vec<ActivityId>,
-    focus: Vec<FocusHandle>,
-    bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    pub row_to_feed_index: Vec<usize>,
+    pub row_focus: Rc<RefCell<BTreeMap<ActivityId, FocusHandle>>>,
+    pub list_state: Option<ListState>,
 }
 
 impl ActivityNavigation {
     pub(crate) fn selected_has_focus(&self, selected: &ActivityId, window: &Window) -> bool {
-        self.rows
-            .iter()
-            .zip(&self.focus)
-            .any(|(id, focus)| id == selected && focus.is_focused(window))
+        self.row_focus
+            .borrow()
+            .get(selected)
+            .is_some_and(|focus| focus.is_focused(window))
+    }
+
+    pub(crate) fn focus_for(&self, id: &ActivityId, cx: &mut App) -> FocusHandle {
+        self.row_focus
+            .borrow_mut()
+            .entry(id.clone())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
     }
 
     pub(crate) fn focus_and_reveal(
         &self,
         index: usize,
-        scroll: &ScrollHandle,
+        _scroll: &ScrollHandle,
         window: &mut Window,
+        cx: &mut App,
     ) {
-        self.focus[index].focus(window);
-        let bounds = self.bounds.borrow();
-        let Some(row) = &bounds[index] else {
+        let Some(id) = self.rows.get(index) else {
             return;
         };
-        let viewport = scroll.bounds();
-        let offset = scroll.offset();
-        let y = reveal_row_offset(
-            f32::from(row.top())..f32::from(row.bottom()),
-            f32::from(viewport.top())..f32::from(viewport.bottom()),
-            f32::from(offset.y),
-            f32::from(scroll.max_offset().height),
-        );
-        scroll.set_offset(point(offset.x, px(y)));
+        let handle = self.focus_for(id, cx);
+        handle.focus(window);
+        if let Some(list_state) = self.list_state.as_ref()
+            && let Some(&feed_ix) = self.row_to_feed_index.get(index)
+        {
+            list_state.scroll_to_reveal_item(feed_ix);
+        }
     }
 }
 
-pub(crate) fn cards_section<T: 'static>(
+pub(crate) fn group_heading_el(
     theme: &'static ThemePalette,
-    data: Activity<'_>,
-    window: &mut Window,
+    lang: UiLang,
+    group: StatusFilter,
+    count: usize,
+) -> Stateful<Div> {
+    let colors = group_colors(theme, group);
+    div()
+        .id(SharedString::from(format!("activity-group:{group:?}")))
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(dot_el(colors.dot))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_secondary))
+                .child(filter_label(lang, group)),
+        )
+        .child(count_badge(theme, colors.fg, count))
+}
+
+pub(crate) fn empty_activity_el(theme: &'static ThemePalette, data: &Activity<'_>) -> Div {
+    let copy = empty_activity_copy(
+        data.lang,
+        data.loading,
+        data.search_empty,
+        data.filter,
+        &data.empty,
+    );
+    div()
+        .p_3()
+        .rounded(px(10.0))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .bg(rgb(theme.bg_surface))
+        .text_sm()
+        .text_color(rgb(theme.text_secondary))
+        .child(copy)
+}
+
+pub(crate) fn load_more_el<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    loading: bool,
     cx: &mut Context<T>,
     on_card: OnCardAction<T>,
-) -> (Div, ActivityNavigation) {
-    let lang = data.lang;
-    let mut section = div().flex().flex_col().gap(px(16.0));
+) -> Div {
+    let label = if loading {
+        CardMsg::Loading
+    } else {
+        CardMsg::LoadMore
+    };
+    div().flex().child(kit::button(
+        theme,
+        SharedString::from("cards-load-more"),
+        card_text(lang, &label),
+        kit::Weight::Normal,
+        !loading,
+        cx.listener(move |this, _, window, cx| on_card(this, CardAction::LoadMore, window, cx)),
+    ))
+}
 
-    let mut navigation = ActivityNavigation::default();
-    for (group, rows) in data.groups.visible(data.filter) {
-        let colors = group_colors(theme, group);
-        let first_row = navigation.rows.len();
-        let row_bounds = Rc::clone(&navigation.bounds);
-        let mut group_rows = div()
-            .on_children_prepainted(move |children, window, _| {
-                let offset = window.element_offset();
-                // The group heading is the first child. Store the card bounds before scrolling.
-                for (slot, mut bounds) in row_bounds
-                    .borrow_mut()
-                    .iter_mut()
-                    .skip(first_row)
-                    .zip(children.into_iter().skip(1))
-                {
-                    bounds.origin -= offset;
-                    *slot = Some(bounds);
-                }
-            })
-            .id(SharedString::from(format!("activity-group:{group:?}")))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(dot_el(colors.dot))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme.text_secondary))
-                            .child(filter_label(lang, group)),
-                    )
-                    .child(count_badge(theme, colors.fg, rows.len())),
-            );
-        for row in rows {
-            let row_id = format!("{:?}", row.id);
-            let key = SharedString::from(format!("activity-focus:{row_id}"));
-            let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true));
-            let focus = focus.read(cx).clone();
-            group_rows = group_rows.child(activity_card(
-                theme, &data, row, &row_id, &focus, cx, on_card,
-            ));
-            navigation.rows.push(row.id.clone());
-            navigation.focus.push(focus);
-        }
-        section = section.child(group_rows);
-    }
-
-    navigation
-        .bounds
-        .borrow_mut()
-        .resize(navigation.rows.len(), None);
-    if navigation.rows.is_empty() {
-        let copy = empty_activity_copy(
-            lang,
-            data.loading,
-            data.search_empty,
-            data.filter,
-            &data.empty,
-        );
-        section = section.child(
-            div()
-                .p_3()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(theme.border_subtle))
-                .bg(rgb(theme.bg_surface))
-                .text_sm()
-                .text_color(rgb(theme.text_secondary))
-                .child(copy),
-        );
-    }
-
-    if data.has_more {
-        let label = if data.loading {
-            CardMsg::Loading
-        } else {
-            CardMsg::LoadMore
-        };
-        section = section.child(div().flex().child(kit::button(
-            theme,
-            SharedString::from("cards-load-more"),
-            card_text(lang, &label),
-            kit::Weight::Normal,
-            !data.loading,
-            cx.listener(move |this, _, window, cx| on_card(this, CardAction::LoadMore, window, cx)),
-        )));
-    }
-    (section, navigation)
+pub(crate) fn activity_card_el<T: 'static>(
+    theme: &'static ThemePalette,
+    data: &Activity<'_>,
+    row: &ActivityRow,
+    focus: &FocusHandle,
+    cx: &mut Context<T>,
+    on_action: OnCardAction<T>,
+) -> Stateful<Div> {
+    let row_id = format!("{:?}", row.id);
+    activity_card(theme, data, row, &row_id, focus, cx, on_action)
 }
 
 pub(crate) fn search_box<T: 'static>(
@@ -220,12 +266,10 @@ pub(crate) fn search_box<T: 'static>(
         .px(px(8.0))
         .rounded(px(6.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_control))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .border_hairline()
+        .border_color(theme.border_control_rest)
+        .hover(|s| s.border_color(theme.border_control_hover))
+        .focus(|s| theme.input_focus_style(s))
         .cursor_text()
         .on_click(cx.listener(move |this, _, window, cx| {
             on_action(this, CardAction::FocusSearch, window, cx)
@@ -285,14 +329,11 @@ fn activity_row_hover_style(theme: &ThemePalette, selected: bool) -> Option<Styl
 }
 
 fn activity_row_focus_style(theme: &ThemePalette, selected: bool) -> StyleRefinement {
-    let shadows = if selected {
-        vec![theme.float_shadow(), theme.focus_ring()]
+    if selected {
+        theme.focus_style_with_shadows(StyleRefinement::default(), vec![theme.card_shadow()])
     } else {
-        vec![theme.focus_ring()]
-    };
-    StyleRefinement::default()
-        .border_color(rgb(theme.accent))
-        .shadow(shadows)
+        theme.focus_style(StyleRefinement::default())
+    }
 }
 
 fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Stateful<Div> {
@@ -303,11 +344,12 @@ fn activity_row_shell(theme: &ThemePalette, row_id: &str, selected: bool) -> Sta
         .gap(px(8.0))
         .p_3()
         .rounded(px(8.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(selected, |el| {
             el.bg(rgba(theme.bg_frost))
-                .shadow(vec![theme.float_shadow()])
+                .border_color(theme.border_subtle)
+                .shadow(vec![theme.card_shadow()])
         })
         .cursor_pointer()
         .when_some(activity_row_hover_style(theme, selected), |el, hover| {
@@ -362,35 +404,71 @@ fn activity_card<T: 'static>(
                         .child(relative_time(lang, data.now_ms, summary.updated_ms)),
                 ),
         )
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(13.5))
-                .text_color(rgb(if row.grace.is_some() {
+        .child(inline_url_text(
+            &format!("activity-title:{row_id}"),
+            theme,
+            lang,
+            &summary.title,
+            InlineTextStyle::medium(
+                13.5,
+                if row.grace.is_some() {
                     theme.text_secondary
                 } else {
                     theme.text_primary
-                }))
-                .child(summary.title.clone()),
-        );
-
-    let mut tags = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-        div()
-            .max_w_full()
-            .px(px(6.0))
-            .py(px(1.0))
-            .rounded(px(4.0))
-            .truncate()
-            .bg(rgb(theme.bg_sidebar))
-            .text_xs()
-            .text_color(rgb(theme.text_secondary))
-            .child(
-                summary
-                    .project
-                    .clone()
-                    .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo)),
+                },
             ),
+        ));
+
+    let repo_display = format_repo_display(
+        summary.project.as_deref(),
+        summary
+            .project_locator
+            .as_deref()
+            .or(Some(summary.project_id.0.as_str())),
+        false,
     );
+    let repo_label = repo_display
+        .as_ref()
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo));
+    let repo_badge = div()
+        .id(SharedString::from(format!("card-repo:{row_id}")))
+        .flex()
+        .items_center()
+        .max_w_full()
+        .min_w_0()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(rgb(theme.bg_sidebar))
+        .text_xs()
+        .text_color(rgb(theme.text_secondary))
+        .child(div().min_w_0().truncate().child(repo_label));
+    let repo_el = if let Some(target) = repo_display
+        .as_ref()
+        .and_then(|d| d.tooltip_target.as_deref())
+    {
+        let context = repo_display
+            .as_ref()
+            .map(|d| d.context_title.as_str())
+            .unwrap_or(target);
+        with_rocky_tooltip(
+            format!("card-repo:{row_id}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            repo_tooltip_spec(context, Some(target), TooltipTone::Neutral),
+            repo_badge,
+        )
+    } else {
+        repo_badge.into_any_element()
+    };
+
+    let mut tags = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(repo_el);
     for (i, chip) in row.files.iter().enumerate() {
         tags = tags.child(file_chip(theme, lang, row_id, i, chip));
     }
@@ -438,7 +516,7 @@ fn file_chip(
     card_id: &str,
     idx: usize,
     chip: &FileChip,
-) -> Stateful<Div> {
+) -> AnyElement {
     let mut el = div()
         .id(SharedString::from(format!("card-file:{card_id}:{idx}")))
         .flex()
@@ -476,10 +554,26 @@ fn file_chip(
         el = el.child(via_cmd_badge(theme, lang));
     }
     if !chip.tooltip.is_empty() {
-        let lines = chip.tooltip.clone();
-        el = el.tooltip(move |window, cx| tooltip_view(theme, lines.clone(), window, cx));
+        let mut iter = chip.tooltip.iter().cloned();
+        let mut rows = Vec::with_capacity(chip.tooltip.len());
+        if let Some(first) = iter.next() {
+            if first.code.is_none() {
+                rows.push(TooltipRow::Mono(first.text));
+            } else {
+                rows.push(TooltipRow::from(first));
+            }
+        }
+        rows.extend(iter.map(TooltipRow::from));
+        let spec = TooltipSpec::from_rows(rows);
+        return with_rocky_tooltip(
+            format!("card-file:{card_id}:{idx}:tooltip"),
+            TooltipPlacement::Top,
+            theme,
+            spec,
+            el,
+        );
     }
-    el
+    el.into_any_element()
 }
 
 fn empty_activity_copy(
@@ -528,14 +622,17 @@ mod tests {
 
             let mut selected = activity_row_shell(theme, "selected", true);
             let selected_style = selected.style();
-            assert_eq!(selected_style.border_color, Some(gpui::transparent_black()));
+            assert_eq!(
+                selected_style.border_color,
+                Some(Hsla::from(theme.border_subtle))
+            );
             assert_eq!(
                 selected_style.background,
                 Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
             );
             assert_eq!(
                 selected_style.box_shadow.as_deref(),
-                Some(&[theme.float_shadow()][..])
+                Some(&[theme.card_shadow()][..])
             );
         }
     }
@@ -561,7 +658,7 @@ mod tests {
             unselected_focus.refine(&activity_row_focus_style(theme, false));
             assert_eq!(
                 unselected_focus.border_color,
-                Some(Hsla::from(rgb(theme.accent)))
+                Some(Hsla::from(theme.focus_border))
             );
             assert_eq!(
                 unselected_focus.box_shadow.as_slice(),
@@ -578,17 +675,14 @@ mod tests {
                 selected_hover.background,
                 Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
             );
-            assert_eq!(
-                selected_hover.box_shadow.as_slice(),
-                &[theme.float_shadow()]
-            );
+            assert_eq!(selected_hover.box_shadow.as_slice(), &[theme.card_shadow()]);
 
             let mut selected_focus = gpui::Style::default();
             selected_focus.refine(selected.style());
             selected_focus.refine(&activity_row_focus_style(theme, true));
             assert_eq!(
                 selected_focus.border_color,
-                Some(Hsla::from(rgb(theme.accent)))
+                Some(Hsla::from(theme.focus_border))
             );
             assert_eq!(
                 selected_focus.background,
@@ -596,7 +690,7 @@ mod tests {
             );
             assert_eq!(
                 selected_focus.box_shadow.as_slice(),
-                &[theme.float_shadow(), theme.focus_ring()]
+                &[theme.card_shadow(), theme.focus_ring()]
             );
         }
     }

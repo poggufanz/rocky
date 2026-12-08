@@ -60,7 +60,7 @@ fn tooltip_counts() {
             idle: 0
         }
     );
-    assert_eq!(en(&m.tooltip()), "rocky: idle");
+    assert_eq!(en(&m.tooltip()), "Rocky: idle");
     let mut m = Model::new();
     m.apply(snapshot(vec![
         agent("S1", "", Status::Working),
@@ -77,7 +77,7 @@ fn tooltip_counts() {
             idle: 0
         }
     );
-    assert_eq!(en(&m.tooltip()), "rocky: 2 working, 1 needs you");
+    assert_eq!(en(&m.tooltip()), "Rocky: 2 working, 1 needs you");
 }
 
 #[test]
@@ -157,10 +157,10 @@ fn warnings_cover_health_and_conn() {
             Msg::ConnVersionMismatch,
         ]
     );
-    assert_eq!(en(&w[0]), "1 spool files dropped.");
-    assert_eq!(en(&w[1]), "1 dropped events.");
+    assert_eq!(en(&w[0]), "1 spool file dropped.");
+    assert_eq!(en(&w[1]), "1 dropped event.");
     assert_eq!(en(&w[2]), "2 bad spool files.");
-    assert_eq!(en(&w[3]), "1 late events.");
+    assert_eq!(en(&w[3]), "1 late event.");
     assert_eq!(en(&w[4]), "hook is newer than daemon, needs update.");
     assert_eq!(en(&w[5]), "daemon version mismatch, needs update.");
     let mut m = Model::new();

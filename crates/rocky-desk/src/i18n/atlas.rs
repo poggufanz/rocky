@@ -121,7 +121,7 @@ fn atlas_en(msg: &AtlasMsg) -> String {
         AtlasMsg::LegendFailed => "failed".into(),
         AtlasMsg::LegendRunning => "running now".into(),
         AtlasMsg::LegendLines => {
-            "Lines join one turn's steps in order. Blue: the turn running now.".into()
+            "Lines join one turn's steps in order. Amber: the turn running now.".into()
         }
         AtlasMsg::LegendGaps => {
             "Long idle gaps are shortened; a // mark shows how much time is hidden.".into()
@@ -192,7 +192,7 @@ fn atlas_id(msg: &AtlasMsg) -> String {
         AtlasMsg::LegendFailed => "gagal".into(),
         AtlasMsg::LegendRunning => "sedang berjalan".into(),
         AtlasMsg::LegendLines => {
-            "Garis menyambung langkah satu turn sesuai urutan. Biru: turn yang sedang berjalan."
+            "Garis menyambung langkah satu turn sesuai urutan. Kuning keemasan: turn yang sedang berjalan."
                 .into()
         }
         AtlasMsg::LegendGaps => {

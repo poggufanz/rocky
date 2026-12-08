@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, SharedString, Stateful,
-    Window, div, point, px, rgb, svg,
+    Bounds, Context, Div, FocusHandle, FontWeight, Pixels, ScrollHandle, ScrollStrategy,
+    SharedString, Stateful, UniformListScrollHandle, Window, div, point, px, rgb, svg,
+    uniform_list,
 };
 
 use crate::atlas_model::ProjectId;
@@ -21,9 +22,15 @@ use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme, session_badge_tooltip};
 use crate::ui::settings_kit as kit;
 use crate::ui::status::dot_el;
-use crate::ui::theme::{StatusColors, ThemeMode, ThemePalette};
+use crate::ui::theme::{HairlineExt, StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::ui::tooltip::{
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip_spec, mono_font,
+    with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    format_repo_display, repo_tooltip_spec, shorten_inline_urls_text, wrap_url_for_tooltip,
+};
 use crate::view::Conn;
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
@@ -31,6 +38,8 @@ pub const COMPACT_BELOW: f32 = 640.0;
 pub const STACKED_SIDEBAR_MAX_H: f32 = 260.0;
 pub const SIDEBAR_AGENTS_MAX: usize = 8;
 const ROW_TEXT_SIZE: f32 = 13.5;
+const EARLIER_ROW_STRIDE: f32 = 32.0;
+const EARLIER_LIST_MAX_H: f32 = 320.0;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WorkspaceAction {
@@ -126,11 +135,100 @@ pub(crate) fn reveal_focused_offset(
 #[cfg(test)]
 pub(crate) type RecordedClick = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
 
+/// Result of handling a keyboard navigation or activation key while focus is in the virtual Earlier list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VirtualEarlierKeyOutcome {
+    Moved,
+    Activate(WorkspaceAction),
+}
+
+fn virtual_earlier_outer_band(
+    container: Range<f32>,
+    viewport: Range<f32>,
+    item_ix: usize,
+    item_count: usize,
+    inner_scroll_top: f32,
+    strategy: ScrollStrategy,
+) -> Range<f32> {
+    let container_h = container.end - container.start;
+    let viewport_h = viewport.end - viewport.start;
+    if container_h <= viewport_h || item_count == 0 {
+        return container;
+    }
+    let stride = EARLIER_ROW_STRIDE;
+    let max_inner_scroll = (item_count as f32 * stride - container_h).max(0.0);
+    let inner_top = inner_scroll_top.clamp(0.0, max_inner_scroll);
+    let item_top = item_ix as f32 * stride;
+    let item_bottom = item_top + stride;
+    let next_inner_top = if item_top >= inner_top && item_bottom <= inner_top + container_h {
+        inner_top
+    } else {
+        match strategy {
+            ScrollStrategy::Top => item_top,
+            ScrollStrategy::Bottom => (item_bottom - container_h).max(0.0),
+            ScrollStrategy::Center => (item_top - (container_h - stride) * 0.5).max(0.0),
+        }
+        .clamp(0.0, max_inner_scroll)
+    };
+    let rel_top = (item_top - next_inner_top).clamp(0.0, (container_h - stride).max(0.0));
+    let row_top = container.start + rel_top;
+    row_top..(row_top + stride).min(container.end)
+}
+
+#[derive(Clone)]
+struct VirtualEarlierNav {
+    toggle_focus: FocusHandle,
+    container_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    scroll: Option<UniformListScrollHandle>,
+    handles: Rc<Vec<FocusHandle>>,
+    actions: Rc<Vec<WorkspaceAction>>,
+}
+
+impl VirtualEarlierNav {
+    fn focused_index(&self, window: &Window) -> Option<usize> {
+        self.handles
+            .iter()
+            .position(|handle| handle.is_focused(window))
+    }
+
+    fn reveal_item(&self, ix: usize, strategy: ScrollStrategy, outer_scroll: &ScrollHandle) {
+        let inner_scroll_top = self
+            .scroll
+            .as_ref()
+            .map(|scroll| (-f32::from(scroll.0.borrow().base_handle.offset().y)).max(0.0))
+            .unwrap_or(0.0);
+        if let Some(scroll) = self.scroll.as_ref() {
+            scroll.scroll_to_item(ix, strategy);
+        }
+        if let Some(rect) = *self.container_bounds.borrow() {
+            let viewport = outer_scroll.bounds();
+            let offset = outer_scroll.offset();
+            let viewport_range = f32::from(viewport.top())..f32::from(viewport.bottom());
+            let band = virtual_earlier_outer_band(
+                f32::from(rect.top())..f32::from(rect.bottom()),
+                viewport_range.clone(),
+                ix,
+                self.handles.len(),
+                inner_scroll_top,
+                strategy,
+            );
+            let y = reveal_row_offset(
+                band,
+                viewport_range,
+                f32::from(offset.y),
+                f32::from(outer_scroll.max_offset().height),
+            );
+            outer_scroll.set_offset(point(offset.x, px(y)));
+        }
+    }
+}
+
 /// Tracks sidebar focus handles and unscrolled row bounds so Tab/Shift+Tab reveals off-screen rows.
 #[derive(Default, Clone)]
 pub(crate) struct SidebarNavigation {
     focus: Vec<FocusHandle>,
     bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    virtual_earlier: Option<VirtualEarlierNav>,
     #[cfg(test)]
     keys: Vec<SharedString>,
     #[cfg(test)]
@@ -255,6 +353,144 @@ impl SidebarNavigation {
         scroll.set_offset(point(offset.x, px(y)));
         true
     }
+
+    fn register_virtual_earlier(
+        &mut self,
+        toggle_focus: FocusHandle,
+        container_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        scroll: Option<UniformListScrollHandle>,
+        handles: Rc<Vec<FocusHandle>>,
+        actions: Rc<Vec<WorkspaceAction>>,
+    ) {
+        self.virtual_earlier = Some(VirtualEarlierNav {
+            toggle_focus,
+            container_bounds,
+            scroll,
+            handles,
+            actions,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn earlier_focus_handles(&self) -> &[FocusHandle] {
+        self.virtual_earlier
+            .as_ref()
+            .map(|nav| nav.handles.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Steps Tab / Shift+Tab across the virtualized Earlier list so off-screen sessions remain reachable.
+    ///
+    /// Returns `true` when focus moved inside the Earlier list (or back to its toggle),
+    /// or `false` when normal window focus traversal should run (e.g. leaving the last item).
+    pub(crate) fn step_virtual_tab(
+        &self,
+        backwards: bool,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+    ) -> bool {
+        let Some(earlier) = self.virtual_earlier.as_ref() else {
+            return false;
+        };
+        if earlier.handles.is_empty() {
+            return false;
+        }
+        if !backwards && earlier.toggle_focus.is_focused(window) {
+            earlier.handles[0].focus(window);
+            earlier.reveal_item(0, ScrollStrategy::Top, outer_scroll);
+            return true;
+        }
+        let Some(ix) = earlier.focused_index(window) else {
+            return false;
+        };
+        if backwards {
+            if ix > 0 {
+                earlier.handles[ix - 1].focus(window);
+                earlier.reveal_item(ix - 1, ScrollStrategy::Top, outer_scroll);
+            } else {
+                earlier.toggle_focus.focus(window);
+                self.reveal_focused(outer_scroll, window);
+            }
+            true
+        } else if ix + 1 < earlier.handles.len() {
+            earlier.handles[ix + 1].focus(window);
+            earlier.reveal_item(ix + 1, ScrollStrategy::Bottom, outer_scroll);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reveals the focused sidebar row after a window-level Tab/Shift+Tab step.
+    ///
+    /// When Shift+Tab enters the virtualized Earlier list from after the sidebar,
+    /// redirects focus from whichever visible row happened to render last to the true final session.
+    pub(crate) fn reveal_focused_after_tab(
+        &self,
+        backwards: bool,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+    ) -> bool {
+        if let Some(earlier) = self.virtual_earlier.as_ref()
+            && let Some(ix) = earlier.focused_index(window)
+        {
+            if backwards && !earlier.handles.is_empty() {
+                let last = earlier.handles.len() - 1;
+                earlier.handles[last].focus(window);
+                earlier.reveal_item(last, ScrollStrategy::Bottom, outer_scroll);
+            } else {
+                earlier.reveal_item(ix, ScrollStrategy::Top, outer_scroll);
+            }
+            return true;
+        }
+        self.reveal_focused(outer_scroll, window)
+    }
+
+    /// Handles ArrowUp/ArrowDown/Home/End/Enter/Space when focus is on a virtualized Earlier session.
+    pub(crate) fn handle_virtual_earlier_key(
+        &self,
+        key: &str,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+    ) -> Option<VirtualEarlierKeyOutcome> {
+        let earlier = self.virtual_earlier.as_ref()?;
+        let ix = earlier.focused_index(window)?;
+        let len = earlier.handles.len();
+        if len == 0 {
+            return None;
+        }
+        match key {
+            "down" => {
+                let next = (ix + 1).min(len - 1);
+                earlier.handles[next].focus(window);
+                earlier.reveal_item(next, ScrollStrategy::Bottom, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "up" => {
+                let prev = ix.saturating_sub(1);
+                earlier.handles[prev].focus(window);
+                earlier.reveal_item(prev, ScrollStrategy::Top, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "home" => {
+                earlier.handles[0].focus(window);
+                earlier.reveal_item(0, ScrollStrategy::Top, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "end" => {
+                let last = len - 1;
+                earlier.handles[last].focus(window);
+                earlier.reveal_item(last, ScrollStrategy::Bottom, outer_scroll);
+                Some(VirtualEarlierKeyOutcome::Moved)
+            }
+            "enter" | "space" => earlier
+                .actions
+                .get(ix)
+                .cloned()
+                .map(VirtualEarlierKeyOutcome::Activate),
+            _ => None,
+        }
+    }
 }
 
 /// Agents shown in the sidebar Agents section, capped to keep the footer on screen.
@@ -306,7 +542,7 @@ pub fn daemon_summary(conn: &Conn, active: usize, lang: UiLang) -> DaemonSummary
         Conn::Connected => (DaemonTone::Ok, tr(lang, &Msg::DaemonConnected { active })),
         Conn::Connecting => (
             DaemonTone::Attention,
-            workspace_text(lang, "Connecting to rockyd", "Menghubungkan ke rockyd").into(),
+            workspace_text(lang, "Connecting to Rocky", "Menghubungkan ke Rocky").into(),
         ),
         other => {
             let tone = if other.is_inactive() {
@@ -336,6 +572,14 @@ fn daemon_dot_color(theme: &ThemePalette, tone: DaemonTone) -> u32 {
     }
 }
 
+const fn daemon_tooltip_tone(tone: DaemonTone) -> TooltipTone {
+    match tone {
+        DaemonTone::Ok => TooltipTone::Ok,
+        DaemonTone::Attention => TooltipTone::Live,
+        DaemonTone::Failed => TooltipTone::Fail,
+    }
+}
+
 pub(crate) struct Sidebar<'a> {
     pub mode: ThemeMode,
     pub lang: UiLang,
@@ -348,6 +592,7 @@ pub(crate) struct Sidebar<'a> {
     pub project: Option<&'a ProjectId>,
     pub session: Option<&'a str>,
     pub scroll: &'a ScrollHandle,
+    pub earlier_scroll: Option<&'a UniformListScrollHandle>,
     pub compact: bool,
     pub stacked_max_h: f32,
     pub show_projects: bool,
@@ -375,24 +620,34 @@ pub(crate) fn sidebar<T: 'static>(
         .flex_none()
         .min_h_0()
         .bg(rgb(theme.bg_sidebar))
-        .border_color(rgb(theme.border_subtle));
+        .border_color(theme.border_subtle);
     panel = if data.compact {
-        panel.w_full().max_h(px(data.stacked_max_h)).border_b_1()
+        panel
+            .w_full()
+            .max_h(px(data.stacked_max_h))
+            .border_b_hairline()
     } else {
-        panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_1()
+        panel.w(px(SIDEBAR_WIDTH)).h_full().border_r_hairline()
     };
-    let el = panel
-        .child(
-            div()
-                .id("workspace-sidebar-scroll")
-                .track_scroll(data.scroll)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(12.0))
-                .child(content),
-        )
-        .child(daemon_footer(theme, &data));
+    let scroll_el = div()
+        .id("workspace-sidebar-scroll")
+        .track_scroll(data.scroll)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px(px(12.0))
+        .py(px(if data.compact && !data.show_projects {
+            4.0
+        } else if data.compact {
+            8.0
+        } else {
+            12.0
+        }))
+        .child(content);
+    let mut el = panel.child(scroll_el);
+    if !data.compact {
+        el = el.child(daemon_footer(theme, &data));
+    }
     (el, nav)
 }
 
@@ -441,7 +696,20 @@ fn activity_sections<T: 'static>(
             .on_click(cx.listener(move |this, _, window, cx| {
                 on(this, WorkspaceAction::ToggleProjects, window, cx);
             }));
-        repos = repos.child(nav.capture_row(index, toggle));
+        repos = repos.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(nav.capture_row(index, toggle)),
+                )
+                .child(daemon_indicator(theme, data)),
+        );
     } else {
         repos = repos.child(heading(theme, repos_label));
     }
@@ -526,7 +794,20 @@ fn timeline_sections<T: 'static>(
             .on_click(cx.listener(move |this, _, window, cx| {
                 on(this, WorkspaceAction::ToggleProjects, window, cx);
             }));
-        body = body.child(nav.capture_row(index, toggle));
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(nav.capture_row(index, toggle)),
+                )
+                .child(daemon_indicator(theme, data)),
+        );
         if !data.show_projects {
             return body;
         }
@@ -605,9 +886,9 @@ fn timeline_sections<T: 'static>(
     }
 
     if !tabs.earlier.is_empty() {
-        let (index, focus) = nav.register("flow-earlier-toggle", window, cx);
+        let (index, toggle_focus) = nav.register("flow-earlier-toggle", window, cx);
         let toggle = sidebar_row(theme, "flow-earlier-toggle", data.earlier_open)
-            .track_focus(&focus)
+            .track_focus(&toggle_focus)
             .justify_between()
             .child(
                 div()
@@ -633,23 +914,131 @@ fn timeline_sections<T: 'static>(
                     .py(px(2.0))
                     .child(kit::note_line(theme, labels.earlier_note.into())),
             );
-            for session in &tabs.earlier {
-                earlier = earlier.child(timeline_session_row(
-                    theme,
-                    data.lang,
-                    &project.id,
-                    session,
-                    selected,
-                    nav,
-                    window,
-                    cx,
-                    on,
-                ));
+            let earlier_items: Rc<Vec<SessionTab>> =
+                Rc::new(tabs.earlier.iter().map(|s| (*s).clone()).collect());
+            let count = earlier_items.len();
+            let earlier_handles: Rc<Vec<FocusHandle>> = Rc::new(
+                earlier_items
+                    .iter()
+                    .map(|session| {
+                        let key = SharedString::from(format!(
+                            "sidebar-focus:{}",
+                            session_focus_id(&project.id.0, &session.id)
+                        ));
+                        window
+                            .use_keyed_state(key, cx, |_, cx| {
+                                cx.focus_handle().tab_index(0).tab_stop(true)
+                            })
+                            .read(cx)
+                            .clone()
+                    })
+                    .collect(),
+            );
+            let earlier_actions: Rc<Vec<WorkspaceAction>> = Rc::new(
+                earlier_items
+                    .iter()
+                    .map(|session| WorkspaceAction::Session(project.id.clone(), session.id.clone()))
+                    .collect(),
+            );
+            let list_h = (count as f32 * EARLIER_ROW_STRIDE).min(EARLIER_LIST_MAX_H);
+            let project_id = project.id.clone();
+            let selected_owned = selected.map(str::to_owned);
+            let lang = data.lang;
+            let entity = cx.entity().downgrade();
+            let list_handles = Rc::clone(&earlier_handles);
+            let mut list_el =
+                uniform_list("flow-earlier-list", count, move |range, _window, _cx| {
+                    range
+                        .filter_map(|ix| earlier_items.get(ix).zip(list_handles.get(ix)))
+                        .map(|(session, focus)| {
+                            let project_id = project_id.clone();
+                            let session_id = session.id.clone();
+                            let is_selected =
+                                selected_owned.as_deref() == Some(session_id.as_str());
+                            let kind = HarnessKind::from_id(session.harness.as_deref());
+                            let button_id = session_tab_button_id(&session_id);
+                            let tooltip_key = session_tab_tooltip_key(&session_id);
+                            let (short_title, url_targets) =
+                                shorten_inline_urls_text(&session.title);
+                            let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
+                            let entity = entity.clone();
+                            let row = sidebar_row(theme, button_id, is_selected)
+                                .track_focus(focus)
+                                .h(px(EARLIER_ROW_STRIDE - 2.0))
+                                .child(harness_icon_with_theme(theme, &kind, px(14.0)))
+                                .child(row_text(theme, short_title, is_selected))
+                                .child(dot_el(theme.status_colors(session.status).dot))
+                                .on_click(move |_, window, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        on(
+                                            this,
+                                            WorkspaceAction::Session(
+                                                project_id.clone(),
+                                                session_id.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            div()
+                                .w_full()
+                                .h(px(EARLIER_ROW_STRIDE))
+                                .pb(px(2.0))
+                                .child(live_tooltip_spec(tooltip_key, theme, tooltip, row))
+                        })
+                        .collect()
+                })
+                .w_full()
+                .h(px(list_h));
+            if let Some(handle) = data.earlier_scroll {
+                list_el = list_el.track_scroll(handle.clone());
             }
+            let container_bounds = Rc::new(RefCell::new(None));
+            let captured_bounds = Rc::clone(&container_bounds);
+            let list_wrap = div()
+                .w_full()
+                .min_w_0()
+                .on_children_prepainted(move |children, window, _| {
+                    if let Some(mut rect) = children.into_iter().next() {
+                        rect.origin -= window.element_offset();
+                        *captured_bounds.borrow_mut() = Some(rect);
+                    }
+                })
+                .child(list_el);
+            nav.register_virtual_earlier(
+                toggle_focus,
+                container_bounds,
+                data.earlier_scroll.cloned(),
+                earlier_handles,
+                earlier_actions,
+            );
+            earlier = earlier.child(list_wrap);
         }
         sessions = sessions.child(earlier);
     }
     body.child(sessions)
+}
+
+fn project_needs_disambiguation(projects: &[WorkspaceProject], target: &WorkspaceProject) -> bool {
+    let Some(compact) = format_repo_display(
+        target.name.as_deref(),
+        target.locator.as_deref().or(Some(&target.id.0)),
+        false,
+    ) else {
+        return false;
+    };
+    projects
+        .iter()
+        .filter(|other| other.id != target.id)
+        .filter_map(|other| {
+            format_repo_display(
+                other.name.as_deref(),
+                other.locator.as_deref().or(Some(&other.id.0)),
+                false,
+            )
+        })
+        .any(|other| other.label.eq_ignore_ascii_case(&compact.label))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,18 +1053,31 @@ fn repo_row<T: 'static>(
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
-    let name = project
-        .name
-        .clone()
+    let disambiguate = project_needs_disambiguation(data.projects, project);
+    let locator = project.locator.as_deref().or(Some(project.id.0.as_str()));
+    let repo_display = format_repo_display(project.name.as_deref(), locator, disambiguate);
+    let name = repo_display
+        .as_ref()
+        .map(|d| d.label.clone())
         .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
+    let context_name = repo_display
+        .as_ref()
+        .map(|d| d.context_title.as_str())
+        .unwrap_or(&name);
     let id = project.id.clone();
     let row_id = format!("project:{}", id.0);
     let (index, focus) = nav.register(&row_id, window, cx);
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let tooltip_lines = vec![TooltipLine::text(format!(
-        "{name} \u{00b7} {}",
-        tr(data.lang, &Msg::Status(project.status))
-    ))];
+    let tooltip = repo_tooltip_spec(
+        format!(
+            "{context_name} \u{00b7} {}",
+            tr(data.lang, &Msg::Status(project.status))
+        ),
+        repo_display
+            .as_ref()
+            .and_then(|d| d.tooltip_target.as_deref()),
+        TooltipTone::from_status(project.status),
+    );
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
         .child(dot_el(theme.status_colors(project.status).dot))
@@ -692,7 +1094,7 @@ fn repo_row<T: 'static>(
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, action.clone(), window, cx);
         }));
-    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+    nav.capture_row(index, live_tooltip_spec(tooltip_key, theme, tooltip, row))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,11 +1117,12 @@ fn agent_row<T: 'static>(
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let tooltip_lines = session_tab_tooltip(data.lang, session);
+    let (short_title, url_targets) = shorten_inline_urls_text(&session.title);
+    let tooltip = session_tab_tooltip_spec(data.lang, session, &url_targets);
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
-        .child(row_text(theme, session.title.clone(), selected))
+        .child(row_text(theme, short_title, selected))
         .child(dot_el(theme.status_colors(session.status).dot))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
@@ -729,7 +1132,7 @@ fn agent_row<T: 'static>(
                 cx,
             );
         }));
-    nav.capture_row(index, live_tooltip(tooltip_key, theme, tooltip_lines, row))
+    nav.capture_row(index, live_tooltip_spec(tooltip_key, theme, tooltip, row))
 }
 
 /// Unambiguous focus key for one session row: the project length prefix keeps
@@ -749,10 +1152,30 @@ fn session_tab_tooltip_key(session_id: &str) -> SharedString {
 
 fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
     let kind = HarnessKind::from_id(session.harness.as_deref());
+    let (short_title, _) = shorten_inline_urls_text(&session.title);
     vec![
-        TooltipLine::text(&session.title),
+        TooltipLine::text(short_title),
         session_badge_tooltip(lang, &kind, session.status),
     ]
+}
+
+fn session_tab_tooltip_spec(
+    lang: UiLang,
+    session: &SessionTab,
+    url_targets: &[crate::ui::url_label::FormattedTarget],
+) -> TooltipSpec {
+    let mut spec = TooltipSpec::from_lines(session_tab_tooltip(lang, session))
+        .with_tone(TooltipTone::from_status(session.status));
+    if !url_targets.is_empty() {
+        for target in url_targets.iter().take(2) {
+            spec = spec.with_mono(wrap_url_for_tooltip(
+                &target.tooltip_url,
+                crate::ui::url_label::TOOLTIP_URL_WRAP_COLS,
+            ));
+        }
+        spec = spec.with_max_width(TOOLTIP_URL_MAX_W_PX);
+    }
+    spec
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,11 +1197,12 @@ fn timeline_session_row<T: 'static>(
     let button_id = session_tab_button_id(&session_id);
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let tooltip_key = session_tab_tooltip_key(&session_id);
-    let lines = session_tab_tooltip(lang, session);
+    let (short_title, url_targets) = shorten_inline_urls_text(&session.title);
+    let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
     let row = sidebar_row(theme, button_id, is_selected)
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
-        .child(row_text(theme, session.title.clone(), is_selected))
+        .child(row_text(theme, short_title, is_selected))
         .child(dot_el(theme.status_colors(session.status).dot))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
@@ -788,14 +1212,15 @@ fn timeline_session_row<T: 'static>(
                 cx,
             );
         }));
-    nav.capture_row(index, live_tooltip(tooltip_key, theme, lines, row))
+    nav.capture_row(index, live_tooltip_spec(tooltip_key, theme, tooltip, row))
 }
 
-fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
+fn daemon_indicator(theme: &'static ThemePalette, data: &Sidebar<'_>) -> impl IntoElement {
     let summary = daemon_summary(&data.conn, data.active_agents, data.lang);
     let indicator = div()
         .id("sidebar-daemon-footer")
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(6.0))
         .min_h(px(24.0))
@@ -814,18 +1239,24 @@ fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
                 .text_color(rgb(theme.text_secondary))
                 .child(summary.active.to_string()),
         );
+    with_rocky_tooltip(
+        "sidebar-daemon-footer:tooltip",
+        TooltipPlacement::Top,
+        theme,
+        TooltipSpec::from_lines(vec![TooltipLine::text(summary.tooltip)])
+            .with_tone(daemon_tooltip_tone(summary.tone)),
+        indicator,
+    )
+}
+
+fn daemon_footer(theme: &'static ThemePalette, data: &Sidebar<'_>) -> Div {
     div()
         .flex_none()
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .px(px(12.0))
         .py(px(8.0))
-        .child(live_tooltip(
-            "sidebar-daemon-footer:tooltip",
-            theme,
-            vec![TooltipLine::text(summary.tooltip)],
-            indicator,
-        ))
+        .child(daemon_indicator(theme, data))
 }
 
 fn row_text_style(theme: &ThemePalette, selected: bool) -> Div {
@@ -869,7 +1300,7 @@ fn sidebar_row(theme: &ThemePalette, id: impl Into<SharedString>, selected: bool
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(8.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(selected, |el| {
             el.bg(rgb(theme.bg_selected))
@@ -880,10 +1311,7 @@ fn sidebar_row(theme: &ThemePalette, id: impl Into<SharedString>, selected: bool
         .text_size(px(ROW_TEXT_SIZE))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
 }
 
 pub(crate) fn filter_label(lang: UiLang, filter: StatusFilter) -> &'static str {
@@ -973,12 +1401,12 @@ pub(crate) fn control(
         .px_2()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(if selected {
-            theme.border_control
+        .border_hairline()
+        .border_color(if selected {
+            theme.border_control_rest
         } else {
             theme.border_subtle
-        }))
+        })
         .bg(rgb(if selected {
             theme.bg_selected
         } else {
@@ -987,11 +1415,11 @@ pub(crate) fn control(
         .when(selected, |el| el.font_weight(FontWeight::MEDIUM))
         .text_size(px(12.0))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
+        .hover(|s| {
+            s.bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
         })
+        .focus(|s| theme.focus_style(s))
 }
 
 #[cfg(test)]
@@ -1027,6 +1455,7 @@ mod tests {
         WorkspaceProject {
             id: ProjectId(id.into()),
             name: Some(id.into()),
+            locator: None,
             status: Status::Working,
             last_ms,
             sessions,
@@ -1070,15 +1499,15 @@ mod tests {
         let ok = daemon_summary(&Conn::Connected, 2, UiLang::En);
         assert_eq!(
             (ok.tone, ok.tooltip.as_str()),
-            (DaemonTone::Ok, "rockyd connected \u{00b7} 2 active agents")
+            (DaemonTone::Ok, "Rocky connected \u{00b7} 2 active agents")
         );
         assert_eq!(
             daemon_summary(&Conn::Connected, 1, UiLang::En).tooltip,
-            "rockyd connected \u{00b7} 1 active agent"
+            "Rocky connected \u{00b7} 1 active agent"
         );
         assert_eq!(
             daemon_summary(&Conn::Connected, 2, UiLang::Id).tooltip,
-            "rockyd terhubung \u{00b7} 2 agen aktif"
+            "Rocky terhubung \u{00b7} 2 agen aktif"
         );
         assert_eq!(
             daemon_summary(&Conn::Connecting, 0, UiLang::En).tone,
@@ -1094,11 +1523,11 @@ mod tests {
     fn daemon_summary_covers_connecting_and_banner_states() {
         assert_eq!(
             daemon_summary(&Conn::Connecting, 0, UiLang::En).tooltip,
-            "Connecting to rockyd"
+            "Connecting to Rocky"
         );
         assert_eq!(
             daemon_summary(&Conn::Connecting, 0, UiLang::Id).tooltip,
-            "Menghubungkan ke rockyd"
+            "Menghubungkan ke Rocky"
         );
         let tied = daemon_summary(&Conn::TiedToJob, 1, UiLang::En);
         assert_eq!(tied.tone, DaemonTone::Attention);
@@ -1256,6 +1685,78 @@ mod tests {
             reveal_focused_offset(Some(1), &rows, viewport, -200.0, 400.0),
             Some(-32.0)
         );
+    }
+
+    #[test]
+    fn virtual_earlier_outer_band_handles_tall_and_short_sidebars() {
+        // When the capped Earlier list fits inside the sidebar viewport, reveal the full list.
+        let container = 200.0..520.0;
+        assert_eq!(
+            virtual_earlier_outer_band(
+                container.clone(),
+                0.0..600.0,
+                14,
+                20,
+                0.0,
+                ScrollStrategy::Bottom,
+            ),
+            container
+        );
+
+        // In a short stacked sidebar with inner scroll 0, reveal the focused row's band.
+        let short_viewport = 0.0..260.0;
+        assert_eq!(
+            virtual_earlier_outer_band(
+                container.clone(),
+                short_viewport.clone(),
+                0,
+                30,
+                0.0,
+                ScrollStrategy::Top,
+            ),
+            200.0..(200.0 + EARLIER_ROW_STRIDE)
+        );
+        assert_eq!(
+            virtual_earlier_outer_band(
+                container.clone(),
+                short_viewport.clone(),
+                29,
+                30,
+                0.0,
+                ScrollStrategy::Bottom,
+            ),
+            (520.0 - EARLIER_ROW_STRIDE)..520.0
+        );
+
+        // Stacked sidebar with scrolled inner list (inner_scroll_top = 512 => items 16..26 visible):
+        // pressing Up to session 16 keeps inner scroll at 512, so session 16 sits at the TOP
+        // of the container (60..92), causing outer reveal to scroll up from -120 to -60.
+        let stacked_container = 60.0..380.0;
+        let band_16 = virtual_earlier_outer_band(
+            stacked_container.clone(),
+            short_viewport.clone(),
+            16,
+            30,
+            512.0,
+            ScrollStrategy::Top,
+        );
+        assert_eq!(band_16, 60.0..92.0);
+        assert_eq!(
+            reveal_row_offset(band_16, short_viewport.clone(), -120.0, 200.0),
+            -60.0
+        );
+
+        // Pressing Down to off-screen session 26 advances inner scroll to 544, placing row 26
+        // at the bottom of the container (348..380).
+        let band_26 = virtual_earlier_outer_band(
+            stacked_container,
+            short_viewport,
+            26,
+            30,
+            512.0,
+            ScrollStrategy::Bottom,
+        );
+        assert_eq!(band_26, 348.0..380.0);
     }
 
     #[test]

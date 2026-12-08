@@ -8,6 +8,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::pipe::{AgentStatus, Status, TimelineKind};
@@ -15,7 +16,8 @@ use rocky_proto::pipe::{AgentStatus, Status, TimelineKind};
 use crate::atlas_model::ProjectId;
 use crate::card_detail_model::{Step, recorded_timeline};
 use crate::cards_model::{
-    ActivitySummary, card_project, prompt_title, repo_name, sanitize_single_line, workspace_project,
+    ActivitySummary, CardsModel, card_project, card_repo_locator, prompt_title, repo_name,
+    sanitize_single_line, workspace_project,
 };
 use crate::i18n::UiLang;
 use crate::now_model::SessionLinger;
@@ -46,6 +48,7 @@ pub struct SessionTabs<'a> {
 pub struct WorkspaceProject {
     pub id: ProjectId,
     pub name: Option<String>,
+    pub locator: Option<String>,
     pub status: Status,
     pub last_ms: u64,
     pub sessions: Vec<SessionTab>,
@@ -70,7 +73,75 @@ pub(crate) fn remember_flow_project(
 #[derive(Default)]
 struct ProjectSessions {
     name: Option<String>,
+    locator: Option<String>,
     sessions: BTreeMap<String, SessionTab>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectsCacheKey {
+    history_rev: u64,
+    agents_rev: u64,
+    timelines_rev: u64,
+    linger_rev: u64,
+    lang: UiLang,
+}
+
+/// Revision-based memoization cache for [`workspace_projects`], eliminating
+/// `BTreeMap`/`Vec` allocations and re-sorting during scroll and hover redraws.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectsCache {
+    key: Option<ProjectsCacheKey>,
+    valid_until: Option<u64>,
+    projects: Rc<Vec<WorkspaceProject>>,
+    generation: u64,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl ProjectsCache {
+    pub(crate) fn projects(
+        &mut self,
+        history: &CardsModel,
+        model: &Model,
+        linger: &SessionLinger,
+        now_ms: u64,
+        lang: UiLang,
+    ) -> Rc<Vec<WorkspaceProject>> {
+        let key = ProjectsCacheKey {
+            history_rev: history.revision(),
+            agents_rev: model.agents_revision(),
+            timelines_rev: model.timelines_revision(),
+            linger_rev: linger.revision(),
+            lang,
+        };
+        let expired = self.valid_until.is_some_and(|until| now_ms >= until);
+        if expired || self.key.as_ref() != Some(&key) {
+            self.projects = Rc::new(workspace_projects(
+                history.items(),
+                model,
+                linger,
+                now_ms,
+                lang,
+            ));
+            self.valid_until = linger.next_expiry_after(now_ms);
+            self.key = Some(key);
+            self.generation = self.generation.wrapping_add(1);
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        Rc::clone(&self.projects)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> usize {
+        self.rebuilds
+    }
 }
 
 /// Projects stay available through saved cards, even after the daemon drops a session.
@@ -101,6 +172,7 @@ pub fn workspace_projects(
         }
         let previous_step = project.sessions.get(&id).and_then(|s| s.last_step_ms);
         project.name = project.name.take().or_else(|| repo_name(card));
+        project.locator = project.locator.take().or_else(|| card_repo_locator(card));
         project.sessions.insert(
             id.clone(),
             SessionTab {
@@ -153,6 +225,7 @@ pub fn workspace_projects(
             WorkspaceProject {
                 id,
                 name: group.name,
+                locator: group.locator,
                 status: sessions[0].status,
                 last_ms: sessions.iter().map(|s| s.last_ms).max().unwrap_or(0),
                 sessions,
@@ -185,6 +258,7 @@ fn merge_live_session(
     let id = agent.key.session_id.clone();
     let summary = ActivitySummary::agent(agent, lang);
     project.name = summary.project.or(project.name.take());
+    project.locator = summary.project_locator.or(project.locator.take());
     let tab = project
         .sessions
         .entry(id.clone())
@@ -781,6 +855,7 @@ mod tests {
         let project = |id: &str| WorkspaceProject {
             id: ProjectId(id.into()),
             name: Some(id.into()),
+            locator: None,
             status: Status::Done,
             last_ms: 0,
             sessions: Vec::new(),
@@ -1227,5 +1302,40 @@ mod tests {
         };
         assert!(!is_shared_hotspot(&node(1, 1)));
         assert!(is_shared_hotspot(&node(0, 2)));
+    }
+
+    #[test]
+    fn projects_cache_memoizes_and_invalidates_on_revision_or_lang() {
+        let mut history = CardsModel::new();
+        let req = history.request_first_page(1);
+        let id = match req {
+            rocky_proto::pipe::ClientMsg::Cards { id, .. } => id,
+            _ => unreachable!(),
+        };
+        history.on_cards(
+            id,
+            vec![card("c1", "s1", "", 1_000, &["a.rs"], &[])],
+            None,
+            vec![],
+        );
+        let model = Model::new();
+        let linger = SessionLinger::default();
+        let mut cache = ProjectsCache::default();
+
+        let first = cache.projects(&history, &model, &linger, 2_000, UiLang::En);
+        let second = cache.projects(&history, &model, &linger, 3_000, UiLang::En);
+        assert_eq!(cache.rebuilds(), 1);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        // Changing language invalidates.
+        let third = cache.projects(&history, &model, &linger, 3_000, UiLang::Id);
+        assert_eq!(cache.rebuilds(), 2);
+        assert!(!Rc::ptr_eq(&second, &third));
+
+        // Pushing a new card bumps history revision and invalidates.
+        history.on_push(card("c2", "s2", "", 4_000, &["b.rs"], &[]));
+        let fourth = cache.projects(&history, &model, &linger, 4_000, UiLang::Id);
+        assert_eq!(cache.rebuilds(), 3);
+        assert_eq!(fourth[0].sessions.len(), 2);
     }
 }

@@ -20,7 +20,7 @@ use crate::clock::local_hhmm;
 use crate::i18n::{AtlasMsg, UiLang, atlas_text};
 use crate::ui::harness::{HarnessKind, session_badge_with_tooltip};
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{command_edit_tooltip, mono_font};
 
 pub const BAND_LABEL_W: f32 = 64.0;
@@ -75,8 +75,8 @@ pub(super) fn card_shell(theme: &ThemePalette) -> Div {
         .p(px(CARD_PAD))
         .rounded(px(10.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
 }
 
 fn header(theme: &ThemePalette, lang: UiLang, repo: &str) -> Div {
@@ -193,7 +193,7 @@ fn tick_strip(theme: &ThemePalette, lang: UiLang, chart: &SkyChart, d: f32) -> D
         .absolute()
         .top(px(3.0))
         .right_0()
-        .font_weight(FontWeight::BOLD);
+        .font_weight(FontWeight::MEDIUM);
     div().relative().h(px(TICK_STRIP_H)).child(
         drawable_layer()
             .children(ticks)
@@ -259,11 +259,11 @@ fn band_label(theme: &ThemePalette, lang: UiLang, band: &SkyBand, top: f32) -> D
         cell = cell.child(
             mono_text(10.5, theme.text_primary)
                 .absolute()
-                .top(px(30.0))
-                .left_0()
+                .top(px(8.0))
+                .left(px(BADGE_ICON + 4.0))
                 .max_w(px(BRANCH_MAX_W))
                 .truncate()
-                .font_weight(FontWeight::BOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .child(branch.clone()),
         );
     }
@@ -502,22 +502,28 @@ fn star_button<T: 'static>(
     selected: bool,
     cx: &mut Context<T>,
     on: OnAtlasAction<T>,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let step = star.step.clone();
     let button = star_hit_box(theme, star, at, selected)
         .id(SharedString::from(format!(
             "atlas-star-{band_idx}-{star_idx}"
         )))
         .tab_index(0)
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| s.border_color(rgb(theme.accent)))
+        .focus(|s| theme.focus_style(s))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(this, AtlasAction::SelectStep(step.clone()), window, cx);
         }));
-    command_edit_tooltip(theme, lang, star.edited_files, button)
+    command_edit_tooltip(
+        format!("atlas-star-{band_idx}-{star_idx}:tooltip"),
+        theme,
+        lang,
+        star.edited_files,
+        button,
+    )
 }
 
 pub(crate) fn legend(theme: &ThemePalette, lang: UiLang) -> Div {

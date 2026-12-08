@@ -2,7 +2,7 @@
 //! from `repo_banner`; busy and error state from the Settings request model.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, div, rgb};
+use gpui::{Context, Div, SharedString, div, rgb};
 use rocky_proto::pipe::PendingRepo;
 
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
@@ -10,6 +10,8 @@ use crate::requests::{RequestKind, Requests};
 use crate::setup_settings::{Control, SetupSettings};
 use crate::ui::setup_settings::{OnAction, SettingsAction, action_button, error_line};
 use crate::ui::theme::ThemePalette;
+use crate::ui::tooltip::{TooltipPlacement, TooltipTone, with_rocky_tooltip};
+use crate::ui::url_label::{format_repo_display, repo_tooltip_spec};
 
 /// Resolves the Allow/No button labels and disabled state while a decision is in flight.
 /// Only the clicked action switches to `SwitchWorking`; the opposite keeps its original label.
@@ -34,7 +36,7 @@ pub(crate) fn banner_button_labels(requests: &Requests, root: &str) -> (SetupMsg
 /// this repo is in flight, and only the clicked button shows "working"; a
 /// failed one shows its error and leaves the buttons ready for another try.
 pub fn repo_banner<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
     lang: UiLang,
     requests: &Requests,
     model: &SetupSettings,
@@ -45,6 +47,28 @@ pub fn repo_banner<T: 'static>(
     let control = Control::Repo(repo.main.clone());
     let (allow, no, busy) = banner_button_labels(requests, &repo.main);
     let text = |m: SetupMsg| tr(lang, &Msg::Setup(m));
+    let display = format_repo_display(Some(&repo.name), Some(&repo.main), false);
+    let short_name = display
+        .as_ref()
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| repo.name.clone());
+    let ask_row = div()
+        .id(SharedString::from(format!("repo-banner-ask:{}", repo.main)))
+        .text_sm()
+        .child(text(SetupMsg::RepoBannerAsk {
+            name: short_name.clone(),
+        }));
+    let ask_el = if let Some(target) = display.as_ref().and_then(|d| d.tooltip_target.as_deref()) {
+        with_rocky_tooltip(
+            format!("repo-banner-ask:{}:tooltip", repo.main),
+            TooltipPlacement::Top,
+            theme,
+            repo_tooltip_spec(short_name, Some(target), TooltipTone::Live),
+            ask_row,
+        )
+    } else {
+        ask_row.into_any_element()
+    };
     let mut out = div()
         .flex()
         .flex_col()
@@ -52,9 +76,7 @@ pub fn repo_banner<T: 'static>(
         .p_2()
         .rounded_sm()
         .bg(rgb(theme.status_attention.bg))
-        .child(div().text_sm().child(text(SetupMsg::RepoBannerAsk {
-            name: repo.name.clone(),
-        })))
+        .child(ask_el)
         .child(
             div()
                 .flex()

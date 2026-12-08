@@ -48,7 +48,7 @@ fn m0_english_copy_is_unchanged() {
             done: 0,
             idle: 0
         }),
-        "rocky: 2 working, 1 needs you"
+        "Rocky: 2 working, 1 needs you"
     );
     assert_eq!(
         en(&Msg::Tooltip {
@@ -58,7 +58,7 @@ fn m0_english_copy_is_unchanged() {
             done: 0,
             idle: 0
         }),
-        "rocky: idle"
+        "Rocky: idle"
     );
     assert_eq!(en(&Msg::Age { secs: 130 }), "2m");
     assert_eq!(en(&Msg::NoAgents), "No agents recorded yet.");
@@ -82,6 +82,16 @@ fn english_counts_of_one_are_singular() {
     );
     assert_eq!(en(&Msg::EarlierGaps { n: 1 }), "1 earlier gap");
     assert_eq!(en(&Msg::SpoolPending { n: 1 }), "1 spool file pending.");
+    assert_eq!(en(&Msg::SpoolDropped { n: 1 }), "1 spool file dropped.");
+    assert_eq!(en(&Msg::SpoolDropped { n: 2 }), "2 spool files dropped.");
+    assert_eq!(en(&Msg::BadFiles { n: 1 }), "1 bad spool file.");
+    assert_eq!(en(&Msg::BadFiles { n: 2 }), "2 bad spool files.");
+    assert_eq!(en(&Msg::DroppedEvents { n: 1 }), "1 dropped event.");
+    assert_eq!(en(&Msg::DroppedEvents { n: 2 }), "2 dropped events.");
+    assert_eq!(en(&Msg::LateEvents { n: 1 }), "1 late event.");
+    assert_eq!(en(&Msg::LateEvents { n: 2 }), "2 late events.");
+    assert_eq!(id(&Msg::LateEvents { n: 1 }), "1 peristiwa terlambat.");
+    assert_eq!(id(&Msg::LateEvents { n: 2 }), "2 peristiwa terlambat.");
     assert_eq!(
         id(&Msg::SubagentsStillWorking { n: 1 }),
         "1 subagen masih bekerja"
@@ -1005,7 +1015,7 @@ fn translate_settings_copy_in_both_languages() {
     );
     assert_eq!(
         setup_id(&SetupMsg::TranslateQuotesToggle),
-        "Terjemahkan kata agent ke bahasa tampilan"
+        "Terjemahkan kata agen ke bahasa tampilan"
     );
 
     assert_eq!(setup_en(&SetupMsg::TranslateOff), "Off");
@@ -1134,7 +1144,7 @@ fn live_syntax_note_label_names_the_pack_and_close_is_translated() {
     );
     assert_eq!(
         card_text(UiLang::Id, &live),
-        "Catatan syntax · lokal · pack rust@1.0.0"
+        "Catatan sintaks · lokal · paket rust@1.0.0"
     );
     assert_eq!(card_text(UiLang::En, &CardMsg::CloseCard), "Close");
     assert_eq!(card_text(UiLang::Id, &CardMsg::CloseCard), "Tutup");
@@ -1151,7 +1161,7 @@ fn recall_copy_en_and_id() {
     );
     assert_eq!(
         card_text(UiLang::Id, &label),
-        "Coba ingat · lokal · pack rust@1.0.0"
+        "Coba ingat · lokal · paket rust@1.0.0"
     );
     assert_eq!(
         card_text(UiLang::En, &CardMsg::SyntaxNoteShowAnswer),
@@ -1160,6 +1170,53 @@ fn recall_copy_en_and_id() {
     assert_eq!(
         card_text(UiLang::Id, &CardMsg::SyntaxNoteShowAnswer),
         "Tampilkan jawaban"
+    );
+}
+
+#[test]
+fn indonesian_settings_glossary_is_standardized() {
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsLanguageNote),
+        "Otomatis mengikuti bahasa sistem."
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsSyntaxNotesLive),
+        "Catatan sintaks saat agen mengedit"
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsSyntaxPackNone),
+        "Pasang kamus sintaks: rocky pack add rust"
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsHistoryNote),
+        "Event agen 24 jam terakhir disimpan di disk, jadi linimasa tetap ada setelah restart."
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsToolTextNote),
+        "Command dan path yang dijalankan agen, serta satu baris error dari command yang gagal, dengan rahasia disamarkan."
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsCardsNote),
+        "Satu kartu per turn agen berisi file yang diubahnya."
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsSubagentNote),
+        "Subagen tampil di baris sendiri di bawah agen utama."
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::SettingsNotifyNeedsYou),
+        "Saat agen perlu Anda"
+    );
+    assert_eq!(setup_id(&SetupMsg::SettingsNotifyFailed), "Saat agen gagal");
+    assert_eq!(setup_id(&SetupMsg::SettingsNotifyDone), "Saat agen selesai");
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::SyntaxRelationExternal {
+                crate_name: "serde".into()
+            }
+        ),
+        "Crate eksternal serde; tidak ada entri paket."
     );
 }
 

@@ -441,8 +441,8 @@ mod tests {
                     harness: "gemini-cli".into(),
                     path: path(),
                 }),
-                "/h/c.json has a rocky server Rocky did not write, so Rocky leaves gemini-cli alone.",
-                "/h/c.json punya server rocky yang bukan tulisan Rocky, jadi Rocky tidak menyentuh gemini-cli.",
+                "/h/c.json has a Rocky server Rocky did not write, so Rocky leaves gemini-cli alone.",
+                "/h/c.json punya server Rocky yang bukan tulisan Rocky, jadi Rocky tidak menyentuh gemini-cli.",
             ),
             (
                 Msg::Setup(SetupMsg::Refused {

@@ -13,7 +13,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 
 use gpui::{
-    Bounds, Context, FocusHandle, Pixels, ScrollHandle, Window, WindowAppearance, WindowHandle,
+    Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Window,
+    WindowAppearance, WindowHandle, px,
 };
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
@@ -22,13 +23,17 @@ use rocky_proto::translate::QuoteLang;
 
 use crate::atlas_model::{AtlasState, ProjectId};
 use crate::card_detail_model::{DetailModel, DiffModel};
-use crate::cards_model::{PulseCache, StatusFilter, WorkspaceCards};
+use crate::cards_model::{
+    ActivityCache, PULSE_BUCKET_MS, PulseCache, StatusFilter, WorkspaceCards,
+};
 use crate::cards_nav;
 use crate::client::Outbox;
+use crate::clock::relative_time_bucket;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
 use crate::consent_view::ConsentModel;
 use crate::desklog::LogOnce;
+use crate::flow_model::ProjectsCache;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
@@ -44,7 +49,6 @@ use crate::syntax_note_model::SyntaxNoteModel;
 use crate::theme_pref::{self, ThemePreference};
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
-use crate::ui::dither_bg::DitherClock;
 use crate::ui::flow_view::FlowHover;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::sidebar::WorkspaceAction;
@@ -62,6 +66,7 @@ mod notifications;
 mod panels;
 mod render;
 mod setup_wiring;
+mod subviews;
 mod syntax_wiring;
 mod translate_wiring;
 mod tray;
@@ -225,6 +230,15 @@ fn spawn_connect_worker(rocky_home: PathBuf, tx: mpsc::Sender<ConnectDone>) {
     });
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct DiffListKey {
+    pub card_id: String,
+    pub seq: u32,
+    pub page: u32,
+    pub lines_len: usize,
+    pub open_syntax_note: Option<(usize, usize)>,
+}
+
 struct DeskView {
     ctl: Controller,
     window: Option<WindowHandle<Self>>,
@@ -258,6 +272,10 @@ struct DeskView {
     cards: WorkspaceCards,
     /// Cached scoped timestamps/statuses driving the two-hour Pulse bar.
     pulse_cache: PulseCache,
+    /// Revision-memoized workspace project & session projection.
+    projects_cache: ProjectsCache,
+    /// Revision-memoized scoped activity groups.
+    activity_cache: ActivityCache,
     linger: SessionLinger,
     /// The one live syntax note shown in Activity, and its frame acks.
     syntax_notes: SyntaxNoteModel,
@@ -303,6 +321,28 @@ struct DeskView {
     earlier_open: bool,
     harness_modal: HarnessModal,
     last_clock_minute: u64,
+    last_slow_tick_ms: u64,
+    /// Stable timestamp shared with cached sub-entities so scroll/hover redraws
+    /// do not invalidate sibling panels on every millisecond tick.
+    display_now_ms: u64,
+    /// Monotonic counter bumped when card/live detail state changes.
+    detail_revision: u64,
+    /// Monotonic counter bumped when syntax note or glossary state changes.
+    syntax_revision: u64,
+    /// Last rendered viewport dimensions and chrome flags for selective subview sync.
+    last_render_width: f32,
+    last_render_height: f32,
+    last_motion_live: bool,
+    last_maximized: bool,
+    /// Virtualized list state for paged unified block diffs.
+    diff_list: ListState,
+    diff_list_key: Option<DiffListKey>,
+    /// Isolated sub-entity views lazily created on first render.
+    subviews: Option<subviews::DeskSubviews>,
+    /// Isolated per-window tooltip overlay lazily created on first render.
+    tooltip_overlay: Option<Entity<crate::ui::tooltip::TooltipOverlayView>>,
+    /// Tracks whether a modal or legend popover was open on the previous render so opening one dismisses tooltips.
+    last_overlay_blocking_tooltips: bool,
     theme_pref: ThemePreference,
     os_theme: ThemeMode,
     theme_mode: ThemeMode,
@@ -328,8 +368,11 @@ struct DeskView {
     /// Focus on the window root, so Tab and Escape reach the desk's key
     /// handler while no control has focus yet.
     root_focus: FocusHandle,
-    /// Stepped phase clock driving the ordered-dither backdrop.
-    dither: DitherClock,
+    /// True after keyboard navigation (Tab/arrows/shortcuts), cleared on pointer down.
+    /// Emulates CSS `:focus-visible` so mouse clicks never leave focus outlines stuck.
+    keyboard_nav: bool,
+    /// Last known OS window visibility (false when minimized or hidden in tray).
+    window_visible: bool,
 }
 
 impl DeskView {
@@ -407,8 +450,72 @@ impl DeskView {
         self.workspace_state.active_tab(self.ctl.view)
     }
 
+    /// Handles the 5-second slow pump tick: refreshes cached OS reduced-motion state
+    /// and notifies the window only when visible AND a displayed relative timestamp,
+    /// pulse bucket, or live timeline actually changed.
+    pub(super) fn on_slow_tick(&mut self, visible: bool, now: u64, cx: &mut Context<Self>) -> bool {
+        let (_, reduced_changed) = crate::ui::motion::refresh_reduced_motion();
+        if !visible {
+            return false;
+        }
+        let should_notify = reduced_changed || self.slow_tick_has_visible_change(now);
+        if should_notify {
+            self.last_slow_tick_ms = now;
+            self.display_now_ms = now;
+            cx.notify();
+        }
+        should_notify
+    }
+
+    fn slow_tick_has_visible_change(&self, now: u64) -> bool {
+        if matches!(self.ctl.view, View::Consent | View::Removed) {
+            return false;
+        }
+        let tab = self.active_tab();
+        if tab == Tab::Settings {
+            return false;
+        }
+        let prev = self.last_slow_tick_ms;
+        let age_changed = |at: u64| relative_time_bucket(prev, at) != relative_time_bucket(now, at);
+        let any_agent_age_changed = self
+            .ctl
+            .model
+            .agents()
+            .values()
+            .any(|a| age_changed(a.last_event_ms))
+            || self
+                .linger
+                .visible(now)
+                .any(|(a, _)| age_changed(a.last_event_ms));
+        if tab == Tab::Flow {
+            if !self.ctl.model.agents().is_empty() || self.linger.next_expiry_after(now).is_some() {
+                return true;
+            }
+            return self.cards.history.items().iter().any(|c| {
+                let at = c.ended_ms.unwrap_or(c.started_ms);
+                age_changed(at)
+                    || (prev.saturating_sub(at) < 600_000) != (now.saturating_sub(at) < 600_000)
+            });
+        }
+        if any_agent_age_changed {
+            return true;
+        }
+        let pulse_rolled = (prev / PULSE_BUCKET_MS) != (now / PULSE_BUCKET_MS)
+            && (!self.cards.history.items().is_empty() || !self.ctl.model.agents().is_empty());
+        if pulse_rolled {
+            return true;
+        }
+        self.cards
+            .history
+            .items()
+            .iter()
+            .chain(self.cards.search.iter().flat_map(|s| s.items()))
+            .any(|c| age_changed(c.ended_ms.unwrap_or(c.started_ms)))
+    }
+
     fn clear_detail(&mut self) {
         self.clear_live_detail();
+        self.detail_revision = self.detail_revision.wrapping_add(1);
         cards_nav::back_from_detail(
             &mut self.ctl.view,
             &mut self.card_detail,
@@ -418,6 +525,7 @@ impl DeskView {
 
     fn clear_live_detail(&mut self) {
         if self.live_detail.take().is_some() {
+            self.detail_revision = self.detail_revision.wrapping_add(1);
             self.ctl.set_inspected_timeline(None, now_ms());
         }
     }
@@ -578,8 +686,15 @@ impl DeskView {
         {
             self.send_card_msg(msg);
         }
+        if changed {
+            self.detail_revision = self.detail_revision.wrapping_add(1);
+        }
         changed
     }
+}
+
+pub(super) fn default_diff_list_state() -> ListState {
+    ListState::new(0, ListAlignment::Top, px(160.0))
 }
 
 fn apply_theme_pref(

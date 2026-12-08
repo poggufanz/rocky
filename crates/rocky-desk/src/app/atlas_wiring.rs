@@ -157,6 +157,19 @@ pub(super) fn apply_atlas_action(state: &mut AtlasState, model: &Model, action: 
     }
 }
 
+/// Picks the session the Timeline renders: the explicit/recent selection first,
+/// falling back to the most recent `Earlier` session so the canvas is never blank
+/// when a project only has sessions older than 10 minutes.
+pub(super) fn resolve_timeline_session<'a>(
+    tabs: &flow_model::SessionTabs<'a>,
+) -> Option<(&'a SessionTab, bool)> {
+    if let Some(session) = tabs.selected {
+        Some((session, tabs.earlier.contains(&session)))
+    } else {
+        tabs.earlier.first().copied().map(|session| (session, true))
+    }
+}
+
 impl Controller {
     /// Marks the project's sessions the map draws as wanted and asks for the
     /// timelines that are newly needed. Repeated calls ask only once. Working
@@ -398,18 +411,23 @@ impl DeskView {
                 .session
                 .as_deref()
                 .filter(|_| self.workspace_state.project.as_ref() == Some(&project.id));
-            self.ctl
-                .sync_atlas_timelines(&project.id, Some(SkyWindow::Min10), now, session);
             let tabs = flow_model::session_tabs(&project.sessions, session, now);
-            let selected = tabs.selected.map(|s| (project.id.clone(), s.id.clone()));
+            let resolved = resolve_timeline_session(&tabs);
+            let active_session = resolved.map(|(s, _)| s.id.as_str()).or(session);
+            self.ctl.sync_atlas_timelines(
+                &project.id,
+                Some(self.atlas.window),
+                now,
+                active_session,
+            );
+            let selected = resolved.map(|(s, _)| (project.id.clone(), s.id.clone()));
             if self.atlas.session != selected {
                 self.atlas.session = selected;
                 self.atlas.step = None;
                 self.atlas.turn = None;
                 self.flow_hover = None;
             }
-            if let Some(session) = tabs.selected {
-                let earlier = tabs.earlier.contains(&session);
+            if let Some((session, earlier)) = resolved {
                 let chart =
                     self.flow_timeline(&project.id, session, (now, earlier), content_width, cx);
                 let cards =
@@ -467,6 +485,16 @@ impl DeskView {
                         .id("timeline-recorded-panel"),
                     );
                 }
+            } else {
+                page = page.child(kit::note_line(
+                    theme,
+                    workspace_text(
+                        lang,
+                        "No sessions recorded yet.",
+                        "Belum ada sesi tercatat.",
+                    )
+                    .into(),
+                ));
             }
         } else {
             self.atlas.session = None;

@@ -4,12 +4,12 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Div, Element, ElementId, FontWeight, GlobalElementId,
-    InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, Stateful, Style, Window, div,
-    px, rgb, size,
+    InspectorElementId, LayoutId, Pixels, ShapedLine, SharedString, Stateful, Style, TextStyle,
+    Window, div, px, rgb, size,
 };
 
 use crate::setup_settings::Tone;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 use crate::ui::tooltip::mono_font;
 
 /// Narrowest a row's text gets before its controls wrap below it.
@@ -27,7 +27,7 @@ pub fn section(theme: &ThemePalette, title: String, note: Option<String>) -> Div
         .child(
             div()
                 .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(title),
         );
@@ -49,22 +49,23 @@ pub fn group(theme: &ThemePalette, rows: Vec<AnyElement>) -> Div {
 
 /// The card that holds Remove: same shape, red border.
 pub fn danger_group(theme: &ThemePalette, rows: Vec<AnyElement>) -> Div {
-    group_with_border(theme, rows, theme.border_danger)
+    group_with_border(theme, rows, rgb(theme.border_danger))
 }
 
-fn group_with_border(theme: &ThemePalette, rows: Vec<AnyElement>, border: u32) -> Div {
+fn group_with_border(theme: &ThemePalette, rows: Vec<AnyElement>, border: gpui::Rgba) -> Div {
     let mut card = div()
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .rounded(px(8.0))
         .overflow_hidden()
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(border));
+        .border_hairline()
+        .border_color(border);
     for (i, row) in rows.into_iter().enumerate() {
-        let mut cell = div();
+        let mut cell = div().flex_shrink_0();
         if i > 0 {
-            cell = cell.border_t_1().border_color(rgb(theme.border_subtle));
+            cell = cell.border_t_hairline().border_color(theme.border_subtle);
         }
         card = card.child(cell.child(row));
     }
@@ -140,6 +141,57 @@ pub fn one_line(text: impl Into<SharedString>, style: Div) -> Div {
 
 struct OneLine(SharedString);
 
+#[derive(Clone, PartialEq)]
+struct OneLineCacheKey {
+    width_bits: u32,
+    rem_bits: u32,
+    scale_bits: u32,
+    text: SharedString,
+    text_style: TextStyle,
+}
+
+struct OneLineCache {
+    key: OneLineCacheKey,
+    line: Option<ShapedLine>,
+}
+
+/// Finds the longest non-empty UTF-8 prefix up to `max_end` accepted by `try_fit`,
+/// checking `max_end` first and falling back to O(log N) binary search over char boundaries.
+fn binary_search_fit_prefix<T>(
+    text: &str,
+    max_end: usize,
+    mut try_fit: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    let limit = text.floor_char_boundary(max_end.min(text.len()));
+    if limit == 0 {
+        return None;
+    }
+    if let Some(val) = try_fit(&text[..limit]) {
+        return Some(val);
+    }
+    let boundaries: Vec<usize> = text[..limit]
+        .char_indices()
+        .skip(1)
+        .map(|(idx, _)| idx)
+        .collect();
+    if boundaries.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    let mut best = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(val) = try_fit(&text[..boundaries[mid]]) {
+            best = Some(val);
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
 impl IntoElement for OneLine {
     type Element = Self;
 
@@ -153,7 +205,7 @@ impl Element for OneLine {
     type PrepaintState = Option<ShapedLine>;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(ElementId::Name(self.0.clone()))
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -178,7 +230,7 @@ impl Element for OneLine {
 
     fn prepaint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         line: &mut ShapedLine,
@@ -190,20 +242,34 @@ impl Element for OneLine {
         if line.width <= width {
             return Some(line.clone());
         }
-        let ellipsis = Self::shape("…".into(), window);
-        if ellipsis.width > width {
-            return None;
+        let cache_key = OneLineCacheKey {
+            width_bits: f32::from(width).to_bits(),
+            rem_bits: f32::from(window.rem_size()).to_bits(),
+            scale_bits: window.scale_factor().to_bits(),
+            text: self.0.clone(),
+            text_style: window.text_style(),
+        };
+        if let Some(global_id) = global_id {
+            let text = self.0.clone();
+            return window.with_element_state::<OneLineCache, _>(global_id, |state, window| {
+                if let Some(cached) = state
+                    && cached.key == cache_key
+                {
+                    let out = cached.line.clone();
+                    return (out, cached);
+                }
+                let computed = Self::truncate_to_width(&text, line, width, window);
+                let out = computed.clone();
+                (
+                    out,
+                    OneLineCache {
+                        key: cache_key,
+                        line: computed,
+                    },
+                )
+            });
         }
-        let end = line.index_for_x(width - ellipsis.width).unwrap_or_default();
-        let mut prefix = &self.0[..self.0.floor_char_boundary(end)];
-        while let Some((last, _)) = prefix.char_indices().next_back() {
-            let candidate = Self::shape(format!("{prefix}…").into(), window);
-            if candidate.width <= width {
-                return Some(candidate);
-            }
-            prefix = &prefix[..last];
-        }
-        Some(ellipsis)
+        Self::truncate_to_width(&self.0, line, width, window)
     }
 
     fn paint(
@@ -225,6 +291,28 @@ impl Element for OneLine {
 }
 
 impl OneLine {
+    fn truncate_to_width(
+        text: &str,
+        line: &ShapedLine,
+        width: Pixels,
+        window: &Window,
+    ) -> Option<ShapedLine> {
+        let ellipsis = Self::shape("…".into(), window);
+        if ellipsis.width > width {
+            return None;
+        }
+        let end = line.index_for_x(width - ellipsis.width).unwrap_or_default();
+        let mut buf = String::with_capacity(end.saturating_add('…'.len_utf8()));
+        binary_search_fit_prefix(text, end, |prefix| {
+            buf.clear();
+            buf.push_str(prefix);
+            buf.push('…');
+            let candidate = Self::shape(SharedString::from(buf.as_str().to_owned()), window);
+            (candidate.width <= width).then_some(candidate)
+        })
+        .or(Some(ellipsis))
+    }
+
     fn shape(text: SharedString, window: &Window) -> ShapedLine {
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
@@ -301,11 +389,14 @@ pub fn toggle_row(
         Some(switch(theme, on, enabled).into_any_element()),
     )
     .id(id)
-    .border_1()
+    .border_hairline()
     .border_color(gpui::transparent_black())
     .focus(|s| {
-        s.border_color(rgb(theme.accent))
-            .bg(rgb(theme.bg_surface_hover))
+        if keyboard_focus_visible() {
+            theme.focus_style(s).bg(rgb(theme.bg_surface_hover))
+        } else {
+            s
+        }
     });
     if enabled {
         out = out
@@ -357,36 +448,52 @@ pub fn button(
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let (fg, border) = match weight {
-        Weight::Normal => (theme.text_primary, Some(theme.border_control)),
-        Weight::Quiet => (theme.text_secondary, None),
-        Weight::QuietDanger => (theme.status_failed.fg, None),
-        Weight::Danger => (theme.status_failed.fg, Some(theme.border_danger)),
+    let (fg, border, hover_border) = match weight {
+        Weight::Normal => (
+            theme.text_primary,
+            Some(theme.border_control_rest),
+            Some(theme.border_control_hover),
+        ),
+        Weight::Quiet => (theme.text_secondary, None, None),
+        Weight::QuietDanger => (theme.status_failed.fg, None, None),
+        Weight::Danger => (
+            theme.status_failed.fg,
+            Some(rgb(theme.border_danger)),
+            Some(rgb(theme.border_danger)),
+        ),
     };
     let mut b = div()
         .id(id)
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
+        .min_h(px(24.0))
         .px(px(10.0))
         .py(px(3.0))
         .rounded(px(6.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .text_size(px(12.5))
         .whitespace_nowrap()
         .text_color(rgb(fg))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if let Some(border) = border {
-        b = b.bg(rgb(theme.bg_surface)).border_color(rgb(border));
+        b = b.bg(rgb(theme.bg_surface)).border_color(border);
     }
     if enabled {
         b = b
             .tab_index(0)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .hover(move |s| {
+                let s = s.bg(rgb(theme.bg_surface_hover));
+                if let Some(hb) = hover_border {
+                    s.border_color(hb)
+                } else {
+                    s
+                }
+            })
             .on_click(handler);
     } else {
         b = b.opacity(0.5);
@@ -405,20 +512,22 @@ pub fn segment(
 ) -> Stateful<Div> {
     let mut s = div()
         .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_w(px(24.0))
+        .min_h(px(24.0))
         .px(px(10.0))
         .py(px(2.0))
         .rounded(px(5.0))
-        .border_1()
+        .border_hairline()
         .text_size(px(12.5))
         .whitespace_nowrap()
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     s = if selected {
         s.bg(rgb(theme.bg_selected))
-            .border_color(rgb(theme.border_control))
+            .border_color(theme.border_control_rest)
             .text_color(rgb(theme.text_primary))
     } else {
         s.border_color(gpui::transparent_black())
@@ -473,12 +582,66 @@ mod tests {
     }
 
     #[test]
+    fn one_line_binary_search_finds_exact_utf8_prefix_in_logarithmic_probes() {
+        let ascii = "a".repeat(256);
+        let mut probes = 0usize;
+        let fit = binary_search_fit_prefix(&ascii, ascii.len(), |prefix| {
+            probes += 1;
+            (prefix.len() <= 37).then(|| prefix.to_owned())
+        });
+        assert_eq!(fit.as_deref(), Some(&ascii[..37]));
+        assert!(
+            probes <= 10,
+            "expected O(log N) <= 10 probes for 256 chars, got {probes}"
+        );
+
+        // Multi-byte UTF-8 characters must stay on char boundaries and find exact max fit.
+        let utf8 = "東京/ファイル/".repeat(20);
+        let max_bytes = 25;
+        let mut utf8_probes = 0usize;
+        let fit_utf8 = binary_search_fit_prefix(&utf8, utf8.len(), |prefix| {
+            utf8_probes += 1;
+            (prefix.len() <= max_bytes).then(|| prefix.to_owned())
+        })
+        .expect("utf8 prefix fits");
+        assert!(fit_utf8.len() <= max_bytes);
+        assert!(utf8.is_char_boundary(fit_utf8.len()));
+        let next_char_len = utf8[fit_utf8.len()..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(0);
+        assert!(fit_utf8.len() + next_char_len > max_bytes);
+        assert!(utf8_probes <= 10);
+
+        // Fast path: when `max_end` already fits, only 1 probe runs.
+        let mut fast_probes = 0usize;
+        let exact = binary_search_fit_prefix(&ascii, 40, |prefix| {
+            fast_probes += 1;
+            (prefix.len() <= 40).then_some(prefix.len())
+        });
+        assert_eq!(exact, Some(40));
+        assert_eq!(fast_probes, 1);
+
+        // When even 1 char exceeds width, returns None so caller falls back to ellipsis.
+        let none = binary_search_fit_prefix(&ascii, 20, |_| Option::<usize>::None);
+        assert_eq!(none, None);
+    }
+
+    #[test]
     fn one_line_gives_truncated_text_a_row_parent() {
         let mut el = one_line("x", div());
         let s = el.style();
         assert_eq!(s.display, Some(Display::Flex));
         assert_eq!(s.size.width, Some(relative(1.0).into()));
         assert_eq!(s.min_size.width, Some(px(0.0).into()));
+    }
+
+    #[test]
+    fn group_card_refuses_to_shrink_in_constrained_flex_columns() {
+        let theme = crate::ui::theme::ThemeMode::Dark.palette();
+        let mut card = group(theme, vec![div().into_any_element()]);
+        assert_eq!(card.style().flex_shrink, Some(0.0));
     }
 
     #[cfg(target_os = "windows")]

@@ -6,10 +6,11 @@ use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, SetupMsg, UiLang, tr};
+use crate::ui::motion;
 use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
-use crate::ui::tooltip::live_tooltip;
+use crate::ui::tooltip::{TooltipPlacement, TooltipSpec, TooltipTone, with_rocky_tooltip};
 
 /// Width of the far-left icon rail.
 pub const RAIL_W: f32 = 54.0;
@@ -146,15 +147,12 @@ fn rail_button<T: 'static>(
         .justify_center()
         .size(px(ITEM_SIZE))
         .rounded(px(8.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .when(spec.active, |el| el.bg(rgb(theme.bg_surface_hover)))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(
             svg()
                 .path(rail_icon(spec.item))
@@ -176,25 +174,38 @@ fn rail_button<T: 'static>(
                 .bg(rgb(theme.status_colors(status).dot)),
         );
     }
-    let btn = live_tooltip(format!("tooltip:{id}"), theme, spec.tooltip, btn);
+    let tooltip_tone = spec
+        .badge
+        .map(TooltipTone::from_status)
+        .unwrap_or(TooltipTone::Neutral);
+    let btn = with_rocky_tooltip(
+        format!("tooltip:{id}"),
+        TooltipPlacement::Right,
+        theme,
+        TooltipSpec::from_lines(spec.tooltip).with_tone(tooltip_tone),
+        btn,
+    );
     let mut slot = div()
         .relative()
-        .size(px(ITEM_SIZE))
+        .w_full()
+        .h(px(ITEM_SIZE))
         .flex()
         .items_center()
         .justify_center()
         .child(btn);
     if spec.active {
-        slot = slot.child(
-            div()
-                .absolute()
-                .left_0()
-                .top(px((ITEM_SIZE - ACTIVE_BAR_H) / 2.0))
-                .w(px(ACTIVE_BAR_W))
-                .h(px(ACTIVE_BAR_H))
-                .rounded(px(2.0))
-                .bg(rgb(theme.brand)),
-        );
+        let bar = div()
+            .absolute()
+            .left_0()
+            .top(px((ITEM_SIZE - ACTIVE_BAR_H) / 2.0))
+            .w(px(ACTIVE_BAR_W))
+            .h(px(ACTIVE_BAR_H))
+            .rounded_r(px(2.0))
+            .bg(rgb(theme.brand));
+        slot = slot.child(motion::rail_indicator(
+            bar,
+            SharedString::from(format!("rail-active-bar:{id}")),
+        ));
     }
     slot
 }

@@ -37,8 +37,6 @@ use crate::theme_pref;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
-use crate::ui::dither_bg::DitherClock;
-use crate::ui::motion;
 use crate::ui::theme::ThemeMode;
 use crate::view::Model;
 
@@ -252,6 +250,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                     &"notified.json is unreadable; starting empty",
                 );
             }
+            crate::ui::motion::refresh_reduced_motion();
+            let now_startup = super::now_ms();
             let view: Entity<DeskView> = cx.new(|cx| DeskView {
                 ctl,
                 window: None,
@@ -271,6 +271,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_target: None,
                 cards: Default::default(),
                 pulse_cache: Default::default(),
+                projects_cache: Default::default(),
+                activity_cache: Default::default(),
                 linger: Default::default(),
                 syntax_notes: SyntaxNoteModel::new(),
                 syntax_glossary: SyntaxGlossaryModel::new(),
@@ -297,7 +299,20 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 compact_projects_open: false,
                 earlier_open: false,
                 harness_modal: Default::default(),
-                last_clock_minute: super::now_ms() / 60_000,
+                last_clock_minute: now_startup / 60_000,
+                last_slow_tick_ms: now_startup,
+                display_now_ms: now_startup,
+                detail_revision: 0,
+                syntax_revision: 0,
+                last_render_width: 1120.0,
+                last_render_height: 720.0,
+                last_motion_live: true,
+                last_maximized: false,
+                diff_list: super::default_diff_list_state(),
+                diff_list_key: None,
+                subviews: None,
+                tooltip_overlay: None,
+                last_overlay_blocking_tooltips: false,
                 theme_pref,
                 os_theme,
                 theme_mode,
@@ -315,7 +330,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
-                dither: DitherClock::default(),
+                keyboard_nav: false,
+                window_visible: !opts.tray,
                 removed_quit_at: None,
                 home_dir: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
                 menu_stale: false,
@@ -335,7 +351,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                         // Windows: the desk draws its own bar (`ui::title_bar`), so the
                         // system one is hidden. Elsewhere the system bar stays.
                         titlebar: Some(TitlebarOptions {
-                            title: Some(SharedString::from("rocky")),
+                            title: Some(SharedString::from(crate::ui::title_bar::BRAND_WORDMARK)),
                             appears_transparent: crate::ui::title_bar::custom_caption(),
                             traffic_light_position: None,
                         }),
@@ -362,6 +378,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                     cx.notify();
                 })
                 .detach();
+                cx.observe_window_activation(window, |_, _, cx| {
+                    cx.notify();
+                })
+                .detach();
                 cx.notify();
             }) {
                 view.update(cx, |v, _| {
@@ -382,7 +402,14 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             if let Err(e) = window.update(cx, |_, window, cx| {
                 let view = view.clone();
                 window.on_window_should_close(&*cx, move |window, cx| {
-                    let quitting = view.update(cx, |v, cx| v.on_close_request(cx));
+                    let quitting = view.update(cx, |v, cx| {
+                        let quitting = v.on_close_request(cx);
+                        if !quitting {
+                            v.window_visible = false;
+                            cx.notify();
+                        }
+                        quitting
+                    });
                     if !quitting {
                         set_visible(window, false);
                     }
@@ -466,13 +493,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             });
 
             // Pump: drain the reader inbox every 100 ms; age text refreshes
-            // every 5 s. notify only fires on real changes, the slow tick, or
-            // a live dither step.
+            // every 5 s while visible.
             cx.spawn({
                 let view = view.downgrade();
                 async move |cx| {
-                    // Monotonic: a wall-clock jump backward must not freeze the dither.
-                    let started = std::time::Instant::now();
                     let mut tick = 0u32;
                     loop {
                         cx.background_executor()
@@ -489,15 +513,16 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 // view is this entity, so updating it inside
                                 // `v.update` would double-borrow.
                                 let handle = v.read(cx).window;
-                                let active = handle.and_then(|h| h.is_active(cx)).unwrap_or(false);
-                                // Also read outside the lease: the window's root view is
-                                // this entity. Shown means the OS paints the surface now;
-                                // width picks the inspector's side or overlay policy.
-                                let surface = handle
+                                let (active, surface) = handle
                                     .and_then(|h| {
-                                        h.update(cx, |_, window, _| WindowSurface {
-                                            visible: window_visible(window),
-                                            width: f32::from(window.viewport_size().width),
+                                        h.update(cx, |_, window, _| {
+                                            (
+                                                window.is_window_active(),
+                                                WindowSurface {
+                                                    visible: window_visible(window),
+                                                    width: f32::from(window.viewport_size().width),
+                                                },
+                                            )
                                         })
                                         .ok()
                                     })
@@ -505,6 +530,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                 let mut menu_stale = false;
                                 let mut show = false;
                                 v.update(cx, |v, cx| {
+                                    if v.window_visible != surface.visible {
+                                        v.window_visible = surface.visible;
+                                        cx.notify();
+                                    }
                                     v.on_inbox(cx, active, surface);
                                     v.poll_timelines();
                                     v.poll_search_debounce(cx);
@@ -512,21 +541,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);
                                     show = std::mem::take(&mut v.show_requested);
-                                    // ponytail: notify re-renders the whole view at ~5 fps while focused (100 ms pump first sees the 140 ms step at 200 ms); move the backdrop into its own cached entity if idle CPU shows it.
-                                    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX);
-                                    let live = active
-                                        && surface.visible
-                                        && v.shows_backdrop(surface.width);
-                                    if v.dither.tick(
-                                        elapsed_ms,
-                                        live,
-                                        motion::prefers_reduced_motion(),
-                                    ) {
-                                        cx.notify();
-                                    }
                                     if slow {
-                                        cx.notify();
+                                        v.on_slow_tick(surface.visible, super::now_ms(), cx);
                                     }
                                 });
                                 // The menu builder reads this view, so the

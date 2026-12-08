@@ -95,27 +95,27 @@ fn now_card_copy_renders_en_and_id_with_plurals() {
 fn sidebar_count_copy_renders_en_and_id_with_plurals() {
     assert_eq!(
         tr(UiLang::En, &Msg::DaemonConnected { active: 0 }),
-        "rockyd connected \u{00b7} 0 active agents"
+        "Rocky connected \u{00b7} 0 active agents"
     );
     assert_eq!(
         tr(UiLang::En, &Msg::DaemonConnected { active: 1 }),
-        "rockyd connected \u{00b7} 1 active agent"
+        "Rocky connected \u{00b7} 1 active agent"
     );
     assert_eq!(
         tr(UiLang::En, &Msg::DaemonConnected { active: 2 }),
-        "rockyd connected \u{00b7} 2 active agents"
+        "Rocky connected \u{00b7} 2 active agents"
     );
     assert_eq!(
         tr(UiLang::Id, &Msg::DaemonConnected { active: 0 }),
-        "rockyd terhubung \u{00b7} 0 agen aktif"
+        "Rocky terhubung \u{00b7} 0 agen aktif"
     );
     assert_eq!(
         tr(UiLang::Id, &Msg::DaemonConnected { active: 1 }),
-        "rockyd terhubung \u{00b7} 1 agen aktif"
+        "Rocky terhubung \u{00b7} 1 agen aktif"
     );
     assert_eq!(
         tr(UiLang::Id, &Msg::DaemonConnected { active: 2 }),
-        "rockyd terhubung \u{00b7} 2 agen aktif"
+        "Rocky terhubung \u{00b7} 2 agen aktif"
     );
     assert_eq!(
         tr(UiLang::En, &Msg::SidebarMoreAgents { n: 12 }),
@@ -125,4 +125,63 @@ fn sidebar_count_copy_renders_en_and_id_with_plurals() {
         tr(UiLang::Id, &Msg::SidebarMoreAgents { n: 12 }),
         "+12 lainnya"
     );
+}
+
+#[test]
+fn rocky_brand_capitalization_is_consistent_across_en_and_id_ui_copy() {
+    assert_eq!(crate::ui::title_bar::BRAND_WORDMARK, "Rocky");
+    for (msg, want_en, want_id) in [
+        (
+            Msg::DaemonConnected { active: 1 },
+            "Rocky connected \u{00b7} 1 active agent",
+            "Rocky terhubung \u{00b7} 1 agen aktif",
+        ),
+        (
+            Msg::ConnUnresponsive,
+            "Rocky is not responding.",
+            "Rocky tidak merespons.",
+        ),
+        (
+            Msg::SettingsReadOnly,
+            "Settings are read-only while Rocky is not connected.",
+            "Pengaturan hanya-baca selama Rocky tidak terhubung.",
+        ),
+        (
+            Msg::Autostart,
+            "Start Rocky when you sign in",
+            "Jalankan Rocky saat Anda masuk",
+        ),
+        (
+            Msg::AutostartQuestion,
+            "Start Rocky when you sign in?",
+            "Jalankan Rocky saat Anda masuk?",
+        ),
+        (Msg::MenuOpen, "Open Rocky", "Buka Rocky"),
+        (
+            Msg::Tooltip {
+                working: 0,
+                needs_you: 0,
+                failed: 0,
+                done: 0,
+                idle: 0,
+            },
+            "Rocky: idle",
+            "Rocky: tidak aktif",
+        ),
+        (
+            Msg::Setup(SetupMsg::HarnessForeign),
+            "other Rocky entry",
+            "entri Rocky lain",
+        ),
+        (
+            Msg::Setup(SetupMsg::TranslateEngineError),
+            "Could not start the Rocky CLI that runs translation. Check that Rocky is installed.",
+            "CLI Rocky untuk terjemahan tidak bisa dijalankan. Pastikan Rocky terpasang.",
+        ),
+    ] {
+        assert_eq!(tr(UiLang::En, &msg), want_en);
+        assert_eq!(tr(UiLang::Id, &msg), want_id);
+        assert!(!tr(UiLang::En, &msg).contains("rocky"));
+        assert!(!tr(UiLang::Id, &msg).contains("rocky"));
+    }
 }

@@ -2,14 +2,14 @@
 
 use gpui::prelude::*;
 use gpui::{
-    BorderStyle, Bounds, Corners, Div, Edges, Hsla, PathBuilder, Pixels, Point, canvas, div, point,
-    px, quad, rgb, rgba, size,
+    BorderStyle, Bounds, Corners, Div, Edges, Hsla, Pixels, Point, canvas, div, point, px, quad,
+    rgb, rgba, size,
 };
 
 use crate::cards_model::{PULSE_BUCKETS, Pulse, TooltipLine};
 use crate::i18n::{Msg, UiLang, tr, workspace_text};
-use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
 
 /// Height of the two-hour pulse bar.
 pub const PULSE_BAR_H: f32 = 40.0;
@@ -17,7 +17,10 @@ pub const PULSE_BAR_H: f32 = 40.0;
 const SPARK_H: f32 = 24.0;
 const SPARK_PAD_X: f32 = 2.0;
 const SPARK_PAD_Y: f32 = 2.0;
-const SPARK_STROKE: f32 = 1.5;
+const SPARK_BASELINE_H: f32 = 1.5;
+const SPARK_MIN_BAR_H: f32 = 3.0;
+const SPARK_MIN_BAR_W: f32 = 2.0;
+const SPARK_MAX_BAR_W: f32 = 4.0;
 const FAILED_TICK_W: f32 = 2.0;
 const FAILED_TICK_H: f32 = 5.0;
 
@@ -65,10 +68,50 @@ fn failed_tick_bounds(
     )
 }
 
+fn spark_baseline_bounds(
+    origin: Point<Pixels>,
+    canvas_w: f32,
+    canvas_h: f32,
+) -> Option<Bounds<Pixels>> {
+    let plot_w = (canvas_w - 2.0 * SPARK_PAD_X).max(0.0);
+    let plot_h = (canvas_h - 2.0 * SPARK_PAD_Y).max(0.0);
+    if plot_w <= 0.0 || plot_h <= 0.0 {
+        return None;
+    }
+    let h = SPARK_BASELINE_H.min(plot_h);
+    let top = (SPARK_PAD_Y + plot_h - h).clamp(0.0, (canvas_h - h).max(0.0));
+    Some(Bounds::new(
+        point(origin.x + px(SPARK_PAD_X), origin.y + px(top)),
+        size(px(plot_w), px(h)),
+    ))
+}
+
+fn spark_bar_bounds(
+    origin: Point<Pixels>,
+    canvas_w: f32,
+    canvas_h: f32,
+    plot_w: f32,
+    plot_h: f32,
+    pt: (f32, f32),
+) -> Bounds<Pixels> {
+    let slot_w = plot_w / (PULSE_BUCKETS as f32);
+    let bar_w = (slot_w * 0.42)
+        .clamp(SPARK_MIN_BAR_W, SPARK_MAX_BAR_W)
+        .min(plot_w);
+    let raw_h = (plot_h - pt.1).max(SPARK_MIN_BAR_H).min(plot_h);
+    let left = (SPARK_PAD_X + pt.0 - bar_w * 0.5).clamp(0.0, (canvas_w - bar_w).max(0.0));
+    let top = (SPARK_PAD_Y + plot_h - raw_h).clamp(0.0, (canvas_h - raw_h).max(0.0));
+    Bounds::new(
+        point(origin.x + px(left), origin.y + px(top)),
+        size(px(bar_w), px(raw_h)),
+    )
+}
+
 /// Renders the frosted two-hour activity sparkline strip beneath the Activity subbar.
 pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> Div {
     let pulse = *pulse;
-    let stroke_color = Hsla::from(rgb(theme.text_secondary));
+    let bar_color = Hsla::from(rgb(theme.text_secondary));
+    let baseline_color = bar_color.opacity(0.32);
     let fail_color = Hsla::from(rgb(theme.status_failed.dot));
     let sparkline = canvas(
         |_, _, _| (),
@@ -85,35 +128,42 @@ pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> D
                 return;
             }
             let pts = pulse_points(&pulse, plot_w, plot_h);
-            let at = |(x, y)| {
-                point(
-                    bounds.origin.x + px(SPARK_PAD_X + x),
-                    bounds.origin.y + px(SPARK_PAD_Y + y),
-                )
-            };
-            let mut path = PathBuilder::stroke(px(SPARK_STROKE));
-            path.move_to(at(pts[0]));
-            for pt in &pts[1..] {
-                path.line_to(at(*pt));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, stroke_color);
-            }
-            let mut clear = fail_color;
+            let mut clear = bar_color;
             clear.a = 0.0;
-            for (pt, failed) in pts.into_iter().zip(pulse.failed) {
-                if failed == 0 {
-                    continue;
-                }
-                let tick = failed_tick_bounds(bounds.origin, canvas_w, canvas_h, pt);
+            if let Some(baseline) = spark_baseline_bounds(bounds.origin, canvas_w, canvas_h) {
                 window.paint_quad(quad(
-                    tick,
-                    Corners::all(px(1.0)),
-                    fail_color,
+                    baseline,
+                    Corners::all(px(0.5)),
+                    baseline_color,
                     Edges::all(Pixels::ZERO),
                     clear,
                     BorderStyle::Solid,
                 ));
+            }
+            for ((pt, count), failed) in pts.into_iter().zip(pulse.counts).zip(pulse.failed) {
+                if count > 0 {
+                    let bar =
+                        spark_bar_bounds(bounds.origin, canvas_w, canvas_h, plot_w, plot_h, pt);
+                    window.paint_quad(quad(
+                        bar,
+                        Corners::all(px(1.0)),
+                        bar_color,
+                        Edges::all(Pixels::ZERO),
+                        clear,
+                        BorderStyle::Solid,
+                    ));
+                }
+                if failed > 0 {
+                    let tick = failed_tick_bounds(bounds.origin, canvas_w, canvas_h, pt);
+                    window.paint_quad(quad(
+                        tick,
+                        Corners::all(px(1.0)),
+                        fail_color,
+                        Edges::all(Pixels::ZERO),
+                        clear,
+                        BorderStyle::Solid,
+                    ));
+                }
             }
         },
     )
@@ -152,9 +202,12 @@ pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> D
         .h(px(PULSE_BAR_H))
         .rounded(px(8.0))
         .bg(rgba(theme.bg_frost))
-        .shadow(vec![theme.float_shadow()])
-        .child(live_tooltip(
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .shadow(vec![theme.card_shadow()])
+        .child(rocky_tooltip(
             "activity-pulse-bar:tooltip",
+            TooltipPlacement::Bottom,
             theme,
             vec![TooltipLine::text(pulse_tooltip(lang, &pulse))],
             inner,
@@ -215,7 +268,7 @@ mod tests {
             );
             assert_eq!(
                 style.box_shadow.as_deref(),
-                Some(&[theme.float_shadow()][..])
+                Some(&[theme.card_shadow()][..])
             );
         }
     }
@@ -254,6 +307,43 @@ mod tests {
             assert!(tick.origin.y >= origin.y);
             assert!(tick.bottom_right().x <= origin.x + px(canvas_w));
             assert!(tick.bottom_right().y <= origin.y + px(canvas_h));
+        }
+    }
+
+    #[test]
+    fn sparkline_quad_bars_stay_inside_canvas_and_scale_with_counts() {
+        let origin = point(px(12.0), px(8.0));
+        let canvas_w = 240.0;
+        let canvas_h = SPARK_H;
+        let plot_w = canvas_w - 2.0 * SPARK_PAD_X;
+        let plot_h = canvas_h - 2.0 * SPARK_PAD_Y;
+
+        let baseline =
+            spark_baseline_bounds(origin, canvas_w, canvas_h).expect("baseline quad exists");
+        assert_eq!(baseline.size.width, px(plot_w));
+        assert_eq!(baseline.size.height, px(SPARK_BASELINE_H));
+        assert!(baseline.origin.x >= origin.x);
+        assert!(baseline.bottom_right().y <= origin.y + px(canvas_h));
+
+        let mut p = Pulse::default();
+        p.counts[0] = 1;
+        p.counts[12] = 4;
+        p.counts[23] = 2;
+        let pts = pulse_points(&p, plot_w, plot_h);
+        let low = spark_bar_bounds(origin, canvas_w, canvas_h, plot_w, plot_h, pts[0]);
+        let peak = spark_bar_bounds(origin, canvas_w, canvas_h, plot_w, plot_h, pts[12]);
+        let mid = spark_bar_bounds(origin, canvas_w, canvas_h, plot_w, plot_h, pts[23]);
+
+        assert!(peak.size.height > mid.size.height);
+        assert!(mid.size.height > low.size.height);
+        assert!(low.size.height >= px(SPARK_MIN_BAR_H));
+        for bar in [low, peak, mid] {
+            assert!(bar.size.width >= px(SPARK_MIN_BAR_W));
+            assert!(bar.size.width <= px(SPARK_MAX_BAR_W));
+            assert!(bar.origin.x >= origin.x);
+            assert!(bar.origin.y >= origin.y);
+            assert!(bar.bottom_right().x <= origin.x + px(canvas_w));
+            assert!(bar.bottom_right().y <= origin.y + px(canvas_h));
         }
     }
 }

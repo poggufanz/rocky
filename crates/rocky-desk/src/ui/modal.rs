@@ -11,7 +11,7 @@ use gpui::{
 use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::motion;
 use crate::ui::settings_kit::one_line;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::TITLE_BAR_H;
 
 /// A 35% black overlay separates the page from the modal.
@@ -61,7 +61,7 @@ pub fn card_modal<T: 'static>(
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(6.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
@@ -71,10 +71,7 @@ pub fn card_modal<T: 'static>(
             s.bg(rgb(theme.bg_surface_hover))
                 .text_color(rgb(theme.text_primary))
         })
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .on_click(cx.listener(move |this, _, window, cx| on_close(this, window, cx)))
         .child(card_text(lang, &CardMsg::CloseCard));
 
@@ -89,11 +86,11 @@ pub fn card_modal<T: 'static>(
         .max_w(px(760.0))
         .max_h(relative(1.0))
         .bg(rgb(theme.bg_elevated))
-        .border_1()
+        .border_hairline()
         .border_color(rgb(theme.border_strong))
         .rounded(px(10.0))
         // Elevation marks the one layer above the page; nothing else casts it.
-        .shadow_lg()
+        .shadow(vec![theme.float_shadow()])
         .overflow_hidden()
         .child(
             div()
@@ -104,8 +101,8 @@ pub fn card_modal<T: 'static>(
                 .gap_2()
                 .px(px(10.0))
                 .py(px(8.0))
-                .border_b_1()
-                .border_color(rgb(theme.border_subtle))
+                .border_b_hairline()
+                .border_color(theme.border_subtle)
                 .child(div().flex().flex_1().min_w_0().child(leading))
                 .child(close),
         )
@@ -133,10 +130,12 @@ pub fn card_modal<T: 'static>(
         .justify_center()
         .items_center()
         .p(px(16.0))
-        .child(backdrop)
-        .child(motion::enter(
+        .child(motion::modal_scrim(
+            backdrop,
+            SharedString::from(format!("modal-scrim:{key}")),
+        ))
+        .child(motion::modal_enter(
             panel,
             SharedString::from(format!("modal-enter:{key}")),
-            0,
         ))
 }

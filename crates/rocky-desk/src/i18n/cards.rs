@@ -655,10 +655,10 @@ fn card_id(msg: &CardMsg) -> String {
             format!("Catatan sintaks · lokal · paket {pack}")
         }
         CardMsg::SyntaxNoteLive { pack } => {
-            format!("Catatan syntax · lokal · pack {pack}")
+            format!("Catatan sintaks · lokal · paket {pack}")
         }
         CardMsg::SyntaxNoteRecall { pack } => {
-            format!("Coba ingat · lokal · pack {pack}")
+            format!("Coba ingat · lokal · paket {pack}")
         }
         CardMsg::SyntaxNoteShowAnswer => "Tampilkan jawaban".to_string(),
         CardMsg::SyntaxRelationInRepo => "Di repo".to_string(),
@@ -680,7 +680,7 @@ fn card_id(msg: &CardMsg) -> String {
             format!("{} kandidat: {}", items.len(), candidate_list(items))
         }
         CardMsg::SyntaxRelationExternal { crate_name } => {
-            format!("Crate eksternal {crate_name}; tidak ada entri pack.")
+            format!("Crate eksternal {crate_name}; tidak ada entri paket.")
         }
         CardMsg::SyntaxRelationNotFound { files } => {
             format!("Tidak ditemukan di file yang diperiksa ({files} file).")

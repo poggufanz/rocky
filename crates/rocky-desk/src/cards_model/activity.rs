@@ -1,11 +1,15 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use rocky_proto::cards::{Card, CardStatus};
 use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 
-use super::{CardsModel, FileChip, StatusFilter, WorkspaceCards, repo_name, sanitize_single_line};
+use super::{
+    CardsModel, FileChip, StatusFilter, WorkspaceCards, card_repo_locator, repo_name,
+    sanitize_single_line,
+};
 use crate::atlas_model::{ProjectId, project_id};
 use crate::i18n::UiLang;
 use crate::now_model::{GraceEntry, GraceState, SessionLinger, session_title};
@@ -23,6 +27,7 @@ pub struct ActivitySummary {
     pub project_id: ProjectId,
     pub title: String,
     pub project: Option<String>,
+    pub project_locator: Option<String>,
     pub status: Status,
     pub updated_ms: u64,
 }
@@ -37,6 +42,7 @@ impl ActivitySummary {
             },
             title,
             project: repo_name(card),
+            project_locator: card_repo_locator(card),
             status: match card.status {
                 CardStatus::Open => Status::Working,
                 CardStatus::Done => Status::Done,
@@ -52,6 +58,7 @@ impl ActivitySummary {
             key: agent.key.clone(),
             title: session_title(agent, lang),
             project: agent_project_name(agent),
+            project_locator: agent_project_locator(agent),
             status: agent.status,
             updated_ms: agent.last_event_ms,
         }
@@ -69,8 +76,125 @@ pub struct ActivityRow {
 }
 
 /// One partition drives the list and both sets of filter counts.
+#[derive(Debug, Default)]
 pub(crate) struct ActivityGroups {
     groups: [Vec<ActivityRow>; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivityCacheKey {
+    history_rev: u64,
+    search_gen: u64,
+    search_rev: Option<u64>,
+    agents_rev: u64,
+    linger_rev: u64,
+    project: Option<ProjectId>,
+    session: Option<String>,
+    lang: UiLang,
+}
+
+/// Revision-based memoization cache for [`WorkspaceCards::activity`] and [`ActivityGroups`].
+///
+/// Rebuilds only when source revisions, scope, search state, language, or a cached
+/// linger expiry changes — zero allocations or sorting on scroll/hover frames.
+#[derive(Debug, Default)]
+pub(crate) struct ActivityCache {
+    key: Option<ActivityCacheKey>,
+    valid_until: Option<u64>,
+    groups: Rc<ActivityGroups>,
+    generation: u64,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl ActivityCache {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn groups(
+        &mut self,
+        cards: &WorkspaceCards,
+        lang: UiLang,
+        scope: (Option<&ProjectId>, Option<&str>),
+        agents: &BTreeMap<AgentKey, AgentStatus>,
+        agents_rev: u64,
+        linger: &SessionLinger,
+        now_ms: u64,
+    ) -> Rc<ActivityGroups> {
+        let history_rev = cards.history.revision();
+        let search_gen = cards.search_generation();
+        let search_rev = cards.search.as_ref().map(CardsModel::revision);
+        let linger_rev = linger.revision();
+        if !self.matches(
+            history_rev,
+            search_gen,
+            search_rev,
+            agents_rev,
+            linger_rev,
+            scope,
+            lang,
+            now_ms,
+        ) {
+            let rows = cards.activity(lang, scope, agents, linger, now_ms);
+            self.groups = Rc::new(ActivityGroups::new(rows));
+            self.valid_until = linger.next_expiry_after(now_ms);
+            self.key = Some(ActivityCacheKey {
+                history_rev,
+                search_gen,
+                search_rev,
+                agents_rev,
+                linger_rev,
+                project: scope.0.cloned(),
+                session: scope.1.map(str::to_owned),
+                lang,
+            });
+            self.generation = self.generation.wrapping_add(1);
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        Rc::clone(&self.groups)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn current(&self) -> Rc<ActivityGroups> {
+        Rc::clone(&self.groups)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        history_rev: u64,
+        search_gen: u64,
+        search_rev: Option<u64>,
+        agents_rev: u64,
+        linger_rev: u64,
+        (project, session): (Option<&ProjectId>, Option<&str>),
+        lang: UiLang,
+        now_ms: u64,
+    ) -> bool {
+        let Some(key) = self.key.as_ref() else {
+            return false;
+        };
+        if self.valid_until.is_some_and(|until| now_ms >= until) {
+            return false;
+        }
+        key.history_rev == history_rev
+            && key.search_gen == search_gen
+            && key.search_rev == search_rev
+            && key.agents_rev == agents_rev
+            && key.linger_rev == linger_rev
+            && key.project.as_ref() == project
+            && key.session.as_deref() == session
+            && key.lang == lang
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuilds(&self) -> usize {
+        self.rebuilds
+    }
 }
 
 impl ActivityGroups {
@@ -93,6 +217,19 @@ impl ActivityGroups {
         StatusFilter::ALL
             .into_iter()
             .zip([live + failed + done, live, failed, done])
+    }
+
+    pub(crate) fn counts_array(&self) -> [usize; 4] {
+        let [live, failed, done] = self.groups.each_ref().map(Vec::len);
+        [live + failed + done, live, failed, done]
+    }
+
+    pub(crate) fn slice(&self, group: StatusFilter) -> &[ActivityRow] {
+        match group {
+            StatusFilter::Live => &self.groups[0],
+            StatusFilter::Failed => &self.groups[1],
+            StatusFilter::Done | StatusFilter::All => &self.groups[2],
+        }
     }
 
     pub(crate) fn visible(
@@ -126,13 +263,42 @@ pub(crate) fn workspace_project(agent: &AgentStatus) -> ProjectId {
 }
 
 pub(crate) fn agent_project_name(agent: &AgentStatus) -> Option<String> {
+    if let Some(root) = agent.repo.main_root.as_deref() {
+        if let Some(formatted) = crate::ui::url_label::format_url(root) {
+            return Some(sanitize_single_line(&formatted.compact_title));
+        }
+        if let Some(seg) = root.split(['/', '\\']).rfind(|name| !name.is_empty()) {
+            let clean = seg
+                .strip_suffix(".git")
+                .or_else(|| seg.strip_suffix(".GIT"))
+                .unwrap_or(seg);
+            if !clean.is_empty() {
+                return Some(sanitize_single_line(clean));
+            }
+        }
+    }
+    if !agent.repo.name.is_empty() {
+        if let Some(formatted) = crate::ui::url_label::format_url(&agent.repo.name) {
+            return Some(sanitize_single_line(&formatted.compact_title));
+        }
+        return Some(sanitize_single_line(&agent.repo.name));
+    }
+    None
+}
+
+pub(crate) fn agent_project_locator(agent: &AgentStatus) -> Option<String> {
     agent
         .repo
         .main_root
         .as_deref()
-        .and_then(|root| root.split(['/', '\\']).rfind(|name| !name.is_empty()))
-        .or_else(|| (!agent.repo.name.is_empty()).then_some(agent.repo.name.as_str()))
-        .map(sanitize_single_line)
+        .or(agent.repo.root.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let name = agent.repo.name.trim();
+            (crate::ui::url_label::format_url(name).is_some()).then_some(name)
+        })
+        .map(str::to_string)
 }
 
 pub(crate) fn card_project(card: &Card) -> ProjectId {
@@ -318,5 +484,124 @@ impl CardsModel {
         }
         rows.sort_by_key(|row| Reverse(row.summary.updated_ms));
         rows
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use rocky_proto::cards::{CardStatus, Coverage, CoverageState, Importance};
+    use rocky_proto::pipe::ClientMsg;
+
+    fn sample_card(id: &str, root: &str, session_id: &str, started_ms: u64) -> Card {
+        Card {
+            v: 1,
+            card_id: id.into(),
+            rev: 1,
+            repo_id: "r".into(),
+            session_id: session_id.into(),
+            agent_id: String::new(),
+            agent_type: String::new(),
+            parent_card_id: None,
+            root: root.into(),
+            main_root: None,
+            branch: None,
+            status: CardStatus::Done,
+            started_ms,
+            ended_ms: Some(started_ms + 500),
+            prompt: format!("Prompt {id}"),
+            prompt_truncated: false,
+            importance: Importance::None,
+            blocks: Vec::new(),
+            more_count: 0,
+            reads: Vec::new(),
+            reads_more: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+            sequence: None,
+        }
+    }
+
+    #[test]
+    fn activity_cache_reuses_groups_and_invalidates_on_revisions_scope_search_and_lang() {
+        let mut cards = WorkspaceCards::default();
+        let req_id = match cards.history.request_first_page(1) {
+            ClientMsg::Cards { id, .. } => id,
+            _ => unreachable!(),
+        };
+        cards.history.on_cards(
+            req_id,
+            vec![
+                sample_card("c1", "/repo-a", "s1", 1_000),
+                sample_card("c2", "/repo-b", "s2", 2_000),
+            ],
+            None,
+            Vec::new(),
+        );
+        let agents = BTreeMap::new();
+        let linger = SessionLinger::default();
+        let mut cache = ActivityCache::default();
+
+        let g1 = cache.groups(&cards, UiLang::En, (None, None), &agents, 0, &linger, 5_000);
+        let g2 = cache.groups(&cards, UiLang::En, (None, None), &agents, 0, &linger, 6_000);
+        assert_eq!(cache.rebuilds(), 1);
+        assert!(Rc::ptr_eq(&g1, &g2));
+        assert_eq!(g1.rows().count(), 2);
+
+        // Scope change invalidates.
+        let repo_a = ProjectId(rocky_proto::paths::canonical_path("/repo-a", cfg!(windows)));
+        let g3 = cache.groups(
+            &cards,
+            UiLang::En,
+            (Some(&repo_a), None),
+            &agents,
+            0,
+            &linger,
+            6_000,
+        );
+        assert_eq!(cache.rebuilds(), 2);
+        assert_eq!(g3.rows().count(), 1);
+
+        // Language change invalidates.
+        let _ = cache.groups(
+            &cards,
+            UiLang::Id,
+            (Some(&repo_a), None),
+            &agents,
+            0,
+            &linger,
+            6_000,
+        );
+        assert_eq!(cache.rebuilds(), 3);
+
+        // Search change invalidates even before reply arrives (search_generation bumps).
+        let _ = cards.search("foo".into(), None, 2);
+        let _ = cache.groups(
+            &cards,
+            UiLang::Id,
+            (Some(&repo_a), None),
+            &agents,
+            0,
+            &linger,
+            6_000,
+        );
+        assert_eq!(cache.rebuilds(), 4);
+
+        // Agent revision change invalidates.
+        let _ = cache.groups(
+            &cards,
+            UiLang::Id,
+            (Some(&repo_a), None),
+            &agents,
+            1,
+            &linger,
+            6_000,
+        );
+        assert_eq!(cache.rebuilds(), 5);
     }
 }

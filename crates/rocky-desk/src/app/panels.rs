@@ -17,7 +17,7 @@ use crate::ui::consent::install_row;
 use crate::ui::harness_modal::{HarnessModal, HarnessPanel, harness_modal, harness_modal_leading};
 use crate::ui::modal::card_modal;
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::Tab;
 
 impl DeskView {
@@ -173,16 +173,16 @@ impl DeskView {
                     .px_3()
                     .py(px(2.0))
                     .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(theme.border_control))
+                    .border_hairline()
+                    .border_color(theme.border_control_rest)
                     .bg(rgb(theme.bg_surface))
                     .text_sm()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-                    .focus(|s| {
-                        s.border_color(rgb(theme.accent))
-                            .shadow(vec![theme.focus_ring()])
+                    .hover(|s| {
+                        s.bg(rgb(theme.bg_surface_hover))
+                            .border_color(theme.border_control_hover)
                     })
+                    .focus(|s| theme.focus_style(s))
                     .child(tr(lang, &label))
                     .on_click(cx.listener(move |this, _, _, cx| this.answer_autostart(yes, cx))),
             );

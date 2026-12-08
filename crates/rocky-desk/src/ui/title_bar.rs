@@ -11,8 +11,8 @@ use gpui::{
 use crate::cards_model::TooltipLine;
 use crate::i18n::{Msg, UiLang, tr};
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::{ThemeMode, ThemePalette};
-use crate::ui::tooltip::tooltip_view;
+use crate::ui::theme::{ThemeMode, ThemePalette, enter_frame_chrome};
+use crate::ui::tooltip::{TooltipPlacement, rocky_tooltip};
 pub use crate::workspace_model::Tab;
 
 /// Bar height; also the caption button height.
@@ -55,6 +55,8 @@ pub fn title_bar(
     theme: &ThemePalette,
     lang: UiLang,
     theme_mode: ThemeMode,
+    show_brand: bool,
+    keyboard_nav: bool,
     window: &Window,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -65,18 +67,23 @@ pub fn title_bar(
         .items_center()
         .w_full()
         .h(px(TITLE_BAR_H))
-        .bg(rgb(theme.bg_shell))
-        .child(drag(
+        .bg(rgb(theme.bg_shell));
+    if show_brand {
+        bar = bar.child(drag(
             brand(theme).id("title-brand").h_full().pl(px(7.0)).pr_3(),
             caption,
-        ))
+        ));
+    }
+    bar = bar
         .child(drag(div().id("title-drag").flex_1().h_full(), caption))
-        .child(theme_toggle(lang, theme_mode, on_toggle));
+        .child(theme_toggle(lang, theme_mode, keyboard_nav, on_toggle));
     if caption {
         bar = bar.child(caption_buttons(theme, window));
     }
     bar
 }
+
+pub(crate) const BRAND_WORDMARK: &str = "Rocky";
 
 fn brand(theme: &ThemePalette) -> Div {
     div()
@@ -99,7 +106,7 @@ fn brand(theme: &ThemePalette) -> Div {
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
-                .child("rocky"),
+                .child(BRAND_WORDMARK),
         )
 }
 
@@ -120,11 +127,13 @@ fn theme_toggle_id(mode: ThemeMode) -> SharedString {
 fn theme_toggle(
     lang: UiLang,
     mode: ThemeMode,
+    keyboard_nav: bool,
     on_theme_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     ThemeToggle {
         lang,
         mode,
+        keyboard_nav,
         on_theme_toggle,
     }
 }
@@ -133,11 +142,13 @@ fn theme_toggle(
 struct ThemeToggle<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
     lang: UiLang,
     mode: ThemeMode,
+    keyboard_nav: bool,
     on_theme_toggle: F,
 }
 
 impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeToggle<F> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let _chrome = enter_frame_chrome(self.keyboard_nav, window);
         let theme = self.mode.palette();
         let label = match self.mode {
             ThemeMode::Dark => Msg::UseLightTheme,
@@ -146,7 +157,7 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeTo
         let label = TooltipLine::text(format!("{} (t)", tr(self.lang, &label)));
         // Keep keyboard focus when the mode-specific id resets the tooltip state.
         let focus = window.use_state(cx, |_, cx| cx.focus_handle().tab_index(0).tab_stop(true));
-        kit::button(
+        let button = kit::button(
             theme,
             theme_toggle_id(self.mode),
             String::new(),
@@ -167,8 +178,14 @@ impl<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static> RenderOnce for ThemeTo
                 .path(theme_toggle_icon(self.mode))
                 .size(px(14.0))
                 .text_color(rgb(theme.text_secondary)),
+        );
+        rocky_tooltip(
+            "titlebar-theme-toggle:tooltip",
+            TooltipPlacement::Bottom,
+            theme,
+            vec![label],
+            button,
         )
-        .tooltip(move |window, cx| tooltip_view(theme, vec![label.clone()], window, cx))
     }
 }
 

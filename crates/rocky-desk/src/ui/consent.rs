@@ -8,20 +8,18 @@ use gpui::{
     SharedString, Stateful, Window, canvas, div, img, point, px, relative, rgb, svg,
 };
 
-use crate::cards_model::TooltipLine;
 use crate::consent_view::{
     ConsentModel, PlanFailure, PlanRow, Stage, consent_notes, plan_failure_msg,
 };
 use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr};
 use crate::setup_settings::home_short;
-use crate::ui::dither_bg::{DitherMode, dither_backdrop};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit::{self as kit, toggle_row};
 use crate::ui::sidebar::SidebarNavigation;
 use crate::ui::status::dot_el;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::title_bar::mark;
-use crate::ui::tooltip::{live_tooltip, mono_font};
+use crate::ui::tooltip::{TooltipSpec, live_tooltip_spec, mono_font};
 
 /// Window width below which the consent screen hides the right-hand example panel.
 pub const CONSENT_SPLIT_BELOW: f32 = 820.0;
@@ -522,17 +520,14 @@ fn cta_button(
         .min_w(px(24.0))
         .px(px(16.0))
         .rounded(px(CTA_RADIUS))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .bg(rgb(theme.cta_bg))
         .text_color(rgb(theme.cta_fg))
         .text_size(px(13.5))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if enabled {
         b = b
@@ -563,23 +558,23 @@ fn secondary_button(
         .min_w(px(24.0))
         .px(px(14.0))
         .rounded(px(CTA_RADIUS))
-        .border_1()
-        .border_color(rgb(theme.border_control))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_color(rgb(theme.text_primary))
         .text_size(px(13.5))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .focus(|s| {
-            s.border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
-        })
+        .focus(|s| theme.focus_style(s))
         .child(label);
     if enabled {
         b = b
             .tab_index(0)
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+            .hover(|s| {
+                s.bg(rgb(theme.bg_surface_hover))
+                    .border_color(theme.border_control_hover)
+            })
             .on_click(handler);
     } else {
         b = b.opacity(0.5);
@@ -605,10 +600,10 @@ fn plan_row(theme: &'static ThemePalette, idx: usize, row: &ConsentPlanRowView) 
                 .child(installed.clone()),
         );
     }
-    let path_cell = live_tooltip(
+    let path_cell = live_tooltip_spec(
         format!("consent-plan-path:{idx}:tooltip"),
         theme,
-        vec![TooltipLine::text(&row.path.tooltip)],
+        TooltipSpec::mono(&row.path.tooltip),
         div()
             .id(SharedString::from(format!("consent-plan-path:{idx}")))
             .w_full()
@@ -652,8 +647,8 @@ fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
         .py(px(2.0))
         .rounded_full()
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(dot_el(theme.status_done.dot).size(px(6.0)))
         .child(
             div()
@@ -679,7 +674,7 @@ fn brand_header(theme: &ThemePalette, lang: UiLang) -> Div {
                         .text_size(px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.text_primary))
-                        .child("rocky"),
+                        .child(crate::ui::title_bar::BRAND_WORDMARK),
                 ),
         )
         .child(pill)
@@ -702,7 +697,7 @@ fn editorial_panel_shell(
         .overflow_y_scroll()
         .bg(rgb(theme.bg_canvas))
         .px(px(if split { 32.0 } else { 20.0 }))
-        .py(px(if split { 28.0 } else { 20.0 }))
+        .py(px(if split { 28.0 } else { 14.0 }))
         .child(content);
     if let Some(scroll) = scroll {
         panel = panel.track_scroll(scroll);
@@ -851,7 +846,7 @@ fn editorial_panel<T: 'static>(
         );
     }
 
-    let mut scope = div().flex().flex_col().gap(px(8.0)).child(
+    let mut scope = div().flex().flex_col().flex_shrink_0().gap(px(8.0)).child(
         div()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
@@ -870,7 +865,7 @@ fn editorial_panel<T: 'static>(
     content = content.child(scope);
 
     if !view.setup_notes.is_empty() || !view.consent_notes.is_empty() {
-        let mut notes = div().flex().flex_col().gap(px(4.0));
+        let mut notes = div().flex().flex_col().flex_shrink_0().gap(px(4.0));
         for note in view.setup_notes.iter().chain(&view.consent_notes) {
             notes = notes.child(
                 div()
@@ -897,13 +892,21 @@ fn editorial_panel<T: 'static>(
             control.enabled,
             invoke_shared(&click),
         );
-        content = content.child(kit::group(
-            theme,
-            vec![track_control(control, true, row, click, nav, window, cx)],
-        ));
+        content = content.child(
+            kit::group(
+                theme,
+                vec![track_control(control, true, row, click, nav, window, cx)],
+            )
+            .flex_shrink_0(),
+        );
     }
 
-    let mut actions = div().flex().flex_wrap().items_center().gap(px(10.0));
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(10.0));
     for control in view
         .controls
         .iter()
@@ -944,7 +947,7 @@ fn step_marker(theme: &ThemePalette, kind: ExampleStepKind) -> Div {
             .justify_center()
             .flex_none()
             .bg(rgb(theme.bg_surface))
-            .border_1()
+            .border_hairline()
             .border_color(rgb(theme.border_strong))
             .child(
                 div()
@@ -992,7 +995,7 @@ fn step_marker(theme: &ThemePalette, kind: ExampleStepKind) -> Div {
             .justify_center()
             .flex_none()
             .bg(rgb(theme.status_done.bg))
-            .border_1()
+            .border_hairline()
             .border_color(rgb(theme.status_done.dot))
             .text_size(px(9.0))
             .line_height(relative(1.0))
@@ -1010,8 +1013,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
             .py(px(2.0))
             .rounded(px(6.0))
             .bg(rgb(theme.bg_surface_hover))
-            .border_1()
-            .border_color(rgb(theme.border_subtle))
+            .border_hairline()
+            .border_color(theme.border_subtle)
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_secondary))
@@ -1062,8 +1065,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .flex_col()
         .gap(px(4.0))
         .pt(px(10.0))
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -1097,8 +1100,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .flex_col()
         .gap(px(4.0))
         .pt(px(10.0))
-        .border_t_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_t_hairline()
+        .border_color(theme.border_subtle)
         .child(
             div()
                 .flex()
@@ -1140,8 +1143,8 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .p(px(16.0))
         .rounded(px(9.0))
         .bg(rgb(theme.bg_elevated))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .shadow(vec![theme.float_shadow()])
         .child(tag)
         .child(steps)
@@ -1149,7 +1152,7 @@ fn example_card(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
         .child(agent_said)
 }
 
-fn example_panel(theme: &ThemePalette, example: &ExampleEvidence, dither_phase: f32) -> Div {
+fn example_panel(theme: &ThemePalette, example: &ExampleEvidence) -> Div {
     div()
         .relative()
         .flex()
@@ -1162,14 +1165,9 @@ fn example_panel(theme: &ThemePalette, example: &ExampleEvidence, dither_phase: 
         .min_w_0()
         .p(px(24.0))
         .overflow_hidden()
-        .border_l_1()
-        .border_color(rgb(theme.border_subtle))
-        .bg(rgb(theme.bg_canvas))
-        .child(dither_backdrop(
-            DitherMode::SplitStrata,
-            theme.mode(),
-            dither_phase,
-        ))
+        .bg(rgb(theme.bg_shell))
+        .border_l_hairline()
+        .border_color(theme.border_subtle)
         .child(example_card(theme, example))
 }
 
@@ -1181,7 +1179,6 @@ pub(crate) fn consent_screen<T: 'static>(
     model: &ConsentModel,
     lang: UiLang,
     width: f32,
-    dither_phase: f32,
     home: Option<&str>,
     scroll: &ScrollHandle,
     window: &mut Window,
@@ -1202,7 +1199,7 @@ pub(crate) fn consent_screen<T: 'static>(
         on_action,
     ));
     if let Some(example) = &view.preview {
-        root = root.child(example_panel(theme, example, dither_phase));
+        root = root.child(example_panel(theme, example));
     }
     (root, nav)
 }
@@ -1250,6 +1247,20 @@ mod tests {
         assert!(consent_split(1120.0));
         assert!(consent_split(820.0));
         assert!(!consent_split(819.0));
+    }
+
+    #[test]
+    fn consent_example_panel_uses_calm_solid_shell_surface() {
+        let example = example_evidence(UiLang::En);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = mode.palette();
+            let mut panel = example_panel(theme, &example);
+            assert_eq!(
+                panel.style().background,
+                Some(gpui::Fill::from(gpui::Hsla::from(rgb(theme.bg_shell))))
+            );
+            assert_eq!(panel.style().border_color, Some(theme.border_subtle.into()));
+        }
     }
 
     #[test]

@@ -1037,6 +1037,8 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         last_target: None,
         cards: Default::default(),
         pulse_cache: Default::default(),
+        projects_cache: Default::default(),
+        activity_cache: Default::default(),
         linger: Default::default(),
         syntax_notes: SyntaxNoteModel::new(),
         syntax_glossary: SyntaxGlossaryModel::new(),
@@ -1061,6 +1063,19 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         earlier_open: false,
         harness_modal: Default::default(),
         last_clock_minute: 0,
+        last_slow_tick_ms: 0,
+        display_now_ms: 0,
+        detail_revision: 0,
+        syntax_revision: 0,
+        last_render_width: 1120.0,
+        last_render_height: 720.0,
+        last_motion_live: true,
+        last_maximized: false,
+        diff_list: default_diff_list_state(),
+        diff_list_key: None,
+        subviews: None,
+        tooltip_overlay: None,
+        last_overlay_blocking_tooltips: false,
         theme_pref: ThemePreference::Auto,
         os_theme: ThemeMode::Dark,
         theme_mode: ThemeMode::Dark,
@@ -1075,7 +1090,8 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         removed_copied_until: None,
         modal_focus: cx.focus_handle().tab_stop(false),
         root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
-        dither: DitherClock::default(),
+        keyboard_nav: false,
+        window_visible: true,
         removed_quit_at: None,
         home_dir: None,
         menu_stale: false,
@@ -1388,24 +1404,6 @@ fn overlay_keeps_close_and_back_behavior_while_side_uses_evidence_card() {
                 .inspector_placement(1020.0, desk.ctl.view),
             None
         );
-    });
-}
-
-#[test]
-fn shows_backdrop_follows_consent_split_width() {
-    with_test_desk_view(|desk| {
-        desk.ctl.view = View::Consent;
-        assert!(desk.shows_backdrop(1120.0));
-        assert!(desk.shows_backdrop(820.0));
-        assert!(!desk.shows_backdrop(819.0));
-        assert!(!desk.shows_backdrop(480.0));
-
-        desk.ctl.view = View::Removed;
-        assert!(!desk.shows_backdrop(1120.0));
-
-        desk.ctl.view = View::Agents;
-        assert!(desk.shows_backdrop(480.0));
-        assert!(desk.shows_backdrop(1120.0));
     });
 }
 
@@ -2917,4 +2915,630 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
         done.get(),
         "headless GPUI narrow Timeline Tab reveal test did not finish"
     );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn keyboard_nav_flag_enables_on_tab_and_clears_on_mouse_down() {
+    use gpui::AppContext as _;
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::TempDir::new().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let win = cx
+                .open_window(gpui::WindowOptions::default(), |_, cx| {
+                    cx.new(|cx| build_test_desk_view(&dir, cx))
+                })
+                .unwrap();
+            win.update(cx, |desk, window, cx| {
+                assert!(!desk.keyboard_nav);
+                let tab = gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("tab").unwrap(),
+                    is_held: false,
+                };
+                desk.on_root_key_at_width(
+                    &tab,
+                    &super::render::WorkspaceNav::default(),
+                    1120.0,
+                    window,
+                    cx,
+                );
+                assert!(desk.keyboard_nav, "Tab must enable keyboard_nav");
+                desk.on_pointer_down(cx);
+                assert!(
+                    !desk.keyboard_nav,
+                    "Pointer down must clear keyboard_nav so mouse clicks do not leave focus rings"
+                );
+            })
+            .unwrap();
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get(), "headless keyboard_nav test did not finish");
+}
+
+#[test]
+fn timeline_falls_back_to_latest_earlier_session_and_honors_active_sky_window() {
+    use crate::atlas_model::{ProjectId, SkyWindow};
+    use crate::flow_model::{SessionTab, session_tabs};
+
+    let now = 3_600_000_u64;
+    let sessions = vec![
+        SessionTab {
+            id: "s-older".into(),
+            title: "Older session".into(),
+            harness: Some("codex".into()),
+            status: Status::Done,
+            last_ms: now - 1_800_000, // 30m ago (outside 10m recent bucket, inside 2h)
+            last_step_ms: Some(now - 1_800_000),
+        },
+        SessionTab {
+            id: "s-oldest".into(),
+            title: "Oldest session".into(),
+            harness: Some("claude".into()),
+            status: Status::Done,
+            last_ms: now - 3_000_000,
+            last_step_ms: Some(now - 3_000_000),
+        },
+    ];
+    let tabs = session_tabs(&sessions, None, now);
+    assert!(tabs.selected.is_none());
+    let (resolved, earlier) = super::atlas_wiring::resolve_timeline_session(&tabs)
+        .expect("timeline must fall back to the newest Earlier session when recent is empty");
+    assert_eq!(resolved.id, "s-older");
+    assert!(earlier);
+
+    // Syncing timelines with the user's selected 2h window requests an idle session 30m old,
+    // whereas Min10 alone would skip it unless explicitly selected.
+    let (mut ctl, rx) = test_controller();
+    let project = ProjectId("/repos/rocky".into());
+    ctl.model.apply(working_snapshot(vec![test_agent(
+        "s-older",
+        Status::Idle,
+        now - 1_800_000,
+    )]));
+    ctl.sync_atlas_timelines(&project, Some(SkyWindow::Hours2), now, None);
+    let keys = drain_timelines(&rx);
+    assert!(
+        keys.iter().any(|key| key.session_id == "s-older"),
+        "expected 2h window sync to request 30m-old session timeline, got {keys:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn slow_tick_notifies_only_when_visible_and_relative_age_changes() {
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    with_test_desk_window(|desk, _window, cx| {
+        let base = 10_000_000u64;
+        desk.last_slow_tick_ms = base;
+        let req_id = match desk.cards.history.request_first_page(1) {
+            ClientMsg::Cards { id, .. } => id,
+            _ => unreachable!(),
+        };
+        let card = Card {
+            v: 1,
+            card_id: "c-age".into(),
+            rev: 1,
+            repo_id: "r".into(),
+            session_id: "s-age".into(),
+            agent_id: String::new(),
+            agent_type: String::new(),
+            parent_card_id: None,
+            root: "/repos/rocky".into(),
+            main_root: None,
+            branch: None,
+            status: CardStatus::Done,
+            started_ms: base - 10_000,
+            ended_ms: Some(base - 10_000),
+            prompt: "Age test".into(),
+            prompt_truncated: false,
+            importance: Importance::None,
+            blocks: Vec::new(),
+            more_count: 0,
+            reads: Vec::new(),
+            reads_more: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+            sequence: None,
+        };
+        desk.cards
+            .history
+            .on_cards(req_id, vec![card], None, vec![]);
+
+        // Hidden window never notifies.
+        assert!(!desk.on_slow_tick(false, base + 65_000, cx));
+
+        // 5 seconds later: card is 15s old (still "Just now") and in the same 5m pulse bucket.
+        assert!(!desk.on_slow_tick(true, base + 5_000, cx));
+
+        // Settings tab has no relative age text -> never notifies even after 2 minutes.
+        desk.ctl.view = View::Settings;
+        assert!(!desk.on_slow_tick(true, base + 120_000, cx));
+
+        // Back on Activity: crossing 60s ("Just now" -> "1m ago") notifies once.
+        desk.ctl.view = View::Agents;
+        assert!(desk.on_slow_tick(true, base + 55_000, cx));
+        // Another 5 seconds later (70s old -> still "1m ago") does not notify again.
+        assert!(!desk.on_slow_tick(true, base + 60_000, cx));
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn subviews_isolate_activity_scroll_hover_and_virtualize_100_cards() {
+    use gpui::{AnyWindowHandle, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        desk.viewport_override = Some((1120.0, 720.0));
+                        desk.workspace_state.set_inspector_open(true);
+                        let req_id = match desk.cards.history.request_first_page(1) {
+                            ClientMsg::Cards { id, .. } => id,
+                            _ => unreachable!(),
+                        };
+                        let now = super::now_ms();
+                        let cards: Vec<Card> = (0..100)
+                            .map(|i| Card {
+                                v: 1,
+                                card_id: format!("c-{i:03}"),
+                                rev: 1,
+                                repo_id: "r".into(),
+                                session_id: format!("s-{}", i % 10),
+                                agent_id: String::new(),
+                                agent_type: String::new(),
+                                parent_card_id: None,
+                                root: format!("/repos/repo-{}", i % 3),
+                                main_root: None,
+                                branch: Some("main".into()),
+                                status: if i % 10 == 0 {
+                                    CardStatus::Failed
+                                } else {
+                                    CardStatus::Done
+                                },
+                                started_ms: now.saturating_sub((i as u64 + 1) * 10_000),
+                                ended_ms: Some(now.saturating_sub((i as u64 + 1) * 10_000)),
+                                prompt: format!("Activity item {i}"),
+                                prompt_truncated: false,
+                                importance: Importance::None,
+                                blocks: Vec::new(),
+                                more_count: 0,
+                                reads: Vec::new(),
+                                reads_more: 0,
+                                flow: Vec::new(),
+                                flow_more: 0,
+                                outside_count: 0,
+                                coverage: Coverage {
+                                    state: CoverageState::Full,
+                                    reasons: Vec::new(),
+                                },
+                                sequence: None,
+                            })
+                            .collect();
+                        desk.cards
+                            .history
+                            .on_cards(req_id, cards, Some("next".into()), vec![]);
+                        desk
+                    })
+                })
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            // Frame 1: initial draw renders every subview once, virtualizing the 100-card feed.
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+
+            let (title_bar, rail, sidebar, subbar, pulse_bar, activity_feed, inspector, feed_list) =
+                handle
+                    .read_with(cx, |desk, _| {
+                        let sub = desk.subviews.as_ref().expect("subviews created");
+                        (
+                            sub.title_bar.clone(),
+                            sub.rail.clone(),
+                            sub.sidebar.clone(),
+                            sub.subbar.clone(),
+                            sub.pulse_bar.clone(),
+                            sub.activity_feed.clone(),
+                            sub.inspector.clone(),
+                            sub.activity_list_state.clone(),
+                        )
+                    })
+                    .unwrap();
+
+            let counts = |cx: &gpui::App| {
+                (
+                    title_bar.read(cx).renders,
+                    rail.read(cx).renders,
+                    sidebar.read(cx).renders,
+                    subbar.read(cx).renders,
+                    pulse_bar.read(cx).renders,
+                    activity_feed.read(cx).renders,
+                    inspector.read(cx).renders,
+                )
+            };
+            let first = counts(cx);
+            assert_eq!(first, (1, 1, 1, 1, 1, 1, 1));
+            let rendered_items = activity_feed.read(cx).last_rendered_item_count.get();
+            assert!(
+                rendered_items > 0 && rendered_items < 35,
+                "expected O(visible) virtualization for 100 cards, rendered {rendered_items} items"
+            );
+
+            // Frame 2: simulate scroll/hover inside ActivityFeedView (only activity_feed notified).
+            activity_feed.update(cx, |_, cx| cx.notify());
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let after_scroll_hover = counts(cx);
+            assert_eq!(
+                after_scroll_hover,
+                (1, 1, 1, 1, 1, 2, 1),
+                "scroll/hover in ActivityFeedView must NOT re-render sibling cached views"
+            );
+            let rendered_items_2 = activity_feed.read(cx).last_rendered_item_count.get();
+            assert!(
+                rendered_items_2 > 0 && rendered_items_2 < 35,
+                "virtualization must remain O(visible) on scroll/hover, rendered {rendered_items_2}"
+            );
+
+            // Frame 3: selecting a card updates ActivityFeedView + InspectorView immediately,
+            // while TitleBar, Rail, Sidebar, Subbar, and PulseBar stay cached.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_card_action(CardAction::OpenDetail("c-005".into()), window, cx);
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let after_select = counts(cx);
+            assert_eq!(after_select.0, 1, "TitleBar stays cached on card select");
+            assert_eq!(after_select.1, 1, "Rail stays cached on card select");
+            assert_eq!(after_select.2, 1, "Sidebar stays cached on card select");
+            assert_eq!(after_select.4, 1, "PulseBar stays cached on card select");
+            assert_eq!(
+                after_select.5, 3,
+                "ActivityFeedView re-renders for selection"
+            );
+            assert_eq!(
+                after_select.6, 2,
+                "InspectorView re-renders for selected card"
+            );
+
+            // Keyboard reveal of an off-screen card scrolls ListState past item 0.
+            handle
+                .update(cx, |desk, window, cx| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .unwrap()
+                        .activity_nav
+                        .borrow()
+                        .clone();
+                    assert_eq!(nav.rows.len(), 100);
+                    nav.focus_and_reveal(80, &desk.activity_scroll, window, cx);
+                })
+                .unwrap();
+            assert!(
+                feed_list.logical_scroll_top().item_ix > 0,
+                "scroll_to_reveal_item must advance virtual list to reveal row 80"
+            );
+
+            // Frame 4: switching filter updates SubbarView and ActivityFeedView cleanly.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(
+                        WorkspaceAction::Filter(StatusFilter::Failed),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let after_filter = counts(cx);
+            assert!(
+                after_filter.3 > after_select.3,
+                "SubbarView updates on filter"
+            );
+            assert!(
+                after_filter.5 > after_select.5,
+                "ActivityFeedView updates on filter"
+            );
+            let filtered_rows = handle
+                .read_with(cx, |desk, _| {
+                    desk.subviews
+                        .as_ref()
+                        .unwrap()
+                        .activity_nav
+                        .borrow()
+                        .rows
+                        .len()
+                })
+                .unwrap();
+            assert_eq!(filtered_rows, 10, "10 of 100 cards are Failed");
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn earlier_virtual_list_supports_full_keyboard_navigation_and_activation() {
+    use super::render::WorkspaceNav;
+    use gpui::{
+        AnyWindowHandle, AppContext, Application, Bounds, KeyDownEvent, Keystroke, WindowBounds,
+        WindowOptions, px, size,
+    };
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let now = super::now_ms();
+            let old_base = now.saturating_sub(2 * 60 * 60 * 1000);
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(1100.0), px(720.0)),
+                            cx,
+                        ))),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        cx.new(|cx| {
+                            let mut desk = build_test_desk_view(&dir, cx);
+                            desk.viewport_override = Some((1100.0, 720.0));
+                            let req_id = match desk.cards.history.request_first_page(1) {
+                                ClientMsg::Cards { id, .. } => id,
+                                _ => unreachable!(),
+                            };
+                            let cards: Vec<Card> = (0..18)
+                                .map(|i| Card {
+                                    v: 1,
+                                    card_id: format!("old-{i:02}"),
+                                    rev: 1,
+                                    repo_id: "r".into(),
+                                    session_id: format!("earlier-{i:02}"),
+                                    agent_id: String::new(),
+                                    agent_type: "claude-code".into(),
+                                    parent_card_id: None,
+                                    root: "/repos/rocky".into(),
+                                    main_root: None,
+                                    branch: Some("main".into()),
+                                    status: CardStatus::Done,
+                                    started_ms: old_base.saturating_sub(i as u64 * 60_000),
+                                    ended_ms: Some(old_base.saturating_sub(i as u64 * 60_000)),
+                                    prompt: format!("Earlier session {i:02}"),
+                                    prompt_truncated: false,
+                                    importance: Importance::None,
+                                    blocks: Vec::new(),
+                                    more_count: 0,
+                                    reads: Vec::new(),
+                                    reads_more: 0,
+                                    flow: Vec::new(),
+                                    flow_more: 0,
+                                    outside_count: 0,
+                                    coverage: Coverage {
+                                        state: CoverageState::Full,
+                                        reasons: Vec::new(),
+                                    },
+                                    sequence: None,
+                                })
+                                .collect();
+                            desk.cards.history.on_cards(req_id, cards, None, vec![]);
+                            desk.select_tab(Tab::Flow, window, cx);
+                            desk
+                        })
+                    },
+                )
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+            // Frame 1 initializes Timeline's active project; then toggle Earlier open like a user.
+            draw(cx);
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::ToggleEarlier, window, cx);
+                })
+                .unwrap();
+            draw(cx);
+
+            let (toggle_focus, earlier_handles) = handle
+                .read_with(cx, |desk, _| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .expect("subviews")
+                        .sidebar_nav
+                        .borrow()
+                        .clone()
+                        .expect("sidebar nav");
+                    let toggle = nav
+                        .focus_handle_of("sidebar-focus:flow-earlier-toggle")
+                        .expect("toggle handle")
+                        .clone();
+                    let handles = nav.earlier_focus_handles().to_vec();
+                    (toggle, handles)
+                })
+                .unwrap();
+            assert_eq!(
+                earlier_handles.len(),
+                18,
+                "all 18 Earlier sessions must have focus handles"
+            );
+
+            let send_key = |key: &str, shift: bool, cx: &mut gpui::App| {
+                let mut stroke = Keystroke::parse(key).unwrap();
+                stroke.modifiers.shift = shift;
+                let ev = KeyDownEvent {
+                    keystroke: stroke,
+                    is_held: false,
+                };
+                handle
+                    .update(cx, |desk, window, cx| {
+                        let nav = WorkspaceNav::default();
+                        desk.on_root_key_at_width(&ev, &nav, 1100.0, window, cx);
+                    })
+                    .unwrap();
+                draw(cx);
+            };
+
+            // Focus toggle, then Tab through every single Earlier session (including off-screen 10..18).
+            any_window
+                .update(cx, |_, window, _| toggle_focus.focus(window))
+                .unwrap();
+            draw(cx);
+
+            for (expected, earlier_handle) in earlier_handles.iter().enumerate() {
+                send_key("tab", false, cx);
+                let focused = any_window
+                    .update(cx, |_, window, _| earlier_handle.is_focused(window))
+                    .unwrap();
+                assert!(
+                    focused,
+                    "Tab step {expected} must focus Earlier session {expected}"
+                );
+            }
+
+            // ArrowUp steps backward inside the virtual list; Home jumps to first; Shift+Tab returns to toggle.
+            send_key("up", false, cx);
+            let prev_focused = any_window
+                .update(cx, |_, window, _| earlier_handles[16].is_focused(window))
+                .unwrap();
+            assert!(prev_focused, "ArrowUp must focus Earlier[16]");
+
+            send_key("home", false, cx);
+            let first_focused = any_window
+                .update(cx, |_, window, _| earlier_handles[0].is_focused(window))
+                .unwrap();
+            assert!(first_focused, "Home must focus the first Earlier session");
+
+            send_key("tab", true, cx);
+            let toggle_focused = any_window
+                .update(cx, |_, window, _| toggle_focus.is_focused(window))
+                .unwrap();
+            assert!(
+                toggle_focused,
+                "Shift+Tab from Earlier[0] must return to toggle"
+            );
+
+            // Re-enter via Tab, jump to End (off-screen Earlier[17]), and activate via Enter.
+            send_key("tab", false, cx);
+            send_key("end", false, cx);
+            let last_focused = any_window
+                .update(cx, |_, window, _| earlier_handles[17].is_focused(window))
+                .unwrap();
+            assert!(last_focused, "End must focus the last Earlier session");
+
+            // Backwards Tab landing on an earlier rendered row redirects to the true final session.
+            any_window
+                .update(cx, |_, window, _| earlier_handles[3].focus(window))
+                .unwrap();
+            handle
+                .update(cx, |desk, window, _| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .unwrap()
+                        .sidebar_nav
+                        .borrow()
+                        .clone()
+                        .unwrap();
+                    assert!(nav.reveal_focused_after_tab(true, &desk.sidebar_scroll, window));
+                    assert!(earlier_handles[17].is_focused(window));
+                })
+                .unwrap();
+
+            send_key("enter", false, cx);
+            let selected_session = handle
+                .read_with(cx, |desk, _| desk.workspace_state.session.clone())
+                .unwrap();
+            assert_eq!(
+                selected_session.as_deref(),
+                Some("earlier-17"),
+                "Enter on the focused off-screen Earlier session must select it"
+            );
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
 }

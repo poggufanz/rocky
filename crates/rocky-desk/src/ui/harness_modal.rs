@@ -12,13 +12,18 @@ use crate::setup_settings::{
 };
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::modal::modal_title;
+use crate::ui::notices::notice_known_path;
 use crate::ui::settings_kit as kit;
 use crate::ui::setup_settings::{
     OnAction, SettingsAction, action_button, error_line, weighted_button,
 };
 use crate::ui::sidebar::control;
-use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::tooltip_view;
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::tooltip::{TooltipPlacement, rocky_tooltip};
+use crate::ui::url_label::{
+    InlineTextStyle, format_local_notice_path, inline_url_or_path_text,
+    inline_url_or_path_text_with_known, url_chip,
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum HarnessModal {
@@ -171,12 +176,7 @@ fn harness_header(theme: &ThemePalette, lang: UiLang, row: &HarnessRow) -> Div {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
-                )
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
                 .child(kit::note_line(theme, summary)),
         )
         .child(kit::chip(theme, copy.into(), tone))
@@ -220,8 +220,8 @@ fn harness_detail<T: 'static>(
         .p_3()
         .rounded(px(8.0))
         .bg(rgb(theme.bg_surface))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .child(harness_header(theme, lang, row))
         .child(
             kit::toggle_row(
@@ -247,13 +247,28 @@ fn harness_detail<T: 'static>(
         ));
     }
     for (idx, path) in row.paths.iter().enumerate() {
-        let short = home_short(path, data.home);
-        let tip = TooltipLine::text(&short);
-        detail = detail.child(
-            kit::mono_line(theme, short)
-                .id(SharedString::from(format!("harness-path:{id}:{idx}")))
-                .tooltip(move |window, cx| tooltip_view(theme, vec![tip.clone()], window, cx)),
-        );
+        if let Some(target) = format_local_notice_path(path) {
+            detail = detail.child(div().flex().child(url_chip(
+                format!("harness-path:{id}:{idx}"),
+                theme,
+                lang,
+                &target,
+                TooltipPlacement::Top,
+                11.5,
+            )));
+        } else {
+            let short = home_short(path, data.home);
+            let tip = TooltipLine::text(path);
+            let line = kit::mono_line(theme, short)
+                .id(SharedString::from(format!("harness-path:{id}:{idx}")));
+            detail = detail.child(rocky_tooltip(
+                format!("harness-path:{id}:{idx}:tooltip"),
+                TooltipPlacement::Top,
+                theme,
+                vec![tip],
+                line,
+            ));
+        }
     }
     if let Some(version) = row.version_notice(lang) {
         detail = detail.child(kit::row(
@@ -336,25 +351,42 @@ fn harness_detail<T: 'static>(
             workspace_text(lang, "Diagnostics", "Diagnostik").into(),
             None,
         ));
-        for note in &row.diagnostics {
-            lines = lines.child(kit::note_line(
+        let diag_style = InlineTextStyle::body(12.0, theme.text_secondary);
+        for (idx, note) in row.diagnostics.iter().enumerate() {
+            let rendered = tr(lang, note);
+            lines = lines.child(inline_url_or_path_text_with_known(
+                &format!("harness-diag:{id}:{idx}"),
                 theme,
-                home_short_text(&tr(lang, note), data.home),
+                lang,
+                &rendered,
+                notice_known_path(note),
+                diag_style,
             ));
         }
-        for note in notes {
-            lines = lines.child(kit::note_line(theme, home_short_text(note, data.home)));
+        for (idx, note) in notes.iter().enumerate() {
+            lines = lines.child(inline_url_or_path_text(
+                &format!("harness-note:{id}:{idx}"),
+                theme,
+                lang,
+                note,
+                diag_style,
+            ));
         }
         if let Some(path) = fallback_foreign {
-            lines = lines.child(kit::note_line(
+            let rendered = tr(
+                lang,
+                &Msg::Setup(SetupMsg::Foreign {
+                    harness: harness_name(&row.harness),
+                    path: path.clone(),
+                }),
+            );
+            lines = lines.child(inline_url_or_path_text_with_known(
+                &format!("harness-foreign:{id}"),
                 theme,
-                tr(
-                    lang,
-                    &Msg::Setup(SetupMsg::Foreign {
-                        harness: harness_name(&row.harness),
-                        path: home_short(path, data.home),
-                    }),
-                ),
+                lang,
+                &rendered,
+                Some(path.as_str()),
+                diag_style,
             ));
         }
         if let Some(error) = error {

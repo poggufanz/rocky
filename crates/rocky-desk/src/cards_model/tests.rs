@@ -319,6 +319,7 @@ fn sample_activity_row(id: &str, status: Status, updated_ms: u64) -> ActivityRow
             project_id: ProjectId("/work/rocky".into()),
             title: format!("Task {id}"),
             project: Some("rocky".into()),
+            project_locator: Some("/work/rocky".into()),
             status,
             updated_ms,
         },

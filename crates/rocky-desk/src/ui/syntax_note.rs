@@ -25,8 +25,9 @@ use crate::syntax_glossary_model::SyntaxGlossaryModel;
 use crate::syntax_note_model::{FrameSlot, note_pack};
 use crate::ui::cards_view::OnCardAction;
 use crate::ui::settings_kit as kit;
-use crate::ui::theme::ThemePalette;
-use crate::ui::tooltip::{mono_font, tooltip_view};
+use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
+use crate::ui::url_label::{InlineTextStyle, format_url, inline_url_text, url_chip};
 
 /// Wire ids of the Rust path and import concepts (`rocky-facts` `SyntaxConceptId` 35 to 37).
 ///
@@ -248,7 +249,7 @@ fn relation_row(
     note_id: &str,
     idx: usize,
     row: &RelationRow,
-) -> Stateful<Div> {
+) -> impl IntoElement {
     let mut tip_parts = Vec::new();
     if !row.label.is_empty() {
         tip_parts.push(row.label.as_str());
@@ -268,8 +269,7 @@ fn relation_row(
         .items_center()
         .gap_2()
         .min_w_0()
-        .px_1()
-        .tooltip(move |window, cx| tooltip_view(theme, vec![tip.clone()], window, cx));
+        .px_1();
     // The label cell stays even when empty so a doc row lines up under the rows above it.
     line = line.child(
         div()
@@ -292,7 +292,7 @@ fn relation_row(
                 .child(row.head.clone()),
         );
     }
-    line.child(
+    let line = line.child(
         div()
             .flex_1()
             .min_w_0()
@@ -300,6 +300,13 @@ fn relation_row(
             .text_size(px(11.5))
             .text_color(rgb(theme.text_secondary))
             .child(row.detail.clone()),
+    );
+    rocky_tooltip(
+        format!("syntax-relation:{note_id}:{idx}:tooltip"),
+        TooltipPlacement::Top,
+        theme,
+        vec![tip],
+        line,
     )
 }
 
@@ -368,15 +375,21 @@ pub(crate) fn live_syntax_note<T: 'static>(
             let Some((title, summary, best_practice)) = glossary.text(*concept, lang) else {
                 continue;
             };
+            let link = glossary
+                .entry(*concept)
+                .map(|entry| entry.link.as_str())
+                .filter(|link| !link.trim().is_empty());
             // The ack charges what this frame draws, not what the note could have explained.
             drawn.push(*concept);
             concept_rows = concept_rows.child(concept_row(
                 theme,
+                lang,
                 &note_id,
                 *concept,
                 title,
                 summary,
                 best_practice,
+                link,
                 open == Some(*concept),
                 cx,
                 on_action,
@@ -397,8 +410,8 @@ pub(crate) fn live_syntax_note<T: 'static>(
         .gap_1()
         .p_2()
         .rounded(px(8.0))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_subtle)
         .bg(rgb(theme.bg_elevated))
         .child(
             div()
@@ -417,26 +430,20 @@ pub(crate) fn live_syntax_note<T: 'static>(
                 )
                 .child(close_button(theme, lang, note_id.clone(), cx, on_action)),
         )
-        .child(
-            div().flex().w_full().min_w_0().child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono_font())
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme.text_primary))
-                    .child(format!("{}:{}", note.file_rel, note.line_no)),
-            ),
-        )
-        .child(
+        .child(kit::one_line(
+            format!("{}:{}", note.file_rel, note.line_no),
             div()
-                .min_w_0()
-                .truncate()
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_primary)),
+        ))
+        .child(kit::one_line(
+            note.line.clone(),
+            div()
                 .font_family(mono_font())
                 .text_size(px(12.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(note.line.clone()),
-        );
+                .text_color(rgb(theme.text_secondary)),
+        ));
     if let Some(concept) = recall {
         panel = panel.child(
             div()
@@ -506,12 +513,14 @@ pub(crate) fn live_syntax_note<T: 'static>(
 /// One concept: its title and summary, plus the best practice once the row is open.
 #[allow(clippy::too_many_arguments)]
 fn concept_row<T: 'static>(
-    theme: &ThemePalette,
+    theme: &'static ThemePalette,
+    lang: UiLang,
     note_id: &str,
     concept: u8,
     title: &str,
     summary: &str,
     best_practice: &str,
+    link: Option<&str>,
     expanded: bool,
     cx: &mut Context<T>,
     on_action: OnCardAction<T>,
@@ -523,23 +532,35 @@ fn concept_row<T: 'static>(
         .child(
             div()
                 .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary))
                 .child(title.to_string()),
         )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(summary.to_string()),
-        );
+        .child(inline_url_text(
+            &format!("syntax-summary:{note_id}:{concept}"),
+            theme,
+            lang,
+            summary,
+            InlineTextStyle::body(11.5, theme.text_secondary),
+        ));
     if expanded {
-        body = body.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(rgb(theme.text_primary))
-                .child(best_practice.to_string()),
-        );
+        body = body.child(inline_url_text(
+            &format!("syntax-practice:{note_id}:{concept}"),
+            theme,
+            lang,
+            best_practice,
+            InlineTextStyle::body(11.5, theme.text_primary),
+        ));
+        if let Some(target) = link.and_then(format_url) {
+            body = body.child(div().flex().pt(px(2.0)).child(url_chip(
+                format!("syntax-doc:{note_id}:{concept}"),
+                theme,
+                lang,
+                &target,
+                TooltipPlacement::Top,
+                11.0,
+            )));
+        }
     }
     let note_id = note_id.to_string();
     let mut row = div()
@@ -549,14 +570,16 @@ fn concept_row<T: 'static>(
         .tab_index(0)
         .flex()
         .flex_col()
+        .justify_center()
+        .min_h(px(24.0))
         .px_1()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
+        .border_hairline()
         .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-        .focus(|style| style.border_color(rgb(theme.accent)))
+        .focus(|style| theme.focus_style(style))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
@@ -592,18 +615,29 @@ fn show_answer_button<T: 'static>(
     let clicked_id = note_id.clone();
     div()
         .id(SharedString::from(format!("syntax-note-reveal:{note_id}")))
+        .tab_index(0)
+        .flex()
         .flex_none()
+        .items_center()
+        .justify_center()
+        .min_w(px(24.0))
+        .min_h(px(24.0))
         .px_2()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_subtle))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
+        .hover(|style| {
+            style
+                .bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
+        })
+        .focus(|style| theme.focus_style(style))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
@@ -639,19 +673,19 @@ fn close_button<T: 'static>(
         .px_2()
         .py_1()
         .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(theme.border_control))
+        .border_hairline()
+        .border_color(theme.border_control_rest)
         .bg(rgb(theme.bg_surface))
         .text_size(px(12.0))
         .whitespace_nowrap()
         .text_color(rgb(theme.text_primary))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme.bg_surface_hover)))
-        .focus(|style| {
+        .hover(|style| {
             style
-                .border_color(rgb(theme.accent))
-                .shadow(vec![theme.focus_ring()])
+                .bg(rgb(theme.bg_surface_hover))
+                .border_color(theme.border_control_hover)
         })
+        .focus(|style| theme.focus_style(style))
         // MouseDown must not focus the row or arm its drag-open; only then is the click clean.
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
