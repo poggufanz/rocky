@@ -67,6 +67,7 @@ pub enum DeskConfigUiAction {
 }
 
 /// Client-side state for Protocol v11 Settings (`ConfigState` & `PackList`).
+#[derive(Default)]
 pub struct DeskConfigModel {
     config: Option<PublicDeskConfig>,
     packs: Vec<PackSummary>,
@@ -85,28 +86,6 @@ pub struct DeskConfigModel {
     byok_key_buf: SearchInput,
     jev_key_buf: SearchInput,
     openrouter_key_buf: SearchInput,
-}
-
-impl Default for DeskConfigModel {
-    fn default() -> Self {
-        Self {
-            config: None,
-            packs: Vec::new(),
-            packs_loaded: false,
-            pending_config_get: None,
-            pending_config_set: None,
-            pending_pack_list: None,
-            pending_pack_acts: BTreeMap::new(),
-            config_error: None,
-            packs_error: None,
-            ai_model_draft: SearchInput::default(),
-            byok_endpoint_draft: SearchInput::default(),
-            byok_model_draft: SearchInput::default(),
-            byok_key_buf: SearchInput::default(),
-            jev_key_buf: SearchInput::default(),
-            openrouter_key_buf: SearchInput::default(),
-        }
-    }
 }
 
 impl fmt::Debug for DeskConfigModel {

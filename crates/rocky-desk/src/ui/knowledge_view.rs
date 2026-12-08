@@ -333,6 +333,7 @@ fn repo_scope_row<T: 'static>(
 }
 
 /// Renders the Knowledge Explorer search box and status filter pills.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn knowledge_controls<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,

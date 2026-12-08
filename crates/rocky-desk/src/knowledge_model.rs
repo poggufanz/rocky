@@ -85,7 +85,7 @@ pub enum KnowledgeDetailState {
     #[default]
     Empty,
     Loading(String),
-    Ready(KnowledgeDetail),
+    Ready(Box<KnowledgeDetail>),
     Error {
         item_id: String,
         error: KnowledgeError,
@@ -339,11 +339,7 @@ impl KnowledgeModel {
 
     /// Returns `true` once the 250 ms search debounce fires and the query differs from last applied.
     pub fn poll_search_debounce(&mut self, now_ms: u64) -> bool {
-        if self.search_debounce.take(now_ms) && self.search.text != self.applied_search {
-            true
-        } else {
-            false
-        }
+        self.search_debounce.take(now_ms) && self.search.text != self.applied_search
     }
 
     /// Clears inspector selection and detail state.
@@ -542,7 +538,7 @@ impl KnowledgeModel {
                 }
                 self.pending_detail = None;
                 if self.selected_id.as_deref() == Some(detail.id.as_str()) {
-                    self.detail = KnowledgeDetailState::Ready(detail.clone());
+                    self.detail = KnowledgeDetailState::Ready(Box::new(detail.clone()));
                     effect.changed = true;
                     self.bump();
                 }
@@ -873,7 +869,10 @@ mod tests {
             },
             true,
         );
-        assert_eq!(model.detail(), &KnowledgeDetailState::Ready(detail));
+        assert_eq!(
+            model.detail(),
+            &KnowledgeDetailState::Ready(Box::new(detail))
+        );
 
         let act_req = model
             .build_act(
