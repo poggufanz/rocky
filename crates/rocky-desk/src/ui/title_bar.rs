@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use gpui::prelude::*;
 use gpui::{
     App, ClickEvent, CursorStyle, Decorations, Div, FontWeight, Image, ImageFormat, MouseButton,
-    Pixels, Point, RenderOnce, ResizeEdge, SharedString, Size, Stateful, Tiling, Window,
+    Pixels, Point, RenderOnce, ResizeEdge, SharedString, Size, Stateful, Svg, Tiling, Window,
     WindowControlArea, WindowControls, div, img, px, rgb, svg,
 };
 
@@ -26,16 +26,17 @@ pub const CLIENT_CORNER_RADIUS: f32 = 10.0;
 const BRAND_SLOT_W: f32 = 40.0;
 const BRAND_MARK_SIZE: f32 = 26.0;
 const CAPTION_W: f32 = 46.0;
-const LINUX_CAPTION_ICON_SIZE: f32 = 13.0;
+const CAPTION_ICON_SIZE: f32 = 13.0;
 /// Windows' own close-hover red; white glyph on it is 5.7:1.
 const CLOSE_HOVER_BG: u32 = 0xC42B1C;
+const CLOSE_HOVER_FG: u32 = 0xFFFFFF;
 
 /// How window chrome (drag strip and caption buttons) is handled for the current window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptionMode {
     /// Native OS server-side title bar (macOS, or Linux when WM/compositor enforces SSD).
     Native,
-    /// Windows custom caption using `WindowControlArea` hit-testing and Segoe MDL2 glyphs.
+    /// Windows custom caption using `WindowControlArea` hit-testing and SVG caption buttons.
     Windows,
     /// Linux client-side decorations (`Decorations::Client`) with interactive drag,
     /// double-click zoom, right-click window menu, and SVG caption buttons.
@@ -370,16 +371,59 @@ fn drag(el: Stateful<Div>, caption: CaptionMode, controls: WindowControls) -> St
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptionButtonColors {
+    icon_rest: u32,
+    icon_hover: u32,
+    bg_hover: u32,
+}
+
+const fn caption_button_colors(theme: &ThemePalette, close: bool) -> CaptionButtonColors {
+    if close {
+        CaptionButtonColors {
+            icon_rest: theme.text_secondary,
+            icon_hover: CLOSE_HOVER_FG,
+            bg_hover: CLOSE_HOVER_BG,
+        }
+    } else {
+        CaptionButtonColors {
+            icon_rest: theme.text_secondary,
+            icon_hover: theme.text_primary,
+            bg_hover: theme.bg_surface_hover,
+        }
+    }
+}
+
+fn caption_max_icon(maximized: bool) -> &'static str {
+    if maximized {
+        "icons/window-restore.svg"
+    } else {
+        "icons/window-maximize.svg"
+    }
+}
+
+/// Builds a caption button SVG icon with an explicit `text_color` on the `Svg`
+/// element itself. GPUI's `Svg::paint` reads `style.text.color` directly rather
+/// than inheriting from a parent `div`, so omitting it skips painting entirely.
+fn caption_icon(
+    theme: &ThemePalette,
+    group_id: &'static str,
+    icon_path: &'static str,
+    close: bool,
+) -> Svg {
+    let colors = caption_button_colors(theme, close);
+    svg()
+        .path(icon_path)
+        .size(px(CAPTION_ICON_SIZE))
+        .flex_shrink_0()
+        .text_color(rgb(colors.icon_rest))
+        .group_hover(group_id, move |s| s.text_color(rgb(colors.icon_hover)))
+}
+
 /// Minimize, maximize or restore, and close. Windows handles the clicks as
 /// its own caption buttons, so close still goes through the desk's close
 /// handler (hide to tray) and snap layouts still show on maximize hover.
 fn windows_caption_buttons(theme: &ThemePalette, window: &Window) -> Div {
-    // Segoe MDL2 Assets ships with Windows 10 and 11; these are its caption glyphs.
-    let max_glyph = if window.is_maximized() {
-        "\u{E923}"
-    } else {
-        "\u{E922}"
-    };
     div()
         .flex()
         .flex_none()
@@ -387,21 +431,21 @@ fn windows_caption_buttons(theme: &ThemePalette, window: &Window) -> Div {
         .child(windows_caption_button(
             theme,
             "caption-min",
-            "\u{E921}",
+            "icons/window-minimize.svg",
             WindowControlArea::Min,
             false,
         ))
         .child(windows_caption_button(
             theme,
             "caption-max",
-            max_glyph,
+            caption_max_icon(window.is_maximized()),
             WindowControlArea::Max,
             false,
         ))
         .child(windows_caption_button(
             theme,
             "caption-close",
-            "\u{E8BB}",
+            "icons/window-close.svg",
             WindowControlArea::Close,
             true,
         ))
@@ -410,35 +454,22 @@ fn windows_caption_buttons(theme: &ThemePalette, window: &Window) -> Div {
 fn windows_caption_button(
     theme: &ThemePalette,
     id: &'static str,
-    glyph: &'static str,
+    icon_path: &'static str,
     area: WindowControlArea,
     close: bool,
 ) -> Stateful<Div> {
-    let button = div()
+    let colors = caption_button_colors(theme, close);
+    div()
         .id(SharedString::from(id))
+        .group(id)
         .flex()
         .items_center()
         .justify_center()
         .w(px(CAPTION_W))
         .h_full()
-        .font_family("Segoe MDL2 Assets")
-        .text_size(px(10.0))
-        .text_color(rgb(theme.text_primary))
         .window_control_area(area)
-        .child(glyph);
-    if close {
-        button.hover(|s| s.bg(rgb(CLOSE_HOVER_BG)).text_color(gpui::white()))
-    } else {
-        button.hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-    }
-}
-
-fn linux_max_icon(maximized: bool) -> &'static str {
-    if maximized {
-        "icons/window-restore.svg"
-    } else {
-        "icons/window-maximize.svg"
-    }
+        .hover(move |s| s.bg(rgb(colors.bg_hover)))
+        .child(caption_icon(theme, id, icon_path, close))
 }
 
 /// Linux client-side caption buttons backed by crisp SVG icons and GPUI window
@@ -466,7 +497,7 @@ fn linux_caption_buttons(
         row = row.child(linux_caption_button(
             theme,
             "caption-max",
-            linux_max_icon(window.is_maximized()),
+            caption_max_icon(window.is_maximized()),
             false,
             false,
             |window, _| window.zoom_window(),
@@ -491,28 +522,23 @@ fn linux_caption_button(
     round_top_right: bool,
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let colors = caption_button_colors(theme, close);
     let mut button = div()
         .id(SharedString::from(id))
+        .group(id)
         .flex()
         .items_center()
         .justify_center()
         .w(px(CAPTION_W))
         .h_full()
-        .text_color(rgb(theme.text_secondary))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| on_press(window, cx))
-        .child(svg().path(icon_path).size(px(LINUX_CAPTION_ICON_SIZE)));
+        .hover(move |s| s.bg(rgb(colors.bg_hover)))
+        .child(caption_icon(theme, id, icon_path, close));
     if round_top_right {
         button = button.rounded_tr(px(CLIENT_CORNER_RADIUS));
     }
-    if close {
-        button.hover(|s| s.bg(rgb(CLOSE_HOVER_BG)).text_color(gpui::white()))
-    } else {
-        button.hover(|s| {
-            s.bg(rgb(theme.bg_surface_hover))
-                .text_color(rgb(theme.text_primary))
-        })
-    }
+    button
 }
 
 #[cfg(test)]
@@ -536,9 +562,60 @@ mod tests {
     }
 
     #[test]
-    fn linux_max_icon_switches_between_maximize_and_restore() {
-        assert_eq!(linux_max_icon(false), "icons/window-maximize.svg");
-        assert_eq!(linux_max_icon(true), "icons/window-restore.svg");
+    fn caption_max_icon_switches_between_maximize_and_restore() {
+        assert_eq!(caption_max_icon(false), "icons/window-maximize.svg");
+        assert_eq!(caption_max_icon(true), "icons/window-restore.svg");
+    }
+
+    #[test]
+    fn caption_icon_sets_explicit_text_color_for_light_and_dark() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = mode.palette();
+            for (id, path, close) in [
+                ("caption-min", "icons/window-minimize.svg", false),
+                ("caption-max", "icons/window-maximize.svg", false),
+                ("caption-max", "icons/window-restore.svg", false),
+                ("caption-close", "icons/window-close.svg", true),
+            ] {
+                let colors = caption_button_colors(theme, close);
+                let mut icon = caption_icon(theme, id, path, close);
+                assert_eq!(
+                    icon.style().text.as_ref().and_then(|t| t.color),
+                    Some(rgb(colors.icon_rest).into()),
+                    "{mode:?} {path} must set explicit text_color on Svg so GPUI paints it"
+                );
+            }
+
+            let _win_btn = windows_caption_button(
+                theme,
+                "caption-close",
+                "icons/window-close.svg",
+                WindowControlArea::Close,
+                true,
+            );
+            let _linux_btn = linux_caption_button(
+                theme,
+                "caption-close",
+                "icons/window-close.svg",
+                true,
+                true,
+                |_, _| {},
+            );
+        }
+    }
+
+    #[test]
+    fn caption_button_colors_meet_contrast_in_light_and_dark_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = mode.palette();
+            let regular = caption_button_colors(theme, false);
+            crate::ui::theme::assert_contrast(regular.icon_rest, theme.bg_shell, 4.5);
+            crate::ui::theme::assert_contrast(regular.icon_hover, regular.bg_hover, 4.5);
+
+            let close = caption_button_colors(theme, true);
+            crate::ui::theme::assert_contrast(close.icon_rest, theme.bg_shell, 4.5);
+            crate::ui::theme::assert_contrast(close.icon_hover, close.bg_hover, 4.5);
+        }
     }
 
     #[test]

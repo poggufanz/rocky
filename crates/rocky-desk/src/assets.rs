@@ -246,6 +246,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desk_assets_window_control_and_badge_icons_use_tintable_svg_format() {
+        for path in [
+            "icons/sun.svg",
+            "icons/moon.svg",
+            "icons/x.svg",
+            "icons/check.svg",
+            "icons/window-minimize.svg",
+            "icons/window-maximize.svg",
+            "icons/window-restore.svg",
+            "icons/window-close.svg",
+        ] {
+            let bytes = DeskAssets.load(path).unwrap().expect(path);
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            let (root, body) = svg.split_once('>').expect("SVG opening tag");
+            for required in [
+                "xmlns=\"http://www.w3.org/2000/svg\"",
+                "viewBox=\"0 0 24 24\"",
+                "fill=\"none\"",
+                "stroke=\"currentColor\"",
+                "stroke-linecap=\"round\"",
+            ] {
+                assert!(root.contains(required), "{path} missing {required}");
+            }
+            for (attr, allowed) in [("fill=", "\"none\""), ("stroke=", "\"currentColor\"")] {
+                assert!(
+                    svg.split(attr)
+                        .skip(1)
+                        .all(|value| value.starts_with(allowed)),
+                    "{path} overrides {attr}{allowed}"
+                );
+            }
+            assert!(
+                body.contains("<path") || body.contains("<rect") || body.contains("<circle"),
+                "{path} has no drawable SVG primitives"
+            );
+            assert!(svg.trim_end().ends_with("</svg>"));
+        }
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires a Windows desktop"]
