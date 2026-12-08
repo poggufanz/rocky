@@ -10,7 +10,7 @@ import { CliUsageError } from "../commands/cli-args.js";
 import { why } from "../commands/dictionary.js";
 import { PROPOSE_RULE_STDIN_CAP_BYTES, proposeRuleHook } from "../commands/propose-rule.js";
 import { listProposalTriageEntries } from "../core/dictionary.js";
-import { proposeRuleDisabled, proposeRuleEnabled } from "../core/mcp-write-input.js";
+import { proposeRuleDisabled, proposeRuleEnabled, proposeRuleEnvOverride } from "../core/mcp-write-input.js";
 import { loadMemory, type RationaleRecord } from "../core/memory-read.js";
 import { validateOutputLine } from "../ui/phrases.js";
 
@@ -87,6 +87,16 @@ test("proposeRuleEnabled is on by default and honors per-tool and MCP write kill
   writeFileSync(join(home, "mcp-write-off"), "");
   assert.equal(proposeRuleEnabled({}, home), false);
   assert.equal(proposeRuleEnabled({ ROCKY_PROPOSE_RULE: "on" }, home), false);
+});
+
+test("proposeRuleEnvOverride reports env locks and returns undefined for local control", () => {
+  assert.equal(proposeRuleEnvOverride({}), undefined);
+  assert.equal(proposeRuleEnvOverride({ ROCKY_MCP_WRITE: "on" }), undefined);
+  assert.equal(proposeRuleEnvOverride({ ROCKY_PROPOSE_RULE: "other" }), undefined);
+  assert.equal(proposeRuleEnvOverride({ ROCKY_PROPOSE_RULE: "on" }), true);
+  assert.equal(proposeRuleEnvOverride({ ROCKY_PROPOSE_RULE: "off" }), false);
+  assert.equal(proposeRuleEnvOverride({ ROCKY_MCP_WRITE: "off" }), false);
+  assert.equal(proposeRuleEnvOverride({ ROCKY_MCP_WRITE: "off", ROCKY_PROPOSE_RULE: "on" }), false);
 });
 
 test("hook declines when disabled by kill switch and writes nothing", (t) => {

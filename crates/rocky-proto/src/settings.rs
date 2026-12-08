@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_VERSION: u32 = 1;
+pub const CURRENT_ONBOARDING_VERSION: u32 = 1;
 
 fn default_true() -> bool {
     true
@@ -34,6 +35,10 @@ pub struct Settings {
     pub syntax_notes_in_diff: bool,
     #[serde(default = "default_true")]
     pub syntax_notes_live: bool,
+    #[serde(default)]
+    pub onboarding_version: u32,
+    #[serde(default)]
+    pub onboarding_dismissed_version: u32,
 }
 
 impl Default for Settings {
@@ -52,6 +57,8 @@ impl Default for Settings {
             translate_quotes: false,
             syntax_notes_in_diff: true,
             syntax_notes_live: true,
+            onboarding_version: 0,
+            onboarding_dismissed_version: 0,
         }
     }
 }
@@ -64,7 +71,7 @@ mod tests {
     fn default_settings_wire_matches_spec() {
         assert_eq!(
             serde_json::to_string(&Settings::default()).unwrap(),
-            r#"{"v":1,"subagent_tree":true,"history":true,"tool_text":true,"cards":true,"notify_needs_you":true,"notify_failed":true,"notify_done":true,"lang":"auto","autostart_asked":false,"translate_quotes":false,"syntax_notes_in_diff":true,"syntax_notes_live":true}"#
+            r#"{"v":1,"subagent_tree":true,"history":true,"tool_text":true,"cards":true,"notify_needs_you":true,"notify_failed":true,"notify_done":true,"lang":"auto","autostart_asked":false,"translate_quotes":false,"syntax_notes_in_diff":true,"syntax_notes_live":true,"onboarding_version":0,"onboarding_dismissed_version":0}"#
         );
     }
 
@@ -78,5 +85,8 @@ mod tests {
                 ..Settings::default()
             }
         );
+        assert_eq!(s.onboarding_version, 0);
+        assert_eq!(s.onboarding_dismissed_version, 0);
+        assert_eq!(CURRENT_ONBOARDING_VERSION, 1);
     }
 }

@@ -51,6 +51,9 @@ fn applied(targets: Vec<SetupTarget>) -> Result<AutoResult, RunError> {
         repo: None,
         harness_off: Vec::new(),
         shell_hook: true,
+        propose_rule_enabled: false,
+        propose_rule_env_override: None,
+        legacy_hooks: Vec::new(),
         repos: Vec::new(),
     })
 }
@@ -66,6 +69,14 @@ fn setup_args_for_new_actions() {
             root: "/code/a".to_string()
         }),
         ["repo", "purge", "/code/a"]
+    );
+    assert_eq!(
+        args(SetupAction::ProposeRule { enabled: true }),
+        ["propose-rule", "on"]
+    );
+    assert_eq!(
+        args(SetupAction::ProposeRule { enabled: false }),
+        ["propose-rule", "off"]
     );
 }
 

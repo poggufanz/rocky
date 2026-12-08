@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use rocky_proto::paths::log_path;
 use rocky_proto::pipe::{
-    ClientMsg, ConsentState, GapReason, Health, RepoDecisionState, ServerMsg, SetupAction,
-    SetupTarget, TargetState,
+    ClientMsg, ConsentState, GapReason, Health, LegacyHook, RepoDecisionState, ServerMsg,
+    SetupAction, SetupTarget, TargetState,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -429,6 +429,132 @@ fn setup_without_a_cli_record_is_refused_and_the_connection_stays_up() {
         ),
         "{answered:?}"
     );
+}
+
+#[test]
+fn propose_rule_and_legacy_hooks_broadcast_in_health_and_plan() {
+    let layout = layout();
+    seed(&layout, Some("9.0.0"), None);
+    let mut config = fake_config(&layout.settings);
+    config["result"]["propose_rule_enabled"] = json!(true);
+    config["result"]["propose_rule_env_override"] = json!(false);
+    config["result"]["legacy_hooks"] = json!([{
+        "kind": "claude_code_agent_event",
+        "path": path_str(&layout.settings),
+    }]);
+    write_json(&layout.home.join("fake-cli.json"), &config);
+    let _daemon = spawn_daemon(&layout);
+
+    let mut client = subscribe(&layout.home);
+    client.send(&ClientMsg::Setup {
+        id: 21,
+        action: SetupAction::Plan,
+    });
+    let plan = read_until(&mut client, "the consent plan for request 21", |msg| {
+        matches!(msg, ServerMsg::ConsentPlan { id: 21, .. })
+    });
+    let ServerMsg::ConsentPlan {
+        propose_rule_enabled,
+        propose_rule_env_override,
+        legacy_hooks,
+        ..
+    } = plan
+    else {
+        panic!("not a consent plan: {plan:?}");
+    };
+    assert!(propose_rule_enabled);
+    assert_eq!(propose_rule_env_override, Some(false));
+    assert_eq!(
+        legacy_hooks,
+        vec![LegacyHook {
+            kind: "claude_code_agent_event".into(),
+            path: path_str(&layout.settings),
+        }]
+    );
+
+    // Update fake CLI output for the ProposeRule toggle and verify Health broadcast + Snapshot.
+    config["result"]["propose_rule_enabled"] = json!(false);
+    config["result"]["propose_rule_env_override"] = serde_json::Value::Null;
+    write_json(&layout.home.join("fake-cli.json"), &config);
+
+    client.send(&ClientMsg::Setup {
+        id: 22,
+        action: SetupAction::ProposeRule { enabled: false },
+    });
+    let mut saw_propose_ack = false;
+    let mut saw_propose_health = false;
+    let deadline = Instant::now() + GUARD;
+    while !(saw_propose_ack && saw_propose_health) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for propose_rule ack and health (ack={saw_propose_ack}, health={saw_propose_health})"
+        );
+        let msg = client.recv();
+        if matches!(
+            msg,
+            ServerMsg::Ack {
+                id: 22,
+                ok: true,
+                ..
+            }
+        ) {
+            saw_propose_ack = true;
+        }
+        if health_of(&msg).is_some_and(|h| {
+            !h.setup.propose_rule_enabled && h.setup.propose_rule_env_override.is_none()
+        }) {
+            saw_propose_health = true;
+        }
+    }
+
+    // A fresh subscriber receives the updated propose_rule state in its initial Snapshot.
+    let mut second = transport::connect(&layout.home);
+    second.send(&ClientMsg::Hello {
+        client: "test".into(),
+        version: "0.0.0".into(),
+    });
+    assert!(matches!(second.recv(), ServerMsg::Hello { .. }));
+    second.send(&ClientMsg::Subscribe);
+    let ServerMsg::Snapshot { health, .. } = second.recv() else {
+        panic!("expected snapshot for second subscriber");
+    };
+    assert!(!health.setup.propose_rule_enabled);
+    assert_eq!(health.setup.propose_rule_env_override, None);
+
+    let runs = logged_runs(&layout.home);
+    assert!(
+        runs.iter()
+            .any(|argv| argv.iter().skip(1).map(String::as_str).eq([
+                "setup",
+                "--auto",
+                "propose-rule",
+                "off",
+                "--json"
+            ])),
+        "no propose-rule off run in the fake CLI log: {runs:?}"
+    );
+
+    // Onboarding version settings set + broadcast cleanly.
+    client.send(&ClientMsg::Set {
+        id: 23,
+        name: "onboarding_version".into(),
+        value: json!(1),
+    });
+    let mut saw_settings = false;
+    let mut saw_ack = false;
+    while !(saw_settings && saw_ack) {
+        match client.recv() {
+            ServerMsg::Settings { settings } if settings.onboarding_version == 1 => {
+                saw_settings = true;
+            }
+            ServerMsg::Ack {
+                id: 23, ok: true, ..
+            } => {
+                saw_ack = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(windows)]

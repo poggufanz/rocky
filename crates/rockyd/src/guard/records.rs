@@ -178,6 +178,8 @@ pub fn startup_setup(home: &Path) -> SetupHealth {
         cli_missing,
         version_mismatch,
         targets: Vec::new(),
+        propose_rule_enabled: false,
+        propose_rule_env_override: None,
     }
 }
 

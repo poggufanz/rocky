@@ -59,6 +59,11 @@ pub fn save(path: &Path, s: &Settings) -> io::Result<()> {
 pub fn apply_set(s: &Settings, name: &str, value: &Value) -> Result<Settings, &'static str> {
     let mut next = s.clone();
     let b = |v: &Value| v.as_bool().ok_or("invalid value");
+    let u = |v: &Value| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or("invalid value")
+    };
     match name {
         "subagent_tree" => next.subagent_tree = b(value)?,
         "history" => next.history = b(value)?,
@@ -71,6 +76,8 @@ pub fn apply_set(s: &Settings, name: &str, value: &Value) -> Result<Settings, &'
         "translate_quotes" => next.translate_quotes = b(value)?,
         "syntax_notes_in_diff" => next.syntax_notes_in_diff = b(value)?,
         "syntax_notes_live" => next.syntax_notes_live = b(value)?,
+        "onboarding_version" => next.onboarding_version = u(value)?,
+        "onboarding_dismissed_version" => next.onboarding_dismissed_version = u(value)?,
         "lang" => {
             next.lang =
                 serde_json::from_value::<Lang>(value.clone()).map_err(|_| "invalid value")?

@@ -1,6 +1,7 @@
 import { dirname, join } from "node:path";
 import {
   defaultAgentHooksTarget,
+  hasOwnedAgentHooks,
   hasOwnedClaudeHooks,
   hasOwnedGateGroup,
   mergeClaudeHooks,
@@ -29,7 +30,7 @@ import { readJsonObject, recoverJsonTransaction, type JsonReadResult } from "../
 import { pathExists } from "../file-transaction.js";
 import { validateConfigLocation, type DetectEnv } from "./detect.js";
 import type { AutoHookAdapter, AutoHookContext } from "./hook-adapters.js";
-import type { AutoState, AutoTargetReport, AutoKind, Paths } from "./types.js";
+import type { AutoState, AutoTargetReport, AutoKind, LegacyHookReport, Paths } from "./types.js";
 
 const HARNESS = "claude-code";
 const MISSING_DESK_BINARY = "desk hooks are installed but the rocky-hook binary is missing";
@@ -303,6 +304,25 @@ function claudeSettingsTargets(ctx: AutoHookContext, locations: readonly string[
     push({ path: join(location, "settings.json"), refusal: settingsRefusal(ctx, location) });
   }
   return targets;
+}
+
+/**
+ * Inspect the Claude Code settings files covered by auto-setup and report any
+ * remaining legacy `hook agent-event claude-code` entries (canonical or bare).
+ */
+export function detectClaudeLegacyHooks(
+  ctx: AutoHookContext,
+  locations: readonly string[],
+): LegacyHookReport[] {
+  const found: LegacyHookReport[] = [];
+  for (const target of claudeSettingsTargets(ctx, locations)) {
+    if (target.refusal !== undefined) continue;
+    const read = readJsonObject(target.path);
+    if (read.status === "valid" && hasOwnedAgentHooks(read.value)) {
+      found.push({ kind: "claude_code_agent_event", path: target.path });
+    }
+  }
+  return found;
 }
 
 export const claudeHookAdapter: AutoHookAdapter = {

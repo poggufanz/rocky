@@ -43,6 +43,9 @@ fn with_repo(verdict: RepoVerdict) -> Result<AutoResult, RunError> {
         repo: Some(verdict),
         harness_off: Vec::new(),
         shell_hook: true,
+        propose_rule_enabled: false,
+        propose_rule_env_override: None,
+        legacy_hooks: Vec::new(),
         repos: Vec::new(),
     })
 }
@@ -57,6 +60,9 @@ fn result_with(targets: Vec<SetupTarget>, notes: &[&str]) -> Result<AutoResult, 
         repo: None,
         harness_off: Vec::new(),
         shell_hook: true,
+        propose_rule_enabled: false,
+        propose_rule_env_override: None,
+        legacy_hooks: Vec::new(),
         repos: Vec::new(),
     })
 }
@@ -277,11 +283,87 @@ fn plan_request_replies_consent_plan_without_touching_health() {
         targets: planned,
         harness_off: Vec::new(),
         shell_hook: true,
+        propose_rule_enabled: false,
+        propose_rule_env_override: None,
+        legacy_hooks: Vec::new(),
     };
     assert_eq!(effects, vec![Effect::Reply { token: 3, msg }]);
     let health = guard.health(1).targets;
     assert_eq!(health.len(), 1);
     assert_eq!(health[0].path, OTHER);
+}
+
+#[test]
+fn propose_rule_and_legacy_hooks_flow_into_consent_plan_and_health() {
+    use rocky_proto::pipe::LegacyHook;
+
+    let stored = vec![target("mcp", OTHER, TargetState::Ok, None)];
+    let mut guard = Guard::new(GuardConsts::default(), 0);
+    guard.observe(approved(&[]), 0);
+    assert_eq!(guard.next_job(0), Some(Job::Apply));
+    let mut initial = applied(stored).unwrap();
+    initial.propose_rule_enabled = true;
+    guard.finish(&Job::Apply, Ok(initial), 0);
+    assert!(guard.health(0).propose_rule_enabled);
+    assert_eq!(guard.health(0).propose_rule_env_override, None);
+
+    assert!(guard.setup_request(3, 10, SetupAction::Plan).is_none());
+    let job = guard.next_job(1).expect("plan job");
+    let legacy = vec![LegacyHook {
+        kind: "claude_code_agent_event".into(),
+        path: "/home/.claude/settings.json".into(),
+    }];
+    let mut plan_res = applied(Vec::new()).unwrap();
+    plan_res.propose_rule_enabled = false;
+    plan_res.propose_rule_env_override = Some(false);
+    plan_res.legacy_hooks = legacy.clone();
+    let effects = guard.finish(&job, Ok(plan_res), 2);
+    assert_eq!(
+        effects,
+        vec![Effect::Reply {
+            token: 3,
+            msg: ServerMsg::ConsentPlan {
+                id: 10,
+                consent: ConsentState::Approved,
+                targets: Vec::new(),
+                harness_off: Vec::new(),
+                shell_hook: true,
+                propose_rule_enabled: false,
+                propose_rule_env_override: Some(false),
+                legacy_hooks: legacy,
+            },
+        }]
+    );
+    assert!(!guard.health(2).propose_rule_enabled);
+    assert_eq!(guard.health(2).propose_rule_env_override, Some(false));
+
+    assert!(
+        guard
+            .setup_request(3, 11, SetupAction::ProposeRule { enabled: true })
+            .is_none()
+    );
+    let job = guard.next_job(3).expect("propose-rule job");
+    assert_eq!(job.args(), ["propose-rule", "on"]);
+    let mut toggled = applied(Vec::new()).unwrap();
+    toggled.propose_rule_enabled = true;
+    toggled.propose_rule_env_override = None;
+    let effects = guard.finish(&job, Ok(toggled), 4);
+    assert!(matches!(
+        &effects[0],
+        Effect::Reply {
+            token: 3,
+            msg: ServerMsg::Ack {
+                id: 11,
+                ok: true,
+                ..
+            },
+        }
+    ));
+    let health = guard.health(4);
+    assert!(health.propose_rule_enabled);
+    assert_eq!(health.propose_rule_env_override, None);
+    assert_eq!(health.targets.len(), 1);
+    assert_eq!(health.targets[0].path, OTHER);
 }
 
 #[test]

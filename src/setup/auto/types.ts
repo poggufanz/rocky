@@ -24,6 +24,12 @@ export interface AutoTargetReport {
   detail?: string;
 }
 
+/** One legacy hook entry still present in a host settings file. */
+export interface LegacyHookReport {
+  kind: "claude_code_agent_event";
+  path: string;
+}
+
 /** Injected locations, resolved once by setup instead of re-derived per target. */
 export interface Paths {
   nodePath: string;
