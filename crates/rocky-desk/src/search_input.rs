@@ -56,23 +56,44 @@ fn append_printable(dst: &mut String, src: &str) {
     dst.extend(src.chars().filter(|c| !c.is_control()).take(remaining));
 }
 
-/// Trailing 300 ms edit debounce state driven by caller-supplied millisecond timestamps.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Trailing edit debounce state driven by caller-supplied millisecond timestamps.
+/// Defaults to 300 ms; callers can configure another window via [`Debounce::with_delay_ms`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Debounce {
     last_edit_ms: Option<u64>,
+    delay_ms: u64,
+}
+
+impl Default for Debounce {
+    fn default() -> Self {
+        Self::with_delay_ms(DEBOUNCE_MS)
+    }
 }
 
 impl Debounce {
-    /// Records an edit at `now_ms`, resetting the 300 ms quiet period.
+    /// Creates a debounce timer with a custom quiet window in milliseconds.
+    pub const fn with_delay_ms(delay_ms: u64) -> Self {
+        Self {
+            last_edit_ms: None,
+            delay_ms,
+        }
+    }
+
+    /// Records an edit at `now_ms`, resetting the quiet period.
     pub fn edited(&mut self, now_ms: u64) {
         self.last_edit_ms = Some(now_ms);
     }
 
-    /// True once at least 300 ms have passed since the last [`Debounce::edited`] call
+    /// Cancels any pending edit so it will not fire.
+    pub fn clear(&mut self) {
+        self.last_edit_ms = None;
+    }
+
+    /// True once at least `delay_ms` have passed since the last [`Debounce::edited`] call
     /// and it has not yet fired since that edit.
     pub fn due(&self, now_ms: u64) -> bool {
         self.last_edit_ms
-            .is_some_and(|last| now_ms.saturating_sub(last) >= DEBOUNCE_MS)
+            .is_some_and(|last| now_ms.saturating_sub(last) >= self.delay_ms)
     }
 
     /// Returns `true` and clears the pending edit when [`Debounce::due`] holds at `now_ms`,

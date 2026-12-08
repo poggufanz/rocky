@@ -10,11 +10,12 @@ pub enum Tab {
     #[default]
     Agents,
     Flow,
+    Knowledge,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Agents, Tab::Flow, Tab::Settings];
+    pub const ALL: [Tab; 4] = [Tab::Agents, Tab::Flow, Tab::Knowledge, Tab::Settings];
 }
 
 #[derive(Default)]
@@ -40,7 +41,7 @@ impl WorkspaceState {
         }
         *view = match tab {
             Tab::Settings => View::Settings,
-            Tab::Agents | Tab::Flow => {
+            Tab::Agents | Tab::Flow | Tab::Knowledge => {
                 self.tab = tab;
                 View::Agents
             }

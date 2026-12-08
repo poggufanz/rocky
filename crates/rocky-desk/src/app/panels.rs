@@ -13,6 +13,7 @@ use crate::settings_view::{SettingId, View, show_autostart_banner, syntax_packs_
 use crate::translate_model::{
     StatusLine, TranslateAction, TranslateError, quote_lang, status_line,
 };
+use crate::ui::desk_settings::{ai_and_watch_sections, syntax_packs_section};
 use crate::ui::harness_modal::{HarnessModal, HarnessPanel, harness_modal, harness_modal_leading};
 use crate::ui::modal::card_modal;
 use crate::ui::onboarding::install_row;
@@ -257,13 +258,6 @@ impl DeskView {
             self.translate_settings_row(lang, editable, settings.translate_quotes, cx),
             switch(SettingId::SyntaxNotesInDiff, None, cx),
             switch(SettingId::SyntaxNotesLive, None, cx),
-            kit::row(
-                theme,
-                setup(SetupMsg::SettingsSyntaxPacks),
-                Some(syntax_packs_note(&self.syntax_glossary, lang)),
-                None,
-            )
-            .into_any_element(),
             kit::toggle_row(
                 theme,
                 SharedString::from("setting:autostart"),
@@ -304,7 +298,26 @@ impl DeskView {
         }
         panel = panel
             .child(kit::section(theme, setup(SetupMsg::SettingsGeneral), None))
-            .child(kit::group(theme, general));
+            .child(kit::group(theme, general))
+            .child(syntax_packs_section(
+                theme,
+                lang,
+                &self.desk_config,
+                syntax_packs_note(&self.syntax_glossary, lang),
+                editable,
+                cx,
+                Self::on_desk_config_action,
+            ))
+            .child(ai_and_watch_sections(
+                theme,
+                lang,
+                &self.desk_config,
+                &self.settings_field_focus,
+                editable,
+                cx,
+                Self::on_desk_config_action,
+                Self::on_desk_config_key,
+            ));
 
         let tool_text_note = if !settings.tool_text && settings.history {
             tr(lang, &Msg::ToolTextHistoryNote)

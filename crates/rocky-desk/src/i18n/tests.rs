@@ -17,6 +17,14 @@ fn setup_catalog_renders_every_sample_in_both_languages() {
 }
 
 #[test]
+fn knowledge_catalog_renders_every_sample_in_both_languages() {
+    for m in knowledge_samples() {
+        assert!(!knowledge_en(&m).trim().is_empty(), "{m:?}");
+        assert!(!knowledge_id(&m).trim().is_empty(), "{m:?}");
+    }
+}
+
+#[test]
 fn setting_overrides_detection() {
     assert_eq!(resolve_lang(Lang::En, UiLang::Id), UiLang::En);
     assert_eq!(resolve_lang(Lang::Id, UiLang::En), UiLang::Id);
