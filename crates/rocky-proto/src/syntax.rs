@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn ack_mode_defaults_to_explain() {
-        let line = r#"{"v":9,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
+        let line = r#"{"v":10,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
         let back: ClientMsg = decode(line).unwrap();
         assert_eq!(
             back,
@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn ack_without_concepts_decodes_as_the_legacy_whole_note() {
-        let line = r#"{"v":9,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
+        let line = r#"{"v":10,"type":"syntax_note_ack","note_id":"n1","event":"rendered","at_ms":1,"live":true}"#;
         let back: ClientMsg = decode(line).unwrap();
         assert_eq!(
             back,

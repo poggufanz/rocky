@@ -4,6 +4,7 @@ mod child_lines;
 pub mod gaps;
 pub mod guard;
 pub mod history;
+pub mod inbox;
 pub mod log;
 pub mod repo;
 pub mod server;

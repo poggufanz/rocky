@@ -115,7 +115,7 @@ usage:
                             [--quote ...] [--supersedes <id>]
                             propose a rule about cited code. Seven checks run
                             first; only pointers to the quoted code are kept.
-  rocky why --proposals [--stale] [--limit <n>]
+  rocky why --proposals [--stale] [--limit <n>] [--json]
                             list unreviewed proposals and stale rules in this
                             repository (read-only).
   rocky teach <file>[:<line>] [--ladder]

@@ -75,6 +75,7 @@ export interface DictionaryCommandDeps {
   coverage?: () => MemoryCoverage;
   say?: (line: string) => void;
   out?: (line: string) => void;
+  stdout?: (line: string) => void;
   rank?: DictionaryRankPort;
   now?: number;
   gitDiff?: (options: GitDiffOptions) => GitDiffResult | undefined;
@@ -904,18 +905,34 @@ function whyPropose(args: readonly string[], sinks: Pick<Sinks, "speak" | "suppo
   return 0;
 }
 
-const WHY_PROPOSALS_USAGE = "rocky why --proposals [--stale] [--limit <n>]";
+const WHY_PROPOSALS_USAGE = "rocky why --proposals [--stale] [--limit <n>] [--json]";
 const DEFAULT_PROPOSALS_LIMIT = 20;
 const MAX_PROPOSALS_LIMIT = 50;
+const MAX_PROPOSAL_JSON_FILES = 16;
 
-function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; limit: number } {
+interface ProposalTriageJsonEntry {
+  id: string;
+  tier: RationaleTier;
+  anchorStatus: AnchorStatus;
+  files: string[];
+  excerpt: string;
+  ts: number;
+}
+
+function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; limit: number; json: boolean } {
   let showStale = false;
+  let json = false;
   let limit: number | undefined;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === "--stale") {
       if (showStale) throw new CliUsageError("unexpected option: --stale", WHY_PROPOSALS_USAGE);
       showStale = true;
+      continue;
+    }
+    if (arg === "--json") {
+      if (json) throw new CliUsageError("unexpected option: --json", WHY_PROPOSALS_USAGE);
+      json = true;
       continue;
     }
     if (arg === "--limit") {
@@ -934,7 +951,29 @@ function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; l
     }
     throw new CliUsageError(arg.startsWith("--") ? `unexpected option: ${arg}` : `unexpected argument: ${arg}`, WHY_PROPOSALS_USAGE);
   }
-  return { showStale, limit: limit ?? DEFAULT_PROPOSALS_LIMIT };
+  return { showStale, limit: limit ?? DEFAULT_PROPOSALS_LIMIT, json };
+}
+
+function proposalTriageJsonEntry(entry: FileRationaleEntry): ProposalTriageJsonEntry {
+  const standingPath = rationaleStandingPath(entry.record);
+  const rawFiles = entry.record.files && entry.record.files.length > 0
+    ? entry.record.files
+    : standingPath === undefined
+      ? []
+      : [standingPath];
+  const files = rawFiles
+    .slice(0, MAX_PROPOSAL_JSON_FILES)
+    .map((file) => truncateUtf8(safeTerminalLine(file).trim(), MAX_PATH_DISPLAY_BYTES).value)
+    .filter((file) => file.length > 0);
+  const cleanExcerpt = sanitizeTestimony(entry.record.excerpt).replace(/\s+/gu, " ").trim();
+  return {
+    id: truncateUtf8(safeTerminalLine(entry.record.id).trim(), MAX_OUTPUT_LINE_BYTES).value,
+    tier: entry.standing.tier,
+    anchorStatus: entry.standing.status,
+    files,
+    excerpt: truncateUtf8(safeTerminalLine(cleanExcerpt), MAX_RATIONALE_DISPLAY_BYTES).value,
+    ts: entry.record.ts,
+  };
 }
 
 function formatProposalTriageEntry(entry: FileRationaleEntry): [string, string] {
@@ -956,11 +995,11 @@ function formatProposalTriageEntry(entry: FileRationaleEntry): [string, string] 
  */
 function whyProposals(
   args: readonly string[],
-  sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage">,
+  sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage"> & { stdout: (line: string) => void },
   now: number,
 ): number {
-  const { speak, support } = sinks;
-  let parsed: { showStale: boolean; limit: number };
+  const { speak, support, stdout } = sinks;
+  let parsed: { showStale: boolean; limit: number; json: boolean };
   try {
     parsed = parseWhyProposalsArgs(args);
   } catch (error) {
@@ -970,7 +1009,17 @@ function whyProposals(
   }
   const scan = sinks.coverage();
   const memory = sinks.records();
-  const { pending, stale } = listProposalTriageEntries(memory, process.cwd(), now, parsed.limit);
+  const cwd = process.cwd();
+  const { pending, stale } = listProposalTriageEntries(memory, cwd, now, parsed.limit);
+  if (parsed.json) {
+    stdout(JSON.stringify({
+      v: 1,
+      cwd,
+      pending: pending.map(proposalTriageJsonEntry),
+      stale: stale.map(proposalTriageJsonEntry),
+    }));
+    return 0;
+  }
   if (scan !== undefined && coverageIncomplete(scan)) support(coverageLine(scan, memory.length));
   if (pending.length === 0 && stale.length === 0) {
     speak("No pending proposals or stale rules in this repository.");
@@ -1310,7 +1359,11 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
     return whyPropose(argv.slice(1), { speak, support, records, coverage }, deps.now ?? Date.now());
   }
   if (argv[0] === "--proposals") {
-    return whyProposals(argv.slice(1), { speak, support, records, coverage }, deps.now ?? Date.now());
+    return whyProposals(
+      argv.slice(1),
+      { speak, support, records, coverage, stdout: deps.stdout ?? console.log },
+      deps.now ?? Date.now(),
+    );
   }
   if (argv[0] === "--retire" || argv[0] === "--accept" || argv[0] === "--supersede") {
     return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage });

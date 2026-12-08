@@ -17,6 +17,7 @@ use guard_loop::GuardLoop;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rocky_facts::lang_for_path;
 use rocky_proto::history::{HISTORY_VERSION, HistoryBody, HistoryLine};
+use rocky_proto::inbox::InboxSummary;
 use rocky_proto::paths::{
     canonical_path, desk_dir, history_dir, log_path, rocky_home, settings_path, spool_dir,
 };
@@ -35,6 +36,9 @@ use rockyd::cards::{Engine, EngineCtx, FlushRequest};
 use rockyd::gaps::Gaps;
 use rockyd::guard::records::startup_setup;
 use rockyd::history::{HISTORY_CAP_BYTES, History, replay};
+use rockyd::inbox::risky::classify_card;
+use rockyd::inbox::worker::InboxWorker;
+use rockyd::inbox::{InboxActRequest, InboxBatchActRequest};
 use rockyd::log::RotatingLog;
 use rockyd::repo::resolve_repo;
 use rockyd::server::{BindError, Control, Hub, serve};
@@ -83,6 +87,8 @@ struct Shared {
     translate: TranslateStatus,
     /// Installed syntax dictionary packs and the glossary they serve.
     packs: InstalledPacks,
+    /// Lightweight desktop inbox badge summary.
+    inbox: InboxSummary,
 }
 
 impl Shared {
@@ -127,6 +133,7 @@ fn snapshot_of(s: &Shared) -> ServerMsg {
         repo_pending: s.repo_pending.clone(),
         translate: s.translate.clone(),
         syntax: s.packs.glossary(),
+        inbox: s.inbox.clone(),
     }
 }
 
@@ -173,6 +180,7 @@ fn main() {
         cards_removed: false,
         translate: TranslateStatus::default(),
         packs,
+        inbox: InboxSummary::default(),
     }));
 
     let hub = Arc::new(Hub::new());
@@ -280,6 +288,8 @@ fn main() {
     let mut cards = Engine::new(home.clone(), workers);
     cards.set_enabled(settings.cards);
     let mut queries = CardQueryLoop::new(home.clone(), cards.worker_count());
+    let inbox = InboxWorker::new(home.clone());
+    inbox.refresh_risky(now_ms());
     // Live syntax notes always run; the live setting and pack coverage gate what they send.
     let mut syntax = SyntaxNotes::new(home.clone());
 
@@ -341,6 +351,9 @@ fn main() {
             if route_syntax_note_ack(&ctrl, &mut syntax, &shared, now_ms()) {
                 continue;
             }
+            let Some(ctrl) = route_inbox_control(ctrl, &inbox, &shared, &guards, now_ms()) else {
+                continue;
+            };
             let owned_roots = captures.owned_roots();
             let action = handle_control(
                 ctrl,
@@ -432,6 +445,7 @@ fn main() {
             guards.check(&shared, &hub, &log);
             captures.check(&guards.allowed_roots());
             config_dirs = claude_config_dirs(&home);
+            inbox.refresh_risky(now_ms());
         }
 
         guards.service(&shared, &hub, &log);
@@ -448,14 +462,17 @@ fn main() {
             &log,
             now_ms(),
         );
-        service_cards(
+        if service_cards(
             &mut cards,
             &captures.owned_roots(),
             &config_dirs,
             &shared,
             &hub,
             &log,
-        );
+        ) {
+            inbox.refresh_risky(now_ms());
+        }
+        service_inbox(&inbox, &shared, &hub);
         service_queries(&mut queries, &shared, &mut translator, &hub, &log);
         service_translate(&mut translator, &shared, &hub, &log);
         thread::sleep(Duration::from_millis(25));
@@ -786,6 +803,98 @@ fn route_syntax_note_ack(
     true
 }
 
+fn known_inbox_roots(shared: &Arc<Mutex<Shared>>, guards: &GuardLoop) -> Vec<String> {
+    let mut roots = {
+        let s = shared.lock().unwrap();
+        let mut r = s.state.session_roots();
+        for pending in &s.repo_pending {
+            r.push(pending.main.clone());
+        }
+        r
+    };
+    roots.extend(guards.allowed_roots());
+    roots
+}
+
+fn route_inbox_control(
+    ctrl: Control,
+    inbox: &InboxWorker,
+    shared: &Arc<Mutex<Shared>>,
+    guards: &GuardLoop,
+    now_ms: u64,
+) -> Option<Control> {
+    match ctrl {
+        Control::InboxQuery {
+            id,
+            repo_key,
+            include_snoozed,
+            reply,
+        } => {
+            let roots = known_inbox_roots(shared, guards);
+            inbox.query(id, repo_key, include_snoozed, roots, now_ms, reply);
+            None
+        }
+        Control::InboxAct {
+            id,
+            item_id,
+            lane,
+            action,
+            snooze_ms,
+            reason,
+            repo_key,
+            reply,
+        } => {
+            let roots = known_inbox_roots(shared, guards);
+            inbox.act(
+                id,
+                InboxActRequest {
+                    item_id,
+                    lane,
+                    action,
+                    snooze_ms,
+                    reason,
+                    repo_key,
+                },
+                roots,
+                now_ms,
+                reply,
+            );
+            None
+        }
+        Control::InboxBatchAct {
+            id,
+            item_ids,
+            action,
+            reason,
+            repo_key,
+            reply,
+        } => {
+            let roots = known_inbox_roots(shared, guards);
+            inbox.batch_act(
+                id,
+                InboxBatchActRequest {
+                    item_ids,
+                    action,
+                    reason,
+                    repo_key,
+                },
+                roots,
+                now_ms,
+                reply,
+            );
+            None
+        }
+        other => Some(other),
+    }
+}
+
+fn service_inbox(inbox: &InboxWorker, shared: &Arc<Mutex<Shared>>, hub: &Hub) {
+    for summary in inbox.drain_updates() {
+        shared.lock().unwrap().inbox = summary.clone();
+        hub.broadcast(&ServerMsg::InboxUpdated { summary });
+    }
+}
+
 fn service_cards(
     cards: &mut Engine,
     owned_roots: &std::collections::BTreeSet<String>,
@@ -793,7 +902,7 @@ fn service_cards(
     shared: &Arc<Mutex<Shared>>,
     hub: &Hub,
     log: &RotatingLog,
-) {
+) -> bool {
     use rockyd::cards::storage::Publication;
 
     let ctx = {
@@ -828,7 +937,9 @@ fn service_cards(
     if errs > 0 {
         log.line(&format!("cards: {errs} append errors"));
     }
+    let has_risky = appended.iter().any(|card| classify_card(card).is_some());
     broadcast_appended_cards(appended, hub, log);
+    has_risky
 }
 
 fn broadcast_appended_cards(appended: Vec<rocky_proto::cards::Card>, hub: &Hub, log: &RotatingLog) {
@@ -1328,9 +1439,12 @@ fn handle_control(
             }
             LoopAction::Continue
         }
-        // The loop routes acks through `route_syntax_note_ack` before dispatch, so this arm
-        // only keeps the match exhaustive; an ack needs no reply.
-        Control::SyntaxNoteAck { .. } => LoopAction::Continue,
+        // The loop routes acks and inbox requests before dispatch, so these arms
+        // only keep the match exhaustive.
+        Control::SyntaxNoteAck { .. }
+        | Control::InboxQuery { .. }
+        | Control::InboxAct { .. }
+        | Control::InboxBatchAct { .. } => LoopAction::Continue,
     }
 }
 
@@ -1363,6 +1477,7 @@ mod tests {
             cards_removed: false,
             translate: TranslateStatus::default(),
             packs: InstalledPacks::default(),
+            inbox: InboxSummary::default(),
         }))
     }
 

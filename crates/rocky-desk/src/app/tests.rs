@@ -93,6 +93,7 @@ fn working_snapshot(agents: Vec<AgentStatus>) -> ServerMsg {
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
         syntax: Default::default(),
+        inbox: Default::default(),
     }
 }
 
@@ -554,6 +555,7 @@ fn atlas_sync_requests_idle_session_timelines_once() {
             repo_pending: Vec::new(),
             translate: rocky_proto::translate::TranslateStatus::default(),
             syntax: Default::default(),
+            inbox: Default::default(),
         },
         100_000,
     );
@@ -581,6 +583,7 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
         repo_pending: Vec::new(),
         translate: rocky_proto::translate::TranslateStatus::default(),
         syntax: Default::default(),
+        inbox: Default::default(),
     };
     ctl.outbox = None;
     ctl.model.apply(snapshot.clone());
@@ -785,6 +788,7 @@ fn translate_snapshot(on: bool, ready: Vec<TranslatePair>) -> ServerMsg {
             ..TranslateStatus::default()
         },
         syntax: Default::default(),
+        inbox: Default::default(),
     }
 }
 
@@ -1797,6 +1801,7 @@ fn upgrade_later_persists_dismissed_version_and_shows_dismissible_activity_banne
                 repo_pending: Vec::new(),
                 translate: TranslateStatus::default(),
                 syntax: Default::default(),
+                inbox: Default::default(),
             });
             desk
         });
@@ -2139,6 +2144,7 @@ fn timeline_preserves_session_selection_and_both_panels_across_repositories() {
             repo_pending: Vec::new(),
             translate: TranslateStatus::default(),
             syntax: Default::default(),
+            inbox: Default::default(),
         });
         desk.ctl.model.apply(ServerMsg::Timeline {
             id: 1,
@@ -2882,6 +2888,7 @@ fn legend_closes_and_clears_anchor_when_window_resizes_from_stacked_to_docked() 
                         repo_pending: Vec::new(),
                         translate: TranslateStatus::default(),
                         syntax: Default::default(),
+                        inbox: Default::default(),
                     });
                     desk.viewport_override = Some((480.0, 420.0));
                     desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
@@ -3048,6 +3055,7 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
                         repo_pending: Vec::new(),
                         translate: TranslateStatus::default(),
                         syntax: Default::default(),
+                        inbox: Default::default(),
                     });
                     desk.ctl.model.apply(ServerMsg::Timeline {
                         id: 1,
