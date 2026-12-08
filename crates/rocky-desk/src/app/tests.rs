@@ -94,6 +94,7 @@ fn working_snapshot(agents: Vec<AgentStatus>) -> ServerMsg {
         translate: rocky_proto::translate::TranslateStatus::default(),
         syntax: Default::default(),
         inbox: Default::default(),
+        knowledge_revision: 0,
     }
 }
 
@@ -556,6 +557,7 @@ fn atlas_sync_requests_idle_session_timelines_once() {
             translate: rocky_proto::translate::TranslateStatus::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         },
         100_000,
     );
@@ -584,6 +586,7 @@ fn atlas_sync_before_connect_is_requested_by_the_next_snapshot() {
         translate: rocky_proto::translate::TranslateStatus::default(),
         syntax: Default::default(),
         inbox: Default::default(),
+        knowledge_revision: 0,
     };
     ctl.outbox = None;
     ctl.model.apply(snapshot.clone());
@@ -789,6 +792,7 @@ fn translate_snapshot(on: bool, ready: Vec<TranslatePair>) -> ServerMsg {
         },
         syntax: Default::default(),
         inbox: Default::default(),
+        knowledge_revision: 0,
     }
 }
 
@@ -1934,6 +1938,7 @@ fn upgrade_later_persists_dismissed_version_and_shows_dismissible_activity_banne
                 translate: TranslateStatus::default(),
                 syntax: Default::default(),
                 inbox: Default::default(),
+                knowledge_revision: 0,
             });
             desk
         });
@@ -2277,6 +2282,7 @@ fn timeline_preserves_session_selection_and_both_panels_across_repositories() {
             translate: TranslateStatus::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         });
         desk.ctl.model.apply(ServerMsg::Timeline {
             id: 1,
@@ -3027,6 +3033,7 @@ fn legend_closes_and_clears_anchor_when_window_resizes_from_stacked_to_docked() 
                         translate: TranslateStatus::default(),
                         syntax: Default::default(),
                         inbox: Default::default(),
+                        knowledge_revision: 0,
                     });
                     desk.viewport_override = Some((480.0, 420.0));
                     desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
@@ -3194,6 +3201,7 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
                         translate: TranslateStatus::default(),
                         syntax: Default::default(),
                         inbox: Default::default(),
+                        knowledge_revision: 0,
                     });
                     desk.ctl.model.apply(ServerMsg::Timeline {
                         id: 1,
@@ -4097,6 +4105,7 @@ fn desk_view_inbox_two_lane_dock_focus_mode_inspector_and_wire_actions() {
                     translate: TranslateStatus::default(),
                     syntax: Default::default(),
                     inbox: InboxSummary::default(),
+                    knowledge_revision: 0,
                 }))
                 .unwrap();
             pump(cx);

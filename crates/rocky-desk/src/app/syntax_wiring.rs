@@ -641,6 +641,7 @@ mod tests {
             translate: Default::default(),
             syntax,
             inbox: Default::default(),
+            knowledge_revision: 0,
         }
     }
 
@@ -667,6 +668,7 @@ mod tests {
             translate: Default::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         }
     }
 

@@ -81,6 +81,7 @@ fn workspace_round_two_saved_turn_replaces_offline_grace_after_remove_or_snapsho
             translate: Default::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         },
     ];
     for event in events {

@@ -64,6 +64,16 @@ export interface PackStatus {
   pinned: boolean;
 }
 
+export interface PackSummary {
+  id: string;
+  name: string;
+  version: string;
+  language: string;
+  concept_count: number;
+  installed: boolean;
+  installed_version: string | null;
+}
+
 /** An install result; `repaired` reports that a malformed marker was rebuilt. */
 export interface InstalledPackStatus extends PackStatus {
   repaired: boolean;
@@ -252,6 +262,46 @@ function requireLockedPack(lock: PackLockFile, id: string): LockedPack {
 /** The sorted pack ids named by the bundled lock. */
 export function availablePackIds(env: NodeJS.ProcessEnv): string[] {
   return availableIds(readPackLock(env));
+}
+
+function packDisplayName(id: string): string {
+  if (id === "typescript") return "TypeScript";
+  if (id === "rust") return "Rust";
+  return id.length === 0 ? id : `${id[0]!.toUpperCase()}${id.slice(1)}`;
+}
+
+function countBundledConcepts(env: NodeJS.ProcessEnv, id: string, version: string): number {
+  const conceptsPath = join(bundledPacksRoot(env), id, version, "concepts.json");
+  try {
+    const stat = lstatSync(conceptsPath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_PACK_FILE_BYTES) return 0;
+    const parsed = JSON.parse(readFileSync(conceptsPath, "utf8")) as { entries?: unknown };
+    return Array.isArray(parsed.entries) ? parsed.entries.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Summarize every bundled pack in `packs.lock.json` along with local install state. */
+export function summarizePacks(env: NodeJS.ProcessEnv): PackSummary[] {
+  const lock = readPackLock(env);
+  const installedById = new Map<string, PackStatus>();
+  for (const status of listPacks(env)) {
+    installedById.set(status.id, status);
+  }
+  return availableIds(lock).map((id) => {
+    const locked = lock.packs[id]!;
+    const installed = installedById.get(id);
+    return {
+      id,
+      name: packDisplayName(id),
+      version: locked.latest,
+      language: id,
+      concept_count: countBundledConcepts(env, id, locked.latest),
+      installed: installed !== undefined,
+      installed_version: installed?.version ?? null,
+    };
+  });
 }
 
 function parseMarker(raw: string): PackMarker | undefined {

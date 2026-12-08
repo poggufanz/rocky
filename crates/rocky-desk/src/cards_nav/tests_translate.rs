@@ -329,6 +329,7 @@ impl ReconnectHarness {
             translate,
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         });
         self.ui_lang = crate::i18n::resolve_lang(lang_setting, self.detected);
         let target = crate::translate_model::translate_target(

@@ -15,7 +15,9 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::thread;
 use std::thread::JoinHandle;
 
+use rocky_proto::config::{ConfigPatch, PackAction};
 use rocky_proto::inbox::{InboxAction, InboxLane};
+use rocky_proto::knowledge::{KnowledgeAction, KnowledgeKind, KnowledgeStatusFilter};
 use rocky_proto::pipe::CLIENT_QUEUE_CAP;
 use rocky_proto::pipe::{
     AgentKey, ClientMsg, CmdName, LINE_CAP, ServerMsg, SetupAction, WireError, decode, encode,
@@ -140,6 +142,57 @@ pub enum Control {
         action: InboxAction,
         reason: Option<String>,
         repo_key: Option<String>,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `knowledge_query` request; the daemon replies with `ServerMsg::KnowledgeList` or `ServerMsg::Ack`.
+    KnowledgeQuery {
+        id: u64,
+        repo_key: Option<String>,
+        kind: KnowledgeKind,
+        status: KnowledgeStatusFilter,
+        search: Option<String>,
+        cursor: Option<String>,
+        limit: u32,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `knowledge_detail` request; the daemon replies with `ServerMsg::KnowledgeDetail` or `ServerMsg::Ack`.
+    KnowledgeDetail {
+        id: u64,
+        kind: KnowledgeKind,
+        item_id: String,
+        repo_key: Option<String>,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `knowledge_act` request; the daemon replies with `ServerMsg::Ack`.
+    KnowledgeAct {
+        id: u64,
+        item_id: String,
+        action: KnowledgeAction,
+        reason: Option<String>,
+        repo_key: Option<String>,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `config_get` request; the daemon replies with `ServerMsg::ConfigState` or `ServerMsg::Ack`.
+    ConfigGet {
+        id: u64,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `config_set` request; the daemon replies with `ServerMsg::Ack` and broadcasts `ServerMsg::ConfigState`.
+    ConfigSet {
+        id: u64,
+        patch: ConfigPatch,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `pack_list` request; the daemon replies with `ServerMsg::PackList` or `ServerMsg::Ack`.
+    PackList {
+        id: u64,
+        reply: SyncSender<ServerMsg>,
+    },
+    /// A `pack_act` request; the daemon replies with `ServerMsg::Ack` and reloads syntax packs.
+    PackAct {
+        id: u64,
+        pack_id: String,
+        action: PackAction,
         reply: SyncSender<ServerMsg>,
     },
 }
@@ -607,6 +660,105 @@ fn handle_client<S>(
                             repo_key,
                             reply,
                         }
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::KnowledgeQuery {
+                    id,
+                    repo_key,
+                    kind,
+                    status,
+                    search,
+                    cursor,
+                    limit,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| {
+                        Control::KnowledgeQuery {
+                            id,
+                            repo_key,
+                            kind,
+                            status,
+                            search,
+                            cursor,
+                            limit,
+                            reply,
+                        }
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::KnowledgeDetail {
+                    id,
+                    kind,
+                    item_id,
+                    repo_key,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| {
+                        Control::KnowledgeDetail {
+                            id,
+                            kind,
+                            item_id,
+                            repo_key,
+                            reply,
+                        }
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::KnowledgeAct {
+                    id,
+                    item_id,
+                    action,
+                    reason,
+                    repo_key,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::KnowledgeAct {
+                        id,
+                        item_id,
+                        action,
+                        reason,
+                        repo_key,
+                        reply,
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::ConfigGet { id }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::ConfigGet {
+                        id,
+                        reply,
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::ConfigSet { id, patch }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::ConfigSet {
+                        id,
+                        patch,
+                        reply,
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::PackList { id }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::PackList {
+                        id,
+                        reply,
+                    }) {
+                        break;
+                    }
+                }
+                Ok(ClientMsg::PackAct {
+                    id,
+                    pack_id,
+                    action,
+                }) => {
+                    if !relay(control, hub, client_id, id, |reply| Control::PackAct {
+                        id,
+                        pack_id,
+                        action,
+                        reply,
                     }) {
                         break;
                     }

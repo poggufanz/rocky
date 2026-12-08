@@ -860,6 +860,7 @@ mod tests {
             translate: Default::default(),
             syntax: Default::default(),
             inbox: summary,
+            knowledge_revision: 0,
         }
     }
 
