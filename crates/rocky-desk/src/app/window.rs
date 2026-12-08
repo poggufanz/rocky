@@ -324,6 +324,8 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_viewport_size: None,
                 #[cfg(test)]
                 viewport_override: None,
+                #[cfg(test)]
+                custom_caption_override: None,
                 legend_anchor_bounds: Default::default(),
                 legend_closing_click: false,
                 help_popover_open: false,

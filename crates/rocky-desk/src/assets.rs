@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui::{AssetSource, SharedString};
 
-const ICONS: [(&str, &[u8]); 27] = [
+const ICONS: [(&str, &[u8]); 29] = [
     (
         "icons/claude.svg",
         include_bytes!("../assets/icons/claude.svg"),
@@ -89,6 +89,11 @@ const ICONS: [(&str, &[u8]); 27] = [
         "icons/folder.svg",
         include_bytes!("../assets/icons/folder.svg"),
     ),
+    ("icons/x.svg", include_bytes!("../assets/icons/x.svg")),
+    (
+        "icons/check.svg",
+        include_bytes!("../assets/icons/check.svg"),
+    ),
 ];
 
 /// Serves the SVG icons compiled into the desk binary.
@@ -155,6 +160,8 @@ mod tests {
             "icons/quote.svg",
             "icons/book.svg",
             "icons/signal.svg",
+            "icons/x.svg",
+            "icons/check.svg",
         ] {
             assert!(
                 icons.iter().any(|icon| icon.as_ref() == path),

@@ -4,7 +4,7 @@
 use std::io;
 
 use rocky_proto::pipe::{
-    ConsentState, LegacyHook, SetupHealth, SetupTarget, TargetHealth, TargetState,
+    ConsentState, LegacyHook, PROTOCOL_VERSION, SetupHealth, SetupTarget, TargetHealth, TargetState,
 };
 use rocky_proto::settings::{CURRENT_ONBOARDING_VERSION, Settings};
 
@@ -310,6 +310,20 @@ fn is_target_failed(state: TargetState) -> bool {
     )
 }
 
+/// Honest localized explanation for an inactive daemon connection state.
+pub fn conn_failure_msg(conn: Conn) -> Option<SetupMsg> {
+    match conn {
+        Conn::VersionMismatch => Some(SetupMsg::OnboardingDaemonVersionMismatch {
+            expected: PROTOCOL_VERSION,
+        }),
+        Conn::ServerUnverified => Some(SetupMsg::OnboardingDaemonUnverified),
+        Conn::Unresponsive => Some(SetupMsg::OnboardingDaemonUnresponsive),
+        Conn::KeepsCrashing => Some(SetupMsg::OnboardingDaemonKeepsCrashing),
+        Conn::Disconnected => Some(SetupMsg::OnboardingDaemonDisconnected),
+        Conn::Connecting | Conn::Connected | Conn::TiedToJob => None,
+    }
+}
+
 /// Derives the 4-row live verification checklist purely from daemon & plan state.
 pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
     let checking_setup =
@@ -320,6 +334,12 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
         ctx.health_newer_than_plan,
         ctx.harness_off,
     );
+    let daemon_connected = matches!(ctx.conn, Conn::Connected | Conn::TiedToJob);
+    let dependent_waiting_detail = if ctx.conn.is_inactive() {
+        SetupMsg::OnboardingDaemonRequired
+    } else {
+        SetupMsg::OnboardingDaemonWaiting
+    };
 
     // (a) Daemon rockyd running & connected
     let daemon = match ctx.conn {
@@ -336,6 +356,14 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
             blocking: true,
             retry: None,
         },
+        Conn::TiedToJob => CheckRow {
+            id: CheckRowId::Daemon,
+            title: SetupMsg::OnboardingCheckDaemon,
+            detail: SetupMsg::OnboardingDaemonTiedToJob,
+            status: CheckStatus::Warning,
+            blocking: true,
+            retry: None,
+        },
         Conn::Connecting => CheckRow {
             id: CheckRowId::Daemon,
             title: SetupMsg::OnboardingCheckDaemon,
@@ -344,10 +372,10 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
             blocking: true,
             retry: None,
         },
-        _ => CheckRow {
+        other => CheckRow {
             id: CheckRowId::Daemon,
             title: SetupMsg::OnboardingCheckDaemon,
-            detail: SetupMsg::OnboardingDaemonWaiting,
+            detail: conn_failure_msg(other).unwrap_or(SetupMsg::OnboardingDaemonDisconnected),
             status: CheckStatus::Failed,
             blocking: true,
             retry: Some(CheckRetryAction::Reconnect),
@@ -360,11 +388,11 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
         .copied()
         .filter(|t| t.kind != "mcp")
         .collect();
-    let hooks = if ctx.conn != Conn::Connected {
+    let hooks = if !daemon_connected {
         CheckRow {
             id: CheckRowId::Hooks,
             title: SetupMsg::OnboardingCheckHooks,
-            detail: SetupMsg::OnboardingDaemonWaiting,
+            detail: dependent_waiting_detail.clone(),
             status: CheckStatus::Pending,
             blocking: true,
             retry: Some(CheckRetryAction::Plan),
@@ -456,11 +484,11 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
         .copied()
         .filter(|t| t.kind == "mcp")
         .collect();
-    let mcp = if ctx.conn != Conn::Connected {
+    let mcp = if !daemon_connected {
         CheckRow {
             id: CheckRowId::Mcp,
             title: SetupMsg::OnboardingCheckMcp,
-            detail: SetupMsg::OnboardingDaemonWaiting,
+            detail: dependent_waiting_detail,
             status: CheckStatus::Pending,
             blocking: true,
             retry: Some(CheckRetryAction::Plan),
@@ -698,10 +726,19 @@ impl Default for OnboardingModel {
 
 /// The copy that explains one kind of plan failure.
 pub fn plan_failure_msg(why: PlanFailure) -> SetupMsg {
+    plan_failure_msg_for_conn(why, Conn::Connecting)
+}
+
+/// The copy that explains one kind of plan failure, refined with the live daemon
+/// connection state so explicit errors like `Conn::VersionMismatch` are surfaced
+/// honestly instead of claiming Rocky is merely waiting to connect.
+pub fn plan_failure_msg_for_conn(why: PlanFailure, conn: Conn) -> SetupMsg {
     match why {
         PlanFailure::CliMissing => SetupMsg::CliMissing { path: None },
         PlanFailure::TimedOut => SetupMsg::RequestTimedOut,
-        PlanFailure::NotConnected => SetupMsg::ConsentNotConnected,
+        PlanFailure::NotConnected => {
+            conn_failure_msg(conn).unwrap_or(SetupMsg::ConsentNotConnected)
+        }
     }
 }
 
@@ -1600,5 +1637,112 @@ mod tests {
             assert_eq!(lines.len(), 3);
             assert!(lines.iter().all(|l| !l.trim().is_empty()));
         }
+    }
+
+    #[test]
+    fn checklist_and_plan_failure_surface_honest_bilingual_copy_for_version_mismatch_and_errors() {
+        let empty_health = SetupHealth::default();
+        let make_rows = |conn: Conn, daemon_version: Option<&str>| {
+            build_checklist(&ChecklistContext {
+                conn,
+                daemon_version,
+                setup_health: &empty_health,
+                plan_targets: &[],
+                health_newer_than_plan: true,
+                harness_off: &[],
+                legacy_hooks: &[],
+                propose_rule_enabled: true,
+                has_activity: false,
+                busy_plan: false,
+                busy_apply: false,
+                stage: &Stage::Ready,
+            })
+        };
+
+        // VersionMismatch: Daemon row fails with explicit protocol mismatch copy (EN & ID),
+        // never misleadingly claiming "Waiting for rockyd connection".
+        let mismatch = make_rows(Conn::VersionMismatch, None);
+        assert_eq!(mismatch[0].id, CheckRowId::Daemon);
+        assert_eq!(mismatch[0].status, CheckStatus::Failed);
+        assert_eq!(mismatch[0].retry, Some(CheckRetryAction::Reconnect));
+        assert_eq!(
+            mismatch[0].detail,
+            SetupMsg::OnboardingDaemonVersionMismatch {
+                expected: PROTOCOL_VERSION,
+            }
+        );
+        assert_eq!(mismatch[1].status, CheckStatus::Pending);
+        assert_eq!(mismatch[1].detail, SetupMsg::OnboardingDaemonRequired);
+        assert_eq!(mismatch[2].status, CheckStatus::Pending);
+        assert_eq!(mismatch[2].detail, SetupMsg::OnboardingDaemonRequired);
+
+        let expected_tag = format!("v{PROTOCOL_VERSION}");
+        for lang in [UiLang::En, UiLang::Id] {
+            let waiting = tr(lang, &Msg::Setup(SetupMsg::OnboardingDaemonWaiting));
+            let detail = tr(lang, &Msg::Setup(mismatch[0].detail.clone()));
+            let banner = tr(
+                lang,
+                &Msg::Setup(plan_failure_msg_for_conn(
+                    PlanFailure::NotConnected,
+                    Conn::VersionMismatch,
+                )),
+            );
+            assert_ne!(detail, waiting);
+            assert_eq!(detail, banner);
+            assert!(detail.contains(&expected_tag), "missing version: {detail}");
+            assert!(detail.contains("rockyd"), "missing rockyd hint: {detail}");
+            let hooks_detail = tr(lang, &Msg::Setup(mismatch[1].detail.clone()));
+            assert_ne!(hooks_detail, waiting);
+        }
+        let en_detail = tr(UiLang::En, &Msg::Setup(mismatch[0].detail.clone()));
+        let id_detail = tr(UiLang::Id, &Msg::Setup(mismatch[0].detail.clone()));
+        assert_ne!(en_detail, id_detail);
+        assert!(en_detail.contains("Retry"));
+        assert!(id_detail.contains("Coba lagi"));
+
+        // Every other inactive failure state also produces honest failure copy and Reconnect retry.
+        for (conn, expected_msg) in [
+            (Conn::ServerUnverified, SetupMsg::OnboardingDaemonUnverified),
+            (Conn::Unresponsive, SetupMsg::OnboardingDaemonUnresponsive),
+            (Conn::KeepsCrashing, SetupMsg::OnboardingDaemonKeepsCrashing),
+            (Conn::Disconnected, SetupMsg::OnboardingDaemonDisconnected),
+        ] {
+            let rows = make_rows(conn, None);
+            assert_eq!(rows[0].status, CheckStatus::Failed, "{conn:?}");
+            assert_eq!(rows[0].detail, expected_msg, "{conn:?}");
+            assert_eq!(rows[0].retry, Some(CheckRetryAction::Reconnect), "{conn:?}");
+            assert_eq!(
+                plan_failure_msg_for_conn(PlanFailure::NotConnected, conn),
+                expected_msg,
+                "{conn:?}"
+            );
+        }
+
+        // Connecting preserves the waiting state and generic not-connected banner.
+        let connecting = make_rows(Conn::Connecting, None);
+        assert_eq!(connecting[0].status, CheckStatus::Checking);
+        assert_eq!(connecting[0].detail, SetupMsg::OnboardingDaemonWaiting);
+        assert_eq!(connecting[0].retry, None);
+        assert_eq!(connecting[1].detail, SetupMsg::OnboardingDaemonWaiting);
+        assert_eq!(
+            plan_failure_msg_for_conn(PlanFailure::NotConnected, Conn::Connecting),
+            SetupMsg::ConsentNotConnected
+        );
+
+        // Connected preserves version reporting and Ready status.
+        let connected = make_rows(Conn::Connected, Some("0.7.5"));
+        assert_eq!(connected[0].status, CheckStatus::Ok);
+        assert_eq!(
+            connected[0].detail,
+            SetupMsg::OnboardingDaemonRunning {
+                version: "0.7.5".into(),
+            }
+        );
+        assert_eq!(connected[0].retry, None);
+
+        // TiedToJob reports Warning without losing connection state.
+        let tied = make_rows(Conn::TiedToJob, None);
+        assert_eq!(tied[0].status, CheckStatus::Warning);
+        assert_eq!(tied[0].detail, SetupMsg::OnboardingDaemonTiedToJob);
     }
 }

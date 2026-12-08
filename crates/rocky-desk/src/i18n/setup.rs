@@ -247,6 +247,15 @@ pub enum SetupMsg {
     },
     OnboardingDaemonConnected,
     OnboardingDaemonWaiting,
+    OnboardingDaemonRequired,
+    OnboardingDaemonVersionMismatch {
+        expected: u32,
+    },
+    OnboardingDaemonUnverified,
+    OnboardingDaemonUnresponsive,
+    OnboardingDaemonKeepsCrashing,
+    OnboardingDaemonDisconnected,
+    OnboardingDaemonTiedToJob,
     OnboardingHooksReady {
         count: usize,
     },
@@ -553,6 +562,13 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         },
         SetupMsg::OnboardingDaemonConnected,
         SetupMsg::OnboardingDaemonWaiting,
+        SetupMsg::OnboardingDaemonRequired,
+        SetupMsg::OnboardingDaemonVersionMismatch { expected: 10 },
+        SetupMsg::OnboardingDaemonUnverified,
+        SetupMsg::OnboardingDaemonUnresponsive,
+        SetupMsg::OnboardingDaemonKeepsCrashing,
+        SetupMsg::OnboardingDaemonDisconnected,
+        SetupMsg::OnboardingDaemonTiedToJob,
         SetupMsg::OnboardingHooksReady { count: 2 },
         SetupMsg::OnboardingHooksNone,
         SetupMsg::OnboardingHooksLegacyRemaining { count: 1 },
@@ -886,6 +902,26 @@ pub fn setup_en(m: &SetupMsg) -> String {
         }
         SetupMsg::OnboardingDaemonConnected => "Connected to rockyd".to_string(),
         SetupMsg::OnboardingDaemonWaiting => "Waiting for rockyd connection".to_string(),
+        SetupMsg::OnboardingDaemonRequired => "Requires an active rockyd connection".to_string(),
+        SetupMsg::OnboardingDaemonVersionMismatch { expected } => format!(
+            "Daemon protocol mismatch (Rocky Desk expects v{expected}). Restart or update rockyd, then click Retry."
+        ),
+        SetupMsg::OnboardingDaemonUnverified => {
+            "Daemon connection could not be verified as this user. Restart rockyd, then click Retry."
+                .to_string()
+        }
+        SetupMsg::OnboardingDaemonUnresponsive => {
+            "rockyd accepted the connection but did not answer in time. Click Retry.".to_string()
+        }
+        SetupMsg::OnboardingDaemonKeepsCrashing => {
+            "rockyd stopped repeatedly. Restart rockyd or check logs, then click Retry.".to_string()
+        }
+        SetupMsg::OnboardingDaemonDisconnected => {
+            "Not connected to rockyd. Click Retry to start or reconnect.".to_string()
+        }
+        SetupMsg::OnboardingDaemonTiedToJob => {
+            "Connected to rockyd (tied to launcher job).".to_string()
+        }
         SetupMsg::OnboardingHooksReady { count } => format!(
             "{count} hook {} verified; no legacy hooks left",
             plural(*count as u64, "target", "targets")
@@ -1274,6 +1310,28 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::OnboardingDaemonConnected => "Terhubung ke rockyd".to_string(),
         SetupMsg::OnboardingDaemonWaiting => "Menunggu koneksi rockyd".to_string(),
+        SetupMsg::OnboardingDaemonRequired => "Memerlukan koneksi rockyd yang aktif".to_string(),
+        SetupMsg::OnboardingDaemonVersionMismatch { expected } => format!(
+            "Protokol daemon tidak cocok (Rocky Desk memerlukan v{expected}). Mulai ulang atau perbarui rockyd, lalu klik Coba lagi."
+        ),
+        SetupMsg::OnboardingDaemonUnverified => {
+            "Koneksi daemon tidak dapat diverifikasi sebagai pengguna ini. Mulai ulang rockyd, lalu klik Coba lagi."
+                .to_string()
+        }
+        SetupMsg::OnboardingDaemonUnresponsive => {
+            "rockyd menerima koneksi tetapi tidak menjawab tepat waktu. Klik Coba lagi.".to_string()
+        }
+        SetupMsg::OnboardingDaemonKeepsCrashing => {
+            "rockyd berhenti berulang kali. Mulai ulang rockyd atau periksa log, lalu klik Coba lagi."
+                .to_string()
+        }
+        SetupMsg::OnboardingDaemonDisconnected => {
+            "Tidak terhubung ke rockyd. Klik Coba lagi untuk memulai atau menyambungkan ulang."
+                .to_string()
+        }
+        SetupMsg::OnboardingDaemonTiedToJob => {
+            "Terhubung ke rockyd (terikat ke proses peluncur).".to_string()
+        }
         SetupMsg::OnboardingHooksReady { count } => {
             format!("{count} target hook terverifikasi; tidak ada hook lama tersisa")
         }
