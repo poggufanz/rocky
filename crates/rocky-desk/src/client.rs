@@ -11,11 +11,11 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use rocky_proto::paths::pipe_name;
-use rocky_proto::pipe::{ClientMsg, ServerMsg};
+use rocky_proto::pipe::{ClientMsg, CmdName, PROTOCOL_VERSION, ServerMsg};
 use rocky_proto::pipe::{LINE_CAP, WireError, decode, decode_unbounded, encode};
 
 #[cfg(windows)]
@@ -46,7 +46,10 @@ impl std::fmt::Display for VerifyError {
 pub enum ConnectError {
     Io(io::Error),
     Unverified,
-    VersionMismatch,
+    /// Peer reported an incompatible protocol version (`Some(peer_v)` when
+    /// extracted from the wire envelope, `None` when the peer returned a
+    /// version error on the current envelope).
+    VersionMismatch(Option<u32>),
     /// The pipe server accepted the connection but never answered `hello`
     /// within the caller's bound.
     Unresponsive,
@@ -72,7 +75,7 @@ impl std::fmt::Display for ConnectError {
         match self {
             ConnectError::Io(e) => write!(f, "connect: {e}"),
             ConnectError::Unverified => write!(f, "pipe server is not this user"),
-            ConnectError::VersionMismatch => write!(f, "daemon version mismatch"),
+            ConnectError::VersionMismatch(_) => write!(f, "daemon version mismatch"),
             ConnectError::Unresponsive => write!(f, "daemon hello timed out"),
         }
     }
@@ -252,6 +255,133 @@ pub fn connect_and_subscribe_with_version(
     Ok((cmd_tx, daemon_version))
 }
 
+/// Ask a same-user daemon speaking an older wire protocol (`1..PROTOCOL_VERSION`)
+/// to stop gracefully so the caller can spawn an upgraded daemon.
+///
+/// Never connects to or stops an equal or newer daemon (`peer_version == 0` or
+/// `peer_version >= PROTOCOL_VERSION`), never sends anything to an unverified
+/// peer, and bounds all I/O by `timeout`.
+pub fn request_stop_older_daemon(rocky_home: &Path, peer_version: u32, timeout: Duration) -> bool {
+    if peer_version == 0 || peer_version >= PROTOCOL_VERSION {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let Ok(stream) = connect_verified_stream(rocky_home, timeout) else {
+        return false;
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    send_stop_sequence(stream, peer_version, remaining)
+}
+
+#[cfg(windows)]
+fn connect_verified_stream(
+    rocky_home: &Path,
+    timeout: Duration,
+) -> Result<
+    interprocess::os::windows::named_pipe::PipeStream<
+        interprocess::os::windows::named_pipe::pipe_mode::Bytes,
+        interprocess::os::windows::named_pipe::pipe_mode::Bytes,
+    >,
+    ConnectError,
+> {
+    use interprocess::os::windows::named_pipe::PipeStream;
+    use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
+
+    let name = pipe_name(rocky_home);
+    let wait = timeout.min(Duration::from_millis(250));
+    let stream = PipeStream::<Bytes, Bytes>::connect_by_path_with_wait_mode(
+        name.as_str(),
+        interprocess::ConnectWaitMode::Timeout(wait),
+    )?;
+    verify_server(stream.as_raw_handle())?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn connect_verified_stream(
+    rocky_home: &Path,
+    _timeout: Duration,
+) -> Result<std::os::unix::net::UnixStream, ConnectError> {
+    use std::os::unix::net::UnixStream;
+
+    use rocky_proto::paths::socket_path;
+    use rocky_proto::peer::{peer_uid, same_user};
+
+    let stream = UnixStream::connect(socket_path(rocky_home))?;
+    if !same_user(peer_uid(&stream)) {
+        return Err(ConnectError::Unverified);
+    }
+    Ok(stream)
+}
+
+fn encode_with_version(version: u32, msg: &ClientMsg) -> String {
+    let body = serde_json::to_string(msg).expect("pipe message serializes to JSON");
+    debug_assert!(body.starts_with('{'), "pipe messages are JSON objects");
+    format!("{{\"v\":{version},{}\n", &body[1..])
+}
+
+fn is_expected_hello_reply(text: &str, expected_version: u32) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    val.get("v").and_then(|v| v.as_u64()) == Some(u64::from(expected_version))
+        && val.get("type").and_then(|t| t.as_str()) == Some("hello")
+}
+
+/// Send the v1+ `hello` -> `subscribe` -> `cmd: stop` sequence framed with
+/// `peer_version`, strictly bounded by `timeout`.
+fn send_stop_sequence<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    peer_version: u32,
+    timeout: Duration,
+) -> bool {
+    let (done_tx, done_rx) = mpsc::channel::<bool>();
+    thread::spawn(move || {
+        let ok = (|| -> bool {
+            let hello = encode_with_version(
+                peer_version,
+                &ClientMsg::Hello {
+                    client: "rocky-desk".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+            );
+            if stream.write_all(hello.as_bytes()).is_err() {
+                return false;
+            }
+            let Ok(reply) = read_hello_line(&mut stream) else {
+                return false;
+            };
+            if !is_expected_hello_reply(&reply, peer_version) {
+                return false;
+            }
+            let subscribe = encode_with_version(peer_version, &ClientMsg::Subscribe);
+            if stream.write_all(subscribe.as_bytes()).is_err() {
+                return false;
+            }
+            let stop = encode_with_version(
+                peer_version,
+                &ClientMsg::Cmd {
+                    name: CmdName::Stop,
+                    id: 1,
+                },
+            );
+            if stream.write_all(stop.as_bytes()).is_err() {
+                return false;
+            }
+            // Best-effort flush so the daemon observes `stop` before the handle
+            // drops; a peer that already processed `stop` and closed the pipe
+            // yields BrokenPipe here, which still means the stop was delivered.
+            let _ = stream.flush();
+            true
+        })();
+        let _ = done_tx.send(ok);
+    });
+    done_rx.recv_timeout(timeout).unwrap_or(false)
+}
+
 /// Write `hello`, read the daemon reply under `hello_timeout`, then send
 /// `subscribe`. Shared by both transports; returns the stream and daemon version.
 ///
@@ -326,12 +456,14 @@ fn read_hello_line<R: Read>(r: &mut R) -> Result<String, ConnectError> {
 fn check_hello_line(text: &str) -> Result<String, ConnectError> {
     match decode::<ServerMsg>(text) {
         Ok(ServerMsg::Hello { daemon_version, .. }) => Ok(daemon_version),
-        Ok(ServerMsg::Error { code }) if code == "version" => Err(ConnectError::VersionMismatch),
+        Ok(ServerMsg::Error { code }) if code == "version" => {
+            Err(ConnectError::VersionMismatch(None))
+        }
         Ok(_) => Err(ConnectError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected daemon hello",
         ))),
-        Err(WireError::Version(_)) => Err(ConnectError::VersionMismatch),
+        Err(WireError::Version(peer_v)) => Err(ConnectError::VersionMismatch(Some(peer_v))),
         Err(_) => Err(ConnectError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad daemon hello",
@@ -541,11 +673,79 @@ mod tests {
     #[test]
     fn protocol_six_daemon_hello_is_a_version_mismatch() {
         // A daemon from before the note-shape change answers with v6: the desk
-        // must report the update mismatch, not treat the reply as bad data.
+        // must report the update mismatch with the peer's wire version preserved.
         let old = r#"{"v":6,"type":"hello","daemon_version":"0.1.0","pid":1}"#;
         assert!(matches!(
             check_hello_line(old),
-            Err(ConnectError::VersionMismatch)
+            Err(ConnectError::VersionMismatch(Some(6)))
         ));
+    }
+
+    #[test]
+    fn version_error_on_older_envelope_preserves_peer_version() {
+        let err = r#"{"v":4,"type":"error","code":"version"}"#;
+        assert!(matches!(
+            check_hello_line(err),
+            Err(ConnectError::VersionMismatch(Some(4)))
+        ));
+    }
+
+    #[test]
+    fn version_error_on_current_envelope_has_no_peer_version() {
+        let err = encode(&ServerMsg::Error {
+            code: "version".into(),
+        });
+        assert!(matches!(
+            check_hello_line(&err),
+            Err(ConnectError::VersionMismatch(None))
+        ));
+    }
+
+    #[test]
+    fn request_stop_older_daemon_refuses_zero_equal_and_newer_versions() {
+        let bogus = Path::new("nonexistent-rocky-home");
+        assert!(!request_stop_older_daemon(
+            bogus,
+            0,
+            Duration::from_millis(50)
+        ));
+        assert!(!request_stop_older_daemon(
+            bogus,
+            PROTOCOL_VERSION,
+            Duration::from_millis(50)
+        ));
+        assert!(!request_stop_older_daemon(
+            bogus,
+            PROTOCOL_VERSION + 1,
+            Duration::from_millis(50)
+        ));
+    }
+
+    #[test]
+    fn encode_with_version_formats_older_stop_frames() {
+        let hello = encode_with_version(
+            4,
+            &ClientMsg::Hello {
+                client: "rocky-desk".into(),
+                version: "1.2.3".into(),
+            },
+        );
+        assert_eq!(
+            hello,
+            "{\"v\":4,\"type\":\"hello\",\"client\":\"rocky-desk\",\"version\":\"1.2.3\"}\n"
+        );
+        let sub = encode_with_version(4, &ClientMsg::Subscribe);
+        assert_eq!(sub, "{\"v\":4,\"type\":\"subscribe\"}\n");
+        let stop = encode_with_version(
+            4,
+            &ClientMsg::Cmd {
+                name: CmdName::Stop,
+                id: 1,
+            },
+        );
+        assert_eq!(
+            stop,
+            "{\"v\":4,\"type\":\"cmd\",\"name\":\"stop\",\"id\":1}\n"
+        );
     }
 }
