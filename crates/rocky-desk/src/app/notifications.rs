@@ -229,6 +229,7 @@ mod tests {
             translate: rocky_proto::translate::TranslateStatus::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         }
     }
 

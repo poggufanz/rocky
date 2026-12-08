@@ -4,7 +4,19 @@
  * The page never receives the key back. It learns only whether one is stored,
  * which is all it needs to decide whether to offer the ask control.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { resolveRockyPaths } from "../core/state-paths.js";
 
@@ -51,6 +63,10 @@ export function settingsPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(resolveRockyPaths(env).home, "gui.json");
 }
 
+export function hasSettingsFile(env: NodeJS.ProcessEnv = process.env): boolean {
+  return existsSync(settingsPath(env));
+}
+
 export function readSettings(env: NodeJS.ProcessEnv = process.env): GuiSettings {
   try {
     const parsed = JSON.parse(readFileSync(settingsPath(env), "utf8")) as Partial<GuiSettings>;
@@ -82,9 +98,9 @@ export function publicSettings(settings: GuiSettings): PublicSettings {
 }
 
 /**
- * Writes the config. An absent `key` leaves the stored one alone, so the page
- * can save an endpoint change without ever having held the secret; an empty
- * string is an explicit erase.
+ * Writes the config atomically with mode 0600. An absent `key` leaves the
+ * stored one alone, so the page can save an endpoint change without ever
+ * having held the secret; an empty string is an explicit erase.
  */
 export function writeSettings(
   patch: Partial<GuiSettings>,
@@ -103,7 +119,33 @@ export function writeSettings(
 
   const target = settingsPath(env);
   mkdirSync(dirname(target), { recursive: true });
-  // 0600: a key on disk is readable by its owner and nobody else
-  writeFileSync(target, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  return next;
+  const temp = `${target}.${randomBytes(16).toString("hex")}.tmp`;
+  let descriptor: number | undefined;
+  try {
+    // 0600: a key on disk is readable by its owner and nobody else.
+    descriptor = openSync(temp, "wx", 0o600);
+    writeFileSync(descriptor, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    fsyncSync(descriptor);
+    closeSync(descriptor);
+    descriptor = undefined;
+    try {
+      chmodSync(temp, 0o600);
+    } catch {
+      // Best-effort on platforms where POSIX mode bits are advisory.
+    }
+    renameSync(temp, target);
+    return next;
+  } catch (error) {
+    try {
+      if (descriptor !== undefined) closeSync(descriptor);
+    } catch {
+      // Preserve the write error while attempting cleanup.
+    }
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Cleanup failure must not replace the write error.
+    }
+    throw error;
+  }
 }

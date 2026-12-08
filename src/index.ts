@@ -135,14 +135,22 @@ usage:
   rocky model use [--exposure sanitized|raw] <installed-model>
                             probe an installed Ollama model, then enable local AI.
   rocky model off           disable local AI in rocky. Ollama stays untouched.
-  rocky pack add <id> [--from <dir>]
+  rocky pack add <id> [--from <dir>] [--json]
                             install the bundled syntax dictionary pack for one
                             language. Every file is verified against the bundled
                             lock before it replaces an installed pack. No network.
                             --from installs a local manifest.json and
                             concepts.json as unpinned dev data.
-  rocky pack list           list installed syntax packs and versions.
-  rocky pack remove <id>    remove one installed syntax pack and its files.
+  rocky pack list [--json]  list installed syntax packs and versions.
+  rocky pack remove <id> [--json]
+                            remove one installed syntax pack and its files.
+  rocky knowledge list --kind <rules|invariants|attempts|memory> --json
+                            list rules, invariants, attempts, or memory items.
+  rocky knowledge detail --kind <...> --id <id> --json
+                            show full detail for one knowledge item.
+  rocky config get --json   read public configuration without raw keys.
+  rocky config set --stdin --json
+                            apply a JSON config patch from stdin.
   rocky
                             open the desktop app where it is installed,
                             otherwise the browser view on Main.
@@ -821,6 +829,10 @@ async function main(): Promise<number> {
         return (await import("./commands/model.js")).model(rest);
       case "pack":
         return (await import("./commands/pack.js")).packCommand(rest);
+      case "knowledge":
+        return (await import("./commands/knowledge.js")).knowledgeCommand(rest);
+      case "config":
+        return (await import("./commands/config.js")).configCommand(rest);
       case "stats":
         return (await import("./commands/stats.js")).stats(rest);
       case "journal":

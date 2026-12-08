@@ -500,6 +500,7 @@ mod tests {
             translate: rocky_proto::translate::TranslateStatus::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         };
         let out = s.on_message(&snap_on);
         assert_eq!(out.len(), 1);
@@ -581,6 +582,7 @@ mod tests {
             translate: rocky_proto::translate::TranslateStatus::default(),
             syntax: Default::default(),
             inbox: Default::default(),
+            knowledge_revision: 0,
         };
         let settings_on = ServerMsg::Settings {
             settings: rocky_proto::settings::Settings::default(),

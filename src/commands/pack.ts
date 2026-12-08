@@ -4,6 +4,7 @@ import {
   availablePackIds,
   listPacks,
   removePack,
+  summarizePacks,
 } from "../core/packs.js";
 import { detail, say } from "../ui/rocky.js";
 
@@ -29,6 +30,22 @@ interface AddRequest {
   from?: string;
 }
 
+function extractJsonFlag(args: readonly string[], allowFromValue: boolean): { json: boolean; rest: string[] } | undefined {
+  let json = false;
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    const isFromValue = allowFromValue && i > 0 && args[i - 1] === "--from";
+    if (arg === "--json" && !isFromValue) {
+      if (json) return undefined;
+      json = true;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { json, rest };
+}
+
 function addRequest(args: readonly string[]): AddRequest | undefined {
   const id = args[0];
   if (id === undefined || id === "" || id.startsWith("--")) return undefined;
@@ -41,12 +58,14 @@ function addRequest(args: readonly string[]): AddRequest | undefined {
   return undefined;
 }
 
-/** `rocky pack add <id> [--from <dir>] | list | remove <id>`. */
+/** `rocky pack add <id> [--from <dir>] [--json] | list [--json] | remove <id> [--json]`. */
 export async function packCommand(argv: readonly string[]): Promise<number> {
-  const [subcommand, ...args] = argv;
+  const [subcommand, ...rawArgs] = argv;
 
   if (subcommand === "add") {
-    const request = addRequest(args);
+    const parsed = extractJsonFlag(rawArgs, true);
+    if (parsed === undefined) return usage();
+    const request = addRequest(parsed.rest);
     if (request === undefined) return usage();
     try {
       const installed = await addPack({
@@ -54,6 +73,17 @@ export async function packCommand(argv: readonly string[]): Promise<number> {
         ...(request.from === undefined ? {} : { from: request.from }),
         env: process.env,
       });
+      if (parsed.json) {
+        console.log(JSON.stringify({
+          ok: true,
+          id: installed.id,
+          version: installed.version,
+          pinned: installed.pinned,
+          repaired: installed.repaired,
+          packs: summarizePacks(process.env),
+        }));
+        return 0;
+      }
       say(`Installed ${installed.id} ${installed.version}.`);
       if (installed.repaired) detail("installed.json was unreadable and was rebuilt.");
       if (!installed.pinned) detail("Unpinned development pack.");
@@ -64,8 +94,13 @@ export async function packCommand(argv: readonly string[]): Promise<number> {
   }
 
   if (subcommand === "list") {
-    if (args.length !== 0) return usage();
+    const parsed = extractJsonFlag(rawArgs, false);
+    if (parsed === undefined || parsed.rest.length !== 0) return usage();
     try {
+      if (parsed.json) {
+        console.log(JSON.stringify({ packs: summarizePacks(process.env) }));
+        return 0;
+      }
       const packs = listPacks(process.env);
       if (packs.length === 0) {
         say("No syntax packs installed.");
@@ -83,10 +118,21 @@ export async function packCommand(argv: readonly string[]): Promise<number> {
   }
 
   if (subcommand === "remove") {
-    const id = args[0];
-    if (args.length !== 1 || id === undefined || id === "" || id.startsWith("--")) return usage();
+    const parsed = extractJsonFlag(rawArgs, false);
+    if (parsed === undefined) return usage();
+    const id = parsed.rest[0];
+    if (parsed.rest.length !== 1 || id === undefined || id === "" || id.startsWith("--")) return usage();
     try {
       const removed = removePack(id, process.env);
+      if (parsed.json) {
+        console.log(JSON.stringify({
+          ok: true,
+          id,
+          removed,
+          packs: summarizePacks(process.env),
+        }));
+        return 0;
+      }
       say(removed ? `Removed ${id}.` : `Pack ${id} is not installed.`);
       return 0;
     } catch (error) {

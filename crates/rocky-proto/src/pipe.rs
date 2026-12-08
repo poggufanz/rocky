@@ -1,14 +1,18 @@
-//! Pipe protocol v10 between rockyd and rocky-desk: one JSON object per line.
+//! Pipe protocol v11 between rockyd and rocky-desk: one JSON object per line.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::config::{ConfigPatch, PackAction, PackSummary, PublicDeskConfig};
 use crate::inbox::{InboxAction, InboxLane, InboxSummary, RiskyChangeLane, RuleTriageLane};
+use crate::knowledge::{
+    KnowledgeAction, KnowledgeDetail, KnowledgeItem, KnowledgeKind, KnowledgeStatusFilter,
+};
 use crate::settings::Settings;
 use crate::syntax::{NoteEvent, NoteMode, SyntaxNote};
 use crate::translate::{QuoteLang, QuoteTranslation, TranslatePair, TranslateStatus};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 pub const LINE_CAP: usize = 64 * 1024;
 pub const CLIENT_QUEUE_CAP: usize = 1024;
 /// Limit for [`TargetHealth::fights_10m`].
@@ -429,6 +433,57 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_key: Option<String>,
     },
+    /// Query one paginated page of Knowledge Explorer entries.
+    KnowledgeQuery {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_key: Option<String>,
+        kind: KnowledgeKind,
+        #[serde(default)]
+        status: KnowledgeStatusFilter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        limit: u32,
+    },
+    /// Fetch full detail and allowed actions for a single Knowledge Explorer entry.
+    KnowledgeDetail {
+        id: u64,
+        kind: KnowledgeKind,
+        item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_key: Option<String>,
+    },
+    /// Execute a governance or feedback action on a Knowledge Explorer rule.
+    KnowledgeAct {
+        id: u64,
+        item_id: String,
+        action: KnowledgeAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_key: Option<String>,
+    },
+    /// Fetch public Desk configuration without exposing raw API keys.
+    ConfigGet {
+        id: u64,
+    },
+    /// Apply a partial config patch (write-only for secrets).
+    ConfigSet {
+        id: u64,
+        patch: ConfigPatch,
+    },
+    /// List bundled and installed Syntax Packs.
+    PackList {
+        id: u64,
+    },
+    /// Install or remove a bundled Syntax Pack.
+    PackAct {
+        id: u64,
+        pack_id: String,
+        action: PackAction,
+    },
 }
 
 /// One localized pair of strings. `en` is always present; `id` carries the
@@ -494,6 +549,8 @@ pub enum ServerMsg {
         syntax: SyntaxGlossary,
         #[serde(default)]
         inbox: InboxSummary,
+        #[serde(default)]
+        knowledge_revision: u64,
     },
     Status {
         op: StatusOp,
@@ -606,6 +663,37 @@ pub enum ServerMsg {
     /// Lightweight badge count update broadcast whenever inbox state changes.
     InboxUpdated {
         summary: InboxSummary,
+    },
+    /// Paginated reply to `ClientMsg::KnowledgeQuery`.
+    KnowledgeList {
+        id: u64,
+        kind: KnowledgeKind,
+        items: Vec<KnowledgeItem>,
+        total_estimate: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        revision: u64,
+    },
+    /// Reply to `ClientMsg::KnowledgeDetail`.
+    KnowledgeDetail {
+        id: u64,
+        detail: KnowledgeDetail,
+    },
+    /// Broadcast whenever Knowledge state changes (e.g., via `KnowledgeAct`).
+    KnowledgeUpdated {
+        revision: u64,
+    },
+    /// Public Desk configuration (`id: Some(...)` for `ConfigGet`, `None` for broadcast after `ConfigSet`).
+    ConfigState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        config: PublicDeskConfig,
+    },
+    /// Bundled and installed Syntax Packs (`id: Some(...)` for `PackList`, `None` for broadcast after `PackAct`).
+    PackList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        packs: Vec<PackSummary>,
     },
 }
 
@@ -765,9 +853,9 @@ mod tests {
     }
 
     #[test]
-    fn encode_uses_v10() {
+    fn encode_uses_v11() {
         let s = encode(&ClientMsg::Subscribe);
-        assert_eq!(s, "{\"v\":10,\"type\":\"subscribe\"}\n");
+        assert_eq!(s, "{\"v\":11,\"type\":\"subscribe\"}\n");
     }
     #[test]
     fn v1_line_is_a_version_error() {
@@ -779,14 +867,14 @@ mod tests {
     #[test]
     fn decode_rejects_other_major_before_body() {
         assert!(matches!(
-            decode::<ClientMsg>(r#"{"v":11,"type":"brand_new"}"#),
-            Err(WireError::Version(11))
+            decode::<ClientMsg>(r#"{"v":12,"type":"brand_new"}"#),
+            Err(WireError::Version(12))
         ));
     }
     #[test]
     fn decode_rejects_long_line() {
         let line = format!(
-            r#"{{"v":10,"type":"hello","client":"{}","version":"x"}}"#,
+            r#"{{"v":11,"type":"hello","client":"{}","version":"x"}}"#,
             "a".repeat(LINE_CAP)
         );
         assert!(matches!(
@@ -796,7 +884,7 @@ mod tests {
     }
     #[test]
     fn show_wire_shape() {
-        assert_eq!(encode(&ServerMsg::Show), "{\"v\":10,\"type\":\"show\"}\n");
+        assert_eq!(encode(&ServerMsg::Show), "{\"v\":11,\"type\":\"show\"}\n");
     }
     #[test]
     fn every_client_msg_roundtrips() {
@@ -950,6 +1038,7 @@ mod tests {
                 translate: crate::translate::TranslateStatus::default(),
                 syntax: SyntaxGlossary::default(),
                 inbox: crate::inbox::InboxSummary::default(),
+                knowledge_revision: 0,
             },
             ServerMsg::Snapshot {
                 agents: Vec::new(),
@@ -964,6 +1053,7 @@ mod tests {
                     risky_count: 2,
                     triage_count: 1,
                 },
+                knowledge_revision: 2,
             },
             ServerMsg::ConsentPlan {
                 id: 14,
@@ -1015,7 +1105,7 @@ mod tests {
             assert_eq!(decode::<ServerMsg>(encode(&m).trim_end()).unwrap(), m);
         }
         let legacy: ServerMsg =
-            decode(r#"{"v":10,"type":"ack","id":8,"ok":true,"error":null}"#).unwrap();
+            decode(r#"{"v":11,"type":"ack","id":8,"ok":true,"error":null}"#).unwrap();
         assert_eq!(
             legacy,
             ServerMsg::Ack {
@@ -1039,16 +1129,16 @@ mod tests {
         );
     }
     #[test]
-    fn quit_messages_round_trip_at_protocol_10() {
+    fn quit_messages_round_trip_at_protocol_11() {
         assert_eq!(
             encode(&ClientMsg::Cmd {
                 name: CmdName::Quit,
                 id: 7,
             }),
-            "{\"v\":10,\"type\":\"cmd\",\"name\":\"quit\",\"id\":7}\n"
+            "{\"v\":11,\"type\":\"cmd\",\"name\":\"quit\",\"id\":7}\n"
         );
         assert_eq!(
-            decode::<ServerMsg>(r#"{"v":10,"type":"quit"}"#).unwrap(),
+            decode::<ServerMsg>(r#"{"v":11,"type":"quit"}"#).unwrap(),
             ServerMsg::Quit
         );
     }
@@ -1102,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_messages_round_trip_at_protocol_10() {
+    fn setup_messages_round_trip_at_protocol_11() {
         let setup = ClientMsg::Setup {
             id: 4,
             action: SetupAction::HarnessOn {
@@ -1111,7 +1201,7 @@ mod tests {
         };
         assert_eq!(
             encode(&setup),
-            "{\"v\":10,\"type\":\"setup\",\"id\":4,\"action\":{\"name\":\"harness_on\",\"harness\":\"codex\"}}\n"
+            "{\"v\":11,\"type\":\"setup\",\"id\":4,\"action\":{\"name\":\"harness_on\",\"harness\":\"codex\"}}\n"
         );
         let propose_rule = ClientMsg::Setup {
             id: 6,
@@ -1119,7 +1209,7 @@ mod tests {
         };
         assert_eq!(
             encode(&propose_rule),
-            "{\"v\":10,\"type\":\"setup\",\"id\":6,\"action\":{\"name\":\"propose_rule\",\"enabled\":false}}\n"
+            "{\"v\":11,\"type\":\"setup\",\"id\":6,\"action\":{\"name\":\"propose_rule\",\"enabled\":false}}\n"
         );
         let client = [
             setup,
@@ -1156,6 +1246,7 @@ mod tests {
                 translate: crate::translate::TranslateStatus::default(),
                 syntax: SyntaxGlossary::default(),
                 inbox: crate::inbox::InboxSummary::default(),
+                knowledge_revision: 0,
             },
         ];
         for m in server {
@@ -1204,6 +1295,7 @@ mod tests {
             translate: crate::translate::TranslateStatus::default(),
             syntax: glossary,
             inbox: crate::inbox::InboxSummary::default(),
+            knowledge_revision: 0,
         };
         assert_eq!(
             decode::<ServerMsg>(encode(&snapshot).trim_end()).unwrap(),
@@ -1211,12 +1303,19 @@ mod tests {
         );
 
         // Old snapshots without syntax or inbox decode with defaults.
-        let old = r#"{"v":10,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
-        let ServerMsg::Snapshot { syntax, inbox, .. } = decode::<ServerMsg>(old).unwrap() else {
+        let old = r#"{"v":11,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        let ServerMsg::Snapshot {
+            syntax,
+            inbox,
+            knowledge_revision,
+            ..
+        } = decode::<ServerMsg>(old).unwrap()
+        else {
             panic!("expected Snapshot");
         };
         assert_eq!(syntax, SyntaxGlossary::default());
         assert_eq!(inbox, crate::inbox::InboxSummary::default());
+        assert_eq!(knowledge_revision, 0);
     }
 
     #[test]
@@ -1280,7 +1379,7 @@ mod tests {
 
     #[test]
     fn consent_plan_without_new_fields_decodes() {
-        let old = r#"{"v":10,"type":"consent_plan","id":1,"consent":"approved","targets":[]}"#;
+        let old = r#"{"v":11,"type":"consent_plan","id":1,"consent":"approved","targets":[]}"#;
         let ServerMsg::ConsentPlan {
             harness_off,
             shell_hook,
@@ -1349,13 +1448,13 @@ mod tests {
 
     #[test]
     fn health_without_setup_decodes_to_default() {
-        let bare = r#"{"v":10,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false}}"#;
+        let bare = r#"{"v":11,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(bare).unwrap() else {
             panic!("expected a health frame");
         };
         assert_eq!(health.setup, SetupHealth::default());
 
-        let with_target = r#"{"v":10,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"setup":{"targets":[{"harness":"codex","kind":"mcp","path":"p","state":"foreign"}]}}}"#;
+        let with_target = r#"{"v":11,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"setup":{"targets":[{"harness":"codex","kind":"mcp","path":"p","state":"foreign"}]}}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(with_target).unwrap() else {
             panic!("expected a health frame");
         };
@@ -1397,7 +1496,7 @@ mod tests {
 
     #[test]
     fn health_without_capture_decodes_to_empty() {
-        let wire = r#"{"v":10,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"settings_unreadable":false,"setup":{}}}"#;
+        let wire = r#"{"v":11,"type":"health","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false,"settings_unreadable":false,"setup":{}}}"#;
         let ServerMsg::Health { health } = decode::<ServerMsg>(wire).unwrap() else {
             panic!("expected a health frame");
         };
@@ -1544,7 +1643,7 @@ mod tests {
         ];
         for msg in &client_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":11,"), "bad wire: {wire}");
             let back: ClientMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
@@ -1620,7 +1719,7 @@ mod tests {
         ];
         for msg in &server_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":11,"), "bad wire: {wire}");
             let back: ServerMsg = decode(&wire).unwrap();
             assert_eq!(&back, msg);
         }
@@ -1673,7 +1772,7 @@ mod tests {
             ],
         };
         let line = encode(&msg);
-        assert!(line.starts_with("{\"v\":10,\"type\":\"related_attempts\""));
+        assert!(line.starts_with("{\"v\":11,\"type\":\"related_attempts\""));
         assert!(!line.contains("\"files\":[]"));
         assert!(!line.contains("\"more\":0"));
         assert_eq!(decode::<ServerMsg>(line.trim_end()).unwrap(), msg);
@@ -1705,7 +1804,7 @@ mod tests {
     fn agent_status_prompt_round_trips_and_omits_when_none() {
         use crate::pipe::PromptText;
 
-        let legacy = r#"{"v":10,"type":"status","op":"upsert","agent":{"key":{"session_id":"s1","agent_id":""},"agent_type":null,"status":"working","action":null,"summary":null,"failures":0,"last_event_ms":10,"quiet_10m":false,"repo":{"root":null,"name":"rocky","branch":null}}}"#;
+        let legacy = r#"{"v":11,"type":"status","op":"upsert","agent":{"key":{"session_id":"s1","agent_id":""},"agent_type":null,"status":"working","action":null,"summary":null,"failures":0,"last_event_ms":10,"quiet_10m":false,"repo":{"root":null,"name":"rocky","branch":null}}}"#;
         let ServerMsg::Status { agent: decoded, .. } = decode::<ServerMsg>(legacy).unwrap() else {
             panic!("expected status frame");
         };
@@ -1738,7 +1837,7 @@ mod tests {
 
     #[test]
     fn timeline_entry_dur_ms_round_trips_and_omits_when_none() {
-        let legacy = r#"{"v":10,"type":"timeline","id":1,"key":{"session_id":"s1","agent_id":""},"entries":[{"ms":100,"kind":"tool","tool_name":"Read","text":"a.rs","outcome":"ok"}]}"#;
+        let legacy = r#"{"v":11,"type":"timeline","id":1,"key":{"session_id":"s1","agent_id":""},"entries":[{"ms":100,"kind":"tool","tool_name":"Read","text":"a.rs","outcome":"ok"}]}"#;
         let ServerMsg::Timeline { entries, .. } = decode::<ServerMsg>(legacy).unwrap() else {
             panic!("expected timeline frame");
         };
@@ -1810,7 +1909,7 @@ mod tests {
         };
 
         // Old ClientMsg::Cards without translate_to parses with None.
-        let old_cards_req = r#"{"v":10,"type":"cards","id":5,"limit":20}"#;
+        let old_cards_req = r#"{"v":11,"type":"cards","id":5,"limit":20}"#;
         assert_eq!(
             decode::<ClientMsg>(old_cards_req).unwrap(),
             ClientMsg::Cards {
@@ -1835,7 +1934,7 @@ mod tests {
         );
 
         // Old ClientMsg::CardDetail without translate_to parses with None.
-        let old_req = r#"{"v":10,"type":"card_detail","id":1,"card_id":"c1"}"#;
+        let old_req = r#"{"v":11,"type":"card_detail","id":1,"card_id":"c1"}"#;
         assert_eq!(
             decode::<ClientMsg>(old_req).unwrap(),
             ClientMsg::CardDetail {
@@ -1882,7 +1981,7 @@ mod tests {
         }
 
         // Old ServerMsg::Cards without translations parses with empty Vec.
-        let old_cards = r#"{"v":10,"type":"cards","id":10,"items":[]}"#;
+        let old_cards = r#"{"v":11,"type":"cards","id":10,"items":[]}"#;
         assert_eq!(
             decode::<ServerMsg>(old_cards).unwrap(),
             ServerMsg::Cards {
@@ -1907,7 +2006,7 @@ mod tests {
         // Old ServerMsg::CardDetail without translations or pending parses with empty Vecs.
         let card_json = serde_json::to_string(&sample_card).unwrap();
         let old_detail =
-            format!(r#"{{"v":10,"type":"card_detail","id":12,"card":{card_json},"snippets":[]}}"#);
+            format!(r#"{{"v":11,"type":"card_detail","id":12,"card":{card_json},"snippets":[]}}"#);
         assert_eq!(
             decode::<ServerMsg>(&old_detail).unwrap(),
             ServerMsg::CardDetail {
@@ -1932,11 +2031,12 @@ mod tests {
         );
 
         // Old ServerMsg::Snapshot without translate, syntax, or inbox parses with defaults.
-        let old_snap = r#"{"v":10,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
+        let old_snap = r#"{"v":11,"type":"snapshot","agents":[],"aggregate":"idle","health":{"spool_pending":0,"spool_dropped":0,"dropped_events":0,"bad_files":0,"late_events":0,"hook_newer_than_daemon":false},"settings":{"v":1}}"#;
         let ServerMsg::Snapshot {
             translate,
             syntax,
             inbox,
+            knowledge_revision,
             ..
         } = decode::<ServerMsg>(old_snap).unwrap()
         else {
@@ -1945,6 +2045,7 @@ mod tests {
         assert_eq!(translate, TranslateStatus::default());
         assert_eq!(syntax, SyntaxGlossary::default());
         assert_eq!(inbox, crate::inbox::InboxSummary::default());
+        assert_eq!(knowledge_revision, 0);
 
         // Round-trip new and updated ServerMsg variants.
         let qt = QuoteTranslation {
@@ -1996,6 +2097,7 @@ mod tests {
                 translate: status,
                 syntax: SyntaxGlossary::default(),
                 inbox: crate::inbox::InboxSummary::default(),
+                knowledge_revision: 0,
             },
         ];
         for msg in &server_msgs {
@@ -2006,7 +2108,7 @@ mod tests {
         // QuoteSettled requires `to` (no serde default).
         assert!(matches!(
             decode::<ServerMsg>(
-                r#"{"v":10,"type":"quote_settled","card_id":"c1","quote_key":"cafebabe"}"#
+                r#"{"v":11,"type":"quote_settled","card_id":"c1","quote_key":"cafebabe"}"#
             ),
             Err(WireError::Malformed)
         ));
@@ -2050,11 +2152,11 @@ mod tests {
         ];
         for msg in &client_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":11,"), "bad wire: {wire}");
             assert_eq!(&decode::<ClientMsg>(wire.trim_end()).unwrap(), msg);
         }
 
-        let minimal_query = r#"{"v":10,"type":"inbox_query","id":40}"#;
+        let minimal_query = r#"{"v":11,"type":"inbox_query","id":40}"#;
         assert_eq!(
             decode::<ClientMsg>(minimal_query).unwrap(),
             ClientMsg::InboxQuery {
@@ -2129,7 +2231,172 @@ mod tests {
         ];
         for msg in &server_msgs {
             let wire = encode(msg);
-            assert!(wire.starts_with("{\"v\":10,"), "bad wire: {wire}");
+            assert!(wire.starts_with("{\"v\":11,"), "bad wire: {wire}");
+            assert_eq!(&decode::<ServerMsg>(wire.trim_end()).unwrap(), msg);
+        }
+    }
+
+    #[test]
+    fn protocol_v11_knowledge_config_pack_round_trips() {
+        use crate::config::{ConfigPatch, PackAction, PackSummary, PublicDeskConfig};
+        use crate::knowledge::{
+            KnowledgeAction, KnowledgeCitation, KnowledgeDetail, KnowledgeItem, KnowledgeKind,
+            KnowledgeStatusFilter,
+        };
+
+        let client_msgs = [
+            ClientMsg::KnowledgeQuery {
+                id: 101,
+                repo_key: Some("c:/work/rocky".into()),
+                kind: KnowledgeKind::Rules,
+                status: KnowledgeStatusFilter::NeedsReview,
+                search: Some("cache".into()),
+                cursor: Some("30".into()),
+                limit: 30,
+            },
+            ClientMsg::KnowledgeDetail {
+                id: 102,
+                kind: KnowledgeKind::Invariants,
+                item_id: "inv-1".into(),
+                repo_key: None,
+            },
+            ClientMsg::KnowledgeAct {
+                id: 103,
+                item_id: "rat-1".into(),
+                action: KnowledgeAction::Promote,
+                reason: Some("Verified across modules.".into()),
+                repo_key: Some("c:/work/rocky".into()),
+            },
+            ClientMsg::ConfigGet { id: 104 },
+            ClientMsg::ConfigSet {
+                id: 105,
+                patch: ConfigPatch {
+                    ai_enabled: Some(true),
+                    ai_model: Some("qwen3:0.6b".into()),
+                    ai_exposure: Some("sanitized".into()),
+                    decision_engine: Some("jev".into()),
+                    jev_provider: Some("openrouter".into()),
+                    watch_notify: Some(false),
+                    check_registry: Some(true),
+                    byok_provider: Some("openai".into()),
+                    byok_endpoint: Some("https://api.openai.com/v1".into()),
+                    byok_model: Some("gpt-4o-mini".into()),
+                    set_byok_key: Some("sk-secret-1".into()),
+                    clear_byok_key: false,
+                    set_jev_key: None,
+                    clear_jev_key: true,
+                    set_openrouter_key: Some("or-secret-2".into()),
+                    clear_openrouter_key: false,
+                },
+            },
+            ClientMsg::PackList { id: 106 },
+            ClientMsg::PackAct {
+                id: 107,
+                pack_id: "rust".into(),
+                action: PackAction::Add,
+            },
+        ];
+
+        for msg in &client_msgs {
+            let wire = encode(msg);
+            assert!(wire.starts_with("{\"v\":11,"), "bad wire: {wire}");
+            assert_eq!(&decode::<ClientMsg>(wire.trim_end()).unwrap(), msg);
+        }
+
+        let public_cfg = PublicDeskConfig {
+            ai_enabled: true,
+            ai_provider: "ollama".into(),
+            ai_model: "qwen3:0.6b".into(),
+            ai_exposure: "sanitized".into(),
+            decision_engine: "jev".into(),
+            jev_provider: Some("openrouter".into()),
+            watch_notify: true,
+            check_registry: false,
+            byok_provider: "openrouter".into(),
+            byok_endpoint: String::new(),
+            byok_model: "anthropic/claude-sonnet".into(),
+            has_byok_key: true,
+            has_jev_key: false,
+            has_openrouter_key: true,
+            jev_key_env_override: false,
+            openrouter_key_env_override: true,
+        };
+
+        let server_msgs = [
+            ServerMsg::KnowledgeList {
+                id: 101,
+                kind: KnowledgeKind::Rules,
+                items: vec![KnowledgeItem {
+                    id: "rat-1".into(),
+                    kind: KnowledgeKind::Rules,
+                    repo_key: "c:/work/rocky".into(),
+                    repo_name: "rocky".into(),
+                    title: "Keep cache threshold synced".into(),
+                    excerpt: "Always keep cache threshold aligned with max entries.".into(),
+                    status: "needs_review".into(),
+                    tier: Some("proposal".into()),
+                    files: vec!["src/cache.ts".into()],
+                    created_ms: 1_700_000_000_000,
+                    updated_ms: Some(1_700_000_100_000),
+                }],
+                total_estimate: 12,
+                next_cursor: Some("30".into()),
+                revision: 5,
+            },
+            ServerMsg::KnowledgeDetail {
+                id: 102,
+                detail: KnowledgeDetail {
+                    id: "rat-1".into(),
+                    kind: KnowledgeKind::Rules,
+                    repo_key: "c:/work/rocky".into(),
+                    repo_name: "rocky".into(),
+                    title: "Keep cache threshold synced".into(),
+                    body: "Full statement".into(),
+                    status: "active".into(),
+                    tier: Some("T1".into()),
+                    anchor_status: Some("fresh".into()),
+                    files: vec!["src/cache.ts".into()],
+                    symbols: vec!["CacheStore".into()],
+                    citations: vec![KnowledgeCitation {
+                        file: "src/cache.ts".into(),
+                        line: Some(42),
+                        quote: "const MAX_CACHE = 64;".into(),
+                    }],
+                    allowed_actions: vec![KnowledgeAction::Promote, KnowledgeAction::Retire],
+                    created_ms: 1_700_000_000_000,
+                    updated_ms: None,
+                },
+            },
+            ServerMsg::KnowledgeUpdated { revision: 6 },
+            ServerMsg::ConfigState {
+                id: Some(104),
+                config: public_cfg.clone(),
+            },
+            ServerMsg::ConfigState {
+                id: None,
+                config: public_cfg,
+            },
+            ServerMsg::PackList {
+                id: Some(106),
+                packs: vec![PackSummary {
+                    id: "rust".into(),
+                    name: "Rust".into(),
+                    version: "1.2.0".into(),
+                    language: "rust".into(),
+                    concept_count: 35,
+                    installed: true,
+                    installed_version: Some("1.2.0".into()),
+                }],
+            },
+            ServerMsg::PackList {
+                id: None,
+                packs: Vec::new(),
+            },
+        ];
+
+        for msg in &server_msgs {
+            let wire = encode(msg);
+            assert!(wire.starts_with("{\"v\":11,"), "bad wire: {wire}");
             assert_eq!(&decode::<ServerMsg>(wire.trim_end()).unwrap(), msg);
         }
     }

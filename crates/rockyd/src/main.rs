@@ -33,11 +33,15 @@ use rockyd::cards::query::CardQueryLoop;
 use rockyd::cards::storage::CardStore;
 use rockyd::cards::transcript::claude_config_dirs;
 use rockyd::cards::{Engine, EngineCtx, FlushRequest};
+use rockyd::config_pack::{ConfigPackUpdate, ConfigPackWorker};
 use rockyd::gaps::Gaps;
 use rockyd::guard::records::startup_setup;
 use rockyd::history::{HISTORY_CAP_BYTES, History, replay};
 use rockyd::inbox::worker::InboxWorker;
 use rockyd::inbox::{InboxActRequest, InboxBatchActRequest};
+use rockyd::knowledge::{
+    KnowledgeActRequest, KnowledgeDetailRequest, KnowledgeQueryRequest, KnowledgeWorker,
+};
 use rockyd::log::RotatingLog;
 use rockyd::repo::resolve_repo;
 use rockyd::server::{BindError, Control, Hub, serve};
@@ -88,6 +92,8 @@ struct Shared {
     packs: InstalledPacks,
     /// Lightweight desktop inbox badge summary.
     inbox: InboxSummary,
+    /// Monotonic revision incremented on Knowledge Explorer mutations.
+    knowledge_revision: u64,
 }
 
 impl Shared {
@@ -133,6 +139,7 @@ fn snapshot_of(s: &Shared) -> ServerMsg {
         translate: s.translate.clone(),
         syntax: s.packs.glossary(),
         inbox: s.inbox.clone(),
+        knowledge_revision: s.knowledge_revision,
     }
 }
 
@@ -180,6 +187,7 @@ fn main() {
         translate: TranslateStatus::default(),
         packs,
         inbox: InboxSummary::default(),
+        knowledge_revision: 0,
     }));
 
     let hub = Arc::new(Hub::new());
@@ -288,6 +296,8 @@ fn main() {
     cards.set_enabled(settings.cards);
     let mut queries = CardQueryLoop::new(home.clone(), cards.worker_count());
     let inbox = InboxWorker::new(home.clone());
+    let knowledge = KnowledgeWorker::new(home.clone());
+    let config_pack = ConfigPackWorker::new(home.clone());
     // Live syntax notes always run; the live setting and pack coverage gate what they send.
     let mut syntax = SyntaxNotes::new(home.clone());
 
@@ -351,6 +361,13 @@ fn main() {
                 continue;
             }
             let Some(ctrl) = route_inbox_control(ctrl, &inbox, &shared, &guards, now_ms()) else {
+                continue;
+            };
+            let Some(ctrl) = route_knowledge_control(ctrl, &knowledge, &shared, &guards, now_ms())
+            else {
+                continue;
+            };
+            let Some(ctrl) = route_config_pack_control(ctrl, &config_pack) else {
                 continue;
             };
             let owned_roots = captures.owned_roots();
@@ -472,6 +489,8 @@ fn main() {
             inbox.refresh_risky(now_ms());
         }
         service_inbox(&inbox, &shared, &hub);
+        service_knowledge(&knowledge, &inbox, &shared, &hub);
+        service_config_pack(&config_pack, &home, &shared, &hub, &log);
         service_queries(&mut queries, &shared, &mut translator, &hub, &log);
         service_translate(&mut translator, &shared, &hub, &log);
         thread::sleep(Duration::from_millis(25));
@@ -891,6 +910,162 @@ fn service_inbox(inbox: &InboxWorker, shared: &Arc<Mutex<Shared>>, hub: &Hub) {
     for summary in inbox.drain_updates() {
         shared.lock().unwrap().inbox = summary.clone();
         hub.broadcast(&ServerMsg::InboxUpdated { summary });
+    }
+}
+
+fn route_knowledge_control(
+    ctrl: Control,
+    knowledge: &KnowledgeWorker,
+    shared: &Arc<Mutex<Shared>>,
+    guards: &GuardLoop,
+    now_ms: u64,
+) -> Option<Control> {
+    match ctrl {
+        Control::KnowledgeQuery {
+            id,
+            repo_key,
+            kind,
+            status,
+            search,
+            cursor,
+            limit,
+            reply,
+        } => {
+            let roots = known_inbox_roots(shared, guards);
+            knowledge.query(
+                id,
+                KnowledgeQueryRequest {
+                    repo_key,
+                    kind,
+                    status,
+                    search,
+                    cursor,
+                    limit,
+                },
+                roots,
+                reply,
+            );
+            None
+        }
+        Control::KnowledgeDetail {
+            id,
+            kind,
+            item_id,
+            repo_key,
+            reply,
+        } => {
+            let roots = known_inbox_roots(shared, guards);
+            knowledge.detail(
+                id,
+                KnowledgeDetailRequest {
+                    kind,
+                    item_id,
+                    repo_key,
+                },
+                roots,
+                reply,
+            );
+            None
+        }
+        Control::KnowledgeAct {
+            id,
+            item_id,
+            action,
+            reason,
+            repo_key,
+            reply,
+        } => {
+            let roots = known_inbox_roots(shared, guards);
+            knowledge.act(
+                id,
+                KnowledgeActRequest {
+                    item_id,
+                    action,
+                    reason,
+                    repo_key,
+                },
+                roots,
+                now_ms,
+                reply,
+            );
+            None
+        }
+        other => Some(other),
+    }
+}
+
+fn route_config_pack_control(ctrl: Control, config_pack: &ConfigPackWorker) -> Option<Control> {
+    match ctrl {
+        Control::ConfigGet { id, reply } => {
+            config_pack.config_get(id, reply);
+            None
+        }
+        Control::ConfigSet { id, patch, reply } => {
+            config_pack.config_set(id, patch, reply);
+            None
+        }
+        Control::PackList { id, reply } => {
+            config_pack.pack_list(id, reply);
+            None
+        }
+        Control::PackAct {
+            id,
+            pack_id,
+            action,
+            reply,
+        } => {
+            config_pack.pack_act(id, pack_id, action, reply);
+            None
+        }
+        other => Some(other),
+    }
+}
+
+fn service_knowledge(
+    knowledge: &KnowledgeWorker,
+    inbox: &InboxWorker,
+    shared: &Arc<Mutex<Shared>>,
+    hub: &Hub,
+) {
+    for (revision, roots, ts) in knowledge.drain_updates() {
+        shared.lock().unwrap().knowledge_revision = revision;
+        hub.broadcast(&ServerMsg::KnowledgeUpdated { revision });
+        inbox.refresh_all(roots, ts);
+    }
+}
+
+fn force_reload_syntax_packs(
+    home: &Path,
+    shared: &Arc<Mutex<Shared>>,
+    hub: &Hub,
+    log: &RotatingLog,
+) {
+    let (packs, lines) = InstalledPacks::load(home);
+    for line in lines {
+        log.line(&line);
+    }
+    let glossary = packs.glossary();
+    shared.lock().unwrap().packs = packs;
+    hub.broadcast(&ServerMsg::SyntaxGlossary { glossary });
+}
+
+fn service_config_pack(
+    config_pack: &ConfigPackWorker,
+    home: &Path,
+    shared: &Arc<Mutex<Shared>>,
+    hub: &Hub,
+    log: &RotatingLog,
+) {
+    for update in config_pack.drain_updates() {
+        match update {
+            ConfigPackUpdate::Config(config) => {
+                hub.broadcast(&ServerMsg::ConfigState { id: None, config });
+            }
+            ConfigPackUpdate::Packs(packs) => {
+                force_reload_syntax_packs(home, shared, hub, log);
+                hub.broadcast(&ServerMsg::PackList { id: None, packs });
+            }
+        }
     }
 }
 
@@ -1438,12 +1613,19 @@ fn handle_control(
             }
             LoopAction::Continue
         }
-        // The loop routes acks and inbox requests before dispatch, so these arms
-        // only keep the match exhaustive.
+        // The loop routes acks, inbox, knowledge, and config/pack requests before
+        // dispatch, so these arms only keep the match exhaustive.
         Control::SyntaxNoteAck { .. }
         | Control::InboxQuery { .. }
         | Control::InboxAct { .. }
-        | Control::InboxBatchAct { .. } => LoopAction::Continue,
+        | Control::InboxBatchAct { .. }
+        | Control::KnowledgeQuery { .. }
+        | Control::KnowledgeDetail { .. }
+        | Control::KnowledgeAct { .. }
+        | Control::ConfigGet { .. }
+        | Control::ConfigSet { .. }
+        | Control::PackList { .. }
+        | Control::PackAct { .. } => LoopAction::Continue,
     }
 }
 
@@ -1477,6 +1659,7 @@ mod tests {
             translate: TranslateStatus::default(),
             packs: InstalledPacks::default(),
             inbox: InboxSummary::default(),
+            knowledge_revision: 0,
         }))
     }
 
