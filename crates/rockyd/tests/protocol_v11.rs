@@ -51,15 +51,12 @@ fn node_on_path() -> PathBuf {
 
 fn built_cli_entry() -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("dist")
-        .join("index.js");
+        .join("tests")
+        .join("fixtures")
+        .join("protocol-v11-cli.cjs");
     assert!(
         path.is_file(),
-        "dist/index.js must be built before running rockyd protocol_v11 integration tests: {}",
+        "protocol-v11-cli.cjs fixture must exist: {}",
         path.display()
     );
     path
