@@ -45,7 +45,7 @@ pub fn subbar_title(tab: Tab, lang: UiLang, scope_name: Option<&str>) -> String 
             .and_then(|name| format_repo_display(Some(name), None, false))
             .map(|display| display.label)
             .unwrap_or_else(|| workspace_text(lang, "All repositories", "Semua repositori").into()),
-        Tab::Flow | Tab::Settings => tab.label(lang),
+        Tab::Flow | Tab::Knowledge | Tab::Settings => tab.label(lang),
     }
 }
 
@@ -315,6 +315,14 @@ mod tests {
         assert_eq!(
             subbar_title(Tab::Flow, UiLang::Id, Some("rocky-cli")),
             "Linimasa"
+        );
+        assert_eq!(
+            subbar_title(Tab::Knowledge, UiLang::En, Some("rocky-cli")),
+            "Rules & Memory"
+        );
+        assert_eq!(
+            subbar_title(Tab::Knowledge, UiLang::Id, Some("rocky-cli")),
+            "Aturan & Memori"
         );
         assert_eq!(
             subbar_title(Tab::Settings, UiLang::En, Some("rocky-cli")),

@@ -8,8 +8,9 @@ use rocky_proto::pipe::ServerMsg;
 use super::{DeskView, WindowSurface, now_ms};
 use crate::card_detail_model::{DiffModel, DiffState};
 use crate::cards_nav;
-use crate::i18n::resolve_lang;
+use crate::i18n::{KnowledgeMsg, knowledge_text, resolve_lang};
 use crate::settings_view::View;
+use crate::ui::title_bar::Tab;
 
 impl DeskView {
     pub(super) fn on_inbox(
@@ -26,6 +27,8 @@ impl DeskView {
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut inbox_query_needed = false;
+        let mut knowledge_query_needed = false;
+        let mut knowledge_detail_refresh = false;
         let mut outcomes = Vec::new();
         let mut open_onboarding: Option<crate::onboarding_view::OnboardingMode> = None;
         let mut health_seen = false;
@@ -80,6 +83,12 @@ impl DeskView {
                         self.on_glossary_msg(&for_notify);
                         let inbox_effect = self.attention.on_server_msg(&for_notify, now);
                         inbox_query_needed |= inbox_effect.need_query;
+                        let knowledge_effect = self
+                            .knowledge
+                            .on_server_msg(&for_notify, self.active_tab() == Tab::Knowledge);
+                        knowledge_query_needed |= knowledge_effect.need_query;
+                        knowledge_detail_refresh |= knowledge_effect.need_detail_refresh;
+                        let _ = self.desk_config.on_server_msg(&for_notify);
                         if inbox_effect.triage_selection_lost
                             && self.card_detail.is_none()
                             && self.live_detail.is_none()
@@ -177,6 +186,8 @@ impl DeskView {
                 // A restarted pipe must not bring a previous connection's note back.
                 self.syntax_notes.clear(now_ms());
                 self.attention.on_disconnect();
+                self.knowledge.on_disconnect();
+                self.desk_config.on_disconnect();
                 let action = self.ctl.state.on_disconnect(now_ms());
                 self.ctl.act(action);
                 changed = true;
@@ -193,6 +204,9 @@ impl DeskView {
             changed = true;
         }
         changed |= self.attention.expire(now);
+        changed |= self.knowledge.expire(now);
+        let timeout_label = knowledge_text(self.ctl.ui_lang, &KnowledgeMsg::TimedOut);
+        changed |= self.desk_config.expire(now, &timeout_label);
         for (kind, outcome) in outcomes {
             self.on_outcome(kind, outcome);
         }
@@ -225,9 +239,20 @@ impl DeskView {
             for msg in self.cards_refresh_msgs() {
                 self.send_card_msg(msg);
             }
+            if self.active_tab() == Tab::Settings {
+                self.refresh_desk_config();
+            }
         }
         if inbox_query_needed {
             self.request_inbox_query();
+            changed = true;
+        }
+        if knowledge_query_needed {
+            self.request_knowledge_query();
+            changed = true;
+        }
+        if knowledge_detail_refresh {
+            self.request_knowledge_detail_refresh();
             changed = true;
         }
         if self.sync_translate_target() {

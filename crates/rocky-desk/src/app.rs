@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use gpui::Decorations;
 use gpui::{
     Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, ScrollHandle, Tiling,
-    Window, WindowAppearance, WindowControls, WindowHandle, px,
+    UniformListScrollHandle, Window, WindowAppearance, WindowControls, WindowHandle, px,
 };
 use gpui_tray::Tray;
 use rocky_proto::pipe::{AgentKey, ClientMsg, ServerMsg, Status};
@@ -33,10 +33,12 @@ use crate::client::Outbox;
 use crate::clock::relative_time_bucket;
 use crate::conn::{Action, ConnState, ConnectOutcome};
 use crate::connect::{CONNECT_BUDGET, ConnectDone, connect_attempt};
+use crate::desk_config_model::DeskConfigModel;
 use crate::desklog::LogOnce;
 use crate::flow_model::ProjectsCache;
 use crate::i18n::{Msg, UiLang, resolve_lang};
 use crate::inbox_model::InboxModel;
+use crate::knowledge_model::KnowledgeModel;
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
 use crate::now_model::{LiveSelection, SessionLinger, TimelineFetch};
@@ -52,6 +54,7 @@ use crate::syntax_note_model::SyntaxNoteModel;
 use crate::theme_pref::{self, ThemePreference};
 use crate::translate_model::{TranslateAction, TranslateFlow};
 use crate::ui::cards_view::CardAction;
+use crate::ui::desk_settings::SettingsFieldFocus;
 use crate::ui::flow_view::FlowHover;
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::sidebar::WorkspaceAction;
@@ -63,8 +66,10 @@ use crate::workspace_model::WorkspaceState;
 mod atlas_wiring;
 mod autostart_wiring;
 mod cards_wiring;
+mod config_wiring;
 mod inbox;
 mod inbox_wiring;
+mod knowledge_wiring;
 mod notifications;
 mod onboarding_wiring;
 mod panels;
@@ -277,6 +282,18 @@ struct DeskView {
     cards: WorkspaceCards,
     /// Protocol v10 two-lane Inbox attention router state.
     attention: InboxModel,
+    /// Protocol v11 Knowledge Explorer (`Tab::Knowledge`) state.
+    knowledge: KnowledgeModel,
+    /// Keyboard focus handle for the Knowledge Explorer search input.
+    knowledge_search_focus: FocusHandle,
+    /// Scroll handle for the Knowledge Explorer left sidebar.
+    knowledge_sidebar_scroll: ScrollHandle,
+    /// Virtualized scroll handle for the Knowledge Explorer `uniform_list`.
+    knowledge_list_scroll: UniformListScrollHandle,
+    /// Protocol v11 Desk configuration (AI / Decision / Watch & Check / Syntax Packs).
+    desk_config: DeskConfigModel,
+    /// Keyboard focus handles for editable text and secret inputs in Settings.
+    settings_field_focus: SettingsFieldFocus,
     /// Cached scoped timestamps/statuses driving the two-hour Pulse bar.
     pulse_cache: PulseCache,
     /// Revision-memoized workspace project & session projection.
@@ -473,6 +490,13 @@ impl DeskView {
         if tab == Tab::Settings {
             return false;
         }
+        if tab == Tab::Knowledge {
+            let prev = self.last_slow_tick_ms;
+            return self.knowledge.items().iter().any(|item| {
+                let at = item.updated_ms.unwrap_or(item.created_ms);
+                relative_time_bucket(prev, at) != relative_time_bucket(now, at)
+            });
+        }
         let prev = self.last_slow_tick_ms;
         let age_changed = |at: u64| relative_time_bucket(prev, at) != relative_time_bucket(now, at);
         let any_agent_age_changed = self
@@ -530,8 +554,12 @@ impl DeskView {
     }
 
     fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_tab = self.active_tab();
         if !self.workspace_state.select_tab(tab, &mut self.ctl.view) {
             return;
+        }
+        if prev_tab == Tab::Settings && tab != Tab::Settings {
+            self.clear_settings_secrets();
         }
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
@@ -544,6 +572,9 @@ impl DeskView {
         if tab == Tab::Settings {
             self.read_autostart();
             self.refresh_setup();
+            self.refresh_desk_config();
+        } else if tab == Tab::Knowledge && self.knowledge.needs_initial_fetch() {
+            self.request_knowledge_query();
         }
         self.root_focus.focus(window);
         cx.notify();
@@ -644,6 +675,9 @@ impl DeskView {
         session: Option<String>,
         window: &mut Window,
     ) {
+        if self.active_tab() == Tab::Settings {
+            self.clear_settings_secrets();
+        }
         if self.workspace_state.project != project {
             self.earlier_open = false;
         }

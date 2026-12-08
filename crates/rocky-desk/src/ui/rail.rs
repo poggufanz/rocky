@@ -33,6 +33,7 @@ const HELP_POPOVER_W: f32 = 264.0;
 pub enum RailItem {
     Activity,
     Timeline,
+    Knowledge,
     Connections,
     Help,
     Settings,
@@ -49,11 +50,13 @@ pub enum HelpPopoverAction {
 
 pub type OnHelpAction<T> = fn(&mut T, HelpPopoverAction, &mut Window, &mut Context<T>);
 
-/// Ordered rail items: top navigation group, then bottom utility group (Help above Settings).
-pub fn rail_items() -> [RailItem; 5] {
+/// Ordered rail items: top 3 navigation group (Activity, Timeline, Knowledge),
+/// then bottom 3 utility group (Connections, Help, Settings).
+pub fn rail_items() -> [RailItem; 6] {
     [
         RailItem::Activity,
         RailItem::Timeline,
+        RailItem::Knowledge,
         RailItem::Connections,
         RailItem::Help,
         RailItem::Settings,
@@ -65,6 +68,7 @@ pub fn rail_active(tab: Tab) -> RailItem {
     match tab {
         Tab::Agents => RailItem::Activity,
         Tab::Flow => RailItem::Timeline,
+        Tab::Knowledge => RailItem::Knowledge,
         Tab::Settings => RailItem::Settings,
     }
 }
@@ -90,6 +94,7 @@ fn rail_id(item: RailItem) -> &'static str {
     match item {
         RailItem::Activity => "rail-activity",
         RailItem::Timeline => "rail-timeline",
+        RailItem::Knowledge => "rail-knowledge",
         RailItem::Connections => "rail-connections",
         RailItem::Help => "rail-help",
         RailItem::Settings => "rail-settings",
@@ -100,6 +105,7 @@ fn rail_icon(item: RailItem) -> &'static str {
     match item {
         RailItem::Activity => "icons/activity.svg",
         RailItem::Timeline => "icons/timeline.svg",
+        RailItem::Knowledge => "icons/book.svg",
         RailItem::Connections => "icons/shield.svg",
         RailItem::Help => "icons/help.svg",
         RailItem::Settings => "icons/gear.svg",
@@ -110,6 +116,7 @@ fn rail_tooltip(item: RailItem, lang: UiLang, summary: &str) -> String {
     match item {
         RailItem::Activity => tr(lang, &Msg::ViewAgents),
         RailItem::Timeline => tr(lang, &Msg::ViewFlow),
+        RailItem::Knowledge => tr(lang, &Msg::ViewKnowledge),
         RailItem::Connections => {
             let base = tr(lang, &Msg::Setup(SetupMsg::Connections));
             if summary.is_empty() {
@@ -210,6 +217,7 @@ fn rail_button<T: 'static>(
             let action = match other {
                 RailItem::Activity => WorkspaceAction::Navigate(Tab::Agents),
                 RailItem::Timeline => WorkspaceAction::Navigate(Tab::Flow),
+                RailItem::Knowledge => WorkspaceAction::Navigate(Tab::Knowledge),
                 RailItem::Connections => WorkspaceAction::Connections,
                 RailItem::Settings => WorkspaceAction::Navigate(Tab::Settings),
                 RailItem::Help => unreachable!(),
@@ -303,7 +311,7 @@ pub fn rail<T: 'static>(
             on,
         );
         match item {
-            RailItem::Activity | RailItem::Timeline => top = top.child(row),
+            RailItem::Activity | RailItem::Timeline | RailItem::Knowledge => top = top.child(row),
             RailItem::Connections | RailItem::Help | RailItem::Settings => {
                 bottom = bottom.child(row)
             }
@@ -487,6 +495,7 @@ mod tests {
     fn rail_marks_the_tab_page() {
         assert_eq!(rail_active(Tab::Agents), RailItem::Activity);
         assert_eq!(rail_active(Tab::Flow), RailItem::Timeline);
+        assert_eq!(rail_active(Tab::Knowledge), RailItem::Knowledge);
         assert_eq!(rail_active(Tab::Settings), RailItem::Settings);
     }
 
@@ -546,6 +555,7 @@ mod tests {
             [
                 RailItem::Activity,
                 RailItem::Timeline,
+                RailItem::Knowledge,
                 RailItem::Connections,
                 RailItem::Help,
                 RailItem::Settings,
@@ -558,6 +568,15 @@ mod tests {
         );
         assert_eq!(rail_tooltip(RailItem::Timeline, UiLang::En, ""), "Timeline");
         assert_eq!(rail_tooltip(RailItem::Timeline, UiLang::Id, ""), "Linimasa");
+        assert_eq!(
+            rail_tooltip(RailItem::Knowledge, UiLang::En, ""),
+            "Rules & Memory"
+        );
+        assert_eq!(
+            rail_tooltip(RailItem::Knowledge, UiLang::Id, ""),
+            "Aturan & Memori"
+        );
+        assert_eq!(rail_icon(RailItem::Knowledge), "icons/book.svg");
         assert_eq!(
             rail_tooltip(
                 RailItem::Connections,

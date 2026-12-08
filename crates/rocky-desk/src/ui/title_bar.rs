@@ -142,6 +142,7 @@ impl Tab {
         match self {
             Tab::Agents => tr(lang, &Msg::ViewAgents),
             Tab::Flow => tr(lang, &Msg::ViewFlow),
+            Tab::Knowledge => tr(lang, &Msg::ViewKnowledge),
             Tab::Settings => tr(lang, &Msg::ViewSettings),
         }
     }

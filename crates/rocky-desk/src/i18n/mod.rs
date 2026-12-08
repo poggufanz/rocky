@@ -9,6 +9,7 @@ use rocky_proto::settings::Lang;
 mod atlas;
 mod cards;
 mod inbox;
+mod knowledge;
 mod setup;
 
 pub use atlas::{AtlasMsg, atlas_text};
@@ -19,6 +20,9 @@ pub use inbox::{
     InboxMsg, inbox_anchor_status_label, inbox_en, inbox_id, inbox_reason_label, inbox_text,
     inbox_tier_label,
 };
+#[cfg(test)]
+use knowledge::knowledge_samples;
+pub use knowledge::{KnowledgeMsg, knowledge_en, knowledge_id, knowledge_text};
 #[cfg(test)]
 use setup::setup_samples;
 pub use setup::{SetupMsg, setup_en, setup_id};
@@ -131,6 +135,7 @@ pub enum Msg {
     Autostart,
     ViewAgents,
     ViewFlow,
+    ViewKnowledge,
     ViewSettings,
     UseLightTheme,
     UseDarkTheme,
@@ -270,6 +275,7 @@ fn samples() -> Vec<Msg> {
         Msg::Autostart,
         Msg::ViewAgents,
         Msg::ViewFlow,
+        Msg::ViewKnowledge,
         Msg::ViewSettings,
         Msg::UseLightTheme,
         Msg::UseDarkTheme,
@@ -383,6 +389,7 @@ pub fn en(m: &Msg) -> String {
         Msg::Autostart => "Start Rocky when you sign in".to_string(),
         Msg::ViewAgents => "Activity".to_string(),
         Msg::ViewFlow => "Timeline".to_string(),
+        Msg::ViewKnowledge => "Rules & Memory".to_string(),
         Msg::ViewSettings => "Settings".to_string(),
         Msg::UseLightTheme => "Use light theme".to_string(),
         Msg::UseDarkTheme => "Use dark theme".to_string(),
@@ -489,6 +496,7 @@ pub fn id(m: &Msg) -> String {
         Msg::Autostart => "Jalankan Rocky saat Anda masuk".to_string(),
         Msg::ViewAgents => "Aktivitas".to_string(),
         Msg::ViewFlow => "Linimasa".to_string(),
+        Msg::ViewKnowledge => "Aturan & Memori".to_string(),
         Msg::ViewSettings => "Pengaturan".to_string(),
         Msg::UseLightTheme => "Gunakan tema terang".to_string(),
         Msg::UseDarkTheme => "Gunakan tema gelap".to_string(),

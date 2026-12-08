@@ -20,10 +20,12 @@ use super::{Controller, DeskView, OpenRocky, QuitDesk, StopRecording, WindowSurf
 use crate::autostart::RunOptions;
 use crate::conn::ConnState;
 use crate::connect::ConnectDone;
+use crate::desk_config_model::DeskConfigModel;
 use crate::desklog::LogOnce;
 use crate::i18n::{Msg, detect_ui_lang, tr};
 use crate::icons::tray_icon;
 use crate::inbox_model::InboxModel;
+use crate::knowledge_model::KnowledgeModel;
 use crate::notified::NotifiedStore;
 use crate::notify::Notifier;
 use crate::now_model::TimelineFetch;
@@ -39,6 +41,7 @@ use crate::theme_pref;
 #[cfg(windows)]
 use crate::toast::set_process_aumid;
 use crate::translate_model::TranslateFlow;
+use crate::ui::desk_settings::SettingsFieldFocus;
 use crate::ui::theme::ThemeMode;
 use crate::ui::title_bar::{CaptionMode, caption_mode, client_content_size};
 use crate::view::Model;
@@ -322,6 +325,12 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 last_target: None,
                 cards: Default::default(),
                 attention: InboxModel::new(),
+                knowledge: KnowledgeModel::default(),
+                knowledge_search_focus: search_focus_handle(cx),
+                knowledge_sidebar_scroll: Default::default(),
+                knowledge_list_scroll: Default::default(),
+                desk_config: DeskConfigModel::default(),
+                settings_field_focus: SettingsFieldFocus::new(cx),
                 pulse_cache: Default::default(),
                 projects_cache: Default::default(),
                 activity_cache: Default::default(),
@@ -586,6 +595,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                                     v.on_inbox(cx, active, surface);
                                     v.poll_timelines();
                                     v.poll_search_debounce(cx);
+                                    v.poll_knowledge_search_debounce(cx);
                                     v.on_clicks();
                                     v.refresh_tray(cx);
                                     menu_stale = std::mem::take(&mut v.menu_stale);

@@ -1045,6 +1045,12 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         last_target: None,
         cards: Default::default(),
         attention: InboxModel::new(),
+        knowledge: KnowledgeModel::default(),
+        knowledge_search_focus: window::search_focus_handle(cx),
+        knowledge_sidebar_scroll: Default::default(),
+        knowledge_list_scroll: Default::default(),
+        desk_config: DeskConfigModel::default(),
+        settings_field_focus: SettingsFieldFocus::new(cx),
         pulse_cache: Default::default(),
         projects_cache: Default::default(),
         activity_cache: Default::default(),
@@ -4648,6 +4654,635 @@ fn linux_client_vs_server_decorations_and_onboarding_theme_toggle_render_cleanly
                 renders_after_csd_workspace + 1,
                 "Windows custom caption must still render TitleBarView on Onboarding"
             );
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn desk_view_knowledge_explorer_categories_filters_pagination_inspector_and_refresh() {
+    use gpui::{AnyWindowHandle, AppContext, WindowBounds, WindowOptions, size};
+    use rocky_proto::knowledge::{
+        KnowledgeAction, KnowledgeCitation, KnowledgeDetail, KnowledgeItem, KnowledgeKind,
+        KnowledgeStatusFilter,
+    };
+
+    use crate::knowledge_model::KnowledgeUiAction;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let done = Rc::new(Cell::new(false));
+    let done_inner = Rc::clone(&done);
+
+    gpui::Application::new()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx: &mut gpui::App| {
+            let (out_tx, out_rx) = mpsc::channel();
+            let (in_tx, in_rx) = mpsc::channel();
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        desk.ctl.outbox = Some(out_tx);
+                        desk.ctl.inbox = Some(in_rx);
+                        desk.ctl.view = View::Agents;
+                        desk
+                    })
+                })
+                .unwrap();
+            let any_window: AnyWindowHandle = handle.into();
+
+            // 1. Navigate to Tab::Knowledge -> sends initial KnowledgeQuery for Rules.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Knowledge), window, cx);
+                })
+                .unwrap();
+            let q1 = out_rx.try_recv().expect("initial KnowledgeQuery");
+            let q1_id = match q1 {
+                ClientMsg::KnowledgeQuery {
+                    id,
+                    kind: KnowledgeKind::Rules,
+                    status: KnowledgeStatusFilter::All,
+                    cursor: None,
+                    ..
+                } => id,
+                other => panic!("expected KnowledgeQuery, got {other:?}"),
+            };
+
+            // 2. Feed page 1 with next_cursor and render in wide/narrow + Dark/Light + EN/ID.
+            in_tx
+                .send(Some(ServerMsg::KnowledgeList {
+                    id: q1_id,
+                    kind: KnowledgeKind::Rules,
+                    items: vec![
+                        KnowledgeItem {
+                            id: "rule-1".into(),
+                            kind: KnowledgeKind::Rules,
+                            repo_key: "/repo/a".into(),
+                            repo_name: "rocky".into(),
+                            title: "Never log secrets".into(),
+                            excerpt: "Redact write-only keys from debug logs.".into(),
+                            status: "needs_review".into(),
+                            tier: Some("proposal".into()),
+                            files: vec!["crates/rocky-proto/src/config.rs".into()],
+                            created_ms: 1_000,
+                            updated_ms: None,
+                        },
+                        KnowledgeItem {
+                            id: "rule-2".into(),
+                            kind: KnowledgeKind::Rules,
+                            repo_key: "/repo/a".into(),
+                            repo_name: "rocky".into(),
+                            title: "Keep pipe frames under 64 KiB".into(),
+                            excerpt: "Truncate excerpts cleanly.".into(),
+                            status: "active".into(),
+                            tier: Some("T1".into()),
+                            files: vec!["crates/rocky-proto/src/pipe.rs".into()],
+                            created_ms: 2_000,
+                            updated_ms: None,
+                        },
+                    ],
+                    total_estimate: 3,
+                    next_cursor: Some("2".into()),
+                    revision: 1,
+                }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_inbox(
+                        cx,
+                        true,
+                        WindowSurface {
+                            visible: true,
+                            width: 1120.0,
+                        },
+                    );
+                })
+                .unwrap();
+
+            for (mode, lang, vp) in [
+                (ThemeMode::Dark, UiLang::En, (1120.0, 720.0)),
+                (ThemeMode::Light, UiLang::Id, (560.0, 640.0)),
+            ] {
+                handle
+                    .update(cx, |desk, _window, cx| {
+                        desk.theme_mode = mode;
+                        desk.ctl.ui_lang = lang;
+                        desk.viewport_override = Some(vp);
+                        cx.notify();
+                    })
+                    .unwrap();
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            }
+
+            // 3. Load more pagination sends cursor "2" and appends item.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.viewport_override = Some((1120.0, 720.0));
+                    desk.on_knowledge_action(KnowledgeUiAction::LoadMore, window, cx);
+                })
+                .unwrap();
+            let q2_id = match out_rx.try_recv().expect("LoadMore KnowledgeQuery") {
+                ClientMsg::KnowledgeQuery {
+                    id,
+                    cursor: Some(ref c),
+                    ..
+                } if c == "2" => id,
+                other => panic!("expected cursor KnowledgeQuery, got {other:?}"),
+            };
+            in_tx
+                .send(Some(ServerMsg::KnowledgeList {
+                    id: q2_id,
+                    kind: KnowledgeKind::Rules,
+                    items: vec![KnowledgeItem {
+                        id: "rule-3".into(),
+                        kind: KnowledgeKind::Rules,
+                        repo_key: "/repo/a".into(),
+                        repo_name: "rocky".into(),
+                        title: "Verify citations".into(),
+                        excerpt: "Witness quotes must match files.".into(),
+                        status: "stale".into(),
+                        tier: Some("T1".into()),
+                        files: vec![],
+                        created_ms: 3_000,
+                        updated_ms: None,
+                    }],
+                    total_estimate: 3,
+                    next_cursor: None,
+                    revision: 1,
+                }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_inbox(
+                        cx,
+                        true,
+                        WindowSurface {
+                            visible: true,
+                            width: 1120.0,
+                        },
+                    );
+                    assert_eq!(desk.knowledge.items().len(), 3);
+                })
+                .unwrap();
+
+            // 4. Select item -> sends KnowledgeDetail, opens inspector, executes Accept -> KnowledgeAct,
+            //    and auto-refreshes on KnowledgeUpdated.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_knowledge_action(
+                        KnowledgeUiAction::SelectItem("rule-1".into()),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let d_id = match out_rx.try_recv().expect("KnowledgeDetail request") {
+                ClientMsg::KnowledgeDetail {
+                    id,
+                    kind: KnowledgeKind::Rules,
+                    ref item_id,
+                    ..
+                } if item_id == "rule-1" => id,
+                other => panic!("expected KnowledgeDetail, got {other:?}"),
+            };
+            in_tx
+                .send(Some(ServerMsg::KnowledgeDetail {
+                    id: d_id,
+                    detail: KnowledgeDetail {
+                        id: "rule-1".into(),
+                        kind: KnowledgeKind::Rules,
+                        repo_key: "/repo/a".into(),
+                        repo_name: "rocky".into(),
+                        title: "Never log secrets".into(),
+                        body: "Always redact write-only API keys.".into(),
+                        status: "needs_review".into(),
+                        tier: Some("proposal".into()),
+                        anchor_status: Some("fresh".into()),
+                        files: vec!["crates/rocky-proto/src/config.rs".into()],
+                        symbols: vec!["ConfigPatch".into()],
+                        citations: vec![KnowledgeCitation {
+                            file: "crates/rocky-proto/src/config.rs".into(),
+                            line: Some(79),
+                            quote: "set_byok_key => [REDACTED]".into(),
+                        }],
+                        allowed_actions: vec![
+                            KnowledgeAction::Accept,
+                            KnowledgeAction::Promote,
+                            KnowledgeAction::Retire,
+                            KnowledgeAction::NotUseful,
+                        ],
+                        created_ms: 1_000,
+                        updated_ms: Some(1_500),
+                    },
+                }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_inbox(
+                        cx,
+                        true,
+                        WindowSurface {
+                            visible: true,
+                            width: 1120.0,
+                        },
+                    );
+                    assert!(desk.workspace_state.inspector_open);
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_knowledge_action(
+                        KnowledgeUiAction::Act {
+                            item_id: "rule-1".into(),
+                            action: KnowledgeAction::Accept,
+                            repo_key: Some("/repo/a".into()),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let act_id = match out_rx.try_recv().expect("KnowledgeAct request") {
+                ClientMsg::KnowledgeAct {
+                    id,
+                    ref item_id,
+                    action: KnowledgeAction::Accept,
+                    ..
+                } if item_id == "rule-1" => id,
+                other => panic!("expected KnowledgeAct, got {other:?}"),
+            };
+            in_tx
+                .send(Some(ServerMsg::Ack {
+                    id: act_id,
+                    ok: true,
+                    error: None,
+                    cleanup_errors: 0,
+                    notes: vec![],
+                }))
+                .unwrap();
+            in_tx
+                .send(Some(ServerMsg::KnowledgeUpdated { revision: 2 }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_inbox(
+                        cx,
+                        true,
+                        WindowSurface {
+                            visible: true,
+                            width: 1120.0,
+                        },
+                    );
+                    assert_eq!(desk.knowledge.revision(), 2);
+                })
+                .unwrap();
+            let refresh_msgs: Vec<ClientMsg> =
+                std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
+            assert!(
+                refresh_msgs
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::KnowledgeQuery { .. })),
+                "expected auto-refresh KnowledgeQuery after KnowledgeUpdated, got {refresh_msgs:?}"
+            );
+            assert!(
+                refresh_msgs
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::KnowledgeDetail { .. })),
+                "expected auto-refresh KnowledgeDetail after KnowledgeUpdated, got {refresh_msgs:?}"
+            );
+
+            // 5. Category switch to Invariants resets Retired filter and issues fresh query.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_knowledge_action(
+                        KnowledgeUiAction::SelectStatus(KnowledgeStatusFilter::Retired),
+                        window,
+                        cx,
+                    );
+                    let _ = out_rx.try_recv();
+                    desk.on_knowledge_action(
+                        KnowledgeUiAction::SelectKind(KnowledgeKind::Invariants),
+                        window,
+                        cx,
+                    );
+                    assert_eq!(desk.knowledge.kind(), KnowledgeKind::Invariants);
+                    assert_eq!(desk.knowledge.status(), KnowledgeStatusFilter::All);
+                })
+                .unwrap();
+            assert!(matches!(
+                out_rx.try_recv().expect("Invariants KnowledgeQuery"),
+                ClientMsg::KnowledgeQuery {
+                    kind: KnowledgeKind::Invariants,
+                    status: KnowledgeStatusFilter::All,
+                    ..
+                }
+            ));
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn desk_view_settings_packs_ai_decision_watch_and_secret_clearing() {
+    use gpui::{AnyWindowHandle, AppContext, WindowBounds, WindowOptions, size};
+    use rocky_proto::config::{ConfigPatch, PackAction, PackSummary, PublicDeskConfig};
+
+    use crate::desk_config_model::{DeskConfigUiAction, SecretKeySlot, SettingsTextField};
+    use crate::search_input::Key;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let done = Rc::new(Cell::new(false));
+    let done_inner = Rc::clone(&done);
+
+    gpui::Application::new()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx: &mut gpui::App| {
+            let (out_tx, out_rx) = mpsc::channel();
+            let (in_tx, in_rx) = mpsc::channel();
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        desk.ctl.outbox = Some(out_tx);
+                        desk.ctl.inbox = Some(in_rx);
+                        desk.ctl.model.set_conn(Conn::Connected);
+                        desk.ctl.view = View::Agents;
+                        desk
+                    })
+                })
+                .unwrap();
+            let any_window: AnyWindowHandle = handle.into();
+
+            // 1. Navigate to Settings -> requests ConfigGet & PackList.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Settings), window, cx);
+                })
+                .unwrap();
+            let initial_msgs: Vec<ClientMsg> =
+                std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
+            let cfg_id = initial_msgs
+                .iter()
+                .find_map(|m| match m {
+                    ClientMsg::ConfigGet { id } => Some(*id),
+                    _ => None,
+                })
+                .expect("ConfigGet sent on opening Settings");
+            let pack_id = initial_msgs
+                .iter()
+                .find_map(|m| match m {
+                    ClientMsg::PackList { id } => Some(*id),
+                    _ => None,
+                })
+                .expect("PackList sent on opening Settings");
+
+            // 2. Feed ConfigState & PackList and render in Dark/Light + EN/ID.
+            in_tx
+                .send(Some(ServerMsg::ConfigState {
+                    id: Some(cfg_id),
+                    config: PublicDeskConfig {
+                        ai_enabled: false,
+                        ai_provider: "ollama".into(),
+                        ai_model: "qwen2.5:7b".into(),
+                        ai_exposure: "sanitized".into(),
+                        decision_engine: "heuristic".into(),
+                        jev_provider: Some("typesafe".into()),
+                        watch_notify: false,
+                        check_registry: true,
+                        byok_provider: "openai".into(),
+                        byok_endpoint: "https://api.openai.com/v1".into(),
+                        byok_model: "gpt-4o-mini".into(),
+                        has_byok_key: false,
+                        has_jev_key: true,
+                        has_openrouter_key: false,
+                        jev_key_env_override: false,
+                        openrouter_key_env_override: true,
+                    },
+                }))
+                .unwrap();
+            in_tx
+                .send(Some(ServerMsg::PackList {
+                    id: Some(pack_id),
+                    packs: vec![
+                        PackSummary {
+                            id: "rust-core".into(),
+                            name: "Rust Core".into(),
+                            version: "1.0.0".into(),
+                            language: "rust".into(),
+                            concept_count: 18,
+                            installed: false,
+                            installed_version: None,
+                        },
+                        PackSummary {
+                            id: "ts-core".into(),
+                            name: "TypeScript Core".into(),
+                            version: "1.1.0".into(),
+                            language: "typescript".into(),
+                            concept_count: 24,
+                            installed: true,
+                            installed_version: Some("1.1.0".into()),
+                        },
+                    ],
+                }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_inbox(
+                        cx,
+                        true,
+                        WindowSurface {
+                            visible: true,
+                            width: 1120.0,
+                        },
+                    );
+                })
+                .unwrap();
+            for (mode, lang) in [
+                (ThemeMode::Dark, UiLang::En),
+                (ThemeMode::Light, UiLang::Id),
+            ] {
+                handle
+                    .update(cx, |desk, _window, cx| {
+                        desk.theme_mode = mode;
+                        desk.ctl.ui_lang = lang;
+                        cx.notify();
+                    })
+                    .unwrap();
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            }
+
+            // 3. Syntax Pack Add & Remove actions.
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_desk_config_action(
+                        DeskConfigUiAction::PackAct {
+                            pack_id: "rust-core".into(),
+                            action: PackAction::Add,
+                        },
+                        cx,
+                    );
+                    desk.on_desk_config_action(
+                        DeskConfigUiAction::PackAct {
+                            pack_id: "ts-core".into(),
+                            action: PackAction::Remove,
+                        },
+                        cx,
+                    );
+                })
+                .unwrap();
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::PackAct {
+                    ref pack_id,
+                    action: PackAction::Add,
+                    ..
+                } if pack_id == "rust-core"
+            ));
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::PackAct {
+                    ref pack_id,
+                    action: PackAction::Remove,
+                    ..
+                } if pack_id == "ts-core"
+            ));
+
+            // 4. Config toggles: AI enabled, Watch notify, Check registry, Decision engine.
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_desk_config_action(DeskConfigUiAction::ToggleAiEnabled, cx);
+                    desk.on_desk_config_action(DeskConfigUiAction::ToggleWatchNotify, cx);
+                    desk.on_desk_config_action(DeskConfigUiAction::ToggleCheckRegistry, cx);
+                    desk.on_desk_config_action(
+                        DeskConfigUiAction::SetDecisionEngine("jev".into()),
+                        cx,
+                    );
+                })
+                .unwrap();
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::ConfigSet {
+                    patch: ConfigPatch {
+                        ai_enabled: Some(true),
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::ConfigSet {
+                    patch: ConfigPatch {
+                        watch_notify: Some(true),
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::ConfigSet {
+                    patch: ConfigPatch {
+                        check_registry: Some(false),
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::ConfigSet {
+                    patch: ConfigPatch {
+                        decision_engine: Some(ref e),
+                        ..
+                    },
+                    ..
+                } if e == "jev"
+            ));
+
+            // 5. Secret buffers clear immediately on submit AND on leaving Settings.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.desk_config
+                        .apply_field_key(SettingsTextField::ByokKey, Key::Char("sk-live-secret"));
+                    desk.desk_config
+                        .apply_field_key(SettingsTextField::JevKey, Key::Char("ts-unsaved-secret"));
+                    desk.desk_config.apply_field_key(
+                        SettingsTextField::OpenRouterKey,
+                        Key::Char("or-unsaved-secret"),
+                    );
+                    desk.on_desk_config_action(
+                        DeskConfigUiAction::SaveSecret(SecretKeySlot::Byok),
+                        cx,
+                    );
+                    assert!(!desk.desk_config.secret_has_input(SecretKeySlot::Byok));
+                    assert!(desk.desk_config.secret_has_input(SecretKeySlot::Jev));
+                    assert!(desk.desk_config.secret_has_input(SecretKeySlot::OpenRouter));
+
+                    desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Knowledge), window, cx);
+                    assert!(!desk.desk_config.secret_has_input(SecretKeySlot::Jev));
+                    assert!(!desk.desk_config.secret_has_input(SecretKeySlot::OpenRouter));
+                })
+                .unwrap();
+            assert!(matches!(
+                out_rx.try_recv().unwrap(),
+                ClientMsg::ConfigSet {
+                    patch: ConfigPatch {
+                        set_byok_key: Some(ref k),
+                        ..
+                    },
+                    ..
+                } if k == "sk-live-secret"
+            ));
 
             done_inner.set(true);
             cx.spawn(async move |cx| {

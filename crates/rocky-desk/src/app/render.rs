@@ -23,7 +23,8 @@ use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_wo
 use crate::clock;
 use crate::flow_model::session_tabs;
 use crate::i18n::{
-    CardMsg, InboxMsg, Msg, SetupMsg, UiLang, card_text, inbox_text, tr, workspace_text,
+    CardMsg, InboxMsg, KnowledgeMsg, Msg, SetupMsg, UiLang, card_text, inbox_text, knowledge_text,
+    tr, workspace_text,
 };
 use crate::now_model::LiveDetail;
 use crate::onboarding_view::{OnboardingMode, autostart_banner_hidden, show_upgrade_banner};
@@ -44,7 +45,13 @@ use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{ActivityNavigation, OnCardAction};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inbox_dock::{OnInboxAction, inbox_dock, risky_inspector_banner, triage_inspector};
-use crate::ui::inspector::{INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_hint, live_body};
+use crate::ui::inspector::{
+    INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
+};
+use crate::ui::knowledge_view::{
+    knowledge_canvas, knowledge_controls, knowledge_controls_fit_subbar, knowledge_inspector_body,
+    knowledge_sidebar,
+};
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::motion;
 use crate::ui::notices::setup_diagnostics;
@@ -1366,6 +1373,20 @@ impl DeskView {
             }
         }
 
+        if self.active_tab() == Tab::Settings && self.settings_field_focused(window) {
+            if key == "escape" && !ev.is_held {
+                self.root_focus.focus(window);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.on_knowledge_key(ev, window, cx) {
+            self.keyboard_nav = true;
+            cx.stop_propagation();
+            return;
+        }
+
         let slash = ev.keystroke.key_char.as_deref() == Some("/");
         let selected = self.selected_activity(now_ms());
         let live_activity = (self.active_tab() == Tab::Agents)
@@ -1490,6 +1511,7 @@ impl DeskView {
         let sidebar_nav = subviews.sidebar_nav.borrow().clone();
 
         let mut timeline_nav = None;
+        let mut custom_sidebar: Option<AnyElement> = None;
         let subbar_el: AnyElement;
         let main_body: AnyElement;
 
@@ -1502,6 +1524,79 @@ impl DeskView {
             subbar_el = cached_view(&subbar_entity, cached_style_subbar()).into_any_element();
             main_body =
                 cached_view(&activity_feed_entity, cached_style_activity_feed()).into_any_element();
+        } else if tab == Tab::Knowledge {
+            #[cfg(test)]
+            {
+                self.last_timeline_nav = None;
+                self.last_legend_hooks = None;
+            }
+            let projects = self.projects_cache.projects(
+                &self.cards.history,
+                &self.ctl.model,
+                &self.linger,
+                now,
+                lang,
+            );
+            if let Some(layout) = sidebar_layout {
+                let stacked_max_h = stacked_sidebar_max_height(height, false);
+                custom_sidebar = Some(
+                    knowledge_sidebar(
+                        theme,
+                        lang,
+                        &self.knowledge,
+                        &projects,
+                        layout == SidebarPlacement::Stacked,
+                        stacked_max_h,
+                        &self.knowledge_sidebar_scroll,
+                        cx,
+                        Self::on_knowledge_action,
+                    )
+                    .into_any_element(),
+                );
+            }
+            let controls_in_subbar = knowledge_controls_fit_subbar(canvas_width);
+            let controls = if controls_in_subbar {
+                knowledge_controls(
+                    theme,
+                    lang,
+                    &self.knowledge,
+                    &self.knowledge_search_focus,
+                    false,
+                    cx,
+                    Self::on_knowledge_action,
+                    Self::on_knowledge_search_key,
+                )
+                .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            let title = subbar_title(tab, lang, None);
+            subbar_el = subbar(
+                theme,
+                lang,
+                title,
+                None,
+                Some(self.sidebar_open),
+                Some(self.workspace_state.inspector_open),
+                None,
+                controls,
+                cx,
+                Self::on_workspace_action,
+            )
+            .into_any_element();
+            main_body = knowledge_canvas(
+                theme,
+                lang,
+                &self.knowledge,
+                !controls_in_subbar,
+                &self.knowledge_search_focus,
+                &self.knowledge_list_scroll,
+                now,
+                cx,
+                Self::on_knowledge_action,
+                Self::on_knowledge_search_key,
+            )
+            .into_any_element();
         } else {
             let projects = self.projects_cache.projects(
                 &self.cards.history,
@@ -1710,7 +1805,9 @@ impl DeskView {
         if stacked {
             inner_shell = inner_shell.flex_col();
         }
-        if let Some(layout) = sidebar_layout {
+        if let Some(sidebar_el) = custom_sidebar {
+            inner_shell = inner_shell.child(sidebar_el);
+        } else if let Some(layout) = sidebar_layout {
             if layout == SidebarPlacement::Docked {
                 inner_shell =
                     inner_shell.child(cached_view(&sidebar_entity, cached_style_sidebar_docked()));
@@ -1720,8 +1817,25 @@ impl DeskView {
         }
         inner_shell = inner_shell.child(canvas);
         if side_inspector {
-            inner_shell =
-                inner_shell.child(cached_view(&inspector_entity, cached_style_inspector()));
+            if tab == Tab::Knowledge {
+                let body = knowledge_inspector_body(
+                    theme,
+                    lang,
+                    &self.knowledge,
+                    cx,
+                    Self::on_knowledge_action,
+                );
+                inner_shell = inner_shell.child(inspector_column(
+                    theme,
+                    lang,
+                    body,
+                    cx,
+                    Self::on_card_action,
+                ));
+            } else {
+                inner_shell =
+                    inner_shell.child(cached_view(&inspector_entity, cached_style_inspector()));
+            }
         }
         inner_shell = inner_shell.child(shell_frame_overlay(
             theme.bg_shell,
@@ -2033,8 +2147,44 @@ impl DeskView {
         now: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.sync_diff_list_state();
         let lang = self.ctl.ui_lang;
+        if self.active_tab() == Tab::Knowledge {
+            let key = self
+                .knowledge
+                .selected_id()
+                .map(|id| format!("knowledge:{id}"))
+                .unwrap_or_else(|| "knowledge".to_string());
+            let leading = modal_title(theme, knowledge_text(lang, &KnowledgeMsg::InspectorTitle))
+                .into_any_element();
+            let body = knowledge_inspector_body(
+                theme,
+                lang,
+                &self.knowledge,
+                cx,
+                Self::on_knowledge_action,
+            )
+            .map(|(_, b)| b.into_any_element())
+            .unwrap_or_else(|| {
+                div()
+                    .p(px(14.0))
+                    .text_sm()
+                    .text_color(rgb(theme.text_secondary))
+                    .child(knowledge_text(lang, &KnowledgeMsg::InspectorEmptyBody))
+                    .into_any_element()
+            });
+            return card_modal(
+                theme,
+                lang,
+                &key,
+                leading,
+                body,
+                &self.modal_focus,
+                cx,
+                Self::close_modal,
+            )
+            .into_any_element();
+        }
+        self.sync_diff_list_state();
         let live = self.current_live_detail(now);
         let selected_triage = self.attention.selected_triage_item().cloned();
         let selected_risky = self.attention.selected_risky_item().cloned();
