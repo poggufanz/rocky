@@ -275,6 +275,7 @@ pub fn rail<T: 'static>(
     badge: Option<Status>,
     activity_inbox_count: u32,
     summary: String,
+    connections_open: bool,
     help_open: bool,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
@@ -293,7 +294,8 @@ pub fn rail<T: 'static>(
             RailButton {
                 item,
                 active: item == active,
-                highlight: item == RailItem::Help && help_open,
+                highlight: (item == RailItem::Connections && connections_open)
+                    || (item == RailItem::Help && help_open),
                 badge: item_badge,
                 tooltip: rail_tooltip_lines(item, lang, item_badge, &summary, activity_inbox_count),
             },

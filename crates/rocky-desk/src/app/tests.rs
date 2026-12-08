@@ -2732,14 +2732,20 @@ fn legend_close_actions_are_idempotent_and_navigate_clears_legend() {
                     desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
                     assert!(!desk.search_focus.is_focused(window));
 
-                    // CloseHarness stays top precedence on Settings and is idempotent on repeat Escape.
+                    // Connections opens over the active view without navigating to Settings,
+                    // keeps top Escape precedence, and is idempotent on repeat Escape.
+                    desk.workspace_state.set_inspector_open(true);
                     desk.on_workspace_action(WorkspaceAction::Connections, window, cx);
-                    assert_eq!(desk.ctl.view, View::Settings);
+                    assert_eq!(desk.ctl.view, View::Agents);
                     assert_eq!(desk.harness_modal, HarnessModal::Picker);
+                    assert!(desk.workspace_state.inspector_open);
+                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
+                    assert_eq!(desk.ctl.view, View::Agents);
+                    assert_eq!(desk.harness_modal, HarnessModal::Closed);
+                    assert!(desk.workspace_state.inspector_open);
                     desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
                     assert_eq!(desk.harness_modal, HarnessModal::Closed);
-                    desk.on_root_key_at_width(&esc(), &nav, 1120.0, window, cx);
-                    assert_eq!(desk.harness_modal, HarnessModal::Closed);
+                    assert!(!desk.workspace_state.inspector_open);
                 })
                 .unwrap();
 

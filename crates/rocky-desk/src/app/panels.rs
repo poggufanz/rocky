@@ -18,9 +18,13 @@ use crate::ui::modal::card_modal;
 use crate::ui::onboarding::install_row;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::title_bar::Tab;
 
 impl DeskView {
+    pub(super) fn is_harness_modal_open(&self) -> bool {
+        !matches!(self.ctl.view, View::Onboarding | View::Removed)
+            && self.harness_modal != HarnessModal::Closed
+    }
+
     pub(super) fn show_harness_modal(
         &mut self,
         modal: HarnessModal,
@@ -33,12 +37,9 @@ impl DeskView {
         if modal == HarnessModal::Closed {
             self.root_focus.focus(window);
         } else {
-            if self.ctl.view != View::Settings {
-                self.select_tab(Tab::Settings, window, cx);
-            } else if self.harness_modal == HarnessModal::Closed {
+            if self.harness_modal == HarnessModal::Closed {
                 self.start_request(RequestKind::Plan);
             }
-            self.workspace_state.set_inspector_open(false);
             self.modal_focus.focus(window);
         }
         self.harness_modal = modal;
