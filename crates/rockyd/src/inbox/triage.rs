@@ -41,7 +41,10 @@ const INBOX_STDERR_CAP: usize = 16 * 1024;
 pub const MAX_TRIAGE_REPOS: usize = 5;
 
 /// Default `--limit` passed to `rocky why --proposals --stale --json`.
-pub const DEFAULT_TRIAGE_CLI_LIMIT: u32 = 20;
+pub const DEFAULT_TRIAGE_CLI_LIMIT: u32 = 50;
+
+/// Maximum paginated CLI fetches per repository so local dismissals cannot hide later proposals.
+pub const MAX_TRIAGE_PAGES: u32 = 4;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const READER_GRACE: Duration = Duration::from_secs(5);
@@ -134,7 +137,12 @@ impl std::error::Error for TriageCliError {}
 
 /// Seam for delegating Lane 2 reads and human lifecycle mutations to Node CLI.
 pub trait TriageCli: Send + Sync {
-    fn list_proposals(&self, repo_root: &Path) -> Result<ProposalsJson, TriageCliError>;
+    fn list_proposals_page(
+        &self,
+        repo_root: &Path,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ProposalsJson, TriageCliError>;
 
     fn run_rule_action(
         &self,
@@ -173,19 +181,28 @@ impl NodeTriageCli {
 }
 
 impl TriageCli for NodeTriageCli {
-    fn list_proposals(&self, repo_root: &Path) -> Result<ProposalsJson, TriageCliError> {
+    fn list_proposals_page(
+        &self,
+        repo_root: &Path,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ProposalsJson, TriageCliError> {
         if !repo_root.is_dir() {
             return Err(TriageCliError::InvalidRepoRoot);
         }
         let cli = self.resolve_cli()?;
-        let args = [
+        let mut args = vec![
             "why".to_string(),
             "--proposals".to_string(),
             "--stale".to_string(),
             "--limit".to_string(),
-            DEFAULT_TRIAGE_CLI_LIMIT.to_string(),
-            "--json".to_string(),
+            limit.clamp(1, DEFAULT_TRIAGE_CLI_LIMIT).to_string(),
         ];
+        if offset > 0 {
+            args.push("--offset".to_string());
+            args.push(offset.to_string());
+        }
+        args.push("--json".to_string());
         let out = run_node_cli(&cli, &self.rocky_home, repo_root, &args, self.timeout)?;
         if out.code != Some(0) {
             return Err(TriageCliError::Exit(
@@ -427,6 +444,38 @@ fn summarize_cli_stderr(stderr: &str) -> String {
 pub struct RepoProposals {
     pub repo_root: String,
     pub payload: ProposalsJson,
+}
+
+/// Fetches up to [`MAX_TRIAGE_PAGES`] pages of proposals for one repository so local
+/// `not_useful` / `snooze` exclusions cannot starve later entries in the queue.
+pub fn fetch_repo_proposals(
+    cli: &impl TriageCli,
+    repo_root: &Path,
+    page_limit: u32,
+) -> Option<RepoProposals> {
+    let limit = page_limit.max(1);
+    let mut combined: Option<ProposalsJson> = None;
+    for page in 0..MAX_TRIAGE_PAGES {
+        let offset = page.saturating_mul(limit);
+        let Ok(chunk) = cli.list_proposals_page(repo_root, limit, offset) else {
+            break;
+        };
+        let has_more = chunk.pending.len() >= limit as usize || chunk.stale.len() >= limit as usize;
+        match &mut combined {
+            Some(acc) => {
+                acc.pending.extend(chunk.pending);
+                acc.stale.extend(chunk.stale);
+            }
+            None => combined = Some(chunk),
+        }
+        if !has_more {
+            break;
+        }
+    }
+    combined.map(|payload| RepoProposals {
+        repo_root: repo_root.to_string_lossy().into_owned(),
+        payload,
+    })
 }
 
 fn triage_priority(item: &RuleTriageItem) -> u8 {

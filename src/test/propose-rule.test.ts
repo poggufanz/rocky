@@ -412,7 +412,7 @@ test("listProposalTriageEntries and why --proposals partition, order, filter, an
   assert.ok(pendingWithStaleFlag.spoken.includes("Stale rules hidden from default reads (0):"));
 
   // Usage errors exit 2.
-  for (const bad of [["--proposals", "--limit", "0"], ["--proposals", "--limit", "51"], ["--proposals", "--limit", "abc"], ["--proposals", "--bogus"], ["--proposals", "extra"], ["--proposals", "--json", "--json"]]) {
+  for (const bad of [["--proposals", "--limit", "0"], ["--proposals", "--limit", "51"], ["--proposals", "--limit", "abc"], ["--proposals", "--offset", "-1"], ["--proposals", "--offset", "501"], ["--proposals", "--offset", "abc"], ["--proposals", "--bogus"], ["--proposals", "extra"], ["--proposals", "--json", "--json"]]) {
     assert.equal(cli(bad).code, 2, bad.join(" "));
   }
 });
@@ -492,6 +492,13 @@ test("why --proposals --json prints one bounded JSON line, stays read-only, and 
   assert.equal(full.stdoutLines[0]!.includes("return size >"), false, "raw code must not leak");
   assert.equal(parsed.stale[0]!.id, "r-stale-json");
   assert.equal(parsed.stale[0]!.anchorStatus, "stale");
+
+  // --offset paginates past earlier entries cleanly.
+  const pageTwo = runJson(["--proposals", "--stale", "--limit", "1", "--offset", "1", "--json"]);
+  assert.equal(pageTwo.code, 0);
+  const parsedTwo = JSON.parse(pageTwo.stdoutLines[0]!) as { pending: unknown[]; stale: unknown[] };
+  assert.deepEqual(parsedTwo.pending, []);
+  assert.deepEqual(parsedTwo.stale, []);
 });
 
 test("CLI proposals json and human lifecycle commands work when agent session env vars are stripped", (t) => {
