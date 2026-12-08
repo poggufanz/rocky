@@ -109,6 +109,7 @@ pub(super) struct RailKey {
     pub lang: UiLang,
     pub tab: Tab,
     pub badge: Option<Status>,
+    pub inbox_count: u32,
     pub connections: String,
     pub help_open: bool,
     pub keyboard_nav: bool,
@@ -168,6 +169,7 @@ impl Render for RailView {
             key.lang,
             key.tab,
             key.badge,
+            key.inbox_count,
             key.connections.clone(),
             key.help_open,
             cx,
@@ -351,6 +353,8 @@ pub(super) struct SidebarKey {
     pub active: Tab,
     pub conn: Conn,
     pub active_agents: usize,
+    pub inbox_count: u32,
+    pub inbox_focus: bool,
     pub projects_gen: u64,
     pub timeline_project: Option<ProjectId>,
     pub project: Option<ProjectId>,
@@ -434,6 +438,8 @@ impl Render for SidebarView {
                 active: key.active,
                 conn: key.conn,
                 active_agents: key.active_agents,
+                inbox_count: key.inbox_count,
+                inbox_focus: key.inbox_focus,
                 projects: &self.projects,
                 timeline_project,
                 project: key.project.as_ref(),
@@ -466,6 +472,10 @@ pub(super) struct ActivityFeedKey {
     pub controls_in_feed: bool,
     pub has_banners: bool,
     pub banner_sig: u64,
+    pub has_inbox_dock: bool,
+    pub inbox_focus: bool,
+    pub inbox_rev: u64,
+    pub canvas_width_bits: u32,
     pub notes_hidden: bool,
     pub loading: bool,
     pub empty: CardMsg,
@@ -488,6 +498,7 @@ pub(super) struct ActivityFeedView {
     nav: Rc<RefCell<ActivityNavigation>>,
     last_width_bucket: u32,
     last_syntax_rev: u64,
+    last_inbox_rev: u64,
     #[cfg(test)]
     pub(super) renders: usize,
     #[cfg(test)]
@@ -512,6 +523,7 @@ impl ActivityFeedView {
             nav,
             last_width_bucket: 0,
             last_syntax_rev: 0,
+            last_inbox_rev: 0,
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -526,19 +538,23 @@ impl ActivityFeedView {
         search: SearchInput,
     ) -> bool {
         let changed = self.key.as_ref() != Some(&next) || self.search != search;
-        let reset_scroll = self
-            .key
-            .as_ref()
-            .is_some_and(|prev| prev.filter != next.filter || prev.search_text != next.search_text);
+        let reset_scroll = self.key.as_ref().is_some_and(|prev| {
+            prev.filter != next.filter
+                || prev.search_text != next.search_text
+                || prev.inbox_focus != next.inbox_focus
+        });
         let structure_changed = self.key.as_ref().is_none_or(|prev| {
             prev.activity_gen != next.activity_gen
                 || prev.filter != next.filter
                 || prev.controls_in_feed != next.controls_in_feed
                 || prev.has_banners != next.has_banners
+                || prev.has_inbox_dock != next.has_inbox_dock
+                || prev.inbox_focus != next.inbox_focus
                 || prev.has_more != next.has_more
         });
-        let remeasure_needed =
-            next.width_bucket != self.last_width_bucket || next.syntax_rev != self.last_syntax_rev;
+        let remeasure_needed = next.width_bucket != self.last_width_bucket
+            || next.syntax_rev != self.last_syntax_rev
+            || next.inbox_rev != self.last_inbox_rev;
         self.groups = groups;
         self.search = search;
         if structure_changed {
@@ -547,6 +563,8 @@ impl ActivityFeedView {
                 next.filter,
                 next.controls_in_feed,
                 next.has_banners,
+                next.has_inbox_dock,
+                next.inbox_focus,
                 next.has_more,
             );
             self.sync_list_items(next_items, reset_scroll);
@@ -565,6 +583,7 @@ impl ActivityFeedView {
         }
         self.last_width_bucket = next.width_bucket;
         self.last_syntax_rev = next.syntax_rev;
+        self.last_inbox_rev = next.inbox_rev;
         if changed {
             self.key = Some(next);
         }
@@ -622,7 +641,10 @@ impl ActivityFeedView {
             PAGE_PADDING
         } else {
             match item {
-                FeedItem::ControlsInFeed | FeedItem::Banners | FeedItem::EmptyState => 12.0,
+                FeedItem::ControlsInFeed
+                | FeedItem::Banners
+                | FeedItem::InboxDock
+                | FeedItem::EmptyState => 12.0,
                 FeedItem::GroupHeading { first_section, .. } => {
                     if *first_section {
                         12.0
@@ -654,6 +676,15 @@ impl ActivityFeedView {
                 .desk
                 .update(cx, |desk, cx| desk.render_activity_banners(cx))
                 .unwrap_or_else(|_| div().into_any_element()),
+            FeedItem::InboxDock => {
+                let canvas_width = f32::from_bits(key.canvas_width_bits);
+                let now_ms = key.now_ms;
+                self.desk
+                    .update(cx, |desk, cx| {
+                        desk.render_inbox_dock(canvas_width, now_ms, cx)
+                    })
+                    .unwrap_or_else(|_| div().into_any_element())
+            }
             FeedItem::GroupHeading { group, count, .. } => {
                 group_heading_el(theme, key.lang, *group, *count).into_any_element()
             }
@@ -759,6 +790,7 @@ pub(super) struct InspectorKey {
     pub agents_rev: u64,
     pub timelines_rev: u64,
     pub detail_rev: u64,
+    pub inbox_rev: u64,
     pub now_ms: u64,
     pub keyboard_nav: bool,
     pub motion_live: bool,
@@ -816,20 +848,23 @@ impl Render for InspectorView {
         let key_now_ms = key.now_ms;
         let key_lang = key.lang;
         let body = (key_view == View::CardDetail).then(|| {
-            let anim_key = key_selected
-                .as_ref()
-                .map(|id| format!("{id:?}"))
-                .unwrap_or_default();
-            let el = desk_entity.update(cx, |desk, desk_cx| {
+            let (anim_key, el) = desk_entity.update(cx, |desk, desk_cx| {
+                let anim_key = key_selected
+                    .as_ref()
+                    .map(|id| format!("{id:?}"))
+                    .or_else(|| desk.attention.selected().map(|sel| format!("{sel:?}")))
+                    .unwrap_or_default();
                 let groups = desk.activity_cache.current();
-                desk.build_inspector_body(
+                let el = desk.build_inspector_body(
                     theme,
                     &groups,
                     key_selected.as_ref(),
                     key_now_ms,
                     desk_cx,
                     DeskView::on_card_action,
-                )
+                    DeskView::on_inbox_action,
+                );
+                (anim_key, el)
             });
             (anim_key, el)
         });
@@ -969,6 +1004,7 @@ fn feed_item_matches_identity(a: &FeedItem, b: &FeedItem) -> bool {
     match (a, b) {
         (FeedItem::ControlsInFeed, FeedItem::ControlsInFeed)
         | (FeedItem::Banners, FeedItem::Banners)
+        | (FeedItem::InboxDock, FeedItem::InboxDock)
         | (FeedItem::EmptyState, FeedItem::EmptyState)
         | (FeedItem::LoadMore, FeedItem::LoadMore) => true,
         (FeedItem::GroupHeading { group: ga, .. }, FeedItem::GroupHeading { group: gb, .. }) => {

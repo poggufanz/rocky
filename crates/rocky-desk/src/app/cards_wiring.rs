@@ -89,6 +89,7 @@ impl DeskView {
             }
             CardAction::OpenDetail(card_id) => {
                 self.clear_live_detail();
+                self.attention.clear_selection();
                 let id = self.next_id();
                 let target = self.translate_target();
                 let msg = cards_nav::open_detail(
@@ -109,6 +110,7 @@ impl DeskView {
             }
             CardAction::OpenLive(project, key) => {
                 let now = now_ms();
+                self.attention.clear_selection();
                 let mut live = LiveSelection::new(project, key.clone());
                 live.track_grace(&self.linger, &self.ctl.model, now, None);
                 self.ctl.set_inspected_timeline(Some(key), now);
@@ -199,7 +201,7 @@ impl DeskView {
         }
     }
 
-    fn focus_card(&self, window: &mut Window) {
+    pub(super) fn focus_card(&self, window: &mut Window) {
         let width = {
             #[cfg(test)]
             {

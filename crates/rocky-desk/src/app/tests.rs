@@ -1040,6 +1040,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         translate: TranslateFlow::default(),
         last_target: None,
         cards: Default::default(),
+        attention: InboxModel::new(),
         pulse_cache: Default::default(),
         projects_cache: Default::default(),
         activity_cache: Default::default(),
@@ -3863,6 +3864,429 @@ fn earlier_virtual_list_supports_full_keyboard_navigation_and_activation() {
                 Some("earlier-17"),
                 "Enter on the focused off-screen Earlier session must select it"
             );
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn desk_view_inbox_two_lane_dock_focus_mode_inspector_and_wire_actions() {
+    use gpui::{
+        AnyWindowHandle, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size,
+    };
+    use rocky_proto::inbox::{
+        InboxAction, InboxLane, InboxSummary, RiskyChangeItem, RiskyChangeLane, RiskySeverity,
+        RuleTriageItem, RuleTriageKind, RuleTriageLane,
+    };
+
+    use crate::inbox_model::{InboxUiAction, SNOOZE_4H_MS, SNOOZE_24H_MS};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
+            let (in_tx, in_rx) = mpsc::channel::<Option<ServerMsg>>();
+
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                            None,
+                            size(px(1120.0), px(720.0)),
+                            cx,
+                        ))),
+                        ..Default::default()
+                    },
+                    |_window, cx| {
+                        cx.new(|cx| {
+                            let mut desk = build_test_desk_view(&dir, cx);
+                            desk.viewport_override = Some((1120.0, 720.0));
+                            desk.ctl.outbox = Some(out_tx.clone());
+                            desk.ctl.inbox = Some(in_rx);
+                            desk.ctl.set_conn(Conn::Connected);
+                            desk
+                        })
+                    },
+                )
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+            let pump = |cx: &mut gpui::App| {
+                handle
+                    .update(cx, |desk, _, cx| {
+                        desk.on_inbox(
+                            cx,
+                            true,
+                            WindowSurface {
+                                visible: true,
+                                width: 1120.0,
+                            },
+                        );
+                    })
+                    .unwrap();
+            };
+
+            // 1. Snapshot with 0 inbox items auto-hides dock; sidebar registers Inbox shortcut above All repositories.
+            in_tx
+                .send(Some(ServerMsg::Snapshot {
+                    agents: Vec::new(),
+                    aggregate: Status::Idle,
+                    health: Health::default(),
+                    settings: Settings::default(),
+                    repo_pending: Vec::new(),
+                    translate: TranslateStatus::default(),
+                    syntax: Default::default(),
+                    inbox: InboxSummary::default(),
+                }))
+                .unwrap();
+            pump(cx);
+            draw(cx);
+
+            let (dock_visible, sidebar_keys) = handle
+                .read_with(cx, |desk, _| {
+                    let nav = desk
+                        .subviews
+                        .as_ref()
+                        .unwrap()
+                        .sidebar_nav
+                        .borrow()
+                        .clone()
+                        .unwrap();
+                    (
+                        desk.attention.dock_visible(),
+                        nav.registered_keys()
+                            .iter()
+                            .map(|k| k.to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .unwrap();
+            assert!(!dock_visible, "dock must auto-hide at 0 items");
+            let inbox_pos = sidebar_keys
+                .iter()
+                .position(|k| k == "sidebar-focus:workspace-inbox-focus")
+                .expect("inbox shortcut registered");
+            let all_pos = sidebar_keys
+                .iter()
+                .position(|k| k == "sidebar-focus:workspace-all-projects")
+                .expect("all repositories registered");
+            assert!(
+                inbox_pos < all_pos,
+                "Needs attention shortcut must appear above All repositories"
+            );
+
+            // Drain initial Snapshot queries (Cards + InboxQuery).
+            let mut initial_query_id = None;
+            while let Ok(msg) = out_rx.try_recv() {
+                if let ClientMsg::InboxQuery {
+                    id,
+                    repo_key,
+                    include_snoozed,
+                } = msg
+                {
+                    assert!(repo_key.is_none());
+                    assert!(!include_snoozed);
+                    initial_query_id = Some(id);
+                }
+            }
+            assert!(
+                initial_query_id.is_some(),
+                "Snapshot must trigger InboxQuery"
+            );
+
+            // 2. InboxUpdated revision bump triggers refresh; InboxSnapshot populates both lanes.
+            in_tx
+                .send(Some(ServerMsg::InboxUpdated {
+                    summary: InboxSummary {
+                        revision: 2,
+                        risky_count: 1,
+                        triage_count: 2,
+                    },
+                }))
+                .unwrap();
+            pump(cx);
+            let mut refresh_id = None;
+            while let Ok(msg) = out_rx.try_recv() {
+                if let ClientMsg::InboxQuery { id, .. } = msg {
+                    refresh_id = Some(id);
+                }
+            }
+            let refresh_id = refresh_id.expect("InboxUpdated must trigger InboxQuery");
+
+            in_tx
+                .send(Some(ServerMsg::InboxSnapshot {
+                    id: refresh_id,
+                    revision: 2,
+                    risky_changes: RiskyChangeLane {
+                        cap: 3,
+                        items: vec![RiskyChangeItem {
+                            id: "risky:c1".into(),
+                            repo_key: "/repo-a".into(),
+                            repo_name: "repo-a".into(),
+                            session_id: "s1".into(),
+                            card_id: "c1".into(),
+                            title: "Drop fallback error handler".into(),
+                            reason_code: "error_handling_removed".into(),
+                            reason_summary: "Removed error handling in src/auth.ts.".into(),
+                            severity: RiskySeverity::High,
+                            affected_paths: vec!["src/auth.ts".into()],
+                            created_ms: 1_000,
+                            snoozed_until_ms: None,
+                            available_actions: vec![
+                                InboxAction::Acknowledge,
+                                InboxAction::Snooze,
+                                InboxAction::NotUseful,
+                            ],
+                        }],
+                        overflow_count: 0,
+                        snoozed_count: 1,
+                    },
+                    rule_triage: RuleTriageLane {
+                        cap: 2,
+                        items: vec![
+                            RuleTriageItem {
+                                id: "triage:r1".into(),
+                                rule_id: "r1".into(),
+                                repo_key: "/repo-a".into(),
+                                repo_name: "repo-a".into(),
+                                kind: RuleTriageKind::Proposal,
+                                tier: "test-anchored".into(),
+                                anchor_status: "fresh".into(),
+                                statement: "Validate auth tokens before mutating state.".into(),
+                                files: vec!["src/auth.ts".into()],
+                                created_ms: 2_000,
+                                snoozed_until_ms: None,
+                                available_actions: vec![
+                                    InboxAction::Accept,
+                                    InboxAction::Promote,
+                                    InboxAction::Retire,
+                                    InboxAction::Snooze,
+                                    InboxAction::NotUseful,
+                                ],
+                            },
+                            RuleTriageItem {
+                                id: "triage:r2".into(),
+                                rule_id: "r2".into(),
+                                repo_key: "/repo-a".into(),
+                                repo_name: "repo-a".into(),
+                                kind: RuleTriageKind::Stale,
+                                tier: "confirmed".into(),
+                                anchor_status: "drifted".into(),
+                                statement: "Legacy cache key invariant.".into(),
+                                files: vec!["src/cache.ts".into()],
+                                created_ms: 1_500,
+                                snoozed_until_ms: None,
+                                available_actions: vec![
+                                    InboxAction::Retire,
+                                    InboxAction::Snooze,
+                                    InboxAction::NotUseful,
+                                ],
+                            },
+                        ],
+                        overflow_count: 3,
+                        snoozed_count: 0,
+                        batchable: true,
+                    },
+                }))
+                .unwrap();
+            pump(cx);
+            draw(cx);
+
+            // Render also at narrow viewport (< 760px canvas) to exercise stacked two-lane layout.
+            handle
+                .update(cx, |desk, _, _| {
+                    desk.viewport_override = Some((640.0, 560.0));
+                })
+                .unwrap();
+            draw(cx);
+            handle
+                .update(cx, |desk, _, _| {
+                    desk.viewport_override = Some((1120.0, 720.0));
+                })
+                .unwrap();
+            draw(cx);
+
+            // 3. Collapse and expand dock.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(InboxUiAction::ToggleCollapsed, window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            assert!(
+                handle
+                    .read_with(cx, |desk, _| desk.attention.collapsed())
+                    .unwrap()
+            );
+
+            // 4. Enter focus mode from sidebar shortcut -> expands dock & supports include_snoozed toggle.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_workspace_action(WorkspaceAction::InboxFocus, window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            while out_rx.try_recv().is_ok() {}
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(InboxUiAction::ToggleIncludeSnoozed, window, cx);
+                })
+                .unwrap();
+            draw(cx);
+            let snooze_query = out_rx.try_recv().expect("include_snoozed query");
+            assert!(matches!(
+                snooze_query,
+                ClientMsg::InboxQuery {
+                    include_snoozed: true,
+                    repo_key: None,
+                    ..
+                }
+            ));
+
+            // 5. Select Lane 1 risky item -> opens Change Card detail in Right Inspector & emits CardDetail.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(
+                        InboxUiAction::SelectRisky {
+                            item_id: "risky:c1".into(),
+                            card_id: "c1".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            draw(cx);
+            let card_msg = out_rx.try_recv().expect("CardDetail request");
+            assert!(matches!(
+                card_msg,
+                ClientMsg::CardDetail { ref card_id, .. } if card_id == "c1"
+            ));
+            assert!(
+                handle
+                    .read_with(cx, |desk, _| desk.workspace_state.inspector_open)
+                    .unwrap()
+            );
+
+            // Snooze 4h on Lane 1 sends InboxAct with 14_400_000 ms.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(
+                        InboxUiAction::ActSingle {
+                            item_id: "risky:c1".into(),
+                            lane: InboxLane::RiskyChange,
+                            action: InboxAction::Snooze,
+                            snooze_ms: Some(SNOOZE_4H_MS),
+                            repo_key: Some("/repo-a".into()),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let act4 = out_rx.try_recv().expect("Snooze 4h act");
+            assert!(matches!(
+                act4,
+                ClientMsg::InboxAct {
+                    lane: InboxLane::RiskyChange,
+                    action: InboxAction::Snooze,
+                    snooze_ms: Some(SNOOZE_4H_MS),
+                    ..
+                }
+            ));
+
+            // 6. Select Lane 2 rule triage item -> opens Rule Triage inspector & sends Snooze 24h + batch Retire.
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(
+                        InboxUiAction::SelectTriage {
+                            item_id: "triage:r1".into(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            draw(cx);
+            assert!(
+                handle
+                    .read_with(cx, |desk, _| desk
+                        .attention
+                        .selected_triage_item()
+                        .is_some())
+                    .unwrap()
+            );
+
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(
+                        InboxUiAction::ActSingle {
+                            item_id: "triage:r1".into(),
+                            lane: InboxLane::RuleTriage,
+                            action: InboxAction::Snooze,
+                            snooze_ms: Some(SNOOZE_24H_MS),
+                            repo_key: Some("/repo-a".into()),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let act24 = out_rx.try_recv().expect("Snooze 24h act");
+            assert!(matches!(
+                act24,
+                ClientMsg::InboxAct {
+                    lane: InboxLane::RuleTriage,
+                    action: InboxAction::Snooze,
+                    snooze_ms: Some(SNOOZE_24H_MS),
+                    ..
+                }
+            ));
+
+            handle
+                .update(cx, |desk, window, cx| {
+                    desk.on_inbox_action(InboxUiAction::SelectAllTriage, window, cx);
+                    desk.on_inbox_action(
+                        InboxUiAction::BatchAct {
+                            action: InboxAction::Retire,
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            let batch_msg = out_rx.try_recv().expect("BatchAct retire");
+            assert!(matches!(
+                batch_msg,
+                ClientMsg::InboxBatchAct {
+                    action: InboxAction::Retire,
+                    ref item_ids,
+                    ..
+                } if item_ids.len() == 2
+            ));
 
             done_inner.set(true);
             cx.spawn(async move |cx| {

@@ -25,6 +25,7 @@ impl DeskView {
         changed |= self.settle_syntax_notes(surface, now);
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
+        let mut inbox_query_needed = false;
         let mut outcomes = Vec::new();
         let mut open_onboarding: Option<crate::onboarding_view::OnboardingMode> = None;
         let mut health_seen = false;
@@ -77,6 +78,16 @@ impl DeskView {
                         let for_notify = msg.clone();
                         self.setup.on_server_msg(&for_notify);
                         self.on_glossary_msg(&for_notify);
+                        let inbox_effect = self.attention.on_server_msg(&for_notify, now);
+                        inbox_query_needed |= inbox_effect.need_query;
+                        if inbox_effect.triage_selection_lost
+                            && self.card_detail.is_none()
+                            && self.live_detail.is_none()
+                            && self.ctl.view == View::CardDetail
+                        {
+                            self.ctl.view = View::Agents;
+                            self.workspace_state.set_inspector_open(false);
+                        }
                         if let ServerMsg::Snapshot { translate, .. }
                         | ServerMsg::Translate { status: translate } = &for_notify
                         {
@@ -165,6 +176,7 @@ impl DeskView {
                 self.ctl.timeline_fetch.reset();
                 // A restarted pipe must not bring a previous connection's note back.
                 self.syntax_notes.clear(now_ms());
+                self.attention.on_disconnect();
                 let action = self.ctl.state.on_disconnect(now_ms());
                 self.ctl.act(action);
                 changed = true;
@@ -180,6 +192,7 @@ impl DeskView {
         if !outcomes.is_empty() {
             changed = true;
         }
+        changed |= self.attention.expire(now);
         for (kind, outcome) in outcomes {
             self.on_outcome(kind, outcome);
         }
@@ -212,6 +225,10 @@ impl DeskView {
             for msg in self.cards_refresh_msgs() {
                 self.send_card_msg(msg);
             }
+        }
+        if inbox_query_needed {
+            self.request_inbox_query();
+            changed = true;
         }
         if self.sync_translate_target() {
             changed = true;

@@ -8,10 +8,17 @@ use rocky_proto::settings::Lang;
 
 mod atlas;
 mod cards;
+mod inbox;
 mod setup;
 
 pub use atlas::{AtlasMsg, atlas_text};
 pub use cards::{CardMsg, card_samples, card_text, label_chip, label_full, reason_text};
+#[cfg(test)]
+use inbox::inbox_samples;
+pub use inbox::{
+    InboxMsg, inbox_anchor_status_label, inbox_en, inbox_id, inbox_reason_label, inbox_text,
+    inbox_tier_label,
+};
 #[cfg(test)]
 use setup::setup_samples;
 pub use setup::{SetupMsg, setup_en, setup_id};
@@ -148,6 +155,8 @@ pub enum Msg {
     Setup(SetupMsg),
     /// Change cards copy.
     Cards(CardMsg),
+    /// Two-lane Inbox attention router copy.
+    Inbox(InboxMsg),
 }
 
 #[cfg(test)]
@@ -289,6 +298,7 @@ fn samples() -> Vec<Msg> {
     .into_iter()
     .chain(setup_samples().into_iter().map(Msg::Setup))
     .chain(card_samples().into_iter().map(Msg::Cards))
+    .chain(inbox_samples().into_iter().map(Msg::Inbox))
     .collect()
 }
 
@@ -391,6 +401,7 @@ pub fn en(m: &Msg) -> String {
         Msg::NoticeDone => "Finished".to_string(),
         Msg::Setup(m) => setup_en(m),
         Msg::Cards(m) => card_text(UiLang::En, m),
+        Msg::Inbox(m) => inbox_en(m),
     }
 }
 
@@ -498,6 +509,7 @@ pub fn id(m: &Msg) -> String {
         Msg::NoticeDone => "Selesai".to_string(),
         Msg::Setup(m) => setup_id(m),
         Msg::Cards(m) => card_text(UiLang::Id, m),
+        Msg::Inbox(m) => inbox_id(m),
     }
 }
 

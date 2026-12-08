@@ -1,5 +1,6 @@
 //! Pure view-model for rocky-desk: grouping, aggregate, tooltip, warnings.
 
+use rocky_proto::inbox::InboxSummary;
 use rocky_proto::pipe::{
     AgentKey, AgentStatus, Health, ServerMsg, Status, StatusOp, TimelineEntry,
 };
@@ -80,6 +81,7 @@ pub struct Model {
     /// Error from the last failed `set`, shown until the next settings broadcast.
     set_error: Option<String>,
     translate: TranslateStatus,
+    inbox_summary: InboxSummary,
 }
 
 impl Model {
@@ -103,6 +105,7 @@ impl Model {
                 health,
                 settings,
                 translate,
+                inbox,
                 ..
             } => {
                 self.agents = agents.into_iter().map(|a| (a.key.clone(), a)).collect();
@@ -111,6 +114,7 @@ impl Model {
                 self.health = health;
                 self.settings = Some(settings);
                 self.translate = translate;
+                self.inbox_summary = inbox;
                 self.retain_timelines();
                 // A snapshot follows every (re)connect, so wanted rows ask again.
                 self.wanted_timeline_keys()
@@ -168,6 +172,10 @@ impl Model {
             }
             ServerMsg::Translate { status } => {
                 self.translate = status;
+                Vec::new()
+            }
+            ServerMsg::InboxUpdated { summary } => {
+                self.inbox_summary = summary;
                 Vec::new()
             }
             ServerMsg::Error { code } if code == "version" => {
@@ -259,6 +267,10 @@ impl Model {
 
     pub fn translate_status(&self) -> &TranslateStatus {
         &self.translate
+    }
+
+    pub fn inbox_summary(&self) -> &InboxSummary {
+        &self.inbox_summary
     }
 
     /// Record a `set` id so its failed ack can be attributed.

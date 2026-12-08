@@ -1574,3 +1574,65 @@ fn catalog_labels_have_no_metaphor_words() {
         }
     }
 }
+
+#[test]
+fn inbox_catalog_renders_bilingual_labels_and_helpers() {
+    assert_eq!(
+        inbox_text(UiLang::En, &InboxMsg::NeedsAttentionCount { n: 3 }),
+        "Needs attention (3)"
+    );
+    assert_eq!(
+        inbox_text(UiLang::Id, &InboxMsg::NeedsAttentionCount { n: 3 }),
+        "Perlu perhatianmu (3)"
+    );
+    assert_eq!(
+        inbox_text(
+            UiLang::En,
+            &InboxMsg::SummaryOneLine {
+                risky: 2,
+                triage: 1
+            }
+        ),
+        "2 risky changes \u{00b7} 1 rule proposal"
+    );
+    assert_eq!(
+        inbox_text(
+            UiLang::Id,
+            &InboxMsg::SummaryOneLine {
+                risky: 2,
+                triage: 1
+            }
+        ),
+        "2 perubahan berisiko \u{00b7} 1 usulan aturan"
+    );
+    assert_eq!(
+        inbox_text(UiLang::En, &InboxMsg::OverflowCount { n: 5 }),
+        "+5 queued"
+    );
+    assert_eq!(
+        inbox_text(UiLang::Id, &InboxMsg::OverflowCount { n: 5 }),
+        "+5 antrean"
+    );
+    assert_eq!(inbox_text(UiLang::En, &InboxMsg::Snooze4h), "Snooze 4h");
+    assert_eq!(inbox_text(UiLang::Id, &InboxMsg::Snooze4h), "Tunda 4 jam");
+    assert_eq!(inbox_text(UiLang::En, &InboxMsg::Snooze24h), "Snooze 24h");
+    assert_eq!(inbox_text(UiLang::Id, &InboxMsg::Snooze24h), "Tunda 24 jam");
+    assert_eq!(
+        inbox_reason_label(UiLang::En, "error_handling_removed"),
+        "Error handling removed"
+    );
+    assert_eq!(
+        inbox_reason_label(UiLang::Id, "error_handling_removed"),
+        "Penanganan galat dihapus"
+    );
+    assert_eq!(
+        inbox_tier_label(UiLang::En, "test-anchored"),
+        "Test-anchored"
+    );
+    assert_eq!(
+        inbox_tier_label(UiLang::Id, "test-anchored"),
+        "Terjangkar tes"
+    );
+    assert_eq!(inbox_anchor_status_label(UiLang::En, "drifted"), "Drifted");
+    assert_eq!(inbox_anchor_status_label(UiLang::Id, "drifted"), "Bergeser");
+}

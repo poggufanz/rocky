@@ -21,7 +21,9 @@ use crate::cards_model::{ActivityGroups, ActivityId, InspectorPlacement, harness
 use crate::cards_nav::{CardAction, WorkspaceKeyAction, WorkspaceKeyState, map_workspace_key};
 use crate::clock;
 use crate::flow_model::session_tabs;
-use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr, workspace_text};
+use crate::i18n::{
+    CardMsg, InboxMsg, Msg, SetupMsg, UiLang, card_text, inbox_text, tr, workspace_text,
+};
 use crate::now_model::LiveDetail;
 use crate::onboarding_view::{OnboardingMode, autostart_banner_hidden, show_upgrade_banner};
 use crate::settings_view::{View, show_autostart_banner};
@@ -40,6 +42,7 @@ use crate::ui::block_diff::block_diff_view;
 use crate::ui::card_detail::card_detail_view;
 use crate::ui::cards_view::{ActivityNavigation, OnCardAction};
 use crate::ui::harness_modal::HarnessModal;
+use crate::ui::inbox_dock::{OnInboxAction, inbox_dock, risky_inspector_banner, triage_inspector};
 use crate::ui::inspector::{INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_hint, live_body};
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::motion;
@@ -652,6 +655,24 @@ impl DeskView {
         stack.children(banners).into_any_element()
     }
 
+    pub(super) fn render_inbox_dock(
+        &mut self,
+        canvas_width: f32,
+        now_ms: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        inbox_dock(
+            self.theme_mode.palette(),
+            self.ctl.ui_lang,
+            &self.attention,
+            canvas_width,
+            now_ms,
+            cx,
+            Self::on_inbox_action,
+        )
+        .into_any_element()
+    }
+
     fn sync_subviews(
         &mut self,
         width: f32,
@@ -682,7 +703,10 @@ impl DeskView {
         let docked = sidebar_layout == Some(SidebarPlacement::Docked);
         let compact = sidebar_layout == Some(SidebarPlacement::Stacked);
         let controls_in_feed = self.activity_controls_in_feed(width);
-        let controls_in_subbar = tab == Tab::Agents && !controls_in_feed;
+        let inbox_count = self.attention.global_attention_count();
+        let inbox_focus = self.attention.focus_mode();
+        let inbox_rev = self.attention.revision();
+        let controls_in_subbar = tab == Tab::Agents && !controls_in_feed && !inbox_focus;
         let conn = self.ctl.model.conn();
 
         let title_key = TitleBarKey {
@@ -739,7 +763,11 @@ impl DeskView {
                 })
             })
             .flatten();
-        let title = subbar_title(tab, lang, scope_name.as_deref());
+        let title = if tab == Tab::Agents && inbox_focus {
+            inbox_text(lang, &InboxMsg::NeedsAttention)
+        } else {
+            subbar_title(tab, lang, scope_name.as_deref())
+        };
         let groups = self.activity_cache.groups(
             &self.cards,
             lang,
@@ -781,6 +809,7 @@ impl DeskView {
             lang,
             tab,
             badge: connections_badge(warnings.len(), conn.is_inactive()),
+            inbox_count,
             connections,
             help_open: self.help_popover_visible(width),
             keyboard_nav: self.keyboard_nav,
@@ -800,6 +829,8 @@ impl DeskView {
                 active: tab,
                 conn,
                 active_agents: self.ctl.model.active_agent_count(),
+                inbox_count,
+                inbox_focus,
                 projects_gen,
                 timeline_project,
                 project: scope.clone(),
@@ -858,6 +889,7 @@ impl DeskView {
             });
 
             let list_model = self.cards.activity_list();
+            let canvas_w = workspace_canvas_width(width, !docked, side_inspector);
             let content_w = workspace_content_width(width, !docked, side_inspector);
             let feed_key = ActivityFeedKey {
                 theme_mode: self.theme_mode,
@@ -869,6 +901,10 @@ impl DeskView {
                 controls_in_feed,
                 has_banners: self.has_activity_banners(),
                 banner_sig: self.activity_banner_signature(),
+                has_inbox_dock: self.attention.dock_visible(),
+                inbox_focus,
+                inbox_rev,
+                canvas_width_bits: canvas_w.to_bits(),
                 notes_hidden: placement == Some(InspectorPlacement::Overlay),
                 loading: list_model.loading() && !conn.is_inactive(),
                 empty: list_model.empty_msg_for_conn(scope.as_ref(), conn),
@@ -898,6 +934,7 @@ impl DeskView {
                 agents_rev: self.ctl.model.agents_revision(),
                 timelines_rev: self.ctl.model.timelines_revision(),
                 detail_rev: self.detail_revision,
+                inbox_rev,
                 now_ms: now,
                 keyboard_nav: self.keyboard_nav,
                 motion_live,
@@ -1700,6 +1737,7 @@ impl DeskView {
             .detail(&self.ctl.model, self.ctl.ui_lang, now)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_inspector_body<T: 'static>(
         &self,
         theme: &'static ThemePalette,
@@ -1708,7 +1746,23 @@ impl DeskView {
         now: u64,
         cx: &mut Context<T>,
         on: OnCardAction<T>,
+        on_inbox: OnInboxAction<T>,
     ) -> Div {
+        if let Some(triage_item) = self.attention.selected_triage_item() {
+            return triage_inspector(
+                theme,
+                self.ctl.ui_lang,
+                triage_item,
+                self.attention.is_item_busy(&triage_item.id),
+                self.attention.error(),
+                self.attention.can_retry(),
+                now,
+                true,
+                cx,
+                on_inbox,
+                on,
+            );
+        }
         let preview = selected.and_then(|id| groups.find(id));
         let live = self.current_live_detail(now);
         let harness = preview
@@ -1724,6 +1778,19 @@ impl DeskView {
                     &view.summary.key,
                 )
             });
+        let inbox_banner = self.attention.selected_risky_item().map(|item| {
+            risky_inspector_banner(
+                theme,
+                self.ctl.ui_lang,
+                item,
+                self.attention.is_item_busy(&item.id),
+                self.attention.error(),
+                self.attention.can_retry(),
+                cx,
+                on_inbox,
+            )
+            .into_any_element()
+        });
         inspector(
             theme,
             self.ctl.ui_lang,
@@ -1735,6 +1802,7 @@ impl DeskView {
                 grace: preview
                     .and_then(|row| row.grace)
                     .or_else(|| live.as_ref().and_then(|live| live.grace)),
+                inbox_banner,
             },
             now,
             cx,
@@ -1790,16 +1858,22 @@ impl DeskView {
         self.sync_diff_list_state();
         let lang = self.ctl.ui_lang;
         let live = self.current_live_detail(now);
-        let key = self
-            .selected_activity(now)
+        let selected_triage = self.attention.selected_triage_item().cloned();
+        let selected_risky = self.attention.selected_risky_item().cloned();
+        let key = selected_triage
+            .as_ref()
+            .map(|item| format!("inbox-triage:{}", item.id))
             .or_else(|| {
-                let summary = &live.as_ref()?.summary;
-                Some(ActivityId::Live(
-                    summary.project_id.clone(),
-                    summary.key.clone(),
-                ))
+                self.selected_activity(now)
+                    .or_else(|| {
+                        let summary = &live.as_ref()?.summary;
+                        Some(ActivityId::Live(
+                            summary.project_id.clone(),
+                            summary.key.clone(),
+                        ))
+                    })
+                    .map(|id| format!("{id:?}"))
             })
-            .map(|id| format!("{id:?}"))
             .unwrap_or_default();
         let is_diff = self.ctl.view == View::BlockDiff;
         let leading = if is_diff {
@@ -1813,6 +1887,8 @@ impl DeskView {
                 cx,
             )
             .into_any_element()
+        } else if selected_triage.is_some() {
+            modal_title(theme, inbox_text(lang, &InboxMsg::InspectorRuleTitle)).into_any_element()
         } else {
             modal_title(theme, card_text(lang, &CardMsg::CardModalTitle)).into_any_element()
         };
@@ -1825,6 +1901,21 @@ impl DeskView {
                 &self.syntax_glossary,
                 &self.diff_list,
                 cx,
+                Self::on_card_action,
+            )
+            .into_any_element()
+        } else if let Some(triage_item) = selected_triage.as_ref() {
+            triage_inspector(
+                theme,
+                lang,
+                triage_item,
+                self.attention.is_item_busy(&triage_item.id),
+                self.attention.error(),
+                self.attention.can_retry(),
+                now,
+                false,
+                cx,
+                Self::on_inbox_action,
                 Self::on_card_action,
             )
             .into_any_element()
@@ -1842,14 +1933,35 @@ impl DeskView {
                 .child(live_body(theme, lang, &live))
                 .into_any_element()
         } else if self.card_detail.is_some() {
-            card_detail_view(
+            let detail_el = card_detail_view(
                 theme,
                 lang,
                 self.card_detail.as_ref(),
                 cx,
                 Self::on_card_action,
             )
-            .into_any_element()
+            .into_any_element();
+            if let Some(risky_item) = selected_risky.as_ref() {
+                let banner = risky_inspector_banner(
+                    theme,
+                    lang,
+                    risky_item,
+                    self.attention.is_item_busy(&risky_item.id),
+                    self.attention.error(),
+                    self.attention.can_retry(),
+                    cx,
+                    Self::on_inbox_action,
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(banner)
+                    .child(detail_el)
+                    .into_any_element()
+            } else {
+                detail_el
+            }
         } else {
             inspector_hint(theme, lang).into_any_element()
         };
