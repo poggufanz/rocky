@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, Div, Edges, Entity, FontWeight,
-    Hsla, IntoElement, KeyDownEvent, Pixels, Render, SharedString, Window, canvas, deferred, div,
+    AnyElement, BorderStyle, Bounds, ContentMask, Context, Corners, CursorStyle, Decorations, Div,
+    Edges, Entity, FontWeight, HitboxBehavior, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    Pixels, Render, SharedString, Stateful, Tiling, Window, WindowControls, canvas, deferred, div,
     point, px, quad, rgb, size,
 };
 
@@ -58,7 +59,10 @@ use crate::ui::sidebar::{
 };
 use crate::ui::subbar::{SUBBAR_H, activity_controls_fit_subbar, subbar, subbar_title};
 use crate::ui::theme::{HairlineExt, ThemePalette, enter_frame_chrome, hairline};
-use crate::ui::title_bar::{TITLE_BAR_H, Tab, custom_caption, show_title_bar};
+use crate::ui::title_bar::{
+    CLIENT_CORNER_RADIUS, CLIENT_SHADOW_SIZE, CaptionMode, TITLE_BAR_H, Tab, caption_mode,
+    client_content_size, client_resize_cursor, client_resize_edge, show_title_bar,
+};
 use crate::ui::tooltip::{TooltipOverlayView, back_button, dismiss_tooltip};
 
 pub(super) const PAGE_PADDING: f32 = 12.0;
@@ -343,6 +347,106 @@ fn shell_frame_overlay(bg_shell: u32, border_color: gpui::Rgba, radius: f32) -> 
     .size_full()
 }
 
+fn wrap_linux_client_frame(inner: Div, theme: &ThemePalette, tiling: Tiling) -> Stateful<Div> {
+    let shadow = px(CLIENT_SHADOW_SIZE);
+    let radius = px(CLIENT_CORNER_RADIUS);
+    let has_resize_edge = !(tiling.top && tiling.bottom && tiling.left && tiling.right);
+    let mut frame = inner
+        .cursor(CursorStyle::Arrow)
+        .overflow_hidden()
+        .border_color(theme.border_subtle)
+        .on_mouse_move(|_, _, cx| cx.stop_propagation());
+    if !(tiling.top || tiling.left) {
+        frame = frame.rounded_tl(radius);
+    }
+    if !(tiling.top || tiling.right) {
+        frame = frame.rounded_tr(radius);
+    }
+    if !(tiling.bottom || tiling.left) {
+        frame = frame.rounded_bl(radius);
+    }
+    if !(tiling.bottom || tiling.right) {
+        frame = frame.rounded_br(radius);
+    }
+    if !tiling.top {
+        frame = frame.border_t_hairline();
+    }
+    if !tiling.bottom {
+        frame = frame.border_b_hairline();
+    }
+    if !tiling.left {
+        frame = frame.border_l_hairline();
+    }
+    if !tiling.right {
+        frame = frame.border_r_hairline();
+    }
+    if !tiling.is_tiled() {
+        frame = frame.shadow(vec![gpui::BoxShadow {
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.0,
+                a: 0.35,
+            },
+            blur_radius: px(8.0),
+            spread_radius: px(0.0),
+            offset: point(px(0.0), px(2.0)),
+        }]);
+    }
+
+    let mut backdrop = div()
+        .id("linux-csd-backdrop")
+        .relative()
+        .size_full()
+        .bg(gpui::transparent_black());
+    if !tiling.top {
+        backdrop = backdrop.pt(shadow);
+    }
+    if !tiling.bottom {
+        backdrop = backdrop.pb(shadow);
+    }
+    if !tiling.left {
+        backdrop = backdrop.pl(shadow);
+    }
+    if !tiling.right {
+        backdrop = backdrop.pr(shadow);
+    }
+    if has_resize_edge {
+        backdrop = backdrop
+            .child(
+                canvas(
+                    |_bounds, window, _cx| {
+                        window.insert_hitbox(
+                            Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()),
+                            HitboxBehavior::Normal,
+                        )
+                    },
+                    move |_bounds, hitbox, window, _cx| {
+                        let mouse = window.mouse_position();
+                        let size = window.viewport_size();
+                        let Some(edge) = client_resize_edge(mouse, shadow, size, tiling) else {
+                            return;
+                        };
+                        window.set_cursor_style(client_resize_cursor(edge), &hitbox);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .on_mouse_move(|_, window, _| window.refresh())
+            .on_mouse_down(MouseButton::Left, move |ev, window, _| {
+                if let Some(edge) =
+                    client_resize_edge(ev.position, shadow, window.viewport_size(), tiling)
+                {
+                    window.start_window_resize(edge);
+                }
+            });
+    }
+    backdrop.child(frame)
+}
+
 impl Render for DeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _chrome = enter_frame_chrome(self.keyboard_nav, window);
@@ -357,18 +461,37 @@ impl Render for DeskView {
         }
         let now = self.display_now_ms;
         let view = self.ctl.view;
+        let (caption, decorations) = self.effective_caption(window);
+        let tiling = match decorations {
+            Decorations::Client { tiling } => tiling,
+            Decorations::Server => Tiling::default(),
+        };
+        let window_controls = window.window_controls();
+        if caption == CaptionMode::LinuxClient {
+            window.set_client_inset(px(CLIENT_SHADOW_SIZE));
+        } else if cfg!(target_os = "linux") {
+            window.set_client_inset(px(0.0));
+        }
         let (width, height) = {
             #[cfg(test)]
             {
                 self.viewport_override.unwrap_or_else(|| {
                     let viewport = window.viewport_size();
-                    (f32::from(viewport.width), f32::from(viewport.height))
+                    client_content_size(
+                        (f32::from(viewport.width), f32::from(viewport.height)),
+                        caption,
+                        decorations,
+                    )
                 })
             }
             #[cfg(not(test))]
             {
                 let viewport = window.viewport_size();
-                (f32::from(viewport.width), f32::from(viewport.height))
+                client_content_size(
+                    (f32::from(viewport.width), f32::from(viewport.height)),
+                    caption,
+                    decorations,
+                )
             }
         };
         let maximized = window.is_maximized();
@@ -376,9 +499,21 @@ impl Render for DeskView {
         self.last_render_height = height;
         self.last_motion_live = motion_live;
         self.last_maximized = maximized;
+        self.last_caption_mode = caption;
+        self.last_tiling = tiling;
+        self.last_window_controls = window_controls;
         self.ensure_subviews(cx);
         let tooltip_overlay = self.ensure_tooltip_overlay(window, cx);
-        self.sync_subviews(width, height, motion_live, maximized, cx);
+        self.sync_subviews(
+            width,
+            height,
+            motion_live,
+            maximized,
+            caption,
+            tiling,
+            window_controls,
+            cx,
+        );
         let viewport_resized = self.sync_viewport_size(width, height);
         let placement = self.workspace_state.inspector_placement(width, view);
         let workspace = !matches!(view, View::Onboarding | View::Removed);
@@ -392,7 +527,7 @@ impl Render for DeskView {
         }
         self.last_overlay_blocking_tooltips = overlay_blocking;
         let show_brand = view != View::Onboarding;
-        let has_outer_title_bar = show_title_bar(show_brand, self.has_custom_caption());
+        let has_outer_title_bar = show_title_bar(show_brand, caption.has_custom_caption());
         let (body, nav) = match view {
             View::Onboarding => {
                 let checklist = self.onboarding_checklist();
@@ -510,21 +645,29 @@ impl Render for DeskView {
                 Self::on_help_action,
             ));
         }
-        root.child(
+        let root = root.child(
             deferred(div().absolute().inset_0().child(tooltip_overlay)).with_priority(usize::MAX),
-        )
+        );
+        if caption == CaptionMode::LinuxClient
+            && let Decorations::Client { tiling } = decorations
+        {
+            wrap_linux_client_frame(root, theme, tiling).into_any_element()
+        } else {
+            root.into_any_element()
+        }
     }
 }
 
 impl DeskView {
-    fn has_custom_caption(&self) -> bool {
+    fn effective_caption(&self, window: &Window) -> (CaptionMode, Decorations) {
         #[cfg(test)]
         {
-            self.custom_caption_override.unwrap_or_else(custom_caption)
+            self.caption_override
+                .unwrap_or_else(|| (caption_mode(window), window.window_decorations()))
         }
         #[cfg(not(test))]
         {
-            custom_caption()
+            (caption_mode(window), window.window_decorations())
         }
     }
 
@@ -566,6 +709,9 @@ impl DeskView {
             self.last_render_height,
             self.last_motion_live,
             self.last_maximized,
+            self.last_caption_mode,
+            self.last_tiling,
+            self.last_window_controls,
             cx,
         );
     }
@@ -694,12 +840,16 @@ impl DeskView {
         .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_subviews(
         &mut self,
         width: f32,
         height: f32,
         motion_live: bool,
         maximized: bool,
+        caption_mode: CaptionMode,
+        tiling: Tiling,
+        window_controls: WindowControls,
         cx: &mut Context<Self>,
     ) {
         let Some(sub) = self.subviews.as_ref() else {
@@ -731,13 +881,16 @@ impl DeskView {
         let conn = self.ctl.model.conn();
 
         let show_brand = view != View::Onboarding;
-        if show_title_bar(show_brand, self.has_custom_caption()) {
+        if show_title_bar(show_brand, caption_mode.has_custom_caption()) {
             let title_key = TitleBarKey {
                 theme_mode: self.theme_mode,
                 lang,
                 show_brand,
                 keyboard_nav: self.keyboard_nav,
                 maximized,
+                caption_mode,
+                tiling,
+                window_controls,
             };
             title_bar_entity.update(cx, |v, cx| {
                 if v.sync(title_key) {

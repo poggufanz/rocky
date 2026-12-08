@@ -1076,6 +1076,13 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         last_render_height: 720.0,
         last_motion_live: true,
         last_maximized: false,
+        last_caption_mode: if cfg!(windows) {
+            CaptionMode::Windows
+        } else {
+            CaptionMode::Native
+        },
+        last_tiling: Tiling::default(),
+        last_window_controls: WindowControls::default(),
         diff_list: default_diff_list_state(),
         diff_list_key: None,
         subviews: None,
@@ -1089,7 +1096,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         atlas: Default::default(),
         last_viewport_size: None,
         viewport_override: None,
-        custom_caption_override: None,
+        caption_override: None,
         legend_anchor_bounds: Default::default(),
         legend_closing_click: false,
         help_popover_open: false,
@@ -1803,8 +1810,8 @@ fn onboarding_version_mismatch_and_native_chrome_render_cleanly() {
                 .open_window(options, |_window, cx| {
                     cx.new(|cx| {
                         let mut desk = build_test_desk_view(&dir, cx);
-                        // Simulate native OS title bar (Linux / macOS): Onboarding must omit the outer strip.
-                        desk.custom_caption_override = Some(false);
+                        // Simulate native OS title bar (macOS / Linux Decorations::Server): Onboarding must omit the outer strip.
+                        desk.caption_override = Some((CaptionMode::Native, Decorations::Server));
                         desk.ctl.view = View::Onboarding;
                         desk.ctl.model.set_conn(Conn::VersionMismatch);
                         desk.onboarding
@@ -1868,7 +1875,7 @@ fn onboarding_version_mismatch_and_native_chrome_render_cleanly() {
                     assert_eq!(desk.theme_mode, initial_mode.toggle());
                     assert_ne!(desk.theme_mode, ThemeMode::Dark);
                     // Switching to custom caption (Windows) renders the outer title bar on Onboarding.
-                    desk.custom_caption_override = Some(true);
+                    desk.caption_override = Some((CaptionMode::Windows, Decorations::Server));
                     cx.notify();
                 })
                 .unwrap();
@@ -4411,6 +4418,212 @@ fn desk_view_inbox_two_lane_dock_focus_mode_inspector_and_wire_actions() {
                     ..
                 } if item_ids.len() == 2
             ));
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}
+
+#[test]
+fn desk_window_options_requests_linux_client_decorations_and_preserves_windows_macos() {
+    use gpui::{Bounds, WindowDecorations, point, px, size};
+
+    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1120.0), px(720.0)));
+
+    // Linux: requests client-side decorations with a transparent titlebar.
+    let linux = super::window::desk_window_options(false, bounds, false, true);
+    assert_eq!(linux.window_decorations, Some(WindowDecorations::Client));
+    let linux_tb = linux.titlebar.expect("linux titlebar options");
+    assert!(linux_tb.appears_transparent);
+    assert_eq!(
+        linux_tb.title.as_ref().map(|t| t.as_ref()),
+        Some(crate::ui::title_bar::BRAND_WORDMARK)
+    );
+    assert!(linux.is_resizable);
+    assert!(linux.show);
+
+    // Windows: keeps Win32 custom caption (transparent titlebar, default decorations).
+    let windows = super::window::desk_window_options(false, bounds, true, false);
+    assert_eq!(windows.window_decorations, None);
+    let win_tb = windows.titlebar.expect("windows titlebar options");
+    assert!(win_tb.appears_transparent);
+    assert!(windows.show);
+    let windows_tray = super::window::desk_window_options(true, bounds, true, false);
+    assert!(!windows_tray.show);
+
+    // macOS: preserves native titlebar (`appears_transparent = false`, no CSD request).
+    let macos = super::window::desk_window_options(false, bounds, false, false);
+    assert_eq!(macos.window_decorations, None);
+    let mac_tb = macos.titlebar.expect("macos titlebar options");
+    assert!(!mac_tb.appears_transparent);
+}
+
+#[test]
+fn linux_client_vs_server_decorations_and_onboarding_theme_toggle_render_cleanly() {
+    use crate::ui::onboarding::{
+        OnboardingThemeTogglePlacement, onboarding_theme_toggle_placement,
+    };
+    use crate::ui::title_bar::{CaptionMode, show_title_bar};
+    use gpui::{
+        AnyWindowHandle, AppContext, Bounds, Decorations, Tiling, WindowBounds, WindowOptions, px,
+        size,
+    };
+
+    // Pure placement invariant: no duplicate theme toggle when client titlebar is shown;
+    // embedded toggle when server decorations are active.
+    assert!(show_title_bar(
+        false,
+        CaptionMode::LinuxClient.has_custom_caption()
+    ));
+    assert_eq!(
+        onboarding_theme_toggle_placement(true, true),
+        OnboardingThemeTogglePlacement::TitleBar
+    );
+    assert_eq!(
+        onboarding_theme_toggle_placement(true, false),
+        OnboardingThemeTogglePlacement::TitleBar
+    );
+    assert!(!show_title_bar(
+        false,
+        CaptionMode::Native.has_custom_caption()
+    ));
+    assert_eq!(
+        onboarding_theme_toggle_placement(false, true),
+        OnboardingThemeTogglePlacement::PreviewCorner
+    );
+    assert_eq!(
+        onboarding_theme_toggle_placement(false, false),
+        OnboardingThemeTogglePlacement::HeaderInline
+    );
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        desk.ctl.view = View::Onboarding;
+                        desk.caption_override = Some((
+                            CaptionMode::LinuxClient,
+                            Decorations::Client {
+                                tiling: Tiling::default(),
+                            },
+                        ));
+                        desk
+                    })
+                })
+                .unwrap();
+            let any_window: AnyWindowHandle = handle.into();
+
+            // 1. Linux CSD floating on Onboarding (Dark & Light): renders outer TitleBarView.
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                handle
+                    .update(cx, |desk, _window, cx| {
+                        desk.theme_mode = mode;
+                        cx.notify();
+                    })
+                    .unwrap();
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            }
+            let title_bar = handle
+                .read_with(cx, |desk, _| {
+                    desk.subviews
+                        .as_ref()
+                        .expect("subviews created")
+                        .title_bar
+                        .clone()
+                })
+                .unwrap();
+            let renders_after_csd_onboarding = title_bar.read(cx).renders;
+            assert_eq!(
+                renders_after_csd_onboarding, 2,
+                "Linux CSD Onboarding must render TitleBarView in both Dark and Light themes"
+            );
+
+            // 2. Linux CSD tiled/maximized on Workspace: re-renders TitleBarView cleanly.
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.ctl.view = View::Agents;
+                    desk.caption_override = Some((
+                        CaptionMode::LinuxClient,
+                        Decorations::Client {
+                            tiling: Tiling::tiled(),
+                        },
+                    ));
+                    cx.notify();
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            let renders_after_csd_workspace = title_bar.read(cx).renders;
+            assert_eq!(
+                renders_after_csd_workspace,
+                renders_after_csd_onboarding + 1,
+                "Linux CSD Workspace must update TitleBarView when tiling/view changes"
+            );
+
+            // 3. Runtime fallback to Decorations::Server on Onboarding: omits TitleBarView.
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.ctl.view = View::Onboarding;
+                    desk.caption_override = Some((CaptionMode::Native, Decorations::Server));
+                    cx.notify();
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            assert_eq!(
+                title_bar.read(cx).renders,
+                renders_after_csd_workspace,
+                "Linux Decorations::Server fallback must hide TitleBarView on Onboarding"
+            );
+
+            // 4. Windows custom caption remains preserved on Onboarding.
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.caption_override = Some((CaptionMode::Windows, Decorations::Server));
+                    cx.notify();
+                })
+                .unwrap();
+            any_window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .unwrap();
+            assert_eq!(
+                title_bar.read(cx).renders,
+                renders_after_csd_workspace + 1,
+                "Windows custom caption must still render TitleBarView on Onboarding"
+            );
 
             done_inner.set(true);
             cx.spawn(async move |cx| {

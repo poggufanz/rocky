@@ -2,7 +2,7 @@
 //! routes their answers, and runs Remove Rocky through to the final screen.
 //! Decisions live in `setup_settings`; drawing lives in `ui/setup_settings.rs`.
 
-use gpui::{ClipboardItem, Context, Div};
+use gpui::{ClipboardItem, Context, Div, Window};
 use rocky_proto::pipe::{ClientMsg, CmdName};
 
 use super::{DeskView, now_ms};
@@ -175,6 +175,17 @@ impl DeskView {
             cx.notify();
         }
         false
+    }
+
+    /// Executes a window close request from either OS chrome (`on_window_should_close`)
+    /// or the Linux client-side title bar's Close button.
+    pub(super) fn handle_close_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let quitting = self.on_close_request(cx);
+        if !quitting {
+            self.window_visible = false;
+            cx.notify();
+            super::window::set_visible(window, false);
+        }
     }
 
     /// The Agents banners, each pending repo once: those above all groups,
