@@ -63,7 +63,7 @@ pub fn repo_banner<T: 'static>(
             format!("repo-banner-ask:{}:tooltip", repo.main),
             TooltipPlacement::Top,
             theme,
-            repo_tooltip_spec(short_name, Some(target), TooltipTone::Live),
+            repo_tooltip_spec(short_name, Some(target), TooltipTone::Live, lang),
             ask_row,
         )
     } else {

@@ -18,7 +18,7 @@ use crate::ui::tooltip::{
     DiffLineTone, card_container, card_header, chip_badge, code_block_container,
     command_edit_tooltip, diff_code_line, mono_font, path_symbol_text, seq_badge, via_cmd_badge,
 };
-use crate::ui::url_label::{InlineTextStyle, inline_url_text};
+use crate::ui::url_label::{InlineTextStyle, inline_url_or_path_text};
 
 /// Renders the full detail screen for an opened change card.
 pub fn card_detail_view<T: 'static>(
@@ -74,7 +74,7 @@ fn ready_card<T: 'static>(
     } else {
         InlineTextStyle::medium(14.0, theme.text_primary)
     };
-    let prompt_line = inline_url_text(
+    let prompt_line = inline_url_or_path_text(
         &format!("detail-prompt:{card_id}"),
         theme,
         lang,
@@ -207,7 +207,7 @@ fn quote_group_view<T: 'static>(
     )
     .with_line_height(1.45)
     .with_italic(display.is_dim);
-    let text_div = inline_url_text(
+    let text_div = inline_url_or_path_text(
         &format!("detail-quote:{card_id}:{idx}"),
         theme,
         lang,

@@ -70,7 +70,9 @@ use crate::ui::title_bar::{
     CLIENT_CORNER_RADIUS, CLIENT_SHADOW_SIZE, CaptionMode, TITLE_BAR_H, Tab, caption_mode,
     client_content_size, client_resize_cursor, client_resize_edge, show_title_bar,
 };
-use crate::ui::tooltip::{TooltipOverlayView, back_button, dismiss_tooltip};
+use crate::ui::tooltip::{
+    TooltipOverlayView, back_button, dismiss_tooltip, tooltip_surface_contains,
+};
 
 pub(super) const PAGE_PADDING: f32 = 12.0;
 const PULSE_BAR_GAP: f32 = 4.0;
@@ -618,8 +620,12 @@ impl Render for DeskView {
                 theme.bg_canvas
             }))
             .text_color(rgb(theme.text_primary))
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                dismiss_tooltip(window, cx);
+            .capture_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                // Presses resting on the tooltip surface belong to its Copy
+                // pill / monospace rows, never to window-level dismissal.
+                if !tooltip_surface_contains(window, cx, ev.position) {
+                    dismiss_tooltip(window, cx);
+                }
                 this.on_pointer_down(cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {

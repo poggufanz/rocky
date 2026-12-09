@@ -27,7 +27,9 @@ use crate::ui::tooltip::{
     TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, mono_font, rocky_tooltip,
     with_rocky_tooltip,
 };
-use crate::ui::url_label::{TOOLTIP_URL_WRAP_COLS, shorten_inline_urls_text, wrap_url_for_tooltip};
+use crate::ui::url_label::{
+    TOOLTIP_URL_WRAP_COLS, shorten_inline_targets_text, wrap_url_for_tooltip,
+};
 
 pub(crate) fn recorded_timeline_section<T: 'static>(
     theme: &'static ThemePalette,
@@ -48,7 +50,7 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
     );
     for turn in turns {
         let card_id = turn.card_id.clone();
-        let (short_title, url_targets) = shorten_inline_urls_text(&turn.title);
+        let (short_title, url_targets) = shorten_inline_targets_text(&turn.title);
         let row = control(theme, format!("flow-turn:{card_id}"), false)
             .child(
                 div()
@@ -74,6 +76,10 @@ pub(crate) fn recorded_timeline_section<T: 'static>(
                     TOOLTIP_URL_WRAP_COLS,
                 ));
             }
+            spec = spec.with_copy_targets(
+                url_targets.iter().map(|t| t.tooltip_url.clone()).collect(),
+                lang,
+            );
             with_rocky_tooltip(
                 format!("flow-turn:{}:tooltip", turn.card_id),
                 TooltipPlacement::Top,

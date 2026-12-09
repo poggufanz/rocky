@@ -27,7 +27,7 @@ use crate::ui::cards_view::OnCardAction;
 use crate::ui::settings_kit as kit;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{TooltipPlacement, mono_font, rocky_tooltip};
-use crate::ui::url_label::{InlineTextStyle, format_url, inline_url_text, url_chip};
+use crate::ui::url_label::{InlineTextStyle, format_url, inline_url_or_path_text, url_chip};
 
 /// Wire ids of the Rust path and import concepts (`rocky-facts` `SyntaxConceptId` 35 to 37).
 ///
@@ -536,7 +536,7 @@ fn concept_row<T: 'static>(
                 .text_color(rgb(theme.text_primary))
                 .child(title.to_string()),
         )
-        .child(inline_url_text(
+        .child(inline_url_or_path_text(
             &format!("syntax-summary:{note_id}:{concept}"),
             theme,
             lang,
@@ -544,7 +544,7 @@ fn concept_row<T: 'static>(
             InlineTextStyle::body(11.5, theme.text_secondary),
         ));
     if expanded {
-        body = body.child(inline_url_text(
+        body = body.child(inline_url_or_path_text(
             &format!("syntax-practice:{note_id}:{concept}"),
             theme,
             lang,
