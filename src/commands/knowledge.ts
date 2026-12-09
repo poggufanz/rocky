@@ -5,7 +5,7 @@ import {
   foldRationaleLifecycle,
   type CachedFileRead,
 } from "../core/anchor-status.js";
-import { buildProblems, type ProblemEntry } from "../core/attempts.js";
+import { buildProblems, type AttemptOutcome, type ProblemEntry } from "../core/attempts.js";
 import {
   findGitRootInProcess,
   invariantRationale,
@@ -29,7 +29,7 @@ import {
   type RationaleRecord,
   type TripleRecord,
 } from "../core/memory-read.js";
-import { sanitizeTestimony } from "../core/redact.js";
+import { sanitizeMultilineBlock, sanitizeTestimony } from "../core/redact.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { listAllRepoDecisions } from "../listening/repo-consent-read.js";
 import { detail, say } from "../ui/rocky.js";
@@ -42,6 +42,8 @@ export const KNOWLEDGE_LIMIT_DEFAULT = 30;
 export const KNOWLEDGE_LIMIT_MAX = 50;
 export const KNOWLEDGE_EXCERPT_MAX_CHARS = 240;
 export const KNOWLEDGE_BODY_MAX_CHARS = 16 * 1024;
+export const KNOWLEDGE_ATTEMPT_ROWS_MAX = 25;
+export const KNOWLEDGE_ATTEMPT_FILES_MAX = 5;
 
 const VALID_KINDS: ReadonlySet<string> = new Set(["rules", "invariants", "attempts", "memory"]);
 const VALID_STATUSES: ReadonlySet<string> = new Set(["all", "active", "needs_review", "stale", "retired"]);
@@ -50,6 +52,39 @@ const LIST_USAGE =
   "usage: rocky knowledge list --kind <rules|invariants|attempts|memory> [--repo <root>] [--status <all|active|needs_review|stale|retired>] [--search <q>] [--cursor <offset>] [--limit <n>] --json";
 const DETAIL_USAGE =
   "usage: rocky knowledge detail --kind <rules|invariants|attempts|memory> --id <id> [--repo <root>] --json";
+
+export interface KnowledgeAttemptMeta {
+  attemptCount: number;
+  latestOutcome: AttemptOutcome;
+  firstSeenMs: number;
+  lastSeenMs: number;
+  primaryCmd: string;
+}
+
+export interface KnowledgeAttemptRow {
+  failureId: string;
+  tsMs: number;
+  cmd: string;
+  sameAsPrimaryCmd: boolean;
+  outcome: AttemptOutcome;
+  changeState: "observed" | "testimony" | "unknown";
+  changeFiles: string[];
+  changeMore: number;
+  cardId?: string;
+}
+
+export interface KnowledgeAttemptGroup {
+  problemId: string;
+  keyStrength: "output" | "command";
+  primaryCmd: string;
+  signature: string[];
+  firstSeenMs: number;
+  lastSeenMs: number;
+  totalAttempts: number;
+  latestOutcome: AttemptOutcome;
+  truncatedAttempts: number;
+  attempts: KnowledgeAttemptRow[];
+}
 
 export interface KnowledgeItem {
   id: string;
@@ -63,6 +98,7 @@ export interface KnowledgeItem {
   files: string[];
   created_ms: number;
   updated_ms: number | null;
+  attemptMeta?: KnowledgeAttemptMeta;
 }
 
 export interface KnowledgeCitation {
@@ -87,6 +123,7 @@ export interface KnowledgeDetail {
   allowed_actions: KnowledgeAction[];
   created_ms: number;
   updated_ms: number | null;
+  attemptGroup?: KnowledgeAttemptGroup;
 }
 
 export interface KnowledgeListResult {
@@ -115,7 +152,7 @@ function cleanSingleLine(raw: string): string {
 }
 
 function cleanBlock(raw: string): string {
-  return truncateChars(sanitizeTestimony(raw).trim(), KNOWLEDGE_BODY_MAX_CHARS);
+  return truncateChars(sanitizeMultilineBlock(raw).trim(), KNOWLEDGE_BODY_MAX_CHARS);
 }
 
 function repoIdentity(dir: string): { repoKey: string; repoName: string } {
@@ -430,24 +467,96 @@ function buildAttemptEntries(
     const sigFirst = cleanSingleLine(entry.signature[0] ?? entry.attempts[0]?.cmd ?? entry.problemId);
     const title = truncateChars(sigFirst, 100);
     const lastAttempt = entry.attempts[entry.attempts.length - 1];
-    const lastCmd = lastAttempt !== undefined ? cleanSingleLine(lastAttempt.cmd) : "";
+    let primaryCmd = lastAttempt !== undefined ? cleanSingleLine(lastAttempt.cmd) : "";
+    if (primaryCmd.length === 0) {
+      for (let i = entry.attempts.length - 1; i >= 0; i -= 1) {
+        const candidate = cleanSingleLine(entry.attempts[i]!.cmd);
+        if (candidate.length > 0) {
+          primaryCmd = candidate;
+          break;
+        }
+      }
+    }
     const status = entry.latestOutcome === "passed" || entry.latestOutcome === "possible_pass"
       ? "passed"
       : "failed";
     const excerpt = truncateChars(
-      `${entry.counts.attempts} attempt${entry.counts.attempts === 1 ? "" : "s"} · ${entry.latestOutcome}${lastCmd.length > 0 ? ` · ${lastCmd}` : ""}`,
+      `${entry.counts.attempts} attempt${entry.counts.attempts === 1 ? "" : "s"} · ${entry.latestOutcome}${primaryCmd.length > 0 ? ` · ${primaryCmd}` : ""}`,
       KNOWLEDGE_EXCERPT_MAX_CHARS,
     );
     const files = problemFiles(entry);
 
+    const signature = entry.signature
+      .slice(0, 10)
+      .map((sigLine) => cleanSingleLine(sigLine))
+      .filter((sigLine) => sigLine.length > 0);
+
+    const totalAttempts = Math.max(entry.counts.attempts, entry.attempts.length);
+    const recentAttempts = entry.attempts.slice(-KNOWLEDGE_ATTEMPT_ROWS_MAX);
+    const truncatedAttempts = Math.max(0, totalAttempts - recentAttempts.length);
+    const attemptRows: KnowledgeAttemptRow[] = recentAttempts.map((attempt) => {
+      const cmd = cleanSingleLine(attempt.cmd);
+      const sameAsPrimaryCmd = primaryCmd.length > 0 && cmd === primaryCmd;
+      let changeFiles: string[] = [];
+      let changeMore = 0;
+      let cardId: string | undefined;
+      if (attempt.changes.state === "observed") {
+        const sanitized = attempt.changes.files
+          .map((f) => cleanSingleLine(f))
+          .filter((f) => f.length > 0);
+        changeFiles = sanitized.slice(0, KNOWLEDGE_ATTEMPT_FILES_MAX);
+        changeMore = attempt.changes.more + Math.max(0, sanitized.length - changeFiles.length);
+        const cleanCardId = cleanSingleLine(attempt.changes.cardId);
+        if (cleanCardId.length > 0) cardId = cleanCardId;
+      } else if (attempt.changes.state === "testimony") {
+        const sanitized = attempt.changes.files
+          .map((f) => cleanSingleLine(f))
+          .filter((f) => f.length > 0);
+        changeFiles = sanitized.slice(0, KNOWLEDGE_ATTEMPT_FILES_MAX);
+        changeMore = Math.max(0, sanitized.length - changeFiles.length);
+      }
+      return {
+        failureId: cleanSingleLine(attempt.failureId),
+        tsMs: attempt.ts,
+        cmd,
+        sameAsPrimaryCmd,
+        outcome: attempt.outcome,
+        changeState: attempt.changes.state,
+        changeFiles,
+        changeMore,
+        ...(cardId !== undefined ? { cardId } : {}),
+      };
+    });
+
+    const attemptMeta: KnowledgeAttemptMeta = {
+      attemptCount: totalAttempts,
+      latestOutcome: entry.latestOutcome,
+      firstSeenMs: entry.firstSeenTs,
+      lastSeenMs: entry.lastSeenTs,
+      primaryCmd,
+    };
+
+    const attemptGroup: KnowledgeAttemptGroup = {
+      problemId: entry.problemId,
+      keyStrength: entry.keyStrength,
+      primaryCmd,
+      signature,
+      firstSeenMs: entry.firstSeenTs,
+      lastSeenMs: entry.lastSeenTs,
+      totalAttempts,
+      latestOutcome: entry.latestOutcome,
+      truncatedAttempts,
+      attempts: attemptRows,
+    };
+
     const bodyLines: string[] = [];
-    if (entry.signature.length > 0) {
+    if (signature.length > 0) {
       bodyLines.push("Signature:");
-      for (const sigLine of entry.signature.slice(0, 10)) {
-        bodyLines.push(`  ${sanitizeTestimony(sigLine)}`);
+      for (const sigLine of signature) {
+        bodyLines.push(`  ${sigLine}`);
       }
     }
-    bodyLines.push(`Attempts (${entry.counts.attempts}):`);
+    bodyLines.push(`Attempts (${totalAttempts}):`);
     for (const attempt of entry.attempts) {
       const tsIso = new Date(attempt.ts).toISOString();
       const changeInfo = attempt.changes.state === "unknown"
@@ -468,6 +577,7 @@ function buildAttemptEntries(
       files: files.slice(0, 3),
       created_ms: entry.firstSeenTs,
       updated_ms: entry.lastSeenTs,
+      attemptMeta,
     };
     const detailObj: KnowledgeDetail = {
       id: entry.problemId,
@@ -485,6 +595,7 @@ function buildAttemptEntries(
       allowed_actions: [],
       created_ms: entry.firstSeenTs,
       updated_ms: entry.lastSeenTs,
+      attemptGroup,
     };
     out.push({ item, detail: detailObj });
   }
@@ -512,7 +623,7 @@ function recordToMemoryEntry(
       `Command: ${cmd} (exit ${record.exitCode})`,
       `Fingerprint: ${record.fingerprint}`,
       ...(sig.length > 0 ? ["Signature:", sig] : []),
-      ...(record.excerpt.length > 0 ? ["Excerpt:", sanitizeTestimony(record.excerpt)] : []),
+      ...(record.excerpt.length > 0 ? ["Excerpt:", sanitizeMultilineBlock(record.excerpt)] : []),
     ].join("\n");
     return {
       item: {
@@ -642,7 +753,7 @@ function recordToMemoryEntry(
     const body = [
       `File: ${file}:${record.line}`,
       `Subject: ${subject}`,
-      `Answer: ${sanitizeTestimony(record.answer)}`,
+      `Answer: ${sanitizeMultilineBlock(record.answer)}`,
     ].join("\n");
     return {
       item: {

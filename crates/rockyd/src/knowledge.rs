@@ -404,6 +404,13 @@ pub fn cap_knowledge_list_msg(
                 item.excerpt = truncate_with_marker(&item.excerpt, item.excerpt.len() / 2);
                 continue;
             }
+            if let Some(meta) = item.attempt_meta.as_mut()
+                && meta.primary_cmd.len() > 120
+            {
+                meta.primary_cmd =
+                    truncate_with_marker(&meta.primary_cmd, meta.primary_cmd.len() / 2);
+                continue;
+            }
             if item.title.len() > 64 {
                 item.title = truncate_with_marker(&item.title, item.title.len() / 2);
                 continue;
@@ -418,8 +425,13 @@ pub fn cap_knowledge_list_msg(
     }
 }
 
+const ATTEMPT_MIN_ROWS_BEFORE_SIGNATURE_TRIM: usize = 5;
+const ATTEMPT_SIG_MAX_LINES: usize = 4;
+const ATTEMPT_SIG_MAX_LINE_BYTES: usize = 240;
+
 /// Ensures `ServerMsg::KnowledgeDetail` fits below `KNOWLEDGE_WIRE_CAP` (56 KiB),
-/// trimming citations and truncating `body` with `… [truncated]` when needed.
+/// progressively trimming `body` fallback, older `attempt_group.attempts`,
+/// `attempt_group.signature`, and remaining fields as needed.
 pub fn cap_knowledge_detail_msg(id: u64, mut detail: KnowledgeDetail) -> ServerMsg {
     loop {
         let candidate = ServerMsg::KnowledgeDetail {
@@ -429,6 +441,92 @@ pub fn cap_knowledge_detail_msg(id: u64, mut detail: KnowledgeDetail) -> ServerM
         if encode(&candidate).len() <= KNOWLEDGE_WIRE_CAP {
             return candidate;
         }
+
+        // Step 1: When structured `attempt_group` is present, trim the plain-text
+        // `body` fallback first so structured rows retain wire budget.
+        if detail.attempt_group.is_some() && !detail.body.is_empty() {
+            if detail.body.len() > 256 {
+                let next_cap = (detail.body.len() / 2).max(200);
+                detail.body = truncate_with_marker(&detail.body, next_cap);
+            } else {
+                detail.body.clear();
+            }
+            continue;
+        }
+
+        if let Some(group) = detail.attempt_group.as_mut() {
+            // Step 2: Drop oldest attempts while preserving at least 5 newest where possible.
+            if group.attempts.len() > ATTEMPT_MIN_ROWS_BEFORE_SIGNATURE_TRIM {
+                let excess = group.attempts.len() - ATTEMPT_MIN_ROWS_BEFORE_SIGNATURE_TRIM;
+                let drop_n = (excess / 2).max(1);
+                group.attempts.drain(..drop_n);
+                group.truncated_attempts = group
+                    .truncated_attempts
+                    .saturating_add(u32::try_from(drop_n).unwrap_or(u32::MAX));
+                continue;
+            }
+
+            // Step 3: Trim signature to at most 4 lines and 240 bytes per line.
+            if group.signature.len() > ATTEMPT_SIG_MAX_LINES {
+                group.signature.truncate(ATTEMPT_SIG_MAX_LINES);
+                continue;
+            }
+            let mut trimmed_sig_line = false;
+            for line in &mut group.signature {
+                if line.len() > ATTEMPT_SIG_MAX_LINE_BYTES {
+                    *line = truncate_with_marker(line, ATTEMPT_SIG_MAX_LINE_BYTES);
+                    trimmed_sig_line = true;
+                }
+            }
+            if trimmed_sig_line {
+                continue;
+            }
+
+            // Step 4: Extreme fallback to strictly guarantee <= KNOWLEDGE_WIRE_CAP.
+            let mut trimmed_row_files = false;
+            for row in &mut group.attempts {
+                if !row.change_files.is_empty() {
+                    let dropped = u32::try_from(row.change_files.len()).unwrap_or(u32::MAX);
+                    row.change_files.clear();
+                    row.change_more = row.change_more.saturating_add(dropped);
+                    trimmed_row_files = true;
+                }
+            }
+            if trimmed_row_files {
+                continue;
+            }
+
+            let mut trimmed_row_cmd = false;
+            for row in &mut group.attempts {
+                if row.cmd.len() > 240 {
+                    row.cmd = truncate_with_marker(&row.cmd, (row.cmd.len() / 2).max(120));
+                    trimmed_row_cmd = true;
+                }
+            }
+            if trimmed_row_cmd {
+                continue;
+            }
+
+            if group.primary_cmd.len() > 240 {
+                group.primary_cmd = truncate_with_marker(
+                    &group.primary_cmd,
+                    (group.primary_cmd.len() / 2).max(120),
+                );
+                continue;
+            }
+
+            if !group.signature.is_empty() {
+                group.signature.pop();
+                continue;
+            }
+
+            if !group.attempts.is_empty() {
+                group.attempts.remove(0);
+                group.truncated_attempts = group.truncated_attempts.saturating_add(1);
+                continue;
+            }
+        }
+
         if !detail.citations.is_empty() {
             detail.citations.pop();
             continue;
@@ -827,5 +925,136 @@ impl KnowledgeWorker {
             out.push(item);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rocky_proto::knowledge::{
+        AttemptChangeState, AttemptKeyStrength, AttemptOutcome, KnowledgeAttemptGroup,
+        KnowledgeAttemptRow,
+    };
+
+    fn make_attempt_detail(
+        row_count: usize,
+        cmd_len: usize,
+        sig_lines: usize,
+        sig_line_len: usize,
+        body_len: usize,
+    ) -> KnowledgeDetail {
+        let primary_cmd = format!("cargo test {}", "a".repeat(cmd_len));
+        let attempts = (0..row_count)
+            .map(|i| KnowledgeAttemptRow {
+                failure_id: format!("fail-{i}"),
+                ts_ms: 1_700_000_000_000 + i as u64 * 1_000,
+                cmd: format!("cargo test --case {i} {}", "c".repeat(cmd_len)),
+                same_as_primary_cmd: false,
+                outcome: if i + 1 == row_count {
+                    AttemptOutcome::NoLaterRun
+                } else {
+                    AttemptOutcome::SameFailure
+                },
+                change_state: AttemptChangeState::Observed,
+                change_files: vec![format!("src/file_{i}.rs"), "src/lib.rs".into()],
+                change_more: 1,
+                card_id: Some(format!("card-{i}")),
+            })
+            .collect::<Vec<_>>();
+        KnowledgeDetail {
+            id: "prob-huge".into(),
+            kind: KnowledgeKind::Attempts,
+            repo_key: "c:/work/rocky".into(),
+            repo_name: "rocky".into(),
+            title: "Huge attempt group".into(),
+            body: "x".repeat(body_len),
+            status: "failed".into(),
+            tier: None,
+            anchor_status: None,
+            files: vec!["src/lib.rs".into()],
+            symbols: Vec::new(),
+            citations: Vec::new(),
+            allowed_actions: Vec::new(),
+            created_ms: 1_700_000_000_000,
+            updated_ms: Some(1_700_000_200_000),
+            attempt_group: Some(KnowledgeAttemptGroup {
+                problem_id: "prob-huge".into(),
+                key_strength: AttemptKeyStrength::Output,
+                primary_cmd,
+                signature: (0..sig_lines)
+                    .map(|i| format!("sig-{i}: {}", "s".repeat(sig_line_len)))
+                    .collect(),
+                first_seen_ms: 1_700_000_000_000,
+                last_seen_ms: 1_700_000_200_000,
+                total_attempts: row_count as u32,
+                latest_outcome: AttemptOutcome::NoLaterRun,
+                truncated_attempts: 0,
+                attempts,
+            }),
+        }
+    }
+
+    #[test]
+    fn cap_knowledge_detail_msg_trims_hundreds_of_attempts_under_56kib() {
+        let detail = make_attempt_detail(200, 180, 10, 400, 32 * 1024);
+        let msg = cap_knowledge_detail_msg(42, detail);
+        let wire = encode(&msg);
+        assert!(
+            wire.len() <= KNOWLEDGE_WIRE_CAP,
+            "wire {} exceeded 56 KiB cap",
+            wire.len()
+        );
+
+        let ServerMsg::KnowledgeDetail { detail, .. } = msg else {
+            panic!("expected KnowledgeDetail");
+        };
+        let group = detail
+            .attempt_group
+            .as_ref()
+            .expect("attempt_group preserved");
+        assert!(
+            group.attempts.len() >= ATTEMPT_MIN_ROWS_BEFORE_SIGNATURE_TRIM,
+            "expected at least 5 newest attempts kept, got {}",
+            group.attempts.len()
+        );
+        assert_eq!(
+            group.truncated_attempts as usize + group.attempts.len(),
+            group.total_attempts as usize,
+            "truncated_attempts + attempts.len() must equal total_attempts"
+        );
+        // Newest attempt must be retained at the tail.
+        assert_eq!(group.attempts.last().unwrap().failure_id, "fail-199");
+        // Body fallback should have been trimmed first.
+        assert!(detail.body.len() < 32 * 1024);
+    }
+
+    #[test]
+    fn cap_knowledge_detail_msg_enforces_hard_cap_on_extreme_attempt_payload() {
+        let detail = make_attempt_detail(40, 8_000, 20, 2_000, 40 * 1024);
+        let msg = cap_knowledge_detail_msg(99, detail);
+        let wire = encode(&msg);
+        assert!(
+            wire.len() <= KNOWLEDGE_WIRE_CAP,
+            "extreme wire {} exceeded 56 KiB cap",
+            wire.len()
+        );
+        let ServerMsg::KnowledgeDetail { detail, .. } = msg else {
+            panic!("expected KnowledgeDetail");
+        };
+        let group = detail
+            .attempt_group
+            .as_ref()
+            .expect("attempt_group preserved");
+        assert!(group.signature.len() <= ATTEMPT_SIG_MAX_LINES);
+        assert!(
+            group
+                .signature
+                .iter()
+                .all(|line| line.len() <= ATTEMPT_SIG_MAX_LINE_BYTES)
+        );
+        assert_eq!(
+            group.truncated_attempts as usize + group.attempts.len(),
+            group.total_attempts as usize
+        );
     }
 }

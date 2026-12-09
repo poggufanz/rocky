@@ -83,6 +83,7 @@ fn knowledge_wire_guard_caps_list_and_detail_below_56kib() {
             files: vec!["src/a.ts".into()],
             created_ms: 1_700_000_000_000 + i as u64,
             updated_ms: None,
+            attempt_meta: None,
         });
     }
 
@@ -133,6 +134,7 @@ fn knowledge_wire_guard_caps_list_and_detail_below_56kib() {
         allowed_actions: vec![KnowledgeAction::Retire],
         created_ms: 1_700_000_000_000,
         updated_ms: None,
+        attempt_group: None,
     };
 
     let detail_msg = cap_knowledge_detail_msg(2, detail);

@@ -2262,6 +2262,7 @@ fn timeline_preserves_session_selection_and_both_panels_across_repositories() {
             reads: Vec::new(),
             reads_more: 0,
             sequence: None,
+            cwd: None,
         }
     }
 
@@ -2862,6 +2863,7 @@ fn legend_hides_while_diff_modal_is_open_and_returns_after_back() {
                             reads: Vec::new(),
                             reads_more: 0,
                             sequence: None,
+                            cwd: None,
                         },
                         Vec::new(),
                         Vec::new(),
@@ -3265,6 +3267,7 @@ fn timeline_tab_navigation_tracks_and_reveals_narrow_controls() {
                             reads: Vec::new(),
                             reads_more: 0,
                             sequence: None,
+                            cwd: None,
                         });
                     }
                     desk.on_workspace_action(WorkspaceAction::Navigate(Tab::Flow), window, cx);
@@ -3541,6 +3544,7 @@ fn slow_tick_notifies_only_when_visible_and_relative_age_changes() {
                 reasons: Vec::new(),
             },
             sequence: None,
+            cwd: None,
         };
         desk.cards
             .history
@@ -3636,6 +3640,7 @@ fn subviews_isolate_activity_scroll_hover_and_virtualize_100_cards() {
                                     reasons: Vec::new(),
                                 },
                                 sequence: None,
+                                cwd: None,
                             })
                             .collect();
                         desk.cards
@@ -3873,6 +3878,7 @@ fn earlier_virtual_list_supports_full_keyboard_navigation_and_activation() {
                                         reasons: Vec::new(),
                                     },
                                     sequence: None,
+                                    cwd: None,
                                 })
                                 .collect();
                             desk.cards.history.on_cards(req_id, cards, None, vec![]);
@@ -4744,6 +4750,7 @@ fn desk_view_knowledge_explorer_categories_filters_pagination_inspector_and_refr
                             files: vec!["crates/rocky-proto/src/config.rs".into()],
                             created_ms: 1_000,
                             updated_ms: None,
+                            attempt_meta: None,
                         },
                         KnowledgeItem {
                             id: "rule-2".into(),
@@ -4757,6 +4764,7 @@ fn desk_view_knowledge_explorer_categories_filters_pagination_inspector_and_refr
                             files: vec!["crates/rocky-proto/src/pipe.rs".into()],
                             created_ms: 2_000,
                             updated_ms: None,
+                            attempt_meta: None,
                         },
                     ],
                     total_estimate: 3,
@@ -4827,6 +4835,7 @@ fn desk_view_knowledge_explorer_categories_filters_pagination_inspector_and_refr
                         files: vec![],
                         created_ms: 3_000,
                         updated_ms: None,
+                        attempt_meta: None,
                     }],
                     total_estimate: 3,
                     next_cursor: None,
@@ -4895,6 +4904,7 @@ fn desk_view_knowledge_explorer_categories_filters_pagination_inspector_and_refr
                         ],
                         created_ms: 1_000,
                         updated_ms: Some(1_500),
+                        attempt_group: None,
                     },
                 }))
                 .unwrap();

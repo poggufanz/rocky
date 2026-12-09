@@ -442,6 +442,7 @@ mod tests {
             reads: Vec::new(),
             reads_more: 0,
             sequence: Some(sequence),
+            cwd: None,
         }
     }
 

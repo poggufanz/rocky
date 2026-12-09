@@ -411,6 +411,14 @@ pub fn build_card(
         input.parent_card_id.clone()
     };
 
+    let card_cwd = input
+        .turn
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     Card {
         v: CARD_VERSION,
         card_id: input.card_id.clone(),
@@ -438,6 +446,7 @@ pub fn build_card(
         reads,
         reads_more,
         sequence,
+        cwd: card_cwd,
     }
 }
 
@@ -2492,10 +2501,11 @@ mod tests {
             "flow_more",
             "outside_count",
             "coverage",
+            "cwd",
         ] {
             assert!(obj.contains_key(key), "missing top-level key {key}");
         }
-        assert_eq!(obj.len(), 23);
+        assert_eq!(obj.len(), 24);
         assert_eq!(obj["v"], 1);
         assert_eq!(obj["status"], "done");
         assert_eq!(obj["importance"], "medium");
@@ -3386,5 +3396,42 @@ mod tests {
         assert_eq!(step.cwd, None);
         assert_eq!(step.tool_use_id.as_deref(), Some("e-1"));
         assert_eq!(step.desc, None);
+    }
+
+    #[test]
+    fn build_card_persists_turn_cwd_even_for_non_git_workspace() {
+        let mut tracker = crate::cards::windows::Tracker::new();
+        let non_git_dir = if cfg!(windows) {
+            "C:\\Users\\dev\\scratch-notes"
+        } else {
+            "/tmp/scratch-notes"
+        };
+        let no_repo = RepoInfo {
+            root: None,
+            main_root: None,
+            name: String::new(),
+            branch: None,
+        };
+        let base = |name: &str| rocky_proto::hook::HookEvent {
+            hook_event_name: name.to_string(),
+            session_id: "sess-nongit".to_string(),
+            cwd: Some(non_git_dir.to_string()),
+            ..Default::default()
+        };
+        tracker.on_event(&base("UserPromptSubmit"), 1_000, &no_repo);
+        tracker.on_event(&base("Stop"), 2_000, &no_repo);
+
+        let turn = tracker
+            .closed_turn(&main_agent("sess-nongit"))
+            .expect("closed turn")
+            .clone();
+        let mut input = base_input(turn);
+        input.session_root = None;
+        input.recorded = false;
+
+        let card = build_card(&input, &no_read, &no_stat);
+        assert_eq!(card.repo_id, "_none");
+        assert_eq!(card.root, "");
+        assert_eq!(card.cwd.as_deref(), Some(non_git_dir));
     }
 }

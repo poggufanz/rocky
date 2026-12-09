@@ -326,6 +326,7 @@ fn card(id: &str, session: &str, started_ms: u64, prompt: &str) -> Card {
         reads: Vec::new(),
         reads_more: 0,
         sequence: None,
+        cwd: None,
         coverage: Coverage {
             state: CoverageState::Full,
             reasons: Vec::new(),

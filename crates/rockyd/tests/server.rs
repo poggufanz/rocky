@@ -791,6 +791,7 @@ fn cards_detail_diff_and_broadcast_over_pipe() {
         reads: Vec::new(),
         reads_more: 0,
         sequence: None,
+        cwd: None,
         coverage: Coverage {
             state: CoverageState::Full,
             reasons: Vec::new(),
@@ -1059,6 +1060,7 @@ fn server_relays_translate_messages() {
         reads: Vec::new(),
         reads_more: 0,
         sequence: None,
+        cwd: None,
         coverage: rocky_proto::cards::Coverage {
             state: rocky_proto::cards::CoverageState::Full,
             reasons: Vec::new(),

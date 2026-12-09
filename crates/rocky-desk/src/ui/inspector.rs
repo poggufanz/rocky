@@ -1085,6 +1085,7 @@ mod tests {
             reads: Vec::new(),
             reads_more: 0,
             sequence: None,
+            cwd: None,
             coverage: Coverage {
                 state: CoverageState::Full,
                 reasons: Vec::new(),
