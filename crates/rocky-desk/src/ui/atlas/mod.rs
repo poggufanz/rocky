@@ -191,6 +191,7 @@ pub(crate) struct TimelineControls<'a> {
 
 fn session_pill(
     theme: &'static ThemePalette,
+    lang: UiLang,
     label: &str,
     tooltip_target: Option<&str>,
 ) -> AnyElement {
@@ -220,7 +221,7 @@ fn session_pill(
             "timeline-session-pill:tooltip",
             TooltipPlacement::Bottom,
             theme,
-            repo_tooltip_spec(label, Some(target), TooltipTone::Neutral),
+            repo_tooltip_spec(label, Some(target), TooltipTone::Neutral, lang),
             pill,
         )
     } else {
@@ -541,7 +542,7 @@ pub(crate) fn timeline_controls<T: 'static>(
     let on = handlers.on_atlas;
     let pill = spec
         .session_pill
-        .map(|label| session_pill(theme, label, spec.session_pill_tooltip));
+        .map(|label| session_pill(theme, spec.lang, label, spec.session_pill_tooltip));
     let window = window_segment(theme, spec.lang, spec.window, None, cx, on);
     let mode = mode_segment(theme, spec.lang, spec.layout, None, cx, on);
     let legend = timeline_legend_control(theme, spec.legend, cx, handlers);
@@ -563,7 +564,8 @@ pub(crate) fn timeline_page_controls<T: 'static>(
     on: OnAtlasAction<T>,
 ) -> (AnyElement, TimelineNavigation) {
     let mut nav = TimelineNavigation::default();
-    let pill = session_pill_text.map(|label| session_pill(theme, label, session_pill_tooltip));
+    let pill =
+        session_pill_text.map(|label| session_pill(theme, lang, label, session_pill_tooltip));
     let win = window_segment(
         theme,
         lang,

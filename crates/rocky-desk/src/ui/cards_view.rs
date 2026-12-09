@@ -28,7 +28,7 @@ use crate::ui::tooltip::{
     with_rocky_tooltip,
 };
 use crate::ui::url_label::{
-    InlineTextStyle, format_repo_display, inline_url_text, repo_tooltip_spec,
+    InlineTextStyle, format_repo_display, inline_url_or_path_text, repo_tooltip_spec,
 };
 
 pub type OnCardAction<T> = fn(&mut T, CardAction, &mut Window, &mut Context<T>);
@@ -413,7 +413,7 @@ fn activity_card<T: 'static>(
                         .child(relative_time(lang, data.now_ms, summary.updated_ms)),
                 ),
         )
-        .child(inline_url_text(
+        .child(inline_url_or_path_text(
             &format!("activity-title:{row_id}"),
             theme,
             lang,
@@ -465,7 +465,7 @@ fn activity_card<T: 'static>(
             format!("card-repo:{row_id}:tooltip"),
             TooltipPlacement::Top,
             theme,
-            repo_tooltip_spec(context, Some(target), TooltipTone::Neutral),
+            repo_tooltip_spec(context, Some(target), TooltipTone::Neutral, lang),
             repo_badge,
         )
     } else {

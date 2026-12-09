@@ -29,7 +29,7 @@ use crate::ui::tooltip::{
     with_rocky_tooltip,
 };
 use crate::ui::url_label::{
-    format_repo_display, repo_tooltip_spec, shorten_inline_urls_text, wrap_url_for_tooltip,
+    format_repo_display, repo_tooltip_spec, shorten_inline_targets_text, wrap_url_for_tooltip,
 };
 use crate::view::Conn;
 
@@ -1032,7 +1032,7 @@ fn timeline_sections<T: 'static>(
                             let button_id = session_tab_button_id(&session_id);
                             let tooltip_key = session_tab_tooltip_key(&session_id);
                             let (short_title, url_targets) =
-                                shorten_inline_urls_text(&session.title);
+                                shorten_inline_targets_text(&session.title);
                             let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
                             let entity = entity.clone();
                             let row = sidebar_row(theme, button_id, is_selected)
@@ -1150,6 +1150,7 @@ fn repo_row<T: 'static>(
             .as_ref()
             .and_then(|d| d.tooltip_target.as_deref()),
         TooltipTone::from_status(project.status),
+        data.lang,
     );
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
@@ -1190,7 +1191,7 @@ fn agent_row<T: 'static>(
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let kind = HarnessKind::from_id(session.harness.as_deref());
     let tooltip_key = SharedString::from(format!("{row_id}:tooltip"));
-    let (short_title, url_targets) = shorten_inline_urls_text(&session.title);
+    let (short_title, url_targets) = shorten_inline_targets_text(&session.title);
     let tooltip = session_tab_tooltip_spec(data.lang, session, &url_targets);
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
@@ -1225,7 +1226,7 @@ fn session_tab_tooltip_key(session_id: &str) -> SharedString {
 
 fn session_tab_tooltip(lang: UiLang, session: &SessionTab) -> Vec<TooltipLine> {
     let kind = HarnessKind::from_id(session.harness.as_deref());
-    let (short_title, _) = shorten_inline_urls_text(&session.title);
+    let (short_title, _) = shorten_inline_targets_text(&session.title);
     vec![
         TooltipLine::text(short_title),
         session_badge_tooltip(lang, &kind, session.status),
@@ -1246,7 +1247,12 @@ fn session_tab_tooltip_spec(
                 crate::ui::url_label::TOOLTIP_URL_WRAP_COLS,
             ));
         }
-        spec = spec.with_max_width(TOOLTIP_URL_MAX_W_PX);
+        spec = spec
+            .with_copy_targets(
+                url_targets.iter().map(|t| t.tooltip_url.clone()).collect(),
+                lang,
+            )
+            .with_max_width(TOOLTIP_URL_MAX_W_PX);
     }
     spec
 }
@@ -1270,7 +1276,7 @@ fn timeline_session_row<T: 'static>(
     let button_id = session_tab_button_id(&session_id);
     let (index, focus) = nav.register(&session_focus_id(&project_id.0, &session_id), window, cx);
     let tooltip_key = session_tab_tooltip_key(&session_id);
-    let (short_title, url_targets) = shorten_inline_urls_text(&session.title);
+    let (short_title, url_targets) = shorten_inline_targets_text(&session.title);
     let tooltip = session_tab_tooltip_spec(lang, session, &url_targets);
     let row = sidebar_row(theme, button_id, is_selected)
         .track_focus(&focus)

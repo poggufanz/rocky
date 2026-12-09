@@ -244,7 +244,7 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
                 format!("settings-repo:{}:tooltip", row.main),
                 TooltipPlacement::Top,
                 c.theme,
-                repo_tooltip_spec(short_name, Some(target), TooltipTone::Neutral),
+                repo_tooltip_spec(short_name, Some(target), TooltipTone::Neutral, c.lang),
                 repo_head.id(SharedString::from(format!("settings-repo:{}", row.main))),
             )
         } else {

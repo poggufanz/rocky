@@ -6,8 +6,8 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Stateful,
-    UniformListScrollHandle, Window, div, px, rgb, svg, uniform_list,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
+    Stateful, UniformListScrollHandle, Window, div, px, rgb, svg, uniform_list,
 };
 use rocky_proto::knowledge::{KnowledgeAction, KnowledgeDetail, KnowledgeItem};
 
@@ -23,7 +23,13 @@ use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{SIDEBAR_WIDTH, STACKED_SIDEBAR_MAX_H, control, count_badge};
 use crate::ui::subbar::ACTIVITY_CONTROLS_MIN_W;
 use crate::ui::theme::{HairlineExt, StatusColors, ThemePalette};
-use crate::ui::tooltip::mono_font;
+use crate::ui::tooltip::{
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, mono_font, with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    FormattedTarget, InlineTextStyle, TOOLTIP_URL_WRAP_COLS, compact_path_title,
+    inline_url_or_path_text, shorten_inline_targets_text, wrap_url_for_tooltip,
+};
 
 pub type OnKnowledgeAction<T> = fn(&mut T, KnowledgeUiAction, &mut Window, &mut Context<T>);
 pub type OnKnowledgeSearchKey<T> = fn(&mut T, &KeyDownEvent, &mut Context<T>);
@@ -34,6 +40,38 @@ const KNOWLEDGE_ROW_H: f32 = 96.0;
 /// Returns `true` when the Knowledge status pills and search box fit on the 48 px subbar.
 pub fn knowledge_controls_fit_subbar(canvas_width: f32) -> bool {
     canvas_width.is_finite() && canvas_width >= ACTIVITY_CONTROLS_MIN_W
+}
+
+/// Wraps `plain` in a copyable Rocky tooltip showing each full original target
+/// whenever shortening actually changed the visible text.
+fn targets_tooltip(
+    id: String,
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    title: &str,
+    targets: &[FormattedTarget],
+    plain: Div,
+) -> AnyElement {
+    if targets.is_empty() {
+        return plain.into_any_element();
+    }
+    let mut spec = TooltipSpec::text(title.to_string()).with_max_width(TOOLTIP_URL_MAX_W_PX);
+    for target in targets.iter().take(3) {
+        spec = spec.with_mono(wrap_url_for_tooltip(
+            &target.tooltip_url,
+            TOOLTIP_URL_WRAP_COLS,
+        ));
+    }
+    let spec = spec.with_copy_targets(
+        targets.iter().map(|t| t.tooltip_url.clone()).collect(),
+        lang,
+    );
+    with_rocky_tooltip(id, TooltipPlacement::Top, theme, spec, plain)
+}
+
+/// Compact form of one filesystem path, when it differs from the raw input.
+fn compact_differs(raw: &str) -> Option<FormattedTarget> {
+    compact_path_title(raw).filter(|t| t.tooltip_url != t.short_title)
 }
 
 fn status_colors_for(theme: &ThemePalette, status: &str) -> StatusColors {
@@ -628,6 +666,14 @@ fn knowledge_row<T: 'static>(
     let ts = item.updated_ms.unwrap_or(item.created_ms);
     let age = relative_time(lang, now_ms, ts);
 
+    let (short_title, title_targets) = shorten_inline_targets_text(&item.title);
+    let title_box = div()
+        .flex_1()
+        .min_w_0()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme.text_primary))
+        .child(kit::one_line(short_title.clone(), div()));
     let mut header = div()
         .flex()
         .items_center()
@@ -635,15 +681,14 @@ fn knowledge_row<T: 'static>(
         .gap(px(8.0))
         .w_full()
         .min_w_0()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme.text_primary))
-                .child(kit::one_line(item.title.clone(), div())),
-        );
+        .child(targets_tooltip(
+            format!("knowledge-row:{}:title:tooltip", item.id),
+            theme,
+            lang,
+            &short_title,
+            &title_targets,
+            title_box,
+        ));
 
     let mut badges = div().flex().flex_none().items_center().gap(px(4.0));
     if let Some(tier) = item.tier.as_deref() {
@@ -651,6 +696,25 @@ fn knowledge_row<T: 'static>(
     }
     badges = badges.child(status_badge(theme, lang, &item.status));
     header = header.child(badges);
+
+    let repo_el: AnyElement = match compact_differs(&item.repo_name) {
+        Some(target) => {
+            let label = target.short_title.clone();
+            let label_box = div().flex_none().child(label.clone());
+            targets_tooltip(
+                format!("knowledge-row:{}:repo:tooltip", item.id),
+                theme,
+                lang,
+                &label,
+                std::slice::from_ref(&target),
+                label_box,
+            )
+        }
+        None => div()
+            .flex_none()
+            .child(item.repo_name.clone())
+            .into_any_element(),
+    };
 
     let mut meta = div()
         .flex()
@@ -660,26 +724,51 @@ fn knowledge_row<T: 'static>(
         .min_w_0()
         .text_size(px(11.5))
         .text_color(rgb(theme.text_secondary))
-        .child(div().flex_none().child(item.repo_name.clone()));
+        .child(repo_el);
 
-    for file in item.files.iter().take(3) {
-        meta = meta.child(
-            div()
-                .max_w(px(180.0))
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(rgb(theme.bg_surface_hover))
-                .font_family(mono_font())
-                .text_size(px(10.5))
-                .text_color(rgb(theme.text_secondary))
-                .child(kit::one_line(file.clone(), div())),
-        );
+    for (file_idx, file) in item.files.iter().take(3).enumerate() {
+        let target = compact_differs(file);
+        let display = target
+            .as_ref()
+            .map_or_else(|| file.clone(), |t| t.short_title.clone());
+        let chip = div()
+            .max_w(px(180.0))
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(rgb(theme.bg_surface_hover))
+            .font_family(mono_font())
+            .text_size(px(10.5))
+            .text_color(rgb(theme.text_secondary))
+            .child(kit::one_line(display, div()));
+        let chip_el = match target {
+            Some(t) => {
+                let label = t.short_title.clone();
+                targets_tooltip(
+                    format!("knowledge-row:{}:file-{file_idx}:tooltip", item.id),
+                    theme,
+                    lang,
+                    &label,
+                    std::slice::from_ref(&t),
+                    chip,
+                )
+            }
+            None => chip.into_any_element(),
+        };
+        meta = meta.child(chip_el);
     }
 
     meta = meta
         .child(div().flex_1())
         .child(div().flex_none().child(age));
+
+    let (short_excerpt, excerpt_targets) = shorten_inline_targets_text(&item.excerpt);
+    let excerpt_box = div()
+        .w_full()
+        .min_w_0()
+        .text_size(px(12.0))
+        .text_color(rgb(theme.text_secondary))
+        .child(kit::one_line(short_excerpt.clone(), div()));
 
     div().h(px(KNOWLEDGE_ROW_H)).w_full().pb(px(6.0)).child(
         div()
@@ -719,14 +808,14 @@ fn knowledge_row<T: 'static>(
                 );
             }))
             .child(header)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(12.0))
-                    .text_color(rgb(theme.text_secondary))
-                    .child(kit::one_line(item.excerpt.clone(), div())),
-            )
+            .child(targets_tooltip(
+                format!("knowledge-row:{}:excerpt:tooltip", item.id),
+                theme,
+                lang,
+                &short_excerpt,
+                &excerpt_targets,
+                excerpt_box,
+            ))
             .child(meta),
     )
 }
@@ -938,17 +1027,44 @@ fn detail_scroll_content<T: 'static>(
     if let Some(anchor) = detail.anchor_status.as_deref() {
         badges = badges.child(tier_badge(theme, anchor));
     }
+    let (short_detail_title, detail_title_targets) = shorten_inline_targets_text(&detail.title);
+    let detail_title_box = div()
+        .text_size(px(14.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme.text_primary))
+        .child(short_detail_title.clone());
     content = content
-        .child(
-            div()
-                .text_size(px(14.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme.text_primary))
-                .child(detail.title.clone()),
-        )
+        .child(targets_tooltip(
+            format!("knowledge-detail:{}:title:tooltip", detail.id),
+            theme,
+            lang,
+            &short_detail_title,
+            &detail_title_targets,
+            detail_title_box,
+        ))
         .child(badges);
 
     // Metadata
+    let repo_target = compact_differs(&detail.repo_name);
+    let repo_value = repo_target
+        .as_ref()
+        .map_or_else(|| detail.repo_name.clone(), |t| t.short_title.clone());
+    let repo_row = meta_row(
+        theme,
+        knowledge_text(lang, &KnowledgeMsg::InspectorFieldRepo),
+        repo_value,
+    );
+    let repo_row_el: AnyElement = match &repo_target {
+        Some(target) => targets_tooltip(
+            format!("knowledge-detail:{}:repo:tooltip", detail.id),
+            theme,
+            lang,
+            &target.short_title,
+            std::slice::from_ref(target),
+            repo_row,
+        ),
+        None => repo_row.into_any_element(),
+    };
     let mut meta = div()
         .flex()
         .flex_col()
@@ -958,11 +1074,7 @@ fn detail_scroll_content<T: 'static>(
         .bg(rgb(theme.bg_surface))
         .border_hairline()
         .border_color(theme.border_subtle)
-        .child(meta_row(
-            theme,
-            knowledge_text(lang, &KnowledgeMsg::InspectorFieldRepo),
-            detail.repo_name.clone(),
-        ))
+        .child(repo_row_el)
         .child(meta_row(
             theme,
             knowledge_text(lang, &KnowledgeMsg::InspectorFieldCreated),
@@ -994,9 +1106,13 @@ fn detail_scroll_content<T: 'static>(
                     .bg(rgb(theme.bg_surface))
                     .border_hairline()
                     .border_color(theme.border_subtle)
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme.text_primary))
-                    .child(detail.body.clone()),
+                    .child(inline_url_or_path_text(
+                        &format!("knowledge-body:{}", detail.id),
+                        theme,
+                        lang,
+                        &detail.body,
+                        InlineTextStyle::body(12.5, theme.text_primary),
+                    )),
             ),
     );
 
@@ -1011,17 +1127,34 @@ fn detail_scroll_content<T: 'static>(
             knowledge_text(lang, &KnowledgeMsg::InspectorNoFiles),
         ));
     } else {
-        for file in &detail.files {
-            files_box = files_box.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(theme.bg_surface))
-                    .border_hairline()
-                    .border_color(theme.border_subtle)
-                    .child(kit::mono_line(theme, file.clone())),
-            );
+        for (file_idx, file) in detail.files.iter().enumerate() {
+            let target = compact_differs(file);
+            let display = target
+                .as_ref()
+                .map_or_else(|| file.clone(), |t| t.short_title.clone());
+            let cell = div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .child(kit::mono_line(theme, display));
+            let cell_el = match target {
+                Some(t) => {
+                    let label = t.short_title.clone();
+                    targets_tooltip(
+                        format!("knowledge-detail:{}:file-{file_idx}:tooltip", detail.id),
+                        theme,
+                        lang,
+                        &label,
+                        std::slice::from_ref(&t),
+                        cell,
+                    )
+                }
+                None => cell.into_any_element(),
+            };
+            files_box = files_box.child(cell_el);
         }
     }
     content = content.child(files_box);
@@ -1051,11 +1184,50 @@ fn detail_scroll_content<T: 'static>(
             theme,
             knowledge_text(lang, &KnowledgeMsg::InspectorSectionCitations),
         ));
-        for cite in &detail.citations {
-            let loc = match cite.line {
+        for (cite_idx, cite) in detail.citations.iter().enumerate() {
+            let full_loc = match cite.line {
                 Some(line) => format!("{}:{line}", cite.file),
                 None => cite.file.clone(),
             };
+            let short_file =
+                compact_path_title(&cite.file).map_or_else(|| cite.file.clone(), |t| t.short_title);
+            let short_loc = match cite.line {
+                Some(line) => format!("{short_file}:{line}"),
+                None => short_file,
+            };
+            let loc_cell = div().child(kit::mono_line(theme, short_loc.clone()));
+            let loc_el: AnyElement = if short_loc != full_loc {
+                let spec = TooltipSpec::text(short_loc.clone())
+                    .with_mono(wrap_url_for_tooltip(&full_loc, TOOLTIP_URL_WRAP_COLS))
+                    .with_copy_target(full_loc.clone(), lang)
+                    .with_max_width(TOOLTIP_URL_MAX_W_PX);
+                with_rocky_tooltip(
+                    format!("knowledge-detail:{}:cite-{cite_idx}:loc:tooltip", detail.id),
+                    TooltipPlacement::Top,
+                    theme,
+                    spec,
+                    loc_cell,
+                )
+            } else {
+                loc_cell.into_any_element()
+            };
+            let (short_quote, quote_targets) = shorten_inline_targets_text(&cite.quote);
+            let quote_box = div()
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(rgb(theme.text_primary))
+                .child(short_quote.clone());
+            let quote_el = targets_tooltip(
+                format!(
+                    "knowledge-detail:{}:cite-{cite_idx}:quote:tooltip",
+                    detail.id
+                ),
+                theme,
+                lang,
+                &short_quote,
+                &quote_targets,
+                quote_box,
+            );
             cites = cites.child(
                 div()
                     .flex()
@@ -1066,14 +1238,8 @@ fn detail_scroll_content<T: 'static>(
                     .bg(rgb(theme.bg_surface))
                     .border_hairline()
                     .border_color(theme.border_subtle)
-                    .child(kit::mono_line(theme, loc))
-                    .child(
-                        div()
-                            .font_family(mono_font())
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme.text_primary))
-                            .child(cite.quote.clone()),
-                    ),
+                    .child(loc_el)
+                    .child(quote_el),
             );
         }
         content = content.child(cites);

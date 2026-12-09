@@ -12,12 +12,12 @@ use gpui::{
     FontWeight, Global, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, LayoutId, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, Point,
     Position, Rgba, ScrollWheelEvent, SharedString, Size, Stateful, Style, StyledText,
-    Subscription, Task, WeakEntity, Window, WindowId, div, point, px, relative, rgb,
+    Subscription, Task, WeakEntity, Window, WindowId, div, point, px, relative, rgb, size, svg,
 };
 use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
-use crate::i18n::{CardMsg, UiLang, card_text};
+use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::ui::motion;
 use crate::ui::theme::{
     HairlineExt, ThemeMode, ThemePalette, hairline, keyboard_focus_visible, tooltip_shadow,
@@ -41,6 +41,57 @@ pub(crate) const TOOLTIP_VIEWPORT_MARGIN_PX: f32 = 10.0;
 pub(crate) const TOOLTIP_DEFAULT_MAX_W_PX: u16 = 290;
 /// Wider maximum width for URL/path tooltips so full URLs wrap cleanly without crowding.
 pub(crate) const TOOLTIP_URL_MAX_W_PX: u16 = 360;
+/// Extra hover padding around the tooltip/anchor union so the pointer can travel
+/// from the trigger across the `TOOLTIP_GAP_PX` gap onto the tooltip surface.
+pub(crate) const TOOLTIP_BRIDGE_PAD_PX: f32 = 14.0;
+/// How long the bilingual `Copied` / `Disalin` feedback stays on the copy pill.
+pub(crate) const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1_500);
+
+/// Localized label for the tooltip copy pill when the target is a web link.
+pub fn copy_link_label(lang: UiLang) -> &'static str {
+    workspace_text(lang, "Copy link", "Salin tautan")
+}
+
+/// Localized label for the tooltip copy pill when the target is a local path.
+pub fn copy_path_label(lang: UiLang) -> &'static str {
+    workspace_text(lang, "Copy path", "Salin jalur")
+}
+
+/// Localized transient feedback shown on the copy pill after a successful copy.
+pub fn copied_label(lang: UiLang) -> &'static str {
+    workspace_text(lang, "Copied", "Disalin")
+}
+
+fn is_link_copy_target(target: &str) -> bool {
+    let t = target.trim();
+    t.starts_with("https://")
+        || t.starts_with("http://")
+        || t.starts_with("ssh://")
+        || t.starts_with("git@")
+}
+
+/// Pure expiry state for the copy pill's `Copied` / `Disalin` feedback window.
+#[derive(Debug, Default)]
+pub(crate) struct CopyFeedback {
+    until: Option<Instant>,
+    target: Option<String>,
+}
+
+impl CopyFeedback {
+    pub(crate) fn trigger(&mut self, now: Instant, target: impl Into<String>) {
+        self.until = Some(now + COPY_FEEDBACK_DURATION);
+        self.target = Some(target.into());
+    }
+
+    pub(crate) fn is_active_for(&self, now: Instant, target: Option<&str>) -> bool {
+        self.until.is_some_and(|until| now < until) && self.target.as_deref() == target
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.until = None;
+        self.target = None;
+    }
+}
 
 /// Monospace family name for diffs, code snippets, symbols, and timeline numbers.
 pub(crate) fn mono_font() -> &'static str {
@@ -170,46 +221,103 @@ pub struct TooltipSpec {
     pub shortcut: Option<String>,
     pub max_width_px: Option<u16>,
     pub rows: Vec<TooltipRow>,
+    /// Primary full target copied by the pill / first monospace row, if any.
+    pub copy_target: Option<String>,
+    /// Full targets aligned with monospace rows (ordinal order), for row clicks.
+    pub copy_targets: Vec<String>,
+    /// Resolved `Copy link` / `Copy path` pill label.
+    pub copy_label: String,
+    /// Resolved `Copied` / `Disalin` transient feedback label.
+    pub copied_label: String,
+    /// Language the copy labels were resolved in.
+    pub lang: UiLang,
 }
 
 impl TooltipSpec {
-    pub fn from_lines(lines: Vec<TooltipLine>) -> Self {
-        Self {
-            tone: TooltipTone::Neutral,
-            shortcut: None,
-            max_width_px: None,
-            rows: lines.into_iter().map(TooltipRow::from).collect(),
-        }
-    }
-
-    pub fn from_rows(rows: Vec<TooltipRow>) -> Self {
+    fn blank(rows: Vec<TooltipRow>) -> Self {
         Self {
             tone: TooltipTone::Neutral,
             shortcut: None,
             max_width_px: None,
             rows,
+            copy_target: None,
+            copy_targets: Vec::new(),
+            copy_label: copy_link_label(UiLang::En).to_string(),
+            copied_label: copied_label(UiLang::En).to_string(),
+            lang: UiLang::En,
         }
+    }
+
+    pub fn from_lines(lines: Vec<TooltipLine>) -> Self {
+        Self::blank(lines.into_iter().map(TooltipRow::from).collect())
+    }
+
+    pub fn from_rows(rows: Vec<TooltipRow>) -> Self {
+        Self::blank(rows)
     }
 
     pub fn text(title: impl Into<String>) -> Self {
-        Self {
-            tone: TooltipTone::Neutral,
-            shortcut: None,
-            max_width_px: None,
-            rows: vec![TooltipRow::Text {
-                text: title.into(),
-                code: None,
-            }],
-        }
+        Self::blank(vec![TooltipRow::Text {
+            text: title.into(),
+            code: None,
+        }])
     }
 
     pub fn mono(text: impl Into<String>) -> Self {
-        Self {
-            tone: TooltipTone::Neutral,
-            shortcut: None,
-            max_width_px: None,
-            rows: vec![TooltipRow::Mono(text.into())],
+        Self::blank(vec![TooltipRow::Mono(text.into())])
+    }
+
+    /// Attaches one full copyable target (link or path by scheme) and localizes
+    /// the copy pill labels. The monospace row, when present, stays clickable.
+    pub fn with_copy_target(mut self, target: impl Into<String>, lang: UiLang) -> Self {
+        let target = target.into();
+        self.lang = lang;
+        self.copied_label = copied_label(lang).to_string();
+        self.copy_label = if is_link_copy_target(&target) {
+            copy_link_label(lang).to_string()
+        } else {
+            copy_path_label(lang).to_string()
+        };
+        self.copy_targets = vec![target.clone()];
+        self.copy_target = Some(target);
+        self
+    }
+
+    /// Attaches several full copyable targets aligned with monospace rows.
+    pub fn with_copy_targets(mut self, targets: Vec<String>, lang: UiLang) -> Self {
+        let targets: Vec<String> = targets
+            .into_iter()
+            .filter(|t| !t.trim().is_empty())
+            .collect();
+        self.lang = lang;
+        self.copied_label = copied_label(lang).to_string();
+        self.copy_label = targets.first().map_or_else(
+            || copy_path_label(lang).to_string(),
+            |first| {
+                if is_link_copy_target(first) {
+                    copy_link_label(lang).to_string()
+                } else {
+                    copy_path_label(lang).to_string()
+                }
+            },
+        );
+        self.copy_target = targets.first().cloned();
+        self.copy_targets = targets;
+        self
+    }
+
+    /// Resolves the copy pill labels in `lang` without attaching a target.
+    pub fn with_lang(mut self, lang: UiLang) -> Self {
+        self.lang = lang;
+        self.copied_label = copied_label(lang).to_string();
+        if let Some(target) = &self.copy_target {
+            self.copy_label = if is_link_copy_target(target) {
+                copy_link_label(lang).to_string()
+            } else {
+                copy_path_label(lang).to_string()
+            };
         }
+        self
     }
 
     pub fn with_tone(mut self, tone: TooltipTone) -> Self {
@@ -422,6 +530,28 @@ pub(crate) fn compute_tooltip_position(
     (point(x, y), resolved)
 }
 
+/// Union of the anchor and tooltip bounds, inflated by the bridge pad, that keeps
+/// the tooltip open while the pointer travels trigger -> surface (or back).
+pub(crate) fn hover_bridge_region(
+    anchor: Bounds<Pixels>,
+    tooltip: Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let origin = point(
+        anchor.left().min(tooltip.left()) - px(TOOLTIP_BRIDGE_PAD_PX),
+        anchor.top().min(tooltip.top()) - px(TOOLTIP_BRIDGE_PAD_PX),
+    );
+    let right = anchor.right().max(tooltip.right()) + px(TOOLTIP_BRIDGE_PAD_PX);
+    let bottom = anchor.bottom().max(tooltip.bottom()) + px(TOOLTIP_BRIDGE_PAD_PX);
+    Bounds::new(origin, size(right - origin.x, bottom - origin.y))
+}
+
+fn bounds_contains(bounds: Bounds<Pixels>, position: Point<Pixels>) -> bool {
+    position.x >= bounds.left()
+        && position.x < bounds.right()
+        && position.y >= bounds.top()
+        && position.y < bounds.bottom()
+}
+
 /// Directional pop-up offset applied relative to the settled tooltip position.
 pub(crate) fn tooltip_travel_offset(placement: TooltipPlacement, travel_px: f32) -> Point<Pixels> {
     match placement {
@@ -497,6 +627,9 @@ pub(crate) struct TooltipStateMachine {
     phase: TooltipPhase,
     last_visible_at: Option<Instant>,
     generation: u64,
+    /// True while the pointer rests on the tooltip surface itself; unhover is a
+    /// no-op then so the card stays open for its Copy pill / monospace rows.
+    pointer_in_surface: bool,
 }
 
 impl TooltipStateMachine {
@@ -619,7 +752,58 @@ impl TooltipStateMachine {
         true
     }
 
+    /// Pointer entered the tooltip surface: hold the card open and resume a
+    /// fade-out that had just begun. Returns whether a notify is needed.
+    pub(crate) fn on_surface_enter(&mut self, now: Instant, reduced_motion: bool) -> bool {
+        self.pointer_in_surface = true;
+        match &self.phase {
+            TooltipPhase::Exiting {
+                target,
+                started_at,
+                start_opacity,
+            } => {
+                let raw = now.saturating_duration_since(*started_at).as_secs_f32()
+                    / TOOLTIP_EXIT_DURATION.as_secs_f32();
+                let (cur_opacity, _, _) =
+                    motion::tooltip_exit_frame(raw, *start_opacity, reduced_motion);
+                self.last_visible_at = Some(now);
+                if reduced_motion {
+                    self.phase = TooltipPhase::Settled {
+                        target: target.clone(),
+                    };
+                } else {
+                    self.phase = TooltipPhase::Entering {
+                        target: target.clone(),
+                        started_at: now,
+                        start_opacity: cur_opacity,
+                        start_travel_frac: (1.0 - cur_opacity).clamp(0.0, 1.0),
+                    };
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Pointer left the tooltip surface (and is not over the trigger).
+    pub(crate) fn on_surface_exit(&mut self) {
+        self.pointer_in_surface = false;
+    }
+
+    pub(crate) fn active_id(&self) -> Option<SharedString> {
+        match &self.phase {
+            TooltipPhase::Waiting { target, .. }
+            | TooltipPhase::Entering { target, .. }
+            | TooltipPhase::Settled { target }
+            | TooltipPhase::Exiting { target, .. } => Some(target.id.clone()),
+            TooltipPhase::Hidden => None,
+        }
+    }
+
     pub(crate) fn on_unhover(&mut self, now: Instant, reduced_motion: bool) -> bool {
+        if self.pointer_in_surface {
+            return false;
+        }
         match std::mem::take(&mut self.phase) {
             TooltipPhase::Hidden => false,
             TooltipPhase::Waiting { .. } => {
@@ -688,11 +872,13 @@ impl TooltipStateMachine {
                 | TooltipPhase::Exiting { .. }
         );
         if matches!(self.phase, TooltipPhase::Hidden) {
+            self.pointer_in_surface = false;
             self.last_visible_at = None;
             return false;
         }
         self.generation = self.generation.wrapping_add(1);
         self.phase = TooltipPhase::Hidden;
+        self.pointer_in_surface = false;
         self.last_visible_at = None;
         was_visible
     }
@@ -809,6 +995,11 @@ impl TooltipStateMachine {
     pub(crate) fn is_settled(&self) -> bool {
         matches!(self.phase, TooltipPhase::Settled { .. })
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_pointer_in_surface(&self) -> bool {
+        self.pointer_in_surface
+    }
 }
 
 /// Per-window registry mapping `WindowId` to its isolated [`TooltipOverlayView`].
@@ -848,12 +1039,24 @@ pub(crate) fn dismiss_tooltip(window: &Window, cx: &mut App) {
     }
 }
 
+/// True when `position` rests on the visible tooltip surface (or its bridge),
+/// so window-level capture handlers must not dismiss before a Copy click lands.
+pub(crate) fn tooltip_surface_contains(window: &Window, cx: &App, position: Point<Pixels>) -> bool {
+    tooltip_overlay_for(window, cx)
+        .is_some_and(|overlay| overlay.read(cx).surface_contains(position))
+}
+
 /// Isolated per-window overlay entity that owns tooltip hover intent, smooth
 /// 60 fps transitions, and top-priority rendering without re-rendering sibling views.
 pub(crate) struct TooltipOverlayView {
     window_id: WindowId,
     state: TooltipStateMachine,
     pending_claim: Rc<RefCell<Option<TooltipTarget>>>,
+    /// Latest trigger+tooltip hover-bridge region, written during prepaint and
+    /// read by every window mouse handler registered by the overlay layer.
+    hover_region: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    copy_feedback: CopyFeedback,
+    copy_reset_task: Option<Task<()>>,
     delay_task: Option<Task<()>>,
     _activation_sub: Option<Subscription>,
 }
@@ -872,6 +1075,9 @@ impl TooltipOverlayView {
             window_id,
             state: TooltipStateMachine::default(),
             pending_claim: Rc::new(RefCell::new(None)),
+            hover_region: Rc::new(RefCell::new(None)),
+            copy_feedback: CopyFeedback::default(),
+            copy_reset_task: None,
             delay_task: None,
             _activation_sub: Some(sub),
         }
@@ -894,6 +1100,13 @@ impl TooltipOverlayView {
     }
 
     fn on_hover_claim(&mut self, target: TooltipTarget, cx: &mut Context<Self>) {
+        // Pointer is over a trigger, not the surface; retargeting clears any
+        // stale `Copied` feedback for the previous tooltip.
+        self.state.on_surface_exit();
+        if self.state.active_id().as_ref() != Some(&target.id) {
+            self.copy_feedback.clear();
+            self.copy_reset_task = None;
+        }
         let effect = self
             .state
             .on_hover(target, Instant::now(), motion::prefers_reduced_motion());
@@ -924,6 +1137,7 @@ impl TooltipOverlayView {
 
     fn on_hover_none(&mut self, cx: &mut Context<Self>) {
         self.delay_task = None;
+        self.state.on_surface_exit();
         if self
             .state
             .on_unhover(Instant::now(), motion::prefers_reduced_motion())
@@ -932,9 +1146,46 @@ impl TooltipOverlayView {
         }
     }
 
+    fn on_surface_enter(&mut self, cx: &mut Context<Self>) {
+        if self
+            .state
+            .on_surface_enter(Instant::now(), motion::prefers_reduced_motion())
+        {
+            cx.notify();
+        }
+    }
+
+    fn surface_contains(&self, position: Point<Pixels>) -> bool {
+        self.hover_region
+            .borrow()
+            .is_some_and(|region| bounds_contains(region, position))
+    }
+
+    /// Copies `target` to the system clipboard and shows the transient
+    /// `Copied` / `Disalin` pill feedback, resetting cleanly after the window.
+    fn on_copy_clicked(&mut self, target: String, cx: &mut Context<Self>) {
+        if target.trim().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(target.clone()));
+        self.copy_feedback.trigger(Instant::now(), target);
+        self.copy_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_FEEDBACK_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copy_feedback.clear();
+                this.copy_reset_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn dismiss_immediately(&mut self, cx: &mut Context<Self>) {
         self.delay_task = None;
+        self.copy_reset_task = None;
+        self.copy_feedback.clear();
         self.pending_claim.borrow_mut().take();
+        *self.hover_region.borrow_mut() = None;
         if self.state.dismiss_immediately() {
             cx.notify();
         }
@@ -943,7 +1194,10 @@ impl TooltipOverlayView {
     /// Resets any active or pending tooltip before this overlay renders in the current frame.
     pub(crate) fn dismiss_silently(&mut self) {
         self.delay_task = None;
+        self.copy_reset_task = None;
+        self.copy_feedback.clear();
         self.pending_claim.borrow_mut().take();
+        *self.hover_region.borrow_mut() = None;
         let _ = self.state.dismiss_immediately();
     }
 
@@ -966,39 +1220,54 @@ impl Render for TooltipOverlayView {
         let frame = self
             .state
             .sample_frame(Instant::now(), motion::prefers_reduced_motion());
-        let child = frame.map(|frame| {
-            if frame.keep_animating {
-                window.request_animation_frame();
+        let child = match frame {
+            Some(frame) => {
+                if frame.keep_animating {
+                    window.request_animation_frame();
+                }
+                let copied = self
+                    .copy_feedback
+                    .is_active_for(Instant::now(), frame.target.spec.copy_target.as_deref());
+                let card = render_tooltip_card(
+                    &frame.target.id,
+                    frame.target.theme,
+                    &frame.target.spec,
+                    frame.opacity,
+                    frame.shadow_scale,
+                    copied,
+                    window,
+                    &mut *cx,
+                );
+                Some(
+                    PositionedTooltipElement {
+                        child: card.into_any_element(),
+                        anchor_bounds: frame.target.anchor_bounds,
+                        preferred: frame.target.placement,
+                        travel_px: frame.travel_px,
+                        hover_region: Rc::clone(&self.hover_region),
+                    }
+                    .into_any_element(),
+                )
             }
-            let card = render_tooltip_card(
-                frame.target.theme,
-                &frame.target.spec,
-                frame.opacity,
-                frame.shadow_scale,
-                window,
-            );
-            PositionedTooltipElement {
-                child: card.into_any_element(),
-                anchor_bounds: frame.target.anchor_bounds,
-                preferred: frame.target.placement,
-                travel_px: frame.travel_px,
-            }
-            .into_any_element()
-        });
+            None => None,
+        };
         TooltipOverlayLayer {
             child,
             overlay: cx.entity().downgrade(),
             pending_claim: Rc::clone(&self.pending_claim),
+            hover_region: Rc::clone(&self.hover_region),
         }
     }
 }
 
-/// Non-interactive overlay layer painted last (`deferred(usize::MAX)`) that resolves
-/// single-pass `Capture`-phase hover claims and dismisses tooltips on click/scroll/exit.
+/// Overlay layer painted last (`deferred(usize::MAX)`) that resolves single-pass
+/// `Capture`-phase hover claims, bridges trigger-to-surface hover, and dismisses
+/// tooltips on outside click/scroll/exit.
 struct TooltipOverlayLayer {
     child: Option<AnyElement>,
     overlay: WeakEntity<TooltipOverlayView>,
     pending_claim: Rc<RefCell<Option<TooltipTarget>>>,
+    hover_region: Rc<RefCell<Option<Bounds<Pixels>>>>,
 }
 
 impl IntoElement for TooltipOverlayLayer {
@@ -1061,15 +1330,21 @@ impl Element for TooltipOverlayLayer {
         cx: &mut App,
     ) {
         let pending_move = Rc::clone(&self.pending_claim);
+        let region_move = Rc::clone(&self.hover_region);
         let overlay_move = self.overlay.clone();
-        window.on_mouse_event(move |_: &MouseMoveEvent, phase, _window, cx| {
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
             if phase != DispatchPhase::Capture {
                 return;
             }
             let claim = pending_move.borrow_mut().take();
+            let in_surface = region_move
+                .borrow()
+                .is_some_and(|region| bounds_contains(region, event.position));
             let _ = overlay_move.update(cx, |this, cx| {
                 if let Some(target) = claim {
                     this.on_hover_claim(target, cx);
+                } else if in_surface {
+                    this.on_surface_enter(cx);
                 } else {
                     this.on_hover_none(cx);
                 }
@@ -1077,9 +1352,18 @@ impl Element for TooltipOverlayLayer {
         });
 
         let pending_down = Rc::clone(&self.pending_claim);
+        let region_down = Rc::clone(&self.hover_region);
         let overlay_down = self.overlay.clone();
-        window.on_mouse_event(move |_: &MouseDownEvent, phase, _window, cx| {
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
             if phase != DispatchPhase::Capture {
+                return;
+            }
+            // Clicks resting on the tooltip surface (Copy pill / monospace rows)
+            // must land; only outside clicks dismiss.
+            if region_down
+                .borrow()
+                .is_some_and(|region| bounds_contains(region, event.position))
+            {
                 return;
             }
             pending_down.borrow_mut().take();
@@ -1120,6 +1404,7 @@ struct PositionedTooltipElement {
     anchor_bounds: Bounds<Pixels>,
     preferred: TooltipPlacement,
     travel_px: f32,
+    hover_region: Rc<RefCell<Option<Bounds<Pixels>>>>,
 }
 
 impl IntoElement for PositionedTooltipElement {
@@ -1178,6 +1463,10 @@ impl Element for PositionedTooltipElement {
         );
         let travel = tooltip_travel_offset(resolved, self.travel_px);
         let desired_origin = settled_origin + travel;
+        // Publish the settled card bounds (bridge region) for Capture handlers.
+        let card_bounds = Bounds::new(desired_origin, child_bounds.size);
+        *self.hover_region.borrow_mut() =
+            Some(hover_bridge_region(self.anchor_bounds, card_bounds));
 
         let scale = window.scale_factor().max(1.0);
         let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
@@ -1373,12 +1662,16 @@ fn tone_dot(color: u32, opacity: f32) -> Div {
 
 /// Renders the bespoke Rocky tooltip surface with explicit alpha across every visual
 /// channel (surface fill, sheen, hairline border, text, keycap, status dot, and shadows).
+#[allow(clippy::too_many_arguments)]
 fn render_tooltip_card(
+    tooltip_id: &SharedString,
     theme: &'static ThemePalette,
     spec: &TooltipSpec,
     opacity: f32,
     shadow_scale: f32,
+    copied: bool,
     window: &Window,
+    cx: &mut Context<TooltipOverlayView>,
 ) -> Div {
     let opacity = opacity.clamp(0.0, 1.0);
     let border_w = hairline(window);
@@ -1400,6 +1693,7 @@ fn render_tooltip_card(
         .px(pad_x)
         .py(pad_y);
 
+    let mut mono_ordinal = 0usize;
     for (index, row) in spec.rows.iter().enumerate() {
         if index == 0 {
             match row {
@@ -1446,15 +1740,34 @@ fn render_tooltip_card(
                     if let Some(dot_color) = tone_hex {
                         left = left.child(tone_dot(dot_color, opacity));
                     }
-                    left = left.child(
-                        div()
-                            .min_w_0()
-                            .font_family(mono_font())
-                            .text_size(px(11.5))
-                            .line_height(relative(1.38))
-                            .text_color(primary_fg)
-                            .child(mono.clone()),
-                    );
+                    let mono_div = div()
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
+                        .line_height(relative(1.38))
+                        .text_color(primary_fg)
+                        .child(mono.clone());
+                    let mono_el: AnyElement =
+                        if let Some(target) = spec.copy_targets.get(mono_ordinal).cloned() {
+                            let row_id =
+                                SharedString::from(format!("{tooltip_id}:copy-row:{mono_ordinal}"));
+                            mono_div
+                                .id(row_id)
+                                .cursor_pointer()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.on_copy_clicked(target.clone(), cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            mono_div.into_any_element()
+                        };
+                    mono_ordinal += 1;
+                    left = left.child(mono_el);
                     let mut primary = div().flex().items_center().justify_between().child(left);
                     if let Some(key) = &spec.shortcut {
                         primary = primary.child(kbd_pill(theme, border_w, key.clone(), opacity));
@@ -1494,19 +1807,93 @@ fn render_tooltip_card(
                     }
                 }
                 TooltipRow::Mono(mono) => {
-                    content = content.child(
-                        div()
-                            .mt(px(3.5))
-                            .min_w_0()
-                            .font_family(mono_font())
-                            .text_size(px(11.0))
-                            .line_height(relative(1.38))
-                            .text_color(secondary_fg)
-                            .child(mono.clone()),
-                    );
+                    let mono_div = div()
+                        .mt(px(3.5))
+                        .min_w_0()
+                        .font_family(mono_font())
+                        .text_size(px(11.0))
+                        .line_height(relative(1.38))
+                        .text_color(secondary_fg)
+                        .child(mono.clone());
+                    let mono_el: AnyElement =
+                        if let Some(target) = spec.copy_targets.get(mono_ordinal).cloned() {
+                            let row_id =
+                                SharedString::from(format!("{tooltip_id}:copy-row:{mono_ordinal}"));
+                            mono_div
+                                .id(row_id)
+                                .cursor_pointer()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.on_copy_clicked(target.clone(), cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            mono_div.into_any_element()
+                        };
+                    mono_ordinal += 1;
+                    content = content.child(mono_el);
                 }
             }
         }
+    }
+
+    // Copy pill: full hairline border on every side (no single-side accents),
+    // keycap tokens only, so Light/Dark contrast stays at the tested >= 4.5:1.
+    if let Some(target) = &spec.copy_target {
+        let label = if copied {
+            spec.copied_label.clone()
+        } else {
+            spec.copy_label.clone()
+        };
+        let copy_target = target.clone();
+        let mut pill = div()
+            .id(SharedString::from(format!("{tooltip_id}:copy")))
+            .tab_index(0)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .py(px(2.5))
+            .rounded(px(5.0))
+            .bg(rgba_from_hex(theme.bg_tooltip_kbd, opacity))
+            .border(border_w)
+            .border_color(rgba_scaled(theme.border_tooltip_kbd, opacity))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .line_height(relative(1.3))
+            .text_color(rgba_from_hex(theme.text_tooltip_kbd, opacity))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgba_scaled(theme.border_tooltip, opacity)))
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.on_copy_clicked(copy_target.clone(), cx);
+            }));
+        if copied {
+            pill = pill.child(
+                svg()
+                    .path("icons/check.svg")
+                    .size(px(11.0))
+                    .flex_shrink_0()
+                    .text_color(rgba_from_hex(theme.text_tooltip_kbd, opacity)),
+            );
+        }
+        pill = pill.child(label);
+        content = content.child(
+            div()
+                .mt(px(6.0))
+                .flex()
+                .justify_end()
+                .child(pill.into_any_element()),
+        );
     }
 
     let viewport_cap =
@@ -1759,8 +2146,30 @@ pub(crate) fn card_header() -> Div {
         .pb(px(8.0))
 }
 
+/// Compact display form for absolute/home paths only; relative paths return `None`.
+fn compact_absolute_display_path(path: &str) -> Option<String> {
+    let t = path.trim();
+    let bytes = t.as_bytes();
+    let is_absolute = t.starts_with("file://")
+        || t.starts_with("~/")
+        || t.starts_with("~\\")
+        || t.starts_with('/')
+        || t.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'));
+    if !is_absolute {
+        return None;
+    }
+    crate::ui::url_label::compact_path_title(t).map(|target| target.short_title)
+}
+
 /// Renders `path › symbol` in 12.5 px monospace with the separator and symbol muted.
+/// Absolute/home paths display through the global compact formatter; repository
+/// relative paths keep their full context.
 pub(crate) fn path_symbol_text(theme: &ThemePalette, path: &str, symbol: Option<&str>) -> Div {
+    let shown = compact_absolute_display_path(path).unwrap_or_else(|| path.to_string());
     let container = div()
         .min_w_0()
         .text_size(px(12.5))
@@ -1769,8 +2178,8 @@ pub(crate) fn path_symbol_text(theme: &ThemePalette, path: &str, symbol: Option<
     match symbol.filter(|sym| !sym.is_empty()) {
         Some(sym) => {
             let sep = " \u{203a} ";
-            let full = format!("{path}{sep}{sym}");
-            let start = path.len();
+            let full = format!("{shown}{sep}{sym}");
+            let start = shown.len();
             let end = full.len();
             let style = HighlightStyle {
                 color: Some(rgb(theme.text_secondary).into()),
@@ -1778,7 +2187,7 @@ pub(crate) fn path_symbol_text(theme: &ThemePalette, path: &str, symbol: Option<
             };
             container.child(StyledText::new(full).with_highlights([(start..end, style)]))
         }
-        None => container.child(path.to_string()),
+        None => container.child(shown),
     }
 }
 
@@ -2171,6 +2580,114 @@ mod tests {
             after_dismiss.schedule_delay.map(|(d, _)| d),
             Some(TOOLTIP_COLD_DELAY)
         );
+    }
+
+    #[test]
+    fn copy_spec_labels_localize_link_path_and_copied_feedback() {
+        let link_en =
+            TooltipSpec::text("repo").with_copy_target("https://github.com/a/b", UiLang::En);
+        assert_eq!(link_en.copy_label, "Copy link");
+        assert_eq!(link_en.copied_label, "Copied");
+        assert_eq!(
+            link_en.copy_target.as_deref(),
+            Some("https://github.com/a/b")
+        );
+        assert_eq!(link_en.copy_targets, vec!["https://github.com/a/b"]);
+
+        let link_id =
+            TooltipSpec::text("repo").with_copy_target("https://github.com/a/b", UiLang::Id);
+        assert_eq!(link_id.copy_label, "Salin tautan");
+        assert_eq!(link_id.copied_label, "Disalin");
+
+        let path_en = TooltipSpec::text("repo").with_copy_target(r"C:\Users\me\repo", UiLang::En);
+        assert_eq!(path_en.copy_label, "Copy path");
+        assert_eq!(path_en.copied_label, "Copied");
+
+        let path_id = TooltipSpec::text("repo").with_copy_target(r"C:\Users\me\repo", UiLang::Id);
+        assert_eq!(path_id.copy_label, "Salin jalur");
+        assert_eq!(path_id.copied_label, "Disalin");
+        assert_eq!(copy_link_label(UiLang::En), "Copy link");
+        assert_eq!(copy_path_label(UiLang::Id), "Salin jalur");
+        assert_eq!(copied_label(UiLang::En), "Copied");
+        assert_eq!(copied_label(UiLang::Id), "Disalin");
+    }
+
+    #[test]
+    fn surface_bridge_holds_settled_tooltip_and_resumes_exit() {
+        let mut sm = TooltipStateMachine::default();
+        let t0 = Instant::now();
+        let eff = sm.on_hover(sample_target("bridge", TooltipPlacement::Top), t0, false);
+        let (_, generation) = eff.schedule_delay.expect("cold delay");
+        assert!(sm.on_delay_elapsed(generation, t0 + TOOLTIP_COLD_DELAY, false));
+        let settled_at = t0 + TOOLTIP_COLD_DELAY + TOOLTIP_ENTER_DURATION;
+        assert!(sm.sample_frame(settled_at, false).is_some());
+        assert!(sm.is_settled());
+
+        // Pointer crosses onto the surface: settle holds, unhover is ignored.
+        assert!(!sm.on_surface_enter(settled_at, false));
+        assert!(sm.is_pointer_in_surface());
+        assert!(!sm.on_unhover(settled_at + Duration::from_millis(50), false));
+        let held = sm
+            .sample_frame(settled_at + Duration::from_millis(80), false)
+            .expect("held frame");
+        assert_eq!(held.opacity, 1.0);
+        assert!(!held.keep_animating);
+
+        // Pointer leaves both surface and trigger: exit begins.
+        sm.on_surface_exit();
+        assert!(sm.on_unhover(settled_at + Duration::from_millis(100), false));
+        let mid_exit = sm
+            .sample_frame(settled_at + Duration::from_millis(160), false)
+            .expect("mid-exit frame");
+        assert!(mid_exit.opacity > 0.0 && mid_exit.opacity < 1.0);
+
+        // Returning to the surface mid-exit resumes the entrance instead.
+        assert!(sm.on_surface_enter(settled_at + Duration::from_millis(160), false));
+        let resumed = sm
+            .sample_frame(settled_at + Duration::from_millis(220), false)
+            .expect("resumed frame");
+        assert!(resumed.keep_animating);
+    }
+
+    #[test]
+    fn hover_bridge_region_covers_trigger_tooltip_gap_and_padding() {
+        let anchor = Bounds::new(point(px(100.0), px(100.0)), size(px(40.0), px(30.0)));
+        // Tooltip settled 8px above the anchor: bottom edge at y=92, anchor top y=100.
+        let tip = Bounds::new(point(px(50.0), px(40.0)), size(px(140.0), px(52.0)));
+        let region = hover_bridge_region(anchor, tip);
+        assert_eq!(region.left(), px(50.0 - TOOLTIP_BRIDGE_PAD_PX));
+        assert_eq!(region.top(), px(40.0 - TOOLTIP_BRIDGE_PAD_PX));
+        assert!(bounds_contains(region, point(px(120.0), px(96.0)))); // in the gap
+        assert!(bounds_contains(region, point(px(120.0), px(115.0)))); // on anchor
+        assert!(bounds_contains(region, point(px(60.0), px(50.0)))); // on tooltip
+        assert!(bounds_contains(region, point(px(40.0), px(60.0)))); // bridge pad
+        assert!(!bounds_contains(region, point(px(10.0), px(60.0))));
+        assert!(!bounds_contains(region, point(px(120.0), px(200.0))));
+    }
+
+    #[test]
+    fn copy_feedback_window_is_target_scoped_and_expires() {
+        let mut feedback = CopyFeedback::default();
+        let t0 = Instant::now();
+        assert!(!feedback.is_active_for(t0, Some(r"C:\a\b.exe")));
+        feedback.trigger(t0, r"C:\a\b.exe");
+        assert!(feedback.is_active_for(t0, Some(r"C:\a\b.exe")));
+        assert!(feedback.is_active_for(t0 + Duration::from_millis(1_000), Some(r"C:\a\b.exe")));
+        assert!(!feedback.is_active_for(t0, Some(r"C:\other.exe")));
+        assert!(!feedback.is_active_for(t0, None));
+        assert!(!feedback.is_active_for(t0 + COPY_FEEDBACK_DURATION, Some(r"C:\a\b.exe")));
+        feedback.trigger(t0, r"C:\a\b.exe");
+        feedback.clear();
+        assert!(!feedback.is_active_for(t0, Some(r"C:\a\b.exe")));
+    }
+
+    #[test]
+    fn copy_pill_tokens_meet_aa_contrast_in_both_themes() {
+        use crate::ui::theme::assert_contrast;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let t = mode.palette();
+            assert_contrast(t.text_tooltip_kbd, t.bg_tooltip_kbd, 4.5);
+        }
     }
 
     #[test]

@@ -182,7 +182,7 @@ pub fn subbar<T: 'static>(
             "subbar-title:tooltip",
             TooltipPlacement::Bottom,
             theme,
-            repo_tooltip_spec(title, Some(&target), TooltipTone::Neutral),
+            repo_tooltip_spec(title, Some(&target), TooltipTone::Neutral, lang),
             title_box,
         )
     } else {

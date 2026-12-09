@@ -27,8 +27,11 @@ use crate::ui::sidebar::{control, count_badge};
 use crate::ui::status::dot_el;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
-    TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip, live_tooltip_spec, mono_font,
-    with_rocky_tooltip,
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipSpec, TooltipTone, live_tooltip,
+    live_tooltip_spec, mono_font, with_rocky_tooltip,
+};
+use crate::ui::url_label::{
+    TOOLTIP_URL_WRAP_COLS, compact_path_title, shorten_inline_targets_text, wrap_url_for_tooltip,
 };
 
 pub type OnInboxAction<T> = fn(&mut T, InboxUiAction, &mut Window, &mut Context<T>);
@@ -654,16 +657,35 @@ fn risky_item_card<T: 'static>(
         .gap(px(6.0))
         .text_size(px(11.5))
         .text_color(rgb(theme.text_secondary))
-        .child(item.repo_name.clone());
+        .child(
+            compact_path_title(&item.repo_name)
+                .map_or_else(|| item.repo_name.clone(), |t| t.short_title),
+        );
 
     if let Some(path) = item.affected_paths.first() {
-        meta = meta.child(
-            div()
-                .font_family(mono_font())
-                .text_size(px(11.0))
-                .text_color(rgb(theme.text_secondary))
-                .child(path.clone()),
-        );
+        let target = compact_path_title(path).filter(|t| t.tooltip_url != t.short_title);
+        let display = target
+            .as_ref()
+            .map_or_else(|| path.clone(), |t| t.short_title.clone());
+        let chip = div()
+            .font_family(mono_font())
+            .text_size(px(11.0))
+            .text_color(rgb(theme.text_secondary))
+            .child(display);
+        let chip_el = match target {
+            Some(t) => with_rocky_tooltip(
+                format!("inbox-risky:{}:path:tooltip", item.id),
+                TooltipPlacement::Top,
+                theme,
+                TooltipSpec::text(t.short_title.clone())
+                    .with_mono(wrap_url_for_tooltip(&t.tooltip_url, TOOLTIP_URL_WRAP_COLS))
+                    .with_copy_target(t.tooltip_url.clone(), lang)
+                    .with_max_width(TOOLTIP_URL_MAX_W_PX),
+                chip,
+            ),
+            None => chip.into_any_element(),
+        };
+        meta = meta.child(chip_el);
     }
 
     let body = div()
@@ -693,14 +715,14 @@ fn risky_item_card<T: 'static>(
         }))
         .child(top)
         .child(kit::one_line(
-            item.title.clone(),
+            shorten_inline_targets_text(&item.title).0,
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.text_primary)),
         ))
         .child(kit::one_line(
-            item.reason_summary.clone(),
+            shorten_inline_targets_text(&item.reason_summary).0,
             div()
                 .text_size(px(12.0))
                 .text_color(rgb(theme.text_secondary)),
@@ -875,16 +897,35 @@ fn triage_item_card<T: 'static>(
         .gap(px(6.0))
         .text_size(px(11.5))
         .text_color(rgb(theme.text_secondary))
-        .child(item.repo_name.clone());
+        .child(
+            compact_path_title(&item.repo_name)
+                .map_or_else(|| item.repo_name.clone(), |t| t.short_title),
+        );
 
     if let Some(file) = item.files.first() {
-        meta = meta.child(
-            div()
-                .font_family(mono_font())
-                .text_size(px(11.0))
-                .text_color(rgb(theme.text_secondary))
-                .child(file.clone()),
-        );
+        let target = compact_path_title(file).filter(|t| t.tooltip_url != t.short_title);
+        let display = target
+            .as_ref()
+            .map_or_else(|| file.clone(), |t| t.short_title.clone());
+        let chip = div()
+            .font_family(mono_font())
+            .text_size(px(11.0))
+            .text_color(rgb(theme.text_secondary))
+            .child(display);
+        let chip_el = match target {
+            Some(t) => with_rocky_tooltip(
+                format!("inbox-triage:{}:file:tooltip", item.id),
+                TooltipPlacement::Top,
+                theme,
+                TooltipSpec::text(t.short_title.clone())
+                    .with_mono(wrap_url_for_tooltip(&t.tooltip_url, TOOLTIP_URL_WRAP_COLS))
+                    .with_copy_target(t.tooltip_url.clone(), lang)
+                    .with_max_width(TOOLTIP_URL_MAX_W_PX),
+                chip,
+            ),
+            None => chip.into_any_element(),
+        };
+        meta = meta.child(chip_el);
     }
 
     let body = div()
@@ -913,7 +954,7 @@ fn triage_item_card<T: 'static>(
         }))
         .child(top)
         .child(kit::one_line(
-            item.statement.clone(),
+            shorten_inline_targets_text(&item.statement).0,
             div()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
@@ -1231,7 +1272,10 @@ pub(crate) fn risky_inspector_banner<T: 'static>(
         .border_hairline()
         .border_color(theme.border_subtle)
         .child(header)
-        .child(kit::note_line(theme, item.reason_summary.clone()))
+        .child(kit::note_line(
+            theme,
+            shorten_inline_targets_text(&item.reason_summary).0,
+        ))
         .child(buttons);
 
     if let Some(err) = error {
@@ -1326,7 +1370,10 @@ pub(crate) fn triage_inspector<T: 'static>(
             .id("inspector-triage-repo")
             .min_w_0()
             .truncate()
-            .child(item.repo_name.clone()),
+            .child(
+                compact_path_title(&item.repo_name)
+                    .map_or_else(|| item.repo_name.clone(), |t| t.short_title),
+            ),
     );
 
     let prop_rows: [(String, AnyElement); 6] = [
@@ -1405,7 +1452,7 @@ pub(crate) fn triage_inspector<T: 'static>(
                 .border_color(theme.border_subtle)
                 .text_size(px(13.5))
                 .text_color(rgb(theme.text_primary))
-                .child(item.statement.clone()),
+                .child(shorten_inline_targets_text(&item.statement).0),
         ),
     );
 
@@ -1415,16 +1462,21 @@ pub(crate) fn triage_inspector<T: 'static>(
     } else {
         let mut list = div().flex().flex_col().gap(px(6.0));
         for (idx, path) in item.files.iter().enumerate() {
+            let display_path =
+                compact_path_title(path).map_or_else(|| path.clone(), |t| t.short_title);
+            let file_spec = TooltipSpec::mono(wrap_url_for_tooltip(path, TOOLTIP_URL_WRAP_COLS))
+                .with_copy_target(path.clone(), lang)
+                .with_max_width(TOOLTIP_URL_MAX_W_PX);
             let path_cell = live_tooltip_spec(
                 format!("inspector-triage-file:{idx}:tooltip"),
                 theme,
-                TooltipSpec::mono(path),
+                file_spec,
                 div()
                     .id(SharedString::from(format!("inspector-triage-file:{idx}")))
                     .w_full()
                     .min_w_0()
                     .child(kit::one_line(
-                        path.clone(),
+                        display_path,
                         div()
                             .font_family(mono_font())
                             .text_size(px(11.5))

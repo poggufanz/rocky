@@ -23,8 +23,9 @@ use crate::ui::tooltip::{
     live_tooltip_spec, mono_font, rocky_tooltip, via_cmd_badge, with_rocky_tooltip,
 };
 use crate::ui::url_label::{
-    InlineTextStyle, TOOLTIP_URL_WRAP_COLS, format_repo_display, format_url, inline_url_text,
-    repo_tooltip_spec, shorten_inline_urls_text, url_chip, wrap_url_for_tooltip,
+    InlineTextStyle, TOOLTIP_URL_WRAP_COLS, compact_path_title, format_repo_display, format_url,
+    inline_url_or_path_text, repo_tooltip_spec, shorten_inline_targets_text, url_chip,
+    wrap_url_for_tooltip,
 };
 
 pub(crate) const INSPECTOR_WIDTH: f32 = 390.0;
@@ -283,7 +284,7 @@ pub(crate) fn inspector<T: 'static>(
         .filter(|(model, _)| !model.revision_is_stale())
         .and_then(|(_, view)| view.first_diff_seq());
 
-    let (short_title, title_urls) = shorten_inline_urls_text(&title);
+    let (short_title, title_urls) = shorten_inline_targets_text(&title);
     let header_title_box = div()
         .id("inspector-header-title")
         .flex_1()
@@ -297,6 +298,10 @@ pub(crate) fn inspector<T: 'static>(
                 TOOLTIP_URL_WRAP_COLS,
             ));
         }
+        spec = spec.with_copy_targets(
+            title_urls.iter().map(|t| t.tooltip_url.clone()).collect(),
+            lang,
+        );
         with_rocky_tooltip(
             "inspector-header-title:tooltip",
             TooltipPlacement::Bottom,
@@ -378,7 +383,7 @@ pub(crate) fn inspector<T: 'static>(
             theme,
             workspace_text(lang, "What was asked", "Yang diminta"),
         )
-        .child(inline_url_text(
+        .child(inline_url_or_path_text(
             &format!("inspector-prompt:{}", model.card_id()),
             theme,
             lang,
@@ -419,16 +424,30 @@ pub(crate) fn inspector<T: 'static>(
             .into_iter()
             .enumerate()
         {
+            let display_path =
+                compact_path_title(&file.path).map_or_else(|| file.path.clone(), |t| t.short_title);
+            let mut file_spec = if file.tooltip != file.path {
+                TooltipSpec::text(file.tooltip.clone())
+                    .with_mono(wrap_url_for_tooltip(&file.path, TOOLTIP_URL_WRAP_COLS))
+            } else if display_path != file.path {
+                TooltipSpec::text(display_path.clone())
+                    .with_mono(wrap_url_for_tooltip(&file.path, TOOLTIP_URL_WRAP_COLS))
+            } else {
+                TooltipSpec::mono(wrap_url_for_tooltip(&file.path, TOOLTIP_URL_WRAP_COLS))
+            };
+            file_spec = file_spec
+                .with_copy_target(file.path.clone(), lang)
+                .with_max_width(TOOLTIP_URL_MAX_W_PX);
             let path_cell = live_tooltip_spec(
                 format!("inspector-file-path:{row_idx}:tooltip"),
                 theme,
-                TooltipSpec::mono(&file.tooltip),
+                file_spec,
                 div()
                     .id(SharedString::from(format!("inspector-file-path:{row_idx}")))
                     .w_full()
                     .min_w_0()
                     .child(kit::one_line(
-                        file.path,
+                        display_path,
                         div()
                             .font_family(mono_font())
                             .text_size(px(11.5))
@@ -529,7 +548,7 @@ pub(crate) fn inspector<T: 'static>(
                         display.translated_from.is_some() || display.translating,
                         |quote| quote.child(quote_label_row(theme, lang, idx, &display, cx, on)),
                     )
-                    .child(inline_url_text(
+                    .child(inline_url_or_path_text(
                         &format!("inspector-quote:{}:{idx}", model.card_id()),
                         theme,
                         lang,
@@ -716,7 +735,12 @@ fn properties(
                 "inspector-prop-project:tooltip",
                 TooltipPlacement::Top,
                 theme,
-                repo_tooltip_spec(display.context_title, Some(target), TooltipTone::Neutral),
+                repo_tooltip_spec(
+                    display.context_title,
+                    Some(target),
+                    TooltipTone::Neutral,
+                    lang,
+                ),
                 label_el,
             )
         } else {
@@ -807,7 +831,7 @@ pub(crate) fn live_body(theme: &'static ThemePalette, lang: UiLang, live: &LiveD
         theme,
         workspace_text(lang, "What was asked", "Yang diminta"),
     )
-    .child(inline_url_text(
+    .child(inline_url_or_path_text(
         &format!("live-prompt:{live_id}"),
         theme,
         lang,
@@ -819,7 +843,7 @@ pub(crate) fn live_body(theme: &'static ThemePalette, lang: UiLang, live: &LiveD
             theme,
             workspace_text(lang, "Activity note", "Catatan aktivitas"),
         )
-        .child(inline_url_text(
+        .child(inline_url_or_path_text(
             &format!("live-note:{live_id}"),
             theme,
             lang,
