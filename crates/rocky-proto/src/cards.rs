@@ -312,6 +312,9 @@ pub struct Card {
     /// Matched pattern summary detected from the turn's flow, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<Sequence>,
+    /// Working directory of the turn when known (including non-git workspaces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// How a card prompt should be shown when a harness envelope, not a person, started the turn.
@@ -361,6 +364,351 @@ fn extract_tag<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let rest = &text[start..];
     let end = rest.find(close)?;
     Some(rest[..end].trim())
+}
+
+/// Origin of a recorded prompt after deterministic harness-envelope stripping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptOrigin {
+    User,
+    SubAgent {
+        source: String,
+        thread_id: Option<String>,
+    },
+    SystemHarness {
+        source: String,
+    },
+    SlashCommand {
+        name: String,
+    },
+}
+
+/// Structured result of stripping deterministic harness wrappers and leading
+/// generic role preambles from a raw prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPrompt {
+    pub origin: PromptOrigin,
+    pub stripped_wrappers: Vec<String>,
+    pub clean_body: String,
+    pub role_preamble: Option<String>,
+    pub task_body: String,
+}
+
+/// Deterministically parses harness envelopes (`[T3 Code: ...]`, `[Orca: ...]`,
+/// `<t3_code_instructions>`, `<user_request>`, `<system>`, `<cross-session-message>`,
+/// `<task-notification>`, slash command envelopes) and separates up to 2 leading
+/// generic role preamble lines (`Act as (a|an|the) ...`, `You are (a|an|the) ...`).
+pub fn parse_prompt_envelope(raw: &str) -> ParsedPrompt {
+    const T3_PREFIX: &str = "[T3 Code:";
+    const ORCA_COLON_PREFIX: &str = "[Orca:";
+    const ORCA_RULES_PREFIX: &str = "[Orca rules update]";
+    const T3_INSTR_OPEN: &str = "<t3_code_instructions>";
+    const T3_INSTR_CLOSE: &str = "</t3_code_instructions>";
+    const USER_REQ_OPEN: &str = "<user_request>";
+    const USER_REQ_CLOSE: &str = "</user_request>";
+    const SYSTEM_OPEN: &str = "<system>";
+    const SYSTEM_CLOSE: &str = "</system>";
+    const CROSS_SESSION_PREFIX: &str = "<cross-session-message";
+    const CROSS_SESSION_CLOSE: &str = "</cross-session-message>";
+    const TASK_NOTIF_OPEN: &str = "<task-notification>";
+    const TASK_NOTIF_CLOSE: &str = "</task-notification>";
+
+    let mut origin = PromptOrigin::User;
+    let mut stripped_wrappers = Vec::new();
+    let mut rest = raw.trim_start();
+    let mut slash_override: Option<String> = None;
+
+    loop {
+        let before = rest;
+
+        if rest.starts_with(T3_PREFIX) {
+            let Some(end) = rest.find(']') else {
+                break;
+            };
+            let wrapper = &rest[..=end];
+            stripped_wrappers.push(wrapper.to_string());
+            if origin == PromptOrigin::User {
+                let thread_id = extract_quoted_token(wrapper);
+                origin = PromptOrigin::SubAgent {
+                    source: "T3 Code".to_string(),
+                    thread_id,
+                };
+            }
+            rest = rest[end + 1..].trim_start();
+        } else if rest.starts_with(ORCA_COLON_PREFIX) {
+            let Some(header_end) = rest.find(']') else {
+                break;
+            };
+            let after_header = &rest[header_end + 1..];
+            let trimmed_after = after_header.trim_start_matches([' ', '\t', '\r', '\n']);
+            if trimmed_after.starts_with("<<<") {
+                let fence_offset = rest.len() - trimmed_after.len();
+                let after_open = &rest[fence_offset + 3..];
+                if let Some(close_rel) = find_orca_fence_close(after_open) {
+                    let block_end = fence_offset + 3 + close_rel + 3;
+                    stripped_wrappers.push(rest[..block_end].trim_end().to_string());
+                    rest = rest[block_end..].trim_start();
+                } else {
+                    stripped_wrappers.push(rest.trim_end().to_string());
+                    rest = "";
+                }
+            } else {
+                stripped_wrappers.push(rest[..=header_end].to_string());
+                rest = rest[header_end + 1..].trim_start();
+            }
+            if origin == PromptOrigin::User {
+                origin = PromptOrigin::SystemHarness {
+                    source: "Orca".to_string(),
+                };
+            }
+        } else if rest.starts_with(ORCA_RULES_PREFIX) {
+            stripped_wrappers.push(ORCA_RULES_PREFIX.to_string());
+            if origin == PromptOrigin::User {
+                origin = PromptOrigin::SystemHarness {
+                    source: "Orca".to_string(),
+                };
+            }
+            rest = rest[ORCA_RULES_PREFIX.len()..].trim_start();
+        } else if rest.starts_with(T3_INSTR_OPEN) {
+            if let Some(close_idx) = rest.find(T3_INSTR_CLOSE) {
+                let end = close_idx + T3_INSTR_CLOSE.len();
+                stripped_wrappers.push(rest[..end].to_string());
+                rest = rest[end..].trim_start();
+            } else {
+                stripped_wrappers.push(rest.trim_end().to_string());
+                rest = "";
+            }
+            if origin == PromptOrigin::User {
+                origin = PromptOrigin::SystemHarness {
+                    source: "T3 Code".to_string(),
+                };
+            }
+        } else if let Some(after_open) = rest.strip_prefix(USER_REQ_OPEN) {
+            stripped_wrappers.push(USER_REQ_OPEN.to_string());
+            if let Some((inner, trailing)) = after_open.split_once(USER_REQ_CLOSE) {
+                let trailing_trimmed = trailing.trim();
+                if trailing_trimmed.starts_with(T3_INSTR_OPEN)
+                    || trailing_trimmed.starts_with(SYSTEM_OPEN)
+                {
+                    stripped_wrappers.push(trailing_trimmed.to_string());
+                }
+                rest = inner.trim_start();
+            } else {
+                rest = after_open.trim_start();
+            }
+        } else if rest.starts_with(SYSTEM_OPEN) {
+            if let Some(close_idx) = rest.find(SYSTEM_CLOSE) {
+                let end = close_idx + SYSTEM_CLOSE.len();
+                stripped_wrappers.push(rest[..end].to_string());
+                rest = rest[end..].trim_start();
+            } else {
+                stripped_wrappers.push(rest.trim_end().to_string());
+                rest = "";
+            }
+            if origin == PromptOrigin::User {
+                origin = PromptOrigin::SystemHarness {
+                    source: "System".to_string(),
+                };
+            }
+        } else if rest.starts_with(CROSS_SESSION_PREFIX) {
+            if let Some(open_end) = rest.find('>') {
+                let after_open = &rest[open_end + 1..];
+                if let Some((inner, trailing)) = after_open.split_once(CROSS_SESSION_CLOSE) {
+                    if trailing.trim().is_empty() {
+                        stripped_wrappers.push(rest[..=open_end].to_string());
+                        rest = inner.trim_start();
+                    } else {
+                        let block_end = open_end + 1 + inner.len() + CROSS_SESSION_CLOSE.len();
+                        stripped_wrappers.push(rest[..block_end].to_string());
+                        rest = trailing.trim_start();
+                    }
+                } else {
+                    stripped_wrappers.push(rest[..=open_end].to_string());
+                    rest = after_open.trim_start();
+                }
+                if origin == PromptOrigin::User {
+                    origin = PromptOrigin::SystemHarness {
+                        source: "Cross-session".to_string(),
+                    };
+                }
+            } else {
+                break;
+            }
+        } else if rest.starts_with(TASK_NOTIF_OPEN) {
+            if let Some(close_idx) = rest.find(TASK_NOTIF_CLOSE) {
+                let end = close_idx + TASK_NOTIF_CLOSE.len();
+                stripped_wrappers.push(rest[..end].to_string());
+                rest = rest[end..].trim_start();
+            } else {
+                stripped_wrappers.push(rest.trim_end().to_string());
+                rest = "";
+            }
+            if origin == PromptOrigin::User {
+                origin = PromptOrigin::SystemHarness {
+                    source: "Task notification".to_string(),
+                };
+            }
+        } else if rest.starts_with("<command-name>") || rest.starts_with("<command-message>") {
+            if let PromptKind::SlashCommand { name, args } = classify_prompt(rest) {
+                stripped_wrappers.push(rest.trim().to_string());
+                if origin == PromptOrigin::User {
+                    origin = PromptOrigin::SlashCommand { name: name.clone() };
+                }
+                let formatted = if args.is_empty() {
+                    name
+                } else {
+                    format!("{name} {args}")
+                };
+                slash_override = Some(formatted);
+                rest = "";
+                break;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+
+    // Strip a trailing <t3_code_instructions>...</t3_code_instructions> block if present.
+    let mut clean_slice = rest.trim();
+    if let Some(idx) = clean_slice.find(T3_INSTR_OPEN) {
+        let before_tag = clean_slice[..idx].trim_end();
+        let tail = clean_slice[idx..].trim();
+        if !before_tag.is_empty()
+            && (tail.ends_with(T3_INSTR_CLOSE) || !tail.contains(T3_INSTR_CLOSE))
+        {
+            stripped_wrappers.push(tail.to_string());
+            clean_slice = before_tag;
+        }
+    }
+
+    let clean_body = slash_override.unwrap_or_else(|| clean_slice.to_string());
+    let (role_preamble, task_body) = split_role_preamble(&clean_body);
+
+    ParsedPrompt {
+        origin,
+        stripped_wrappers,
+        clean_body,
+        role_preamble,
+        task_body,
+    }
+}
+
+fn extract_quoted_token(text: &str) -> Option<String> {
+    let start = text.find('"')? + 1;
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    let token = rest[..end].trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn find_orca_fence_close(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b">>>" {
+            let at_line_start = i == 0 || bytes[i - 1] == b'\n' || bytes[i - 1] == b'\r';
+            let at_line_end =
+                i + 3 == bytes.len() || bytes[i + 3] == b'\n' || bytes[i + 3] == b'\r';
+            if at_line_start && at_line_end {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    after_open.find(">>>")
+}
+
+fn is_role_preamble_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = strip_ascii_prefix_ci(trimmed, "act as ")
+        .or_else(|| strip_ascii_prefix_ci(trimmed, "you are "))
+    else {
+        return false;
+    };
+    strip_ascii_prefix_ci(rest, "a ").is_some()
+        || strip_ascii_prefix_ci(rest, "an ").is_some()
+        || strip_ascii_prefix_ci(rest, "the ").is_some()
+}
+
+fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() < prefix.len() || !text.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let head = &text[..prefix.len()];
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn split_role_preamble(clean_body: &str) -> (Option<String>, String) {
+    let trimmed = clean_body.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if !is_role_preamble_line(lines[0]) {
+        return (None, trimmed.to_string());
+    }
+
+    // Single-line (or first-line) inline sentence split:
+    // e.g. "Act as the review sub-agent for this task. Audit 20 proposed rules."
+    if let Some((first_sentence, rest_of_line)) = split_first_sentence(lines[0])
+        && !rest_of_line.is_empty()
+        && !is_role_preamble_line(rest_of_line)
+    {
+        let mut task_parts = vec![rest_of_line];
+        task_parts.extend_from_slice(&lines[1..]);
+        let task_body = task_parts.join("\n").trim().to_string();
+        return (Some(first_sentence.trim().to_string()), task_body);
+    }
+
+    let mut preamble_lines = vec![lines[0].trim()];
+    let mut idx = 1usize;
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    if idx < lines.len() && is_role_preamble_line(lines[idx]) {
+        preamble_lines.push(lines[idx].trim());
+        idx += 1;
+    }
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+
+    let task_body = lines[idx..].join("\n").trim().to_string();
+    (Some(preamble_lines.join("\n")), task_body)
+}
+
+fn split_first_sentence(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    for (idx, ch) in trimmed.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            let end = idx + ch.len_utf8();
+            if end > 160 {
+                return None;
+            }
+            let after = &trimmed[end..];
+            if after.starts_with(' ') {
+                let rest = after.trim_start();
+                if !rest.is_empty() {
+                    return Some((&trimmed[..end], rest));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -757,5 +1105,150 @@ mod tests {
         let card_back: Card =
             serde_json::from_value(card_with_seq).expect("deserialize card with sequence");
         assert_eq!(card_back.sequence, card.sequence);
+    }
+
+    #[test]
+    fn card_cwd_serde_is_backwards_compatible() {
+        let legacy_json = serde_json::json!({
+            "v": 1,
+            "card_id": "card-legacy",
+            "rev": 1,
+            "repo_id": "_none",
+            "root": "",
+            "main_root": null,
+            "branch": null,
+            "session_id": "sess-1",
+            "agent_id": "",
+            "agent_type": "",
+            "parent_card_id": null,
+            "started_ms": 1_000,
+            "ended_ms": 2_000,
+            "status": "done",
+            "prompt": "hello",
+            "prompt_truncated": false,
+            "importance": "low",
+            "blocks": [],
+            "flow": [],
+            "outside_count": 0,
+            "coverage": { "state": "full", "reasons": [] }
+        });
+
+        let mut card: Card =
+            serde_json::from_value(legacy_json).expect("deserialize legacy card without cwd");
+        assert_eq!(card.cwd, None);
+
+        let val_none = serde_json::to_value(&card).expect("serialize card with cwd=None");
+        assert!(
+            !val_none.as_object().unwrap().contains_key("cwd"),
+            "cwd must be omitted when None"
+        );
+
+        card.cwd = Some("C:/Users/dev/scratch-folder".to_string());
+        let val_some = serde_json::to_value(&card).expect("serialize card with cwd=Some");
+        assert_eq!(val_some["cwd"], "C:/Users/dev/scratch-folder");
+        let back: Card = serde_json::from_value(val_some).expect("round-trip card with cwd");
+        assert_eq!(back.cwd.as_deref(), Some("C:/Users/dev/scratch-folder"));
+    }
+
+    #[test]
+    fn parse_prompt_envelope_handles_t3_orca_xml_and_role_preambles() {
+        // 1. T3 Code + <t3_code_instructions> + <user_request> + role preamble
+        let nested = concat!(
+            "[T3 Code: the agent in T3 thread \"thread-9a8b\" sent this message, not the user.]\n",
+            "<t3_code_instructions>Follow repo rules.</t3_code_instructions>\n",
+            "<user_request>\n",
+            "Act as the review sub-agent for this task.\n\n",
+            "Audit 20 proposed codebase invariant rules (Rater 1).\n",
+            "</user_request>"
+        );
+        let parsed = parse_prompt_envelope(nested);
+        assert_eq!(
+            parsed.origin,
+            PromptOrigin::SubAgent {
+                source: "T3 Code".to_string(),
+                thread_id: Some("thread-9a8b".to_string()),
+            }
+        );
+        assert_eq!(parsed.stripped_wrappers.len(), 3);
+        assert_eq!(
+            parsed.role_preamble.as_deref(),
+            Some("Act as the review sub-agent for this task.")
+        );
+        assert_eq!(
+            parsed.task_body,
+            "Audit 20 proposed codebase invariant rules (Rater 1)."
+        );
+
+        // 2. Multiline [Orca: ... <<< ... >>>] + [Orca rules update]
+        let orca = concat!(
+            "[Orca: your other chats active in the last 48 h, newest first.]\n",
+            "<<<\n",
+            "- chat-1: working on UI\n",
+            "- chat-2: testing\n",
+            ">>>\n",
+            "[Orca rules update]\n",
+            "You are an expert Rust engineer.\n",
+            "You are a careful reviewer.\n\n",
+            "Fix the flaky timeout in rockyd."
+        );
+        let parsed_orca = parse_prompt_envelope(orca);
+        assert_eq!(
+            parsed_orca.origin,
+            PromptOrigin::SystemHarness {
+                source: "Orca".to_string(),
+            }
+        );
+        assert_eq!(parsed_orca.stripped_wrappers.len(), 2);
+        assert_eq!(
+            parsed_orca.role_preamble.as_deref(),
+            Some("You are an expert Rust engineer.\nYou are a careful reviewer.")
+        );
+        assert_eq!(parsed_orca.task_body, "Fix the flaky timeout in rockyd.");
+
+        // 3. Single-line role preamble + task on same line
+        let inline = "act as a security auditor. Check redact.ts for CRLF bypasses.";
+        let parsed_inline = parse_prompt_envelope(inline);
+        assert_eq!(parsed_inline.origin, PromptOrigin::User);
+        assert!(parsed_inline.stripped_wrappers.is_empty());
+        assert_eq!(
+            parsed_inline.role_preamble.as_deref(),
+            Some("act as a security auditor.")
+        );
+        assert_eq!(
+            parsed_inline.task_body,
+            "Check redact.ts for CRLF bypasses."
+        );
+
+        // 4. <system>, <cross-session-message>, <task-notification>, and slash command
+        let sys = "<system>Internal policy</system>\nUpdate README";
+        let parsed_sys = parse_prompt_envelope(sys);
+        assert_eq!(
+            parsed_sys.origin,
+            PromptOrigin::SystemHarness {
+                source: "System".to_string(),
+            }
+        );
+        assert_eq!(parsed_sys.clean_body, "Update README");
+
+        let cross =
+            "<cross-session-message from=\"s1\">\nPing from coordinator\n</cross-session-message>";
+        let parsed_cross = parse_prompt_envelope(cross);
+        assert_eq!(
+            parsed_cross.origin,
+            PromptOrigin::SystemHarness {
+                source: "Cross-session".to_string(),
+            }
+        );
+        assert_eq!(parsed_cross.clean_body, "Ping from coordinator");
+
+        let slash = "<command-name>/review</command-name>\n<command-args>64 --fast</command-args>";
+        let parsed_slash = parse_prompt_envelope(slash);
+        assert_eq!(
+            parsed_slash.origin,
+            PromptOrigin::SlashCommand {
+                name: "/review".to_string(),
+            }
+        );
+        assert_eq!(parsed_slash.clean_body, "/review 64 --fast");
     }
 }

@@ -524,6 +524,7 @@ mod cache_tests {
                 reasons: Vec::new(),
             },
             sequence: None,
+            cwd: None,
         }
     }
 

@@ -5,7 +5,12 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { showCommitLine } from "../core/git-diff.js";
-import { redactSecrets, redactSecretsAtBoundary, stripInvisibleControls } from "../core/redact.js";
+import {
+  redactSecrets,
+  redactSecretsAtBoundary,
+  sanitizeMultilineBlock,
+  stripInvisibleControls,
+} from "../core/redact.js";
 import {
   AMBIGUOUS_CONTINUATION_MARKER,
   SYNTHETIC_DELIMITER_PRESERVATION_VECTORS,
@@ -241,4 +246,24 @@ test("showCommitLine redacts a fake secret smuggled in a commit message", () => 
   assert.match(hit.commit, /^[0-9a-f]{7}$/);
   assert.ok(hit.subject.includes("[redacted"), "commit subject must carry a redaction marker");
   assert.ok(!hit.subject.includes("sk-test-00000000000000000000"), "raw fake secret must not survive the subject");
+});
+
+test("sanitizeMultilineBlock redacts secrets before flattening controls and preserves newlines", () => {
+  const secret = "sk-ant-abcdefghijklmnopqrst123";
+  const aws = "AKIAABCDEFGHIJKLMNOP";
+  const input = `line1: \u001b[31m${secret}\u001b[0m ok\r\nline2:\x00${aws} ok\rline3:\u061Cok\x07done`;
+  const out = sanitizeMultilineBlock(input);
+  assert.ok(!out.includes(secret), "anthropic secret must be redacted");
+  assert.ok(!out.includes(aws), "aws secret must be redacted");
+  assert.ok(out.includes("[redacted anthropic key]"));
+  assert.ok(out.includes("[redacted aws access key]"));
+  assert.ok(!out.includes("\r"), "CR/CRLF must be normalized to LF");
+  assert.ok(!out.includes("\x00"), "NUL must be flattened");
+  assert.ok(!out.includes("\x07"), "BEL must be flattened");
+  assert.ok(!out.includes("\u061C"), "invisible controls must be stripped");
+  const lines = out.split("\n");
+  assert.equal(lines.length, 3, `expected 3 preserved lines, got ${JSON.stringify(out)}`);
+  assert.ok(lines[0]!.startsWith("line1:"));
+  assert.ok(lines[1]!.startsWith("line2:"));
+  assert.equal(lines[2], "line3:ok done");
 });

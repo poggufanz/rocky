@@ -1608,6 +1608,7 @@ mod tests {
             reads: Vec::new(),
             reads_more: 0,
             sequence: None,
+            cwd: None,
             coverage: Coverage {
                 state: CoverageState::Full,
                 reasons: Vec::new(),
@@ -1902,6 +1903,7 @@ mod tests {
             reads: Vec::new(),
             reads_more: 0,
             sequence: None,
+            cwd: None,
             coverage: Coverage {
                 state: CoverageState::Full,
                 reasons: Vec::new(),
@@ -2338,6 +2340,7 @@ mod tests {
                     files: vec!["src/cache.ts".into()],
                     created_ms: 1_700_000_000_000,
                     updated_ms: Some(1_700_000_100_000),
+                    attempt_meta: None,
                 }],
                 total_estimate: 12,
                 next_cursor: Some("30".into()),
@@ -2365,6 +2368,7 @@ mod tests {
                     allowed_actions: vec![KnowledgeAction::Promote, KnowledgeAction::Retire],
                     created_ms: 1_700_000_000_000,
                     updated_ms: None,
+                    attempt_group: None,
                 },
             },
             ServerMsg::KnowledgeUpdated { revision: 6 },

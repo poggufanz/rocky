@@ -699,6 +699,7 @@ mod tests {
             files: vec!["src/lib.rs".into()],
             created_ms: 1_000,
             updated_ms: None,
+            attempt_meta: None,
         }
     }
 
@@ -723,6 +724,7 @@ mod tests {
             allowed_actions: actions,
             created_ms: 1_000,
             updated_ms: Some(2_000),
+            attempt_group: None,
         }
     }
 

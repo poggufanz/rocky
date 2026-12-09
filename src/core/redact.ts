@@ -589,3 +589,14 @@ export function sanitizeTestimony(text: string): string {
   return stripInvisibleControls(flattenControls(redactSecretsAtBoundary(text)));
 }
 
+/**
+ * Redact secrets at boundary, normalize CRLF/CR to LF, flatten C0/DEL/C1
+ * control characters except `\n`, and strip invisible format controls.
+ */
+export function sanitizeMultilineBlock(text: string): string {
+  const redacted = redactSecretsAtBoundary(text);
+  const normalized = redacted.replace(/\r\n?/g, "\n");
+  const flattened = normalized.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ");
+  return stripInvisibleControls(flattened);
+}
+
