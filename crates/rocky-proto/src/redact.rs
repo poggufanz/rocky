@@ -108,7 +108,7 @@ impl SecretDefinition {
 /// same characters whether or not the engine's own `\s` is Unicode-aware.
 /// Case-insensitive keywords use a scoped ASCII-only flag; there is no global
 /// `(?i)`.
-static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
+static SECRET_DEFINITIONS: [SecretDefinition; 10] = [
     SecretDefinition {
         label: "aws access key",
         source: r"AKIA[0-9A-Z]{16}",
@@ -141,6 +141,18 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         fragment_source: r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}",
         assignment: false,
         anchors: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+        lowercase_anchors: &[],
+        full: OnceLock::new(),
+        fragment: OnceLock::new(),
+    },
+    SecretDefinition {
+        label: "gitlab token",
+        source: r"glpat-[A-Za-z0-9_-]{8,}",
+        leading_boundary: true,
+        trailing_boundary: true,
+        fragment_source: r"glpat-[A-Za-z0-9_-]{4,}",
+        assignment: false,
+        anchors: &["glpat-"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
         fragment: OnceLock::new(),
