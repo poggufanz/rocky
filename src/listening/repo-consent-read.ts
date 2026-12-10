@@ -5,7 +5,8 @@
  * src/test/mcp-import-boundary.test.ts.
  */
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { confineCanonicalPath, readRegularFileBounded } from "../core/fs-safety.js";
 import { canonicalPath } from "../core/memory-read.js";
 import { consentsPath } from "./store-paths.js";
 
@@ -42,37 +43,76 @@ function readConsents(home?: string): Record<string, true> {
 // Git itself treats the `.git`/`worktrees` spelling case-insensitively on
 // Windows, and so does canonicalPath for every other root key here.
 const SEGMENTS_CASE_INSENSITIVE = process.platform === "win32";
+const MAX_GITDIR_FILE_BYTES = 4096;
+
+function samePath(left: string, right: string): boolean {
+  return SEGMENTS_CASE_INSENSITIVE
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
+}
+
+function segmentEquals(segment: string, expected: string): boolean {
+  return SEGMENTS_CASE_INSENSITIVE
+    ? segment.toLowerCase() === expected.toLowerCase()
+    : segment === expected;
+}
+
+function isRealDirectory(path: string): boolean {
+  const stats = lstatSync(path);
+  return stats.isDirectory() && !stats.isSymbolicLink();
+}
 
 /**
  * Main repository root behind a linked worktree, or undefined. The `.git`
- * here is a file naming a gitdir inside `<main>/.git/worktrees/<name>`;
- * submodules (`<main>/.git/modules/<name>`) and junk name no main repo.
- * Parsed from disk because this module may never run Git.
+ * here must be a bounded regular file naming an existing worktree admin
+ * directory `<main>/.git/worktrees/<name>` whose own `gitdir` backlink
+ * resolves back to `<root>/.git`. Submodules, forged pointers, symlinks,
+ * and junk fail closed. Parsed from disk because this module may never run Git.
  */
 export function mainRepoRootOf(root: string): string | undefined {
   try {
-    const entry = lstatSync(join(root, ".git"));
-    if (!entry.isFile()) return undefined;
-    const firstLine = (readFileSync(join(root, ".git"), "utf8").split("\n", 1)[0] ?? "").trim();
+    const canonicalRoot = realpathSync.native(root);
+    const expectedDotGit = join(canonicalRoot, ".git");
+    const rawDotGit = readRegularFileBounded(expectedDotGit, MAX_GITDIR_FILE_BYTES);
+    if (rawDotGit === undefined) return undefined;
+    const firstLine = (rawDotGit.split(/\r?\n/u, 1)[0] ?? "").trim();
     const match = /^gitdir:\s*(.+)$/u.exec(firstLine);
     if (match === null) return undefined;
     const gitDir = match[1].trim();
     if (gitDir.length === 0) return undefined;
-    const segments = (isAbsolute(gitDir) ? gitDir : resolve(root, gitDir)).replaceAll("\\", "/").split("/");
-    const compared = SEGMENTS_CASE_INSENSITIVE ? segments.map((segment) => segment.toLowerCase()) : segments;
-    for (let index = 0; index + 1 < compared.length; index += 1) {
-      if (compared[index] !== ".git" || compared[index + 1] !== "worktrees") continue;
-      const holder = segments.slice(0, index).join("/");
-      if (holder.length === 0) return undefined;
-      // Same spelling the caller would see for the main root; the folder can
-      // be gone while the gitdir file survives, so fall back to the parsed path.
-      try {
-        return realpathSync.native(resolve(holder));
-      } catch {
-        return resolve(holder);
-      }
+
+    const resolvedGitDir = isAbsolute(gitDir) ? resolve(gitDir) : resolve(canonicalRoot, gitDir);
+    const worktreeName = basename(resolvedGitDir);
+    if (worktreeName.length === 0 || worktreeName === "." || worktreeName === "..") return undefined;
+    const worktreesDir = dirname(resolvedGitDir);
+    if (!segmentEquals(basename(worktreesDir), "worktrees")) return undefined;
+    const dotGitDir = dirname(worktreesDir);
+    if (dotGitDir === worktreesDir || !segmentEquals(basename(dotGitDir), ".git")) return undefined;
+    const holder = dirname(dotGitDir);
+    if (holder === dotGitDir || holder.length === 0) return undefined;
+
+    if (!isRealDirectory(dotGitDir) || !isRealDirectory(worktreesDir) || !isRealDirectory(resolvedGitDir)) {
+      return undefined;
     }
-    return undefined;
+    const canonicalWorktreeDir = confineCanonicalPath(worktreesDir, worktreeName, {
+      resolveRealpath: realpathSync.native,
+    });
+    if (canonicalWorktreeDir === undefined) return undefined;
+    if (samePath(canonicalWorktreeDir, realpathSync.native(worktreesDir))) return undefined;
+
+    const rawBacklink = readRegularFileBounded(join(canonicalWorktreeDir, "gitdir"), MAX_GITDIR_FILE_BYTES);
+    if (rawBacklink === undefined) return undefined;
+    const backlinkTarget = (rawBacklink.split(/\r?\n/u, 1)[0] ?? "").trim();
+    if (backlinkTarget.length === 0) return undefined;
+    const resolvedBacklink = isAbsolute(backlinkTarget)
+      ? resolve(backlinkTarget)
+      : resolve(canonicalWorktreeDir, backlinkTarget);
+    const backlinkStat = lstatSync(resolvedBacklink);
+    if (!backlinkStat.isFile() || backlinkStat.isSymbolicLink()) return undefined;
+    const canonicalBacklink = realpathSync.native(resolvedBacklink);
+    if (!samePath(canonicalBacklink, expectedDotGit)) return undefined;
+
+    return realpathSync.native(holder);
   } catch {
     return undefined;
   }
