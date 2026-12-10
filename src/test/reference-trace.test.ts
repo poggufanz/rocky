@@ -385,4 +385,128 @@ test("traceReferences and resolvePhpClass block symlinks, absolute ../ escapes, 
   assert.ok(!symTrace.evidenceText.includes("CANARY_OUTSIDE_IMPORT"));
 });
 
+test("traceReferences redacts secrets across all structured fields without breaking symbol resolution", () => {
+  const root = mkdtempSync(join(tmpdir(), "rocky-ref-redact-"));
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "tests"), { recursive: true });
 
+  const selSecret = "ghp_111122223333444455556666777788889999";
+  const commentSecret = "AKIA1111222233334444";
+  const encSecret = "glpat-encsecret987654321";
+  const defSecret = "sk-defsecret1234567890abcdef";
+  const jsdocSecret = "xoxb-1234567890-jsdocsecret";
+  const testSecret = "npm_123456789012345678901234567890123456";
+  const gitSecret = "AKIA5555666677778888";
+
+  const allSecrets = [
+    selSecret,
+    commentSecret,
+    encSecret,
+    defSecret,
+    jsdocSecret,
+    testSecret,
+    gitSecret,
+  ];
+
+  writeFileSync(
+    join(root, "src", "config.ts"),
+    [
+      "/**",
+      ` * Reads config using fallback token ${jsdocSecret}`,
+      " */",
+      "export function readRemoteConfig(key: string): string {",
+      `  const fallback = "${defSecret}";`,
+      "  return key || fallback;",
+      "}",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    join(root, "src", "sample.ts"),
+    [
+      'import { readRemoteConfig } from "./config.js";',
+      "export function loadConfig(): string {",
+      `  const envToken = "${encSecret}";`,
+      `  // Uses ${commentSecret} for staging lookup`,
+      `  const key = "${selSecret}";`,
+      "  return readRemoteConfig(key || envToken);",
+      "}",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    join(root, "tests", "sample.test.ts"),
+    [
+      'import { loadConfig } from "../src/sample.js";',
+      `const fixtureToken = "${testSecret}";`,
+      "export function testLoadConfig() {",
+      "  return loadConfig() + fixtureToken;",
+      "}",
+    ].join("\n"),
+  );
+
+  execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["add", "."], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", `add sample config with ${gitSecret}`], { cwd: root, stdio: "ignore" });
+
+  const result = traceReferences({
+    root,
+    file: "src/sample.ts",
+    startLine: 5,
+    endLine: 6,
+  });
+
+  // Verify traversal still resolved all expected structures
+  assert.equal(result.selection.file, "src/sample.ts");
+  assert.equal(result.selection.start, 5);
+  assert.equal(result.selection.end, 6);
+  assert.ok(result.enclosing !== undefined, "enclosing function should be present");
+  assert.equal(result.enclosing.name, "loadConfig");
+  const defNode = result.nodes.find((n) => n.symbol === "readRemoteConfig");
+  assert.ok(defNode !== undefined, "imported definition should be resolved");
+  assert.equal(defNode.file, "src/config.ts");
+  assert.ok(defNode.jsdoc !== undefined, "definition JSDoc should be present");
+  assert.ok(result.comments.length > 0, "comments above selection should be present");
+  assert.ok(result.tests.length > 0, "matching test snippet should be present");
+  assert.ok(result.git !== undefined, "git first touch should be present");
+
+  // Assert no raw secret appears in any field of ReferenceTraceResult
+  const serialized = JSON.stringify(result);
+  for (const secret of allSecrets) {
+    assert.ok(!serialized.includes(secret), `unredacted secret leaked in ReferenceTraceResult: ${secret}`);
+  }
+  assert.ok(result.selection.snippet.includes("[redacted github token]"));
+  assert.ok(result.enclosing.snippet.includes("[redacted gitlab token]"));
+  assert.ok(defNode.snippet.includes("[redacted openai key]"));
+  assert.ok(defNode.jsdoc.includes("[redacted slack token]"));
+  assert.ok(result.comments.some((c) => c.includes("[redacted aws access key]")));
+  assert.ok(result.tests.some((t) => t.snippet.includes("[redacted npm token]")));
+  assert.ok(result.git.subject.includes("[redacted aws access key]"));
+});
+
+test("traceReferences preserves absent optional fields as undefined", () => {
+  const root = mkdtempSync(join(tmpdir(), "rocky-ref-optional-"));
+  writeFileSync(
+    join(root, "plain.ts"),
+    [
+      "const value = helper();",
+      "function helper() { return 1; }",
+    ].join("\n"),
+  );
+
+  const result = traceReferences({
+    root,
+    file: "plain.ts",
+    startLine: 1,
+    endLine: 1,
+  });
+
+  assert.equal(result.selection.commit, undefined);
+  assert.equal(result.enclosing, undefined);
+  assert.equal(result.git, undefined);
+  const helperNode = result.nodes.find((n) => n.symbol === "helper");
+  assert.ok(helperNode !== undefined);
+  assert.equal(helperNode.jsdoc, undefined);
+});

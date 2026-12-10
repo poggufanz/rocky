@@ -891,4 +891,129 @@ test("GUI endpoints reject symlinks escaping the repo and enforce READ_CAP_BYTES
   });
 });
 
+test("POST /api/ask redacts secrets in referenceTrace fields and provider reply text", async () => {
+  const { root } = hermetic();
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "tests"), { recursive: true });
 
+  const selSecret = "ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH1111";
+  const commentSecret = "AKIA1234567890ABCDEF";
+  const encSecret = "glpat-enclosingtoken1234";
+  const defSecret = "ghp_BBBBCCCCDDDDEEEEFFFFGGGGHHHHIIII2222";
+  const jsdocSecret = "glpat-jsdoctoken5678";
+  const testSecret = "AKIA0987654321FEDCBA";
+  const gitSecret = "glpat-gitsubject9012";
+  const replySecret = "ghp_CCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJ3333";
+
+  const allSecrets = [
+    selSecret,
+    commentSecret,
+    encSecret,
+    defSecret,
+    jsdocSecret,
+    testSecret,
+    gitSecret,
+    replySecret,
+  ];
+
+  writeFileSync(
+    join(root, "src", "config.ts"),
+    [
+      "/**",
+      ` * Config loader with ${jsdocSecret}`,
+      " */",
+      "export function readSecretConfig(key: string): string {",
+      `  const backup = "${defSecret}";`,
+      "  return key || backup;",
+      "}",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    join(root, "src", "sample.ts"),
+    [
+      'import { readSecretConfig } from "./config.js";',
+      "export function loadConfig(): string {",
+      `  const fallback = "${encSecret}";`,
+      `  // Uses ${commentSecret} during bootstrap`,
+      `  const key = "${selSecret}";`,
+      "  return readSecretConfig(key || fallback);",
+      "}",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    join(root, "tests", "sample.test.ts"),
+    [
+      'import { loadConfig } from "../src/sample.js";',
+      `const testKey = "${testSecret}";`,
+      "export function checkLoadConfig() {",
+      "  return loadConfig() + testKey;",
+      "}",
+    ].join("\n"),
+  );
+
+  execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "t@t.t"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "t"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["add", "."], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", `add loadConfig ${gitSecret}`], { cwd: root, stdio: "ignore" });
+
+  const provider: Server = createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          content: `loadConfig reads ${replySecret} and ${commentSecret} and ${encSecret}`,
+        },
+      }],
+    }));
+  });
+  await new Promise<void>((up) => provider.listen(0, "127.0.0.1", () => up()));
+  const providerPort = (provider.address() as { port: number }).port;
+
+  try {
+    await withGui(root, async (h) => {
+      await json(h, "/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: "openai",
+          endpoint: `http://127.0.0.1:${providerPort}/v1/chat/completions`,
+          model: "m",
+          key: "sk-test",
+        }),
+      });
+
+      const answer = await json(h, "/api/ask", {
+        method: "POST",
+        body: JSON.stringify({ prompt: "Explain loadConfig", path: "src/sample.ts", start: 5, end: 6 }),
+      });
+
+      assert.equal(answer.status, 200);
+      const data = answer.body;
+      assert.ok(typeof data.text === "string");
+      assert.ok(data.referenceTrace !== undefined);
+      assert.ok(data.referenceTrace.enclosing !== undefined);
+      assert.ok(data.referenceTrace.nodes.some((n: any) => n.symbol === "readSecretConfig" && typeof n.jsdoc === "string"));
+      assert.ok(data.referenceTrace.comments.length > 0);
+      assert.ok(data.referenceTrace.tests.length > 0);
+      assert.ok(data.referenceTrace.git !== undefined);
+
+      const serialized = JSON.stringify(data);
+      for (const secret of allSecrets) {
+        assert.ok(!serialized.includes(secret), `unredacted secret leaked in /api/ask response: ${secret}`);
+      }
+      assert.ok(data.text.includes("[redacted github token]"));
+      assert.ok(data.referenceTrace.selection.snippet.includes("[redacted github token]"));
+      assert.ok(data.referenceTrace.enclosing.snippet.includes("[redacted gitlab token]"));
+      assert.ok(data.referenceTrace.comments.some((c: string) => c.includes("[redacted aws access key]")));
+      assert.ok(data.referenceTrace.tests.some((t: any) => t.snippet.includes("[redacted aws access key]")));
+      assert.ok(data.referenceTrace.git.subject.includes("[redacted gitlab token]"));
+    });
+  } finally {
+    await new Promise<void>((down) => provider.close(() => down()));
+  }
+});

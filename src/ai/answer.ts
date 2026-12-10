@@ -954,7 +954,7 @@ export async function executeAnswer(options: AnswerOptions): Promise<AnswerOutco
   }
 
   const payload: ChatResponsePayload = {
-    text: outcome.text,
+    text: redactSecretsAtBoundary(outcome.text),
     trace: [],
     evidenceCards: [],
     decisionTrace: {
