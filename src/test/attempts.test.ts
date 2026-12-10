@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { buildProblems, selectProblemEntries, type AttemptOutcome } from "../core/attempts.js";
 import { commandFingerprint, commandIdentity, fingerprint, legacyFingerprint } from "../core/fingerprint.js";
 import { boundCommand } from "../core/memory.js";
 import {
+  getMemoryFingerprintIndex,
+  loadMemoryChecked,
   MEMORY_FORMAT_VERSION,
   resolveMemoryRecords,
   type AgentStamp,
   type FailureRecord,
   type FixRecord,
   type MemoryCoverage,
+  type MemoryLoadResult,
   type MemoryRecord,
   type RationaleRecord,
 } from "../core/memory-read.js";
@@ -1168,4 +1174,367 @@ test("single-fingerprint mode preserves different_failure, MCP expectations, pro
   });
   assert.deepEqual(byMissingHex.entries, []);
   assert.equal(byMissingHex.ungroupedLegacy, 1);
+});
+
+function withLoadedMemory(
+  records: readonly MemoryRecord[],
+  now: number,
+  fn: (loaded: MemoryLoadResult) => void,
+): void {
+  const dir = mkdtempSync(join(os.tmpdir(), "rocky-attempts-index-"));
+  try {
+    const filePath = join(dir, "memory.jsonl");
+    writeFileSync(filePath, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`, "utf8");
+    const loaded = loadMemoryChecked(filePath, now);
+    fn(loaded);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("indexed and unindexed single-fingerprint reads match across v2 matches, problemId, different_failure, and MCP expectation dirs", () => {
+  const targetFp = "aaaa111122224444";
+  const otherFp = "bbbb555566667777";
+  const unrelatedFp = "cccc888899990000";
+
+  const f1 = makeFailure({ id: "f1", ts: NOW - 360_000, cwd: "/app", cmd: "npm test", fingerprint: targetFp });
+  const fOther = makeFailure({ id: "f-other", ts: NOW - 300_000, cwd: "/app", cmd: "npm test", fingerprint: otherFp });
+  const f2 = makeFailure({ id: "f2", ts: NOW - 240_000, cwd: "/app", cmd: "npm test", fingerprint: targetFp });
+  const fixApp = makeFix({ id: "x-app", ts: NOW - 180_000, cwd: "/app", cmd: "npm test", failureIds: ["f2"] });
+  const fDirB = makeFailure({ id: "f-dir-b", ts: NOW - 150_000, cwd: "/app-b", cmd: "npm test", fingerprint: targetFp });
+  const fUnrelated = makeFailure({
+    id: "f-unrelated",
+    ts: NOW - 140_000,
+    cwd: "/unrelated",
+    cmd: "npm run lint",
+    fingerprint: unrelatedFp,
+  });
+  const mcpRationaleOtherDir: RationaleRecord = {
+    kind: "rationale",
+    id: "r-mcp-other-dir",
+    ts: NOW - 200_000,
+    v: 1,
+    cwd: "/expectation-dir",
+    agent: "generic",
+    rationale_fidelity: "raw",
+    source: "mcp",
+    excerpt: "expect build to pass in expectation dir",
+    expectedCommand: "npm run build",
+    links: { failureId: "f2" },
+  };
+  const expectationFix = makeFix({
+    id: "x-exp-pass",
+    ts: NOW - 120_000,
+    cwd: "/expectation-dir",
+    cmd: "npm run build",
+    failureIds: [],
+  });
+  const mcpRationaleSameDir: RationaleRecord = {
+    kind: "rationale",
+    id: "r-mcp-same-dir",
+    ts: NOW - 330_000,
+    v: 1,
+    cwd: "/app",
+    agent: "generic",
+    rationale_fidelity: "raw",
+    source: "mcp",
+    excerpt: "expect npm test to fail with another error",
+    expectedCommand: "npm test",
+    links: { failureId: "f1" },
+  };
+
+  const rawRecords: MemoryRecord[] = [
+    f1,
+    mcpRationaleSameDir,
+    fOther,
+    f2,
+    mcpRationaleOtherDir,
+    fixApp,
+    fDirB,
+    fUnrelated,
+    expectationFix,
+  ];
+
+  withLoadedMemory(rawRecords, NOW, (loaded) => {
+    const fpIndex = getMemoryFingerprintIndex(loaded.records);
+    assert.ok(fpIndex);
+    assert.equal(fpIndex.hasLegacy, false);
+
+    const unindexed = [...loaded.records];
+    assert.equal(getMemoryFingerprintIndex(unindexed), undefined);
+
+    const full = buildProblems(unindexed, loaded.coverage, { now: NOW, platform: "linux" });
+    const expectedByFp = full.entries.filter((entry) => entry.fingerprint === targetFp);
+    assert.equal(expectedByFp.length, 2);
+
+    const indexedByFp = buildProblems(loaded.records, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: targetFp,
+    });
+    const unindexedByFp = buildProblems(unindexed, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: targetFp,
+    });
+    assert.deepEqual(indexedByFp, unindexedByFp);
+    assert.deepEqual(indexedByFp.entries, expectedByFp);
+    assert.equal(indexedByFp.ungroupedLegacy, 0);
+
+    const appEntry = indexedByFp.entries.find((entry) => entry.cwd === "/app")!;
+    assert.ok(appEntry);
+    assert.equal(appEntry.attempts[0]!.outcome, "different_failure");
+    assert.equal(appEntry.attempts[0]!.nextFingerprint, otherFp);
+    assert.equal(appEntry.attempts[0]!.expectations?.[0]?.observed, "same_command_failed");
+    assert.equal(appEntry.attempts[1]!.outcome, "passed");
+    assert.equal(appEntry.attempts[1]!.expectations?.[0]?.observed, "same_command_passed");
+
+    // problemId fallback hit
+    const indexedByProblemId = buildProblems(loaded.records, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: appEntry.problemId,
+    });
+    const unindexedByProblemId = buildProblems(unindexed, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: appEntry.problemId,
+    });
+    assert.deepEqual(indexedByProblemId, unindexedByProblemId);
+    assert.deepEqual(indexedByProblemId.entries, [appEntry]);
+
+    // problemId fallback miss (16-hex) and non-hex miss
+    for (const missing of ["0000000000000000", "not-a-hex-fingerprint"]) {
+      const indexedMiss = buildProblems(loaded.records, loaded.coverage, {
+        now: NOW,
+        platform: "linux",
+        fingerprint: missing,
+      });
+      const unindexedMiss = buildProblems(unindexed, loaded.coverage, {
+        now: NOW,
+        platform: "linux",
+        fingerprint: missing,
+      });
+      assert.deepEqual(indexedMiss, unindexedMiss);
+      assert.deepEqual(indexedMiss.entries, []);
+      assert.equal(indexedMiss.ungroupedLegacy, 0);
+    }
+  });
+});
+
+test("indexed and unindexed single-fingerprint reads match for migrated v1/v2 families and ungroupedLegacy", () => {
+  const sig = ["error: sqlite database is locked"];
+  const legacyFp = legacyFingerprint("Error: sqlite database is locked", "npm test", 1);
+  const canonicalFp = fingerprint("Error: sqlite database is locked", "npm test", 1);
+  assert.notEqual(legacyFp, canonicalFp);
+
+  const otherSig = ["error: schema mismatch"];
+  const otherLegacyFp = legacyFingerprint("Error: schema mismatch", "npm test", 1);
+  const otherCanonicalFp = fingerprint("Error: schema mismatch", "npm test", 1);
+  assert.notEqual(otherLegacyFp, otherCanonicalFp);
+
+  const fLegacyA: FailureRecord = {
+    ...makeFailure({
+      id: "f-legacy-a",
+      ts: NOW - 400_000,
+      cwd: "/app-a",
+      cmd: "npm test",
+      fingerprint: legacyFp,
+      signature: sig,
+      excerpt: "Error: sqlite database is locked",
+    }),
+    fingerprintV: undefined,
+  };
+  const fOtherLegacyA: FailureRecord = {
+    ...makeFailure({
+      id: "f-other-legacy-a",
+      ts: NOW - 350_000,
+      cwd: "/app-a",
+      cmd: "npm test",
+      fingerprint: otherLegacyFp,
+      signature: otherSig,
+      excerpt: "Error: schema mismatch",
+    }),
+    fingerprintV: undefined,
+  };
+  const fOtherWitness = makeFailure({
+    id: "f-other-witness",
+    ts: NOW - 340_000,
+    cwd: "/witness-dir",
+    cmd: "npm test",
+    fingerprint: otherCanonicalFp,
+    signature: otherSig,
+    excerpt: "Error: schema mismatch",
+  });
+  const fV2A = makeFailure({
+    id: "f-v2-a",
+    ts: NOW - 300_000,
+    cwd: "/app-a",
+    cmd: "npm test",
+    fingerprint: canonicalFp,
+    signature: sig,
+    excerpt: "Error: sqlite database is locked",
+  });
+  const fV2B = makeFailure({
+    id: "f-v2-b",
+    ts: NOW - 250_000,
+    cwd: "/app-b",
+    cmd: "npm test",
+    fingerprint: canonicalFp,
+    signature: sig,
+    excerpt: "Error: sqlite database is locked",
+  });
+  const mcpRationale: RationaleRecord = {
+    kind: "rationale",
+    id: "r-mcp-legacy",
+    ts: NOW - 220_000,
+    v: 1,
+    cwd: "/exp-dir",
+    agent: "generic",
+    rationale_fidelity: "raw",
+    source: "mcp",
+    excerpt: "expect migrate script to pass",
+    expectedCommand: "npm run migrate",
+    links: { failureId: "f-v2-a" },
+  };
+  const expFix = makeFix({
+    id: "x-exp-migrate",
+    ts: NOW - 180_000,
+    cwd: "/exp-dir",
+    cmd: "npm run migrate",
+    failureIds: [],
+  });
+  const unprovenLegacy: FailureRecord = {
+    ...makeFailure({
+      id: "f-unproven",
+      ts: NOW - 120_000,
+      cwd: "/unrelated",
+      fingerprint: "deadbeef12345678",
+      signature: ["error: unprovable legacy"],
+      excerpt: "Error: unprovable legacy",
+    }),
+    fingerprintV: undefined,
+  };
+
+  const rawRecords: MemoryRecord[] = [
+    fLegacyA,
+    fOtherLegacyA,
+    fOtherWitness,
+    fV2A,
+    fV2B,
+    mcpRationale,
+    expFix,
+    unprovenLegacy,
+  ];
+
+  withLoadedMemory(rawRecords, NOW, (loaded) => {
+    const fpIndex = getMemoryFingerprintIndex(loaded.records);
+    assert.ok(fpIndex);
+    assert.equal(fpIndex.hasLegacy, true);
+
+    const unindexed = [...loaded.records];
+    assert.equal(getMemoryFingerprintIndex(unindexed), undefined);
+
+    const full = buildProblems(unindexed, loaded.coverage, { now: NOW, platform: "linux" });
+    const appAEntry = full.entries.find((entry) => entry.cwd === "/app-a" && entry.fingerprint === canonicalFp)!;
+    assert.ok(appAEntry);
+
+    for (const query of [legacyFp, canonicalFp, appAEntry.problemId, "0000000000000000"]) {
+      const indexedResult = buildProblems(loaded.records, loaded.coverage, {
+        now: NOW,
+        platform: "linux",
+        fingerprint: query,
+      });
+      const unindexedResult = buildProblems(unindexed, loaded.coverage, {
+        now: NOW,
+        platform: "linux",
+        fingerprint: query,
+      });
+      assert.deepEqual(indexedResult, unindexedResult);
+      assert.equal(indexedResult.ungroupedLegacy, 1);
+    }
+
+    const byLegacy = buildProblems(loaded.records, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: legacyFp,
+    });
+    assert.equal(byLegacy.entries.length, 1);
+    assert.equal(byLegacy.entries[0]!.attempts.length, 2);
+    assert.equal(byLegacy.entries[0]!.attempts[0]!.outcome, "different_failure");
+    assert.equal(byLegacy.entries[0]!.attempts[0]!.nextFingerprint, otherCanonicalFp);
+    assert.equal(byLegacy.entries[0]!.attempts[1]!.expectations?.[0]?.observed, "same_command_passed");
+  });
+});
+
+test("indexed fast path falls through cleanly when byFp bucket contains only non-operational records", () => {
+  const operationalFp = "1111aaaa2222bbbb";
+  const futureOnlyFp = "3333cccc4444dddd";
+  const fOperational = makeFailure({
+    id: "f-op",
+    ts: NOW - 60_000,
+    cwd: "/app",
+    cmd: "npm test",
+    fingerprint: operationalFp,
+  });
+  const opProblemId = buildProblems([fOperational], completeCoverage(1), {
+    now: NOW,
+    platform: "linux",
+  }).entries[0]!.problemId;
+
+  const fFutureOnly = makeFailure({
+    id: "f-future-only",
+    ts: NOW + 60_000,
+    cwd: "/app",
+    cmd: "npm test",
+    fingerprint: futureOnlyFp,
+  });
+  const fFutureCollidingProblemId = makeFailure({
+    id: "f-future-problem-id",
+    ts: NOW + 120_000,
+    cwd: "/other",
+    cmd: "npm test",
+    fingerprint: opProblemId,
+  });
+
+  withLoadedMemory([fOperational, fFutureOnly, fFutureCollidingProblemId], NOW, (loaded) => {
+    const fpIndex = getMemoryFingerprintIndex(loaded.records);
+    assert.ok(fpIndex);
+    assert.equal(fpIndex.hasLegacy, false);
+    assert.equal(fpIndex.byFp.get(futureOnlyFp)?.length, 1);
+    assert.equal(fpIndex.byFp.get(opProblemId)?.length, 1);
+
+    const unindexed = [...loaded.records];
+    assert.equal(getMemoryFingerprintIndex(unindexed), undefined);
+
+    // Non-operational bucket with no matching problemId returns empty entries
+    const indexedEmpty = buildProblems(loaded.records, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: futureOnlyFp,
+    });
+    const unindexedEmpty = buildProblems(unindexed, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: futureOnlyFp,
+    });
+    assert.deepEqual(indexedEmpty, unindexedEmpty);
+    assert.deepEqual(indexedEmpty.entries, []);
+
+    // Non-operational bucket whose key matches an operational group's problemId falls through cleanly
+    const indexedFallback = buildProblems(loaded.records, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: opProblemId,
+    });
+    const unindexedFallback = buildProblems(unindexed, loaded.coverage, {
+      now: NOW,
+      platform: "linux",
+      fingerprint: opProblemId,
+    });
+    assert.deepEqual(indexedFallback, unindexedFallback);
+    assert.equal(indexedFallback.entries.length, 1);
+    assert.equal(indexedFallback.entries[0]!.problemId, opProblemId);
+    assert.equal(indexedFallback.entries[0]!.fingerprint, operationalFp);
+  });
 });
