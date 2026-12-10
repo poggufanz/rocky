@@ -170,10 +170,11 @@ function states(value: AutoJson): string[] {
 function fakeWorktree(f: Fixture): { main: string; worktree: string } {
   const main = join(f.root, "main");
   const worktree = join(f.root, "worktree");
-  mkdirSync(main);
-  mkdirSync(join(main, ".git"));
+  const adminDir = join(main, ".git", "worktrees", "wt");
+  mkdirSync(adminDir, { recursive: true });
   mkdirSync(worktree);
-  writeFileSync(join(worktree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "wt")}\n`);
+  writeFileSync(join(worktree, ".git"), `gitdir: ${adminDir}\n`);
+  writeFileSync(join(adminDir, "gitdir"), `${join(worktree, ".git")}\n`);
   return { main, worktree };
 }
 
@@ -435,12 +436,7 @@ test("auto command: remove keeps values semantically equal to the pre-install fi
 
 test("auto command: repo decline on a worktree stores false on the main repo", async (t) => {
   const f = fixture(t);
-  const main = join(f.root, "main");
-  const worktree = join(f.root, "worktree");
-  mkdirSync(main);
-  mkdirSync(join(main, ".git"));
-  mkdirSync(worktree);
-  writeFileSync(join(worktree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "wt")}\n`);
+  const { main, worktree } = fakeWorktree(f);
   const res = await run(f, ["repo", "decline", worktree, "--json"]);
   assert.equal(res.code, 0);
   assert.equal(res.json.repo?.decision, "declined");

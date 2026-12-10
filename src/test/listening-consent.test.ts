@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fixTouchCachePath } from "../core/fixtouch-cache.js";
 import { cardsFilePath } from "../listening/cards-path.js";
 import { purgeRepoCapture, setRepoCapture } from "../listening/consent.js";
@@ -328,4 +328,206 @@ test("purge reports cards-delete-failed when the card file cannot be removed", (
   assert.equal(purged.reason, "cards-delete-failed");
   assert.equal(purged.freedBytes, 5);
   assert.equal(existsSync(cardPath), true);
+});
+
+test("repo consent: forged .git pointing to nonexistent worktree fails closed and cannot revoke or purge consented repo", (t) => {
+  const home = freshHome();
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-forged-")));
+  const consented = join(parent, "consented");
+  const untrusted = join(parent, "untrusted");
+  mkdirSync(consented);
+  mkdirSync(untrusted);
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true });
+  });
+  execFileSync("git", ["init", "-q"], { cwd: consented });
+  assert.equal(setRepoCapture(consented, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  writeFileSync(join(untrusted, ".git"), "gitdir: ../consented/.git/worktrees/forged\n", "utf8");
+
+  assert.equal(mainRepoRootOf(untrusted), undefined);
+  assert.equal(isRepoCaptureAllowed(untrusted, home), false);
+  assert.equal(readRepoDecision(untrusted, home).decision, "undecided");
+
+  const revoked = setRepoCapture(untrusted, false, { yes: true, actor: "cli", onRevoke: "delete" }, home);
+  assert.equal(revoked.ok, true);
+  assert.equal(revoked.root, normalizeRepoRoot(untrusted));
+  assert.equal(readRepoDecision(consented, home).decision, "allowed");
+  assert.equal(isRepoCaptureAllowed(consented, home), true);
+
+  const purged = purgeRepoCapture(untrusted, { yes: true, actor: "cli", onRevoke: "decline" }, home);
+  assert.equal(purged.ok, true);
+  assert.equal(readRepoDecision(consented, home).decision, "allowed");
+  assert.equal(isRepoCaptureAllowed(consented, home), true);
+});
+
+test("repo consent: forged .git pointing to another real worktree whose backlink points elsewhere fails closed", (t) => {
+  const home = freshHome();
+  const { main, wt } = worktree();
+  const untrusted = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-steal-wt-")));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(main, { recursive: true, force: true });
+    rmSync(dirname(wt), { recursive: true, force: true });
+    rmSync(untrusted, { recursive: true, force: true });
+  });
+  assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  const realWorktreeGitDir = readFileSync(join(wt, ".git"), "utf8");
+  writeFileSync(join(untrusted, ".git"), realWorktreeGitDir, "utf8");
+
+  assert.equal(mainRepoRootOf(wt), main);
+  assert.equal(mainRepoRootOf(untrusted), undefined);
+  assert.equal(isRepoCaptureAllowed(untrusted, home), false);
+  assert.equal(readRepoDecision(untrusted, home).decision, "undecided");
+
+  assert.equal(setRepoCapture(untrusted, false, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  assert.equal(readRepoDecision(main, home).decision, "allowed");
+  assert.equal(isRepoCaptureAllowed(wt, home), true);
+});
+
+test("repo consent: symlinked .git file fails closed", (t) => {
+  if (skipIfSymlinkUnavailable(t, "file")) return;
+  const home = freshHome();
+  const { main, wt } = worktree();
+  const untrusted = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-symlink-dotgit-")));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(main, { recursive: true, force: true });
+    rmSync(dirname(wt), { recursive: true, force: true });
+    rmSync(untrusted, { recursive: true, force: true });
+  });
+  assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  symlinkSync(join(wt, ".git"), join(untrusted, ".git"), "file");
+
+  assert.equal(mainRepoRootOf(untrusted), undefined);
+  assert.equal(isRepoCaptureAllowed(untrusted, home), false);
+  assert.equal(readRepoDecision(untrusted, home).decision, "undecided");
+});
+
+test("repo consent: symlinked worktree gitdir backlink file fails closed", (t) => {
+  if (skipIfSymlinkUnavailable(t, "file")) return;
+  const home = freshHome();
+  const { main, wt } = worktree();
+  const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-symlink-backlink-")));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(main, { recursive: true, force: true });
+    rmSync(dirname(wt), { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  const worktreeAdminDir = readFileSync(join(wt, ".git"), "utf8").trim().replace(/^gitdir:\s*/u, "");
+  const backlinkFile = join(worktreeAdminDir, "gitdir");
+  const externalBacklink = join(scratch, "gitdir-target");
+  writeFileSync(externalBacklink, `${join(wt, ".git")}\n`, "utf8");
+  rmSync(backlinkFile);
+  symlinkSync(externalBacklink, backlinkFile, "file");
+
+  assert.equal(mainRepoRootOf(wt), undefined);
+  assert.equal(isRepoCaptureAllowed(wt, home), false);
+  assert.equal(readRepoDecision(wt, home).decision, "undecided");
+});
+
+test("repo consent: symlinked worktree admin directory fails closed", (t) => {
+  if (skipIfSymlinkUnavailable(t, "dir")) return;
+  const home = freshHome();
+  const main = gitRepo();
+  const external = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-symlink-admindir-")));
+  const untrusted = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-symlink-wt-")));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(main, { recursive: true, force: true });
+    rmSync(external, { recursive: true, force: true });
+    rmSync(untrusted, { recursive: true, force: true });
+  });
+  assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  writeFileSync(join(external, "gitdir"), `${join(untrusted, ".git")}\n`, "utf8");
+  const worktreesDir = join(main, ".git", "worktrees");
+  mkdirSync(worktreesDir, { recursive: true });
+  const linkedAdmin = join(worktreesDir, "linked");
+  symlinkSync(external, linkedAdmin, "dir");
+  writeFileSync(join(untrusted, ".git"), `gitdir: ${linkedAdmin}\n`, "utf8");
+
+  assert.equal(mainRepoRootOf(untrusted), undefined);
+  assert.equal(isRepoCaptureAllowed(untrusted, home), false);
+});
+
+test("repo consent: oversized .git file fails closed", (t) => {
+  const home = freshHome();
+  const { main, wt } = worktree();
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(main, { recursive: true, force: true });
+    rmSync(dirname(wt), { recursive: true, force: true });
+  });
+  assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  const original = readFileSync(join(wt, ".git"), "utf8");
+  writeFileSync(join(wt, ".git"), `${original}\n${"x".repeat(5000)}\n`, "utf8");
+
+  assert.equal(mainRepoRootOf(wt), undefined);
+  assert.equal(isRepoCaptureAllowed(wt, home), false);
+  assert.equal(readRepoDecision(wt, home).decision, "undecided");
+});
+
+test("repo consent: linked worktree with relative gitdir and relative backlink inherits main repo decision", (t) => {
+  const home = freshHome();
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-rel-wt-")));
+  const main = join(parent, "main");
+  const wt = join(parent, "wt");
+  mkdirSync(main);
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true });
+  });
+  execFileSync("git", ["init", "-q"], { cwd: main });
+  execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "x"],
+    { cwd: main, stdio: "pipe" },
+  );
+  execFileSync("git", ["worktree", "add", wt], { cwd: main, stdio: "pipe" });
+  const adminDir = join(main, ".git", "worktrees", "wt");
+  writeFileSync(join(wt, ".git"), `gitdir: ${relative(wt, adminDir)}\n`, "utf8");
+  writeFileSync(join(adminDir, "gitdir"), `${relative(adminDir, join(wt, ".git"))}\n`, "utf8");
+
+  assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
+  assert.equal(mainRepoRootOf(wt), main);
+  assert.equal(isRepoCaptureAllowed(wt, home), true);
+  assert.equal(readRepoDecision(wt, home).decision, "allowed");
+});
+
+test("repo consent CLI: forged .git in untrusted directory reports undecided and revoke leaves consented repo allowed", (t) => {
+  const home = freshHome();
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-consent-cli-forged-")));
+  const consented = join(parent, "consented");
+  const untrusted = join(parent, "untrusted");
+  mkdirSync(consented);
+  mkdirSync(untrusted);
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(parent, { recursive: true, force: true });
+  });
+  execFileSync("git", ["init", "-q"], { cwd: consented });
+  const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "dist", "index.js");
+  const runCli = (args: string[]): { repo?: { key?: string; main?: string; decision?: string } } => {
+    const out = execFileSync(process.execPath, [cliEntry, ...args], {
+      env: { ...process.env, ROCKY_HOME: home },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return JSON.parse(out) as { repo?: { key?: string; main?: string; decision?: string } };
+  };
+
+  runCli(["setup", "--auto", "repo", "allow", consented, "--json"]);
+  writeFileSync(join(untrusted, ".git"), "gitdir: ../consented/.git/worktrees/forged\n", "utf8");
+
+  const untrustedStatus = runCli(["setup", "--auto", "repo", "status", untrusted, "--json"]);
+  assert.equal(untrustedStatus.repo?.decision, "undecided");
+  assert.equal(untrustedStatus.repo?.main, untrusted);
+
+  runCli(["setup", "--auto", "repo", "revoke", untrusted, "--json"]);
+
+  const consentedStatus = runCli(["setup", "--auto", "repo", "status", consented, "--json"]);
+  assert.equal(consentedStatus.repo?.decision, "allowed");
+  assert.equal(consentedStatus.repo?.main, consented);
 });
