@@ -448,6 +448,9 @@ function withCwd(exposure: Exposure, properties: Record<string, unknown>): Recor
 const INCLUDE_ALL_DESCRIPTION =
   "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.";
 
+const STALE_GUIDANCE =
+  "Matching notes hidden because referenced code changed. Trust current code on disk; do not retry.";
+
 function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
   const definitions: readonly McpToolDefinition[] = [
     {
@@ -478,7 +481,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     {
       name: "search_knowledge", title: "Search project knowledge",
       description: "Search remembered failures, fixes, AND agent-change knowledge (user intent, agent rationale, changed files). " +
-        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Items with anchorStatus \"fresh\" have code/test quotes verified against current files on disk; stale rules are hidden by default unless includeAll is true. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
+        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Items with anchorStatus \"fresh\" have code/test quotes verified against current files on disk; stale rules are hidden by default (counted in hiddenStale) unless includeAll is true. When hiddenStale > 0 and items is empty, trust current code on disk without retrying. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -493,7 +496,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, possible), recorded rationales for the file, inline relatedRationales from 1-hop import/same-directory neighbors, and repoIndex of other active non-stale repository conventions (full text up to 440 bytes; call fetch_record only when a summary ends with '...'). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Entries from .rocky/invariants.md (tier repo-invariant) rank first, followed by human and test-anchored conventions. Entries with anchorStatus 'fresh' cite code/tests currently present on disk; treat 'drifted' or unanchored notes as advisory.",
+      description: "Remembered triples that touched one file (items, possible), recorded rationales for the file, inline relatedRationales from 1-hop import/same-directory neighbors, and repoIndex of other active non-stale repository conventions (full text up to 440 bytes; call fetch_record only when a summary ends with '...'). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Entries from .rocky/invariants.md (tier repo-invariant) rank first, followed by human and test-anchored conventions. Entries with anchorStatus 'fresh' cite code/tests currently present on disk; treat 'drifted' or unanchored notes as advisory. Stale notes whose referenced code changed are hidden and counted in hiddenStale; when hiddenStale > 0 with empty active lists, trust current code on disk without retrying.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -1646,17 +1649,26 @@ function readStatedReasons(
   const fileCache = new Map<string, CachedFileRead>();
   const found = safeReadMemory(
     () => rationalesForFileWithStanding(snapshot.records, path, cwd, now, limit, { includeAll, fileCache }),
-    { entries: [], hiddenStale: 0 }, false, state,
+    { entries: [], hiddenStale: 0, hiddenStaleIds: [] }, false, state,
   );
   const discovered = safeReadMemory(
     () => discoverRelatedAndRepoInvariants(snapshot.records, path, cwd, now, found.entries, { includeAll, fileCache }),
-    { related: [], repoIndex: [] }, false, state,
+    { related: [], repoIndex: [], hiddenStale: 0, hiddenStaleIds: [] }, false, state,
   );
+  const combinedStaleIds = new Set<string>([
+    ...(found.hiddenStaleIds ?? []),
+    ...(discovered.hiddenStaleIds ?? []),
+  ]);
+  const hiddenStale = includeAll
+    ? 0
+    : combinedStaleIds.size > 0
+      ? combinedStaleIds.size
+      : found.hiddenStale + discovered.hiddenStale;
   return {
     reasons: found.entries,
     related: discovered.related,
     repoIndex: discovered.repoIndex,
-    hiddenStale: includeAll ? 0 : found.hiddenStale,
+    hiddenStale,
     coverage: snapshot.coverage,
   };
 }
@@ -2526,9 +2538,11 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               () => projectKnowledgeHits(hits, options.exposure, projector),
               { exposure: options.exposure, items: [], truncated: true, ...memoryCoveragePayload(coverage) },
             );
+            const staleGuidance = hiddenStale > 0 && projected.items.length === 0 ? STALE_GUIDANCE : undefined;
             const enriched = {
               ...projected,
               ...(hiddenStale > 0 ? { hiddenStale } : {}),
+              ...(staleGuidance === undefined ? {} : { staleGuidance }),
               ...memoryCoveragePayload(coverage),
               ...(readState.failed ? { truncated: true } : {}),
             };
@@ -2538,6 +2552,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 exposure: options.exposure,
                 items: [],
                 ...(hiddenStale > 0 ? { hiddenStale } : {}),
+                ...(hiddenStale > 0 ? { staleGuidance: STALE_GUIDANCE } : {}),
                 truncated: true,
                 ...memoryCoveragePayload(coverage),
               }),
@@ -2706,6 +2721,23 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               const omitCardsCoverage = cardProjection.cards.length === 0
                 && cardProjection.cardsCoverage.complete === true
                 && cardProjection.cardsCoverage.skipped === 0;
+              const cleanEmptyCoverage = memoryScan?.complete === true
+                && !readState.failed
+                && evidence.ambiguousPath !== true
+                && evidence.possible.length === 0
+                && projectedItems.length === 0
+                && evidence.coverage.truncatedFiles === 0
+                && evidence.coverage.status !== "truncated";
+              const projectedCoverage = cleanEmptyCoverage
+                ? { ...evidence.coverage, status: "complete" as const, complete: true }
+                : evidence.coverage;
+              const coverageIncomplete = cleanEmptyCoverage ? false : evidence.coverageIncomplete;
+              const hasActiveResults = projectedItems.length > 0
+                || possible.length > 0
+                || reasons.rationales.length > 0
+                || related.relatedRationales.length > 0
+                || repoIdx.repoIndex.length > 0
+                || cardProjection.cards.length > 0;
               return {
                 exposure: options.exposure,
                 ...memoryCoveragePayload(memoryScan),
@@ -2715,11 +2747,12 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ...(related.relatedRationales.length === 0 ? {} : { relatedRationales: related.relatedRationales }),
                 ...(repoIdx.repoIndex.length === 0 ? {} : { repoIndex: repoIdx.repoIndex }),
                 ...(stated.hiddenStale > 0 ? { hiddenStale: stated.hiddenStale } : {}),
+                ...(stated.hiddenStale > 0 && !hasActiveResults ? { staleGuidance: STALE_GUIDANCE } : {}),
                 ...(cardProjection.cards.length === 0 ? {} : { cards: cardProjection.cards }),
                 ...(omitCardsCoverage ? {} : { cardsCoverage: cardProjection.cardsCoverage }),
-                coverage: evidence.coverage,
-                coverageStatus: evidence.coverage.status,
-                coverageIncomplete: evidence.coverageIncomplete,
+                coverage: projectedCoverage,
+                coverageStatus: projectedCoverage.status,
+                coverageIncomplete,
                 ...(evidence.ambiguousPath ? { ambiguousPath: true } : {}),
                 truncated: reasons.truncated || related.truncated || repoIdx.truncated || cardProjection.truncated,
               };
