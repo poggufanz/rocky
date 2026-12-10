@@ -82,7 +82,7 @@ export function triplesForFile(records: readonly MemoryRecord[], path: string, l
 }
 
 export interface FileRationaleEntry { record: RationaleRecord; standing: RationaleStanding }
-export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenStale: number }
+export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenStale: number; hiddenStaleIds?: string[] }
 export interface ProposalTriageResult {
   pending: FileRationaleEntry[];
   stale: FileRationaleEntry[];
@@ -106,6 +106,8 @@ export interface RepoInvariantIndexEntry {
 export interface DiscoveryResult {
   related: RelatedRationaleEntry[];
   repoIndex: RepoInvariantIndexEntry[];
+  hiddenStale: number;
+  hiddenStaleIds?: string[];
 }
 
 const DEFAULT_RELATED_LIMIT = 3;
@@ -154,10 +156,11 @@ export function rationalesForFileWithStanding(
   options?: { includeAll?: boolean; fileCache?: Map<string, CachedFileRead> },
 ): FileRationalesResult {
   const target = canonicalPath(path, { cwd });
-  if (target.length === 0) return { entries: [], hiddenStale: 0 };
+  if (target.length === 0) return { entries: [], hiddenStale: 0, hiddenStaleIds: [] };
   const lifecycle = foldRationaleLifecycle(records);
   const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
   let hiddenStale = 0;
+  const hiddenStaleIds: string[] = [];
   const entries: FileRationaleEntry[] = [];
   // Tier 0: the repository's own `.rocky/invariants.md`, read live, never stored.
   const repo = loadRepoInvariants(cwd);
@@ -187,14 +190,17 @@ export function rationalesForFileWithStanding(
       && !standing.lifecycle.retired
       && !standing.lifecycle.promoted
       && !hasActiveReplacement(record)
-    ) hiddenStale += 1;
+    ) {
+      hiddenStale += 1;
+      hiddenStaleIds.push(record.id);
+    }
     if (standing.hidden && options?.includeAll !== true) continue;
     entries.push({ record, standing });
   }
   entries.sort((a, b) => compareRationaleStandings(a.standing, b.standing)
     || b.record.ts - a.record.ts
     || a.record.id.localeCompare(b.record.id));
-  return { entries: entries.slice(0, Math.max(0, limit)), hiddenStale };
+  return { entries: entries.slice(0, Math.max(0, limit)), hiddenStale, hiddenStaleIds };
 }
 
 /**
@@ -221,7 +227,7 @@ export function discoverRelatedAndRepoInvariants(
   },
 ): DiscoveryResult {
   const target = canonicalPath(path, { cwd });
-  if (target.length === 0) return { related: [], repoIndex: [] };
+  if (target.length === 0) return { related: [], repoIndex: [], hiddenStale: 0, hiddenStaleIds: [] };
   const relatedLimit = Math.max(0, options?.relatedLimit ?? DEFAULT_RELATED_LIMIT);
   const repoIndexLimit = Math.max(0, options?.repoIndexLimit ?? DEFAULT_REPO_INDEX_LIMIT);
   const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
@@ -317,12 +323,25 @@ export function discoverRelatedAndRepoInvariants(
     }
   }
 
+  const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, cwd, now, fileCache);
+  const hiddenStaleIdSet = new Set<string>();
   let evalCount = 0;
   for (const record of candidates) {
     if (evalCount >= MAX_DISCOVERY_EVALS) break;
     evalCount += 1;
     const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
-    if (standing.hidden && options?.includeAll !== true) continue;
+    if (standing.hidden && options?.includeAll !== true) {
+      if (
+        standing.status === "stale"
+        && !standing.lifecycle.retired
+        && !standing.lifecycle.promoted
+        && !hasActiveReplacement(record)
+        && classifyRecord(record) !== undefined
+      ) {
+        hiddenStaleIdSet.add(record.id);
+      }
+      continue;
+    }
     const relMatch = classifyRecord(record);
     if (relMatch !== undefined) {
       related.push({ record, standing, ...relMatch });
@@ -357,7 +376,8 @@ export function discoverRelatedAndRepoInvariants(
       ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),
     }));
 
-  return { related: keptRelated, repoIndex };
+  const hiddenStaleIds = [...hiddenStaleIdSet];
+  return { related: keptRelated, repoIndex, hiddenStale: hiddenStaleIds.length, hiddenStaleIds };
 }
 
 /**

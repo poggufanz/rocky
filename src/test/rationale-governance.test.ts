@@ -1503,3 +1503,293 @@ describe("MCP lifecycle standing in fetch_record and includeAll search", () => {
   });
 });
 
+describe("MCP stop guidance, clean empty coverage, and neighbor hiddenStale", () => {
+  it("emits staleGuidance and complete coverage on drifted direct, importing neighbor, and search queries within byte caps", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-drift-stop-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-drift-stop-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/billing.ts"), "export function chargeInvoice(amount: number) { return amount * 100; }\n", "utf8");
+      writeFileSync(join(dir, "src/checkout.ts"), 'import { chargeInvoice } from "./billing.js";\nexport const runCheckout = (n: number) => chargeInvoice(n);\n', "utf8");
+      writeFileSync(join(dir, "src/legacy-billing.ts"), "export const LEGACY_FEE_CENTS = 50;\n", "utf8");
+      const goneAnchor = computeFileAnchor(dir, "src/legacy-billing.ts")!;
+      rmSync(join(dir, "src/legacy-billing.ts"));
+
+      const staleRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-drift-billing",
+        ts: Date.now() - 5_000,
+        v: 1,
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        excerpt: "Always add LEGACY_FEE_CENTS surcharge in billing settlement.",
+        files: ["src/billing.ts"],
+        anchors: [goneAnchor],
+        citations: [{ path: "src/legacy-billing.ts", lineStart: 1, lineEnd: 1, snippetHash: "a".repeat(32), witnessTokens: ["LEGACY_FEE_CENTS"] }],
+      };
+
+      writeFileSync(resolveRockyPaths({ ROCKY_HOME: home }).memory, `${JSON.stringify(staleRule)}\n`, "utf8");
+      process.chdir(dir);
+
+      const registry = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const signal = new AbortController().signal;
+
+      // 1. Direct drifted why_file
+      const directRes = await registry.call("why_file", { path: "src/billing.ts" }, signal);
+      const direct = directRes.structuredContent as Record<string, unknown>;
+      const directText = directRes.content[0]!.text;
+      assert.deepEqual(direct.items, []);
+      assert.deepEqual(direct.rationales, []);
+      assert.equal(direct.hiddenStale, 1);
+      assert.equal(direct.coverageStatus, "complete");
+      assert.equal(direct.coverageIncomplete, false);
+      assert.equal((direct.memoryCoverage as { complete: boolean }).complete, true);
+      assert.equal(typeof direct.staleGuidance, "string");
+      assert.match(String(direct.staleGuidance), /trust current code on disk/i);
+      assert.equal(directText.includes("LEGACY_FEE_CENTS"), false, "must never leak retired symbol names");
+      assert.equal(directText.includes("surcharge"), false, "must never leak stale rationale excerpt");
+      assert.ok(Buffer.byteLength(directText, "utf8") < 550, `direct why_file payload ${Buffer.byteLength(directText, "utf8")} B must be < 550 B`);
+
+      // 2. Importing neighbor why_file
+      const neighborRes = await registry.call("why_file", { path: "src/checkout.ts" }, signal);
+      const neighbor = neighborRes.structuredContent as Record<string, unknown>;
+      const neighborText = neighborRes.content[0]!.text;
+      assert.deepEqual(neighbor.items, []);
+      assert.deepEqual(neighbor.rationales, []);
+      assert.equal(neighbor.hiddenStale, 1);
+      assert.equal(neighbor.coverageStatus, "complete");
+      assert.equal(neighbor.coverageIncomplete, false);
+      assert.equal(typeof neighbor.staleGuidance, "string");
+      assert.equal(neighborText.includes("LEGACY_FEE_CENTS"), false);
+      assert.equal(neighborText.includes("surcharge"), false);
+      assert.ok(Buffer.byteLength(neighborText, "utf8") < 550, `neighbor why_file payload ${Buffer.byteLength(neighborText, "utf8")} B must be < 550 B`);
+
+      // 3. Drifted search_knowledge
+      const searchRes = await registry.call("search_knowledge", { query: "LEGACY_FEE_CENTS surcharge", kind: "rationale" }, signal);
+      const search = searchRes.structuredContent as Record<string, unknown>;
+      const searchText = searchRes.content[0]!.text;
+      assert.deepEqual(search.items, []);
+      assert.equal(search.hiddenStale, 1);
+      assert.equal(typeof search.staleGuidance, "string");
+      assert.match(String(search.staleGuidance), /trust current code on disk/i);
+      assert.equal(searchText.includes("LEGACY_FEE_CENTS"), false);
+      assert.equal(searchText.includes("surcharge"), false);
+      assert.ok(Buffer.byteLength(searchText, "utf8") < 500, `search_knowledge payload ${Buffer.byteLength(searchText, "utf8")} B must be < 500 B`);
+
+      // 4. Tool descriptions explain hiddenStale stop guidance
+      const whyDef = registry.list().find((t) => t.name === "why_file");
+      const searchDef = registry.list().find((t) => t.name === "search_knowledge");
+      assert.match(whyDef?.description ?? "", /hiddenStale/u);
+      assert.match(whyDef?.description ?? "", /trust current code on disk/i);
+      assert.match(searchDef?.description ?? "", /hiddenStale/u);
+      assert.match(searchDef?.description ?? "", /trust current code on disk/i);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates multi-file stale rationales, suppresses resolved neighbor drift, and omits staleGuidance when active results exist", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-drift-dedup-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-drift-dedup-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/billing.ts"), "export function chargeInvoice(amount: number) { return amount * 100; }\n", "utf8");
+      writeFileSync(join(dir, "src/checkout.ts"), 'import { chargeInvoice } from "./billing.js";\nexport const runCheckout = (n: number) => chargeInvoice(n);\n', "utf8");
+      writeFileSync(join(dir, "src/gone.ts"), "export const GONE_CONST = 1;\n", "utf8");
+      const goneAnchor = computeFileAnchor(dir, "src/gone.ts")!;
+      rmSync(join(dir, "src/gone.ts"));
+
+      const multiFileStale: RationaleRecord = {
+        kind: "rationale",
+        id: "r-multi-stale",
+        ts: Date.now() - 4_000,
+        v: 1,
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        excerpt: "GONE_CONST governs both billing and checkout.",
+        files: ["src/billing.ts", "src/checkout.ts"],
+        anchors: [goneAnchor],
+        citations: [{ path: "src/gone.ts", lineStart: 1, lineEnd: 1, snippetHash: "b".repeat(32), witnessTokens: ["GONE_CONST"] }],
+      };
+
+      // Deduplication: multi-file stale rationale touching both target and neighbor counts once
+      writeFileSync(resolveRockyPaths({ ROCKY_HOME: home }).memory, `${JSON.stringify(multiFileStale)}\n`, "utf8");
+      process.chdir(dir);
+      const makeRegistry = () => createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const signal = new AbortController().signal;
+
+      const deduped = (await makeRegistry().call("why_file", { path: "src/billing.ts" }, signal)).structuredContent;
+      assert.equal(deduped.hiddenStale, 1, "multi-file stale rationale must be deduplicated by record ID");
+
+      // Resolved neighbor drift: active proposedSupersedes suppresses neighbor hiddenStale
+      const replacement: RationaleRecord = {
+        kind: "rationale",
+        id: "r-multi-replacement",
+        ts: Date.now() - 1_000,
+        v: 1,
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        proposedSupersedes: "r-multi-stale",
+        excerpt: "chargeInvoice converts whole units to cents directly.",
+        files: ["src/billing.ts"],
+        anchors: captureFileAnchors(dir, ["src/billing.ts"]),
+        citations: [{ path: "src/billing.ts", lineStart: 1, lineEnd: 1, snippetHash: "c".repeat(32), witnessTokens: ["chargeInvoice"] }],
+      };
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(multiFileStale)}\n${JSON.stringify(replacement)}\n`,
+        "utf8",
+      );
+      const resolvedNeighbor = (await makeRegistry().call("why_file", { path: "src/checkout.ts" }, signal)).structuredContent;
+      assert.equal("hiddenStale" in resolvedNeighbor, false, "resolved neighbor drift must suppress hiddenStale");
+      assert.equal("staleGuidance" in resolvedNeighbor, false, "populated response must omit staleGuidance");
+
+      // Active non-stale results alongside an unrelated unresolved stale record omit staleGuidance
+      const activeBilling: RationaleRecord = {
+        kind: "rationale",
+        id: "r-active-billing",
+        ts: Date.now() - 2_000,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "summary",
+        source: "human",
+        excerpt: "chargeInvoice keeps integer cents for GONE_CONST migration.",
+        files: ["src/billing.ts"],
+        anchors: captureFileAnchors(dir, ["src/billing.ts"]),
+      };
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(multiFileStale)}\n${JSON.stringify(activeBilling)}\n`,
+        "utf8",
+      );
+      const activeWhy = (await makeRegistry().call("why_file", { path: "src/billing.ts" }, signal)).structuredContent;
+      assert.equal(activeWhy.hiddenStale, 1);
+      assert.equal("staleGuidance" in activeWhy, false, "why_file with active rationales must omit staleGuidance");
+
+      const activeSearch = (await makeRegistry().call("search_knowledge", { query: "GONE_CONST", kind: "rationale" }, signal)).structuredContent;
+      assert.equal(activeSearch.hiddenStale, 1);
+      assert.equal("staleGuidance" in activeSearch, false, "search_knowledge with active hits must omit staleGuidance");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves coverageIncomplete: true for incomplete scans, ambiguous paths, and truncated triples", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-cov-preserve-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-cov-preserve-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/billing.ts"), "export const X = 1;\n", "utf8");
+      process.chdir(dir);
+      const makeRegistry = () => createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const signal = new AbortController().signal;
+
+      // 1. Incomplete memory scan (corrupt JSONL line)
+      writeFileSync(resolveRockyPaths({ ROCKY_HOME: home }).memory, "not-valid-json\n", "utf8");
+      const corrupt = (await makeRegistry().call("why_file", { path: "src/billing.ts" }, signal)).structuredContent;
+      assert.equal(corrupt.coverageIncomplete, true);
+      assert.equal(corrupt.coverageStatus, "unknown");
+
+      // 2. Ambiguous suffix path across two triples
+      const mkTriple = (id: string, filePath: string, coverageStatus: "complete" | "truncated", truncatedFiles: number) => ({
+        kind: "triple",
+        id,
+        ts: Date.now() - 1_000,
+        cwd: "/other-repo",
+        schemaV: 1,
+        agent: "codex",
+        origin: "agent-hook",
+        intent: { text: "update file" },
+        mechanism: {
+          files: [{ path: filePath, plusMinus: [1, 0], props: [id], provenance: "tool-observed" }],
+          truncatedFiles,
+          baseline: "captured",
+          coverageStatus,
+        },
+      });
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(mkTriple("t1", "one/src/billing.ts", "complete", 0))}\n${JSON.stringify(mkTriple("t2", "two/src/billing.ts", "complete", 0))}\n`,
+        "utf8",
+      );
+      const ambiguous = (await makeRegistry().call("why_file", { path: "src/billing.ts" }, signal)).structuredContent;
+      assert.equal(ambiguous.ambiguousPath, true);
+      assert.equal(ambiguous.coverageIncomplete, true);
+      assert.equal(ambiguous.coverageStatus, "unknown");
+
+      // 3. Truncated triple in durable memory (unmatched -> unknown + incomplete; matched -> truncated + incomplete)
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(mkTriple("t3", "src/other.ts", "truncated", 2))}\n`,
+        "utf8",
+      );
+      const unmatchedTruncated = (await makeRegistry().call("why_file", { path: "src/billing.ts" }, signal)).structuredContent;
+      assert.equal(unmatchedTruncated.coverageIncomplete, true);
+      assert.equal(unmatchedTruncated.coverageStatus, "unknown");
+      assert.equal((unmatchedTruncated.possible as unknown[]).length, 1);
+
+      const matchedTriple = {
+        ...mkTriple("t4", "src/billing.ts", "truncated", 2),
+        cwd: dir,
+        platform: process.platform,
+      };
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(matchedTriple)}\n`,
+        "utf8",
+      );
+      const matchedTruncated = (await makeRegistry().call("why_file", { path: "src/billing.ts" }, signal)).structuredContent;
+      assert.equal(matchedTruncated.coverageIncomplete, true);
+      assert.equal(matchedTruncated.coverageStatus, "unknown");
+      assert.equal((matchedTruncated.items as Array<Record<string, unknown>>)[0]?.coverageStatus, "truncated");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
