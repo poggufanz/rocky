@@ -9,7 +9,7 @@ import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRec
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
 import type { ExplainRecord } from "../core/memory-read.js";
-import type { AnchorStatus, RationaleStanding, RationaleTier } from "../core/anchor-status.js";
+import type { AnchorStatus, LifecycleState, RationaleStanding, RationaleTier } from "../core/anchor-status.js";
 import type { FileRationaleEntry, FileRelation, RelatedRationaleEntry, RepoInvariantIndexEntry } from "../core/dictionary.js";
 import { redactSecretsAtBoundary, replaceAnsiAndControls, stripInvisibleControls } from "../core/redact.js";
 import { configuredRockyHome } from "../core/state-paths.js";
@@ -176,6 +176,13 @@ export interface ProjectedTriple {
   truncatedFields: readonly string[];
 }
 
+export interface ProjectedLifecycleState {
+  retired: boolean;
+  accepted: boolean;
+  promoted: boolean;
+  supersededBy?: string;
+}
+
 export interface ProjectedKnowledgeHit {
   id: string;
   ts: number;
@@ -191,6 +198,7 @@ export interface ProjectedKnowledgeHit {
   /** Rationale hits only, derived at read time by `searchKnowledgeWithStanding`. */
   tier?: RationaleTier;
   anchorStatus?: AnchorStatus;
+  lifecycle?: ProjectedLifecycleState;
   exclusiveWarning?: true;
   attribution?: RationaleAttribution;
   /** Repo-invariant hits only: the invariant's declared `Id:`. */
@@ -594,6 +602,9 @@ export function projectWhyPossible(
 
 export type RationaleAttribution =
   | "Repo invariant (.rocky/invariants.md)"
+  | "Superseded note (replaced by a newer rule)"
+  | "Retired note (no longer active)"
+  | "Promoted to repo invariant (.rocky/invariants.md)"
   | "Recorded by a person"
   | "Active repo convention (cited code and test present on disk)"
   | "Test-anchored note (cited file changed since recorded; check source)"
@@ -605,19 +616,43 @@ function isAnchoredPropose(record: Pick<RationaleRecord, "source" | "citations">
   return record.source === "propose" && Array.isArray(record.citations) && record.citations.length > 0;
 }
 
+function projectLifecycleState(
+  lifecycle: LifecycleState,
+  path: string,
+  truncation: Truncation,
+  sanitizeIds: boolean,
+): ProjectedLifecycleState {
+  return {
+    retired: lifecycle.retired,
+    accepted: lifecycle.accepted,
+    promoted: lifecycle.promoted,
+    ...(lifecycle.supersededBy === undefined
+      ? {}
+      : { supersededBy: projectOpaqueId(lifecycle.supersededBy, `${path}.supersededBy`, truncation, sanitizeIds) }),
+  };
+}
+
 /**
  * Who stands behind a reason, in neutral third person for an agent reader:
- * derived from read-time tier, anchor verification status, and citation
- * presence, never from a stored field. Fresh code/test citations are checked
- * present on disk right now; stale, drifted, notify, and unanchored entries
- * stay explicitly qualified.
+ * derived from read-time tier, lifecycle state, anchor verification status, and
+ * citation presence, never from a stored field. Retired, superseded, and
+ * promoted rules are qualified before active tiers; fresh code/test citations
+ * are checked present on disk right now; stale, drifted, notify, and unanchored
+ * entries stay explicitly qualified.
  */
 function rationaleAttribution(
   tier: RationaleTier,
   anchorStatus?: AnchorStatus,
   anchoredPropose = false,
+  lifecycle?: LifecycleState,
 ): RationaleAttribution {
   if (tier === "repo-invariant") return "Repo invariant (.rocky/invariants.md)";
+  if (lifecycle?.retired) {
+    return lifecycle.supersededBy !== undefined
+      ? "Superseded note (replaced by a newer rule)"
+      : "Retired note (no longer active)";
+  }
+  if (lifecycle?.promoted) return "Promoted to repo invariant (.rocky/invariants.md)";
   if (tier === "human") return "Recorded by a person";
   if (anchorStatus === "stale") return "Stale note (cited code no longer matches disk)";
   if (tier === "test-anchored") {
@@ -678,7 +713,7 @@ export function projectRelatedRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
-      attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record)),
+      attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record), standing.lifecycle),
       tier: standing.tier,
       anchorStatus: standing.status,
       relation,
@@ -753,7 +788,7 @@ export function projectWhyRationales(
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
       files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
-      attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record)),
+      attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record), standing.lifecycle),
       tier: standing.tier,
       anchorStatus: standing.status,
       ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
@@ -1422,6 +1457,22 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const anchorStatus = ANCHOR_STATUSES.has(rawAnchorStatus) ? rawAnchorStatus as AnchorStatus : undefined;
     const exclusiveWarning = kind === "rationale" && raw.exclusiveWarning === true;
     const anchoredPropose = kind === "rationale" && raw.anchoredPropose === true;
+    let lifecycle: LifecycleState | undefined;
+    if (kind === "rationale" && typeof raw.lifecycle === "object" && raw.lifecycle !== null && !Array.isArray(raw.lifecycle)) {
+      const rawLife = raw.lifecycle as Record<string, unknown>;
+      const retired = rawLife.retired === true;
+      const accepted = rawLife.accepted === true;
+      const promoted = rawLife.promoted === true;
+      const supersededBy = safeKnowledgeId(rawLife.supersededBy);
+      if (retired || accepted || promoted || supersededBy !== undefined) {
+        lifecycle = {
+          retired,
+          accepted,
+          promoted,
+          ...(supersededBy === undefined ? {} : { supersededBy }),
+        };
+      }
+    }
     // Bounded before any scan. One char past twice the field cap lets projectText's input bound see and record the
     // clip even when sanitizing later collapses the text; a blank kept prefix carries no id and is dropped.
     const boundedInvariantId = tier === "repo-invariant" && typeof raw.invariantId === "string"
@@ -1440,6 +1491,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
       ...(source === undefined ? {} : { source }),
       ...(tier === undefined ? {} : { tier }),
       ...(anchorStatus === undefined ? {} : { anchorStatus }),
+      ...(lifecycle === undefined ? {} : { lifecycle }),
       ...(exclusiveWarning ? { exclusiveWarning } : {}),
       ...(anchoredPropose ? { anchoredPropose: true } : {}),
       ...(invariantId === undefined ? {} : { invariantId }),
@@ -1532,8 +1584,11 @@ export function projectKnowledgeHits(
       ...(truncatedFiles === undefined ? {} : { truncatedFiles }),
       ...(complete === undefined ? {} : { complete }),
       ...(coverageStatus === undefined ? {} : { coverageStatus }),
-      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus, hit.anchoredPropose === true) }),
+      ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus, hit.anchoredPropose === true, hit.lifecycle) }),
       ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
+      ...(hit.lifecycle !== undefined && (hit.lifecycle.retired || hit.lifecycle.promoted || hit.lifecycle.supersededBy !== undefined)
+        ? { lifecycle: projectLifecycleState(hit.lifecycle, "lifecycle", truncation, exposure === "sanitized") }
+        : {}),
       ...(hit.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
       ...(hit.invariantId === undefined ? {} : { invariantId: projectText(hit.invariantId, exposure, "invariantId", truncation) }),
       truncatedFields: truncation.fields,
@@ -1692,7 +1747,9 @@ function projectRationaleRecord(
       : {
           tier: standing.tier,
           anchorStatus: standing.status,
-          attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(rationale)),
+          hidden: standing.hidden,
+          lifecycle: projectLifecycleState(standing.lifecycle, "record.lifecycle", truncation, sanitizeIds),
+          attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(rationale), standing.lifecycle),
           ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
         }),
     truncatedFields: truncation.fields,
@@ -1713,6 +1770,48 @@ function projectRationaleRecord(
   return projected;
 }
 
+function projectExplainRecord(
+  explain: ExplainRecord,
+  exposure: Exposure,
+  sanitizeIds = false,
+): Record<string, unknown> {
+  const truncation: Truncation = { fields: [] };
+  const canonPath = canonicalPath(explain.path, { platform: "unknown" }) || explain.path;
+  const projected: Record<string, unknown> = {
+    kind: "explain",
+    id: projectOpaqueId(explain.id, "record.id", truncation, sanitizeIds),
+    ts: explain.ts,
+    path: projectText(canonPath, exposure, "record.path", truncation),
+    source: projectText(explain.source, exposure, "record.source", truncation),
+    code: projectText(explain.code, exposure, "record.code", truncation),
+    business: projectText(explain.business, exposure, "record.business", truncation),
+    truncatedFields: truncation.fields,
+  };
+  if (explain.snippet !== undefined) {
+    projected.snippet = projectText(explain.snippet, exposure, "record.snippet", truncation);
+  }
+  if (explain.contentHash !== undefined) {
+    projected.contentHash = projectText(explain.contentHash, exposure, "record.contentHash", truncation);
+  }
+  if (explain.git !== undefined) {
+    const git: Record<string, unknown> = {};
+    if (explain.git.base !== undefined) {
+      git.base = projectText(explain.git.base, exposure, "record.git.base", truncation);
+    }
+    if (explain.git.dirty !== undefined) {
+      git.dirty = explain.git.dirty;
+    }
+    if (explain.git.snapshot !== undefined) {
+      git.snapshot = projectText(explain.git.snapshot, exposure, "record.git.snapshot", truncation);
+    }
+    if (Object.keys(git).length > 0) projected.git = git;
+  }
+  if (exposure === "raw") {
+    projected.cwd = projectText(explain.cwd, exposure, "record.cwd", truncation);
+  }
+  return projected;
+}
+
 export function projectMemoryRecord(
   record: MemoryRecord,
   exposure: Exposure,
@@ -1723,6 +1822,7 @@ export function projectMemoryRecord(
   if (record.kind === "fix") return projectFixRecord(record, exposure, sanitizeIds);
   if (record.kind === "triple") return projectTriple(record, exposure, sanitizeIds) as unknown as Record<string, unknown>;
   if (record.kind === "rationale") return projectRationaleRecord(record, exposure, sanitizeIds, rationaleStanding);
+  if (record.kind === "explain") return projectExplainRecord(record, exposure, sanitizeIds);
   return undefined;
 }
 

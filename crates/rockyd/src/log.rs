@@ -4,8 +4,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const ROTATE_AT: u64 = 1024 * 1024;
+const ROTATE_COOLDOWN: Duration = Duration::from_secs(5);
+
+struct LogState {
+    file: Option<fs::File>,
+    rotate_cooldown_until: Option<Instant>,
+    #[cfg(test)]
+    rotate_attempts: u64,
+}
 
 /// Append-only log with rotation: once the file reaches 1 MiB, the next line
 /// moves it to `<name>.1` (replacing any previous backup) and starts fresh.
@@ -14,10 +23,11 @@ const ROTATE_AT: u64 = 1024 * 1024;
 pub struct RotatingLog {
     path: PathBuf,
     // The panic hook also writes through here; a poisoned mutex still logs.
-    // `None` when the file could not be opened: lines are dropped and the
-    // open is retried on the next `line()`, so an unwritable log never
+    // `file` is `None` when the file could not be opened: lines are dropped
+    // and the open is retried on the next `line()`, so an unwritable log never
     // panics the daemon.
-    file: Mutex<Option<fs::File>>,
+    state: Mutex<LogState>,
+    rotate_cooldown: Duration,
 }
 
 fn open_append(path: &Path) -> Option<fs::File> {
@@ -26,41 +36,65 @@ fn open_append(path: &Path) -> Option<fs::File> {
 
 impl RotatingLog {
     pub fn new(path: &Path) -> Self {
+        Self::new_with_cooldown(path, ROTATE_COOLDOWN)
+    }
+
+    fn new_with_cooldown(path: &Path, rotate_cooldown: Duration) -> Self {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let file = open_append(path);
         RotatingLog {
             path: path.to_path_buf(),
-            file: Mutex::new(file),
+            state: Mutex::new(LogState {
+                file,
+                rotate_cooldown_until: None,
+                #[cfg(test)]
+                rotate_attempts: 0,
+            }),
+            rotate_cooldown,
         }
     }
 
     pub fn line(&self, msg: &str) {
-        if self
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_rotate = state
             .file
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .is_some_and(|f| f.metadata().is_ok_and(|m| m.len() >= ROTATE_AT))
-        {
-            self.rotate();
+            .as_ref()
+            .is_some_and(|f| f.metadata().is_ok_and(|m| m.len() >= ROTATE_AT));
+        if needs_rotate {
+            let now = Instant::now();
+            if state.rotate_cooldown_until.is_none_or(|until| now >= until) {
+                self.rotate_locked(&mut state, now);
+            }
         }
-        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = open_append(&self.path);
+        if state.file.is_none() {
+            state.file = open_append(&self.path);
         }
-        if let Some(file) = guard.as_mut() {
+        if let Some(file) = state.file.as_mut() {
             let _ = writeln!(file, "{msg}");
             let _ = file.flush();
         }
     }
 
-    fn rotate(&self) {
+    fn rotate_locked(&self, state: &mut LogState, now: Instant) {
+        #[cfg(test)]
+        {
+            state.rotate_attempts += 1;
+        }
+        // Drop the open handle before renaming so Windows can move the file.
+        state.file = None;
         let backup = self.path.with_extension("log.1");
         let _ = fs::remove_file(&backup);
-        let _ = fs::rename(&self.path, &backup);
-        *self.file.lock().unwrap_or_else(|e| e.into_inner()) = open_append(&self.path);
+        match fs::rename(&self.path, &backup) {
+            Ok(()) => {
+                state.rotate_cooldown_until = None;
+            }
+            Err(_) => {
+                state.rotate_cooldown_until = Some(now + self.rotate_cooldown);
+            }
+        }
+        state.file = open_append(&self.path);
     }
 }
 
@@ -181,5 +215,50 @@ mod tests {
         assert_eq!(containment_line(Some("rocky-card-worker-")), None);
         assert_eq!(containment_line(Some("main")), None);
         assert_eq!(containment_line(None), None);
+    }
+
+    #[test]
+    fn failed_rotation_backs_off_during_cooldown_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rockyd.log");
+        let backup = path.with_extension("log.1");
+        let log = RotatingLog::new_with_cooldown(&path, Duration::from_secs(60));
+
+        // Fill past ROTATE_AT and block backup path with a non-empty directory so rename fails.
+        log.line(&"x".repeat(1024 * 1024));
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("blocker"), b"busy").unwrap();
+
+        log.line("first-while-blocked");
+        log.line("second-while-blocked");
+        log.line("third-while-blocked");
+
+        {
+            let state = log.state.lock().unwrap();
+            assert_eq!(
+                state.rotate_attempts, 1,
+                "cooldown should prevent retrying rotation on every line"
+            );
+            assert!(state.rotate_cooldown_until.is_some());
+        }
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("first-while-blocked\n"));
+        assert!(contents.contains("third-while-blocked\n"));
+
+        // Clear the blocker and expire the cooldown; next line rotates cleanly.
+        fs::remove_dir_all(&backup).unwrap();
+        {
+            let mut state = log.state.lock().unwrap();
+            state.rotate_cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+
+        log.line("after-recovery");
+        {
+            let state = log.state.lock().unwrap();
+            assert_eq!(state.rotate_attempts, 2);
+            assert!(state.rotate_cooldown_until.is_none());
+        }
+        assert!(backup.is_file());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after-recovery\n");
     }
 }

@@ -1318,3 +1318,188 @@ describe("append-only lifecycle CLI: why --retire, --accept, --supersede (M2)", 
     }
   });
 });
+
+describe("MCP lifecycle standing in fetch_record and includeAll search", () => {
+  it("projects retired, superseded, and promoted lifecycle state and calibrated attribution in fetch_record and search_knowledge(includeAll)", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-mcp-lifecycle-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-mcp-lifecycle-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    try {
+      mkdirSync(join(dir, ".git"), { recursive: true });
+      mkdirSync(join(dir, "src/test"), { recursive: true });
+      mkdirSync(join(dir, ".rocky"), { recursive: true });
+      writeFileSync(join(dir, "src/policy.ts"), "export function checkPolicyToken(x: string): boolean { return x.length > 0; }\n", "utf8");
+      writeFileSync(join(dir, "src/test/policy.test.ts"), "assert.equal(checkPolicyToken('ok'), true);\n", "utf8");
+      // Repo invariant promoted from r-promoted-inv without a local promote event
+      writeFileSync(
+        join(dir, ".rocky/invariants.md"),
+        [
+          "# Repo Invariants",
+          "",
+          "Invariant: checkPolicyToken must validate non-empty policy tokens.",
+          "Guarded by: src/policy.ts",
+          "Witness: checkPolicyToken",
+          "Id: INV-POLICY-1",
+          "Promoted-from: r-promoted-inv",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const anchors = captureFileAnchors(dir, ["src/policy.ts", "src/test/policy.test.ts"]);
+      const citations = [
+        { path: "src/policy.ts", lineStart: 1, lineEnd: 1, snippetHash: "a".repeat(32), witnessTokens: ["checkPolicyToken"] },
+        { path: "src/test/policy.test.ts", lineStart: 1, lineEnd: 1, snippetHash: "b".repeat(32), witnessTokens: ["checkPolicyToken"] },
+      ];
+      const baseTime = Date.now() - 10_000;
+      const records: RationaleRecord[] = [
+        {
+          kind: "rationale", id: "r-retired", ts: baseTime + 1, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: "checkPolicyToken retired rule with fresh test citations.",
+          files: ["src/policy.ts", "src/test/policy.test.ts"], anchors, citations,
+        },
+        {
+          kind: "rationale", id: "r-superseded", ts: baseTime + 2, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: "checkPolicyToken superseded rule with fresh test citations.",
+          files: ["src/policy.ts", "src/test/policy.test.ts"], anchors, citations,
+        },
+        {
+          kind: "rationale", id: "r-superseded-unsafe", ts: baseTime + 3, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: "checkPolicyToken superseded rule with sensitive replacement id.",
+          files: ["src/policy.ts", "src/test/policy.test.ts"], anchors, citations,
+        },
+        {
+          kind: "rationale", id: "r-promoted-event", ts: baseTime + 4, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: "checkPolicyToken promoted via local event.",
+          files: ["src/policy.ts", "src/test/policy.test.ts"], anchors, citations,
+        },
+        {
+          kind: "rationale", id: "r-promoted-inv", ts: baseTime + 5, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: "checkPolicyToken promoted via invariants file only.",
+          files: ["src/policy.ts", "src/test/policy.test.ts"], anchors, citations,
+        },
+        {
+          kind: "rationale", id: "r-active", ts: baseTime + 6, v: 1, cwd: dir,
+          agent: "generic", rationale_fidelity: "summary", source: "propose",
+          excerpt: "checkPolicyToken active replacement convention.",
+          files: ["src/policy.ts", "src/test/policy.test.ts"], anchors, citations,
+        },
+        // Lifecycle events
+        {
+          kind: "rationale", id: "ev-retire", ts: baseTime + 10, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "none", source: "retire",
+          excerpt: "Retired.", target: "r-retired",
+        },
+        {
+          kind: "rationale", id: "ev-supersede", ts: baseTime + 11, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "none", source: "supersede",
+          excerpt: "Superseded.", target: "r-superseded", supersededBy: "r-active",
+        },
+        {
+          kind: "rationale", id: "ev-supersede-unsafe", ts: baseTime + 12, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "none", source: "supersede",
+          excerpt: "Superseded by high-entropy id.", target: "r-superseded-unsafe",
+          supersededBy: "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+        },
+        {
+          kind: "rationale", id: "ev-promote", ts: baseTime + 13, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "none", source: "promote",
+          excerpt: "Promoted.", target: "r-promoted-event",
+        },
+      ];
+
+      process.chdir(dir);
+      process.env.ROCKY_HOME = home;
+      const paths = resolveRockyPaths({ ROCKY_HOME: home });
+      writeFileSync(paths.memory, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+
+      const makeRegistry = (exposure: "sanitized" | "raw") => createToolRegistry({
+        writeToolsEnabled: false,
+        exposure,
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+
+      const sanitized = makeRegistry("sanitized");
+      const raw = makeRegistry("raw");
+      const signal = new AbortController().signal;
+
+      // fetch_record: retired
+      const retiredRec = (await sanitized.call("fetch_record", { id: "r-retired" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.equal(retiredRec.hidden, true);
+      assert.deepEqual(retiredRec.lifecycle, { retired: true, accepted: false, promoted: false });
+      assert.equal(retiredRec.attribution, "Retired note (no longer active)");
+
+      // fetch_record: superseded (safe id)
+      const supRec = (await sanitized.call("fetch_record", { id: "r-superseded" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.equal(supRec.hidden, true);
+      assert.deepEqual(supRec.lifecycle, { retired: true, accepted: false, promoted: false, supersededBy: "r-active" });
+      assert.equal(supRec.attribution, "Superseded note (replaced by a newer rule)");
+
+      // fetch_record: superseded (unsafe id redacted under sanitized, preserved under raw)
+      const supUnsafeSan = (await sanitized.call("fetch_record", { id: "r-superseded-unsafe" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.deepEqual(supUnsafeSan.lifecycle, { retired: true, accepted: false, promoted: false, supersededBy: "[redacted]" });
+      assert.equal(supUnsafeSan.attribution, "Superseded note (replaced by a newer rule)");
+      const supUnsafeRaw = (await raw.call("fetch_record", { id: "r-superseded-unsafe" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.deepEqual(supUnsafeRaw.lifecycle, {
+        retired: true, accepted: false, promoted: false, supersededBy: "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+      });
+
+      // fetch_record: promoted via local promote event
+      const promEventRec = (await sanitized.call("fetch_record", { id: "r-promoted-event" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.equal(promEventRec.hidden, true);
+      assert.deepEqual(promEventRec.lifecycle, { retired: false, accepted: false, promoted: true });
+      assert.equal(promEventRec.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+
+      // fetch_record: promoted via .rocky/invariants.md without local promote event
+      const promInvRec = (await sanitized.call("fetch_record", { id: "r-promoted-inv" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.equal(promInvRec.hidden, true);
+      assert.deepEqual(promInvRec.lifecycle, { retired: false, accepted: false, promoted: true });
+      assert.equal(promInvRec.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+
+      // fetch_record: active replacement keeps active attribution and hidden: false
+      const activeRec = (await sanitized.call("fetch_record", { id: "r-active" }, signal)).structuredContent.record as Record<string, unknown>;
+      assert.equal(activeRec.hidden, false);
+      assert.deepEqual(activeRec.lifecycle, { retired: false, accepted: false, promoted: false });
+      assert.equal(activeRec.attribution, "Active repo convention (cited code and test present on disk)");
+
+      // search_knowledge({ includeAll: true }) stays calibrated for retired, superseded, and promoted hits
+      const searchAll = (await sanitized.call("search_knowledge", { query: "checkPolicyToken", kind: "rationale", includeAll: true, limit: 20 }, signal)).structuredContent;
+      const items = searchAll.items as Array<Record<string, unknown>>;
+      const byId = new Map(items.map((item) => [item.id, item]));
+      assert.equal(byId.get("r-retired")?.attribution, "Retired note (no longer active)");
+      assert.deepEqual(byId.get("r-retired")?.lifecycle, { retired: true, accepted: false, promoted: false });
+      assert.equal(byId.get("r-superseded")?.attribution, "Superseded note (replaced by a newer rule)");
+      assert.deepEqual(byId.get("r-superseded")?.lifecycle, { retired: true, accepted: false, promoted: false, supersededBy: "r-active" });
+      assert.deepEqual(byId.get("r-superseded-unsafe")?.lifecycle, { retired: true, accepted: false, promoted: false, supersededBy: "[redacted]" });
+      assert.equal(byId.get("r-promoted-event")?.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+      assert.equal(byId.get("r-promoted-inv")?.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+      assert.equal(byId.get("r-active")?.attribution, "Active repo convention (cited code and test present on disk)");
+      assert.equal(byId.get("r-active")?.lifecycle, undefined);
+
+      // why_file({ includeAll: true }) also returns lifecycle-aware attribution
+      const whyAll = (await sanitized.call("why_file", { path: "src/policy.ts", includeAll: true, limit: 10 }, signal)).structuredContent;
+      const whyRats = whyAll.rationales as Array<Record<string, unknown>>;
+      const retiredWhy = whyRats.find((r) => String(r.text).includes("retired rule"));
+      const supersededWhy = whyRats.find((r) => String(r.text).includes("superseded rule with fresh"));
+      const promotedWhy = whyRats.find((r) => String(r.text).includes("promoted via local event"));
+      assert.equal(retiredWhy?.attribution, "Retired note (no longer active)");
+      assert.equal(supersededWhy?.attribution, "Superseded note (replaced by a newer rule)");
+      assert.equal(promotedWhy?.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+

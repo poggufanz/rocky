@@ -3528,3 +3528,153 @@ test("propose_rule broker spawns hook propose-rule and accepts only known replie
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("search_knowledge(explain) round-trips through fetch_record under sanitized and raw exposure", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-mcp-explain-"));
+  const signal = new AbortController().signal;
+  const prevHome = process.env.ROCKY_HOME;
+  try {
+    process.env.ROCKY_HOME = dir;
+    const memoryPath = resolveRockyPaths({ ROCKY_HOME: dir }).memory;
+    const explainRec: ExplainRecord = {
+      kind: "explain",
+      id: "explain-token-ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+      ts: Date.now() - 5_000,
+      v: 1,
+      cwd: dir,
+      path: "./src/billing/retry.ts",
+      source: "agent-hook",
+      code: "Retries webhook delivery using Bearer supersecrettoken12345678901234567890 against https://api.example.com/hook.",
+      business: "Prevents duplicate billing retries for customers when upstream timeouts occur.",
+      snippet: "export async function retryWebhook() { /* " + "é".repeat(MAX_FIELD_BYTES - 100) + " */ }",
+      contentHash: "0123456789abcdef0123456789abcdef",
+      git: {
+        base: "fedcba9876543210fedcba9876543210fedcba98",
+        dirty: true,
+        snapshot: "diff --git a/src/billing/retry.ts b/src/billing/retry.ts\n+const secret = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';",
+      },
+    };
+    writeFileSync(memoryPath, `${JSON.stringify(explainRec)}\n`, "utf8");
+
+    const sanitized = createToolRegistry({
+      writeToolsEnabled: false,
+      exposure: "sanitized",
+      memory: createMemoryQueries(),
+      recallWithAi: disabledRecallWithAi,
+    });
+    const raw = createToolRegistry({
+      writeToolsEnabled: false,
+      exposure: "raw",
+      memory: createMemoryQueries(),
+      recallWithAi: disabledRecallWithAi,
+    });
+
+    // Sanitized search -> opaque handle -> fetch_record
+    const sanSearch = (await sanitized.call("search_knowledge", { query: "webhook billing retry", kind: "explain" }, signal)).structuredContent;
+    const sanItems = sanSearch.items as Array<Record<string, unknown>>;
+    assert.equal(sanItems.length, 1);
+    assert.equal(sanItems[0]!.kind, "explain");
+    const handle = String(sanItems[0]!.id);
+    assert.notEqual(handle, explainRec.id, "sensitive explain id must be projected to an opaque handle");
+
+    const sanFetchResult = await sanitized.call("fetch_record", { id: handle }, signal);
+    assert.equal(sanFetchResult.isError, undefined);
+    const sanPayload = sanFetchResult.structuredContent;
+    assert.deepEqual(JSON.parse(sanFetchResult.content[0].text), sanPayload);
+    assert.equal(sanPayload.exposure, "sanitized");
+    assert.equal(sanPayload.truncated, false);
+    const sanRec = sanPayload.record as Record<string, unknown>;
+    assert.equal(sanRec.kind, "explain");
+    assert.equal(sanRec.id, "[redacted]");
+    assert.equal(sanRec.ts, explainRec.ts);
+    assert.equal(sanRec.path, "src/billing/retry.ts");
+    assert.equal(sanRec.source, "agent-hook");
+    assert.equal(sanRec.cwd, undefined, "sanitized explain record must omit cwd");
+    assert.equal(JSON.stringify(sanRec).includes(dir), false, "sanitized explain record must not leak cwd");
+    assert.equal(JSON.stringify(sanRec).includes("ghp_1234567890"), false, "sanitized explain record must redact secrets");
+    assert.equal(JSON.stringify(sanRec).includes("https://api.example.com"), false, "sanitized explain record must redact URLs");
+    assert.equal(sanRec.contentHash, "[redacted]");
+    const sanGit = sanRec.git as Record<string, unknown>;
+    assert.equal(sanGit.dirty, true);
+    assert.equal(sanGit.base, "[redacted]");
+    assert.equal(String(sanGit.snapshot).includes("ghp_1234567890"), false);
+    assert.ok(Array.isArray(sanRec.truncatedFields) && (sanRec.truncatedFields as string[]).includes("record.snippet"));
+
+    // Raw search -> raw id -> fetch_record
+    const rawSearch = (await raw.call("search_knowledge", { query: "webhook billing retry", kind: "explain" }, signal)).structuredContent;
+    const rawItems = rawSearch.items as Array<Record<string, unknown>>;
+    assert.equal(rawItems.length, 1);
+    assert.equal(rawItems[0]!.id, explainRec.id);
+
+    const rawFetchResult = await raw.call("fetch_record", { id: explainRec.id }, signal);
+    const rawPayload = rawFetchResult.structuredContent;
+    assert.deepEqual(JSON.parse(rawFetchResult.content[0].text), rawPayload);
+    assert.equal(rawPayload.exposure, "raw");
+    const rawRec = rawPayload.record as Record<string, unknown>;
+    assert.equal(rawRec.kind, "explain");
+    assert.equal(rawRec.id, explainRec.id);
+    assert.equal(rawRec.cwd, dir);
+    assert.equal(rawRec.path, "src/billing/retry.ts");
+    assert.equal(rawRec.contentHash, explainRec.contentHash);
+    assert.equal((rawRec.git as Record<string, unknown>).base, explainRec.git!.base);
+    assert.ok(Array.isArray(rawRec.truncatedFields) && (rawRec.truncatedFields as string[]).includes("record.snippet"));
+  } finally {
+    if (prevHome === undefined) delete process.env.ROCKY_HOME;
+    else process.env.ROCKY_HOME = prevHome;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom provider fetch_record snapshots valid explain records and rejects malformed ones", async () => {
+  const signal = new AbortController().signal;
+  const validExplain: ExplainRecord = {
+    kind: "explain",
+    id: "custom-exp-1",
+    ts: 1700000000000,
+    v: 1,
+    cwd: "/private/workspace",
+    path: "./src/index.ts",
+    source: "explain",
+    code: "Parses flags and dispatches commands.",
+    business: "Entry point for CLI commands.",
+    git: { dirty: false },
+  };
+  const customValid = createToolRegistry({
+    writeToolsEnabled: false,
+    exposure: "sanitized",
+    memory: {
+      recall: () => [],
+      recentFailures: () => [],
+      stats: () => ({ failures: 0, fixEvents: 0, resolved: 0, unresolved: 0 }),
+      searchKnowledge: () => [],
+      fetchRecord: (id) => (id === validExplain.id ? validExplain : undefined),
+      whyFile: () => [],
+    },
+    recallWithAi: disabledRecallWithAi,
+  });
+  const okRes = (await customValid.call("fetch_record", { id: validExplain.id }, signal)).structuredContent;
+  const rec = okRes.record as Record<string, unknown>;
+  assert.equal(rec.kind, "explain");
+  assert.equal(rec.id, "custom-exp-1");
+  assert.equal(rec.path, "src/index.ts");
+  assert.equal(rec.cwd, undefined);
+  assert.deepEqual(rec.git, { dirty: false });
+
+  const customMalformed = createToolRegistry({
+    writeToolsEnabled: false,
+    exposure: "sanitized",
+    memory: {
+      recall: () => [],
+      recentFailures: () => [],
+      stats: () => ({ failures: 0, fixEvents: 0, resolved: 0, unresolved: 0 }),
+      searchKnowledge: () => [],
+      fetchRecord: () => ({ kind: "explain", id: "bad-exp", ts: 1, v: 1, cwd: "/tmp", path: "", source: "x", code: "y", business: "z" } as unknown as MemoryRecord),
+      whyFile: () => [],
+    },
+    recallWithAi: disabledRecallWithAi,
+  });
+  const badCall = await customMalformed.call("fetch_record", { id: "bad-exp" }, signal);
+  assert.equal(badCall.isError, true);
+  assert.equal((badCall.structuredContent.error as { code: string }).code, "not_found");
+});
+
