@@ -1,6 +1,6 @@
 import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, statSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { spawnSync } from "node:child_process";
 import v8 from "node:v8";
@@ -11,6 +11,9 @@ import {
   MAX_SUPPORTED_MEMORY_RECORDS,
 } from "../dist/core/memory-read.js";
 import { createMemoryQueries } from "../dist/core/memory-query.js";
+
+const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const throwFetch = join(packageRoot, "test", "fixtures", "throw-fetch.cjs");
 
 const NOW = 1_800_000_000_000;
 const COUNTS = [10_000, 50_000, 250_000];
@@ -172,7 +175,7 @@ function runWorker(envelope, operation) {
     // Prepare before spawning the --expose-gc worker; the measured process
     // starts with an already materialized on-disk fixture.
     prepareFixture(root, envelope, `case-${String(envelope)}`);
-    const result = spawnSync(process.execPath, ["--expose-gc", fileURLToPath(import.meta.url), "--worker", String(envelope), operation, root], {
+    const result = spawnSync(process.execPath, ["--expose-gc", "--require", throwFetch, fileURLToPath(import.meta.url), "--worker", String(envelope), operation, root], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: WORKER_TIMEOUT_MS,

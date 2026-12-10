@@ -1007,10 +1007,18 @@ export function parseMemoryRecord(value: unknown): MemoryRecord | undefined {
   }
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
 function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
   const record = objectValue(value);
   if (!record || typeof record.id !== "string" || record.id.length === 0 || record.id.length > 512 ||
-      /[\u0000-\u001f\u007f-\u009f]/u.test(record.id) || !isSafeNonNegativeInteger(record.ts)) return undefined;
+      hasControlChar(record.id) || !isSafeNonNegativeInteger(record.ts)) return undefined;
   if (record.kind === "lifecycle") {
     const { v, agent, sessionId, phase, id, ts } = record;
     return v === 1 && agent === "gemini-cli" && isStampString(sessionId) && isHookLifecyclePhase(phase)
@@ -1133,21 +1141,39 @@ function parseMemoryRecordUnsafe(value: unknown): MemoryRecord | undefined {
     };
   }
   if (record.kind === "failure") {
-    const signature = strings(record.signature);
-    const identity = identityFields(record);
-    const fingerprintVersion = fingerprintFields(record);
     if (typeof record.exitCode !== "number" || !Number.isSafeInteger(record.exitCode) || typeof record.fingerprint !== "string" ||
-        !signature || !identity || !fingerprintVersion || typeof record.excerpt !== "string" || typeof record.cmd !== "string") return undefined;
+        typeof record.excerpt !== "string" || typeof record.cmd !== "string") return undefined;
+    const fpV = record.fingerprintV;
+    if (fpV !== undefined && fpV !== 1 && fpV !== 2) return undefined;
+    const hasIdentity = record.commandIdentity !== undefined || record.identityV !== undefined ||
+      record.identityReliable !== undefined || record.platform !== undefined;
+    if (hasIdentity && (typeof record.commandIdentity !== "string" || record.identityV !== 1 ||
+        typeof record.identityReliable !== "boolean" || !isKnownPathPlatform(record.platform))) return undefined;
+    const signature = strings(record.signature);
+    if (!signature) return undefined;
     const origin = normalizeOrigin(record.origin);
-    const agent = parseAgentStamp(record.agent);
-    return {
-      kind: "failure", id: record.id, ts: Number(record.ts), cwd: record.cwd,
-      cmd: record.cmd, exitCode: Number(record.exitCode), fingerprint: record.fingerprint,
-      ...fingerprintVersion, signature, excerpt: record.excerpt,
-      ...(origin === undefined ? {} : { origin }),
-      ...(agent === undefined ? {} : { agent }),
-      ...identity,
+    const agent = record.agent === undefined ? undefined : parseAgentStamp(record.agent);
+    const parsed: FailureRecord = {
+      kind: "failure",
+      id: record.id,
+      ts: Number(record.ts),
+      cwd: record.cwd,
+      cmd: record.cmd,
+      exitCode: Number(record.exitCode),
+      fingerprint: record.fingerprint,
+      signature,
+      excerpt: record.excerpt,
     };
+    if (fpV !== undefined) parsed.fingerprintV = fpV as FingerprintAlgorithmVersion;
+    if (origin !== undefined) parsed.origin = origin;
+    if (agent !== undefined) parsed.agent = agent;
+    if (hasIdentity) {
+      parsed.commandIdentity = record.commandIdentity as string;
+      parsed.identityV = 1;
+      parsed.identityReliable = record.identityReliable as boolean;
+      parsed.platform = record.platform as NodeJS.Platform;
+    }
+    return parsed;
   }
   if (record.kind === "fix") {
     const failureIds = strings(record.failureIds);

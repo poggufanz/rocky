@@ -1,4 +1,5 @@
 import {
+  addRetrievalTokens,
   commandBase,
   commandIdentity,
   fingerprint,
@@ -368,10 +369,12 @@ export function retrievalEvidenceTokens(record: FailureRecord): Set<string> {
   // stderr, so `signature`/`excerpt` carry almost no free-form evidence)
   // findable by the distinctive part of the command instead of only by
   // program name.
-  fillRawCommandTokens(record.cmd, evidence);
+  if (record.cmd.includes("/") || record.cmd.includes("\\")) {
+    fillRawCommandTokens(record.cmd, evidence);
+  }
   if (record.origin === "hook" || record.excerpt.length === 0) return evidence;
   if (record.fingerprintV === 2) {
-    for (const token of retrievalTokens(record.excerpt)) evidence.add(token);
+    addRetrievalTokens(record.excerpt, evidence);
     return evidence;
   }
   if (record.signature.length === 0) return evidence;
@@ -380,7 +383,7 @@ export function retrievalEvidenceTokens(record: FailureRecord): Set<string> {
     legacyFingerprint(signature, record.cmd, record.exitCode) === record.fingerprint ||
     legacyFingerprint(record.excerpt, record.cmd, record.exitCode) === record.fingerprint;
   if (!proven) return evidence;
-  for (const token of retrievalTokens(record.excerpt)) evidence.add(token);
+  addRetrievalTokens(record.excerpt, evidence);
   return evidence;
 }
 
@@ -392,10 +395,12 @@ export function retrievalEvidenceTokens(record: FailureRecord): Set<string> {
  */
 function fillRetrievalEvidenceTokens(record: FailureRecord, target: Set<string>): void {
   fillRetrievalTokens(`${record.cmd} ${record.signature.join(" ")}`, target);
-  fillRawCommandTokens(record.cmd, target);
+  if (record.cmd.includes("/") || record.cmd.includes("\\")) {
+    fillRawCommandTokens(record.cmd, target);
+  }
   if (record.origin === "hook" || record.excerpt.length === 0) return;
   if (record.fingerprintV === 2) {
-    for (const token of retrievalTokens(record.excerpt)) target.add(token);
+    addRetrievalTokens(record.excerpt, target);
     return;
   }
   if (record.signature.length === 0) return;
@@ -404,7 +409,7 @@ function fillRetrievalEvidenceTokens(record: FailureRecord, target: Set<string>)
     legacyFingerprint(signature, record.cmd, record.exitCode) === record.fingerprint ||
     legacyFingerprint(record.excerpt, record.cmd, record.exitCode) === record.fingerprint;
   if (!proven) return;
-  for (const token of retrievalTokens(record.excerpt)) target.add(token);
+  addRetrievalTokens(record.excerpt, target);
 }
 
 /**
@@ -601,16 +606,34 @@ export function fixFromElsewhere(fix: FixRecord, cwd: string): string | undefine
 export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery): RecallHit[] {
   const unique = uniqueRecords(records);
   const now = input.now ?? Date.now();
-  const fixes = fixesIndex(unique, now);
   // Preserve the public contract exactly: `undefined` defaults to three, but
   // explicit zero/negative limits are honored by the final slice.
   const limit = input.limit ?? 3;
   const queryTokenSet = queryTokens(input.query);
   const queryTokenList = [...queryTokenSet];
   const queryTokenIndex = new Map(queryTokenList.map((token, index) => [token, index]));
-  const candidates = unique
-    .filter((record): record is FailureRecord => record.kind === "failure" && isOperationalMemoryRecord(record, now) &&
-      (input.cwd === undefined || sameCwd(record.cwd, input.cwd, process.platform)));
+  const candidates: FailureRecord[] = [];
+  const fixes: FixIndex = { byId: new Map(), byFailureId: new Map() };
+  let hasAssociations = false;
+  const hasCwdFilter = input.cwd !== undefined;
+  for (let i = 0; i < unique.length; i += 1) {
+    const record = unique[i]!;
+    if (!isOperationalMemoryRecord(record, now)) continue;
+    if (record.kind === "failure") {
+      if (!hasCwdFilter || sameCwd(record.cwd, input.cwd!, process.platform)) {
+        candidates.push(record);
+      }
+    } else if (record.kind === "fix") {
+      fixes.byId.set(record.id, record);
+      for (const failureId of record.failureIds) {
+        const linked = fixes.byFailureId.get(failureId);
+        if (linked === undefined) fixes.byFailureId.set(failureId, [record]);
+        else linked.push(record);
+      }
+    } else if (record.kind === "association") {
+      hasAssociations = true;
+    }
+  }
   // Moved ahead of the frequency pass below (finding 1): every candidate's
   // canonical key must be available while scoring token frequency, not only
   // afterward while deduplicating hits.
@@ -632,6 +655,9 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
   // like the count it replaces, it stays tiny because it is only populated
   // for tokens that intersect the query.
   const documentFrequency = new Map<string, Set<string>>();
+  const rareFrequency = candidates.length >= 10
+    ? Math.min(8, Math.max(2, Math.ceil(candidates.length * 0.05)))
+    : 1;
   const scratchTokens = new Set<string>();
   const candidateSizes = new Uint32Array(candidates.length);
   const candidateIntersections = new Uint32Array(candidates.length);
@@ -650,23 +676,17 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
   // reuse size/intersection/mask without re-running the normalizer. Any
   // divergent excerpt/command falls through to a full tokenization, keeping
   // scores and the rare-token floor bit-identical to the unindexed scan.
-  const representativeByKey = new Map<string, {
-    record: FailureRecord;
-    size: number;
-    intersection: number;
-    mask: number;
-    matches: readonly number[] | undefined;
-  }>();
+  const representativeIndexByKey = new Map<string, number>();
   for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
     const record = candidates[candidateIndex]!;
     const key = canonicalFingerprint(record, migration);
     candidateKeys[candidateIndex] = key;
-    const representative = representativeByKey.get(key);
-    if (representative !== undefined && sameRetrievalEvidence(representative.record, record)) {
-      candidateSizes[candidateIndex] = representative.size;
-      candidateIntersections[candidateIndex] = representative.intersection;
-      candidateMasks[candidateIndex] = representative.mask;
-      if (candidateMatches !== undefined) candidateMatches[candidateIndex] = representative.matches;
+    const repIndex = representativeIndexByKey.get(key);
+    if (repIndex !== undefined && sameRetrievalEvidence(candidates[repIndex]!, record)) {
+      candidateSizes[candidateIndex] = candidateSizes[repIndex]!;
+      candidateIntersections[candidateIndex] = candidateIntersections[repIndex]!;
+      candidateMasks[candidateIndex] = candidateMasks[repIndex]!;
+      if (candidateMatches !== undefined) candidateMatches[candidateIndex] = candidateMatches[repIndex];
       continue;
     }
     let intersection = 0;
@@ -683,7 +703,7 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
       else (matches ??= []).push(queryIndex);
       const seenKeys = documentFrequency.get(token);
       if (seenKeys === undefined) documentFrequency.set(token, new Set([key]));
-      else seenKeys.add(key);
+      else if (seenKeys.size <= rareFrequency) seenKeys.add(key);
     }
     candidateIntersections[candidateIndex] = intersection;
     candidateMasks[candidateIndex] = mask;
@@ -691,68 +711,156 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
     if (candidateMatches !== undefined) {
       candidateMatches[candidateIndex] = frozenMatches;
     }
-    if (representative === undefined) {
-      representativeByKey.set(key, { record, size, intersection, mask, matches: frozenMatches });
+    if (repIndex === undefined) {
+      representativeIndexByKey.set(key, candidateIndex);
     }
   }
-  const best = new Map<string, RecallHit>();
-  // Every candidate that shares a canonical fingerprint key with a hit —
-  // regardless of whether it scored high enough to become the representative
-  // hit — is a prior occurrence of the same recurring failure. Recorded here
-  // (oldest-first, matching `candidates`' own order) so `withPossibleFix` can
-  // walk the full history newest-first instead of only the single record
-  // recall's dedup happened to pick.
-  const occurrencesByKey = new Map<string, FailureRecord[]>();
-  const rareFrequency = candidates.length >= 10
-    ? Math.min(8, Math.max(2, Math.ceil(candidates.length * 0.05)))
-    : 1;
-  for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
-    const record = candidates[candidateIndex]!;
-    const candidateSize = candidateSizes[candidateIndex] ?? 0;
-    const intersection = candidateIntersections[candidateIndex] ?? 0;
-    const denominator = queryTokenSet.size + candidateSize - intersection;
-    const base = denominator <= 0 ? 0 : intersection / denominator;
-    let rareExact = false;
-    const mask = candidateMasks[candidateIndex] ?? 0;
-    for (let queryIndex = 0; queryIndex < Math.min(31, queryTokenList.length); queryIndex += 1) {
-      if ((mask & (1 << queryIndex)) === 0) continue;
-      const token = queryTokenList[queryIndex]!;
-      if (distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency) {
-        rareExact = true;
-        break;
-      }
-    }
-    if (!rareExact && candidateMatches?.[candidateIndex] !== undefined) {
-      for (const queryIndex of candidateMatches[candidateIndex]!) {
-        const token = queryTokenList[queryIndex];
-        if (token !== undefined && distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency) {
+  const allKeysUnique = representativeIndexByKey.size === candidates.length;
+  const noFixes = fixes.byId.size === 0 && fixes.byFailureId.size === 0;
+  let topHits: Array<[string, RecallHit]>;
+  if (allKeysUnique && limit > 0) {
+    topHits = [];
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
+      const candidateSize = candidateSizes[candidateIndex] ?? 0;
+      const intersection = candidateIntersections[candidateIndex] ?? 0;
+      const denominator = queryTokenSet.size + candidateSize - intersection;
+      const base = denominator <= 0 ? 0 : intersection / denominator;
+      let rareExact = false;
+      const mask = candidateMasks[candidateIndex] ?? 0;
+      for (let queryIndex = 0; queryIndex < Math.min(31, queryTokenList.length); queryIndex += 1) {
+        if ((mask & (1 << queryIndex)) === 0) continue;
+        const token = queryTokenList[queryIndex]!;
+        if (distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency) {
           rareExact = true;
           break;
         }
       }
+      if (!rareExact && candidateMatches?.[candidateIndex] !== undefined) {
+        for (const queryIndex of candidateMatches[candidateIndex]!) {
+          const token = queryTokenList[queryIndex];
+          if (token !== undefined && distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency) {
+            rareExact = true;
+            break;
+          }
+        }
+      }
+      const score = rareExact ? Math.min(1, Math.max(base, 0.06)) : base;
+      if (score <= 0.05) continue;
+      const record = candidates[candidateIndex]!;
+      if (topHits.length === limit) {
+        const worst = topHits[limit - 1]![1];
+        if (score < worst.score || (score === worst.score && record.ts <= worst.failure.ts)) {
+          continue;
+        }
+      }
+      const fix = noFixes ? undefined : fixForFailure(fixes, record, now);
+      const hit: RecallHit = { failure: record, fix, score };
+      let insertAt = topHits.length;
+      while (insertAt > 0) {
+        const prev = topHits[insertAt - 1]![1];
+        if (score > prev.score || (score === prev.score && record.ts > prev.failure.ts)) {
+          insertAt -= 1;
+        } else {
+          break;
+        }
+      }
+      if (insertAt < limit) {
+        topHits.splice(insertAt, 0, [candidateKeys[candidateIndex]!, hit]);
+        if (topHits.length > limit) topHits.pop();
+      }
     }
-    const score = rareExact ? Math.min(1, Math.max(base, 0.06)) : base;
+  } else if (limit <= 0) {
+    topHits = [];
+  } else {
+    const best = new Map<string, RecallHit>();
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
+      const record = candidates[candidateIndex]!;
+      const candidateSize = candidateSizes[candidateIndex] ?? 0;
+      const intersection = candidateIntersections[candidateIndex] ?? 0;
+      const denominator = queryTokenSet.size + candidateSize - intersection;
+      const base = denominator <= 0 ? 0 : intersection / denominator;
+      let rareExact = false;
+      const mask = candidateMasks[candidateIndex] ?? 0;
+      for (let queryIndex = 0; queryIndex < Math.min(31, queryTokenList.length); queryIndex += 1) {
+        if ((mask & (1 << queryIndex)) === 0) continue;
+        const token = queryTokenList[queryIndex]!;
+        if (distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency) {
+          rareExact = true;
+          break;
+        }
+      }
+      if (!rareExact && candidateMatches?.[candidateIndex] !== undefined) {
+        for (const queryIndex of candidateMatches[candidateIndex]!) {
+          const token = queryTokenList[queryIndex];
+          if (token !== undefined && distinctiveToken(token) && (documentFrequency.get(token)?.size ?? 0) <= rareFrequency) {
+            rareExact = true;
+            break;
+          }
+        }
+      }
+      const score = rareExact ? Math.min(1, Math.max(base, 0.06)) : base;
+      if (score <= 0.05) continue;
+      const key = candidateKeys[candidateIndex]!;
+      const fix = noFixes ? undefined : fixForFailure(fixes, record, now);
+      const hit = { failure: record, fix, score };
+      const previous = best.get(key);
+      const shouldReplace = previous === undefined || (!previous.fix && hit.fix)
+        || (!!previous.fix === !!hit.fix && record.ts > previous.failure.ts);
+      if (shouldReplace) best.set(key, hit);
+    }
+    if (best.size > limit * 4) {
+      topHits = [];
+      for (const entry of best.entries()) {
+        const candidate = entry[1];
+        if (topHits.length === limit) {
+          const worst = topHits[limit - 1]![1];
+          if (candidate.score < worst.score || (candidate.score === worst.score && candidate.failure.ts <= worst.failure.ts)) {
+            continue;
+          }
+        }
+        let insertAt = topHits.length;
+        while (insertAt > 0) {
+          const prev = topHits[insertAt - 1]![1];
+          if (candidate.score > prev.score || (candidate.score === prev.score && candidate.failure.ts > prev.failure.ts)) {
+            insertAt -= 1;
+          } else {
+            break;
+          }
+        }
+        if (insertAt < limit) {
+          topHits.splice(insertAt, 0, entry);
+          if (topHits.length > limit) topHits.pop();
+        }
+      }
+    } else {
+      topHits = [...best.entries()]
+        .sort(([, a], [, b]) => b.score - a.score || b.failure.ts - a.failure.ts)
+        .slice(0, limit);
+    }
+  }
+  if (!hasAssociations || !topHits.some(([, hit]) => !hit.fix)) {
+    return topHits.map(([, hit]) => hit);
+  }
+  const associations = associationsIndex(records, now);
+  if (associations.byFailureId.size === 0) {
+    return topHits.map(([, hit]) => hit);
+  }
+  // Collect all prior occurrences (oldest-first, matching `candidates`' order)
+  // only for the winning unfixed hits so `withPossibleFix` can walk their full
+  // history without allocating an occurrence array for every candidate key.
+  const neededKeys = new Set<string>();
+  for (const [key, hit] of topHits) {
+    if (!hit.fix) neededKeys.add(key);
+  }
+  const occurrencesByKey = new Map<string, FailureRecord[]>();
+  for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
     const key = candidateKeys[candidateIndex]!;
+    if (!neededKeys.has(key)) continue;
+    const record = candidates[candidateIndex]!;
     const occurrences = occurrencesByKey.get(key);
     if (occurrences === undefined) occurrencesByKey.set(key, [record]);
     else occurrences.push(record);
-    if (score <= 0.05) continue;
-    const fix = fixes.byId.size === 0 && fixes.byFailureId.size === 0
-      ? undefined
-      : fixForFailure(fixes, record, now);
-    const hit = { failure: record, fix, score };
-    const previous = best.get(key);
-    const shouldReplace = previous === undefined || (!previous.fix && hit.fix)
-      || (!!previous.fix === !!hit.fix && record.ts > previous.failure.ts);
-    if (shouldReplace) best.set(key, hit);
   }
-  const topHits = [...best.entries()]
-    .sort(([, a], [, b]) => b.score - a.score || b.failure.ts - a.failure.ts)
-    .slice(0, limit);
-  if (!topHits.some(([, hit]) => !hit.fix)) {
-    return topHits.map(([, hit]) => hit);
-  }
-  const associations = associationsIndex(unique, now);
   return topHits.map(([key, hit]) => withPossibleFix(hit, occurrencesByKey.get(key) ?? [hit.failure], associations));
 }
 
@@ -774,62 +882,108 @@ export function queryRecentFailures(
 }
 
 export function queryStats(records: readonly MemoryRecord[], input: StatsQuery = {}): MemoryStats {
-  const unique = uniqueRecords(records);
   const now = input.now ?? Date.now();
-  // Cwd-less kinds (alias) are global knowledge; a cwd scope must not hide them.
-  const scoped = unique.filter((record) => isOperationalMemoryRecord(record, now) &&
-    (input.cwd === undefined || !("cwd" in record) || sameCwd(record.cwd, input.cwd, process.platform)));
-  const failures = scoped.filter((record): record is FailureRecord => record.kind === "failure");
-  const fixes = fixesIndex(unique, now);
-  const confirmedFailures = unique.filter((record): record is FailureRecord =>
-    record.kind === "failure" && record.ts <= now && confirmedLocalFix(fixes, record, now) !== undefined,
-  );
-  const confirmedFixIds = new Set(
-    confirmedFailures.map((failure) => failure.resolvedBy!),
-  );
-  const fixEvents = scoped.filter((record) => record.kind === "fix" && confirmedFixIds.has(record.id)).length;
-  const resolved = failures.filter((failure) => confirmedLocalFix(fixes, failure, now) !== undefined).length;
-  const possibleFixes = scoped.filter((record) => record.kind === "association" ||
-    (record.kind === "fix" && record.links?.some((link) => link.confidence === "possible"))).length;
-  const result: MemoryStats = {
-    failures: failures.length, fixEvents, resolved, unresolved: failures.length - resolved,
-  };
-  const byKind: Record<string, number> = {};
-  for (const record of scoped) byKind[record.kind] = (byKind[record.kind] ?? 0) + 1;
-  // Rationale evidence broken down by fidelity, computed from the same
-  // deduped/operational `scoped` set as byKind so the two never disagree.
-  // Gate denials are deliberately absent: that state is ephemeral (never
-  // written to memory) and counting it would imply a durability Rocky does
-  // not have.
-  const rationaleByFidelity: Record<RationaleFidelity, number> = { raw: 0, summary: 0, none: 0 };
-  for (const record of scoped) {
-    if (record.kind === "rationale") rationaleByFidelity[record.rationale_fidelity] += 1;
+  const hasCwdFilter = input.cwd !== undefined;
+  const seenIds = new Set<string>();
+  const uniqueOperational: MemoryRecord[] = [];
+  const fixesById = new Map<string, FixRecord>();
+  let hasAnyFix = false;
+
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i]!;
+    if (seenIds.has(record.id)) continue;
+    seenIds.add(record.id);
+    if (!isOperationalMemoryRecord(record, now)) continue;
+    uniqueOperational.push(record);
+    if (record.kind === "fix") {
+      hasAnyFix = true;
+      fixesById.set(record.id, record);
+    }
   }
-  // Guard stops are their own kind: never failure, never fix. Count from the
-  // same deduped/operational `scoped` set so byKind stays in agreement.
-  const guards = scoped.filter((record): record is GuardRecord => record.kind === "guard");
-  const ruleCounts = new Map<string, number>();
+
+  const fixes: FixIndex = { byId: fixesById, byFailureId: new Map() };
+  const confirmedFixIds = hasAnyFix ? new Set<string>() : undefined;
+  if (hasAnyFix) {
+    for (let i = 0; i < uniqueOperational.length; i += 1) {
+      const record = uniqueOperational[i]!;
+      if (record.kind === "failure" && record.ts <= now && confirmedLocalFix(fixes, record, now) !== undefined) {
+        confirmedFixIds!.add(record.resolvedBy!);
+      }
+    }
+  }
+
+  let failureCount = 0;
+  let resolved = 0;
+  let fixEvents = 0;
+  let possibleFixes = 0;
+  let triples = 0;
+  let notes = 0;
+  let total = 0;
+  let guardTotal = 0;
   let guardCancelled = 0;
-  for (const guard of guards) {
-    if (guard.outcome === "cancelled") guardCancelled += 1;
-    ruleCounts.set(guard.rule, (ruleCounts.get(guard.rule) ?? 0) + 1);
+  const byKind: Record<string, number> = {};
+  const rationaleByFidelity: Record<RationaleFidelity, number> = { raw: 0, summary: 0, none: 0 };
+  const ruleCounts = new Map<string, number>();
+
+  for (let i = 0; i < uniqueOperational.length; i += 1) {
+    const record = uniqueOperational[i]!;
+    if (hasCwdFilter && "cwd" in record && !sameCwd(record.cwd, input.cwd!, process.platform)) continue;
+    total += 1;
+    byKind[record.kind] = (byKind[record.kind] ?? 0) + 1;
+
+    switch (record.kind) {
+      case "failure":
+        failureCount += 1;
+        if (hasAnyFix && confirmedLocalFix(fixes, record, now) !== undefined) resolved += 1;
+        break;
+      case "fix":
+        if (confirmedFixIds !== undefined && confirmedFixIds.has(record.id)) fixEvents += 1;
+        if (record.links?.some((link) => link.confidence === "possible")) possibleFixes += 1;
+        break;
+      case "association":
+        possibleFixes += 1;
+        break;
+      case "rationale":
+        rationaleByFidelity[record.rationale_fidelity] += 1;
+        break;
+      case "guard":
+        guardTotal += 1;
+        if (record.outcome === "cancelled") guardCancelled += 1;
+        ruleCounts.set(record.rule, (ruleCounts.get(record.rule) ?? 0) + 1);
+        break;
+      case "triple":
+        triples += 1;
+        break;
+      case "note":
+        notes += 1;
+        break;
+    }
   }
+
   const guardByRule: Record<string, number> = {};
-  for (const [rule, count] of [...ruleCounts.entries()]
-    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    .slice(0, 10)) guardByRule[rule] = count;
+  if (ruleCounts.size > 0) {
+    for (const [rule, count] of [...ruleCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .slice(0, 10)) {
+      guardByRule[rule] = count;
+    }
+  }
+
   return {
-    ...result,
+    failures: failureCount,
+    fixEvents,
+    resolved,
+    unresolved: failureCount - resolved,
     confirmedFixes: fixEvents,
     possibleFixes,
-    triples: scoped.filter((record) => record.kind === "triple").length,
-    notes: scoped.filter((record) => record.kind === "note").length,
-    total: scoped.length,
+    triples,
+    notes,
+    total,
     byKind,
     rationaleByFidelity,
-    guardTotal: guards.length,
+    guardTotal,
     guardCancelled,
-    guardProceeded: guards.length - guardCancelled,
+    guardProceeded: guardTotal - guardCancelled,
     guardByRule,
   };
 }

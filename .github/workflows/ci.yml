@@ -74,3 +74,20 @@ jobs:
           workspaces: ". -> target"
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  memory-efficiency:
+    name: memory-efficiency / ubuntu / Node 22
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run benchmark:ci
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+      - run: cargo test --release -p rockyd --test cards_engine typical_load_under_500ms -- --ignored
+      - run: cargo test --release -p rockyd --test protocol_v11 knowledge_wire_guard_caps_list_and_detail_below_56kib

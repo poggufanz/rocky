@@ -36,9 +36,11 @@
     "test": "node scripts/test.mjs",
     "package:smoke": "node scripts/package-smoke.mjs",
     "benchmark:attempts": "npm run build --silent && node scripts/benchmark-attempts.mjs --assert",
+    "benchmark:efficiency": "npm run build --silent && node --require ./test/fixtures/throw-fetch.cjs scripts/benchmark-memory-efficiency.mjs",
     "benchmark:mcp": "npm run build --silent && node scripts/benchmark-mcp.mjs",
     "benchmark:memory-query": "npm run build --silent && node scripts/benchmark-memory-query.mjs",
     "benchmark:memory-budget": "npm run build --silent && node scripts/benchmark-memory-budget.mjs --assert",
+    "benchmark:ci": "npm run build --silent && node --require ./test/fixtures/throw-fetch.cjs scripts/benchmark-ci.mjs",
     "release:check": "node scripts/release-check.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm test"
