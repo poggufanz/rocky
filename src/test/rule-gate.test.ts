@@ -446,4 +446,182 @@ describe("rule gate (M3-A)", () => {
       assert.equal(rejectCode(res), "secret_in_quote");
     });
   });
+
+  it("accepts single-word exported classes (len >= 3) and 3-char ALLCAPS constants while still rejecting keywords", () => {
+    assert.deepEqual(extractWitnessTokens("export class Router { register() {} }", new Set(["Router"])), ["Router"]);
+    assert.deepEqual(extractWitnessTokens("export const TTL = 300;"), ["TTL", "300"]);
+    assert.deepEqual(extractWitnessTokens("const FOR = 1; const VAR = 2;"), []);
+
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      writeFileSync(join(dir, "src", "router.ts"), "export class Router {\n  private routes = [];\n}\n", "utf8");
+      const classRes = validateRuleProposal({
+        claim: "Router keeps route registration isolated per instance in src/router.ts.",
+        files: ["src/router.ts"],
+        quotes: [{ path: "src/router.ts", text: "export class Router {" }],
+      }, ctx);
+      assert.equal(classRes.ok, true, JSON.stringify(classRes));
+      if (classRes.ok) assert.deepEqual(classRes.citations[0]!.witnessTokens, ["Router"]);
+
+      writeFileSync(join(dir, "src", "ttl.ts"), "export const TTL = 60;\n", "utf8");
+      const ttlRes = validateRuleProposal({
+        claim: "Cache entries expire after TTL seconds so stale responses are dropped.",
+        files: ["src/ttl.ts"],
+        quotes: [{ path: "src/ttl.ts", text: "export const TTL = 60;" }],
+      }, ctx);
+      assert.equal(ttlRes.ok, true, JSON.stringify(ttlRes));
+      if (ttlRes.ok) assert.ok(ttlRes.citations[0]!.witnessTokens.includes("TTL"));
+    });
+  });
+
+  it("G5: skips duplicate check against the record targeted by supersedes while still rejecting other duplicates", () => {
+    withRepo((dir) => {
+      const existing = rationale(dir, { id: "rat-orig", anchors: [computeFileAnchor(dir, "src/cache.ts")!] });
+      const refined = validateRuleProposal(proposal({ supersedes: "rat-orig" }), { cwd: dir, records: [existing], now: NOW });
+      assert.equal(refined.ok, true, JSON.stringify(refined));
+      if (refined.ok) assert.equal(refined.proposedSupersedes, "rat-orig");
+
+      const otherDup = validateRuleProposal(proposal({ supersedes: "rat-different" }), { cwd: dir, records: [existing], now: NOW });
+      assert.equal(rejectCode(otherDup), "duplicate");
+      assert.equal(!otherDup.ok && otherDup.existingId, "rat-orig");
+    });
+  });
+
+  it("G7: allows hyphenated compound modifiers like read-only and recognizes *_test.go / *_spec.rb / test_*.py", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const readOnly = validateRuleProposal(proposal({
+        claim: "The shouldRemind check treats cacheMaxEntries as read-only input across callers.",
+      }), ctx);
+      assert.equal(readOnly.ok, true, JSON.stringify(readOnly));
+
+      writeFileSync(join(dir, "src", "cache_test.go"), "func TestShouldRemind(t *testing.T) { shouldRemind(21, 10) }\n", "utf8");
+      const goTest = validateRuleProposal({
+        claim: CLAIM,
+        files: ["src/cache.ts", "src/cache_test.go"],
+        quotes: [
+          { path: "src/cache.ts", text: QUOTE },
+          { path: "src/cache_test.go", text: "func TestShouldRemind(t *testing.T) { shouldRemind(21, 10) }" },
+        ],
+      }, ctx);
+      assert.equal(goTest.ok, true, JSON.stringify(goTest));
+    });
+  });
+
+  it("G3: retries locateQuote after stripping consistent line-number prefixes and hashes disk bytes", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      for (const prefixQuote of [
+        `5: ${QUOTE}`,
+        `  5 | ${QUOTE}`,
+        `5\t${QUOTE}`,
+        `4: export function shouldRemind(size: number, cacheMaxEntries: number): boolean {\n5:   ${QUOTE}`,
+      ]) {
+        const res = validateRuleProposal(proposal({
+          quotes: [{ path: "src/cache.ts", text: prefixQuote }],
+        }), ctx);
+        assert.equal(res.ok, true, prefixQuote);
+        if (!res.ok) continue;
+        if (!prefixQuote.includes("\n")) {
+          assert.equal(res.citations[0]!.lineStart, 5);
+          assert.equal(res.citations[0]!.snippetHash, explainContentHash(QUOTE));
+        } else {
+          assert.equal(res.citations[0]!.lineStart, 4);
+          assert.equal(res.citations[0]!.lineEnd, 5);
+        }
+      }
+
+      // Inconsistent prefixes across lines do not match.
+      const mixed = validateRuleProposal(proposal({
+        quotes: [{
+          path: "src/cache.ts",
+          text: `4: export function shouldRemind(size: number, cacheMaxEntries: number): boolean {\n5 | ${QUOTE}`,
+        }],
+      }), ctx);
+      assert.equal(rejectCode(mixed), "quote_not_found");
+    });
+  });
+
+  it("G2: enforces quote byte bounds against whitespace-collapsed trimmed text rather than raw indentation", () => {
+    withRepo((dir) => {
+      const indentedLine = `${" ".repeat(180)}${QUOTE}`;
+      writeFileSync(join(dir, "src", "indented.ts"), `export function shouldRemind(size: number, cacheMaxEntries: number) {\n${indentedLine}\n}\n`, "utf8");
+      assert.ok(Buffer.byteLength(indentedLine, "utf8") > 200);
+      const res = validateRuleProposal({
+        claim: PLAIN_CLAIM,
+        files: ["src/indented.ts"],
+        quotes: [{ path: "src/indented.ts", text: indentedLine }],
+      }, { cwd: dir, records: [], now: NOW });
+      assert.equal(res.ok, true, JSON.stringify(res));
+
+      // Whitespace-padded short quote still fails with collapsed byte count.
+      const paddedShort = validateRuleProposal(proposal({
+        quotes: [{ path: "src/cache.ts", text: "          size > 2          " }],
+      }), { cwd: dir, records: [], now: NOW });
+      assert.equal(paddedShort.ok, false);
+      if (!paddedShort.ok) {
+        assert.equal(paddedShort.code, "invalid_quotes");
+        assert.equal(paddedShort.quoteIndex, 1);
+        assert.equal(paddedShort.quoteBytes, 8);
+      }
+    });
+  });
+
+  it("G4: recognizes standard Web and Node runtime globals like AbortSignal without rejecting as unknown symbols", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const res = validateRuleProposal(proposal({
+        claim: "The shouldRemind helper respects `AbortSignal`, `TextEncoder`, `URLSearchParams`, and fetch() alongside cacheMaxEntries.",
+      }), ctx);
+      assert.equal(res.ok, true, JSON.stringify(res));
+    });
+  });
+
+  it("attaches typed diagnostic fields on gate rejections", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const shortClaim = validateRuleProposal(proposal({ claim: "Uses cacheMaxEntries." }), ctx);
+      assert.equal(shortClaim.ok, false);
+      if (!shortClaim.ok) {
+        assert.equal(shortClaim.code, "invalid_claim_bounds");
+        assert.equal(shortClaim.claimBytes, 21);
+      }
+
+      const unknownSym = validateRuleProposal(proposal({
+        claim: "The reminder calls fakeHelper() past 2 * cacheMaxEntries so small caches stay quiet.",
+      }), ctx);
+      assert.equal(unknownSym.ok, false);
+      if (!unknownSym.ok) {
+        assert.equal(unknownSym.code, "unknown_claim_symbol");
+        assert.equal(unknownSym.unknownSymbol, "fakeHelper()");
+      }
+
+      const exclusive = validateRuleProposal(proposal({ claim: CLAIM }), ctx);
+      assert.equal(exclusive.ok, false);
+      if (!exclusive.ok) {
+        assert.equal(exclusive.code, "unanchored_exclusive");
+        assert.equal(exclusive.matchedQuantifier, "only");
+      }
+
+      const slopClaim = validateRuleProposal(proposal({ claim: "Always validate user input carefully before processing data" }), ctx);
+      assert.equal(slopClaim.ok, false);
+      if (!slopClaim.ok) {
+        assert.equal(slopClaim.code, "low_specificity");
+        assert.equal(slopClaim.specificityTarget, "claim");
+      }
+
+      writeFileSync(join(dir, "src", "plain.ts"), "  return value + other;\n", "utf8");
+      const lowQuote = validateRuleProposal(proposal({
+        claim: "The plain.ts helper adds value and other together for cacheMaxEntries math.",
+        files: ["src/plain.ts"],
+        quotes: [{ path: "src/plain.ts", text: "return value + other;" }],
+      }), ctx);
+      assert.equal(lowQuote.ok, false);
+      if (!lowQuote.ok) {
+        assert.equal(lowQuote.code, "low_specificity");
+        assert.equal(lowQuote.specificityTarget, "quote");
+        assert.equal(lowQuote.quoteIndex, 1);
+      }
+    });
+  });
 });

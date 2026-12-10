@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { CliUsageError } from "../commands/cli-args.js";
 import { why } from "../commands/dictionary.js";
-import { PROPOSE_RULE_STDIN_CAP_BYTES, proposeRuleHook } from "../commands/propose-rule.js";
+import { formatSafeDeclineDetail, MAX_PROPOSE_DETAIL_CHARS, PROPOSE_RULE_STDIN_CAP_BYTES, proposeRuleHook } from "../commands/propose-rule.js";
 import { listProposalTriageEntries } from "../core/dictionary.js";
 import { proposeRuleDisabled, proposeRuleEnabled, proposeRuleEnvOverride } from "../core/mcp-write-input.js";
 import { loadMemory, type RationaleRecord } from "../core/memory-read.js";
@@ -133,7 +133,7 @@ test("hook records a pointer-only proposal when enabled", (t) => {
 });
 
 test("hook reports gate rejections with their code, actionable detail, and the duplicate id", (t) => {
-  const { hook } = fixture(t);
+  const { repo, hook } = fixture(t);
   const first = hook(payload);
   assert.equal(first.recorded, true);
   const dup = hook(payload);
@@ -152,7 +152,59 @@ test("hook reports gate rejections with their code, actionable detail, and the d
   assert.equal(unknownSym.recorded, false);
   assert.equal(unknownSym.reason, "unknown_claim_symbol");
   assert.equal(typeof unknownSym.detail, "string");
+  assert.match(String(unknownSym.detail), /nonexistentHelper\(\)/u);
   assert.equal(String(unknownSym.detail).includes("src/cache.ts"), false, "detail stays path-free");
+
+  // Exact byte count for invalid_claim_bounds.
+  const shortClaim = hook({ ...payload, claim: "Uses cacheMaxEntries." });
+  assert.equal(shortClaim.reason, "invalid_claim_bounds");
+  assert.match(String(shortClaim.detail), /got 21\)/u);
+  assert.ok(String(shortClaim.detail).length <= MAX_PROPOSE_DETAIL_CHARS);
+
+  // Exact byte count and quote index for invalid_quotes.
+  const shortQuote = hook({ ...payload, quotes: [{ path: "src/cache.ts", text: "size > 2" }] });
+  assert.equal(shortQuote.reason, "invalid_quotes");
+  assert.match(String(shortQuote.detail), /quote #1/u);
+  assert.match(String(shortQuote.detail), /got 8\)/u);
+
+  // quoteIndex for low_specificity on quote vs claim.
+  writeFileSync(join(repo, "src", "plain.ts"), "  return value + other;\n", "utf8");
+  const lowQuote = hook({
+    claim: "The plain.ts helper adds value and other together for cacheMaxEntries math.",
+    files: ["src/plain.ts"],
+    quotes: [{ path: "src/plain.ts", text: "return value + other;" }],
+  });
+  assert.equal(lowQuote.reason, "low_specificity");
+  assert.match(String(lowQuote.detail), /quote #1/u);
+  assert.equal(String(lowQuote.detail).includes("plain.ts"), false);
+  assert.match(String(slop.detail), /claim must name/u);
+
+  // Matched exclusive quantifier word for unanchored_exclusive.
+  const exclusive = hook({
+    ...payload,
+    claim: "Callers invoke shouldRemind only when evaluating cacheMaxEntries eviction thresholds.",
+  });
+  assert.equal(exclusive.reason, "unanchored_exclusive");
+  assert.match(String(exclusive.detail), /"only"/u);
+  assert.equal(String(exclusive.detail).includes("src/cache.ts"), false);
+
+  // Secret-shaped or path-shaped unknownSymbol must never be echoed into detail.
+  const secretToken = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+  const secretDetail = formatSafeDeclineDetail({
+    ok: false,
+    code: "unknown_claim_symbol",
+    reason: "claim names code symbol",
+    unknownSymbol: `${secretToken}()`,
+  });
+  assert.equal(secretDetail.includes(secretToken), false);
+  assert.equal(secretDetail.includes("ghp_"), false);
+  const pathDetail = formatSafeDeclineDetail({
+    ok: false,
+    code: "unknown_claim_symbol",
+    reason: "claim names code symbol",
+    unknownSymbol: "/etc/passwd()",
+  });
+  assert.equal(pathDetail.includes("/etc/passwd"), false);
 });
 
 test("hook never throws on invalid JSON, a non-object, or oversized stdin", (t) => {
