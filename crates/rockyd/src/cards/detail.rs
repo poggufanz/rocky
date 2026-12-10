@@ -538,19 +538,28 @@ pub fn build_block_diff(
     syntax_notes: bool,
     coverage: PackCoverage,
 ) -> ServerMsg {
+    match build_block_diff_pages(card, seq, home, syntax_notes, coverage) {
+        Some(pages_vec) => build_block_diff_page_reply(id, &pages_vec, page),
+        None => missing_diff(id),
+    }
+}
+
+/// Builds all paginated `DiffLine` pages for a block, reading Listening objects from `home`.
+/// Returns `None` when the block is missing, unrecorded, or either object cannot be read.
+pub fn build_block_diff_pages(
+    card: &Card,
+    seq: u32,
+    home: &Path,
+    syntax_notes: bool,
+    coverage: PackCoverage,
+) -> Option<Vec<Vec<DiffLine>>> {
     let store_dir = card_store_dir(card, home);
-    build_block_diff_with(
-        id,
-        card,
-        seq,
-        page,
-        syntax_notes,
-        coverage,
-        |sha| match store_dir.as_deref() {
+    build_block_diff_pages_with(card, seq, syntax_notes, coverage, |sha| {
+        match store_dir.as_deref() {
             Some(dir) => read_object(dir, sha),
             None => ObjectRead::Missing,
-        },
-    )
+        }
+    })
 }
 
 /// Testable core of [`build_block_diff`] taking an explicit object reader.
@@ -561,16 +570,32 @@ pub fn build_block_diff_with<F>(
     page: u32,
     syntax_notes: bool,
     coverage: PackCoverage,
-    mut read_obj: F,
+    read_obj: F,
 ) -> ServerMsg
 where
     F: FnMut(&str) -> ObjectRead,
 {
-    let Some(block) = card.blocks.iter().find(|b| b.seq == seq) else {
-        return missing_diff(id);
-    };
+    match build_block_diff_pages_with(card, seq, syntax_notes, coverage, read_obj) {
+        Some(pages_vec) => build_block_diff_page_reply(id, &pages_vec, page),
+        None => missing_diff(id),
+    }
+}
+
+/// Builds all paginated `DiffLine` pages for a block using an explicit object reader.
+/// Returns `None` when the block is missing, unrecorded, or either object cannot be read.
+pub fn build_block_diff_pages_with<F>(
+    card: &Card,
+    seq: u32,
+    syntax_notes: bool,
+    coverage: PackCoverage,
+    mut read_obj: F,
+) -> Option<Vec<Vec<DiffLine>>>
+where
+    F: FnMut(&str) -> ObjectRead,
+{
+    let block = card.blocks.iter().find(|b| b.seq == seq)?;
     if !block.recorded {
-        return missing_diff(id);
+        return None;
     }
 
     let is_new = block.labels.iter().any(|l| matches!(l, Label::FileNew {}));
@@ -579,14 +604,8 @@ where
         .iter()
         .any(|l| matches!(l, Label::FileDeleted {}));
 
-    let Some(before_text) = resolve_diff_text(block.before.as_deref(), is_new, &mut read_obj)
-    else {
-        return missing_diff(id);
-    };
-    let Some(after_text) = resolve_diff_text(block.after.as_deref(), is_deleted, &mut read_obj)
-    else {
-        return missing_diff(id);
-    };
+    let before_text = resolve_diff_text(block.before.as_deref(), is_new, &mut read_obj)?;
+    let after_text = resolve_diff_text(block.after.as_deref(), is_deleted, &mut read_obj)?;
 
     let before_norm = before_text.replace("\r\n", "\n");
     let after_norm = after_text.replace("\r\n", "\n");
@@ -626,9 +645,14 @@ where
         }
     }
 
-    let pages_vec = paginate_diff_lines(all_lines);
+    Some(paginate_diff_lines(all_lines))
+}
+
+/// Assembles a `ServerMsg::BlockDiff` reply for `page` from pre-paginated diff pages
+/// and enforces `LINE_CAP`.
+pub fn build_block_diff_page_reply(id: u64, pages_vec: &[Vec<DiffLine>], page: u32) -> ServerMsg {
     let total_pages = u32::try_from(pages_vec.len()).unwrap_or(u32::MAX);
-    let lines = pages_vec.into_iter().nth(page as usize).unwrap_or_default();
+    let lines = pages_vec.get(page as usize).cloned().unwrap_or_default();
 
     let msg = ServerMsg::BlockDiff {
         id,
@@ -844,6 +868,25 @@ fn truncate_chars_in_place(text: &mut String, max_chars: usize) -> bool {
     }
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn diff_line_json_bytes(line: &DiffLine) -> Option<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, line).ok()?;
+    Some(counter.0)
+}
+
 fn json_escaped_char_len(ch: char) -> usize {
     match ch {
         '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
@@ -872,20 +915,14 @@ fn push_chunked_diff_lines_with_limit(
     max_elem_bytes: usize,
 ) {
     let wrapper = diff_line_wrapper_bytes(kind);
-    let est_total = wrapper + text.chars().map(json_escaped_char_len).sum::<usize>();
-    if est_total <= max_elem_bytes {
-        let candidate = DiffLine {
+    let exact_total = wrapper + text.chars().map(json_escaped_char_len).sum::<usize>();
+    if exact_total <= max_elem_bytes {
+        out.push(DiffLine {
             syntax_notes: Vec::new(),
             kind,
             text: text.to_string(),
-        };
-        let exact = serde_json::to_string(&candidate)
-            .map(|s| s.len())
-            .unwrap_or(usize::MAX);
-        if exact <= max_elem_bytes {
-            out.push(candidate);
-            return;
-        }
+        });
+        return;
     }
 
     while !text.is_empty() {
@@ -903,33 +940,30 @@ fn push_chunked_diff_lines_with_limit(
             split_at = text.chars().next().map(char::len_utf8).unwrap_or(0);
         }
 
-        let mut end = split_at;
-        loop {
-            let candidate = DiffLine {
-                syntax_notes: Vec::new(),
-                kind,
-                text: text[..end].to_string(),
-            };
-            let exact = serde_json::to_string(&candidate)
-                .map(|s| s.len())
-                .unwrap_or(usize::MAX);
-            if exact <= max_elem_bytes {
-                out.push(candidate);
-                text = &text[end..];
-                break;
-            }
-            let Some((prev_idx, _)) = text[..end].char_indices().next_back() else {
-                out.push(candidate);
-                text = &text[end..];
-                break;
-            };
-            if prev_idx == 0 {
-                out.push(candidate);
-                text = &text[end..];
-                break;
-            }
-            end = prev_idx;
-        }
+        out.push(DiffLine {
+            syntax_notes: Vec::new(),
+            kind,
+            text: text[..split_at].to_string(),
+        });
+        text = &text[split_at..];
+    }
+}
+
+fn push_paged_diff_line(
+    pages: &mut Vec<Vec<DiffLine>>,
+    cur: &mut Vec<DiffLine>,
+    cur_bytes: &mut usize,
+    line: DiffLine,
+    elem_bytes: usize,
+) {
+    let sep = usize::from(!cur.is_empty());
+    if !cur.is_empty() && *cur_bytes + sep + elem_bytes > DIFF_PAGE_BYTES {
+        pages.push(std::mem::take(cur));
+        *cur_bytes = 2 + elem_bytes;
+        cur.push(line);
+    } else {
+        *cur_bytes += sep + elem_bytes;
+        cur.push(line);
     }
 }
 
@@ -938,32 +972,27 @@ fn paginate_diff_lines(all_lines: Vec<DiffLine>) -> Vec<Vec<DiffLine>> {
         return vec![Vec::new()];
     }
     let max_elem_bytes = DIFF_PAGE_BYTES - 2;
-    let mut bounded = Vec::with_capacity(all_lines.len());
-    for line in all_lines {
-        let elem_bytes = serde_json::to_string(&line)
-            .map(|s| s.len())
-            .unwrap_or(usize::MAX);
-        if elem_bytes <= max_elem_bytes {
-            bounded.push(line);
-        } else {
-            push_chunked_diff_lines_with_limit(&mut bounded, line.kind, &line.text, max_elem_bytes);
-        }
-    }
-
     let mut pages = Vec::new();
     let mut cur: Vec<DiffLine> = Vec::new();
     let mut cur_bytes = 2usize; // JSON array `[` + `]`
+    let mut overflow_chunks = Vec::new();
 
-    for line in bounded {
-        let elem_bytes = serde_json::to_string(&line).map(|s| s.len()).unwrap_or(0);
-        let sep = usize::from(!cur.is_empty());
-        if !cur.is_empty() && cur_bytes + sep + elem_bytes > DIFF_PAGE_BYTES {
-            pages.push(std::mem::take(&mut cur));
-            cur_bytes = 2 + elem_bytes;
-            cur.push(line);
+    for line in all_lines {
+        let elem_bytes = diff_line_json_bytes(&line).unwrap_or(usize::MAX);
+        if elem_bytes <= max_elem_bytes {
+            push_paged_diff_line(&mut pages, &mut cur, &mut cur_bytes, line, elem_bytes);
         } else {
-            cur_bytes += sep + elem_bytes;
-            cur.push(line);
+            overflow_chunks.clear();
+            push_chunked_diff_lines_with_limit(
+                &mut overflow_chunks,
+                line.kind,
+                &line.text,
+                max_elem_bytes,
+            );
+            for chunk in overflow_chunks.drain(..) {
+                let chunk_bytes = diff_line_json_bytes(&chunk).unwrap_or(0);
+                push_paged_diff_line(&mut pages, &mut cur, &mut cur_bytes, chunk, chunk_bytes);
+            }
         }
     }
     if !cur.is_empty() {
@@ -2729,6 +2758,252 @@ mod tests {
                 shown: unique_shown,
                 full: unique_full,
             }]
+        );
+    }
+
+    #[test]
+    fn single_pass_sizing_matches_serde_json_to_vec_exact_lengths() {
+        let samples = [
+            "",
+            "plain ascii line",
+            r#"quotes " and \ backslashes"#,
+            "\x00\x01\x07\x08\x09\x0a\x0b\x0c\x0d\x1f\x20\x7f",
+            "unicode: café 日本語 🚀",
+        ];
+        for kind in [
+            DiffLineKind::Context,
+            DiffLineKind::Added,
+            DiffLineKind::Removed,
+        ] {
+            for text in samples {
+                let unannotated = DiffLine {
+                    kind,
+                    text: text.to_string(),
+                    syntax_notes: Vec::new(),
+                };
+                let expected = serde_json::to_vec(&unannotated).unwrap().len();
+                let formula = diff_line_wrapper_bytes(kind)
+                    + text.chars().map(json_escaped_char_len).sum::<usize>();
+                assert_eq!(formula, expected, "formula mismatch for {kind:?} {text:?}");
+                assert_eq!(
+                    diff_line_json_bytes(&unannotated),
+                    Some(expected),
+                    "CountingWriter mismatch for {kind:?} {text:?}"
+                );
+            }
+        }
+
+        let annotated = DiffLine {
+            kind: DiffLineKind::Added,
+            text: "let x = \"hello\\nworld\";".to_string(),
+            syntax_notes: vec![
+                rocky_proto::pipe::DiffSyntaxNote {
+                    concept: 3,
+                    span: [0, 3],
+                    symbol: None,
+                },
+                rocky_proto::pipe::DiffSyntaxNote {
+                    concept: 12,
+                    span: [4, 5],
+                    symbol: Some([4, 5]),
+                },
+            ],
+        };
+        assert_eq!(
+            diff_line_json_bytes(&annotated),
+            Some(serde_json::to_vec(&annotated).unwrap().len())
+        );
+    }
+
+    #[test]
+    fn paginate_diff_lines_matches_serde_json_page_budget_with_annotated_and_oversized_lines() {
+        let mut lines = Vec::new();
+        for i in 0..800usize {
+            let kind = match i % 3 {
+                0 => DiffLineKind::Context,
+                1 => DiffLineKind::Added,
+                _ => DiffLineKind::Removed,
+            };
+            let text = format!("line {i}: \"quote\" \\ \t \x01 café 🚀 {}", "x".repeat(40));
+            let syntax_notes = if kind == DiffLineKind::Added && i % 7 == 1 {
+                vec![rocky_proto::pipe::DiffSyntaxNote {
+                    concept: 2,
+                    span: [0, 4],
+                    symbol: Some([5, 6]),
+                }]
+            } else {
+                Vec::new()
+            };
+            lines.push(DiffLine {
+                kind,
+                text,
+                syntax_notes,
+            });
+        }
+        // Oversized annotated line that exceeds DIFF_PAGE_BYTES - 2 and must be chunked.
+        lines.push(DiffLine {
+            kind: DiffLineKind::Added,
+            text: "\"".repeat(DIFF_PAGE_BYTES / 2 + 100),
+            syntax_notes: vec![rocky_proto::pipe::DiffSyntaxNote {
+                concept: 1,
+                span: [0, 1],
+                symbol: None,
+            }],
+        });
+
+        let pages = paginate_diff_lines(lines.clone());
+        assert!(pages.len() >= 3);
+        for (idx, page) in pages.iter().enumerate() {
+            let wire_len = serde_json::to_vec(page).unwrap().len();
+            assert!(
+                wire_len <= DIFF_PAGE_BYTES,
+                "page {idx} exceeded DIFF_PAGE_BYTES: {wire_len} > {DIFF_PAGE_BYTES}"
+            );
+        }
+
+        // Reference two-pass packer using serde_json::to_vec to verify exact page equivalence.
+        let max_elem_bytes = DIFF_PAGE_BYTES - 2;
+        let mut ref_bounded = Vec::new();
+        for line in lines {
+            if serde_json::to_vec(&line).unwrap().len() <= max_elem_bytes {
+                ref_bounded.push(line);
+            } else {
+                push_chunked_diff_lines_with_limit(
+                    &mut ref_bounded,
+                    line.kind,
+                    &line.text,
+                    max_elem_bytes,
+                );
+            }
+        }
+        let mut ref_pages = Vec::new();
+        let mut cur = Vec::new();
+        let mut cur_bytes = 2usize;
+        for line in ref_bounded {
+            let elem_bytes = serde_json::to_vec(&line).unwrap().len();
+            let sep = usize::from(!cur.is_empty());
+            if !cur.is_empty() && cur_bytes + sep + elem_bytes > DIFF_PAGE_BYTES {
+                ref_pages.push(std::mem::take(&mut cur));
+                cur_bytes = 2 + elem_bytes;
+                cur.push(line);
+            } else {
+                cur_bytes += sep + elem_bytes;
+                cur.push(line);
+            }
+        }
+        if !cur.is_empty() {
+            ref_pages.push(cur);
+        }
+        assert_eq!(pages, ref_pages);
+    }
+
+    #[test]
+    fn build_block_diff_pages_with_and_page_reply_match_build_block_diff_with() {
+        let before = (0..600)
+            .map(|i| format!("let before_{i} = \"value_{i}\";\n"))
+            .collect::<String>();
+        let after = (0..600)
+            .map(|i| format!("let after_{i} = \"value_{i}\";\n"))
+            .collect::<String>();
+        let card = test_card(
+            "pages-split",
+            vec![test_block(
+                1,
+                "src/lib.rs",
+                None,
+                Some("old"),
+                Some("new"),
+                true,
+            )],
+        );
+        let reader = |sha: &str| {
+            ObjectRead::Text(if sha == "old" {
+                before.clone()
+            } else {
+                after.clone()
+            })
+        };
+
+        let pages = build_block_diff_pages_with(&card, 1, true, PackCoverage::all(), reader)
+            .expect("expected pages");
+        assert!(pages.len() >= 2);
+
+        for p in 0..=pages.len() as u32 {
+            let via_split = build_block_diff_page_reply(99, &pages, p);
+            let via_full =
+                build_block_diff_with(99, &card, 1, p, true, PackCoverage::all(), reader);
+            assert_eq!(via_split, via_full);
+        }
+
+        // Out-of-range page returns empty lines with total pages count.
+        let oob = build_block_diff_page_reply(100, &pages, pages.len() as u32);
+        assert_eq!(
+            oob,
+            ServerMsg::BlockDiff {
+                id: 100,
+                lines: Vec::new(),
+                page: pages.len() as u32,
+                pages: pages.len() as u32,
+                missing: false,
+            }
+        );
+
+        // Missing object returns None.
+        assert!(
+            build_block_diff_pages_with(&card, 1, true, PackCoverage::all(), |_| {
+                ObjectRead::Missing
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_paginate_diff_lines_large_synthetic_diff() {
+        let mut lines = Vec::with_capacity(6_000);
+        for i in 0..6_000usize {
+            let kind = match i % 3 {
+                0 => DiffLineKind::Context,
+                1 => DiffLineKind::Added,
+                _ => DiffLineKind::Removed,
+            };
+            let text = format!(
+                "    let value_{i} = \"escaped \\\"quote\\\" and \\\\ slash {i}\"; // line {i}"
+            );
+            let syntax_notes = if kind == DiffLineKind::Added && i % 15 == 1 {
+                vec![rocky_proto::pipe::DiffSyntaxNote {
+                    concept: 1,
+                    span: [4, 7],
+                    symbol: Some([8, 15]),
+                }]
+            } else {
+                Vec::new()
+            };
+            lines.push(DiffLine {
+                kind,
+                text,
+                syntax_notes,
+            });
+        }
+
+        let warmup = paginate_diff_lines(lines.clone());
+        let page_count = warmup.len();
+
+        let iterations = 20u32;
+        let start = std::time::Instant::now();
+        let mut total_pages = 0usize;
+        for _ in 0..iterations {
+            total_pages += paginate_diff_lines(lines.clone()).len();
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(total_pages, page_count * iterations as usize);
+        println!(
+            "bench_paginate_diff_lines: lines={} pages={} iterations={} total_ms={:.3} per_iter_ms={:.3}",
+            lines.len(),
+            page_count,
+            iterations,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         );
     }
 }
