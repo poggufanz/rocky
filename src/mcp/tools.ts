@@ -7,6 +7,7 @@ import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHi
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
 import { discoverRelatedAndRepoInvariants, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry } from "../core/dictionary.js";
 import { evaluateRationaleStanding, foldRationaleLifecycle, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
+import { loadRepoInvariants, promotedInvariantIds } from "../core/invariants.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
 import { buildProblems, selectProblemEntries, type ProblemEntry } from "../core/attempts.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -46,8 +47,8 @@ import {
   type Truncation,
 } from "./privacy.js";
 import { gitProvenanceChain, resolveGitDiff } from "../core/git-diff.js";
-import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isKnownPathPlatform, isSafeNonNegativeInteger, MAX_MEMORY_FILE_BYTES, maxSupportedMemoryRecords, parseMemoryRecord } from "../core/memory-read.js";
-import type { FailureRecord, FixRecord, LinkConfidence, MemoryCoverage, MemoryRecord, TripleRecord } from "../core/memory-read.js";
+import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isKnownPathPlatform, isSafeNonNegativeInteger, MAX_GIT_SNAPSHOT_CHARS, MAX_MEMORY_FILE_BYTES, MAX_RATIONALE_FILE_CHARS, maxSupportedMemoryRecords, parseMemoryRecord } from "../core/memory-read.js";
+import type { ExplainRecord, FailureRecord, FixRecord, GitAnchor, LinkConfidence, MemoryCoverage, MemoryRecord, TripleRecord } from "../core/memory-read.js";
 
 /** Versioned catalog used by MCP discovery and setup health. */
 const MCP_WRITE_TOOL_NAMES = Object.freeze(["note_expectation"] as const);
@@ -1320,6 +1321,69 @@ function safeProviderFixRecord(value: unknown, knownKind?: unknown): FixRecord |
   }
 }
 
+/** Snapshot a custom explain record before it reaches the projection boundary. */
+function safeProviderExplainRecord(value: unknown, knownKind?: unknown): ExplainRecord | undefined {
+  try {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+    const raw = value as Record<string, unknown>;
+    const kind = knownKind === undefined ? raw.kind : knownKind;
+    if (kind !== "explain") return undefined;
+    if (raw.v !== 1) return undefined;
+    const idValue = boundedProviderText(raw.id, 512, MAX_FIELD_BYTES);
+    if (!idValue.valid || idValue.value.length === 0 || /[\u0000-\u001f\u007f-\u009f]/u.test(idValue.value)) return undefined;
+    const ts = raw.ts;
+    if (!isSafeNonNegativeInteger(ts)) return undefined;
+    const cwd = boundedProviderText(raw.cwd, MAX_FIELD_BYTES * 2, MAX_FIELD_BYTES * 2);
+    const path = boundedProviderText(raw.path, MAX_RATIONALE_FILE_CHARS, MAX_RATIONALE_FILE_CHARS);
+    const source = boundedProviderText(raw.source, MAX_FIELD_BYTES * 2, MAX_FIELD_BYTES * 2);
+    const code = boundedProviderText(raw.code, MAX_FIELD_BYTES * 2, MAX_FIELD_BYTES * 2);
+    const business = boundedProviderText(raw.business, MAX_FIELD_BYTES * 2, MAX_FIELD_BYTES * 2);
+    if (!cwd.valid || cwd.value.length === 0 ||
+        !path.valid || path.value.length === 0 ||
+        !source.valid || source.value.length === 0 ||
+        !code.valid || code.value.length === 0 ||
+        !business.valid || business.value.length === 0) return undefined;
+    const snippet = optionalProviderText(raw.snippet, MAX_FIELD_BYTES * 2, MAX_FIELD_BYTES * 2);
+    if (!snippet.valid || (snippet.value !== undefined && snippet.value.length === 0)) return undefined;
+    const contentHash = optionalProviderText(raw.contentHash, MAX_FIELD_BYTES * 2, MAX_FIELD_BYTES * 2);
+    if (!contentHash.valid || (contentHash.value !== undefined && contentHash.value.length === 0)) return undefined;
+    let git: GitAnchor | undefined;
+    const rawGit = raw.git;
+    if (rawGit !== undefined) {
+      if (typeof rawGit !== "object" || rawGit === null || Array.isArray(rawGit)) return undefined;
+      const gitObj = rawGit as Record<string, unknown>;
+      const base = optionalProviderText(gitObj.base, 256, 256);
+      if (!base.valid || (base.value !== undefined && base.value.length === 0)) return undefined;
+      const dirtyValue = gitObj.dirty;
+      if (dirtyValue !== undefined && typeof dirtyValue !== "boolean") return undefined;
+      const snapshot = optionalProviderText(gitObj.snapshot, MAX_GIT_SNAPSHOT_CHARS, MAX_GIT_SNAPSHOT_CHARS);
+      if (!snapshot.valid || (snapshot.value !== undefined && snapshot.value.length === 0)) return undefined;
+      if (base.value === undefined && dirtyValue === undefined && snapshot.value === undefined) return undefined;
+      git = {
+        ...(base.value === undefined ? {} : { base: base.value }),
+        ...(dirtyValue === undefined ? {} : { dirty: dirtyValue }),
+        ...(snapshot.value === undefined ? {} : { snapshot: snapshot.value }),
+      };
+    }
+    return {
+      kind: "explain",
+      id: idValue.value,
+      ts,
+      v: 1,
+      cwd: cwd.value,
+      path: path.value,
+      source: source.value,
+      code: code.value,
+      business: business.value,
+      ...(snippet.value === undefined ? {} : { snippet: snippet.value }),
+      ...(contentHash.value === undefined ? {} : { contentHash: contentHash.value }),
+      ...(git === undefined ? {} : { git }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function boundedProviderTriples(value: ReturnType<typeof boundedProviderArray>): { candidates: TripleRecord[]; malformed: boolean; truncated: boolean } {
   const candidates: TripleRecord[] = [];
   let malformed = !value.valid;
@@ -2491,6 +2555,8 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ? safeProviderFailureRecord(record, recordKind, origin, true)
                 : recordKind === "fix"
                 ? safeProviderFixRecord(record, recordKind)
+                : recordKind === "explain"
+                ? safeProviderExplainRecord(record, recordKind)
                 : undefined;
               if (normalized === undefined || normalized.kind === "note") return notFoundResult(coverage);
               let rationaleStanding: RationaleStanding | undefined;
@@ -2501,7 +2567,18 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 );
                 const lifecycle = foldRationaleLifecycle(snapshot?.records ?? [normalized]);
                 rationaleStanding = safeProjection(
-                  () => evaluateRationaleStanding(normalized, lifecycle, normalized.cwd || process.cwd(), new Map()),
+                  () => {
+                    const effectiveCwd = normalized.cwd || process.cwd();
+                    const standing = evaluateRationaleStanding(normalized, lifecycle, effectiveCwd, new Map());
+                    const repo = loadRepoInvariants(effectiveCwd);
+                    const promotedToRepo = promotedInvariantIds(repo?.notes).has(normalized.id);
+                    if (!promotedToRepo) return standing;
+                    return {
+                      ...standing,
+                      hidden: true,
+                      lifecycle: { ...standing.lifecycle, promoted: true },
+                    };
+                  },
                   undefined,
                 );
               }
