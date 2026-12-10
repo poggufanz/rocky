@@ -144,7 +144,8 @@ export interface RationaleStanding {
 }
 
 const EXCLUSIVE_QUANTIFIER_RE = /(?<!-)\b(?:only|never|always|exclusively|solely|must\s+not|do\s+not\s+include|hanya)\b/iu;
-const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|(?:^|\/)test_[^/]+\.[^./]+$|[._](?:test|spec)\.[^./]+$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs|e2e|integration)\/|(?:^|\/)test_[^/]+\.[^./]+$|[._-](?:test|spec)\.[^./]+$/i;
+const CAMEL_TEST_SUFFIX_RE = /[a-z0-9](?:Test|Tests|Spec|Specs)\.[^./]+$/;
 const MISSING_FILE: CachedFileRead = { exists: false, content: "", lines: [] };
 
 export function findExclusiveQuantifier(text: string): string | undefined {
@@ -157,7 +158,8 @@ export function hasExclusiveQuantifier(text: string): boolean {
 }
 
 export function isTestFilePath(path: string): boolean {
-  return TEST_FILE_RE.test(path.includes("\\") ? path.replace(/\\/gu, "/") : path);
+  const normalized = path.includes("\\") ? path.replace(/\\/gu, "/") : path;
+  return TEST_FILE_RE.test(normalized) || CAMEL_TEST_SUFFIX_RE.test(normalized);
 }
 
 function isAsciiWordChar(code: number): boolean {
