@@ -39,7 +39,12 @@
  */
 
 import { createOllamaClient } from "./ollama.js";
-import { isOpenRouterEndpoint, validateByokEndpoint } from "./byok-endpoint.js";
+import {
+  fetchPinnedByok,
+  InvalidByokEndpointError,
+  isOpenRouterEndpoint,
+  validateByokEndpointWithDns,
+} from "./byok-endpoint.js";
 import { buildChatStructure, extractCandidateRefs, validateChatStructure, type ChatEvidenceRef, type ChatStructure } from "./chat-structure.js";
 import { safeRenderChatText, safeRenderChatTrace, validateRenderedClaims, type ChatRenderFact } from "./chat-render.js";
 
@@ -369,11 +374,11 @@ async function byokFetchText(args: {
           { role: "user", content: args.prompt },
         ],
       };
-  const validated = validateByokEndpoint(args.endpoint);
+  const validated = await validateByokEndpointWithDns(args.endpoint);
   if (!validated.ok) {
-    throw new Error(validated.error);
+    throw new InvalidByokEndpointError(validated.error);
   }
-  const response = await fetch(validated.url.toString(), {
+  const response = await fetchPinnedByok(validated, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),

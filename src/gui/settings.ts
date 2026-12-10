@@ -22,6 +22,7 @@ import {
   InvalidByokEndpointError,
   normalizedEndpointOrigin,
   validateByokEndpoint,
+  validateByokEndpointWithDns,
 } from "../ai/byok-endpoint.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 
@@ -175,4 +176,24 @@ export function writeSettings(
     }
     throw error;
   }
+}
+
+/**
+ * Async wrapper around `writeSettings` that validates any non-empty BYOK
+ * endpoint with DNS resolution before persisting `gui.json`.
+ */
+export async function writeSettingsAsync(
+  patch: Partial<GuiSettings>,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<GuiSettings> {
+  if (typeof patch.endpoint === "string") {
+    const trimmed = patch.endpoint.trim();
+    if (trimmed.length > 0) {
+      const check = await validateByokEndpointWithDns(trimmed);
+      if (!check.ok) {
+        throw new InvalidByokEndpointError(check.error);
+      }
+    }
+  }
+  return writeSettings(patch, env);
 }
