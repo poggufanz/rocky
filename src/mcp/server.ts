@@ -138,7 +138,8 @@ export function createMcpMessageServer(deps: MessageServerDependencies): McpMess
     } catch (error) {
       if (!slot.cancelled) {
         if (error instanceof McpInvalidParamsError) {
-          response = protocolError(routed.id, JSON_RPC_ERROR.INVALID_PARAMS, "Invalid params");
+          const message = error.safeHint === undefined ? "Invalid params" : `Invalid params: ${error.safeHint}`;
+          response = protocolError(routed.id, JSON_RPC_ERROR.INVALID_PARAMS, message);
         } else {
           diagnostic(`MCP request ${String(routed.id)} failed: ${unexpectedDetail(error)}`);
           response = protocolError(routed.id, JSON_RPC_ERROR.INTERNAL_ERROR, "Internal error");

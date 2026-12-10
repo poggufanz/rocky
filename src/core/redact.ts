@@ -11,7 +11,22 @@ interface SecretDefinition {
     readonly quoted: number;
     readonly unquoted: number;
   };
+  /** Match against the line-preserving display view rather than the CR/LF-stripped view. */
+  readonly multiline?: boolean;
 }
+
+const PRIVATE_KEY_PEM_SOURCE =
+  "-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----" +
+  "(?:[ \\t]*(?:\\r\\n|\\n|\\r)" +
+  "(?:(?:[A-Za-z][A-Za-z0-9-]*:[^\\r\\n]*|[ \\t]*)(?:\\r\\n|\\n|\\r))*" +
+  "(?:[ \\t]*[A-Za-z0-9+/=]+[ \\t]*(?:\\r\\n|\\n|\\r))*" +
+  "(?:[ \\t]*(?:\\r\\n|\\n|\\r))*" +
+  "[ \\t]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?";
+
+const PEM_HEADER_LINE_RE =
+  /^(?:Proc-Type|DEK-Info|Content-Domain|Originator-[A-Za-z-]+|Issuer-[A-Za-z-]+|MIC-Info|Key-Info|Version|Comment|MessageID|Hash|Charset):/i;
+const PEM_BASE64_BODY_RE = /^(?:[A-Za-z0-9+/]+={0,2}|=[A-Za-z0-9+/]{4})$/;
+const PEM_PARTIAL_FOOTER_RE = /^-----END[A-Z0-9 -]*$/;
 
 const SECRET_DEFINITIONS: ReadonlyArray<SecretDefinition> = [
   {
@@ -25,8 +40,9 @@ const SECRET_DEFINITIONS: ReadonlyArray<SecretDefinition> = [
   {
     replacementLabel: "private key",
     detectionKind: "private key",
-    source: "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    source: PRIVATE_KEY_PEM_SOURCE,
     fragmentSource: "-----BEGIN[ A-Za-z0-9_-]*",
+    multiline: true,
   },
   {
     replacementLabel: "github token",
@@ -242,6 +258,8 @@ interface SecretBoundaryInput extends InvisibleControlStripResult {
   readonly displayText: string;
   readonly displayStarts: ReadonlyMap<number, number>;
   readonly displayEnds: ReadonlyMap<number, number>;
+  readonly matchingStarts: ReadonlyMap<number, number>;
+  readonly matchingEnds: ReadonlyMap<number, number>;
   readonly logicalControls: readonly { readonly offset: number; readonly character: string }[];
 }
 
@@ -281,6 +299,8 @@ function normalizeSecretBoundaryInput(text: string): SecretBoundaryInput {
       removedOffsets: new Set<number>(),
       displayStarts: new Map<number, number>(),
       displayEnds: new Map<number, number>(),
+      matchingStarts: new Map<number, number>(),
+      matchingEnds: new Map<number, number>(),
       logicalControls: [],
     };
   }
@@ -290,6 +310,8 @@ function normalizeSecretBoundaryInput(text: string): SecretBoundaryInput {
   const removedOffsets = new Set<number>();
   const displayStarts = new Map<number, number>();
   const displayEnds = new Map<number, number>();
+  const matchingStarts = new Map<number, number>();
+  const matchingEnds = new Map<number, number>();
   const logicalControls: Array<{ offset: number; character: string }> = [];
   let sourceOffset = 0;
   let matchingOffset = 0;
@@ -339,11 +361,13 @@ function normalizeSecretBoundaryInput(text: string): SecretBoundaryInput {
     }
 
     displayStarts.set(matchingOffset, displayOffset);
+    matchingStarts.set(displayOffset, matchingOffset);
     matching.push(character);
     display.push(character);
     matchingOffset += character.length;
     displayOffset += character.length;
     displayEnds.set(matchingOffset, displayOffset);
+    matchingEnds.set(displayOffset, matchingOffset);
     sourceOffset += character.length;
   }
 
@@ -353,6 +377,8 @@ function normalizeSecretBoundaryInput(text: string): SecretBoundaryInput {
     removedOffsets,
     displayStarts,
     displayEnds,
+    matchingStarts,
+    matchingEnds,
     logicalControls,
   };
 }
@@ -428,6 +454,7 @@ function hasTrailingBoundary(text: string, end: number): boolean {
 
 type MatchShape =
   | { readonly kind: "standalone" }
+  | { readonly kind: "multiline" }
   | {
       readonly kind: "assignment";
       readonly quoted: boolean;
@@ -456,17 +483,142 @@ function matchShape(definition: SecretDefinition, match: RegExpMatchArray): Matc
     : { kind: "assignment", quoted, valueStart };
 }
 
-function collectReplacements(text: string, context: SecretBoundaryContext): Replacement[] {
+function consumeLineBreak(text: string, offset: number): number | undefined {
+  let cursor = offset;
+  while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) cursor += 1;
+  if (cursor >= text.length) return undefined;
+  if (text[cursor] === "\r") {
+    return text[cursor + 1] === "\n" ? cursor + 2 : cursor + 1;
+  }
+  if (text[cursor] === "\n") return cursor + 1;
+  return undefined;
+}
+
+function readDisplayLine(text: string, lineStart: number): {
+  readonly lineEnd: number;
+  readonly trimmedStart: number;
+  readonly trimmedEnd: number;
+} {
+  let lineEnd = lineStart;
+  while (lineEnd < text.length && text[lineEnd] !== "\r" && text[lineEnd] !== "\n") {
+    lineEnd += 1;
+  }
+  let trimmedStart = lineStart;
+  while (trimmedStart < lineEnd && (text[trimmedStart] === " " || text[trimmedStart] === "\t")) {
+    trimmedStart += 1;
+  }
+  let trimmedEnd = lineEnd;
+  while (trimmedEnd > trimmedStart && (text[trimmedEnd - 1] === " " || text[trimmedEnd - 1] === "\t")) {
+    trimmedEnd -= 1;
+  }
+  return { lineEnd, trimmedStart, trimmedEnd };
+}
+
+function isTruncatedPemBodyLine(line: string, atEof: boolean, sawBase64: boolean): boolean {
+  if (line.length === 0 || !PEM_BASE64_BODY_RE.test(line)) return false;
+  if (line.length >= 16) return true;
+  if (line.includes("+") || line.includes("/") || line.includes("=")) return true;
+  if (sawBase64 && atEof) return true;
+  if (line.length < 4) return false;
+  let hasDigit = false;
+  let hasLower = false;
+  let hasUpperAfterFirst = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const code = line.charCodeAt(index);
+    if (code >= 0x30 && code <= 0x39) hasDigit = true;
+    else if (code >= 0x61 && code <= 0x7a) hasLower = true;
+    else if (code >= 0x41 && code <= 0x5a && index > 0) hasUpperAfterFirst = true;
+  }
+  return hasDigit || hasUpperAfterFirst || !hasLower;
+}
+
+/**
+ * Extend a footer-less `-----BEGIN ... PRIVATE KEY-----` match across any
+ * following PEM metadata headers, base64-shaped body lines, and a trailing
+ * partial `-----END` footer at EOF.
+ */
+function extendTruncatedPemEnd(displayText: string, headerEnd: number): number {
+  let cursor = headerEnd;
+  let lastConsumed = headerEnd;
+  let pendingLineStart: number | undefined;
+
+  // Phase 1: optional RFC 1421 / armor header lines and intervening blank lines.
+  for (;;) {
+    const nextLineStart = consumeLineBreak(displayText, cursor);
+    if (nextLineStart === undefined) return lastConsumed;
+    const { lineEnd, trimmedStart, trimmedEnd } = readDisplayLine(displayText, nextLineStart);
+    const trimmed = displayText.slice(trimmedStart, trimmedEnd);
+    if (trimmed.length === 0) {
+      cursor = lineEnd;
+      continue;
+    }
+    if (PEM_HEADER_LINE_RE.test(trimmed)) {
+      cursor = lineEnd;
+      lastConsumed = trimmedEnd;
+      continue;
+    }
+    pendingLineStart = nextLineStart;
+    break;
+  }
+
+  // Phase 2: base64-shaped body lines and an optional partial END footer at EOF.
+  let sawBase64 = false;
+  for (;;) {
+    const lineStart = pendingLineStart ?? consumeLineBreak(displayText, cursor);
+    pendingLineStart = undefined;
+    if (lineStart === undefined) break;
+    const { lineEnd, trimmedStart, trimmedEnd } = readDisplayLine(displayText, lineStart);
+    const trimmed = displayText.slice(trimmedStart, trimmedEnd);
+    const atEof = lineEnd === displayText.length;
+    if (isTruncatedPemBodyLine(trimmed, atEof, sawBase64)) {
+      sawBase64 = true;
+      cursor = lineEnd;
+      lastConsumed = trimmedEnd;
+      continue;
+    }
+    if (sawBase64 && atEof && PEM_PARTIAL_FOOTER_RE.test(trimmed)) {
+      lastConsumed = trimmedEnd;
+    }
+    break;
+  }
+
+  return lastConsumed;
+}
+
+function collectReplacements(input: SecretBoundaryInput, context: SecretBoundaryContext): Replacement[] {
+  const text = input.text;
   const removedOffsets = context.removedOffsets;
   const full: Replacement[] = [];
   for (let order = 0; order < SECRET_BOUNDARY_FREE_PATTERNS.length; order += 1) {
     const [kind, re] = SECRET_BOUNDARY_FREE_PATTERNS[order] as [string, RegExp];
+    const definition = SECRET_DEFINITIONS[order];
+    if (!definition) continue;
+
+    if (definition.multiline) {
+      for (const match of input.displayText.matchAll(re)) {
+        const dStart = match.index ?? 0;
+        const matched = match[0] ?? "";
+        let dEnd = dStart + matched.length;
+        if (!matched.includes("-----END ")) {
+          dEnd = extendTruncatedPemEnd(input.displayText, dEnd);
+        }
+        const start = input.matchingStarts.get(dStart);
+        const end = input.matchingEnds.get(dEnd);
+        if (start === undefined || end === undefined) continue;
+        const normalLeading = !definition.leadingBoundary || hasLeadingBoundary(text, start);
+        const normalTrailing = !definition.trailingBoundary || hasTrailingBoundary(text, end);
+        const hasRecordedLeading = !definition.leadingBoundary || removedOffsets.has(start);
+        const hasRecordedTrailing = !definition.trailingBoundary || removedOffsets.has(end);
+        if ((!normalTrailing && !hasRecordedTrailing) || (!normalLeading && !hasRecordedLeading)) continue;
+        full.push({ start, end, value: `[redacted ${kind}]`, order, shape: { kind: "multiline" } });
+      }
+      continue;
+    }
+
     for (const match of text.matchAll(re)) {
       const start = match.index ?? 0;
       const matched = match[0] ?? "";
       const rawEnd = start + matched.length;
-      const definition = SECRET_DEFINITIONS[order];
-      if (!definition) continue;
       // Keep all contiguous normalized token-body characters: an invisible
       // split followed by more body text is ambiguous, so never expose tail.
       const end = rawEnd;
@@ -530,6 +682,8 @@ export function hasSecretRedaction(text: string, mayBeTruncated = false): boolea
 }
 
 function preserveLogicalControls(replacement: Replacement, input: SecretBoundaryInput): Replacement {
+  const { shape } = replacement;
+  if (shape.kind === "multiline") return replacement;
   const controls = input.logicalControls.filter(
     (control) => control.offset > replacement.start && control.offset < replacement.end,
   );
@@ -538,8 +692,8 @@ function preserveLogicalControls(replacement: Replacement, input: SecretBoundary
   return {
     ...replacement,
     value: replacement.value + controls.map((control) => {
-      const ambiguousValueContinuation = replacement.shape.kind === "standalone"
-        || (!replacement.shape.quoted && control.offset >= replacement.shape.valueStart);
+      const ambiguousValueContinuation = shape.kind === "standalone"
+        || (!shape.quoted && control.offset >= shape.valueStart);
       return control.character + (ambiguousValueContinuation ? AMBIGUOUS_SECRET_CONTINUATION : "");
     }).join(""),
   };
@@ -554,7 +708,7 @@ function preserveLogicalControls(replacement: Replacement, input: SecretBoundary
  */
 export function redactSecretsAtBoundary(text: string, options: SecretBoundaryOptions = {}): string {
   const normalized = normalizeSecretBoundaryInput(text);
-  const replacements = collectReplacements(normalized.text, {
+  const replacements = collectReplacements(normalized, {
     removedOffsets: normalized.removedOffsets,
     mayBeTruncated: options.mayBeTruncated,
   })

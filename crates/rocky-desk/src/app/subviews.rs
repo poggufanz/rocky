@@ -392,6 +392,8 @@ pub(super) struct SidebarView {
     nav: Rc<RefCell<Option<SidebarNavigation>>>,
     #[cfg(test)]
     pub(super) renders: usize,
+    #[cfg(test)]
+    pub(super) sync_invalidations: usize,
 }
 
 impl SidebarView {
@@ -409,6 +411,8 @@ impl SidebarView {
             nav,
             #[cfg(test)]
             renders: 0,
+            #[cfg(test)]
+            sync_invalidations: 0,
         }
     }
 
@@ -416,6 +420,10 @@ impl SidebarView {
         let changed = self.key.as_ref() != Some(&next);
         self.projects = projects;
         if changed {
+            #[cfg(test)]
+            {
+                self.sync_invalidations += 1;
+            }
             self.key = Some(next);
         }
         changed
@@ -518,6 +526,10 @@ pub(super) struct ActivityFeedView {
     #[cfg(test)]
     pub(super) renders: usize,
     #[cfg(test)]
+    pub(super) sync_invalidations: usize,
+    #[cfg(test)]
+    pub(super) remeasure_splices: usize,
+    #[cfg(test)]
     pub(super) last_rendered_item_count: Rc<std::cell::Cell<usize>>,
 }
 
@@ -542,6 +554,10 @@ impl ActivityFeedView {
             last_inbox_rev: 0,
             #[cfg(test)]
             renders: 0,
+            #[cfg(test)]
+            sync_invalidations: 0,
+            #[cfg(test)]
+            remeasure_splices: 0,
             #[cfg(test)]
             last_rendered_item_count: Rc::new(std::cell::Cell::new(0)),
         }
@@ -592,6 +608,10 @@ impl ActivityFeedView {
                 .borrow_mut()
                 .retain(|id, _| nav.rows.binary_search(id).is_ok() || nav.rows.contains(id));
         } else if remeasure_needed && !self.items.is_empty() {
+            #[cfg(test)]
+            {
+                self.remeasure_splices += 1;
+            }
             let top = self.list_state.logical_scroll_top();
             self.list_state
                 .splice(0..self.items.len(), self.items.len());
@@ -601,6 +621,10 @@ impl ActivityFeedView {
         self.last_syntax_rev = next.syntax_rev;
         self.last_inbox_rev = next.inbox_rev;
         if changed {
+            #[cfg(test)]
+            {
+                self.sync_invalidations += 1;
+            }
             self.key = Some(next);
         }
         changed
@@ -817,6 +841,8 @@ pub(super) struct InspectorView {
     key: Option<InspectorKey>,
     #[cfg(test)]
     pub(super) renders: usize,
+    #[cfg(test)]
+    pub(super) sync_invalidations: usize,
 }
 
 impl InspectorView {
@@ -826,12 +852,18 @@ impl InspectorView {
             key: None,
             #[cfg(test)]
             renders: 0,
+            #[cfg(test)]
+            sync_invalidations: 0,
         }
     }
 
     pub(super) fn sync(&mut self, next: InspectorKey) -> bool {
         if self.key.as_ref() == Some(&next) {
             return false;
+        }
+        #[cfg(test)]
+        {
+            self.sync_invalidations += 1;
         }
         self.key = Some(next);
         true

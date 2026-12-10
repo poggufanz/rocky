@@ -67,6 +67,8 @@ struct SecretDefinition {
     trailing_boundary: bool,
     fragment_source: &'static str,
     assignment: bool,
+    /// Match against the line-preserving display view rather than the CR/LF-stripped view.
+    multiline: bool,
     /// Literals every full and fragment match contains at least one of, matched
     /// as written. A family without any of them in the text cannot match.
     anchors: &'static [&'static str],
@@ -108,7 +110,7 @@ impl SecretDefinition {
 /// same characters whether or not the engine's own `\s` is Unicode-aware.
 /// Case-insensitive keywords use a scoped ASCII-only flag; there is no global
 /// `(?i)`.
-static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
+static SECRET_DEFINITIONS: [SecretDefinition; 10] = [
     SecretDefinition {
         label: "aws access key",
         source: r"AKIA[0-9A-Z]{16}",
@@ -116,6 +118,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         trailing_boundary: true,
         fragment_source: r"AKIA[0-9A-Z]{8,}",
         assignment: false,
+        multiline: false,
         anchors: &["AKIA"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
@@ -123,11 +126,19 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
     },
     SecretDefinition {
         label: "private key",
-        source: r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        source: concat!(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+            r"(?:[ \t]*(?:\r\n|\n|\r)",
+            r"(?:(?:[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[ \t]*)(?:\r\n|\n|\r))*",
+            r"(?:[ \t]*[A-Za-z0-9+/=]+[ \t]*(?:\r\n|\n|\r))*",
+            r"(?:[ \t]*(?:\r\n|\n|\r))*",
+            r"[ \t]*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)?",
+        ),
         leading_boundary: false,
         trailing_boundary: false,
         fragment_source: r"-----BEGIN[ A-Za-z0-9_-]*",
         assignment: false,
+        multiline: true,
         anchors: &["-----BEGIN"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
@@ -140,7 +151,21 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         trailing_boundary: true,
         fragment_source: r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}",
         assignment: false,
+        multiline: false,
         anchors: &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+        lowercase_anchors: &[],
+        full: OnceLock::new(),
+        fragment: OnceLock::new(),
+    },
+    SecretDefinition {
+        label: "gitlab token",
+        source: r"glpat-[A-Za-z0-9_-]{8,}",
+        leading_boundary: true,
+        trailing_boundary: true,
+        fragment_source: r"glpat-[A-Za-z0-9_-]{4,}",
+        assignment: false,
+        multiline: false,
+        anchors: &["glpat-"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
         fragment: OnceLock::new(),
@@ -152,6 +177,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         trailing_boundary: true,
         fragment_source: r"xox[baprs]-[A-Za-z0-9-]{4,}",
         assignment: false,
+        multiline: false,
         anchors: &["xox"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
@@ -164,6 +190,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         trailing_boundary: true,
         fragment_source: r"sk-ant-[A-Za-z0-9_-]{3,}",
         assignment: false,
+        multiline: false,
         anchors: &["sk-ant-"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
@@ -176,6 +203,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         trailing_boundary: true,
         fragment_source: r"sk-[A-Za-z0-9_-]{3,}",
         assignment: false,
+        multiline: false,
         anchors: &["sk-"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
@@ -188,6 +216,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
         trailing_boundary: true,
         fragment_source: r"npm_[A-Za-z0-9_]{8,}",
         assignment: false,
+        multiline: false,
         anchors: &["npm_"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
@@ -216,6 +245,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
             r#"]*)"#,
         ),
         assignment: true,
+        multiline: false,
         anchors: &[],
         lowercase_anchors: &["password", "secret"],
         full: OnceLock::new(),
@@ -248,6 +278,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 9] = [
             r#"]*)"#,
         ),
         assignment: true,
+        multiline: false,
         anchors: &[],
         lowercase_anchors: &["token", "api", "authorization"],
         full: OnceLock::new(),
@@ -390,6 +421,10 @@ struct NormalizedInput {
     display_starts: HashMap<usize, usize>,
     /// Matching-view byte offset to display-view byte offset, per kept end.
     display_ends: HashMap<usize, usize>,
+    /// Display-view byte offset to matching-view byte offset, per kept start.
+    matching_starts: HashMap<usize, usize>,
+    /// Display-view byte offset to matching-view byte offset, per kept end.
+    matching_ends: HashMap<usize, usize>,
     /// Removed CR/LF/TAB characters and their matching-view byte offsets.
     logical_controls: Vec<(usize, char)>,
 }
@@ -401,6 +436,8 @@ fn normalize_secret_boundary_input(text: &str) -> NormalizedInput {
         removed_offsets: HashSet::new(),
         display_starts: HashMap::new(),
         display_ends: HashMap::new(),
+        matching_starts: HashMap::new(),
+        matching_ends: HashMap::new(),
         logical_controls: Vec::new(),
     };
     let mut source = 0;
@@ -449,11 +486,13 @@ fn normalize_secret_boundary_input(text: &str) -> NormalizedInput {
         }
 
         normalized.display_starts.insert(matching, display);
+        normalized.matching_starts.insert(display, matching);
         normalized.text.push(character);
         normalized.display_text.push(character);
         matching += character.len_utf8();
         display += character.len_utf8();
         normalized.display_ends.insert(matching, display);
+        normalized.matching_ends.insert(display, matching);
         source += character.len_utf8();
     }
 
@@ -462,6 +501,7 @@ fn normalize_secret_boundary_input(text: &str) -> NormalizedInput {
 
 enum MatchShape {
     Standalone,
+    Multiline,
     Assignment { quoted: bool, value_start: usize },
 }
 
@@ -525,6 +565,199 @@ fn passes_full_boundaries(
     (normal_leading || recorded_leading) && (normal_trailing || recorded_trailing)
 }
 
+fn is_pem_header_line(line: &str) -> bool {
+    let Some((name, _)) = line.split_once(':') else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("Proc-Type")
+        || name.eq_ignore_ascii_case("DEK-Info")
+        || name.eq_ignore_ascii_case("Content-Domain")
+        || name.eq_ignore_ascii_case("MIC-Info")
+        || name.eq_ignore_ascii_case("Key-Info")
+        || name.eq_ignore_ascii_case("Version")
+        || name.eq_ignore_ascii_case("Comment")
+        || name.eq_ignore_ascii_case("MessageID")
+        || name.eq_ignore_ascii_case("Hash")
+        || name.eq_ignore_ascii_case("Charset")
+    {
+        return true;
+    }
+    let prefix_rest = if name.len() > "Originator-".len()
+        && name[.."Originator-".len()].eq_ignore_ascii_case("Originator-")
+    {
+        Some(&name["Originator-".len()..])
+    } else if name.len() > "Issuer-".len()
+        && name[.."Issuer-".len()].eq_ignore_ascii_case("Issuer-")
+    {
+        Some(&name["Issuer-".len()..])
+    } else {
+        None
+    };
+    matches!(
+        prefix_rest,
+        Some(rest) if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+    )
+}
+
+fn is_pem_base64_chars(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes[0] == b'=' {
+        return bytes.len() == 5
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/');
+    }
+    let mut pad = 0usize;
+    let mut data_len = 0usize;
+    for &b in bytes {
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 {
+                return false;
+            }
+        } else if pad == 0 && (b.is_ascii_alphanumeric() || b == b'+' || b == b'/') {
+            data_len += 1;
+        } else {
+            return false;
+        }
+    }
+    data_len > 0
+}
+
+fn is_truncated_pem_body_line(line: &str, at_eof: bool, saw_base64: bool) -> bool {
+    if !is_pem_base64_chars(line) {
+        return false;
+    }
+    if line.len() >= 16 {
+        return true;
+    }
+    if line.bytes().any(|b| matches!(b, b'+' | b'/' | b'=')) {
+        return true;
+    }
+    if saw_base64 && at_eof {
+        return true;
+    }
+    if line.len() < 4 {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_lower = false;
+    let mut has_upper_after_first = false;
+    for (index, b) in line.bytes().enumerate() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else if b.is_ascii_uppercase() && index > 0 {
+            has_upper_after_first = true;
+        }
+    }
+    has_digit || has_upper_after_first || !has_lower
+}
+
+fn is_partial_pem_footer(line: &str) -> bool {
+    line.starts_with("-----END")
+        && line
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-')
+}
+
+fn consume_line_break(text: &str, offset: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut cursor = offset;
+    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+        cursor += 1;
+    }
+    if cursor >= bytes.len() {
+        return None;
+    }
+    if bytes[cursor] == b'\r' {
+        return Some(if bytes.get(cursor + 1) == Some(&b'\n') {
+            cursor + 2
+        } else {
+            cursor + 1
+        });
+    }
+    if bytes[cursor] == b'\n' {
+        return Some(cursor + 1);
+    }
+    None
+}
+
+fn read_display_line(text: &str, line_start: usize) -> (usize, usize, usize) {
+    let bytes = text.as_bytes();
+    let mut line_end = line_start;
+    while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+        line_end += 1;
+    }
+    let mut trimmed_start = line_start;
+    while trimmed_start < line_end && matches!(bytes[trimmed_start], b' ' | b'\t') {
+        trimmed_start += 1;
+    }
+    let mut trimmed_end = line_end;
+    while trimmed_end > trimmed_start && matches!(bytes[trimmed_end - 1], b' ' | b'\t') {
+        trimmed_end -= 1;
+    }
+    (line_end, trimmed_start, trimmed_end)
+}
+
+/// Extend a footer-less `-----BEGIN ... PRIVATE KEY-----` match across any
+/// following PEM metadata headers, base64-shaped body lines, and a trailing
+/// partial `-----END` footer at EOF.
+fn extend_truncated_pem_end(display_text: &str, header_end: usize) -> usize {
+    let mut cursor = header_end;
+    let mut last_consumed = header_end;
+
+    // Phase 1: optional RFC 1421 / armor header lines and intervening blank lines.
+    let mut pending_line_start = loop {
+        let Some(next_line_start) = consume_line_break(display_text, cursor) else {
+            return last_consumed;
+        };
+        let (line_end, trimmed_start, trimmed_end) =
+            read_display_line(display_text, next_line_start);
+        let trimmed = &display_text[trimmed_start..trimmed_end];
+        if trimmed.is_empty() {
+            cursor = line_end;
+            continue;
+        }
+        if is_pem_header_line(trimmed) {
+            cursor = line_end;
+            last_consumed = trimmed_end;
+            continue;
+        }
+        break Some(next_line_start);
+    };
+
+    // Phase 2: base64-shaped body lines and an optional partial END footer at EOF.
+    let mut saw_base64 = false;
+    loop {
+        let Some(line_start) = pending_line_start
+            .take()
+            .or_else(|| consume_line_break(display_text, cursor))
+        else {
+            break;
+        };
+        let (line_end, trimmed_start, trimmed_end) = read_display_line(display_text, line_start);
+        let trimmed = &display_text[trimmed_start..trimmed_end];
+        let at_eof = line_end == display_text.len();
+        if is_truncated_pem_body_line(trimmed, at_eof, saw_base64) {
+            saw_base64 = true;
+            cursor = line_end;
+            last_consumed = trimmed_end;
+            continue;
+        }
+        if saw_base64 && at_eof && is_partial_pem_footer(trimmed) {
+            last_consumed = trimmed_end;
+        }
+        break;
+    }
+
+    last_consumed
+}
+
 fn collect_replacements(normalized: &NormalizedInput, may_be_truncated: bool) -> Vec<Replacement> {
     let text = &normalized.text;
     let removed_offsets = &normalized.removed_offsets;
@@ -532,6 +765,39 @@ fn collect_replacements(normalized: &NormalizedInput, may_be_truncated: bool) ->
     let mut replacements = Vec::new();
 
     for (order, definition) in SECRET_DEFINITIONS.iter().enumerate() {
+        if definition.multiline {
+            if !definition.may_match(&normalized.display_text, &lowered) {
+                continue;
+            }
+            for captures in definition
+                .full_pattern()
+                .captures_iter(&normalized.display_text)
+            {
+                let matched = captures.get(0).expect("a match always has group zero");
+                let d_start = matched.start();
+                let mut d_end = matched.end();
+                if !matched.as_str().contains("-----END ") {
+                    d_end = extend_truncated_pem_end(&normalized.display_text, d_end);
+                }
+                let (Some(&start), Some(&end)) = (
+                    normalized.matching_starts.get(&d_start),
+                    normalized.matching_ends.get(&d_end),
+                ) else {
+                    continue;
+                };
+                if !passes_full_boundaries(definition, text, removed_offsets, start, end) {
+                    continue;
+                }
+                replacements.push(Replacement {
+                    start,
+                    end,
+                    value: format!("[redacted {}]", definition.label),
+                    order,
+                    shape: MatchShape::Multiline,
+                });
+            }
+            continue;
+        }
         if !definition.may_match(text, &lowered) {
             continue;
         }
@@ -586,6 +852,9 @@ fn collect_replacements(normalized: &NormalizedInput, may_be_truncated: bool) ->
 }
 
 fn preserve_logical_controls(replacement: &Replacement, normalized: &NormalizedInput) -> String {
+    if matches!(replacement.shape, MatchShape::Multiline) {
+        return replacement.value.clone();
+    }
     let mut value = replacement.value.clone();
     for (offset, character) in &normalized.logical_controls {
         if *offset <= replacement.start || *offset >= replacement.end {
@@ -593,6 +862,7 @@ fn preserve_logical_controls(replacement: &Replacement, normalized: &NormalizedI
         }
         let ambiguous = match replacement.shape {
             MatchShape::Standalone => true,
+            MatchShape::Multiline => false,
             MatchShape::Assignment {
                 quoted,
                 value_start,

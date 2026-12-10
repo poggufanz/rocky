@@ -1,7 +1,8 @@
 //! Parity check for the shared redaction vectors.
 
 use rocky_proto::redact::{
-    PROMPT_MAX_CHARS, PROMPT_SCAN_BYTES, bound_prompt, redact_secrets_at_boundary,
+    PROMPT_MAX_CHARS, PROMPT_SCAN_BYTES, TOOL_TEXT_SCAN_BYTES, bound_prompt, bound_tool_text,
+    redact_secrets_at_boundary,
 };
 
 #[derive(serde::Deserialize)]
@@ -84,4 +85,126 @@ fn prompt_matches_shared_vectors() {
         eligible.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn redacts_complete_multiline_pem_private_key_blocks() {
+    let canary = "Q0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==";
+    let cases = [
+        (
+            "RSA",
+            format!(
+                "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n{canary}\n-----END RSA PRIVATE KEY-----\nafter"
+            ),
+            "before\n[redacted private key]\nafter",
+        ),
+        (
+            "EC",
+            format!("-----BEGIN EC PRIVATE KEY-----\n{canary}\n-----END EC PRIVATE KEY-----"),
+            "[redacted private key]",
+        ),
+        (
+            "PKCS#8",
+            format!("-----BEGIN PRIVATE KEY-----\n{canary}\n-----END PRIVATE KEY-----"),
+            "[redacted private key]",
+        ),
+        (
+            "OpenSSH",
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n{canary}\n-----END OPENSSH PRIVATE KEY-----"
+            ),
+            "[redacted private key]",
+        ),
+        (
+            "PGP private key block",
+            format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n{canary}\n=YJ4a\n-----END PGP PRIVATE KEY BLOCK-----"
+            ),
+            "[redacted private key]",
+        ),
+        (
+            "Encrypted PEM with RFC 1421 headers",
+            format!(
+                "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{canary}\n-----END RSA PRIVATE KEY-----"
+            ),
+            "[redacted private key]",
+        ),
+        (
+            "CRLF line endings",
+            format!(
+                "before\r\n-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,0123456789ABCDEF\r\n\r\n{canary}\r\n-----END RSA PRIVATE KEY-----\r\nafter"
+            ),
+            "before\r\n[redacted private key]\r\nafter",
+        ),
+        (
+            "ANSI and invisible controls inside PEM block",
+            "\u{1b}[31m-----BEGIN RSA PRIVATE KEY-----\u{1b}[0m\nQ0FO\u{200b}QVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\n-----END RSA PRIVATE KEY-----".to_string(),
+            "[redacted private key]",
+        ),
+    ];
+
+    for (name, input, expected) in cases {
+        let actual = redact_secrets_at_boundary(&input, false);
+        assert_eq!(actual, expected, "{name}");
+        assert!(!actual.contains(canary), "{name}: canary leaked");
+        assert!(!actual.contains("-----END"), "{name}: footer leaked");
+    }
+}
+
+#[test]
+fn scrubs_truncated_pem_blocks_without_over_redacting_prose() {
+    let canary = "Q0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==";
+
+    let truncated = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n{canary}"
+    );
+    assert_eq!(
+        redact_secrets_at_boundary(&truncated, false),
+        "[redacted private key]"
+    );
+
+    let truncated_encrypted = format!(
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{canary}\n-----END RSA PR"
+    );
+    assert_eq!(
+        redact_secrets_at_boundary(&truncated_encrypted, false),
+        "[redacted private key]"
+    );
+
+    let truncated_with_prose =
+        format!("-----BEGIN RSA PRIVATE KEY-----\n{canary}\nError: permission denied");
+    assert_eq!(
+        redact_secrets_at_boundary(&truncated_with_prose, false),
+        "[redacted private key]\nError: permission denied"
+    );
+
+    let header_with_prose = "-----BEGIN RSA PRIVATE KEY-----\nError: permission denied\nnext line";
+    assert_eq!(
+        redact_secrets_at_boundary(header_with_prose, false),
+        "[redacted private key]\nError: permission denied\nnext line"
+    );
+
+    let header_with_single_word = "-----BEGIN RSA PRIVATE KEY-----\nafter";
+    assert_eq!(
+        redact_secrets_at_boundary(header_with_single_word, false),
+        "[redacted private key]\nafter"
+    );
+
+    // Byte-cap truncation inside a PEM body under bound_tool_text and bound_prompt.
+    let raw = format!(
+        "{}-----BEGIN RSA PRIVATE KEY-----\n{canary}\n-----END RSA PRIVATE KEY-----",
+        "x".repeat(TOOL_TEXT_SCAN_BYTES - 50)
+    );
+    let (bounded, was_cut) = bound_tool_text(&raw);
+    assert!(was_cut);
+    assert!(
+        !bounded.contains("Q0FOQVJZ"),
+        "unexpected leak: {bounded:?}"
+    );
+
+    let prompt = format!(
+        "fix key:\n-----BEGIN RSA PRIVATE KEY-----\n{canary}\n-----END RSA PRIVATE KEY-----"
+    );
+    let (bounded_prompt, _) = bound_prompt(&prompt);
+    assert_eq!(bounded_prompt, "fix key:\n[redacted private key]");
 }

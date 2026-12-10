@@ -696,7 +696,7 @@ impl DeskView {
         self.tooltip_overlay = Some(overlay.clone());
         overlay
     }
-    fn ensure_subviews(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_subviews(&mut self, cx: &mut Context<Self>) {
         if self.subviews.is_some() {
             return;
         }
@@ -712,7 +712,7 @@ impl DeskView {
             .detach();
     }
 
-    fn on_desk_notified(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_desk_notified(&mut self, cx: &mut Context<Self>) {
         let wall_now = now_ms();
         if self.display_now_ms == 0 || wall_now.saturating_sub(self.display_now_ms) >= 5_000 {
             self.display_now_ms = wall_now;
