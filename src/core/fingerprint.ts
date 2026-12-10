@@ -70,18 +70,84 @@ const NON_ASCII = /[^\x00-\x7F]/;
 const ASCII_DIGIT = /\d/;
 const ASCII_HEX_7 = /[0-9a-f]{7}/i;
 const TOKEN = /<[^>\s]+>|#[\p{L}\p{N}_-]*|[\p{L}\p{N}\p{M}]+(?:[-_.][\p{L}\p{N}\p{M}]+)+|[\p{L}\p{N}\p{M}]+/gu;
-const TOKEN_ASCII = /<[^>\s]+>|#[A-Za-z0-9_-]*|[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)+|[A-Za-z0-9]+/g;
+const TOKEN_ASCII = /[a-z0-9]+(?:[-_.][a-z0-9]+)*|<[^>\s]+>|#[a-z0-9_-]*/g;
+const ASCII_TOKEN_SPLIT = /[-_.]+/;
+const ASCII_DIGITS_ONLY = /^\d+$/;
+const ASCII_META_DIGIT = 1;
+const ASCII_META_DASH = 2;
+const ASCII_META_HEX7 = 4;
+const ASCII_META_UPPER = 8;
+const ASCII_META_WS_NORM = 16;
 // Most persisted command/signature evidence is ordinary ASCII command text.
 // Keep this guard deliberately conservative: only lines that cannot contain
 // paths, URLs, source locations, hashes, or punctuation-sensitive volatile
 // labels may skip the full normalizer.
 const SIMPLE_RETRIEVAL_LINE = /^[\p{L}\p{N}\s._-]+$/u;
 const SIMPLE_RETRIEVAL_VOLATILE = /(?:^|[^\p{L}\p{N}_])(?:pid|process(?:[-_ ]?id)?|worker|thread|line|index|attempt|timestamp|time|date|column|col|request(?:[-_ ]?id)?|job(?:[-_ ]?id)?|trace(?:[-_ ]?id)?|span(?:[-_ ]?id)?|session(?:[-_ ]?id)?)\s*[-:=]?\s*\p{Nd}+/iu;
+const SIMPLE_RETRIEVAL_VOLATILE_ASCII = /(?:^|[^A-Za-z0-9_])(?:pid|process(?:[-_ ]?id)?|worker|thread|line|index|attempt|timestamp|time|date|column|col|request(?:[-_ ]?id)?|job(?:[-_ ]?id)?|trace(?:[-_ ]?id)?|span(?:[-_ ]?id)?|session(?:[-_ ]?id)?)\s*[-:=]?\s*\d+/i;
 const SIMPLE_RETRIEVAL_HEX = /(?:^|[^\p{L}\p{N}_])[0-9a-f]{7,40}(?![\p{L}\p{N}_])/iu;
+const SIMPLE_RETRIEVAL_HEX_ASCII = /(?:^|[^A-Za-z0-9_])[0-9a-f]{7,40}(?![A-Za-z0-9_])/i;
 const SIMPLE_RETRIEVAL_DIGEST = /(?:^|[^\p{L}\p{N}_])(?:[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})(?![\p{L}\p{N}_])/iu;
+const SIMPLE_RETRIEVAL_DIGEST_ASCII = /(?:^|[^A-Za-z0-9_])(?:[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})(?![A-Za-z0-9_])/i;
 const SIMPLE_RETRIEVAL_ADDRESS = /(?:^|[^\p{L}\p{N}_])0x[0-9a-f]+(?![\p{L}\p{N}_])/iu;
+const SIMPLE_RETRIEVAL_ADDRESS_ASCII = /(?:^|[^A-Za-z0-9_])0x[0-9a-f]+(?![A-Za-z0-9_])/i;
 const SIMPLE_RETRIEVAL_DATE = /(?:^|[^\p{L}\p{N}_])\p{Nd}{4}-\p{Nd}{2}-\p{Nd}{2}(?![\p{L}\p{N}_])/u;
+const SIMPLE_RETRIEVAL_DATE_ASCII = /(?:^|[^A-Za-z0-9_])\d{4}-\d{2}-\d{2}(?![A-Za-z0-9_])/;
 const SIMPLE_RETRIEVAL_UUID = /(?:^|[^\p{L}\p{N}_])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\p{L}\p{N}_])/iu;
+const SIMPLE_RETRIEVAL_UUID_ASCII = /(?:^|[^A-Za-z0-9_])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9_])/i;
+
+function scanSimpleAsciiRetrievalLine(line: string): number {
+  const len = line.length;
+  if (len === 0) return -1;
+  let flags = 0;
+  let hexRun = 0;
+  let prevSpace = true;
+  for (let i = 0; i < len; i += 1) {
+    const c = line.charCodeAt(i);
+    if (c >= 97 && c <= 122) { // a-z
+      prevSpace = false;
+      if (c <= 102) {
+        hexRun += 1;
+        if (hexRun === 7) flags |= ASCII_META_HEX7;
+      } else {
+        hexRun = 0;
+      }
+    } else if (c >= 48 && c <= 57) { // 0-9
+      prevSpace = false;
+      flags |= ASCII_META_DIGIT;
+      hexRun += 1;
+      if (hexRun === 7) flags |= ASCII_META_HEX7;
+    } else if (c === 32) { // space
+      if (prevSpace) flags |= ASCII_META_WS_NORM;
+      prevSpace = true;
+      hexRun = 0;
+    } else if (c === 45) { // -
+      prevSpace = false;
+      flags |= ASCII_META_DASH;
+      hexRun = 0;
+    } else if (c === 95 || c === 46) { // _ or .
+      prevSpace = false;
+      hexRun = 0;
+    } else if (c >= 65 && c <= 90) { // A-Z
+      prevSpace = false;
+      flags |= ASCII_META_UPPER;
+      if (c <= 70) {
+        hexRun += 1;
+        if (hexRun === 7) flags |= ASCII_META_HEX7;
+      } else {
+        hexRun = 0;
+      }
+    } else if (c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
+      flags |= ASCII_META_WS_NORM;
+      prevSpace = true;
+      hexRun = 0;
+    } else {
+      return -1;
+    }
+  }
+  if (prevSpace) flags |= ASCII_META_WS_NORM;
+  return flags;
+}
 
 function rangeInPattern(text: string, pattern: RegExp, start: number, end: number): boolean {
   pattern.lastIndex = 0;
@@ -272,6 +338,23 @@ export function normalizeLine(line: string): string {
 
 /** Retrieval text retains semantic numeric evidence while masking volatile numbers. */
 export function normalizeRetrievalLine(line: string): string {
+  const asciiMeta = scanSimpleAsciiRetrievalLine(line);
+  if (asciiMeta >= 0) {
+    const hasDigit = (asciiMeta & ASCII_META_DIGIT) !== 0;
+    const hasDash = (asciiMeta & ASCII_META_DASH) !== 0;
+    if (!(hasDigit && SIMPLE_RETRIEVAL_VOLATILE_ASCII.test(line)) &&
+        !(hasDigit && hasDash && line.length >= 10 && SIMPLE_RETRIEVAL_DATE_ASCII.test(line)) &&
+        !(hasDigit && (line.includes("0x") || line.includes("0X")) && SIMPLE_RETRIEVAL_ADDRESS_ASCII.test(line)) &&
+        !((asciiMeta & ASCII_META_HEX7) !== 0 && (
+          SIMPLE_RETRIEVAL_HEX_ASCII.test(line) ||
+          (line.length >= 40 && SIMPLE_RETRIEVAL_DIGEST_ASCII.test(line)) ||
+          (hasDash && line.length >= 36 && SIMPLE_RETRIEVAL_UUID_ASCII.test(line))
+        ))) {
+      const normalized = (asciiMeta & ASCII_META_WS_NORM) !== 0 ? line.trim().replace(/\s+/g, " ") : line;
+      return (asciiMeta & ASCII_META_UPPER) !== 0 ? normalized.toLowerCase() : normalized;
+    }
+    return normalizeWithNumbers(line, "retrieval");
+  }
   if (SIMPLE_RETRIEVAL_LINE.test(line) && !SIMPLE_RETRIEVAL_VOLATILE.test(line) &&
       !SIMPLE_RETRIEVAL_HEX.test(line) && !SIMPLE_RETRIEVAL_DIGEST.test(line) &&
       !SIMPLE_RETRIEVAL_ADDRESS.test(line) && !SIMPLE_RETRIEVAL_DATE.test(line) &&
@@ -373,8 +456,17 @@ export function retrievalTokens(text: string): Set<string> {
  * records; no reference is retained by this module. */
 export function fillRetrievalTokens(text: string, target: Set<string>): void {
   target.clear();
-  fillTokenBag(normalizeRetrievalLine(expandCamelCase(text)), target);
+  addRetrievalTokens(text, target);
 }
+
+/** Add semantic recall tokens into one caller-owned token bag without
+ * clearing existing entries. */
+export function addRetrievalTokens(text: string, target: Set<string>): void {
+  fillTokenBag(normalizeRetrievalLine(expandCamelCase(text)), target, true);
+}
+
+/** Alias of `addRetrievalTokens` for callers outside the read-only MCP import graph. */
+export const appendRetrievalTokens = addRetrievalTokens;
 
 /**
  * Cap on how many genuinely *new* tokens (not already present in the
@@ -420,26 +512,34 @@ const MAX_NEW_RAW_COMMAND_TOKENS = 12;
  * spends the budget on shallow/generic directory prefixes last.
  */
 export function fillRawCommandTokens(cmd: string, target: Set<string>): void {
-  const prepared = maskCommonVolatile(stripAnsi(cmd).normalize("NFC").trim(), { maskPaths: false });
+  const clean = stripAnsi(cmd);
+  const isAscii = !NON_ASCII.test(clean);
+  const nfc = isAscii ? clean : clean.normalize("NFC");
+  const prepared = maskCommonVolatile(nfc.trim(), { maskPaths: false });
   const normalized = maskNumbers(prepared, "retrieval").replace(/\s+/gu, " ").toLowerCase();
-  const matches = [...normalized.matchAll(TOKEN)];
+  const re = isAscii ? TOKEN_ASCII : TOKEN;
+  re.lastIndex = 0;
+  const matches: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(normalized)) !== null) {
+    matches.push(match[0]);
+  }
   const startSize = target.size;
   for (let index = matches.length - 1; index >= 0; index -= 1) {
     if (target.size - startSize >= MAX_NEW_RAW_COMMAND_TOKENS) break;
-    const raw = matches[index]?.[0];
-    if (raw !== undefined) addToken(raw, target);
+    addToken(matches[index]!, target, isAscii);
   }
 }
 
 function tokenBag(text: string): Set<string> {
   const bag = new Set<string>();
-  fillTokenBag(text, bag);
+  fillTokenBag(text, bag, true);
   return bag;
 }
 
-function fillTokenBag(text: string, bag: Set<string>): void {
+function fillTokenBag(text: string, bag: Set<string>, normalized = false): void {
   const isAscii = !NON_ASCII.test(text);
-  const prepared = (isAscii ? text : text.normalize("NFC")).toLowerCase();
+  const prepared = normalized ? text : (isAscii ? text : text.normalize("NFC")).toLowerCase();
   const re = isAscii ? TOKEN_ASCII : TOKEN;
   re.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -452,7 +552,7 @@ function addToken(raw: string, bag: Set<string>, knownAscii = false): void {
   addTokenBase(raw, bag, knownAscii);
   const special = raw.startsWith("<") || raw.startsWith("#");
   if (!special && (raw.includes("-") || raw.includes("_") || raw.includes("."))) {
-    for (const part of raw.split(/[-_.]+/u)) {
+    for (const part of raw.split(knownAscii ? ASCII_TOKEN_SPLIT : /[-_.]+/u)) {
       if (part.length > 2 && !STOP_WORDS.has(part)) bag.add(part);
     }
   }
@@ -460,10 +560,10 @@ function addToken(raw: string, bag: Set<string>, knownAscii = false): void {
 
 function addTokenBase(raw: string, bag: Set<string>, knownAscii = false): void {
   const special = raw.startsWith("<") || raw.startsWith("#");
-  const ascii = knownAscii || !NON_ASCII.test(raw);
-  const numeric = /^\d+$/u.test(raw);
-  if (!special && ascii && raw.length <= 2 && !numeric) return;
-  if (!special && STOP_WORDS.has(raw)) return;
+  if (!special) {
+    if (raw.length <= 2 && (knownAscii || !NON_ASCII.test(raw)) && !ASCII_DIGITS_ONLY.test(raw)) return;
+    if (STOP_WORDS.has(raw)) return;
+  }
   bag.add(raw);
 }
 
