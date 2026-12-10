@@ -50,6 +50,50 @@ const CASES = [
   { name: "aws access key repeated", input: "AKIAABCDEFGHIJKLMNOP then AKIAABCDEFGHIJKLMNOP" },
   { name: "aws access key bare", input: "AKIAABCDEFGHIJKLMNOP" },
   { name: "private key header", input: "-----BEGIN RSA PRIVATE KEY-----" },
+  {
+    name: "private key multiline rsa block",
+    input: "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\n-----END RSA PRIVATE KEY-----\nafter",
+  },
+  {
+    name: "private key multiline ec block",
+    input: "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIExampleSyntheticEcPrivateKeyBodyLine01234567\n-----END EC PRIVATE KEY-----",
+  },
+  {
+    name: "private key multiline pkcs8 block",
+    input: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC0\n-----END PRIVATE KEY-----",
+  },
+  {
+    name: "private key multiline openssh block",
+    input: "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n-----END OPENSSH PRIVATE KEY-----",
+  },
+  {
+    name: "private key multiline pgp block",
+    input: "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBExampleSyntheticPgpPrivateKeyBodyLine0123456789\n=YJ4a\n-----END PGP PRIVATE KEY BLOCK-----",
+  },
+  {
+    name: "private key multiline encrypted pem with rfc1421 headers",
+    input: "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\n-----END RSA PRIVATE KEY-----",
+  },
+  {
+    name: "private key multiline crlf block",
+    input: "before\r\n-----BEGIN RSA PRIVATE KEY-----\r\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\r\n-----END RSA PRIVATE KEY-----\r\nafter",
+  },
+  {
+    name: "private key truncated pem block without footer",
+    input: "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==",
+  },
+  {
+    name: "private key truncated encrypted pem block without footer",
+    input: "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==",
+  },
+  {
+    name: "private key truncated pem block followed by prose",
+    input: "-----BEGIN RSA PRIVATE KEY-----\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\nError: permission denied",
+  },
+  {
+    name: "private key header followed by unrelated prose",
+    input: "-----BEGIN RSA PRIVATE KEY-----\nError: permission denied",
+  },
   { name: "github personal token valid", input: "token ghp_abcdefghijklmnopqrstuvwxyz1234567890 here" },
   { name: "github personal token bare", input: "ghp_abcdefghijklmnopqrstuvwxyz1234567890" },
   { name: "github fine-grained token valid", input: "github_pat_abcdefghijklmnopqrstuvwxyz123456" },
