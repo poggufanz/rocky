@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { evaluateRationaleStanding, foldRationaleLifecycle, type CachedFileRead } from "../core/anchor-status.js";
+import { evaluateRationaleStanding, foldRationaleLifecycle, readSafePrefix, type CachedFileRead } from "../core/anchor-status.js";
 import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
 import { runGit } from "../core/exec.js";
 import {
@@ -14,6 +14,7 @@ import {
 } from "../core/invariants.js";
 import { recordRationale } from "../core/memory.js";
 import { isLifecycleRationaleSource, loadMemoryChecked, SAFE_ID_PATTERN, type MemoryRecord, type RationaleRecord } from "../core/memory-read.js";
+import { safeTerminalLine } from "../core/terminal-sanitize.js";
 import {
   atomicWriteBytesIfUnchanged,
   inspectFileTransaction,
@@ -63,6 +64,41 @@ function parsePromoteArgs(args: readonly string[]): { id: string; yes: boolean }
   return { id, yes: rest.length === 1 };
 }
 
+type InvariantsReadOutcome =
+  | { status: "ok"; text: string }
+  | { status: "missing" }
+  | { status: "rejected"; reason: string };
+
+function readInvariantsForListing(realRoot: string): InvariantsReadOutcome {
+  try {
+    const rockyStat = lstatSync(join(realRoot, ".rocky"));
+    if (!rockyStat.isDirectory() || rockyStat.isSymbolicLink()) {
+      return { status: "rejected", reason: `Refusing to read ${INVARIANTS_REL}: .rocky is not a plain directory.` };
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
+    return { status: "rejected", reason: `Refusing to read ${INVARIANTS_REL}: could not inspect .rocky.` };
+  }
+
+  const read = readSafePrefix(realRoot, INVARIANTS_REL, MAX_INVARIANTS_BYTES, false);
+  if (read !== undefined && read.complete) {
+    return { status: "ok", text: read.bytes.toString("utf8") };
+  }
+
+  try {
+    const fileStat = lstatSync(join(realRoot, ".rocky", "invariants.md"));
+    if (fileStat.isFile() && !fileStat.isSymbolicLink() && fileStat.size > MAX_INVARIANTS_BYTES) {
+      return {
+        status: "rejected",
+        reason: `Refusing to read ${INVARIANTS_REL}: file exceeds the ${MAX_INVARIANTS_BYTES}-byte limit.`,
+      };
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
+  }
+  return { status: "rejected", reason: `Refusing to read ${INVARIANTS_REL}: it must be a plain file inside the repository.` };
+}
+
 async function listInvariants(cwd: string): Promise<number> {
   const top = await runGit(["-C", cwd, "rev-parse", "--show-toplevel"], undefined, { timeoutMs: GIT_TIMEOUT_MS });
   if (top.code !== 0) {
@@ -70,21 +106,30 @@ async function listInvariants(cwd: string): Promise<number> {
     return 1;
   }
   const root = top.stdout.trim();
-  let text: string;
+  let realRoot: string;
   try {
-    text = readFileSync(join(root, ".rocky", "invariants.md"), "utf8");
+    realRoot = realpathSync(root);
   } catch {
+    say(`Could not resolve repository root to read ${INVARIANTS_REL}.`);
+    return 1;
+  }
+  const loaded = readInvariantsForListing(realRoot);
+  if (loaded.status === "missing") {
     say("No invariant file yet. Create .rocky/invariants.md to declare what each invariant guards.");
     return 0;
   }
-  const { notes, errors } = parseInvariants(text);
+  if (loaded.status === "rejected") {
+    say(loaded.reason);
+    return 1;
+  }
+  const { notes, errors } = parseInvariants(loaded.text);
   const filesResult = await runGit(["-C", root, "ls-files"], undefined, { timeoutMs: GIT_TIMEOUT_MS, maxOutputBytes: GIT_MAX_OUTPUT_BYTES });
   const files = filesResult.code === 0 ? filesResult.stdout.split("\n").filter((line) => line.length > 0) : [];
   say(`Parsed ${notes.length} invariant${notes.length === 1 ? "" : "s"} from .rocky/invariants.md.`);
   for (const note of notes) {
-    console.log(`invariant: ${note.invariant}`);
-    console.log(`  guarded by: ${note.guardedBy.join(", ")}`);
-    if (note.why !== undefined) console.log(`  why: ${note.why}`);
+    console.log(`invariant: ${safeTerminalLine(note.invariant)}`);
+    console.log(`  guarded by: ${note.guardedBy.map(safeTerminalLine).join(", ")}`);
+    if (note.why !== undefined) console.log(`  why: ${safeTerminalLine(note.why)}`);
     for (const pattern of note.guardedBy) {
       if (files.length > 0 && !files.some((file) => matchesGlob(pattern, file))) {
         say(`Glob "${pattern}" matches no tracked file. Possible typo.`);
