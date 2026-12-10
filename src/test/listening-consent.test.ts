@@ -462,6 +462,7 @@ test("repo consent: oversized .git file fails closed", (t) => {
   });
   assert.equal(setRepoCapture(main, true, { yes: true, actor: "cli", onRevoke: "delete" }, home).ok, true);
   const original = readFileSync(join(wt, ".git"), "utf8");
+  rmSync(join(wt, ".git"), { force: true });
   writeFileSync(join(wt, ".git"), `${original}\n${"x".repeat(5000)}\n`, "utf8");
 
   assert.equal(mainRepoRootOf(wt), undefined);
@@ -487,6 +488,7 @@ test("repo consent: linked worktree with relative gitdir and relative backlink i
   );
   execFileSync("git", ["worktree", "add", wt], { cwd: main, stdio: "pipe" });
   const adminDir = join(main, ".git", "worktrees", "wt");
+  rmSync(join(wt, ".git"), { force: true });
   writeFileSync(join(wt, ".git"), `gitdir: ${relative(wt, adminDir)}\n`, "utf8");
   writeFileSync(join(adminDir, "gitdir"), `${relative(adminDir, join(wt, ".git"))}\n`, "utf8");
 
