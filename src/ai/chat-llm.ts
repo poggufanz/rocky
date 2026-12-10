@@ -39,6 +39,7 @@
  */
 
 import { createOllamaClient } from "./ollama.js";
+import { isOpenRouterEndpoint, validateByokEndpoint } from "./byok-endpoint.js";
 import { buildChatStructure, extractCandidateRefs, validateChatStructure, type ChatEvidenceRef, type ChatStructure } from "./chat-structure.js";
 import { safeRenderChatText, safeRenderChatTrace, validateRenderedClaims, type ChatRenderFact } from "./chat-render.js";
 
@@ -103,20 +104,16 @@ function unifiedKeyPresent(env: NodeJS.ProcessEnv, storedMainKey: string): boole
   return storedMainKey.length > 0;
 }
 
-function isUnifiedProvider(provider: string, endpoint: string): boolean {
-  if (provider === "openrouter") return true;
-  return endpoint.toLowerCase().includes("openrouter.ai");
-}
-
 /**
  * Shared key-presence predicate for the chat LLM path: unified OpenRouter
- * mode reads env OPENROUTER_API_KEY first, stored main `key` second;
- * every other provider reads the stored main `key` only. The Jev slots
- * (`jevKey`, `openRouterKey`) are never read here. `/api/chat-models` uses
- * this same function so the picker and the chat resolver cannot drift.
+ * mode (verified `https://openrouter.ai` endpoint) reads env OPENROUTER_API_KEY
+ * first, stored main `key` second; every other provider reads the stored main
+ * `key` only. The Jev slots (`jevKey`, `openRouterKey`) are never read here.
+ * `/api/chat-models` uses this same function so the picker and the chat
+ * resolver cannot drift.
  */
-export function chatByokKeyPresent(provider: string, endpoint: string, key: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (isUnifiedProvider(provider, endpoint)) return unifiedKeyPresent(env, key);
+export function chatByokKeyPresent(_provider: string, endpoint: string, key: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (isOpenRouterEndpoint(endpoint)) return unifiedKeyPresent(env, key);
   return key.length > 0;
 }
 
@@ -372,11 +369,16 @@ async function byokFetchText(args: {
           { role: "user", content: args.prompt },
         ],
       };
-  const response = await fetch(args.endpoint, {
+  const validated = validateByokEndpoint(args.endpoint);
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
+  const response = await fetch(validated.url.toString(), {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
     signal: args.signal,
+    redirect: "error",
   });
   const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!response.ok || data === null) throw new Error("provider refused");
@@ -411,10 +413,10 @@ async function ollamaStructured(model: string, prompt: string, schema: Record<st
   return createOllamaClient().generateStructured(model, prompt, schema, signal);
 }
 
-function resolveByokKey(kind: ChatLlmSelection, stored: ChatLlmStored, env: NodeJS.ProcessEnv): { key: string; provider: string } {
+function resolveByokKey(selection: ChatLlmSelection, stored: ChatLlmStored, env: NodeJS.ProcessEnv): { key: string; provider: string } {
   const provider = stored.provider;
-  const endpoint = stored.endpoint;
-  if (isUnifiedProvider(provider, endpoint)) {
+  const endpoint = selection.endpoint || stored.endpoint;
+  if (isOpenRouterEndpoint(endpoint)) {
     const fromEnv = typeof env.OPENROUTER_API_KEY === "string" ? env.OPENROUTER_API_KEY : "";
     return { key: fromEnv.length > 0 ? fromEnv : stored.key, provider };
   }

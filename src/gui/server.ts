@@ -56,6 +56,7 @@ import { createOllamaClient } from "../ai/ollama.js";
 import { chatByokKeyPresent } from "../ai/chat-llm.js";
 import { analyzeExplainDecision } from "../ai/explain-decision.js";
 import { executeAnswer } from "../ai/answer.js";
+import { InvalidByokEndpointError, validateByokEndpoint } from "../ai/byok-endpoint.js";
 // Listening v1 seams: read-only projection plus GUI repo-consent writes.
 // handleApi stays read-only; only the consent POST route writes.
 import { getRepoConsentDetail, isRepoCaptureAllowed, listConsentedRepos } from "../listening/repo-consent-read.js";
@@ -726,6 +727,12 @@ async function handleApi(
   if (pathname === "/api/settings") {
     if (request.method === "POST") {
       const patch = (await readBody(request)) as Record<string, unknown>;
+      if (typeof patch.endpoint === "string" && patch.endpoint.trim().length > 0) {
+        const check = validateByokEndpoint(patch.endpoint);
+        if (!check.ok) {
+          return sendJson(response, 400, { error: check.error });
+        }
+      }
       // The GUI provider selector writes the non-secret choice into config.json
       // (strict allowlist); keys stay in gui.json via writeSettings. A failed
       // provider write keeps the previous public settings so the page can retry.
@@ -743,8 +750,15 @@ async function handleApi(
           return sendJson(response, 200, { ...publicSettings(readSettings()), jevProvider: readDecisionSelection().jevProvider });
         }
       }
-      const saved = writeSettings(patch);
-      return sendJson(response, 200, { ...publicSettings(saved), jevProvider: readDecisionSelection().jevProvider });
+      try {
+        const saved = writeSettings(patch);
+        return sendJson(response, 200, { ...publicSettings(saved), jevProvider: readDecisionSelection().jevProvider });
+      } catch (error) {
+        if (error instanceof InvalidByokEndpointError) {
+          return sendJson(response, 400, { error: error.message });
+        }
+        throw error;
+      }
     }
     return sendJson(response, 200, { ...publicSettings(readSettings()), jevProvider: readDecisionSelection().jevProvider });
   }

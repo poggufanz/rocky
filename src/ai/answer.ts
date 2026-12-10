@@ -55,6 +55,7 @@ import {
   resolveActiveJevKey,
   resolveUnifiedOpenRouterKey,
 } from "./jev.js";
+import { isOpenRouterEndpoint, validateByokEndpoint } from "./byok-endpoint.js";
 import { buildChatStructure } from "./chat-structure.js";
 import { CHAT_RENDER_ORDER, type ChatRenderStatus } from "./chat-render.js";
 import {
@@ -368,9 +369,11 @@ export type ProviderOutcome =
   | { kind: "refused"; status: number; error: string }
   | { kind: "failed"; error: unknown; timedOut: boolean };
 
-function isUnifiedProvider(provider: string, endpoint: string): boolean {
-  if (provider === "openrouter") return true;
-  return endpoint.toLowerCase().includes("openrouter.ai");
+let providerFetchForTest: typeof fetch | undefined;
+
+/** Test-only transport hook for verifying real OpenRouter URL requests without external egress. */
+export function __setProviderFetchForTest(fn: typeof fetch | undefined): void {
+  providerFetchForTest = fn;
 }
 
 export async function requestProvider(
@@ -406,7 +409,7 @@ export async function requestProvider(
 
   const endpoint = selection.endpoint;
   const model = selection.modelId;
-  const isUnified = isUnifiedProvider(stored.provider, endpoint);
+  const isUnified = isOpenRouterEndpoint(endpoint);
   const fromEnv = typeof env.OPENROUTER_API_KEY === "string" ? env.OPENROUTER_API_KEY : "";
   const key = (isUnified && fromEnv.length > 0) ? fromEnv : stored.key;
 
@@ -414,7 +417,13 @@ export async function requestProvider(
     return { kind: "refused", status: 400, error: "Set an endpoint, key, and model in settings first." };
   }
 
-  const anthropic = endpoint.includes("/v1/messages");
+  const validated = validateByokEndpoint(endpoint);
+  if (!validated.ok) {
+    return { kind: "refused", status: 400, error: validated.error };
+  }
+
+  const targetEndpoint = validated.url.toString();
+  const anthropic = targetEndpoint.includes("/v1/messages");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (anthropic) {
     headers["x-api-key"] = key;
@@ -426,11 +435,13 @@ export async function requestProvider(
 
   askInFlight += 1;
   try {
-    const answer = await fetch(endpoint, {
+    const fetchImpl = providerFetchForTest ?? fetch;
+    const answer = await fetchImpl(targetEndpoint, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
+      redirect: "error",
     });
     const data: unknown = await answer.json();
     if (!answer.ok) {

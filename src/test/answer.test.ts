@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 
-import { executeAnswer, snapshotOf } from "../ai/answer.js";
+import { __setProviderFetchForTest, executeAnswer, snapshotOf } from "../ai/answer.js";
+import { __setTestAllowedByokOrigins } from "../ai/byok-endpoint.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { MAX_SUPPORTED_MEMORY_RECORDS, type MemoryCoverage } from "../core/memory-read.js";
 import { writeSettings } from "../gui/settings.js";
@@ -59,6 +60,7 @@ test("executeAnswer in mode explain gathers multi-hop reference trace and calls 
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     writeSettings({
       provider: "openai",
       endpoint: `http://127.0.0.1:${providerPort}/v1/chat/completions`,
@@ -84,6 +86,7 @@ test("executeAnswer in mode explain gathers multi-hop reference trace and calls 
     assert.ok(outcome.payload.referenceTrace.nodes.some((n) => n.symbol === "executeCore"));
     assert.ok(seenPrompt.includes("=== definition executeCore"));
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -129,6 +132,7 @@ test("executeAnswer in mode explain works with empty memory and passes code cont
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     writeSettings({
       provider: "openai",
       endpoint: `http://127.0.0.1:${providerPort}/v1/chat/completions`,
@@ -152,6 +156,7 @@ test("executeAnswer in mode explain works with empty memory and passes code cont
     assert.ok(outcome.payload.text.includes("pure addition helper"));
     assert.ok(receivedPrompt.includes("=== selection calc.ts:1-1 ==="));
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -302,19 +307,24 @@ test("executeAnswer respects unified OpenRouter key from environment", async () 
   const { root } = hermetic();
   writeFileSync(join(root, "math.ts"), "export function double(x: number) { return x * 2; }\n");
 
+  let receivedUrl = "";
   let receivedAuth = "";
-  const provider: Server = createServer(async (req, res) => {
-    receivedAuth = req.headers.authorization ?? "";
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ choices: [{ message: { content: "KODE\nwhy 1: doubling utility" } }] }));
+  let receivedRedirect = "";
+  __setProviderFetchForTest(async (input, init) => {
+    receivedUrl = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    receivedAuth = headers.Authorization ?? headers.authorization ?? "";
+    receivedRedirect = String(init?.redirect ?? "");
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "KODE\nwhy 1: doubling utility" } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
   });
-  await new Promise<void>((up) => provider.listen(0, "127.0.0.1", () => up()));
-  const providerPort = (provider.address() as { port: number }).port;
 
   try {
     writeSettings({
       provider: "openrouter",
-      endpoint: `http://127.0.0.1:${providerPort}/v1/chat/completions`,
+      endpoint: "https://openrouter.ai/api/v1/chat/completions",
       model: "anthropic/claude-3.5-sonnet",
       key: "",
     });
@@ -337,9 +347,11 @@ test("executeAnswer respects unified OpenRouter key from environment", async () 
     });
 
     assert.equal(outcome.status, 200);
+    assert.equal(receivedUrl, "https://openrouter.ai/api/v1/chat/completions");
     assert.equal(receivedAuth, "Bearer sk-or-env-secret-12345");
+    assert.equal(receivedRedirect, "error");
   } finally {
-    await new Promise<void>((down) => provider.close(() => down()));
+    __setProviderFetchForTest(undefined);
   }
 });
 
