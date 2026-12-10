@@ -251,7 +251,7 @@ test("PowerShell hook status reports absent, then installed, per host", (t) => {
 
   assert.equal(hookInstall(), 0, sandbox.stderr());
   assert.equal(hookStatus(), 0, sandbox.stderr());
-  assert.match(sandbox.stderr(), /Windows PowerShell: installed, hook version 0\.6\.0, PowerShell 5\.1\.26100\.9168\./);
+  assert.match(sandbox.stderr(), /Windows PowerShell: installed, hook version 0\.7\.0, PowerShell 5\.1\.26100\.9168\./);
   // The $Error[0] shift must be disclosed where a user actually
   // meets it -- rocky hook status for the PowerShell hosts.
   assert.match(sandbox.stderr(), /\$Error/, "status must disclose the $Error shift for a PowerShell host");
@@ -370,7 +370,7 @@ for (const policy of [undefined, "RemoteSigned", "Bypass", "Unrestricted"]) {
 
     const output = sandbox.stderr();
     assert.match(output, /Hook installed in Windows PowerShell\. Open a new shell to activate it\./);
-    assert.match(output, /Windows PowerShell: installed, hook version 0\.6\.0/);
+    assert.match(output, /Windows PowerShell: installed, hook version 0\.7\.0/);
     assert.ok(!output.includes("blocks scripts"), output);
     assert.ok(!output.includes(EXECUTION_POLICY_FIX), output);
   });
@@ -1991,4 +1991,37 @@ test(
     await realHostNotFoundExitCodeSmoke(t, realPwsh!);
   },
 );
+
+test("rocky-hook.ps1 streams $__rockyCmd over ProcessStartInfo StandardInput and keeps it out of Arguments/ArgumentList", () => {
+  const ps1Path = join(packageRoot, "src", "shell", "rocky-hook.ps1");
+  const src = readFileSync(ps1Path, "utf8");
+
+  assert.match(src, /ROCKY_HOOK_VERSION="0\.7\.0"/);
+
+  const spawnStart = src.indexOf("\nfunction global:__rockySpawnDetached");
+  const spawnEnd = src.indexOf("\nfunction global:prompt");
+  assert.ok(spawnStart !== -1 && spawnEnd !== -1 && spawnStart < spawnEnd);
+  const spawnBody = src.slice(spawnStart, spawnEnd);
+
+  assert.equal(spawnBody.includes("Start-Process"), false, "__rockySpawnDetached must use ProcessStartInfo instead of Start-Process");
+  assert.match(spawnBody, /New-Object System\.Diagnostics\.ProcessStartInfo/);
+  assert.match(spawnBody, /UseShellExecute\s*=\s*\$false/);
+  assert.match(spawnBody, /CreateNoWindow\s*=\s*\$true/);
+  assert.match(spawnBody, /RedirectStandardInput\s*=\s*\$true/);
+  assert.match(spawnBody, /EnvironmentVariables\['ROCKY_HOOK_SPEECH_FILE'\]/);
+  assert.match(spawnBody, /\[System\.Text\.Encoding\]::UTF8\.GetBytes\(\$stdinText\)/);
+  assert.match(spawnBody, /StandardInput\.BaseStream\.Write/);
+  assert.match(spawnBody, /StandardInput\.Close\(\)/);
+  assert.equal(spawnBody.includes("WaitForExit"), false, "__rockySpawnDetached must remain non-blocking");
+
+  // Call sites must pass --stdin in args and $__rockyCmd as the separate stdin parameter, never in the argument array.
+  assert.match(src, /__rockySpawnDetached \$__rockyBin @\('_hookfail', '--stdin', "\$__rockyEffectiveExit", \(Get-Location\)\.Path\) \$__rockyCmd/);
+  assert.match(src, /__rockySpawnDetached \$__rockyBin @\('_hooksuccess', '--stdin', \(Get-Location\)\.Path\) \$__rockyCmd/);
+  assert.doesNotMatch(src, /@\('_hookfail',\s*\$__rockyCmd/);
+  assert.doesNotMatch(src, /@\('_hooksuccess',\s*\$__rockyCmd/);
+
+  // Preserve $? and $LASTEXITCODE restoration in prompt.
+  assert.match(src, /\$global:LASTEXITCODE\s*=\s*\$__rockyExit/);
+  assert.match(src, /if \(-not \$__rockyQ\)/);
+});
 

@@ -932,14 +932,24 @@ async function main(): Promise<number> {
         // acceptable, a message that never gets published because a return
         // site was missed is not.
         try {
-          const { hookFail } = await import("./commands/hook.js");
+          const { hookFail, readHookCommandStdin } = await import("./commands/hook.js");
+          if (rest[0] === "--stdin") {
+            const cmd = await readHookCommandStdin();
+            if (cmd === undefined) return 0;
+            return hookFail(cmd, Number(rest[1] ?? 1), rest[2] ?? process.cwd());
+          }
           return hookFail(rest[0] ?? "", Number(rest[1] ?? 1), rest[2] ?? process.cwd());
         } finally {
           flushHookSpeech();
         }
       case "_hooksuccess":
         try {
-          const { hookSuccess } = await import("./commands/hook.js");
+          const { hookSuccess, readHookCommandStdin } = await import("./commands/hook.js");
+          if (rest[0] === "--stdin") {
+            const cmd = await readHookCommandStdin();
+            if (cmd === undefined) return 0;
+            return await hookSuccess(cmd, rest[1] ?? process.cwd());
+          }
           return await hookSuccess(rest[0] ?? "", rest[1] ?? process.cwd());
         } finally {
           flushHookSpeech();

@@ -235,3 +235,26 @@ test("hook install discloses that it changes the shell history setting", (t) => 
   assert.ok(sandbox.stderr().includes(phrase("hook-histcontrol")), sandbox.stderr());
   assert.deepEqual(validateOutputLine(phrase("hook-histcontrol")), []);
 });
+
+test(
+  "hookInstall creates ROCKY_HOME with mode 0o700 on Unix for Bash and PowerShell",
+  { skip: process.platform === "win32" ? "POSIX directory modes only apply on Unix" : false },
+  (t) => {
+    const sandbox = bashrcSandbox(t);
+    const rockyHome = process.env.ROCKY_HOME!;
+    assert.equal(existsSync(rockyHome), false);
+
+    assert.equal(hookInstall(), 0, sandbox.stderr());
+    assert.equal(lstatSync(rockyHome).mode & 0o777, 0o700, "Bash hookInstall must create ROCKY_HOME with 0o700");
+
+    // Also exercise the PowerShell install path with a fresh ROCKY_HOME.
+    const psRockyHome = `${rockyHome}-ps`;
+    const psProfile = `${sandbox.bashrc}.ps1`;
+    process.env.ROCKY_HOME = psRockyHome;
+    process.env.ROCKY_TEST_POWERSHELL_HOSTS = JSON.stringify([
+      { label: "PowerShell 7", profile: psProfile, version: "7.4.0" },
+    ]);
+    assert.equal(hookInstall(), 0, sandbox.stderr());
+    assert.equal(lstatSync(psRockyHome).mode & 0o777, 0o700, "PowerShell hookInstall must create ROCKY_HOME with 0o700");
+  },
+);
