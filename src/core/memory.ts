@@ -1974,10 +1974,57 @@ export function recordAlias(
 
 export interface GuardDrainResult { drained: number; skipped: number }
 
+function redactGuardPendingLine(line: string): string {
+  const parts = line.split("\t");
+  if (parts.length === 5) {
+    const [tsRaw, outcomeRaw, ruleRaw, cwdRaw, cmdRaw] = parts as [string, string, string, string, string];
+    const redactedCmd = boundCommand(cmdRaw).replace(/[\t\r\n]/gu, " ");
+    return [tsRaw, outcomeRaw, ruleRaw, cwdRaw, redactedCmd].join("\t");
+  }
+  return boundCommand(line).replace(/[\t\r\n]/gu, " ");
+}
+
+function writeGuardPendingPrivate(resolvedHome: string, pending: string, lines: string[]): void {
+  const homeStats = lstatSync(resolvedHome);
+  if (!homeStats.isDirectory() || homeStats.isSymbolicLink()) return;
+  try {
+    const existing = lstatSync(pending);
+    if (!existing.isFile() || existing.isSymbolicLink()) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+  }
+  const noFollow = process.platform === "win32" || !("O_NOFOLLOW" in constants) ? 0 : constants.O_NOFOLLOW;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | noFollow;
+  const payload = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+  let fd = -1;
+  try {
+    fd = openSync(pending, flags, 0o600);
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.isSymbolicLink()) return;
+    if (process.platform !== "win32") {
+      fchmodSync(fd, 0o600);
+      if ((fstatSync(fd).mode & 0o777) !== 0o600) return;
+    }
+    let written = 0;
+    while (written < payload.byteLength) {
+      written += writeSync(fd, payload, written, payload.byteLength - written);
+    }
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best effort descriptor close.
+      }
+    }
+  }
+}
+
 /**
  * Drain the bash guard pending file into memory. Atomic rename first so a
  * concurrent bash append lands in a fresh file; parse at most
- * MAX_GUARD_DRAIN_LINES per pass and leave the rest by re-appending them.
+ * MAX_GUARD_DRAIN_LINES per pass and leave the rest by re-appending them
+ * redacted under mode 0o600 with symlink refusal.
  * Malformed lines are skipped, never thrown. Fail-silent at call sites.
  */
 export function drainGuardPending(home?: string): GuardDrainResult {
@@ -1986,6 +2033,12 @@ export function drainGuardPending(home?: string): GuardDrainResult {
   const scoped: RockyPaths = home === undefined
     ? paths
     : { ...paths, home: resolvedHome, memory: join(resolvedHome, "memory.jsonl") };
+  try {
+    const homeStats = lstatSync(resolvedHome);
+    if (!homeStats.isDirectory() || homeStats.isSymbolicLink()) return { drained: 0, skipped: 0 };
+  } catch {
+    return { drained: 0, skipped: 0 };
+  }
   const pending = join(resolvedHome, "guard.pending");
   let pendingStats;
   try {
@@ -2046,7 +2099,8 @@ export function drainGuardPending(home?: string): GuardDrainResult {
   }
   if (leftover.length > 0) {
     try {
-      writeFileSync(pending, `${leftover.join("\n")}\n`, "utf8");
+      const redactedLeftover = leftover.map(redactGuardPendingLine);
+      writeGuardPendingPrivate(resolvedHome, pending, redactedLeftover);
     } catch {
       // Leftover lines are best-effort; the drain file is still removed below.
     }

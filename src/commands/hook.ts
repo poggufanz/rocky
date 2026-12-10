@@ -74,7 +74,49 @@ import { safeTerminalLine } from "../ui/sanitize.js";
  * needed. Both hosts always move together: this names the protocol, not a
  * file. A test asserts both assets carry exactly this literal.
  */
-export const ROCKY_HOOK_PROTOCOL_VERSION = "0.6.0";
+export const ROCKY_HOOK_PROTOCOL_VERSION = "0.7.0";
+
+export const HOOK_CMD_STDIN_MAX_BYTES = 16 * 1024;
+
+export interface HookCommandStdinStream extends AsyncIterable<Buffer | string> {
+  isTTY?: boolean;
+}
+
+/**
+ * Read a bounded UTF-8 command payload from stdin for `_hookfail --stdin` and
+ * `_hooksuccess --stdin`. Rejects TTY stdin immediately so direct CLI
+ * invocations never hang waiting for interactive input.
+ */
+export async function readHookCommandStdin(
+  input: HookCommandStdinStream = process.stdin,
+  maxBytes = HOOK_CMD_STDIN_MAX_BYTES,
+): Promise<string | undefined> {
+  if (input.isTTY === true) return undefined;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let capped = false;
+  try {
+    for await (const chunk of input) {
+      const buffer: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = maxBytes - total;
+      if (remaining <= 0) {
+        capped = true;
+        break;
+      }
+      if (buffer.byteLength > remaining) {
+        chunks.push(buffer.subarray(0, remaining));
+        total = maxBytes;
+        capped = true;
+        break;
+      }
+      chunks.push(buffer);
+      total += buffer.byteLength;
+    }
+  } catch {
+    if (!capped) return undefined;
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
 
 /**
  * The line `rocky hook status` speaks when the installed hook file is older
@@ -745,7 +787,7 @@ function runBashHookInstall(): number {
 
   const home = rockyHome();
   try {
-    mkdirSync(home, { recursive: true });
+    mkdirSync(home, { recursive: true, mode: 0o700 });
     for (const f of assets) {
       copyFileSync(join(assetDir(), f), join(home, f));
     }
@@ -1222,7 +1264,7 @@ function installPowerShellHost(host: PowerShellHost): number {
 
   const home = rockyHome();
   try {
-    mkdirSync(home, { recursive: true });
+    mkdirSync(home, { recursive: true, mode: 0o700 });
     copyFileSync(join(assetDir(), POWERSHELL_ASSET), join(home, POWERSHELL_ASSET));
   } catch {
     return reportRockyHomeWriteFailure(rc, label, recoveryPath, profilePublished);

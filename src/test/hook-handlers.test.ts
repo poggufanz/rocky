@@ -705,3 +705,109 @@ test("a missing or unreadable hook version produces no stale line", () => {
   assert.equal(hookStaleLine("missing"), undefined);
   assert.equal(hookStaleLine("unknown"), undefined);
 });
+
+const { HOOK_CMD_STDIN_MAX_BYTES, readHookCommandStdin } = await import("../commands/hook.js");
+const { spawnSync } = await import("node:child_process");
+const { Readable } = await import("node:stream");
+
+const cliEntry = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "dist", "index.js");
+
+test("readHookCommandStdin reads UTF-8, enforces the 16 KiB cap, and rejects TTY stdin without hanging", async () => {
+  assert.equal(HOOK_CMD_STDIN_MAX_BYTES, 16 * 1024);
+
+  const normal = await readHookCommandStdin(Readable.from([Buffer.from("npm run ", "utf8"), Buffer.from("build --café", "utf8")]));
+  assert.equal(normal, "npm run build --café");
+
+  const oversized = Buffer.alloc(HOOK_CMD_STDIN_MAX_BYTES + 4096, "x");
+  const capped = await readHookCommandStdin(Readable.from([oversized]));
+  assert.ok(capped !== undefined);
+  assert.equal(Buffer.byteLength(capped, "utf8"), HOOK_CMD_STDIN_MAX_BYTES);
+
+  // TTY stream that would hang forever if iterated.
+  let iterated = false;
+  const ttyStream = {
+    isTTY: true,
+    async *[Symbol.asyncIterator](): AsyncGenerator<Buffer> {
+      iterated = true;
+      await new Promise<void>(() => {});
+      yield Buffer.alloc(0);
+    },
+  };
+  const ttyResult = await readHookCommandStdin(ttyStream);
+  assert.equal(ttyResult, undefined);
+  assert.equal(iterated, false, "TTY stdin must be rejected before awaiting any read");
+});
+
+test("CLI _hookfail --stdin and _hooksuccess --stdin read commands from stdin, cap at 16 KiB, and preserve positional argv fallback", (t) => {
+  if (!existsSync(cliEntry)) {
+    t.skip("dist/index.js is not built yet");
+    return;
+  }
+  const isolatedHome = mkdtempSync(join(tmpdir(), "rocky-hook-stdin-cli-"));
+  const workCwd = mkdtempSync(join(tmpdir(), "rocky-hook-stdin-cwd-"));
+  t.after(() => {
+    rmSync(isolatedHome, { recursive: true, force: true });
+    rmSync(workCwd, { recursive: true, force: true });
+  });
+
+  const token = `ghp_${"Z9y8".repeat(9)}`;
+  const secretCmd = `curl -H 'Authorization: token ${token}' https://example.test/api`;
+
+  // _hookfail --stdin with secret token
+  const failRes = spawnSync(process.execPath, [cliEntry, "_hookfail", "--stdin", "2", workCwd], {
+    input: secretCmd,
+    env: { ...process.env, ROCKY_HOME: isolatedHome },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(failRes.status, 0, failRes.stderr);
+
+  const memoryRaw = readFileSync(join(isolatedHome, "memory.jsonl"), "utf8");
+  assert.equal(memoryRaw.includes(token), false, "raw secret must be redacted before writing memory.jsonl");
+  assert.ok(memoryRaw.includes("https://example.test/api"), memoryRaw);
+
+  // _hooksuccess --stdin links a recorded failure
+  const linkCmd = "npm run build";
+  const linkFailRes = spawnSync(process.execPath, [cliEntry, "_hookfail", "--stdin", "1", workCwd], {
+    input: linkCmd,
+    env: { ...process.env, ROCKY_HOME: isolatedHome },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(linkFailRes.status, 0, linkFailRes.stderr);
+  const successRes = spawnSync(process.execPath, [cliEntry, "_hooksuccess", "--stdin", workCwd], {
+    input: linkCmd,
+    env: { ...process.env, ROCKY_HOME: isolatedHome },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(successRes.status, 0, successRes.stderr);
+  const afterLink = readFileSync(join(isolatedHome, "memory.jsonl"), "utf8");
+  assert.ok(afterLink.includes('"kind":"fix"'), afterLink);
+
+  // _hookfail --stdin with > 16 KiB payload exits cleanly and stays bounded
+  const hugePayload = `echo ${"a".repeat(24 * 1024)}`;
+  const hugeRes = spawnSync(process.execPath, [cliEntry, "_hookfail", "--stdin", "1", workCwd], {
+    input: hugePayload,
+    env: { ...process.env, ROCKY_HOME: isolatedHome },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(hugeRes.status, 0, hugeRes.stderr);
+
+  // Positional argv fallback for older installed hooks
+  const legacyFail = spawnSync(process.execPath, [cliEntry, "_hookfail", "legacy-positional-cmd", "3", workCwd], {
+    env: { ...process.env, ROCKY_HOME: isolatedHome },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(legacyFail.status, 0, legacyFail.stderr);
+  assert.ok(readFileSync(join(isolatedHome, "memory.jsonl"), "utf8").includes("legacy-positional-cmd"));
+
+  const legacySuccess = spawnSync(process.execPath, [cliEntry, "_hooksuccess", "legacy-positional-cmd", workCwd], {
+    env: { ...process.env, ROCKY_HOME: isolatedHome },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(legacySuccess.status, 0, legacySuccess.stderr);
+});

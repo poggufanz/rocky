@@ -1,7 +1,7 @@
 import test, { after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,6 +123,80 @@ test("bash hook load keeps status and prints nothing", { skip: bashOk ? false : 
   assert.equal(exitedOnItsOwn, true, "the hook must exit on its own after its one write");
 });
 
-test("shell hook protocol version is 0.6.0", () => {
-  assert.equal(ROCKY_HOOK_PROTOCOL_VERSION, "0.6.0");
+test("shell hook protocol version is 0.7.0", () => {
+  assert.equal(ROCKY_HOOK_PROTOCOL_VERSION, "0.7.0");
+});
+
+test("bash hook streams commands via printf stdin pipe and never uses here-strings", { skip: bashOk && process.platform !== "win32" ? false : bashSkip }, (t) => {
+  const hookSrc = readFileSync(join(stagedShell, "rocky-hook.bash"), "utf8");
+  assert.equal(hookSrc.includes("<<<"), false, "rocky-hook.bash must not use here-strings (Bash < 5.1 creates TMPDIR files)");
+  assert.match(hookSrc, /printf '%s' "\$cmd" \| .*_hookfail --stdin/);
+  assert.match(hookSrc, /printf '%s' "\$cmd" \| .*_hooksuccess --stdin/);
+
+  const shellHome = makeShellHome(t, false);
+  const captureLog = join(shellHome.home, "hook-invocations.jsonl");
+  const helper = join(shellHome.home, "capture.cjs");
+  const fakeBin = join(shellHome.home, "fake-rocky");
+  writeFileSync(
+    helper,
+    [
+      'const fs = require("node:fs");',
+      'const stdin = fs.readFileSync(0, "utf8");',
+      `fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ argv: process.argv.slice(2), stdin }) + "\\n", "utf8");`,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    fakeBin,
+    [
+      "#!/usr/bin/env sh",
+      `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(helper)} "$@"`,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  chmodSync(fakeBin, 0o755);
+  writeFileSync(join(shellHome.home, "pending"), "1\n", "utf8");
+
+  const secretToken = "bash_secret_token_xyz987654";
+  const script = [
+    `export ROCKY_BIN="${toBashPath(fakeBin)}"`,
+    `. "${toBashPath(shellHome.hook)}"`,
+    `__rocky_preexec "false --token=${secretToken}"; (exit 1); __rocky_precmd`,
+    `echo "fail_rc=$?"`,
+    `__rocky_preexec "true --token=${secretToken}"; (exit 0); __rocky_precmd`,
+    `echo "ok_rc=$?"`,
+    "exit",
+    "",
+  ].join("\n");
+  const run = runInteractiveBash(shellHome, script);
+  assert.equal(run.error, undefined, `bash must start: ${run.error?.message}`);
+  assert.match(run.stdout, /fail_rc=0/);
+  assert.match(run.stdout, /ok_rc=0/);
+
+  let records: Array<{ argv: string[]; stdin: string }> = [];
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (existsSync(captureLog)) {
+      records = readFileSync(captureLog, "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { argv: string[]; stdin: string });
+      if (records.length >= 2) break;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  const failRec = records.find((r) => r.argv[0] === "_hookfail");
+  const okRec = records.find((r) => r.argv[0] === "_hooksuccess");
+  assert.ok(failRec, `expected _hookfail record, got ${JSON.stringify(records)}`);
+  assert.ok(okRec, `expected _hooksuccess record, got ${JSON.stringify(records)}`);
+
+  assert.equal(failRec.argv[1], "--stdin");
+  assert.equal(failRec.argv[2], "1");
+  assert.equal(failRec.argv.some((a) => a.includes(secretToken)), false, "secret token must not appear in _hookfail argv");
+  assert.equal(failRec.stdin, `false --token=${secretToken}`);
+
+  assert.equal(okRec.argv[1], "--stdin");
+  assert.equal(okRec.argv.some((a) => a.includes(secretToken)), false, "secret token must not appear in _hooksuccess argv");
+  assert.equal(okRec.stdin, `true --token=${secretToken}`);
 });

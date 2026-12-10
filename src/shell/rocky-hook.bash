@@ -9,7 +9,7 @@
 # interactive shells only — scripts and CI never touched
 [[ $- == *i* ]] || return 0
 
-ROCKY_HOOK_VERSION="0.6.0"
+ROCKY_HOOK_VERSION="0.7.0"
 __rocky_home="${ROCKY_HOME:-$HOME/.rocky}"
 __rocky_bin="${ROCKY_BIN:-rocky}"
 __rocky_disabled=""
@@ -47,21 +47,29 @@ shopt -s extdebug
 # bounding here keep the pending file single-line-per-decision; node re-bounds.
 # Fail-silent by contract: never breaks the shell, always returns 0.
 __rocky_guard_note() {
-  local outcome="$1" rule="$2" cmd="$3" ts cwd
-  cmd="${cmd//$'\n'/ }"
-  cmd="${cmd//$'\t'/ }"
-  cmd="${cmd//$'\r'/ }"
-  cmd="${cmd:0:500}"
-  rule="${rule//$'\n'/ }"
-  rule="${rule//$'\t'/ }"
-  rule="${rule//$'\r'/ }"
-  cwd="$PWD"
-  cwd="${cwd//$'\n'/ }"
-  cwd="${cwd//$'\t'/ }"
-  cwd="${cwd//$'\r'/ }"
-  cwd="${cwd:0:512}"
-  ts="${EPOCHSECONDS:-$(date +%s)}"
-  { printf '%s\t%s\t%s\t%s\t%s\n' "$ts" "$outcome" "$rule" "$cwd" "$cmd" >> "$__rocky_home/guard.pending"; } 2>/dev/null || :
+  (
+    local outcome="$1" rule="$2" cmd="$3" ts cwd pending
+    [[ -d "$__rocky_home" && ! -L "$__rocky_home" ]] || exit 0
+    pending="$__rocky_home/guard.pending"
+    if [[ -L "$pending" ]] || { [[ -e "$pending" ]] && [[ ! -f "$pending" ]]; }; then
+      exit 0
+    fi
+    umask 077
+    cmd="${cmd//$'\n'/ }"
+    cmd="${cmd//$'\t'/ }"
+    cmd="${cmd//$'\r'/ }"
+    cmd="${cmd:0:500}"
+    rule="${rule//$'\n'/ }"
+    rule="${rule//$'\t'/ }"
+    rule="${rule//$'\r'/ }"
+    cwd="$PWD"
+    cwd="${cwd//$'\n'/ }"
+    cwd="${cwd//$'\t'/ }"
+    cwd="${cwd//$'\r'/ }"
+    cwd="${cwd:0:512}"
+    ts="${EPOCHSECONDS:-$(date +%s)}"
+    { printf '%s\t%s\t%s\t%s\t%s\n' "$ts" "$outcome" "$rule" "$cwd" "$cmd" >> "$pending"; } 2>/dev/null || :
+  )
   return 0
 }
 
@@ -631,15 +639,15 @@ __rocky_precmd() {
   # types themselves.
   if [[ "$exit_code" -ne 0 ]]; then
     if __rocky_speech_claim; then
-      { ROCKY_HOOK_SPEECH_FILE="$__rocky_speech_file" "$__rocky_bin" _hookfail "$cmd" "$exit_code" "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
+      { printf '%s' "$cmd" | ROCKY_HOOK_SPEECH_FILE="$__rocky_speech_file" "$__rocky_bin" _hookfail --stdin "$exit_code" "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
     else
-      { "$__rocky_bin" _hookfail "$cmd" "$exit_code" "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
+      { printf '%s' "$cmd" | "$__rocky_bin" _hookfail --stdin "$exit_code" "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
     fi
   elif [[ -f "$__rocky_home/pending" ]]; then
     if __rocky_speech_claim; then
-      { ROCKY_HOOK_SPEECH_FILE="$__rocky_speech_file" "$__rocky_bin" _hooksuccess "$cmd" "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
+      { printf '%s' "$cmd" | ROCKY_HOOK_SPEECH_FILE="$__rocky_speech_file" "$__rocky_bin" _hooksuccess --stdin "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
     else
-      { "$__rocky_bin" _hooksuccess "$cmd" "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
+      { printf '%s' "$cmd" | "$__rocky_bin" _hooksuccess --stdin "$cwd" >/dev/null 2>&1 & disown; } 2>/dev/null
     fi
   fi
   return 0

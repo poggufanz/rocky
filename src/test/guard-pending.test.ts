@@ -1,10 +1,11 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MAX_GUARD_DRAIN_LINES, drainGuardPending } from "../core/memory.js";
 
 // Bash-side coverage for the guard decision note in src/shell/rocky-hook.bash.
 // __rocky_guard appends one TSV line (ts, outcome, rule, cwd, cmd) per guard
@@ -264,4 +265,118 @@ test("unwritable pending file stays fail-silent", { skip: hasBash ? false : bash
   assert.ok(!res.error, `bash probe failed to run: ${res.error}`);
   assert.match(res.stdout, /NOTE_STATUS=0/);
   assert.equal(existsSync(join(missing, "guard.pending")), false);
+});
+
+const isPosix = process.platform !== "win32";
+
+test("__rocky_guard_note creates guard.pending with mode 0600 on Unix and keeps caller umask", { skip: hasBash && isPosix ? false : "POSIX bash required" }, (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-guard-mode-"));
+  cleanup(t, home);
+  const probe = join(home, "mode.sh");
+  writeFileSync(
+    probe,
+    [
+      '__rocky_home="$1"',
+      guardFunctions(),
+      'umask 0022',
+      '__rocky_guard_note proceeded "^curl" "curl https://example.test"',
+      'printf \'CALLER_UMASK=%s\\n\' "$(umask)"',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const res = spawnSync("bash", [toBashPath(probe), toBashPath(home)], {
+    cwd: home,
+    encoding: "utf8",
+    timeout: 15000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /CALLER_UMASK=0022/, "subshell umask must not leak to the caller");
+  const mode = lstatSync(join(home, "guard.pending")).mode & 0o777;
+  assert.equal(mode, 0o600, `expected guard.pending mode 0600, got 0${mode.toString(8)}`);
+});
+
+test("__rocky_guard_note refuses symlinks, FIFOs, and symlinked ROCKY_HOME", { skip: hasBash && isPosix ? false : "POSIX bash required" }, (t) => {
+  // 1. Live symlink target
+  const homeSym = mkdtempSync(join(tmpdir(), "rocky-guard-sym-"));
+  cleanup(t, homeSym);
+  const target = join(homeSym, "outside.txt");
+  writeFileSync(target, "untouched\n", "utf8");
+  symlinkSync(target, join(homeSym, "guard.pending"));
+  const cmdFile = join(homeSym, "cmd.txt");
+  writeFileSync(cmdFile, "rm -rf /tmp/x", "utf8");
+  runNote(homeSym, "cancelled", "^rm", cmdFile, homeSym);
+  assert.equal(readFileSync(target, "utf8"), "untouched\n", "symlink target must not be written");
+
+  // 2. Dangling symlink
+  const homeDangle = mkdtempSync(join(tmpdir(), "rocky-guard-dangle-"));
+  cleanup(t, homeDangle);
+  const missingTarget = join(homeDangle, "never-created.txt");
+  symlinkSync(missingTarget, join(homeDangle, "guard.pending"));
+  const cmdFile2 = join(homeDangle, "cmd.txt");
+  writeFileSync(cmdFile2, "rm -rf /tmp/y", "utf8");
+  runNote(homeDangle, "cancelled", "^rm", cmdFile2, homeDangle);
+  assert.equal(existsSync(missingTarget), false, "dangling symlink target must not be created");
+
+  // 3. FIFO (named pipe) — must refuse without blocking
+  const homeFifo = mkdtempSync(join(tmpdir(), "rocky-guard-fifo-"));
+  cleanup(t, homeFifo);
+  const mkfifo = spawnSync("mkfifo", [join(homeFifo, "guard.pending")], { stdio: "ignore", timeout: 5000 });
+  if (!mkfifo.error && mkfifo.status === 0) {
+    const cmdFile3 = join(homeFifo, "cmd.txt");
+    writeFileSync(cmdFile3, "rm -rf /tmp/fifo", "utf8");
+    runNote(homeFifo, "cancelled", "^rm", cmdFile3, homeFifo);
+    assert.equal(lstatSync(join(homeFifo, "guard.pending")).isFIFO(), true);
+  }
+
+  // 4. Symlinked ROCKY_HOME
+  const root = mkdtempSync(join(tmpdir(), "rocky-guard-symhome-"));
+  cleanup(t, root);
+  const realHome = join(root, "real-home");
+  mkdirSync(realHome);
+  const linkHome = join(root, "link-home");
+  symlinkSync(realHome, linkHome);
+  const cmdFile4 = join(root, "cmd.txt");
+  writeFileSync(cmdFile4, "rm -rf /tmp/z", "utf8");
+  runNote(linkHome, "cancelled", "^rm", cmdFile4, root);
+  assert.equal(existsSync(join(realHome, "guard.pending")), false, "symlinked ROCKY_HOME must be refused");
+});
+
+test("drainGuardPending redacts leftover lines and re-writes guard.pending with mode 0o600", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-guard-drain-redact-"));
+  cleanup(t, home);
+  const pending = join(home, "guard.pending");
+  const token = `ghp_${"K7m2".repeat(9)}`;
+  const lines: string[] = [];
+  for (let i = 0; i < MAX_GUARD_DRAIN_LINES; i += 1) {
+    lines.push(`1799000000\tcancelled\trule-${i}\t/repo\techo ok ${i}`);
+  }
+  lines.push(`1799000001\tproceeded\tcurl.*\t/repo\tcurl -H 'Authorization: token ${token}' https://example.test`);
+  writeFileSync(pending, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o644 });
+
+  const result = drainGuardPending(home);
+  assert.equal(result.drained, MAX_GUARD_DRAIN_LINES);
+  assert.equal(existsSync(pending), true, "leftover line must be written back");
+
+  const leftoverText = readFileSync(pending, "utf8");
+  assert.equal(leftoverText.includes(token), false, "leftover line must be redacted before re-writing");
+  assert.ok(leftoverText.includes("[redacted"), leftoverText);
+
+  if (isPosix) {
+    const mode = lstatSync(pending).mode & 0o777;
+    assert.equal(mode, 0o600, `expected rewritten guard.pending mode 0600, got 0${mode.toString(8)}`);
+  }
+});
+
+test("drainGuardPending refuses symlinked guard.pending", { skip: isPosix ? false : "POSIX symlinks required" }, (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rocky-guard-drain-sym-"));
+  cleanup(t, home);
+  const target = join(home, "secret-target.txt");
+  writeFileSync(target, "1799000000\tcancelled\trule\t/repo\techo hi\n", "utf8");
+  symlinkSync(target, join(home, "guard.pending"));
+
+  const result = drainGuardPending(home);
+  assert.deepEqual(result, { drained: 0, skipped: 0 });
+  assert.equal(readFileSync(target, "utf8"), "1799000000\tcancelled\trule\t/repo\techo hi\n");
 });

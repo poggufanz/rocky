@@ -21,7 +21,7 @@
 # src/core/fingerprint.ts) that the Bash hook has used since v0.4.0, via the
 # same `origin: "hook"` record shape -- no new schema, no new CLI surface.
 #
-# ROCKY_HOOK_VERSION="0.6.0" -- same hook-protocol version as rocky-hook.bash;
+# ROCKY_HOOK_VERSION="0.7.0" -- same hook-protocol version as rocky-hook.bash;
 # `rocky hook status` reads this exact literal via the same regex both hosts
 # share (src/commands/hook.ts), so this line's shape must stay byte-parseable.
 
@@ -297,7 +297,8 @@ function global:__rockyWriteSpeechToConsole([string]$text) {
 # null-device discard above: two overlapping spawns must never collide on
 # one name, or the second rename silently discards the first message before
 # `prompt` ever reads it.
-function global:__rockySpawnDetached([string]$exe, [string[]]$scriptArgs) {
+function global:__rockySpawnDetached([string]$exe, [string[]]$scriptArgs, [string]$stdinText) {
+    $proc = $null
     try {
         $resolved = Get-Command $exe -ErrorAction SilentlyContinue
         if (-not $resolved) { return }
@@ -311,31 +312,48 @@ function global:__rockySpawnDetached([string]$exe, [string[]]$scriptArgs) {
         # is in this list, so this is the one place session ownership is
         # established.
         $global:__rockySpeechIds += $__rockySpeechName
-        $previousSpeechFile = $env:ROCKY_HOOK_SPEECH_FILE
-        $env:ROCKY_HOOK_SPEECH_FILE = $speechFile
-        try {
-            if ($target -match '\.ps1$') {
-                $hostExe = (Get-Process -Id $PID).Path
-                $compensated = $scriptArgs | ForEach-Object { __rockyPreCompensateForShim $_ }
-                $quotedArgs = $compensated | ForEach-Object { __rockyQuoteArg $_ }
-                $allArgs = @('-NoProfile', '-NonInteractive', '-File', (__rockyQuoteArg $target)) + $quotedArgs
-                Start-Process -FilePath $hostExe -ArgumentList $allArgs -NoNewWindow `
-                    -RedirectStandardOutput '\\.\NUL' -RedirectStandardError 'NUL' -ErrorAction Stop | Out-Null
-            } else {
-                $quotedArgs = $scriptArgs | ForEach-Object { __rockyQuoteArg $_ }
-                Start-Process -FilePath $target -ArgumentList $quotedArgs -NoNewWindow `
-                    -RedirectStandardOutput '\\.\NUL' -RedirectStandardError 'NUL' -ErrorAction Stop | Out-Null
-            }
-        } finally {
-            if ($null -eq $previousSpeechFile) {
-                Remove-Item Env:\ROCKY_HOOK_SPEECH_FILE -ErrorAction SilentlyContinue
-            } else {
-                $env:ROCKY_HOOK_SPEECH_FILE = $previousSpeechFile
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
+        $psi.EnvironmentVariables['ROCKY_HOOK_SPEECH_FILE'] = $speechFile
+
+        if ($target -match '\.ps1$') {
+            $hostExe = (Get-Process -Id $PID).Path
+            $compensated = $scriptArgs | ForEach-Object { __rockyPreCompensateForShim $_ }
+            $quotedArgs = $compensated | ForEach-Object { __rockyQuoteArg $_ }
+            $allArgs = @('-NoProfile', '-NonInteractive', '-File', (__rockyQuoteArg $target)) + $quotedArgs
+            $psi.FileName = $hostExe
+            $psi.Arguments = $allArgs -join ' '
+        } else {
+            $quotedArgs = $scriptArgs | ForEach-Object { __rockyQuoteArg $_ }
+            $psi.FileName = $target
+            $psi.Arguments = $quotedArgs -join ' '
+        }
+
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($proc) {
+            try {
+                if (-not [string]::IsNullOrEmpty($stdinText)) {
+                    $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($stdinText)
+                    $writeLen = [Math]::Min($utf8Bytes.Length, 16384)
+                    $proc.StandardInput.BaseStream.Write($utf8Bytes, 0, $writeLen)
+                    $proc.StandardInput.BaseStream.Flush()
+                }
+            } catch {
+                # A broken pipe or early child exit must never surface to the prompt.
+            } finally {
+                try { $proc.StandardInput.Close() } catch { }
             }
         }
     } catch {
         # A broken spawn must never reach the user as a terminating error --
         # same contract every other fallible step in this file already keeps.
+    } finally {
+        if ($proc) {
+            try { $proc.Dispose() } catch { }
+        }
     }
 }
 
@@ -544,9 +562,9 @@ function global:prompt {
                             # cmdlets, functions, and aliases live in the
                             # PowerShell command table and not on the filesystem.
                             $__rockyEffectiveExit = if ($__rockyNativeFailed) { $__rockyExit } elseif ($__rockyNotFound) { 127 } else { 1 }
-                            __rockySpawnDetached $__rockyBin @('_hookfail', $__rockyCmd, "$__rockyEffectiveExit", (Get-Location).Path)
+                            __rockySpawnDetached $__rockyBin @('_hookfail', '--stdin', "$__rockyEffectiveExit", (Get-Location).Path) $__rockyCmd
                         } elseif (Test-Path (Join-Path $__rockyHome 'pending')) {
-                            __rockySpawnDetached $__rockyBin @('_hooksuccess', $__rockyCmd, (Get-Location).Path)
+                            __rockySpawnDetached $__rockyBin @('_hooksuccess', '--stdin', (Get-Location).Path) $__rockyCmd
                         }
                     }
                 }
