@@ -62,7 +62,7 @@ import { createOllamaClient } from "../ai/ollama.js";
 import { chatByokKeyPresent } from "../ai/chat-llm.js";
 import { analyzeExplainDecision } from "../ai/explain-decision.js";
 import { executeAnswer } from "../ai/answer.js";
-import { InvalidByokEndpointError, validateByokEndpoint } from "../ai/byok-endpoint.js";
+import { InvalidByokEndpointError, validateByokEndpointWithDns } from "../ai/byok-endpoint.js";
 // Listening v1 seams: read-only projection plus GUI repo-consent writes.
 // handleApi stays read-only; only the consent POST route writes.
 import { getRepoConsentDetail, isRepoCaptureAllowed, listConsentedRepos } from "../listening/repo-consent-read.js";
@@ -743,7 +743,7 @@ async function handleApi(
     if (request.method === "POST") {
       const patch = (await readBody(request)) as Record<string, unknown>;
       if (typeof patch.endpoint === "string" && patch.endpoint.trim().length > 0) {
-        const check = validateByokEndpoint(patch.endpoint);
+        const check = await validateByokEndpointWithDns(patch.endpoint);
         if (!check.ok) {
           return sendJson(response, 400, { error: check.error });
         }

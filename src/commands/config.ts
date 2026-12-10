@@ -12,7 +12,7 @@ import {
 import { DEFAULT_WATCH_NOTIFY } from "../core/config-read.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { hasSettingsFile, readSettings, writeSettings, type GuiSettings } from "../gui/settings.js";
-import { validateByokEndpoint } from "../ai/byok-endpoint.js";
+import { InvalidByokEndpointError, validateByokEndpoint, validateByokEndpointWithDns } from "../ai/byok-endpoint.js";
 import { detail, say } from "../ui/rocky.js";
 
 export const CONFIG_PATCH_MAX_BYTES = 16 * 1024;
@@ -387,6 +387,12 @@ export async function configCommand(
       }
       const parsedJson = JSON.parse(rawBytes.toString("utf8")) as unknown;
       const patch = parseConfigPatch(parsedJson);
+      if (patch.byok_endpoint !== undefined && patch.byok_endpoint.trim().length > 0) {
+        const check = await validateByokEndpointWithDns(patch.byok_endpoint);
+        if (!check.ok) {
+          throw new InvalidByokEndpointError(check.error);
+        }
+      }
       const updated = applyConfigPatch(patch, env);
       out(JSON.stringify(updated));
       return 0;

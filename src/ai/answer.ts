@@ -57,7 +57,7 @@ import {
   resolveActiveJevKey,
   resolveUnifiedOpenRouterKey,
 } from "./jev.js";
-import { isOpenRouterEndpoint, validateByokEndpoint } from "./byok-endpoint.js";
+import { fetchPinnedByok, isOpenRouterEndpoint, validateByokEndpointWithDns } from "./byok-endpoint.js";
 import { buildChatStructure } from "./chat-structure.js";
 import { CHAT_RENDER_ORDER, type ChatRenderStatus } from "./chat-render.js";
 import {
@@ -422,7 +422,7 @@ export async function requestProvider(
     return { kind: "refused", status: 400, error: "Set an endpoint, key, and model in settings first." };
   }
 
-  const validated = validateByokEndpoint(endpoint);
+  const validated = await validateByokEndpointWithDns(endpoint);
   if (!validated.ok) {
     return { kind: "refused", status: 400, error: validated.error };
   }
@@ -440,14 +440,21 @@ export async function requestProvider(
 
   askInFlight += 1;
   try {
-    const fetchImpl = providerFetchForTest ?? fetch;
-    const answer = await fetchImpl(targetEndpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
-      redirect: "error",
-    });
+    const answer = providerFetchForTest !== undefined
+      ? await providerFetchForTest(targetEndpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
+          redirect: "error",
+        })
+      : await fetchPinnedByok(validated, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
+          redirect: "error",
+        });
     const data: unknown = await answer.json();
     if (!answer.ok) {
       return { kind: "refused", status: answer.status, error: stringField(objectField(data, "error"), "message") ?? "provider refused" };
