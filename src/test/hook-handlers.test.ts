@@ -739,10 +739,7 @@ test("readHookCommandStdin reads UTF-8, enforces the 16 KiB cap, and rejects TTY
 });
 
 test("CLI _hookfail --stdin and _hooksuccess --stdin read commands from stdin, cap at 16 KiB, and preserve positional argv fallback", (t) => {
-  if (!existsSync(cliEntry)) {
-    t.skip("dist/index.js is not built yet");
-    return;
-  }
+  assert.ok(existsSync(cliEntry), `expected built CLI entrypoint at ${cliEntry}`);
   const isolatedHome = mkdtempSync(join(tmpdir(), "rocky-hook-stdin-cli-"));
   const workCwd = mkdtempSync(join(tmpdir(), "rocky-hook-stdin-cwd-"));
   t.after(() => {
