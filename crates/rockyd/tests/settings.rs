@@ -332,3 +332,37 @@ fn onboarding_versions_default_zero_validate_strictly_and_persist() {
     assert_eq!(loaded.settings.onboarding_version, 1);
     assert_eq!(loaded.settings.onboarding_dismissed_version, u32::MAX);
 }
+
+#[test]
+fn save_uses_unique_private_temp_file_and_cleans_up_on_error() {
+    let tmp = home();
+    let path = settings_path(tmp.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // A pre-existing directory at the legacy fixed `.tmp` path must not block saving.
+    let legacy_tmp = path.with_file_name("settings.json.tmp");
+    fs::create_dir(&legacy_tmp).unwrap();
+
+    let next = apply_set(&Settings::default(), "history", &json!(false)).unwrap();
+    save(&path, &next).unwrap();
+    assert_eq!(load(&path).settings, next);
+    assert!(legacy_tmp.is_dir());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings file should be created with 0o600");
+    }
+
+    // If the target path is a directory, rename fails and leaves no stray `.tmp.*` file behind.
+    let bad_dir = tmp.path().join("bad-target");
+    fs::create_dir(&bad_dir).unwrap();
+    assert!(save(&bad_dir, &next).is_err());
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("bad-target.tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+}

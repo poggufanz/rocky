@@ -1584,7 +1584,10 @@ fn worker_loop(
 ) {
     loop {
         let job = {
-            let guard = rx.lock().expect("worker job receiver lock");
+            let guard = rx.lock().unwrap_or_else(|poisoned| {
+                rx.clear_poison();
+                poisoned.into_inner()
+            });
             guard.recv()
         };
         let Ok(job) = job else {
@@ -1645,13 +1648,24 @@ fn run_job(
         && let Some(store_dir) = &job.store_dir
     {
         let cached = {
-            let mut map = stores.lock().expect("store cache map lock");
+            let mut map = stores.lock().unwrap_or_else(|poisoned| {
+                stores.clear_poison();
+                poisoned.into_inner()
+            });
             Arc::clone(
                 map.entry(store_dir.clone())
                     .or_insert_with(|| Arc::new(Mutex::new(CachedStore::new(store_dir.clone())))),
             )
         };
-        let mut store = cached.lock().expect("store reader lock");
+        let mut store = match cached.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                cached.clear_poison();
+                let mut guard = poisoned.into_inner();
+                *guard = CachedStore::new(store_dir.clone());
+                guard
+            }
+        };
         store.versions_in_range(
             job.turn.started_ms,
             job.versions_through_ms,
@@ -2815,6 +2829,158 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(4))
                 .is_ok(),
             "WorkerPool::drop must return within deadline even if a worker stalls"
+        );
+    }
+
+    #[test]
+    fn worker_recovers_from_poisoned_rx_stores_and_cached_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let sha1 = "1".repeat(64);
+        fs::write(
+            store_dir.join("events.jsonl"),
+            format!(
+                "{{\"v\":1,\"node\":\"file_version\",\"ts\":1500,\"refs\":{{\"fileRel\":\"src/lib.rs\",\"version\":\"{sha1}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let (job_tx, job_rx) = mpsc::channel::<BuildJob>();
+        let rx = Arc::new(Mutex::new(job_rx));
+        let stores: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<CachedStore>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let cached = Arc::new(Mutex::new(CachedStore::new(store_dir.clone())));
+        stores
+            .lock()
+            .unwrap()
+            .insert(store_dir.clone(), Arc::clone(&cached));
+
+        // Poison `rx`.
+        let rx_for_poison = Arc::clone(&rx);
+        let _ = thread::spawn(move || {
+            let _guard = rx_for_poison.lock().unwrap();
+            panic!("poison rx");
+        })
+        .join();
+        assert!(rx.is_poisoned());
+
+        // Poison `stores`.
+        let stores_for_poison = Arc::clone(&stores);
+        let _ = thread::spawn(move || {
+            let _guard = stores_for_poison.lock().unwrap();
+            panic!("poison stores");
+        })
+        .join();
+        assert!(stores.is_poisoned());
+
+        // Corrupt and poison `CachedStore` so recovery must reset it cleanly.
+        let cached_for_poison = Arc::clone(&cached);
+        let _ = thread::spawn(move || {
+            let mut guard = cached_for_poison.lock().unwrap();
+            guard.tail_cut_through_ms = Some(u64::MAX);
+            panic!("poison cached store");
+        })
+        .join();
+        assert!(cached.is_poisoned());
+
+        let (done_tx, done_rx) = mpsc::channel::<BuildDone>();
+        let panics = Arc::new(AtomicU64::new(0));
+        let seen_versions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_versions_hook = Arc::clone(&seen_versions);
+        let hook: BuildHook = Arc::new(move |input| {
+            let mut files = seen_versions_hook.lock().unwrap();
+            for v in &input.versions {
+                files.push(v.file_rel.clone());
+            }
+            assert!(!input.tail_cut, "reset CachedStore should clear tail_cut");
+        });
+        let publisher = Publisher {
+            generation: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(Mutex::new(())),
+            tx: done_tx,
+            queued_prompts: Arc::new(AtomicUsize::new(0)),
+            hook: None,
+        };
+
+        let rx_worker = Arc::clone(&rx);
+        let stores_worker = Arc::clone(&stores);
+        let panics_worker = Arc::clone(&panics);
+        let worker = thread::spawn(move || {
+            worker_loop(
+                rx_worker,
+                stores_worker,
+                panics_worker,
+                Some(hook),
+                publisher,
+            );
+        });
+
+        let make_job = |turn_id: u64, card_id: &str| BuildJob {
+            generation: 0,
+            prompt: Arc::new(Mutex::new(None)),
+            had_prompt: false,
+            turn_id,
+            turn: Turn {
+                tracking_id: turn_id,
+                card_id: None,
+                agent: AgentKey {
+                    session_id: "sess-poison".to_string(),
+                    agent_id: String::new(),
+                },
+                turn_id: None,
+                agent_type: "claude".to_string(),
+                parent: None,
+                cwd: None,
+                repo: empty_repo_info(),
+                prompt: None,
+                started_ms: 1_000,
+                ended_ms: Some(2_000),
+                status: crate::cards::windows::TurnEnd::Done,
+                transcript_path: None,
+                last_assistant_message: None,
+                windows: Vec::new(),
+            },
+            card_id: card_id.to_string(),
+            rev: 1,
+            session_root: None,
+            recorded: true,
+            store_dir: Some(store_dir.clone()),
+            results: Vec::new(),
+            other_bash: Vec::new(),
+            other_edits: Vec::new(),
+            gaps: Vec::new(),
+            capture_state: None,
+            user_home: Some(dir.path().to_path_buf()),
+            config_dirs: Vec::new(),
+            parent_card_id: None,
+            versions_through_ms: 2_000,
+            retain_versions_from_ms: 0,
+        };
+
+        job_tx.send(make_job(1, "card-after-poison-1")).unwrap();
+        let first = done_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("worker should survive poisoned mutexes and finish job 1");
+        assert_eq!(first.turn_id, 1);
+
+        // Send a second job to verify the worker loop stayed alive and locks are unpoisoned.
+        job_tx.send(make_job(2, "card-after-poison-2")).unwrap();
+        let second = done_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("worker should continue handling subsequent jobs");
+        assert_eq!(second.turn_id, 2);
+
+        drop(job_tx);
+        worker.join().expect("worker thread should exit cleanly");
+
+        assert_eq!(panics.load(Ordering::Relaxed), 0);
+        assert!(!rx.is_poisoned());
+        assert!(!stores.is_poisoned());
+        assert!(!cached.is_poisoned());
+        assert_eq!(
+            *seen_versions.lock().unwrap(),
+            vec!["src/lib.rs".to_string(), "src/lib.rs".to_string()]
         );
     }
 }

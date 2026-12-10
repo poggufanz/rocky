@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rocky_proto::translate::QuoteLang;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,8 @@ use sha2::{Digest, Sha256};
 use super::marker::{cache_dir, translate_dir};
 
 pub const CACHE_CAP_BYTES: u64 = 8 * 1024 * 1024;
+
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cached {
@@ -70,6 +73,8 @@ pub struct QuoteCache {
     cap: u64,
     en: Option<HashMap<String, Cached>>,
     id: Option<HashMap<String, Cached>>,
+    #[cfg(test)]
+    part_dir_override: Option<PathBuf>,
 }
 
 impl QuoteCache {
@@ -79,6 +84,8 @@ impl QuoteCache {
             cap: CACHE_CAP_BYTES,
             en: None,
             id: None,
+            #[cfg(test)]
+            part_dir_override: None,
         }
     }
 
@@ -89,6 +96,7 @@ impl QuoteCache {
             cap,
             en: None,
             id: None,
+            part_dir_override: None,
         }
     }
 
@@ -135,6 +143,10 @@ impl QuoteCache {
     }
 
     fn part_path(&self, to: QuoteLang) -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = &self.part_dir_override {
+            return dir.join(format!("{}.jsonl.part", to.code()));
+        }
         cache_dir(&self.home).join(format!("{}.jsonl.part", to.code()))
     }
 
@@ -432,45 +444,86 @@ fn try_append_within_cap(path: &Path, line: &[u8], cap: u64) -> io::Result<bool>
         file.write_all(line)?;
     }
     file.flush()?;
+    file.sync_all()?;
     Ok(true)
 }
 
-fn write_part_and_replace(
-    part_path: &Path,
-    target_path: &Path,
-    lines: &[Vec<u8>],
-) -> io::Result<()> {
-    match fs::remove_file(part_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+fn unique_part_path(base_part_path: &Path) -> PathBuf {
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut os = base_part_path.as_os_str().to_os_string();
+    os.push(format!(".{}.{seq}", std::process::id()));
+    PathBuf::from(os)
+}
 
-    let write_res = (|| -> io::Result<()> {
+fn create_unique_part_file(base_part_path: &Path) -> io::Result<(PathBuf, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    for _ in 0..MAX_ATTEMPTS {
+        let candidate = unique_part_path(base_part_path);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         apply_no_follow(&mut opts);
-        let mut file = opts.open(part_path)?;
-        if !is_real_file(&file.metadata()?) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "part path is not a regular file",
-            ));
+        match opts.open(&candidate) {
+            Ok(file) => {
+                if !is_real_file(&file.metadata()?) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "part path is not a regular file",
+                    ));
+                }
+                return Ok((candidate, file));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique part file",
+    ))
+}
+
+fn write_part_and_replace(
+    base_part_path: &Path,
+    target_path: &Path,
+    lines: &[Vec<u8>],
+) -> io::Result<()> {
+    let (part_path, mut file) = create_unique_part_file(base_part_path)?;
+
+    let write_res = (|| -> io::Result<()> {
         for line in lines {
             file.write_all(line)?;
         }
         file.flush()?;
+        file.sync_all()?;
         Ok(())
     })();
+    drop(file);
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(&part_path);
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(part_path, target_path) {
-        let _ = fs::remove_file(part_path);
+    match fs::symlink_metadata(target_path) {
+        Ok(meta) if !is_real_file(&meta) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cache path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(e);
+        }
+    }
+
+    if let Err(err) = fs::rename(&part_path, target_path) {
+        let _ = fs::remove_file(&part_path);
         return Err(err);
     }
     Ok(())
@@ -694,7 +747,6 @@ mod tests {
 
         let dir = cache_dir(home.path());
         let file_path = dir.join("en.jsonl");
-        let part_path = dir.join("en.jsonl.part");
 
         let meta = fs::metadata(&file_path).unwrap();
         assert!(
@@ -702,7 +754,15 @@ mod tests {
             "expected compacted file <= 4096 bytes, got {}",
             meta.len()
         );
-        assert!(!part_path.exists(), "part file should not remain");
+        let leftover_parts: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "part files should not remain: {leftover_parts:?}"
+        );
         assert_eq!(cache.get(QuoteLang::En, "key-00"), None);
         assert_eq!(
             cache.get(QuoteLang::En, "key-39"),
@@ -741,11 +801,11 @@ mod tests {
 
         let dir = cache_dir(home.path());
         let file_path = dir.join("en.jsonl");
-        let part_path = dir.join("en.jsonl.part");
         let len_before = fs::metadata(&file_path).unwrap().len();
         assert!(len_before <= cap);
 
-        fs::create_dir(&part_path).unwrap();
+        // Point temporary `.part` writes at a missing directory so compaction fails cleanly.
+        cache.part_dir_override = Some(dir.join("missing-part-dir"));
 
         for i in 0..20 {
             let key = format!("blocked-{i:02}");
@@ -768,8 +828,8 @@ mod tests {
             assert!(cache.get(QuoteLang::En, &format!("seed-{i:02}")).is_some());
         }
 
-        // Removing the directory blocking `.part` lets a subsequent put compact and succeed.
-        fs::remove_dir(&part_path).unwrap();
+        // Restoring the normal `.part` directory lets a subsequent put compact and succeed.
+        cache.part_dir_override = None;
         let recovered = Cached::Translated {
             from: QuoteLang::Id,
             text: format!("ok-{payload}"),
@@ -777,6 +837,35 @@ mod tests {
         cache.put(QuoteLang::En, "recovered", &recovered).unwrap();
         assert_eq!(cache.get(QuoteLang::En, "recovered"), Some(recovered));
         assert!(fs::metadata(&file_path).unwrap().len() <= cap);
+    }
+
+    #[test]
+    fn compaction_ignores_stale_fixed_part_path() {
+        let home = TempDir::new().unwrap();
+        let cap = 1024;
+        let mut cache = QuoteCache::with_cap(home.path().to_path_buf(), cap);
+        let payload = "x".repeat(150);
+
+        for i in 0..5 {
+            let key = format!("seed-{i:02}");
+            let value = Cached::Translated {
+                from: QuoteLang::Id,
+                text: format!("{i:02}-{payload}"),
+            };
+            cache.put(QuoteLang::En, &key, &value).unwrap();
+        }
+
+        // A pre-existing directory at the legacy fixed `.part` name must not block unique `.part` compaction.
+        let legacy_part = cache_dir(home.path()).join("en.jsonl.part");
+        fs::create_dir(&legacy_part).unwrap();
+
+        let next = Cached::Translated {
+            from: QuoteLang::Id,
+            text: format!("ok-{payload}"),
+        };
+        cache.put(QuoteLang::En, "after-legacy", &next).unwrap();
+        assert_eq!(cache.get(QuoteLang::En, "after-legacy"), Some(next));
+        assert!(legacy_part.is_dir());
     }
 
     #[test]

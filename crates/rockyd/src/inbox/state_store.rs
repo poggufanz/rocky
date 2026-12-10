@@ -5,8 +5,9 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rocky_proto::inbox::{InboxAction, InboxLane};
 use rocky_proto::paths::inbox_state_path;
@@ -17,6 +18,11 @@ pub const INBOX_STATE_VERSION: u32 = 1;
 
 /// Maximum tail bytes read from `inbox-state.jsonl` (2 MiB).
 pub const MAX_INBOX_STATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// File size threshold (1.5 MiB) that triggers compaction before hitting [`MAX_INBOX_STATE_BYTES`].
+const COMPACT_INBOX_STATE_BYTES: u64 = (MAX_INBOX_STATE_BYTES * 3) / 4;
+
+static INBOX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default snooze duration when the client omits `snooze_ms` (4 hours).
 pub const DEFAULT_SNOOZE_MS: u64 = 4 * 60 * 60 * 1000;
@@ -281,21 +287,77 @@ fn open_append_private(path: &Path) -> io::Result<File> {
         Err(err) => return Err(err),
     }
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.read(true).create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "inbox state file must be a regular file",
         ));
     }
     Ok(file)
+}
+
+fn create_unique_tmp_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = INBOX_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "temporary inbox state file must be a regular file",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                }
+                return Ok((tmp_path, file));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary inbox state file",
+    ))
 }
 
 /// Reads and folds `<ROCKY_HOME>/inbox-state.jsonl` within [`MAX_INBOX_STATE_BYTES`].
@@ -351,16 +413,171 @@ pub fn read_inbox_state(rocky_home: &Path) -> io::Result<FoldedInboxState> {
     Ok(folded)
 }
 
-/// Appends one record to `<ROCKY_HOME>/inbox-state.jsonl`.
+/// Appends one record to `<ROCKY_HOME>/inbox-state.jsonl`, compacting folded
+/// state before the file reaches [`MAX_INBOX_STATE_BYTES`].
 pub fn append_inbox_state(rocky_home: &Path, record: &InboxStateRecord) -> io::Result<()> {
+    append_inbox_state_with_threshold(rocky_home, record, COMPACT_INBOX_STATE_BYTES)
+}
+
+fn append_inbox_state_with_threshold(
+    rocky_home: &Path,
+    record: &InboxStateRecord,
+    compact_threshold: u64,
+) -> io::Result<()> {
     ensure_real_rocky_home(rocky_home)?;
     let path = inbox_state_path(rocky_home);
     let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
     line.push(b'\n');
 
-    let mut file = open_append_private(&path)?;
-    file.write_all(&line)?;
-    file.flush()
+    let final_len = {
+        let mut file = open_append_private(&path)?;
+        let existing_len = file.metadata()?.len();
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        if existing_len > 0 {
+            file.seek(SeekFrom::Start(existing_len - 1))?;
+            let mut last = [0u8; 1];
+            if file.read(&mut last)? == 1 && last[0] != b'\n' {
+                buf.push(b'\n');
+            }
+        }
+        buf.extend_from_slice(&line);
+        file.write_all(&buf)?;
+        file.flush()?;
+        file.sync_all()?;
+        file.metadata()?.len()
+    };
+
+    if final_len >= compact_threshold {
+        let _ = compact_inbox_state(rocky_home, &path);
+    }
+    Ok(())
+}
+
+/// Folds `inbox-state.jsonl` down to the minimal set of records that reproduces
+/// the exact same [`FoldedInboxState`] (latest per-item state and `not_useful`
+/// counts) and replaces the file atomically via a synced unique temporary file.
+fn compact_inbox_state(rocky_home: &Path, path: &Path) -> io::Result<()> {
+    if !validate_rocky_home_ancestors(rocky_home)? {
+        return Ok(());
+    }
+
+    let mut order: Vec<(InboxLane, String)> = Vec::new();
+    let mut per_item: HashMap<(InboxLane, String), Vec<InboxStateRecord>> = HashMap::new();
+    {
+        let file = open_nofollow_readonly(path)?;
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let read = reader.read_until(b'\n', &mut buf)?;
+            if read == 0 {
+                break;
+            }
+            let trimmed = buf.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<InboxStateRecord>(trimmed) else {
+                continue;
+            };
+            if record.v != INBOX_STATE_VERSION || record.item_id.is_empty() {
+                continue;
+            }
+            let key = (record.lane, record.item_id.clone());
+            match record.action {
+                InboxAction::Acknowledge => {
+                    let events = per_item.entry(key.clone()).or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    });
+                    if matches!(
+                        events.last().map(|r| r.action),
+                        Some(InboxAction::Acknowledge | InboxAction::Snooze)
+                    ) {
+                        *events.last_mut().unwrap() = record;
+                    } else {
+                        events.push(record);
+                    }
+                }
+                InboxAction::Snooze => {
+                    if record.snoozed_until_ms.is_none() {
+                        continue;
+                    }
+                    let events = per_item.entry(key.clone()).or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    });
+                    if matches!(
+                        events.last().map(|r| r.action),
+                        Some(InboxAction::Acknowledge | InboxAction::Snooze)
+                    ) {
+                        *events.last_mut().unwrap() = record;
+                    } else {
+                        events.push(record);
+                    }
+                }
+                InboxAction::NotUseful => {
+                    let events = per_item.entry(key.clone()).or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    });
+                    if matches!(
+                        events.last().map(|r| r.action),
+                        Some(InboxAction::NotUseful)
+                    ) {
+                        continue;
+                    }
+                    if events.len() == 1
+                        && matches!(
+                            events[0].action,
+                            InboxAction::Acknowledge | InboxAction::Snooze
+                        )
+                    {
+                        events[0] = record;
+                    } else {
+                        events.push(record);
+                    }
+                }
+                InboxAction::Accept | InboxAction::Promote | InboxAction::Retire => {}
+            }
+        }
+    }
+
+    let (tmp_path, file) = create_unique_tmp_file(path)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut writer = BufWriter::new(file);
+        for key in &order {
+            if let Some(events) = per_item.get(key) {
+                for rec in events {
+                    let bytes = serde_json::to_vec(rec).map_err(io::Error::other)?;
+                    writer.write_all(&bytes)?;
+                    writer.write_all(b"\n")?;
+                }
+            }
+        }
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    let target_meta = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&target_meta) || !target_meta.file_type().is_file() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "inbox state file must be a regular file",
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -514,5 +731,150 @@ mod tests {
             sanitize_reason(Some(&long)).unwrap().len(),
             MAX_REASON_BYTES
         );
+    }
+
+    #[test]
+    fn append_recovers_from_torn_trailing_line_without_newline() {
+        let (_tmp, root) = real_temp_dir();
+        let home = root.join("rocky-home");
+        fs::create_dir_all(&home).unwrap();
+        let path = inbox_state_path(&home);
+
+        // Simulate a crash leaving a partial JSON line with no trailing newline.
+        fs::write(
+            &path,
+            br#"{"v":1,"ts_ms":1000,"item_id":"torn:1","lane":"risky_change""#,
+        )
+        .unwrap();
+
+        let next = InboxStateRecord {
+            v: INBOX_STATE_VERSION,
+            ts_ms: 2_000,
+            item_id: "risky:after-torn".into(),
+            lane: InboxLane::RiskyChange,
+            action: InboxAction::Acknowledge,
+            reason_code: None,
+            snoozed_until_ms: None,
+            reason: None,
+        };
+        append_inbox_state(&home, &next).unwrap();
+
+        let state = read_inbox_state(&home).unwrap();
+        assert!(state.is_dismissed(InboxLane::RiskyChange, "risky:after-torn"));
+        assert!(!state.is_dismissed(InboxLane::RiskyChange, "torn:1"));
+    }
+
+    #[test]
+    fn compaction_preserves_dismissals_and_not_useful_counts_before_two_mib() {
+        let (_tmp, root) = real_temp_dir();
+        let home = root.join("rocky-home");
+
+        // Record permanent dismissals and not_useful feedback first, then flood with repeated snoozes.
+        append_inbox_state_with_threshold(
+            &home,
+            &InboxStateRecord {
+                v: INBOX_STATE_VERSION,
+                ts_ms: 1_000,
+                item_id: "early-ack".into(),
+                lane: InboxLane::RiskyChange,
+                action: InboxAction::Acknowledge,
+                reason_code: None,
+                snoozed_until_ms: None,
+                reason: None,
+            },
+            4096,
+        )
+        .unwrap();
+
+        for (item, reason_code) in [
+            ("nu-1", "dependency_changed"),
+            ("nu-1", "other_ignored_duplicate"),
+            ("nu-2", "dependency_changed"),
+            ("nu-then-ack", "error_handling_removed"),
+        ] {
+            append_inbox_state_with_threshold(
+                &home,
+                &InboxStateRecord {
+                    v: INBOX_STATE_VERSION,
+                    ts_ms: 1_500,
+                    item_id: item.into(),
+                    lane: InboxLane::RiskyChange,
+                    action: InboxAction::NotUseful,
+                    reason_code: Some(reason_code.into()),
+                    snoozed_until_ms: None,
+                    reason: None,
+                },
+                4096,
+            )
+            .unwrap();
+        }
+        // Acknowledge an item that was previously marked not_useful: count must still be preserved.
+        append_inbox_state_with_threshold(
+            &home,
+            &InboxStateRecord {
+                v: INBOX_STATE_VERSION,
+                ts_ms: 1_600,
+                item_id: "nu-then-ack".into(),
+                lane: InboxLane::RiskyChange,
+                action: InboxAction::Acknowledge,
+                reason_code: None,
+                snoozed_until_ms: None,
+                reason: None,
+            },
+            4096,
+        )
+        .unwrap();
+
+        // Repeatedly snooze one item so total bytes exceed the compaction threshold many times over.
+        for i in 0..80u64 {
+            append_inbox_state_with_threshold(
+                &home,
+                &InboxStateRecord {
+                    v: INBOX_STATE_VERSION,
+                    ts_ms: 2_000 + i,
+                    item_id: "noisy-snooze".into(),
+                    lane: InboxLane::RiskyChange,
+                    action: InboxAction::Snooze,
+                    reason_code: None,
+                    snoozed_until_ms: Some(10_000 + i),
+                    reason: Some("repeating snooze padding to trigger compaction".into()),
+                },
+                4096,
+            )
+            .unwrap();
+        }
+
+        let path = inbox_state_path(&home);
+        let compacted_len = fs::metadata(&path).unwrap().len();
+        assert!(
+            compacted_len < 4096,
+            "expected compacted file < 4096 bytes, got {compacted_len}"
+        );
+
+        let state = read_inbox_state(&home).unwrap();
+        assert!(state.is_dismissed(InboxLane::RiskyChange, "early-ack"));
+        assert!(state.is_dismissed(InboxLane::RiskyChange, "nu-1"));
+        assert!(state.is_dismissed(InboxLane::RiskyChange, "nu-2"));
+        assert_eq!(
+            state.item_state(InboxLane::RiskyChange, "nu-then-ack"),
+            Some(FoldedItemState::Acknowledged)
+        );
+        assert_eq!(
+            state.not_useful_count(InboxLane::RiskyChange, "dependency_changed"),
+            2
+        );
+        assert_eq!(
+            state.not_useful_count(InboxLane::RiskyChange, "error_handling_removed"),
+            1
+        );
+        assert_eq!(
+            state.not_useful_count(InboxLane::RiskyChange, "other_ignored_duplicate"),
+            0
+        );
+        assert_eq!(
+            state.active_snooze_until(InboxLane::RiskyChange, "noisy-snooze", 5_000),
+            Some(10_079)
+        );
+        assert!(!home.join("memory.jsonl").exists());
     }
 }
