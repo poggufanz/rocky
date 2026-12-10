@@ -80,6 +80,7 @@ const FILESYSTEM_MUTATIONS = new Set([
 ]);
 const READ_ONLY_OPEN_SYNC_PATHS = new Set([
   "core/anchor-status.ts",
+  "core/fs-safety.ts",
   "core/memory-read.ts",
   "desk/cards-read.ts",
 ]);
@@ -173,8 +174,9 @@ test("MCP source graph reaches only explicitly allowlisted read-only modules; wr
     // retrieval filtering only (retrieval-quality spec, step 0).
     "core/envelope.ts",
     "core/fingerprint.ts",
-    // Audited pure filesystem identity/capability helpers; MCP never calls
-    // mutation APIs through this module.
+    // Audited filesystem identity/capability helpers and bounded O_RDONLY |
+    // O_NOFOLLOW | O_NONBLOCK confined file readers; MCP never calls mutation
+    // APIs through this module.
     "core/fs-safety.ts",
     "core/git-diff.ts",
     // Audited read-only repo-invariant overlay: in-process `.git` walk (statSync)

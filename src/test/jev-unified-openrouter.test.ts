@@ -159,12 +159,13 @@ async function chatUsedViaSharedKey(root: string, ref: string): Promise<void> {
   });
 }
 
-test("unified detection: main provider flag or an openrouter endpoint", () => {
+test("unified detection: requires verified https://openrouter.ai endpoint host", () => {
   hermetic();
-  assert.equal(isUnifiedOpenRouterMode("openrouter", ""), true);
-  assert.equal(isUnifiedOpenRouterMode("openrouter", "https://example.test/v1/chat/completions"), true);
+  assert.equal(isUnifiedOpenRouterMode("openrouter", ""), false);
+  assert.equal(isUnifiedOpenRouterMode("openrouter", "https://example.test/v1/chat/completions"), false);
   assert.equal(isUnifiedOpenRouterMode("openai", "https://openrouter.ai/api/v1/chat/completions"), true);
   assert.equal(isUnifiedOpenRouterMode("openai", "https://OPENROUTER.AI/api/v1"), true);
+  assert.equal(isUnifiedOpenRouterMode("openrouter", "https://openrouter.ai/api/v1/chat/completions"), true);
   assert.equal(isUnifiedOpenRouterMode("openai", "https://api.openai.com/v1/chat/completions"), false);
   assert.equal(isUnifiedOpenRouterMode("anthropic", ""), false);
 });

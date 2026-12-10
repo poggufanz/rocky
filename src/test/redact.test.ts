@@ -267,3 +267,86 @@ test("sanitizeMultilineBlock redacts secrets before flattening controls and pres
   assert.ok(lines[1]!.startsWith("line2:"));
   assert.equal(lines[2], "line3:ok done");
 });
+
+test("redactSecretsAtBoundary redacts complete multiline PEM private key blocks", () => {
+  const canary = "Q0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==";
+  const cases: ReadonlyArray<readonly [name: string, input: string, expected: string]> = [
+    [
+      "RSA",
+      `before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n${canary}\n-----END RSA PRIVATE KEY-----\nafter`,
+      "before\n[redacted private key]\nafter",
+    ],
+    [
+      "EC",
+      `-----BEGIN EC PRIVATE KEY-----\n${canary}\n-----END EC PRIVATE KEY-----`,
+      "[redacted private key]",
+    ],
+    [
+      "PKCS#8",
+      `-----BEGIN PRIVATE KEY-----\n${canary}\n-----END PRIVATE KEY-----`,
+      "[redacted private key]",
+    ],
+    [
+      "OpenSSH",
+      `-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n${canary}\n-----END OPENSSH PRIVATE KEY-----`,
+      "[redacted private key]",
+    ],
+    [
+      "PGP private key block",
+      `-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n${canary}\n=YJ4a\n-----END PGP PRIVATE KEY BLOCK-----`,
+      "[redacted private key]",
+    ],
+    [
+      "Encrypted PEM with RFC 1421 headers",
+      `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n${canary}\n-----END RSA PRIVATE KEY-----`,
+      "[redacted private key]",
+    ],
+    [
+      "CRLF line endings",
+      `before\r\n-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,0123456789ABCDEF\r\n\r\n${canary}\r\n-----END RSA PRIVATE KEY-----\r\nafter`,
+      "before\r\n[redacted private key]\r\nafter",
+    ],
+    [
+      "ANSI and invisible controls inside PEM block",
+      `\u001b[31m-----BEGIN RSA PRIVATE KEY-----\u001b[0m\nQ0FO\u200BQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\n-----END RSA PRIVATE KEY-----`,
+      "[redacted private key]",
+    ],
+  ];
+
+  for (const [name, input, expected] of cases) {
+    const out = redactSecretsAtBoundary(input);
+    assert.equal(out, expected, name);
+    assert.ok(!out.includes(canary), `${name}: canary leaked`);
+    assert.ok(!out.includes("-----END"), `${name}: footer leaked`);
+  }
+});
+
+test("redactSecretsAtBoundary scrubs truncated PEM blocks without over-redacting prose", () => {
+  const canary = "Q0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==";
+
+  const truncated = `-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n${canary}`;
+  assert.equal(redactSecretsAtBoundary(truncated), "[redacted private key]");
+
+  const truncatedEncrypted = `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n${canary}\n-----END RSA PR`;
+  assert.equal(redactSecretsAtBoundary(truncatedEncrypted), "[redacted private key]");
+
+  const truncatedWithProse = `-----BEGIN RSA PRIVATE KEY-----\n${canary}\nError: permission denied`;
+  assert.equal(redactSecretsAtBoundary(truncatedWithProse), "[redacted private key]\nError: permission denied");
+
+  const headerWithProse = "-----BEGIN RSA PRIVATE KEY-----\nError: permission denied\nnext line";
+  assert.equal(redactSecretsAtBoundary(headerWithProse), "[redacted private key]\nError: permission denied\nnext line");
+
+  const headerWithSingleWord = "-----BEGIN RSA PRIVATE KEY-----\nafter";
+  assert.equal(redactSecretsAtBoundary(headerWithSingleWord), "[redacted private key]\nafter");
+});
+
+test("redactSecretsAtBoundary handles large footer-less PEM inputs in linear time", () => {
+  const body = `${"A".repeat(64)}\n`.repeat(5000);
+  const input = `-----BEGIN RSA PRIVATE KEY-----\n${body}trailing prose`;
+  const started = Date.now();
+  const out = redactSecretsAtBoundary(input);
+  const elapsedMs = Date.now() - started;
+  assert.equal(out, "[redacted private key]\ntrailing prose");
+  assert.ok(elapsedMs < 1000, `expected linear-time redaction, took ${elapsedMs}ms`);
+});
+

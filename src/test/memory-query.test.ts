@@ -1323,6 +1323,106 @@ test("queryRecall surfaces a possible fix linked to an older same-fingerprint oc
   }, "a candidate linked only to an older occurrence of the same fingerprint must still surface, like run/watch");
 });
 
+test("queryRecall possible-fix index prefers newest occurrence, tie-breaks by linkBasisRank and stable order, and computes fromElsewhere", () => {
+  const sharedFingerprint = "fedcba9876543210";
+  const olderOccurrence: FailureRecord = {
+    kind: "failure", id: "idx-occ-older", ts: 10, cwd: "/work/old-dir",
+    cmd: "npm run broken-index", exitCode: 1, fingerprint: sharedFingerprint, fingerprintV: 2,
+    signature: ["needle indexed_tie"], excerpt: "needle indexed_tie",
+  };
+  const newerOccurrence: FailureRecord = {
+    kind: "failure", id: "idx-occ-newer", ts: 500, cwd: "/work/new-dir",
+    cmd: "npm run broken-index", exitCode: 1, fingerprint: sharedFingerprint, fingerprintV: 2,
+    signature: ["needle indexed_tie"], excerpt: "needle indexed_tie",
+  };
+  const olderAssoc: AssociationRecord = {
+    kind: "association", id: "a-old-occ", ts: 900, cwd: "/work/old-dir", cmd: "fix-old-occurrence",
+    candidateFailureIds: [olderOccurrence.id], links: [{ id: olderOccurrence.id, basis: "identity", confidence: "possible" }],
+  };
+  const weakTie: AssociationRecord = {
+    kind: "association", id: "a-weak-tie", ts: 600, cwd: "/work/elsewhere", cmd: "fix-weak-tie",
+    candidateFailureIds: [newerOccurrence.id], links: [{ id: newerOccurrence.id, basis: "sequence", confidence: "possible" }],
+  };
+  const strongTieFirst: AssociationRecord = {
+    kind: "association", id: "a-strong-tie-1", ts: 600, cwd: "/work/elsewhere", cmd: "fix-strong-first",
+    candidateFailureIds: [newerOccurrence.id], links: [{ id: newerOccurrence.id, basis: "program", confidence: "possible" }],
+  };
+  const strongTieSecond: AssociationRecord = {
+    kind: "association", id: "a-strong-tie-2", ts: 600, cwd: "/work/new-dir", cmd: "fix-strong-second",
+    candidateFailureIds: [newerOccurrence.id], links: [{ id: newerOccurrence.id, basis: "program", confidence: "possible" }],
+  };
+  const hit = queryRecall(
+    [olderOccurrence, newerOccurrence, olderAssoc, weakTie, strongTieFirst, strongTieSecond],
+    { query: "needle indexed_tie" },
+  )[0];
+  assert.equal(hit?.failure.id, newerOccurrence.id);
+  assert.deepEqual(hit?.possible, {
+    cmd: "fix-strong-first",
+    ts: 600,
+    cwd: "/work/elsewhere",
+    basis: "program",
+    fromElsewhere: true,
+  }, "must stop at newest occurrence with an association, prefer stronger linkBasisRank on equal ts, and keep first record on exact ties");
+});
+
+test("queryRecall possible-fix index handles candidateFailureIds fallback, duplicate links entries, and future associations", () => {
+  const now = 1_800_000_000_000;
+  const fallbackFailure: FailureRecord = {
+    kind: "failure", id: "idx-fallback-f1", ts: now - 5_000, cwd: "/work/idx",
+    cmd: "npm run broken-fallback", exitCode: 1, fingerprint: "1111222233334444", fingerprintV: 2,
+    signature: ["needle fallback_only_case"], excerpt: "needle fallback_only_case",
+  };
+  const fallbackAssoc: AssociationRecord = {
+    kind: "association", id: "a-fallback-only", ts: now - 2_000, cwd: "/work/idx", cmd: "fix-fallback",
+    candidateFailureIds: [fallbackFailure.id, fallbackFailure.id], links: [],
+  };
+  const futureAssoc: AssociationRecord = {
+    kind: "association", id: "a-future-ignored", ts: now + 1, cwd: "/work/idx", cmd: "fix-future",
+    candidateFailureIds: [fallbackFailure.id], links: [{ id: fallbackFailure.id, basis: "identity", confidence: "possible" }],
+  };
+  const fallbackHit = queryRecall(
+    [fallbackFailure, fallbackAssoc, futureAssoc],
+    { query: "needle fallback_only_case", now },
+  )[0];
+  assert.deepEqual(fallbackHit?.possible, {
+    cmd: "fix-fallback",
+    ts: now - 2_000,
+    cwd: "/work/idx",
+    basis: "unknown",
+    fromElsewhere: false,
+  }, "candidateFailureIds-only associations fall back to unknown basis and future associations are ignored");
+
+  const dupLinksFailure: FailureRecord = {
+    kind: "failure", id: "idx-duplinks-f1", ts: now - 5_000, cwd: "/work/idx",
+    cmd: "npm run broken-duplinks", exitCode: 1, fingerprint: "5555666677778888", fingerprintV: 2,
+    signature: ["needle duplicate_links_case"], excerpt: "needle duplicate_links_case",
+  };
+  const dupLinksAssoc: AssociationRecord = {
+    kind: "association", id: "a-dup-links", ts: now - 1_000, cwd: "/work/idx", cmd: "fix-dup-links",
+    candidateFailureIds: [dupLinksFailure.id],
+    links: [
+      { id: dupLinksFailure.id, basis: "sequence", confidence: "possible" },
+      { id: dupLinksFailure.id, basis: "identity", confidence: "possible" },
+    ],
+  };
+  const competingAssoc: AssociationRecord = {
+    kind: "association", id: "a-competing", ts: now - 1_000, cwd: "/work/idx", cmd: "fix-competing",
+    candidateFailureIds: [dupLinksFailure.id],
+    links: [{ id: dupLinksFailure.id, basis: "program", confidence: "possible" }],
+  };
+  const dupLinksHit = queryRecall(
+    [dupLinksFailure, dupLinksAssoc, competingAssoc],
+    { query: "needle duplicate_links_case", now },
+  )[0];
+  assert.deepEqual(dupLinksHit?.possible, {
+    cmd: "fix-competing",
+    ts: now - 1_000,
+    cwd: "/work/idx",
+    basis: "program",
+    fromElsewhere: false,
+  }, "duplicate links entries must preserve first-match basis (sequence), allowing program to win the tie");
+});
+
 test("rare exact token boost remains active when token appears twice among many records", () => {
   const make = (index: number, includeRare: boolean): FailureRecord => ({
     ...failureA,

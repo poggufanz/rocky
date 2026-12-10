@@ -6,9 +6,11 @@
  * renderer, and error/fallback reporting across `/api/chat` and `/api/ask`.
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { confineCanonicalPath } from "../core/fs-safety.js";
 
 import {
   loadMemoryChecked,
@@ -55,6 +57,7 @@ import {
   resolveActiveJevKey,
   resolveUnifiedOpenRouterKey,
 } from "./jev.js";
+import { isOpenRouterEndpoint, validateByokEndpoint } from "./byok-endpoint.js";
 import { buildChatStructure } from "./chat-structure.js";
 import { CHAT_RENDER_ORDER, type ChatRenderStatus } from "./chat-render.js";
 import {
@@ -251,10 +254,7 @@ export function records(): MemorySnapshot {
 }
 
 export function confine(root: string, candidate: string): string | undefined {
-  const full = resolve(root, candidate);
-  const fold = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value);
-  const inside = fold(full) === fold(root) || fold(full).startsWith(fold(root) + sep);
-  return inside ? full : undefined;
+  return confineCanonicalPath(root, candidate);
 }
 
 export function witnessed(candidate: string): string | undefined {
@@ -264,11 +264,17 @@ export function witnessed(candidate: string): string | undefined {
 }
 
 export function witnessedRepoPaths(list: MemoryRecord[], root: string): string[] {
+  let canonicalRoot = resolve(root);
+  try {
+    canonicalRoot = realpathSync(canonicalRoot);
+  } catch {
+    // fall back to resolved root
+  }
   const out: string[] = [];
   for (const file of fileIndex(list)) {
     const full = confine(root, file.path);
     if (full === undefined) continue;
-    const rel = relative(root, full).replace(/\\/g, "/");
+    const rel = relative(canonicalRoot, full).replace(/\\/g, "/");
     if (rel.length > 0 && !out.includes(rel)) out.push(rel);
   }
   return out;
@@ -368,9 +374,11 @@ export type ProviderOutcome =
   | { kind: "refused"; status: number; error: string }
   | { kind: "failed"; error: unknown; timedOut: boolean };
 
-function isUnifiedProvider(provider: string, endpoint: string): boolean {
-  if (provider === "openrouter") return true;
-  return endpoint.toLowerCase().includes("openrouter.ai");
+let providerFetchForTest: typeof fetch | undefined;
+
+/** Test-only transport hook for verifying real OpenRouter URL requests without external egress. */
+export function __setProviderFetchForTest(fn: typeof fetch | undefined): void {
+  providerFetchForTest = fn;
 }
 
 export async function requestProvider(
@@ -406,7 +414,7 @@ export async function requestProvider(
 
   const endpoint = selection.endpoint;
   const model = selection.modelId;
-  const isUnified = isUnifiedProvider(stored.provider, endpoint);
+  const isUnified = isOpenRouterEndpoint(endpoint);
   const fromEnv = typeof env.OPENROUTER_API_KEY === "string" ? env.OPENROUTER_API_KEY : "";
   const key = (isUnified && fromEnv.length > 0) ? fromEnv : stored.key;
 
@@ -414,7 +422,13 @@ export async function requestProvider(
     return { kind: "refused", status: 400, error: "Set an endpoint, key, and model in settings first." };
   }
 
-  const anthropic = endpoint.includes("/v1/messages");
+  const validated = validateByokEndpoint(endpoint);
+  if (!validated.ok) {
+    return { kind: "refused", status: 400, error: validated.error };
+  }
+
+  const targetEndpoint = validated.url.toString();
+  const anthropic = targetEndpoint.includes("/v1/messages");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (anthropic) {
     headers["x-api-key"] = key;
@@ -426,11 +440,13 @@ export async function requestProvider(
 
   askInFlight += 1;
   try {
-    const answer = await fetch(endpoint, {
+    const fetchImpl = providerFetchForTest ?? fetch;
+    const answer = await fetchImpl(targetEndpoint, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(ASK_TIMEOUT_MS),
+      redirect: "error",
     });
     const data: unknown = await answer.json();
     if (!answer.ok) {
@@ -938,7 +954,7 @@ export async function executeAnswer(options: AnswerOptions): Promise<AnswerOutco
   }
 
   const payload: ChatResponsePayload = {
-    text: outcome.text,
+    text: redactSecretsAtBoundary(outcome.text),
     trace: [],
     evidenceCards: [],
     decisionTrace: {

@@ -37,7 +37,7 @@ import {
   pathIdentityHash,
   sameCwd,
 } from "./memory-read.js";
-import type { AgentStamp, FailureRecord, FixRecord, GuardRecord, LinkBasis, LinkConfidence, MemoryCoverage, MemoryRecord, RationaleFidelity, RationaleRecord, TripleRecord } from "./memory-read.js";
+import type { AgentStamp, AssociationRecord, FailureRecord, FixRecord, GuardRecord, LinkBasis, LinkConfidence, MemoryCoverage, MemoryRecord, RationaleFidelity, RationaleRecord, TripleRecord } from "./memory-read.js";
 
 export interface RecallQuery { query: string; limit?: number; cwd?: string; now?: number }
 /**
@@ -523,6 +523,42 @@ function fixesIndex(records: readonly MemoryRecord[], now = Date.now()): FixInde
   return index;
 }
 
+interface IndexedAssociation {
+  record: AssociationRecord;
+  basis: LinkBasis;
+}
+
+interface AssociationIndex {
+  byFailureId: Map<string, IndexedAssociation[]>;
+}
+
+function associationsIndex(records: readonly MemoryRecord[], now = Date.now()): AssociationIndex {
+  const index: AssociationIndex = { byFailureId: new Map() };
+  const seenIds = new Set<string>();
+  for (const record of records) {
+    if (record.kind !== "association" || !isOperationalMemoryRecord(record, now) || seenIds.has(record.id)) continue;
+    seenIds.add(record.id);
+    const seenFailureIds = new Set<string>();
+    for (const entry of record.links) {
+      if (seenFailureIds.has(entry.id)) continue;
+      seenFailureIds.add(entry.id);
+      const linked = index.byFailureId.get(entry.id);
+      const item: IndexedAssociation = { record, basis: entry.basis };
+      if (linked === undefined) index.byFailureId.set(entry.id, [item]);
+      else linked.push(item);
+    }
+    for (const failureId of record.candidateFailureIds) {
+      if (seenFailureIds.has(failureId)) continue;
+      seenFailureIds.add(failureId);
+      const linked = index.byFailureId.get(failureId);
+      const item: IndexedAssociation = { record, basis: "unknown" };
+      if (linked === undefined) index.byFailureId.set(failureId, [item]);
+      else linked.push(item);
+    }
+  }
+  return index;
+}
+
 function confirmedLocalFix(index: FixIndex, failure: FailureRecord, now: number): FixRecord | undefined {
   if (!failure.resolvedBy) return undefined;
   const resolved = index.byId.get(failure.resolvedBy);
@@ -715,10 +751,14 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
       || (!!previous.fix === !!hit.fix && record.ts > previous.failure.ts);
     if (shouldReplace) best.set(key, hit);
   }
-  return [...best.entries()]
+  const topHits = [...best.entries()]
     .sort(([, a], [, b]) => b.score - a.score || b.failure.ts - a.failure.ts)
-    .slice(0, limit)
-    .map(([key, hit]) => withPossibleFix(hit, occurrencesByKey.get(key) ?? [hit.failure], unique, now));
+    .slice(0, limit);
+  if (!topHits.some(([, hit]) => !hit.fix)) {
+    return topHits.map(([, hit]) => hit);
+  }
+  const associations = associationsIndex(unique, now);
+  return topHits.map(([key, hit]) => withPossibleFix(hit, occurrencesByKey.get(key) ?? [hit.failure], associations));
 }
 
 export function queryRecentFailures(
@@ -1621,6 +1661,32 @@ export function possibleFixesForFailure(
     .slice(0, 3);
 }
 
+function bestPossibleFix(associations: AssociationIndex, failure: FailureRecord): PossibleFix | undefined {
+  const entries = associations.byFailureId.get(failure.id);
+  if (entries === undefined || entries.length === 0) return undefined;
+  let best: IndexedAssociation | undefined;
+  let bestRank = Number.POSITIVE_INFINITY;
+  for (const entry of entries) {
+    const rank = linkBasisRank(entry.basis);
+    if (
+      best === undefined
+      || entry.record.ts > best.record.ts
+      || (entry.record.ts === best.record.ts && rank < bestRank)
+    ) {
+      best = entry;
+      bestRank = rank;
+    }
+  }
+  if (best === undefined) return undefined;
+  return {
+    cmd: best.record.cmd,
+    ts: best.record.ts,
+    cwd: best.record.cwd,
+    basis: best.basis,
+    fromElsewhere: !sameCwd(best.record.cwd, failure.cwd, process.platform),
+  };
+}
+
 /**
  * Attach the top weak candidate only when this hit has no confirmed fix.
  * Walks every prior same-fingerprint occurrence newest-first, exactly like
@@ -1630,10 +1696,10 @@ export function possibleFixesForFailure(
  * recall's dedup happened to pick a newer occurrence as the representative
  * hit.
  */
-function withPossibleFix(hit: RecallHit, occurrences: readonly FailureRecord[], records: readonly MemoryRecord[], now: number): RecallHit {
+function withPossibleFix(hit: RecallHit, occurrences: readonly FailureRecord[], associations: AssociationIndex): RecallHit {
   if (hit.fix) return hit;
-  for (const failure of [...occurrences].reverse()) {
-    const possible = possibleFixesForFailure(records, failure, now)[0];
+  for (let index = occurrences.length - 1; index >= 0; index -= 1) {
+    const possible = bestPossibleFix(associations, occurrences[index]!);
     if (possible !== undefined) return { ...hit, possible };
   }
   return hit;

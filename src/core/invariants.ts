@@ -23,7 +23,180 @@ export interface InvariantParseResult {
   errors: string[];
 }
 
+/** Maximum accepted glob pattern length to bound matcher state and regex compilation. */
+export const MAX_GLOB_PATTERN_LENGTH = 512;
+
 const REGEX_SPECIALS = new Set(["\\", "^", "$", ".", "|", "+", "(", ")", "[", "]", "{", "}"]);
+const SLASH_CODE = 47; // "/"
+
+const STATE_ACCEPT = 0;
+const STATE_LITERAL = 1;
+const STATE_ANY_NON_SLASH = 2;
+const STATE_STAR = 3;
+const STATE_GLOBSTAR = 4;
+const STATE_GLOBSTAR_SLASH_START = 5;
+const STATE_GLOBSTAR_SLASH_SEGMENT = 6;
+
+type NfaStateKind =
+  | typeof STATE_ACCEPT
+  | typeof STATE_LITERAL
+  | typeof STATE_ANY_NON_SLASH
+  | typeof STATE_STAR
+  | typeof STATE_GLOBSTAR
+  | typeof STATE_GLOBSTAR_SLASH_START
+  | typeof STATE_GLOBSTAR_SLASH_SEGMENT;
+
+interface NfaState {
+  kind: NfaStateKind;
+  charCode: number;
+  epsilon: number;
+}
+
+type GlobToken =
+  | { kind: "globstarSlash" }
+  | { kind: "globstar" }
+  | { kind: "star" }
+  | { kind: "anyNonSlash" }
+  | { kind: "literal"; char: string; charCode: number };
+
+function normalizeGlobInput(value: string): string {
+  return value.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function pushCollapsedToken(tokens: GlobToken[], next: GlobToken): void {
+  const prev = tokens[tokens.length - 1];
+  if (prev !== undefined) {
+    if (next.kind === "globstarSlash" && prev.kind === "globstarSlash") return;
+    if (next.kind === "star" && prev.kind === "star") return;
+    if (
+      prev.kind === "globstar" &&
+      (next.kind === "globstar" || next.kind === "star" || next.kind === "globstarSlash")
+    ) {
+      return;
+    }
+    if (
+      next.kind === "globstar" &&
+      (prev.kind === "star" || prev.kind === "globstarSlash")
+    ) {
+      tokens[tokens.length - 1] = next;
+      return;
+    }
+  }
+  tokens.push(next);
+}
+
+function tokenizeGlob(pattern: string): GlobToken[] {
+  const normalized = normalizeGlobInput(pattern);
+  const tokens: GlobToken[] = [];
+  for (let index = 0; index < normalized.length; index += 1) {
+    const char = normalized[index];
+    if (char === "*") {
+      if (normalized[index + 1] === "*") {
+        const followedBySlash = normalized[index + 2] === "/";
+        pushCollapsedToken(tokens, { kind: followedBySlash ? "globstarSlash" : "globstar" });
+        index += followedBySlash ? 2 : 1;
+      } else {
+        pushCollapsedToken(tokens, { kind: "star" });
+      }
+    } else if (char === "?") {
+      tokens.push({ kind: "anyNonSlash" });
+    } else {
+      tokens.push({ kind: "literal", char, charCode: normalized.charCodeAt(index) });
+    }
+  }
+  return tokens;
+}
+
+function buildGlobNfa(tokens: readonly GlobToken[]): NfaState[] {
+  const states: NfaState[] = [];
+  for (const token of tokens) {
+    const idx = states.length;
+    switch (token.kind) {
+      case "literal":
+        states.push({ kind: STATE_LITERAL, charCode: token.charCode, epsilon: -1 });
+        break;
+      case "anyNonSlash":
+        states.push({ kind: STATE_ANY_NON_SLASH, charCode: -1, epsilon: -1 });
+        break;
+      case "star":
+        states.push({ kind: STATE_STAR, charCode: -1, epsilon: idx + 1 });
+        break;
+      case "globstar":
+        states.push({ kind: STATE_GLOBSTAR, charCode: -1, epsilon: idx + 1 });
+        break;
+      case "globstarSlash":
+        states.push({ kind: STATE_GLOBSTAR_SLASH_START, charCode: -1, epsilon: idx + 2 });
+        states.push({ kind: STATE_GLOBSTAR_SLASH_SEGMENT, charCode: -1, epsilon: -1 });
+        break;
+    }
+  }
+  states.push({ kind: STATE_ACCEPT, charCode: -1, epsilon: -1 });
+  return states;
+}
+
+function runGlobNfa(states: readonly NfaState[], path: string): boolean {
+  const stateCount = states.length;
+  const acceptState = stateCount - 1;
+  const visited = new Int32Array(stateCount);
+  let gen = 1;
+  let current: number[] = [];
+  let next: number[] = [];
+
+  const addWithEpsilon = (target: number[], stateIdx: number): void => {
+    let q = stateIdx;
+    while (q !== -1 && visited[q] !== gen) {
+      visited[q] = gen;
+      target.push(q);
+      q = states[q].epsilon;
+    }
+  };
+
+  addWithEpsilon(current, 0);
+
+  for (let i = 0; i < path.length; i += 1) {
+    const code = path.charCodeAt(i);
+    gen += 1;
+    next.length = 0;
+
+    for (let j = 0; j < current.length; j += 1) {
+      const s = current[j];
+      const state = states[s];
+      switch (state.kind) {
+        case STATE_LITERAL:
+          if (code === state.charCode) addWithEpsilon(next, s + 1);
+          break;
+        case STATE_ANY_NON_SLASH:
+          if (code !== SLASH_CODE) addWithEpsilon(next, s + 1);
+          break;
+        case STATE_STAR:
+          if (code !== SLASH_CODE) addWithEpsilon(next, s);
+          break;
+        case STATE_GLOBSTAR:
+          addWithEpsilon(next, s);
+          break;
+        case STATE_GLOBSTAR_SLASH_START:
+          if (code !== SLASH_CODE) addWithEpsilon(next, s + 1);
+          break;
+        case STATE_GLOBSTAR_SLASH_SEGMENT:
+          if (code === SLASH_CODE) addWithEpsilon(next, s - 1);
+          else addWithEpsilon(next, s);
+          break;
+        case STATE_ACCEPT:
+          break;
+      }
+    }
+
+    if (next.length === 0) return false;
+    const swap = current;
+    current = next;
+    next = swap;
+  }
+
+  for (let j = 0; j < current.length; j += 1) {
+    if (current[j] === acceptState) return true;
+  }
+  return false;
+}
 
 /**
  * Deliberately minimal glob semantics: case-sensitive; `*` and `?` never
@@ -31,32 +204,38 @@ const REGEX_SPECIALS = new Set(["\\", "^", "$", ".", "|", "+", "(", ")", "[", "]
  * segments; a mid-segment `**` (e.g. `a**b`) widens to `.*`; no braces.
  */
 export function globToRegExp(pattern: string): RegExp {
-  const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
+    throw new RangeError(`Glob pattern exceeds maximum length of ${MAX_GLOB_PATTERN_LENGTH} characters.`);
+  }
+  const tokens = tokenizeGlob(pattern);
   let source = "^";
-  for (let index = 0; index < normalized.length; index += 1) {
-    const char = normalized[index];
-    if (char === "*") {
-      if (normalized[index + 1] === "*") {
-        const followedBySlash = normalized[index + 2] === "/";
-        source += followedBySlash ? "(?:[^/]+/)*" : ".*";
-        index += followedBySlash ? 2 : 1;
-      } else {
+  for (const token of tokens) {
+    switch (token.kind) {
+      case "globstarSlash":
+        source += "(?:[^/]+/)*";
+        break;
+      case "globstar":
+        source += ".*";
+        break;
+      case "star":
         source += "[^/]*";
-      }
-    } else if (char === "?") {
-      source += "[^/]";
-    } else if (REGEX_SPECIALS.has(char)) {
-      source += `\\${char}`;
-    } else {
-      source += char;
+        break;
+      case "anyNonSlash":
+        source += "[^/]";
+        break;
+      case "literal":
+        source += REGEX_SPECIALS.has(token.char) ? `\\${token.char}` : token.char;
+        break;
     }
   }
   return new RegExp(`${source}$`);
 }
 
 export function matchesGlob(pattern: string, relativePath: string): boolean {
-  const path = relativePath.replace(/\\/g, "/").replace(/^\.\//, "");
-  return globToRegExp(pattern).test(path);
+  if (pattern.length > MAX_GLOB_PATTERN_LENGTH) return false;
+  const path = normalizeGlobInput(relativePath);
+  const tokens = tokenizeGlob(pattern);
+  return runGlobNfa(buildGlobNfa(tokens), path);
 }
 
 function splitList(value: string): string[] {

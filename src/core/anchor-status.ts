@@ -143,9 +143,14 @@ export interface RationaleStanding {
   invariantId?: string;
 }
 
-const EXCLUSIVE_QUANTIFIER_RE = /\b(?:only|never|always|exclusively|solely|must\s+not|do\s+not\s+include|hanya)\b/iu;
-const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|\.(?:test|spec)\.[^./]+$/i;
+const EXCLUSIVE_QUANTIFIER_RE = /(?<!-)\b(?:only|never|always|exclusively|solely|must\s+not|do\s+not\s+include|hanya)\b/iu;
+const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs)\/|(?:^|\/)test_[^/]+\.[^./]+$|[._](?:test|spec)\.[^./]+$/i;
 const MISSING_FILE: CachedFileRead = { exists: false, content: "", lines: [] };
+
+export function findExclusiveQuantifier(text: string): string | undefined {
+  const match = EXCLUSIVE_QUANTIFIER_RE.exec(text);
+  return match?.[0]?.toLowerCase().replace(/\s+/gu, " ");
+}
 
 export function hasExclusiveQuantifier(text: string): boolean {
   return EXCLUSIVE_QUANTIFIER_RE.test(text);

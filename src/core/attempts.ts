@@ -370,43 +370,91 @@ export function buildProblems(
 
   let ungroupedLegacy = 0;
 
-  for (let i = 0; i < failureRecords.length; i += 1) {
-    const record = failureRecords[i]!;
-    const order = failureOrders[i]!;
-    const canonical = canonicalFingerprint(record, migration);
-    const keyStrength = keyStrengthOf(record, cmdFpCache);
-    const cwdKey = resolveCwdKey(record.cwd, record.platform);
-    const key = `${keyStrength}:${canonical}:${cwdKey}`;
-    if (record.fingerprintV !== 2 && !migration.provenLegacyRecords.has(record.id)) {
-      ungroupedLegacy += 1;
+  if (targetFilter === undefined) {
+    for (let i = 0; i < failureRecords.length; i += 1) {
+      const record = failureRecords[i]!;
+      const order = failureOrders[i]!;
+      const canonical = canonicalFingerprint(record, migration);
+      const keyStrength = keyStrengthOf(record, cmdFpCache);
+      const cwdKey = resolveCwdKey(record.cwd, record.platform);
+      const key = `${keyStrength}:${canonical}:${cwdKey}`;
+      if (record.fingerprintV !== 2 && !migration.provenLegacyRecords.has(record.id)) {
+        ungroupedLegacy += 1;
+      }
+
+      const indexed: IndexedFailure = {
+        kind: "failure",
+        record,
+        order,
+        cwdKey,
+        keyStrength,
+        canonical,
+        key,
+        cwdIndex: -1,
+      };
+      addToMapArray(recordsByCwdKey, cwdKey, indexed);
+
+      let group = groups.get(key);
+      if (group === undefined) {
+        group = {
+          key,
+          canonical,
+          keyStrength,
+          cwdKey,
+          family: new Set([record.fingerprint]),
+          failures: [indexed],
+        };
+        groups.set(key, group);
+      } else {
+        group.family.add(record.fingerprint);
+        group.failures.push(indexed);
+      }
+    }
+  } else {
+    const matchingCanonicals = new Set<string>([targetFilter]);
+    const migratedTargets = migration.migrated.get(targetFilter);
+    if (migratedTargets !== undefined) {
+      for (const target of migratedTargets) matchingCanonicals.add(target);
     }
 
-    const indexed: IndexedFailure = {
-      kind: "failure",
-      record,
-      order,
-      cwdKey,
-      keyStrength,
-      canonical,
-      key,
-      cwdIndex: -1,
-    };
-    addToMapArray(recordsByCwdKey, cwdKey, indexed);
+    for (let i = 0; i < failureRecords.length; i += 1) {
+      const record = failureRecords[i]!;
+      if (record.fingerprintV !== 2 && !migration.provenLegacyRecords.has(record.id)) {
+        ungroupedLegacy += 1;
+      }
+      const canonical = canonicalFingerprint(record, migration);
+      if (!matchingCanonicals.has(canonical) && record.fingerprint !== targetFilter) continue;
 
-    let group = groups.get(key);
-    if (group === undefined) {
-      group = {
-        key,
-        canonical,
-        keyStrength,
+      const order = failureOrders[i]!;
+      const keyStrength = keyStrengthOf(record, cmdFpCache);
+      const cwdKey = resolveCwdKey(record.cwd, record.platform);
+      const key = `${keyStrength}:${canonical}:${cwdKey}`;
+      const indexed: IndexedFailure = {
+        kind: "failure",
+        record,
+        order,
         cwdKey,
-        family: new Set([record.fingerprint]),
-        failures: [indexed],
+        keyStrength,
+        canonical,
+        key,
+        cwdIndex: -1,
       };
-      groups.set(key, group);
-    } else {
-      group.family.add(record.fingerprint);
-      group.failures.push(indexed);
+
+      let group = groups.get(key);
+      if (group === undefined) {
+        group = {
+          key,
+          canonical,
+          keyStrength,
+          cwdKey,
+          family: new Set([record.fingerprint]),
+          failures: [indexed],
+        };
+        groups.set(key, group);
+      } else {
+        group.family.add(record.fingerprint);
+        group.failures.push(indexed);
+      }
     }
   }
 
@@ -416,17 +464,78 @@ export function buildProblems(
 
   for (const group of groups.values()) {
     if (targetFilter !== undefined) {
-      const directMatch = group.canonical === targetFilter || group.family.has(targetFilter);
-      if (!directMatch) {
-        group.problemId = sha256Hex16(group.key);
-        if (group.problemId !== targetFilter) continue;
-      }
+      if (group.canonical !== targetFilter && !group.family.has(targetFilter)) continue;
       for (let i = 0; i < group.failures.length; i += 1) {
         neededFailureIds!.add(group.failures[i]!.record.id);
       }
     }
     keptGroups.push(group);
     neededCwdKeys.add(group.cwdKey);
+  }
+
+  if (targetFilter !== undefined && keptGroups.length === 0 && FINGERPRINT_HEX_RE.test(targetFilter)) {
+    const checkedKeys = new Set<string>();
+    let matchedGroup: FailureGroup | undefined;
+    for (let i = 0; i < failureRecords.length; i += 1) {
+      const record = failureRecords[i]!;
+      const order = failureOrders[i]!;
+      if (matchedGroup !== undefined) {
+        const cwdKey = resolveCwdKey(record.cwd, record.platform);
+        if (cwdKey !== matchedGroup.cwdKey) continue;
+        const canonical = canonicalFingerprint(record, migration);
+        if (canonical !== matchedGroup.canonical) continue;
+        const keyStrength = keyStrengthOf(record, cmdFpCache);
+        if (keyStrength !== matchedGroup.keyStrength) continue;
+        const indexed: IndexedFailure = {
+          kind: "failure",
+          record,
+          order,
+          cwdKey,
+          keyStrength,
+          canonical,
+          key: matchedGroup.key,
+          cwdIndex: -1,
+        };
+        matchedGroup.family.add(record.fingerprint);
+        matchedGroup.failures.push(indexed);
+        neededFailureIds!.add(record.id);
+        continue;
+      }
+
+      const canonical = canonicalFingerprint(record, migration);
+      const keyStrength = keyStrengthOf(record, cmdFpCache);
+      const cwdKey = resolveCwdKey(record.cwd, record.platform);
+      const key = `${keyStrength}:${canonical}:${cwdKey}`;
+      if (checkedKeys.has(key)) continue;
+      checkedKeys.add(key);
+      if (sha256Hex16(key) !== targetFilter) continue;
+
+      const indexed: IndexedFailure = {
+        kind: "failure",
+        record,
+        order,
+        cwdKey,
+        keyStrength,
+        canonical,
+        key,
+        cwdIndex: -1,
+      };
+      matchedGroup = {
+        key,
+        problemId: targetFilter,
+        canonical,
+        keyStrength,
+        cwdKey,
+        family: new Set([record.fingerprint]),
+        failures: [indexed],
+      };
+      neededFailureIds!.add(record.id);
+    }
+
+    if (matchedGroup !== undefined) {
+      keptGroups.push(matchedGroup);
+      neededCwdKeys.add(matchedGroup.cwdKey);
+    }
   }
 
   if (keptGroups.length === 0) {
@@ -462,6 +571,31 @@ export function buildProblems(
           neededCwdKeys.add(cwdKey);
         }
       }
+    }
+  }
+
+  if (targetFilter !== undefined) {
+    for (let gIdx = 0; gIdx < keptGroups.length; gIdx += 1) {
+      const group = keptGroups[gIdx]!;
+      for (let fIdx = 0; fIdx < group.failures.length; fIdx += 1) {
+        addToMapArray(recordsByCwdKey, group.cwdKey, group.failures[fIdx]!);
+      }
+    }
+    for (let i = 0; i < failureRecords.length; i += 1) {
+      const record = failureRecords[i]!;
+      if (neededFailureIds!.has(record.id)) continue;
+      const cwdKey = resolveCwdKey(record.cwd, record.platform);
+      if (!neededCwdKeys.has(cwdKey)) continue;
+      addToMapArray(recordsByCwdKey, cwdKey, {
+        kind: "failure",
+        record,
+        order: failureOrders[i]!,
+        cwdKey,
+        keyStrength: "output",
+        canonical: canonicalFingerprint(record, migration),
+        key: "",
+        cwdIndex: -1,
+      });
     }
   }
 

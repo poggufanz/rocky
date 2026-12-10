@@ -8,6 +8,7 @@ import {
   computeFileAnchor,
   driftRank,
   evaluateRationaleStanding,
+  findExclusiveQuantifier,
   foldRationaleLifecycle,
   hasExclusiveQuantifier,
   isTestFilePath,
@@ -39,11 +40,22 @@ function makeRec(overrides: Partial<RationaleRecord> = {}): RationaleRecord {
 describe("anchor-status engine (M1-A)", () => {
   it("detects exclusive quantifiers and test file paths deterministically", () => {
     assert.equal(hasExclusiveQuantifier("Hashes only main and exports."), true);
+    assert.equal(findExclusiveQuantifier("Hashes only main and exports."), "only");
     assert.equal(hasExclusiveQuantifier("Must not include types field."), true);
+    assert.equal(findExclusiveQuantifier("Must  not include types field."), "must not");
     assert.equal(hasExclusiveQuantifier("Stores reminder at .spindle/over-limit-reminder."), false);
+    assert.equal(hasExclusiveQuantifier("The snapshot stays read-only and write-only handles remain append-only."), false);
+    assert.equal(findExclusiveQuantifier("The snapshot stays read-only for callers."), undefined);
     assert.equal(isTestFilePath("src/test/cache.test.ts"), true);
     assert.equal(isTestFilePath("src/cache.spec.js"), true);
+    assert.equal(isTestFilePath("pkg/router_test.go"), true);
+    assert.equal(isTestFilePath("router_test.go"), true);
+    assert.equal(isTestFilePath("lib/router_spec.rb"), true);
+    assert.equal(isTestFilePath("pkg/test_router.py"), true);
+    assert.equal(isTestFilePath("test_router.py"), true);
     assert.equal(isTestFilePath("src/cache.ts"), false);
+    assert.equal(isTestFilePath("src/contest_helper.ts"), false);
+    assert.equal(isTestFilePath("src/test_utils/helper.ts"), false);
   });
 
   it("derives fresh -> drifted (witness intact) -> stale/hidden (witness < 50% or ENOENT)", () => {
