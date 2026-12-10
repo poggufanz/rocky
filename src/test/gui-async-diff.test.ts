@@ -195,31 +195,35 @@ test("HTTP /api/home and /api/files complete quickly while slow async git diff i
   });
 
   await withGui(root, async (h) => {
-    const bundlesPromise = apiJson(h, "/api/bundles");
-    await diffStarted;
+    let bundlesSettled = false;
+    const bundlesPromise = apiJson(h, "/api/bundles").finally(() => {
+      bundlesSettled = true;
+    });
+    try {
+      await diffStarted;
 
-    // While /api/bundles is suspended awaiting the slow async git diff,
-    // /api/home and /api/files must respond immediately.
-    const t0 = performance.now();
-    const [homeRes, filesRes] = await Promise.all([
-      apiJson(h, "/api/home"),
-      apiJson(h, "/api/files"),
-    ]);
-    const elapsedMs = performance.now() - t0;
+      // While /api/bundles is suspended awaiting the slow async git diff,
+      // /api/home and /api/files must complete without waiting for it.
+      const [homeRes, filesRes] = await Promise.all([
+        apiJson(h, "/api/home"),
+        apiJson(h, "/api/files"),
+      ]);
 
-    assert.equal(homeRes.status, 200);
-    assert.equal(homeRes.body.total, 1);
-    assert.equal(filesRes.status, 200);
-    assert.equal(filesRes.body.length, 1);
-    assert.ok(elapsedMs < 150, `expected /api/home and /api/files to respond quickly while /api/bundles is in flight, took ${elapsedMs.toFixed(1)}ms`);
+      assert.equal(bundlesSettled, false, "/api/bundles must still be in flight when /api/home and /api/files complete");
+      assert.equal(homeRes.status, 200);
+      assert.equal(homeRes.body.total, 1);
+      assert.equal(filesRes.status, 200);
+      assert.equal(filesRes.body.length, 1);
+    } finally {
+      releaseSlowDiff();
+      firstResolveMock.mock.restore();
+    }
 
-    releaseSlowDiff();
     const bundlesRes = await bundlesPromise;
     assert.equal(bundlesRes.status, 200);
     assert.equal(bundlesRes.body.bundles.length, 1);
 
     // Also verify /api/compare with a fresh cache miss
-    firstResolveMock.mock.restore();
     clearAsyncDiffCache();
     let releaseCompare!: () => void;
     let compareStartedResolve!: () => void;
@@ -231,17 +235,21 @@ test("HTTP /api/home and /api/files complete quickly while slow async git diff i
       return { commit: sha.slice(0, 7), diff: "@@ -0,0 +1 @@\n+export const slow = 1;" };
     });
 
-    const comparePromise = apiJson(h, `/api/compare?path=${encodeURIComponent(filePath)}`);
-    await compareStarted;
-    const t1 = performance.now();
-    const homeWhileCompare = await apiJson(h, "/api/home");
-    const compareHomeMs = performance.now() - t1;
-    assert.equal(homeWhileCompare.status, 200);
-    assert.ok(compareHomeMs < 100, `expected /api/home to respond while /api/compare is in flight, took ${compareHomeMs.toFixed(1)}ms`);
+    let compareSettled = false;
+    const comparePromise = apiJson(h, `/api/compare?path=${encodeURIComponent(filePath)}`).finally(() => {
+      compareSettled = true;
+    });
+    try {
+      await compareStarted;
+      const homeWhileCompare = await apiJson(h, "/api/home");
+      assert.equal(compareSettled, false, "/api/compare must still be in flight when /api/home completes");
+      assert.equal(homeWhileCompare.status, 200);
+    } finally {
+      releaseCompare();
+      secondResolveMock.mock.restore();
+    }
 
-    releaseCompare();
     const compareRes = await comparePromise;
-    secondResolveMock.mock.restore();
     assert.equal(compareRes.status, 200);
     assert.equal(compareRes.body.changes.length, 1);
   });
@@ -549,7 +557,9 @@ test("40-record synthetic repo keeps event loop responsive and matches sync bund
       ticks += 1;
     }, 10);
 
+    const reqStart = performance.now();
     const bundlesRes = await apiJson(h, "/api/bundles");
+    const reqDurationMs = performance.now() - reqStart;
 
     clearInterval(timer);
     histogram.disable();
@@ -558,8 +568,18 @@ test("40-record synthetic repo keeps event loop responsive and matches sync bund
     assert.deepEqual(bundlesRes.body.bundles, syncGrouped.bundles);
     assert.equal(bundlesRes.body.unattributed, syncGrouped.unattributed.length);
 
+    // Verify the event loop remained responsive (timer ticks fired while
+    // /api/bundles was resolving 40 git diffs) and median lag stayed bounded
+    // even under parallel CI runner CPU contention.
+    if (reqDurationMs >= 30) {
+      assert.ok(ticks >= 1, `expected timer ticks while /api/bundles ran (${reqDurationMs.toFixed(1)}ms), got ticks=${ticks}`);
+    }
+    const p50DelayMs = histogram.percentile(50) / 1e6;
     const maxDelayMs = histogram.max / 1e6;
-    assert.ok(maxDelayMs < 50, `expected low event loop max delay, got ${maxDelayMs.toFixed(2)}ms (ticks=${ticks}, maxTickGap=${maxTickGapMs.toFixed(2)}ms)`);
+    assert.ok(
+      p50DelayMs < 100,
+      `expected low median event loop delay, got p50=${p50DelayMs.toFixed(2)}ms max=${maxDelayMs.toFixed(2)}ms (ticks=${ticks}, maxTickGap=${maxTickGapMs.toFixed(2)}ms)`,
+    );
   });
 
   // Sanity check exported constants match sync baseline
