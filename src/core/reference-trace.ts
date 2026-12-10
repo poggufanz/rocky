@@ -763,21 +763,38 @@ export function traceReferences(options: TraceReferencesOptions): ReferenceTrace
   const joinedText = redactSecretsAtBoundary(blocks.join("\n\n"));
   const truncated = spent >= budgetChars;
 
+  const redactedEnclosing = enclosing !== undefined
+    ? { ...enclosing, snippet: redactSecretsAtBoundary(enclosing.snippet) }
+    : undefined;
+  const redactedNodes: ReferenceNode[] = nodes.map((node) => ({
+    ...node,
+    snippet: redactSecretsAtBoundary(node.snippet),
+    ...(node.jsdoc !== undefined ? { jsdoc: redactSecretsAtBoundary(node.jsdoc) } : {}),
+  }));
+  const redactedComments = comments.map((comment) => redactSecretsAtBoundary(comment));
+  const redactedTests = tests.map((t) => ({
+    ...t,
+    snippet: redactSecretsAtBoundary(t.snippet),
+  }));
+  const redactedGit = git !== undefined
+    ? { ...git, subject: redactSecretsAtBoundary(git.subject) }
+    : undefined;
+
   return {
     selection: {
       file: relFile,
       start,
       end,
-      snippet: selectionSnippet,
+      snippet: redactSecretsAtBoundary(selectionSnippet),
       ...(options.commit ? { commit: options.commit } : {}),
     },
-    ...(enclosing ? { enclosing } : {}),
-    nodes,
+    ...(redactedEnclosing ? { enclosing: redactedEnclosing } : {}),
+    nodes: redactedNodes,
     edges,
     referenceChain,
-    comments,
-    tests,
-    ...(git ? { git } : {}),
+    comments: redactedComments,
+    tests: redactedTests,
+    ...(redactedGit ? { git: redactedGit } : {}),
     stopReasons,
     evidenceText: joinedText,
     truncated,
