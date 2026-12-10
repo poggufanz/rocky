@@ -1,6 +1,6 @@
 //! Single-worker read-only query executor for `cards`, `card_detail`, and `block_diff`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 
-use rocky_proto::pipe::ServerMsg;
+use rocky_proto::pipe::{DiffLine, DiffSyntaxNote, ServerMsg};
 use rocky_proto::translate::QuoteLang;
 
 use crate::cards::attempts::RelatedAttemptsLoop;
 use crate::cards::detail::{
-    CardsQuote, build_block_diff, build_block_diff_with, build_card_detail,
-    build_card_detail_unowned, build_card_detail_with, build_cards_reply_with_quotes,
-    is_card_root_owned, missing_diff,
+    CardsQuote, build_block_diff_page_reply, build_block_diff_pages, build_block_diff_pages_with,
+    build_card_detail, build_card_detail_unowned, build_card_detail_with,
+    build_cards_reply_with_quotes, is_card_root_owned, missing_diff,
 };
 use crate::cards::storage::CardStore;
 use crate::cards::store::ObjectRead;
@@ -315,6 +315,103 @@ impl Drop for CardQueryLoop {
     }
 }
 
+const BLOCK_DIFF_CACHE_MAX_ENTRIES: usize = 8;
+const BLOCK_DIFF_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlockDiffCacheKey {
+    card_id: String,
+    rev: u32,
+    seq: u32,
+    syntax_notes: bool,
+    coverage: PackCoverage,
+}
+
+struct BlockDiffCacheEntry {
+    key: BlockDiffCacheKey,
+    pages: Vec<Vec<DiffLine>>,
+    approx_bytes: usize,
+}
+
+struct BlockDiffCache {
+    entries: VecDeque<BlockDiffCacheEntry>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for BlockDiffCache {
+    fn default() -> Self {
+        Self::new(BLOCK_DIFF_CACHE_MAX_ENTRIES, BLOCK_DIFF_CACHE_MAX_BYTES)
+    }
+}
+
+impl BlockDiffCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &BlockDiffCacheKey) -> Option<&[Vec<DiffLine>]> {
+        let pos = self.entries.iter().position(|entry| entry.key == *key)?;
+        if pos > 0
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_front(entry);
+        }
+        self.entries.front().map(|entry| entry.pages.as_slice())
+    }
+
+    fn insert(&mut self, key: BlockDiffCacheKey, pages: Vec<Vec<DiffLine>>) {
+        let approx_bytes = estimate_pages_bytes(&pages);
+        if self.max_entries == 0 || approx_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|entry| entry.key == key)
+            && let Some(existing) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes
+        {
+            let Some(evicted) = self.entries.pop_back() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.push_front(BlockDiffCacheEntry {
+            key,
+            pages,
+            approx_bytes,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+fn estimate_pages_bytes(pages: &[Vec<DiffLine>]) -> usize {
+    let mut total = std::mem::size_of_val(pages);
+    for page in pages {
+        total = total.saturating_add(page.capacity() * std::mem::size_of::<DiffLine>());
+        for line in page {
+            total = total.saturating_add(line.text.capacity());
+            total = total.saturating_add(
+                line.syntax_notes.capacity() * std::mem::size_of::<DiffSyntaxNote>(),
+            );
+        }
+    }
+    total
+}
+
 fn query_worker_loop(
     home: PathBuf,
     job_rx: mpsc::Receiver<QueryJob>,
@@ -324,17 +421,25 @@ fn query_worker_loop(
 ) {
     // Dedicated read-only CardStore instance with its own cache; never calls append.
     let mut store = CardStore::new(home.clone());
+    let mut diff_cache = BlockDiffCache::default();
     while let Ok(job) = job_rx.recv() {
         let token = job.token;
         let kind = job.kind;
         let req_id = kind.id();
         let (reply, cards_quotes) = match panic::catch_unwind(AssertUnwindSafe(|| {
-            run_query(&mut store, &home, kind, object_reader.as_deref())
+            run_query(
+                &mut store,
+                &mut diff_cache,
+                &home,
+                kind,
+                object_reader.as_deref(),
+            )
         })) {
             Ok(res) => res,
             Err(_) => {
-                // Reset the read cache on unwind so a partially refreshed map is never reused.
+                // Reset the read caches on unwind so partially updated state is never reused.
                 store = CardStore::new(home.clone());
+                diff_cache.clear();
                 panics.fetch_add(1, Ordering::Relaxed);
                 (
                     ServerMsg::Ack {
@@ -363,6 +468,7 @@ fn query_worker_loop(
 
 fn run_query(
     store: &mut CardStore,
+    diff_cache: &mut BlockDiffCache,
     home: &Path,
     kind: QueryKind,
     object_reader: Option<&(dyn Fn(&str) -> ObjectRead + Send + Sync)>,
@@ -418,18 +524,35 @@ fn run_query(
                     } else if !is_card_root_owned(&card, &owned_roots) {
                         missing_diff(id)
                     } else {
-                        match object_reader {
-                            Some(read_obj) => build_block_diff_with(
-                                id,
-                                &card,
-                                seq,
-                                page,
-                                syntax_notes,
-                                coverage,
-                                |sha| read_obj(sha),
-                            ),
-                            None => {
-                                build_block_diff(id, &card, seq, page, home, syntax_notes, coverage)
+                        let key = BlockDiffCacheKey {
+                            card_id: card.card_id.clone(),
+                            rev: card.rev,
+                            seq,
+                            syntax_notes,
+                            coverage,
+                        };
+                        if let Some(pages_vec) = diff_cache.get(&key) {
+                            build_block_diff_page_reply(id, pages_vec, page)
+                        } else {
+                            let pages_opt = match object_reader {
+                                Some(read_obj) => build_block_diff_pages_with(
+                                    &card,
+                                    seq,
+                                    syntax_notes,
+                                    coverage,
+                                    |sha| read_obj(sha),
+                                ),
+                                None => {
+                                    build_block_diff_pages(&card, seq, home, syntax_notes, coverage)
+                                }
+                            };
+                            match pages_opt {
+                                Some(pages_vec) => {
+                                    let reply = build_block_diff_page_reply(id, &pages_vec, page);
+                                    diff_cache.insert(key, pages_vec);
+                                    reply
+                                }
+                                None => missing_diff(id),
                             }
                         }
                     }
@@ -1249,6 +1372,537 @@ mod tests {
                 pages: 0,
                 missing: true,
             }
+        );
+    }
+
+    fn large_rust_sources(tag: &str) -> (String, String) {
+        let mut before = String::new();
+        let mut after = String::new();
+        for i in 0..450usize {
+            before.push_str(&format!(
+                "pub fn {tag}_{i}(x: i64) -> i64 {{\n    let a = x + {i};\n    a * 2\n}}\n"
+            ));
+            after.push_str(&format!(
+                "pub fn {tag}_{i}(x: i64) -> i64 {{\n    let a = x.saturating_add({i});\n    a.saturating_mul(3)\n}}\n"
+            ));
+        }
+        (before, after)
+    }
+
+    #[test]
+    fn block_diff_cache_serves_followup_pages_without_rereading_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let card = seed_query_card(&home, "card-cache-hit", 1);
+        let owned = BTreeSet::from([card.root.clone()]);
+
+        let (before, after) = large_rust_sources("hit");
+        let before = Arc::new(before);
+        let after = Arc::new(after);
+        let read_calls = Arc::new(AtomicU64::new(0));
+        let read_calls_ref = Arc::clone(&read_calls);
+        let before_ref = Arc::clone(&before);
+        let after_ref = Arc::clone(&after);
+
+        let mut queries = CardQueryLoop::new_with_object_reader(
+            home,
+            1,
+            Arc::new(move |sha: &str| {
+                read_calls_ref.fetch_add(1, Ordering::Relaxed);
+                if sha.starts_with('1') {
+                    ObjectRead::Text((*before_ref).clone())
+                } else {
+                    ObjectRead::Text((*after_ref).clone())
+                }
+            }),
+        );
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            1,
+            "card-cache-hit".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        let first = wait_reply(&rx, &mut queries);
+        let ServerMsg::BlockDiff {
+            pages,
+            missing: false,
+            ..
+        } = &first
+        else {
+            panic!("expected ServerMsg::BlockDiff, got {first:?}");
+        };
+        let total_pages = *pages;
+        assert!(
+            total_pages >= 2,
+            "expected multi-page diff, got {total_pages}"
+        );
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2);
+
+        for p in 1..total_pages {
+            let (tx, rx) = mpsc::sync_channel(1);
+            queries.block_diff(
+                u64::from(p) + 1,
+                "card-cache-hit".to_string(),
+                1,
+                p,
+                owned.clone(),
+                true,
+                PackCoverage::all(),
+                tx,
+            );
+            let reply = wait_reply(&rx, &mut queries);
+            let expected = crate::cards::detail::build_block_diff_with(
+                u64::from(p) + 1,
+                &card,
+                1,
+                p,
+                true,
+                PackCoverage::all(),
+                |sha| {
+                    if sha.starts_with('1') {
+                        ObjectRead::Text((*before).clone())
+                    } else {
+                        ObjectRead::Text((*after).clone())
+                    }
+                },
+            );
+            assert_eq!(reply, expected);
+        }
+        // Out-of-range page must also hit the cache and return empty lines with cached total pages.
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            999,
+            "card-cache-hit".to_string(),
+            1,
+            total_pages,
+            owned,
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert_eq!(
+            wait_reply(&rx, &mut queries),
+            ServerMsg::BlockDiff {
+                id: 999,
+                lines: Vec::new(),
+                page: total_pages,
+                pages: total_pages,
+                missing: false,
+            }
+        );
+        assert_eq!(
+            read_calls.load(Ordering::Relaxed),
+            2,
+            "follow-up pages and out-of-range page must not re-read objects"
+        );
+    }
+
+    #[test]
+    fn block_diff_cache_invalidates_on_rev_syntax_notes_and_coverage_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let card = seed_query_card(&home, "card-inv", 1);
+        let owned = BTreeSet::from([card.root.clone()]);
+
+        let read_calls = Arc::new(AtomicU64::new(0));
+        let read_calls_ref = Arc::clone(&read_calls);
+        let mut queries = CardQueryLoop::new_with_object_reader(
+            home.clone(),
+            1,
+            Arc::new(move |sha: &str| {
+                read_calls_ref.fetch_add(1, Ordering::Relaxed);
+                if sha.starts_with('1') {
+                    ObjectRead::Text("fn demo() {\n    1\n}\n".to_string())
+                } else {
+                    ObjectRead::Text("fn demo() {\n    2\n}\n".to_string())
+                }
+            }),
+        );
+
+        let request =
+            |queries: &mut CardQueryLoop, id: u64, syntax_notes: bool, coverage: PackCoverage| {
+                let (tx, rx) = mpsc::sync_channel(1);
+                queries.block_diff(
+                    id,
+                    "card-inv".to_string(),
+                    1,
+                    0,
+                    owned.clone(),
+                    syntax_notes,
+                    coverage,
+                    tx,
+                );
+                let reply = wait_reply(&rx, queries);
+                assert!(matches!(reply, ServerMsg::BlockDiff { missing: false, .. }));
+            };
+
+        request(&mut queries, 1, true, PackCoverage::all());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2);
+
+        // Identical key hits cache.
+        request(&mut queries, 2, true, PackCoverage::all());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2);
+
+        // Changing syntax_notes misses cache.
+        request(&mut queries, 3, false, PackCoverage::all());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 4);
+
+        // Changing coverage misses cache.
+        request(&mut queries, 4, true, PackCoverage::default());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 6);
+
+        // Bumping card.rev invalidates previous rev's cache key.
+        let mut updated = card;
+        updated.rev = 2;
+        let mut writer = CardStore::new(home);
+        writer.append(&updated).unwrap();
+
+        request(&mut queries, 5, true, PackCoverage::all());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 8);
+
+        // Second request at rev 2 hits cache.
+        request(&mut queries, 6, true, PackCoverage::all());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn block_diff_cache_respects_revoked_root_and_does_not_cache_missing_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let card = seed_query_card(&home, "card-edge", 1);
+        let owned = BTreeSet::from([card.root.clone()]);
+
+        let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let available_ref = Arc::clone(&available);
+        let read_calls = Arc::new(AtomicU64::new(0));
+        let read_calls_ref = Arc::clone(&read_calls);
+
+        let mut queries = CardQueryLoop::new_with_object_reader(
+            home,
+            1,
+            Arc::new(move |sha: &str| {
+                read_calls_ref.fetch_add(1, Ordering::Relaxed);
+                if !available_ref.load(Ordering::SeqCst) {
+                    return ObjectRead::Missing;
+                }
+                if sha.starts_with('1') {
+                    ObjectRead::Text("fn demo() {\n    1\n}\n".to_string())
+                } else {
+                    ObjectRead::Text("fn demo() {\n    2\n}\n".to_string())
+                }
+            }),
+        );
+
+        // First request while objects are missing returns missing_diff and must NOT be cached.
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            1,
+            "card-edge".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert_eq!(wait_reply(&rx, &mut queries), missing_diff(1));
+        assert_eq!(read_calls.load(Ordering::Relaxed), 1);
+
+        // Once objects become available, the next request succeeds and populates the cache.
+        available.store(true, Ordering::SeqCst);
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            2,
+            "card-edge".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert!(matches!(
+            wait_reply(&rx, &mut queries),
+            ServerMsg::BlockDiff {
+                id: 2,
+                missing: false,
+                ..
+            }
+        ));
+        assert_eq!(read_calls.load(Ordering::Relaxed), 3);
+
+        // Revoking root ownership must still return missing_diff even though the diff is cached.
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            3,
+            "card-edge".to_string(),
+            1,
+            0,
+            BTreeSet::new(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert_eq!(wait_reply(&rx, &mut queries), missing_diff(3));
+        assert_eq!(read_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn block_diff_cache_lru_evicts_by_entry_count_and_byte_budget() {
+        let make_key = |card_id: &str| BlockDiffCacheKey {
+            card_id: card_id.to_string(),
+            rev: 1,
+            seq: 1,
+            syntax_notes: true,
+            coverage: PackCoverage::all(),
+        };
+        let make_pages = |len: usize| {
+            vec![vec![DiffLine {
+                kind: rocky_proto::pipe::DiffLineKind::Added,
+                text: "x".repeat(len),
+                syntax_notes: Vec::new(),
+            }]]
+        };
+
+        // Entry-count eviction with LRU promotion.
+        let mut count_cache = BlockDiffCache::new(2, 1024 * 1024);
+        let ka = make_key("a");
+        let kb = make_key("b");
+        let kc = make_key("c");
+        count_cache.insert(ka.clone(), make_pages(16));
+        count_cache.insert(kb.clone(), make_pages(16));
+        assert!(count_cache.get(&ka).is_some()); // promotes `a`, making `b` LRU
+        count_cache.insert(kc.clone(), make_pages(16));
+        assert!(count_cache.get(&kb).is_none());
+        assert!(count_cache.get(&ka).is_some());
+        assert!(count_cache.get(&kc).is_some());
+
+        // Byte-budget eviction.
+        let single_entry_bytes = estimate_pages_bytes(&make_pages(256));
+        let budget = single_entry_bytes * 2;
+        let mut byte_cache = BlockDiffCache::new(8, budget);
+        byte_cache.insert(ka.clone(), make_pages(256));
+        byte_cache.insert(kb.clone(), make_pages(256));
+        assert_eq!(byte_cache.entries.len(), 2);
+        byte_cache.insert(kc.clone(), make_pages(256));
+        assert!(byte_cache.total_bytes <= budget);
+        assert!(byte_cache.get(&ka).is_none());
+        assert!(byte_cache.get(&kb).is_some());
+        assert!(byte_cache.get(&kc).is_some());
+
+        // Oversized single entry is skipped without evicting existing entries.
+        let kd = make_key("d");
+        byte_cache.insert(kd.clone(), make_pages(budget + 1024));
+        assert!(byte_cache.get(&kd).is_none());
+        assert!(byte_cache.get(&kb).is_some());
+        assert!(byte_cache.get(&kc).is_some());
+    }
+
+    #[test]
+    fn block_diff_cache_resets_on_worker_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let card_ok = seed_query_card(&home, "card-ok", 1);
+        let mut card_panic = card_ok.clone();
+        card_panic.card_id = "card-panic".to_string();
+        card_panic.blocks[0].before = Some("a".repeat(64));
+        card_panic.blocks[0].after = Some("b".repeat(64));
+        let mut writer = CardStore::new(home.clone());
+        writer.append(&card_panic).unwrap();
+
+        let owned = BTreeSet::from([card_ok.root]);
+        let ok_reads = Arc::new(AtomicU64::new(0));
+        let ok_reads_ref = Arc::clone(&ok_reads);
+
+        let mut queries = CardQueryLoop::new_with_object_reader(
+            home,
+            1,
+            Arc::new(move |sha: &str| {
+                if sha.starts_with('a') {
+                    panic!("simulated block_diff panic");
+                }
+                ok_reads_ref.fetch_add(1, Ordering::Relaxed);
+                if sha.starts_with('1') {
+                    ObjectRead::Text("fn demo() {\n    1\n}\n".to_string())
+                } else {
+                    ObjectRead::Text("fn demo() {\n    2\n}\n".to_string())
+                }
+            }),
+        );
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            1,
+            "card-ok".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert!(matches!(
+            wait_reply(&rx, &mut queries),
+            ServerMsg::BlockDiff { missing: false, .. }
+        ));
+        assert_eq!(ok_reads.load(Ordering::Relaxed), 2);
+
+        // Trigger panic in worker.
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            2,
+            "card-panic".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert!(matches!(
+            wait_reply(&rx, &mut queries),
+            ServerMsg::Ack { ok: false, .. }
+        ));
+        assert_eq!(queries.take_worker_panics(), 1);
+
+        // After unwind, cache must be cleared so card-ok re-reads objects.
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            3,
+            "card-ok".to_string(),
+            1,
+            0,
+            owned,
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        assert!(matches!(
+            wait_reply(&rx, &mut queries),
+            ServerMsg::BlockDiff { missing: false, .. }
+        ));
+        assert_eq!(ok_reads.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn bench_multipage_block_diff_latency_and_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let card = seed_query_card(&home, "card-bench", 1);
+        let owned = BTreeSet::from([card.root.clone()]);
+
+        let mut before = String::with_capacity(300_000);
+        let mut after = String::with_capacity(300_000);
+        for i in 0..1_200usize {
+            before.push_str(&format!(
+                "pub fn compute_{i}(x: i64) -> i64 {{\n    let base = x + {i};\n    base * 2\n}}\n"
+            ));
+            if i % 4 == 0 {
+                after.push_str(&format!(
+                    "pub fn compute_{i}(x: i64) -> i64 {{\n    let base = x.saturating_add({i});\n    base.saturating_mul(3)\n}}\n"
+                ));
+            } else {
+                after.push_str(&format!(
+                    "pub fn compute_{i}(x: i64) -> i64 {{\n    let base = x + {i};\n    base * 2\n}}\n"
+                ));
+            }
+        }
+        let before = Arc::new(before);
+        let after = Arc::new(after);
+        let read_calls = Arc::new(AtomicU64::new(0));
+        let read_calls_ref = Arc::clone(&read_calls);
+        let before_ref = Arc::clone(&before);
+        let after_ref = Arc::clone(&after);
+
+        let mut queries = CardQueryLoop::new_with_object_reader(
+            home,
+            1,
+            Arc::new(move |sha: &str| {
+                read_calls_ref.fetch_add(1, Ordering::Relaxed);
+                if sha.starts_with('1') {
+                    ObjectRead::Text((*before_ref).clone())
+                } else {
+                    ObjectRead::Text((*after_ref).clone())
+                }
+            }),
+        );
+
+        let wait_fast =
+            |rx: &mpsc::Receiver<ServerMsg>, queries: &mut CardQueryLoop| -> ServerMsg {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    queries.service();
+                    if let Ok(msg) = rx.try_recv() {
+                        return msg;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for query reply"
+                    );
+                    thread::yield_now();
+                }
+            };
+
+        let total_start = Instant::now();
+        let (tx, rx) = mpsc::sync_channel(1);
+        queries.block_diff(
+            1,
+            "card-bench".to_string(),
+            1,
+            0,
+            owned.clone(),
+            true,
+            PackCoverage::all(),
+            tx,
+        );
+        let ServerMsg::BlockDiff {
+            pages,
+            missing: false,
+            ..
+        } = wait_fast(&rx, &mut queries)
+        else {
+            panic!("expected ServerMsg::BlockDiff");
+        };
+        let page0_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(pages >= 5, "expected multi-page diff, got {pages} pages");
+
+        let followup_start = Instant::now();
+        for p in 1..pages {
+            let (tx, rx) = mpsc::sync_channel(1);
+            queries.block_diff(
+                u64::from(p) + 1,
+                "card-bench".to_string(),
+                1,
+                p,
+                owned.clone(),
+                true,
+                PackCoverage::all(),
+                tx,
+            );
+            let ServerMsg::BlockDiff {
+                page,
+                pages: got_pages,
+                missing: false,
+                ..
+            } = wait_fast(&rx, &mut queries)
+            else {
+                panic!("expected ServerMsg::BlockDiff for page {p}");
+            };
+            assert_eq!(page, p);
+            assert_eq!(got_pages, pages);
+        }
+        let followup_ms = followup_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let reads = read_calls.load(Ordering::Relaxed);
+        println!(
+            "bench_multipage_block_diff: pages={pages} object_reads={reads} page0_ms={page0_ms:.3} followup_ms={followup_ms:.3} total_ms={total_ms:.3}"
         );
     }
 }

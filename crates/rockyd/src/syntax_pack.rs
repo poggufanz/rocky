@@ -33,7 +33,7 @@ const MAX_LOG_REASON_CHARS: usize = 200;
 const CAUSAL_WORDS: [&str; 3] = ["fixed by", "caused", "because"];
 
 /// The pack languages the daemon can annotate right now.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct PackCoverage {
     typescript: bool,
     rust: bool,
