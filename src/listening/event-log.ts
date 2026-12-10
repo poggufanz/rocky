@@ -39,8 +39,11 @@ import {
 import {
   eventsPath,
   hostEventsPath,
+  hostNativeIdsDir,
   listeningHome,
+  nativeIdsDir,
   objectsDir,
+  objectsUsagePath,
   repoDir,
 } from "./store-paths.js";
 import { isRepoCaptureAllowed } from "./repo-consent-read.js";
@@ -61,6 +64,68 @@ export const LISTENING_MAX_EVENT_BYTES = 64 * 1024;
 function noFollowAppendFlags(): number {
   const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
   return constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | noFollow;
+}
+
+function noFollowReadFlags(): number {
+  const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
+  return constants.O_RDONLY | noFollow;
+}
+
+function readRegularFileUtf8(path: string): string | undefined {
+  try {
+    const existing = lstatSync(path);
+    if (!existing.isFile() || existing.isSymbolicLink()) return undefined;
+  } catch {
+    return undefined;
+  }
+  let fd = -1;
+  try {
+    fd = openSync(path, noFollowReadFlags());
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.isSymbolicLink()) return undefined;
+    return readFileSync(fd, "utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Never leak the descriptor.
+      }
+    }
+  }
+}
+
+function fileExistsRegular(path: string): boolean {
+  try {
+    const stats = lstatSync(path);
+    return stats.isFile() && !stats.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function writeJsonAtomic(targetPath: string, data: unknown): boolean {
+  try {
+    const existing = lstatSync(targetPath);
+    if (!existing.isFile() || existing.isSymbolicLink()) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  const tmp = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+    renameSync(tmp, targetPath);
+    return true;
+  } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    return false;
+  }
 }
 
 function ensureListeningDir(dir: string): void {
@@ -167,13 +232,33 @@ function validateEnvelope(e: EventEnvelope): string | undefined {
   return undefined;
 }
 
-function existingNativeId(path: string, nativeId: string): string | undefined {
-  let raw: string;
+function nativeIdMarkerPath(markerDir: string, nativeId: string): string {
+  const hash = createHash("sha256").update(nativeId, "utf8").digest("hex");
+  return join(markerDir, `${hash}.json`);
+}
+
+function writeNativeIdMarker(markerDir: string, nativeId: string, eventId: string): void {
   try {
-    raw = readFileSync(path, "utf8");
+    ensureListeningDir(markerDir);
   } catch {
-    return undefined;
+    return;
   }
+  writeJsonAtomic(nativeIdMarkerPath(markerDir, nativeId), { nativeId, eventId });
+}
+
+function clearStaleMarkerDir(markerDir: string): void {
+  try {
+    const stats = lstatSync(markerDir);
+    if (!stats.isDirectory() || stats.isSymbolicLink()) return;
+    rmSync(markerDir, { recursive: true, force: true });
+  } catch {
+    // Missing or inaccessible; nothing to clear.
+  }
+}
+
+function scanNativeIdFromLog(path: string, nativeId: string): string | undefined {
+  const raw = readRegularFileUtf8(path);
+  if (raw === undefined) return undefined;
   for (const line of raw.split("\n")) {
     if (line.length === 0) continue;
     const parsed = parseListeningEventLine(line);
@@ -182,16 +267,128 @@ function existingNativeId(path: string, nativeId: string): string | undefined {
   return undefined;
 }
 
-function compactEventFile(path: string): void {
-  let raw: string;
+function backfillNativeIdMarkers(path: string, markerDir: string): Map<string, string> {
+  const seen = new Map<string, string>();
+  const raw = readRegularFileUtf8(path);
+  if (raw === undefined) return seen;
+  for (const line of raw.split("\n")) {
+    if (line.length === 0) continue;
+    const parsed = parseListeningEventLine(line);
+    if (parsed?.nativeId !== undefined && !seen.has(parsed.nativeId)) {
+      seen.set(parsed.nativeId, parsed.eventId);
+    }
+  }
   try {
-    raw = readFileSync(path, "utf8");
+    ensureListeningDir(markerDir);
+  } catch {
+    return seen;
+  }
+  for (const [nativeId, eventId] of seen) {
+    writeJsonAtomic(nativeIdMarkerPath(markerDir, nativeId), { nativeId, eventId });
+  }
+  return seen;
+}
+
+function existingNativeId(path: string, markerDir: string, nativeId: string): string | undefined {
+  try {
+    const logStats = lstatSync(path);
+    if (!logStats.isFile() || logStats.isSymbolicLink()) return undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      clearStaleMarkerDir(markerDir);
+    }
+    return undefined;
+  }
+  try {
+    const dirStats = lstatSync(markerDir);
+    if (!dirStats.isDirectory() || dirStats.isSymbolicLink()) {
+      return scanNativeIdFromLog(path, nativeId);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return backfillNativeIdMarkers(path, markerDir).get(nativeId);
+    }
+    return scanNativeIdFromLog(path, nativeId);
+  }
+  const markerPath = nativeIdMarkerPath(markerDir, nativeId);
+  try {
+    const markerStats = lstatSync(markerPath);
+    if (!markerStats.isFile() || markerStats.isSymbolicLink()) {
+      return scanNativeIdFromLog(path, nativeId);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return scanNativeIdFromLog(path, nativeId);
+  }
+  const rawMarker = readRegularFileUtf8(markerPath);
+  if (rawMarker !== undefined) {
+    try {
+      const parsed = JSON.parse(rawMarker) as { nativeId?: unknown; eventId?: unknown };
+      if (
+        parsed !== null
+        && typeof parsed === "object"
+        && parsed.nativeId === nativeId
+        && typeof parsed.eventId === "string"
+        && parsed.eventId.length > 0
+      ) {
+        return parsed.eventId;
+      }
+    } catch {
+      // Corrupt marker; recover below from disk.
+    }
+  }
+  const found = scanNativeIdFromLog(path, nativeId);
+  if (found !== undefined) {
+    writeJsonAtomic(markerPath, { nativeId, eventId: found });
+  } else {
+    try {
+      const stats = lstatSync(markerPath);
+      if (stats.isFile() && !stats.isSymbolicLink()) unlinkSync(markerPath);
+    } catch {
+      // Best-effort cleanup of corrupt marker.
+    }
+  }
+  return found;
+}
+
+function pruneNativeIdMarkers(markerDir: string, droppedLines: string[]): void {
+  try {
+    const dirStats = lstatSync(markerDir);
+    if (!dirStats.isDirectory() || dirStats.isSymbolicLink()) return;
   } catch {
     return;
   }
+  for (const line of droppedLines) {
+    if (line.length === 0) continue;
+    const parsed = parseListeningEventLine(line);
+    if (parsed?.nativeId === undefined) continue;
+    const markerPath = nativeIdMarkerPath(markerDir, parsed.nativeId);
+    const rawMarker = readRegularFileUtf8(markerPath);
+    if (rawMarker === undefined) continue;
+    try {
+      const marker = JSON.parse(rawMarker) as { nativeId?: unknown; eventId?: unknown };
+      if (marker.nativeId === parsed.nativeId && marker.eventId === parsed.eventId) {
+        unlinkSync(markerPath);
+      }
+    } catch {
+      // Corrupt marker; leave recovery to next lookup.
+    }
+  }
+}
+
+function compactEventFile(path: string, markerDir?: string): void {
+  try {
+    const stats = lstatSync(path);
+    if (!stats.isFile() || stats.isSymbolicLink()) return;
+    if (stats.size <= PROPOSAL_MAX_EVENT_STORE_BYTES_PER_REPO) return;
+  } catch {
+    return;
+  }
+  const raw = readRegularFileUtf8(path);
+  if (raw === undefined) return;
   if (Buffer.byteLength(raw, "utf8") <= PROPOSAL_MAX_EVENT_STORE_BYTES_PER_REPO) return;
   const lines = raw.split("\n").filter((line) => line.length > 0);
-  let kept: string[] = [];
+  const keptRev: string[] = [];
   let keptBytes = 0;
   let dropped = 0;
   for (let index = lines.length - 1; index >= 0; index -= 1) {
@@ -200,9 +397,10 @@ function compactEventFile(path: string): void {
       dropped = index + 1;
       break;
     }
-    kept.unshift(lines[index]);
+    keptRev.push(lines[index]);
     keptBytes += bytes;
   }
+  keptRev.reverse();
   const tombstone = JSON.stringify({
     v: 1,
     eventId: `gap-${randomUUID()}`,
@@ -215,13 +413,22 @@ function compactEventFile(path: string): void {
     refs: {},
     gapEvicted: dropped,
   });
-  kept = [tombstone, ...kept];
+  const kept = [tombstone, ...keptRev];
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    const tmp = `${path}.${process.pid}.tmp`;
     writeFileSync(tmp, `${kept.join("\n")}\n`, { mode: 0o600 });
     renameSync(tmp, path);
   } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Best-effort temp cleanup.
+    }
     // Compaction is best-effort; the uncompacted file stays readable.
+    return;
+  }
+  if (markerDir !== undefined && dropped > 0) {
+    pruneNativeIdMarkers(markerDir, lines.slice(0, dropped));
   }
 }
 
@@ -237,8 +444,9 @@ export function appendListeningEvent(
   if (invalid !== undefined) return { ok: false, reason: invalid };
   if (typeof repoRoot !== "string" || repoRoot.length === 0) return { ok: false, reason: "bad-repo-root" };
   const path = eventsPath(repoRoot, home);
+  const markerDir = nativeIdsDir(repoRoot, home);
   if (e.nativeId !== undefined) {
-    const existing = existingNativeId(path, e.nativeId);
+    const existing = existingNativeId(path, markerDir, e.nativeId);
     if (existing !== undefined) return { ok: true, eventId: existing };
   }
   if (obj !== undefined) {
@@ -254,8 +462,19 @@ export function appendListeningEvent(
   } catch {
     return { ok: false, reason: "store-unavailable" };
   }
+  const existedBefore = fileExistsRegular(path);
+  if (!existedBefore) clearStaleMarkerDir(markerDir);
   if (!appendLine(path, line)) return { ok: false, reason: "append-failed" };
-  compactEventFile(path);
+  if (e.nativeId !== undefined) {
+    writeNativeIdMarker(markerDir, e.nativeId, e.eventId);
+  } else if (!existedBefore) {
+    try {
+      ensureListeningDir(markerDir);
+    } catch {
+      // Best-effort marker directory initialization.
+    }
+  }
+  compactEventFile(path, markerDir);
   return { ok: true, eventId: e.eventId };
 }
 
@@ -271,8 +490,9 @@ export function appendHostEvent(
   const invalid = validateEnvelope(e);
   if (invalid !== undefined) return { ok: false, reason: invalid };
   const path = hostEventsPath(harnessId, home);
+  const markerDir = hostNativeIdsDir(harnessId, home);
   if (e.nativeId !== undefined) {
-    const existing = existingNativeId(path, e.nativeId);
+    const existing = existingNativeId(path, markerDir, e.nativeId);
     if (existing !== undefined) return { ok: true, eventId: existing };
   }
   const line = `${JSON.stringify(e)}\n`;
@@ -284,8 +504,43 @@ export function appendHostEvent(
   } catch {
     return { ok: false, reason: "store-unavailable" };
   }
+  const existedBefore = fileExistsRegular(path);
+  if (!existedBefore) clearStaleMarkerDir(markerDir);
   if (!appendLine(path, line)) return { ok: false, reason: "append-failed" };
+  if (e.nativeId !== undefined) {
+    writeNativeIdMarker(markerDir, e.nativeId, e.eventId);
+  } else if (!existedBefore) {
+    try {
+      ensureListeningDir(markerDir);
+    } catch {
+      // Best-effort marker directory initialization.
+    }
+  }
   return { ok: true, eventId: e.eventId };
+}
+
+function readObjectsUsage(usagePath: string): number | undefined {
+  const raw = readRegularFileUtf8(usagePath);
+  if (raw === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as { totalBytes?: unknown };
+    if (
+      parsed !== null
+      && typeof parsed === "object"
+      && typeof parsed.totalBytes === "number"
+      && Number.isSafeInteger(parsed.totalBytes)
+      && parsed.totalBytes >= 0
+    ) {
+      return parsed.totalBytes;
+    }
+  } catch {
+    // Corrupt sidecar; caller rebuilds from disk.
+  }
+  return undefined;
+}
+
+function writeObjectsUsage(usagePath: string, totalBytes: number): void {
+  writeJsonAtomic(usagePath, { totalBytes });
 }
 
 /** Content-addressed redacted object store; oldest-first eviction with count. */
@@ -311,53 +566,64 @@ export function storeListeningObject(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false, reason: "store-unavailable" };
   }
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return { ok: false, reason: "store-unavailable" };
-  }
-  let total = bytes.byteLength;
-  for (const name of names) {
-    try {
-      const stats = lstatSync(join(dir, name));
-      if (stats.isFile() && !stats.isSymbolicLink()) total += stats.size;
-    } catch {
-      // Best-effort accounting; a raced entry is skipped, never trusted.
-    }
-  }
+  const usagePath = objectsUsagePath(repoRoot, home);
+  const cachedBytes = readObjectsUsage(usagePath);
+  let total: number;
   let evicted = 0;
-  if (total > PROPOSAL_MAX_OBJECT_STORE_BYTES_PER_REPO) {
-    const entries: { name: string; mtime: number }[] = [];
+  if (
+    cachedBytes !== undefined
+    && cachedBytes + bytes.byteLength <= PROPOSAL_MAX_OBJECT_STORE_BYTES_PER_REPO
+  ) {
+    total = cachedBytes + bytes.byteLength;
+  } else {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return { ok: false, reason: "store-unavailable" };
+    }
+    const entries: { name: string; size: number; mtime: number }[] = [];
+    let diskTotal = 0;
     for (const name of names) {
       try {
         const stats = lstatSync(join(dir, name));
-        if (stats.isFile() && !stats.isSymbolicLink()) entries.push({ name, mtime: stats.mtimeMs });
+        if (stats.isFile() && !stats.isSymbolicLink()) {
+          entries.push({ name, size: stats.size, mtime: stats.mtimeMs });
+          diskTotal += stats.size;
+        }
       } catch {
-        // Raced away; ignore.
+        // Best-effort accounting; a raced entry is skipped, never trusted.
       }
     }
-    entries.sort((left, right) => left.mtime - right.mtime);
-    for (const entry of entries) {
-      if (total <= PROPOSAL_MAX_OBJECT_STORE_BYTES_PER_REPO) break;
-      try {
-        const stats = lstatSync(join(dir, entry.name));
-        if (!stats.isFile() || stats.isSymbolicLink()) continue;
-        unlinkSync(join(dir, entry.name));
-        total -= stats.size;
-        evicted += 1;
-      } catch {
-        // Raced; stop claiming eviction for this entry.
+    total = diskTotal + bytes.byteLength;
+    if (total > PROPOSAL_MAX_OBJECT_STORE_BYTES_PER_REPO) {
+      entries.sort((left, right) => left.mtime - right.mtime);
+      for (const entry of entries) {
+        if (total <= PROPOSAL_MAX_OBJECT_STORE_BYTES_PER_REPO) break;
+        try {
+          unlinkSync(join(dir, entry.name));
+          total -= entry.size;
+          evicted += 1;
+        } catch {
+          // Raced; stop claiming eviction for this entry.
+        }
       }
     }
   }
+  const tmp = join(dir, `${ref}.${process.pid}.${randomUUID()}.tmp`);
   try {
-    const tmp = join(dir, `${ref}.${process.pid}.tmp`);
     writeFileSync(tmp, bytes, { mode: 0o600 });
     renameSync(tmp, target);
   } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    if (evicted > 0) writeObjectsUsage(usagePath, Math.max(0, total - bytes.byteLength));
     return { ok: false, reason: "object-write-failed" };
   }
+  writeObjectsUsage(usagePath, total);
   return { ok: true, ref, evicted };
 }
 

@@ -31,8 +31,16 @@ export function eventsPath(canonicalRoot: string, home?: string): string {
   return join(repoDir(canonicalRoot, home), "events.jsonl");
 }
 
+export function nativeIdsDir(canonicalRoot: string, home?: string): string {
+  return join(repoDir(canonicalRoot, home), "native-ids");
+}
+
 export function objectsDir(canonicalRoot: string, home?: string): string {
   return join(repoDir(canonicalRoot, home), "objects");
+}
+
+export function objectsUsagePath(canonicalRoot: string, home?: string): string {
+  return join(repoDir(canonicalRoot, home), "objects-usage.json");
 }
 
 export function collectorPath(canonicalRoot: string, home?: string): string {
@@ -42,6 +50,11 @@ export function collectorPath(canonicalRoot: string, home?: string): string {
 export function hostEventsPath(harnessId: string, home?: string): string {
   const safe = harnessId.replace(/[^a-z0-9-]/g, "");
   return join(listeningHome(home), "hosts", `${safe}.jsonl`);
+}
+
+export function hostNativeIdsDir(harnessId: string, home?: string): string {
+  const safe = harnessId.replace(/[^a-z0-9-]/g, "");
+  return join(listeningHome(home), "hosts", `${safe}.native-ids`);
 }
 
 export function consentsPath(home?: string): string {
