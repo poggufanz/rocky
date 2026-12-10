@@ -6,6 +6,12 @@
     "expected": "[redacted anthropic key]"
   },
   {
+    "name": "ansi sequence between a letter and a gitlab token",
+    "input": "x\u001b[31mglpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "x[redacted gitlab token]"
+  },
+  {
     "name": "ansi sequence between a letter and an aws key",
     "input": "x\u001b[31mAKIAABCDEFGHIJKLMNOP",
     "may_be_truncated": false,
@@ -300,6 +306,42 @@
     "expected": "😀[redacted github token]"
   },
   {
+    "name": "gitlab near miss with short body",
+    "input": "glpat-abcdefg",
+    "may_be_truncated": false,
+    "expected": "glpat-abcdefg"
+  },
+  {
+    "name": "gitlab token after a removed arabic letter mark",
+    "input": "prefix؜glpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "prefix[redacted gitlab token]"
+  },
+  {
+    "name": "gitlab token inside git url",
+    "input": "git clone https://oauth2:glpat-canary1234567890@gitlab.example.invalid/org/repo.git",
+    "may_be_truncated": false,
+    "expected": "git clone https://oauth2:[redacted gitlab token]@gitlab.example.invalid/org/repo.git"
+  },
+  {
+    "name": "gitlab token keeps its whole body after a removed boundary",
+    "input": "😀glpat-abcdefghij1234567890؜uvw",
+    "may_be_truncated": false,
+    "expected": "😀[redacted gitlab token]"
+  },
+  {
+    "name": "gitlab token standalone",
+    "input": "glpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "[redacted gitlab token]"
+  },
+  {
+    "name": "gitlab token whose body has no other family prefix",
+    "input": "glpat-01XY2Z3wV4uT5sR6qP7n",
+    "may_be_truncated": false,
+    "expected": "[redacted gitlab token]"
+  },
+  {
     "name": "ideographic space after a credential keyword",
     "input": "token:　abc",
     "may_be_truncated": false,
@@ -370,6 +412,12 @@
     "input": "xghp_abcdefghijklmnopqrstuvwxyz1234567890",
     "may_be_truncated": false,
     "expected": "xghp_abcdefghijklmnopqrstuvwxyz1234567890"
+  },
+  {
+    "name": "letter directly before a gitlab token",
+    "input": "xglpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "xglpat-abcdefghij1234567890"
   },
   {
     "name": "line feed after a complete-looking password value",
@@ -684,16 +732,82 @@
     "expected": "[redacted private key]"
   },
   {
+    "name": "private key header followed by unrelated prose",
+    "input": "-----BEGIN RSA PRIVATE KEY-----\nError: permission denied",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]\nError: permission denied"
+  },
+  {
     "name": "private key header without the common shape",
     "input": "-----BEGIN X PRIVATE KEY-----",
     "may_be_truncated": false,
     "expected": "[redacted private key]"
   },
   {
+    "name": "private key multiline crlf block",
+    "input": "before\r\n-----BEGIN RSA PRIVATE KEY-----\r\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\r\n-----END RSA PRIVATE KEY-----\r\nafter",
+    "may_be_truncated": false,
+    "expected": "before\r\n[redacted private key]\r\nafter"
+  },
+  {
+    "name": "private key multiline ec block",
+    "input": "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIExampleSyntheticEcPrivateKeyBodyLine01234567\n-----END EC PRIVATE KEY-----",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
+  },
+  {
+    "name": "private key multiline encrypted pem with rfc1421 headers",
+    "input": "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\n-----END RSA PRIVATE KEY-----",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
+  },
+  {
+    "name": "private key multiline openssh block",
+    "input": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB\n-----END OPENSSH PRIVATE KEY-----",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
+  },
+  {
+    "name": "private key multiline pgp block",
+    "input": "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBExampleSyntheticPgpPrivateKeyBodyLine0123456789\n=YJ4a\n-----END PGP PRIVATE KEY BLOCK-----",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
+  },
+  {
+    "name": "private key multiline pkcs8 block",
+    "input": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC0\n-----END PRIVATE KEY-----",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
+  },
+  {
+    "name": "private key multiline rsa block",
+    "input": "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\n-----END RSA PRIVATE KEY-----\nafter",
+    "may_be_truncated": false,
+    "expected": "before\n[redacted private key]\nafter"
+  },
+  {
     "name": "private key near miss with public header",
     "input": "-----BEGIN PUBLIC KEY-----",
     "may_be_truncated": false,
     "expected": "-----BEGIN PUBLIC KEY-----"
+  },
+  {
+    "name": "private key truncated encrypted pem block without footer",
+    "input": "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
+  },
+  {
+    "name": "private key truncated pem block followed by prose",
+    "input": "-----BEGIN RSA PRIVATE KEY-----\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==\nError: permission denied",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]\nError: permission denied"
+  },
+  {
+    "name": "private key truncated pem block without footer",
+    "input": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\nQ0FOQVJZX1BSSVZBVEVfS0VZX0JPRFlfTEVBSw==",
+    "may_be_truncated": false,
+    "expected": "[redacted private key]"
   },
   {
     "name": "punctuation-led continuation at end of input",
@@ -856,6 +970,18 @@
     "input": "prefix؜ghp_abcdefgh",
     "may_be_truncated": true,
     "expected": "prefix"
+  },
+  {
+    "name": "truncated gitlab fragment at end of input",
+    "input": "prefix؜glpat-abcd",
+    "may_be_truncated": true,
+    "expected": "prefix"
+  },
+  {
+    "name": "truncated gitlab fragment without the truncation flag",
+    "input": "prefix؜glpat-abcd",
+    "may_be_truncated": false,
+    "expected": "prefixglpat-abcd"
   },
   {
     "name": "truncated npm fragment at end of input",

@@ -5,8 +5,8 @@ import {
   MAX_ANCHOR_HASH_BYTES,
   captureFileAnchors,
   evaluateRationaleStanding,
+  findExclusiveQuantifier,
   foldRationaleLifecycle,
-  hasExclusiveQuantifier,
   hasWholeWord,
   isTestFilePath,
   type CachedFileRead,
@@ -49,6 +49,15 @@ export type RuleGateRejectCode =
   | "invalid_claim_bounds" | "invalid_files" | "invalid_quotes" | "secret_in_quote" | "quote_not_found"
   | "file_too_large" | "unsafe_path" | "low_specificity" | "unknown_claim_symbol" | "duplicate" | "rate_limited"
   | "unanchored_exclusive" | "invalid_supersedes";
+export interface RuleGateRejectDiagnostics {
+  existingId?: string;
+  quoteIndex?: number;
+  claimBytes?: number;
+  quoteBytes?: number;
+  unknownSymbol?: string;
+  matchedQuantifier?: string;
+  specificityTarget?: "quote" | "claim";
+}
 export type RuleGateResult =
   | {
       ok: true;
@@ -59,7 +68,7 @@ export type RuleGateResult =
       claimSymbols?: string[];
       proposedSupersedes?: string;
     }
-  | { ok: false; code: RuleGateRejectCode; reason: string; existingId?: string; quoteIndex?: number };
+  | ({ ok: false; code: RuleGateRejectCode; reason: string } & RuleGateRejectDiagnostics);
 export interface RuleGateContext {
   cwd: string;
   records: readonly MemoryRecord[];
@@ -77,10 +86,13 @@ const KEYWORDS = new Set([
 const RUNTIME_GLOBALS = new Set([
   "Math", "Array", "Object", "Promise", "Number", "String", "Boolean", "Error", "TypeError", "RangeError",
   "SyntaxError", "RegExp", "Date", "JSON", "Map", "Set", "WeakMap", "WeakSet", "Buffer", "Symbol", "BigInt",
-  "Intl", "URL", "console", "process", "Infinity", "NaN", "globalThis", "Uint8Array", "Record", "Partial",
-  "Readonly", "Pick", "Omit", "Required", "ReturnType", "Parameters", "Awaited", "parseInt", "parseFloat",
-  "isNaN", "isFinite", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "encodeURIComponent",
-  "decodeURIComponent", "fs", "path",
+  "Intl", "URL", "URLSearchParams", "console", "process", "Infinity", "NaN", "globalThis", "Uint8Array",
+  "Record", "Partial", "Readonly", "Pick", "Omit", "Required", "ReturnType", "Parameters", "Awaited",
+  "parseInt", "parseFloat", "isNaN", "isFinite", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+  "encodeURIComponent", "decodeURIComponent", "fs", "path",
+  "AbortSignal", "AbortController", "TextEncoder", "TextDecoder", "Headers", "Request", "Response", "fetch",
+  "Event", "EventTarget", "ReadableStream", "WritableStream", "TransformStream", "structuredClone", "crypto",
+  "queueMicrotask",
 ]);
 
 const STD_METHODS = new Set([
@@ -199,7 +211,7 @@ function existsAsCodeSymbol(strippedContents: readonly string[], symbol: string)
   return false;
 }
 
-const EXPORT_DECL_RE = /\bexport\s+(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gu;
+const EXPORT_DECL_RE = /\bexport\s+(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gu;
 const EXPORT_LIST_RE = /\bexport\s*\{([^}]+)\}/gu;
 
 function extractExportedSymbols(content: string): Set<string> {
@@ -297,11 +309,21 @@ export function extractClaimSymbols(excerpt: string, contents: ReadonlyMap<strin
 const WITNESS_RE =
   /`([^`\s]+)`|'([^'\s]+)'|"([^"\s]+)"|\b(0x[0-9A-Fa-f]+|\d{2,}(?:\.\d+)?)\b|(\.?[\w$-]+(?:[./][\w$-]+)+)|([A-Za-z_$][\w$]*)/gu;
 
-/** camelCase / PascalCase with an inner capital, snake_case, or ALLCAPS; at least 4 chars. */
+/** camelCase / PascalCase with an inner capital, snake_case (4+ chars), or ALLCAPS (3+ chars). */
 function isSpecificIdentifier(word: string): boolean {
   // Anchored to identifier characters: a dotted or slashed path is never an identifier.
-  if (word.length < 4 || !/^[A-Za-z_$][\w$]*$/u.test(word) || KEYWORDS.has(word.toLowerCase())) return false;
-  return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word) || /^[A-Z][A-Z0-9]{3,}$/u.test(word);
+  if (!/^[A-Za-z_$][\w$]*$/u.test(word) || KEYWORDS.has(word.toLowerCase())) return false;
+  if (/^[A-Z][A-Z0-9]{2,}$/u.test(word)) return true;
+  if (word.length < 4) return false;
+  return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word);
+}
+
+/** Single-word exported identifier (length >= 3) present in the cited file's exports. */
+function isExportedWitnessIdentifier(word: string, exportedSymbols?: ReadonlySet<string>): boolean {
+  return exportedSymbols !== undefined
+    && word.length >= 3
+    && !KEYWORDS.has(word.toLowerCase())
+    && exportedSymbols.has(word);
 }
 
 /** True for brittle local-variable standard method calls like `s.trim`, `names.filter`, `safeSchemes.has`. */
@@ -313,7 +335,7 @@ function isLocalStdMethodChain(pathToken: string): boolean {
   return base !== undefined && member !== undefined && /^[a-z_$]/u.test(base) && STD_METHODS.has(member);
 }
 
-function witnessCandidates(text: string): string[] {
+function witnessCandidates(text: string, exportedSymbols?: ReadonlySet<string>): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(WITNESS_RE)) {
     const [, back, single, double, numeric, path, ident] = match;
@@ -325,7 +347,7 @@ function witnessCandidates(text: string): string[] {
       token = numeric;
     } else if (path !== undefined) {
       if (path.length >= 4 && /[A-Za-z]/u.test(path) && !isLocalStdMethodChain(path)) token = path;
-    } else if (ident !== undefined && isSpecificIdentifier(ident)) {
+    } else if (ident !== undefined && (isSpecificIdentifier(ident) || isExportedWitnessIdentifier(ident, exportedSymbols))) {
       token = ident;
     }
     if (token !== undefined && token.length <= MAX_WITNESS_TOKEN_CHARS && !out.includes(token)) out.push(token);
@@ -335,7 +357,7 @@ function witnessCandidates(text: string): string[] {
 
 /** 0..6 unique high-entropy tokens from a quote, preferring exported contract symbols when available. */
 export function extractWitnessTokens(quoteText: string, exportedSymbols?: ReadonlySet<string>): string[] {
-  const candidates = witnessCandidates(quoteText);
+  const candidates = witnessCandidates(quoteText, exportedSymbols);
   if (exportedSymbols === undefined || exportedSymbols.size === 0 || candidates.length <= 1) {
     return candidates.slice(0, MAX_WITNESS_TOKENS);
   }
@@ -350,8 +372,10 @@ export function extractWitnessTokens(quoteText: string, exportedSymbols?: Readon
 }
 
 /** Lowercased token plus its specific dotted/slashed parts, for claim-to-code overlap. */
-function overlapKeys(token: string): string[] {
-  const parts = token.split(/[./]/u).filter(isSpecificIdentifier);
+function overlapKeys(token: string, exportedSymbols?: ReadonlySet<string>): string[] {
+  const parts = token.split(/[./]/u).filter(
+    (part) => isSpecificIdentifier(part) || isExportedWitnessIdentifier(part, exportedSymbols),
+  );
   return [token, ...parts].map((key) => key.toLowerCase());
 }
 
@@ -366,21 +390,36 @@ function mentions(text: string, key: string): boolean {
  * cited code, or it names a cited file together with a specific identifier.
  * A file name alone is not enough: it lets generic advice through.
  */
-function claimIsSpecific(excerpt: string, citations: readonly CodeCitation[]): boolean {
-  const keys = new Set(citations.flatMap((c) => c.witnessTokens.flatMap(overlapKeys)));
+function claimIsSpecific(
+  excerpt: string,
+  citations: readonly CodeCitation[],
+  exportedSymbols?: ReadonlySet<string>,
+): boolean {
+  const keys = new Set(citations.flatMap((c) => c.witnessTokens.flatMap((token) => overlapKeys(token, exportedSymbols))));
   if ([...keys].some((key) => mentions(excerpt, key))) return true;
   const citedNames = new Set(citations.map((c) => basename(c.path).toLowerCase()));
   if (![...citedNames].some((name) => mentions(excerpt, name))) return false;
-  return witnessCandidates(excerpt).some((token) => !citedNames.has(token.toLowerCase()) && isSpecificIdentifier(token));
+  return witnessCandidates(excerpt, exportedSymbols).some(
+    (token) => !citedNames.has(token.toLowerCase()) && (isSpecificIdentifier(token) || isExportedWitnessIdentifier(token, exportedSymbols)),
+  );
 }
 
-function reject(code: RuleGateRejectCode, reason: string, existingId?: string, quoteIndex?: number): RuleGateResult {
+function reject(
+  code: RuleGateRejectCode,
+  reason: string,
+  diagnostics?: RuleGateRejectDiagnostics,
+): RuleGateResult {
   return {
     ok: false,
     code,
     reason,
-    ...(existingId === undefined ? {} : { existingId }),
-    ...(quoteIndex === undefined ? {} : { quoteIndex }),
+    ...(diagnostics?.existingId === undefined ? {} : { existingId: diagnostics.existingId }),
+    ...(diagnostics?.quoteIndex === undefined ? {} : { quoteIndex: diagnostics.quoteIndex }),
+    ...(diagnostics?.claimBytes === undefined ? {} : { claimBytes: diagnostics.claimBytes }),
+    ...(diagnostics?.quoteBytes === undefined ? {} : { quoteBytes: diagnostics.quoteBytes }),
+    ...(diagnostics?.unknownSymbol === undefined ? {} : { unknownSymbol: diagnostics.unknownSymbol }),
+    ...(diagnostics?.matchedQuantifier === undefined ? {} : { matchedQuantifier: diagnostics.matchedQuantifier }),
+    ...(diagnostics?.specificityTarget === undefined ? {} : { specificityTarget: diagnostics.specificityTarget }),
   };
 }
 
@@ -468,14 +507,43 @@ function readRepoFile(root: string, relPath: string): FileRead {
   }
 }
 
+const LINE_NUMBER_PREFIX_PATTERNS = [
+  /^\s*\d+:/u,
+  /^\s*\d+\s*\|/u,
+  /^\s*\d+\t/u,
+] as const;
+
+function stripConsistentLineNumberPrefixes(quote: string): string | undefined {
+  const lines = quote.split(/\r?\n/u);
+  const nonEmpty = lines.filter((line) => line.trim().length > 0);
+  if (nonEmpty.length === 0) return undefined;
+  for (const pattern of LINE_NUMBER_PREFIX_PATTERNS) {
+    if (nonEmpty.every((line) => pattern.test(line))) {
+      return lines.map((line) => (line.trim().length > 0 ? line.replace(pattern, "") : "")).join("\n");
+    }
+  }
+  return undefined;
+}
+
+function findCollapsedNeedle(collapsed: string, needle: string): number {
+  let at = collapsed.indexOf(needle);
+  if (at === -1 && (needle.includes("\"") || needle.includes("'"))) {
+    const foldQuotes = (s: string): string => s.replace(/'/gu, "\"");
+    at = foldQuotes(collapsed).indexOf(foldQuotes(needle));
+  }
+  return at;
+}
+
 /**
  * Whitespace-collapsed literal search. Returns the 1-indexed line span and
  * matched source slice of the first match in the original content, or undefined
- * when absent. Falls back to quote-delimiter (`'` <-> `"`) normalization only
- * when an exact match misses, hashing the matched file bytes rather than caller text.
+ * when absent. Falls back to quote-delimiter (`'` <-> `"`) normalization and
+ * once to stripping consistent leading line-number prefixes (`42:`, `42 |`,
+ * `42\t`) when an exact match misses, always hashing the matched file bytes
+ * rather than caller text.
  */
 function locateQuote(content: string, quote: string): { lineStart: number; lineEnd: number; matchedText: string } | undefined {
-  const needle = quote.replace(/\s+/gu, " ").trim();
+  let needle = quote.replace(/\s+/gu, " ").trim();
   if (needle.length === 0) return undefined;
   let collapsed = "";
   const origin: number[] = [];
@@ -488,10 +556,16 @@ function locateQuote(content: string, quote: string): { lineStart: number; lineE
     }
     origin.push(i);
   }
-  let at = collapsed.indexOf(needle);
-  if (at === -1 && (needle.includes("\"") || needle.includes("'"))) {
-    const foldQuotes = (s: string): string => s.replace(/'/gu, "\"");
-    at = foldQuotes(collapsed).indexOf(foldQuotes(needle));
+  let at = findCollapsedNeedle(collapsed, needle);
+  if (at === -1) {
+    const stripped = stripConsistentLineNumberPrefixes(quote);
+    if (stripped !== undefined) {
+      const strippedNeedle = stripped.replace(/\s+/gu, " ").trim();
+      if (strippedNeedle.length > 0 && bytes(strippedNeedle) >= QUOTE_MIN_BYTES) {
+        at = findCollapsedNeedle(collapsed, strippedNeedle);
+        if (at !== -1) needle = strippedNeedle;
+      }
+    }
   }
   if (at === -1) return undefined;
   const start = origin[at]!;
@@ -525,13 +599,21 @@ function checkShape(
     return reject("invalid_quotes", `between 1 and ${MAX_QUOTES} quotes are required`);
   }
   const quotes: ProposalQuoteInput[] = [];
-  for (const quote of input.quotes) {
+  for (let qi = 0; qi < input.quotes.length; qi += 1) {
+    const quote = input.quotes[qi];
     const path = normalizeRepoPath(quote?.path);
-    if (path === undefined || !files.includes(path)) return reject("invalid_quotes", "each quote must name one of the files");
-    if (typeof quote.text !== "string") return reject("invalid_quotes", "quote text must be a string");
-    const size = bytes(quote.text);
+    if (path === undefined || !files.includes(path)) {
+      return reject("invalid_quotes", "each quote must name one of the files", { quoteIndex: qi + 1 });
+    }
+    if (typeof quote.text !== "string") {
+      return reject("invalid_quotes", "quote text must be a string", { quoteIndex: qi + 1 });
+    }
+    const size = bytes(quote.text.replace(/\s+/gu, " ").trim());
     if (size < QUOTE_MIN_BYTES || size > QUOTE_MAX_BYTES) {
-      return reject("invalid_quotes", `quote text must be ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes`);
+      return reject("invalid_quotes", `quote #${qi + 1} text must be ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes, got ${size}`, {
+        quoteIndex: qi + 1,
+        quoteBytes: size,
+      });
     }
     quotes.push({ path, text: quote.text });
   }
@@ -539,12 +621,18 @@ function checkShape(
 }
 
 /** G5: an active, non-stale rationale on a shared file whose excerpt is nearly the same. */
-function findDuplicate(excerpt: string, files: readonly string[], ctx: RuleGateContext): string | undefined {
+function findDuplicate(
+  excerpt: string,
+  files: readonly string[],
+  ctx: RuleGateContext,
+  supersedes?: string,
+): string | undefined {
   const lifecycle = foldRationaleLifecycle(ctx.records);
   const cache = new Map<string, CachedFileRead>();
   const mine = tokens(excerpt);
   for (const record of ctx.records) {
     if (record.kind !== "rationale" || isLifecycleRationaleSource(record.source)) continue;
+    if (supersedes !== undefined && record.id === supersedes) continue;
     if (!sameCwd(record.cwd, ctx.cwd, process.platform)) continue;
     if (!recordFiles(record).some((path) => files.includes(path))) continue;
     if (similarity(mine, tokens(record.excerpt)) < DEDUP_JACCARD_THRESHOLD) continue;
@@ -572,7 +660,7 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
   // G2: bounds, checked after redaction; never truncated.
   const claimBytes = bytes(excerpt);
   if (claimBytes < CLAIM_MIN_BYTES || claimBytes > CLAIM_MAX_BYTES) {
-    return reject("invalid_claim_bounds", `claim must be ${CLAIM_MIN_BYTES} to ${CLAIM_MAX_BYTES} bytes, got ${claimBytes}`);
+    return reject("invalid_claim_bounds", `claim must be ${CLAIM_MIN_BYTES} to ${CLAIM_MAX_BYTES} bytes, got ${claimBytes}`, { claimBytes });
   }
   const shape = checkShape(input);
   if ("ok" in shape) return shape;
@@ -595,34 +683,48 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     contents.set(path, read.content);
   }
   const exportedByFile = new Map<string, Set<string>>();
-  for (const [path, content] of contents) exportedByFile.set(path, extractExportedSymbols(content));
+  const allExportedSymbols = new Set<string>();
+  for (const [path, content] of contents) {
+    const exported = extractExportedSymbols(content);
+    exportedByFile.set(path, exported);
+    for (const sym of exported) allExportedSymbols.add(sym);
+  }
   const citations: CodeCitation[] = [];
   for (let qi = 0; qi < quotes.length; qi += 1) {
     const quote = quotes[qi]!;
     const span = locateQuote(contents.get(quote.path)!, quote.text);
-    if (span === undefined) return reject("quote_not_found", `quote #${qi + 1} not found verbatim in ${quote.path}`, undefined, qi + 1);
+    if (span === undefined) return reject("quote_not_found", `quote #${qi + 1} not found verbatim in ${quote.path}`, { quoteIndex: qi + 1 });
     if (quoteContainsSecret(span.matchedText)) return reject("secret_in_quote", "a quote contains a secret");
     const witnessTokens = extractWitnessTokens(span.matchedText, exportedByFile.get(quote.path));
     if (witnessTokens.some((token) => token.includes("[redacted"))) {
       return reject("secret_in_quote", "a quote contains a secret");
     }
-    if (witnessTokens.length === 0) return reject("low_specificity", `quote #${qi + 1} in ${quote.path} names no specific identifier or constant`, undefined, qi + 1);
+    if (witnessTokens.length === 0) {
+      return reject("low_specificity", `quote #${qi + 1} in ${quote.path} names no specific identifier or constant`, {
+        quoteIndex: qi + 1,
+        specificityTarget: "quote",
+      });
+    }
     citations.push({ path: quote.path, lineStart: span.lineStart, lineEnd: span.lineEnd, snippetHash: explainContentHash(span.matchedText), witnessTokens });
   }
 
   // G4: the claim must name something the cited code actually contains,
   // and explicit code symbols named in the claim must exist in the cited files.
-  if (!claimIsSpecific(excerpt, citations)) {
-    return reject("low_specificity", "claim names no identifier, constant, or cited file from the quoted code");
+  if (!claimIsSpecific(excerpt, citations, allExportedSymbols)) {
+    return reject("low_specificity", "claim names no identifier, constant, or cited file from the quoted code", {
+      specificityTarget: "claim",
+    });
   }
   const unknownSymbol = findUnknownExplicitClaimSymbol(excerpt, contents);
   if (unknownSymbol !== undefined) {
-    return reject("unknown_claim_symbol", `claim names code symbol ${unknownSymbol} not found in the cited files`);
+    return reject("unknown_claim_symbol", `claim names code symbol ${unknownSymbol} not found in the cited files`, {
+      unknownSymbol,
+    });
   }
 
   // G5: deduplication against active rationales on the same files.
-  const existingId = findDuplicate(excerpt, files, ctx);
-  if (existingId !== undefined) return reject("duplicate", `an active rationale already says this (${existingId})`, existingId);
+  const existingId = findDuplicate(excerpt, files, ctx, input.supersedes);
+  if (existingId !== undefined) return reject("duplicate", `an active rationale already says this (${existingId})`, { existingId });
 
   // G6: per-cwd rate cap on agent proposals.
   const windowMs = ctx.capWindowMs ?? DEFAULT_CAP_WINDOW_MS;
@@ -633,8 +735,9 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
   if (recent >= maxInWindow) return reject("rate_limited", `${recent} proposals in this repository within the window`);
 
   // G7: closed-world claims need a test-file citation.
-  if (hasExclusiveQuantifier(excerpt) && !citations.some((c) => isTestFilePath(c.path))) {
-    return reject("unanchored_exclusive", "an exclusive claim needs a quote from a test file");
+  const matchedQuantifier = findExclusiveQuantifier(excerpt);
+  if (matchedQuantifier !== undefined && !citations.some((c) => isTestFilePath(c.path))) {
+    return reject("unanchored_exclusive", "an exclusive claim needs a quote from a test file", { matchedQuantifier });
   }
 
   // Prefer source/contract files when binding claimSymbols so deleting or renaming

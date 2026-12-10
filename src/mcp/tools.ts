@@ -112,9 +112,11 @@ export interface McpToolRegistry {
 export const TOOL_ENVELOPE_RESERVE_BYTES = 4 * 1024;
 
 export class McpInvalidParamsError extends Error {
-  constructor(message: string) {
+  public readonly safeHint?: string;
+  constructor(message: string, safeHint?: string) {
     super(message);
     this.name = "McpInvalidParamsError";
+    if (safeHint !== undefined) this.safeHint = safeHint;
   }
 }
 
@@ -188,14 +190,15 @@ function parseExpectationArgs(args: unknown) {
 
 export const MAX_PROPOSALS_PER_MCP_SESSION = 5;
 
-const PROPOSE_CLAIM_MIN = 40;
-const PROPOSE_CLAIM_MAX = 440;
 const PROPOSE_MAX_ITEMS = 3;
 // Bounds keep an oversized payload from spawning a child the hook would refuse (16 KiB stdin cap).
-// Quote text stays well above the rule gate's own limit so the gate can still return invalid_quotes.
+// Claim and quote text stay well above the rule gate's UTF-8 byte limits so the gate can report exact byte counts.
+const PROPOSE_CLAIM_TEXT_MAX = 1024;
 const PROPOSE_PATH_MAX = 512;
 const PROPOSE_QUOTE_TEXT_MAX = 4096;
 const PROPOSE_SUPERSEDES_MAX = 128;
+const PROPOSE_RULE_ALLOWED_KEYS = ["claim", "files", "quotes", "supersedes"] as const;
+const PROPOSE_QUOTE_ALLOWED_KEYS = ["path", "text"] as const;
 
 function isBoundedArray(value: unknown): value is unknown[] {
   return Array.isArray(value) && value.length >= 1 && value.length <= PROPOSE_MAX_ITEMS;
@@ -208,18 +211,40 @@ function isBoundedString(value: unknown, max: number): value is string {
 const isProposePath = (value: unknown): value is string => isBoundedString(value, PROPOSE_PATH_MAX);
 
 function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
-  const value = objectArgs(args);
-  rejectUnknown(value, ["claim", "files", "quotes", "supersedes"]);
+  if (typeof args !== "object" || args === null || Array.isArray(args)) {
+    throw new McpInvalidParamsError("invalid params", "propose_rule arguments must be an object");
+  }
+  const value = args as Record<string, unknown>;
+  if (Object.keys(value).some((key) => !(PROPOSE_RULE_ALLOWED_KEYS as readonly string[]).includes(key))) {
+    throw new McpInvalidParamsError("invalid params", "propose_rule accepts only claim, files, quotes, and optional supersedes");
+  }
   const { claim, files, quotes, supersedes } = value;
-  if (typeof claim !== "string" || claim.length < PROPOSE_CLAIM_MIN || claim.length > PROPOSE_CLAIM_MAX
-    || !isBoundedArray(files) || !files.every(isProposePath)
-    || !isBoundedArray(quotes) || (supersedes !== undefined && !isBoundedString(supersedes, PROPOSE_SUPERSEDES_MAX))) {
-    throw new McpInvalidParamsError("invalid params");
+  if (!isBoundedString(claim, PROPOSE_CLAIM_TEXT_MAX)) {
+    throw new McpInvalidParamsError("invalid params", "claim must be a non-empty string (40 to 440 UTF-8 bytes)");
+  }
+  if (!isBoundedArray(files) || !files.every(isProposePath)) {
+    throw new McpInvalidParamsError("invalid params", "files must be an array of 1 to 3 non-empty repo-relative paths");
+  }
+  if (!isBoundedArray(quotes)) {
+    throw new McpInvalidParamsError("invalid params", "quotes must be an array of 1 to 3 { path, text } objects");
+  }
+  if (supersedes !== undefined && !isBoundedString(supersedes, PROPOSE_SUPERSEDES_MAX)) {
+    throw new McpInvalidParamsError("invalid params", "supersedes must be a non-empty record id string");
   }
   const parsedQuotes = quotes.map((quote) => {
-    const item = objectArgs(quote);
-    rejectUnknown(item, ["path", "text"]);
-    if (!isProposePath(item.path) || !isBoundedString(item.text, PROPOSE_QUOTE_TEXT_MAX)) throw new McpInvalidParamsError("invalid params");
+    if (typeof quote !== "object" || quote === null || Array.isArray(quote)) {
+      throw new McpInvalidParamsError("invalid params", "each quote must be an object with only path and text");
+    }
+    const item = quote as Record<string, unknown>;
+    if (Object.keys(item).some((key) => !(PROPOSE_QUOTE_ALLOWED_KEYS as readonly string[]).includes(key))) {
+      throw new McpInvalidParamsError("invalid params", "each quote must be an object with only path and text");
+    }
+    if (!isProposePath(item.path)) {
+      throw new McpInvalidParamsError("invalid params", "each quote.path must be a non-empty repo-relative path");
+    }
+    if (!isBoundedString(item.text, PROPOSE_QUOTE_TEXT_MAX)) {
+      throw new McpInvalidParamsError("invalid params", "each quote.text must be a non-empty string");
+    }
     return { path: item.path, text: item.text };
   });
   return { claim, files: [...files], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
@@ -543,26 +568,29 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
 
 const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   name: "propose_rule", title: "Propose rule",
-  description: "Propose a durable project rule backed by 1-3 verbatim quotes (16-200 bytes each) from 1-3 tracked files. State behavioral/contract invariants (40-440 bytes) referencing exported APIs or constants rather than ephemeral private local helpers; quote exported signatures, constants, or contract lines when possible; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote. Include a test-file quote whenever tests cover the contract so the rule earns test-anchored tier.",
+  description: "Propose a durable project rule backed by verbatim code quotes from repo-relative regular files. State behavioral/contract invariants referencing exported APIs or constants rather than ephemeral private local helpers; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote. Include a test-file quote whenever tests cover the contract so the rule earns test-anchored tier. Pass supersedes with an existing record id to propose a refinement without triggering a duplicate rejection.",
   inputSchema: schema({
     claim: {
-      type: "string", minLength: PROPOSE_CLAIM_MIN, maxLength: PROPOSE_CLAIM_MAX,
-      description: "40-440 byte behavioral invariant referencing exported/public APIs or constants in the cited files (avoid naming private local helpers).",
+      type: "string", minLength: 1, maxLength: PROPOSE_CLAIM_TEXT_MAX,
+      description: "40-440 UTF-8 byte behavioral invariant referencing exported/public APIs or constants in the cited files (avoid naming private local helpers).",
     },
     files: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      description: "1-3 repo-relative tracked file paths covered by this rule.",
+      description: "1-3 existing repo-relative regular file paths covered by this rule.",
       items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
     },
     quotes: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      description: "1-3 verbatim code snippets (16-200 bytes each) from paths listed in files; prefer exported signatures, constants, or contract lines over internal local variables.",
+      description: "1-3 verbatim code snippets (16-200 UTF-8 bytes after collapsing whitespace) from paths listed in files; prefer exported signatures, constants, or contract lines over internal local variables.",
       items: schema({
         path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
         text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
       }, ["path", "text"]),
     },
-    supersedes: { type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX },
+    supersedes: {
+      type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX,
+      description: "Optional existing rationale record id that this proposal refines or replaces; skips duplicate checks against that id.",
+    },
   }, ["claim", "files", "quotes"]),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };

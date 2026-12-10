@@ -13,6 +13,7 @@
  */
 
 import { redactSecretsAtBoundary } from "../core/redact.js";
+import { isOpenRouterEndpoint } from "./byok-endpoint.js";
 import {
   buildRelevanceQuestions,
   confidenceOf,
@@ -190,16 +191,14 @@ export function resolveActiveJevKey(
 /**
  * Unified OpenRouter mode: the MAIN LLM provider is itself OpenRouter, so one
  * OpenRouter credential drives BOTH the LLM path and the Jev path. Detection
- * is shared here so server + tests use one definition: `provider` is the
- * Settings main-provider value (`"openrouter"`), or the configured endpoint
- * points at OpenRouter (`openrouter.ai` substring, case-insensitive — which
- * also covers catalogue id `openrouter`, whose chat endpoint is OpenRouter).
+ * requires a verified `https://openrouter.ai` endpoint host (never matched by
+ * substring or `provider === "openrouter"` alone) so `OPENROUTER_API_KEY` is
+ * never attached to a non-OpenRouter host.
  * In this mode there are no Jev fields at all: no Jev key, no second
  * OpenRouter key, no jevProvider selection — the Jev slots are never read.
  */
-export function isUnifiedOpenRouterMode(provider: string, endpoint: string): boolean {
-  if (provider === "openrouter") return true;
-  return endpoint.toLowerCase().includes("openrouter.ai");
+export function isUnifiedOpenRouterMode(_provider: string, endpoint: string): boolean {
+  return isOpenRouterEndpoint(endpoint);
 }
 
 /**

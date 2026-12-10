@@ -8,9 +8,10 @@
  * and code-grounded answering.
  */
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readdirSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { confineCanonicalPath, readConfinedFile } from "./fs-safety.js";
 import { redactSecretsAtBoundary } from "./redact.js";
 import {
   calleeNames,
@@ -147,16 +148,30 @@ export function resolvePhpClass(
   fqcn: string,
   root?: string,
 ): { path: string; content: string } | undefined {
-  let dir = dirname(fullOrRel);
-  if (root !== undefined && !isAbsolute(dir)) {
-    dir = resolve(root, dir);
+  const workspaceRoot = root ?? process.cwd();
+  const startFile = confineCanonicalPath(workspaceRoot, fullOrRel);
+  let dir: string;
+  if (startFile !== undefined) {
+    dir = dirname(startFile);
+  } else {
+    const candidateDir = isAbsolute(fullOrRel)
+      ? dirname(fullOrRel)
+      : resolve(workspaceRoot, dirname(fullOrRel));
+    const confinedDir = confineCanonicalPath(workspaceRoot, candidateDir);
+    if (confinedDir === undefined) return undefined;
+    dir = confinedDir;
   }
+
   let prefixes: Record<string, string> = {};
   for (let up = 0; up < 6; up += 1) {
-    const composerPath = join(dir, "composer.json");
-    if (existsSync(composerPath)) {
+    const confinedDir = confineCanonicalPath(workspaceRoot, dir);
+    if (confinedDir === undefined) break;
+    const composerPath = join(confinedDir, "composer.json");
+    const composerText = readConfinedFile(workspaceRoot, composerPath, 64 * 1024);
+    if (composerText !== undefined) {
+      dir = confinedDir;
       try {
-        const composer = JSON.parse(readFileSync(composerPath, "utf8")) as {
+        const composer = JSON.parse(composerText) as {
           autoload?: { ["psr-4"]?: Record<string, string | string[]> };
           ["autoload-dev"]?: { ["psr-4"]?: Record<string, string | string[]> };
         };
@@ -170,8 +185,9 @@ export function resolvePhpClass(
       }
       break;
     }
-    const parent = dirname(dir);
-    if (parent === dir) break;
+    const parent = dirname(confinedDir);
+    if (parent === confinedDir) break;
+    if (confineCanonicalPath(workspaceRoot, parent) === undefined) break;
     dir = parent;
   }
   if (Object.keys(prefixes).length === 0) prefixes = { App: "app/", Tests: "tests/" };
@@ -182,13 +198,9 @@ export function resolvePhpClass(
   if (match === undefined) return undefined;
   const rel = `${prefixes[match]}${fqcn.slice(match.length + 1).replace(/\\/g, "/")}.php`;
   const candidate = resolve(dir, rel);
-  try {
-    const info = statSync(candidate);
-    if (!info.isFile() || info.size > 64 * 1024) return undefined;
-    return { path: rel.replace(/\\/g, "/"), content: readFileSync(candidate, "utf8") };
-  } catch {
-    return undefined;
-  }
+  const content = readConfinedFile(workspaceRoot, candidate, 64 * 1024);
+  if (content === undefined) return undefined;
+  return { path: rel.replace(/\\/g, "/"), content };
 }
 
 export function phpDefinition(
@@ -293,15 +305,7 @@ export function traceReferences(options: TraceReferencesOptions): ReferenceTrace
 
   const readCommit = options.readCommitFile ?? defaultReadCommitFile;
   const defaultReader = (candidate: string): string | undefined => {
-    try {
-      const full = isAbsolute(candidate) ? candidate : resolve(root, candidate);
-      if (!existsSync(full)) return undefined;
-      const st = statSync(full);
-      if (!st.isFile() || st.size > 128 * 1024) return undefined;
-      return readFileSync(full, "utf8");
-    } catch {
-      return undefined;
-    }
+    return readConfinedFile(root, candidate, 128 * 1024);
   };
   const readNeighbor = options.readNeighbor ?? defaultReader;
 
@@ -660,31 +664,36 @@ export function traceReferences(options: TraceReferencesOptions): ReferenceTrace
   ]));
   const tests: Array<{ file: string; line: number; snippet: string; symbol: string }> = [];
   if (allSymbols.length > 0) {
+    let canonicalRoot = resolve(root);
+    try {
+      canonicalRoot = realpathSync(canonicalRoot);
+    } catch {
+      // fall back to resolved root
+    }
     const testDirs = [
       resolve(root, "src", "test"),
       resolve(root, "tests"),
       resolve(root, "test"),
-      resolve(dirname(relFile), "test"),
+      isAbsolute(relFile) ? resolve(dirname(relFile), "test") : resolve(root, dirname(relFile), "test"),
     ];
     let testFound = 0;
     for (const tdir of testDirs) {
       if (testFound >= TRACE_TEST_MAX) break;
+      const confinedDir = confineCanonicalPath(root, tdir);
+      if (confinedDir === undefined) continue;
       let entries: string[] = [];
       try {
-        entries = readdirSync(tdir).filter((name) => TEST_FILE_RE.test(name));
+        entries = readdirSync(confinedDir).filter((name) => TEST_FILE_RE.test(name));
       } catch {
         continue;
       }
       for (const entry of entries) {
         if (testFound >= TRACE_TEST_MAX) break;
-        const testPath = join(tdir, entry);
-        let testContent = "";
-        try {
-          if (statSync(testPath).size > 64 * 1024) continue;
-          testContent = readFileSync(testPath, "utf8");
-        } catch {
-          continue;
-        }
+        const testPath = join(confinedDir, entry);
+        const confinedTestPath = confineCanonicalPath(root, testPath);
+        if (confinedTestPath === undefined) continue;
+        const testContent = readConfinedFile(root, confinedTestPath, 64 * 1024);
+        if (testContent === undefined) continue;
         const testLines = testContent.split(/\r?\n/);
         for (let i = 0; i < testLines.length; i += 1) {
           const tLine = testLines[i] ?? "";
@@ -692,7 +701,7 @@ export function traceReferences(options: TraceReferencesOptions): ReferenceTrace
           if (matchSym !== undefined) {
             const from = Math.max(0, i - 2);
             const to = Math.min(testLines.length, i + 5);
-            const relTestPath = relative(root, testPath).replace(/\\/g, "/");
+            const relTestPath = relative(canonicalRoot, confinedTestPath).replace(/\\/g, "/");
             tests.push({
               file: relTestPath,
               line: i + 1,
@@ -763,21 +772,38 @@ export function traceReferences(options: TraceReferencesOptions): ReferenceTrace
   const joinedText = redactSecretsAtBoundary(blocks.join("\n\n"));
   const truncated = spent >= budgetChars;
 
+  const redactedEnclosing = enclosing !== undefined
+    ? { ...enclosing, snippet: redactSecretsAtBoundary(enclosing.snippet) }
+    : undefined;
+  const redactedNodes: ReferenceNode[] = nodes.map((node) => ({
+    ...node,
+    snippet: redactSecretsAtBoundary(node.snippet),
+    ...(node.jsdoc !== undefined ? { jsdoc: redactSecretsAtBoundary(node.jsdoc) } : {}),
+  }));
+  const redactedComments = comments.map((comment) => redactSecretsAtBoundary(comment));
+  const redactedTests = tests.map((t) => ({
+    ...t,
+    snippet: redactSecretsAtBoundary(t.snippet),
+  }));
+  const redactedGit = git !== undefined
+    ? { ...git, subject: redactSecretsAtBoundary(git.subject) }
+    : undefined;
+
   return {
     selection: {
       file: relFile,
       start,
       end,
-      snippet: selectionSnippet,
+      snippet: redactSecretsAtBoundary(selectionSnippet),
       ...(options.commit ? { commit: options.commit } : {}),
     },
-    ...(enclosing ? { enclosing } : {}),
-    nodes,
+    ...(redactedEnclosing ? { enclosing: redactedEnclosing } : {}),
+    nodes: redactedNodes,
     edges,
     referenceChain,
-    comments,
-    tests,
-    ...(git ? { git } : {}),
+    comments: redactedComments,
+    tests: redactedTests,
+    ...(redactedGit ? { git: redactedGit } : {}),
     stopReasons,
     evidenceText: joinedText,
     truncated,

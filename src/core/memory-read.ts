@@ -1702,21 +1702,8 @@ function parseMemoryRange(
     fpRepresentative.set(fp, index);
     if (record.fingerprintV !== 2 || !/^[0-9a-f]{16}$/u.test(fp)) fpHasLegacy = true;
   };
-  const consumeLine = (nextStart: number): void => {
-    if (lineBytes === 0 && !lineOversized) {
-      resetLine();
-      lineStartFileOffset = nextStart;
-      return;
-    }
-    scanned += 1;
-    if (lineOversized || lineBytes > MAX_MEMORY_LINE_BYTES) {
-      skipped += 1;
-      resetLine();
-      lineStartFileOffset = nextStart;
-      return;
-    }
-    const line = Buffer.concat(lineChunks, lineBytes).toString("utf8").trim();
-    resetLine();
+  const consumeDecodedLine = (rawLine: string, nextStart: number): void => {
+    const line = rawLine.trim();
     if (!line) {
       lineStartFileOffset = nextStart;
       return;
@@ -1744,28 +1731,63 @@ function parseMemoryRange(
     }
     lineStartFileOffset = nextStart;
   };
+  const consumeLine = (nextStart: number): void => {
+    if (lineBytes === 0 && !lineOversized) {
+      resetLine();
+      lineStartFileOffset = nextStart;
+      return;
+    }
+    scanned += 1;
+    if (lineOversized || lineBytes > MAX_MEMORY_LINE_BYTES) {
+      skipped += 1;
+      resetLine();
+      lineStartFileOffset = nextStart;
+      return;
+    }
+    const rawLine = lineChunks.length === 1
+      ? lineChunks[0]!.toString("utf8")
+      : Buffer.concat(lineChunks, lineBytes).toString("utf8");
+    resetLine();
+    consumeDecodedLine(rawLine, nextStart);
+  };
   const consumeBytes = (chunk: Buffer, chunkStart: number): void => {
-    let remaining = chunk;
-    let remainingStart = chunkStart;
-    while (remaining.length > 0 && !stoppedAtRecordCap) {
-      const newline = remaining.indexOf(0x0a);
-      const part = newline < 0 ? remaining : remaining.subarray(0, newline);
+    let pos = 0;
+    const len = chunk.byteLength;
+    while (pos < len && !stoppedAtRecordCap) {
+      const newline = chunk.indexOf(0x0a, pos);
+      if (newline >= 0 && lineChunks.length === 0 && !lineOversized) {
+        const nextStart = chunkStart + newline + 1;
+        const partBytes = newline - pos;
+        if (partBytes === 0) {
+          lineStartFileOffset = nextStart;
+        } else {
+          scanned += 1;
+          if (partBytes > MAX_MEMORY_LINE_BYTES) {
+            skipped += 1;
+            lineStartFileOffset = nextStart;
+          } else {
+            consumeDecodedLine(chunk.toString("utf8", pos, newline), nextStart);
+          }
+        }
+        pos = newline + 1;
+        continue;
+      }
+      const partEnd = newline < 0 ? len : newline;
+      const partBytes = partEnd - pos;
       if (!lineOversized) {
-        lineBytes += part.byteLength;
+        lineBytes += partBytes;
         if (lineBytes > MAX_MEMORY_LINE_BYTES) {
           lineOversized = true;
           lineChunks.length = 0;
-        } else if (part.byteLength > 0) {
+        } else if (partBytes > 0) {
           // The read buffer is reused on the next syscall; retain carried
           // bytes as an immutable copy before that overwrite.
-          lineChunks.push(Buffer.from(part));
+          lineChunks.push(Buffer.from(chunk.subarray(pos, partEnd)));
         }
       }
       if (newline < 0) break;
-      const lineEnd = remainingStart + newline;
-      consumeLine(lineEnd + 1);
-      remaining = remaining.subarray(newline + 1);
-      remainingStart = lineEnd + 1;
+      consumeLine(chunkStart + newline + 1);
+      pos = newline + 1;
     }
   };
 

@@ -2,13 +2,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 
 import { startGui, type GuiHandle } from "../gui/server.js";
 import { publicSettings, readSettings, writeSettings } from "../gui/settings.js";
+import { __setTestAllowedByokOrigins } from "../ai/byok-endpoint.js";
 import { defaultDiffIo } from "../core/compare-data.js";
 
 /**
@@ -383,7 +384,7 @@ test("settings hand back everything except the key", async () => {
 
     await json(h, "/api/settings", {
       method: "POST",
-      body: JSON.stringify({ provider: "openai", endpoint: "http://127.0.0.1:1/v1/chat/completions", model: "m", key: "sk-secret" }),
+      body: JSON.stringify({ provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "m", key: "sk-secret" }),
     });
 
     const after = await json(h, "/api/settings");
@@ -406,7 +407,7 @@ test("settings report english as the teach language on a fresh home and keep a s
 
 test("saving one field leaves the stored key alone", () => {
   const { home } = hermetic();
-  writeSettings({ provider: "openai", endpoint: "e", model: "m", key: "sk-keep" });
+  writeSettings({ provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "m", key: "sk-keep" });
   writeSettings({ model: "other" });
   assert.equal(readSettings().key, "sk-keep");
   assert.equal(readSettings().model, "other");
@@ -416,7 +417,7 @@ test("saving one field leaves the stored key alone", () => {
 
 test("an empty key is an explicit erase", () => {
   hermetic();
-  writeSettings({ endpoint: "e", model: "m", key: "sk-gone" });
+  writeSettings({ endpoint: "https://api.openai.com/v1/chat/completions", model: "m", key: "sk-gone" });
   writeSettings({ key: "" });
   assert.equal(readSettings().key, "");
   assert.equal(publicSettings(readSettings()).hasKey, false);
@@ -444,6 +445,7 @@ test("the ask rides the english spec when the settings say en", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -462,6 +464,7 @@ test("the ask rides the english spec when the settings say en", async () => {
       assert.ok(!seen.includes("Output language: Indonesian."), "the wrong spec rode the ask");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -483,6 +486,7 @@ test("the ask digs the file and its imports before forwarding", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -505,6 +509,7 @@ test("the ask digs the file and its imports before forwarding", async () => {
       assert.ok(!seen.includes("ghp_DDDDDDDDEEEEEEEEFFFFFFFFGGGGGGGG1111"), "a neighbour's secret reached the provider");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -535,6 +540,7 @@ test("the ask digs a php neighbour through psr-4", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -555,6 +561,7 @@ test("the ask digs a php neighbour through psr-4", async () => {
       assert.ok(seen.includes("marker-in-b-close"), "the neighbour method did not ride the ask");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -573,6 +580,7 @@ test("the prompt is redacted before it leaves the machine", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -595,6 +603,7 @@ test("the prompt is redacted before it leaves the machine", async () => {
       assert.ok(seen.includes("HARD STOP"), "the teach spec did not reach the provider whole");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -800,3 +809,213 @@ test("home says what could not be used instead of coverage full", async () => {
   });
 });
 
+test("GUI endpoints reject symlinks escaping the repo and enforce READ_CAP_BYTES on /api/teach", async (t) => {
+  const previousHome = process.env.ROCKY_HOME;
+  const home = mkdtempSync(join(tmpdir(), "rocky-gui-sym-home-"));
+  const parent = mkdtempSync(join(tmpdir(), "rocky-gui-sym-parent-"));
+  const root = join(parent, "repo");
+  process.env.ROCKY_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.ROCKY_HOME;
+    else process.env.ROCKY_HOME = previousHome;
+    for (const dir of [home, parent]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  mkdirSync(join(root, "src"), { recursive: true });
+  const outsideCanary = join(parent, "outside-canary.txt");
+  const outsideImport = join(parent, "outside-import.ts");
+  writeFileSync(outsideCanary, "OUTSIDE_FILE_CANARY_SECRET\n");
+  writeFileSync(outsideImport, "export function canaryHelper() {\n  return 'OUTSIDE_IMPORT_CANARY_SECRET';\n}\n");
+  writeFileSync(
+    join(root, "src", "entry.ts"),
+    'import { canaryHelper } from "./link-import.js";\nexport const out = canaryHelper();\n',
+  );
+  writeFileSync(join(root, "src", "huge.ts"), "a".repeat(2 * 1024 * 1024 + 64));
+
+  try {
+    symlinkSync(outsideCanary, join(root, "src", "link.ts"), "file");
+    symlinkSync(outsideImport, join(root, "src", "link-import.ts"), "file");
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("symlinks require elevated privileges on this Windows host");
+      return;
+    }
+    throw error;
+  }
+
+  // Witnessed path swapped for a symlink after recording must not leak target content.
+  const swappedPath = join(parent, "witnessed-swapped.ts");
+  symlinkSync(outsideCanary, swappedPath, "file");
+  seedMemory(home, [{
+    kind: "explain",
+    id: "w-swap",
+    v: 1,
+    ts: Date.now(),
+    cwd: parent,
+    path: swappedPath.replace(/\\/g, "/"),
+    source: "agent:test",
+    code: "const ok = 1;",
+    business: "witnessed entry",
+    snippet: "const ok = 1;",
+  }]);
+
+  await withGui(root, async (h) => {
+    const fileRes = await json(h, "/api/file?path=src/link.ts");
+    assert.ok(fileRes.status === 403 || fileRes.body?.missing === true);
+    assert.ok(!JSON.stringify(fileRes.body).includes("OUTSIDE_FILE_CANARY_SECRET"));
+
+    const swappedRes = await json(h, `/api/file?path=${encodeURIComponent(swappedPath.replace(/\\/g, "/"))}`);
+    assert.equal(swappedRes.status, 200);
+    assert.equal(swappedRes.body.missing, true);
+    assert.deepEqual(swappedRes.body.lines, []);
+    assert.ok(!JSON.stringify(swappedRes.body).includes("OUTSIDE_FILE_CANARY_SECRET"));
+
+    const referRes = await json(h, "/api/refer?path=src/entry.ts&line=2&symbol=canaryHelper");
+    assert.equal(referRes.status, 200);
+    assert.equal(referRes.body.definition, null);
+    assert.ok(!JSON.stringify(referRes.body).includes("OUTSIDE_IMPORT_CANARY_SECRET"));
+
+    const teachLink = await json(h, "/api/teach", {
+      method: "POST",
+      body: JSON.stringify({ path: "src/link.ts", start: 1, end: 1 }),
+    });
+    assert.equal(teachLink.status, 403);
+    assert.ok(!JSON.stringify(teachLink.body).includes("OUTSIDE_FILE_CANARY_SECRET"));
+
+    const teachHuge = await json(h, "/api/teach", {
+      method: "POST",
+      body: JSON.stringify({ path: "src/huge.ts", start: 1, end: 1 }),
+    });
+    assert.equal(teachHuge.status, 200);
+    assert.equal(teachHuge.body, null);
+  });
+});
+
+test("POST /api/ask redacts secrets in referenceTrace fields and provider reply text", async () => {
+  const { root } = hermetic();
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "tests"), { recursive: true });
+
+  const selSecret = "ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH1111";
+  const commentSecret = "AKIA1234567890ABCDEF";
+  const encSecret = "glpat-enclosingtoken1234";
+  const defSecret = "ghp_BBBBCCCCDDDDEEEEFFFFGGGGHHHHIIII2222";
+  const jsdocSecret = "glpat-jsdoctoken5678";
+  const testSecret = "AKIA0987654321FEDCBA";
+  const gitSecret = "glpat-gitsubject9012";
+  const replySecret = "ghp_CCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJ3333";
+
+  const allSecrets = [
+    selSecret,
+    commentSecret,
+    encSecret,
+    defSecret,
+    jsdocSecret,
+    testSecret,
+    gitSecret,
+    replySecret,
+  ];
+
+  writeFileSync(
+    join(root, "src", "config.ts"),
+    [
+      "/**",
+      ` * Config loader with ${jsdocSecret}`,
+      " */",
+      "export function readSecretConfig(key: string): string {",
+      `  const backup = "${defSecret}";`,
+      "  return key || backup;",
+      "}",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    join(root, "src", "sample.ts"),
+    [
+      'import { readSecretConfig } from "./config.js";',
+      "export function loadConfig(): string {",
+      `  const fallback = "${encSecret}";`,
+      `  // Uses ${commentSecret} during bootstrap`,
+      `  const key = "${selSecret}";`,
+      "  return readSecretConfig(key || fallback);",
+      "}",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    join(root, "tests", "sample.test.ts"),
+    [
+      'import { loadConfig } from "../src/sample.js";',
+      `const testKey = "${testSecret}";`,
+      "export function checkLoadConfig() {",
+      "  return loadConfig() + testKey;",
+      "}",
+    ].join("\n"),
+  );
+
+  execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "t@t.t"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "t"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["add", "."], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", `add loadConfig ${gitSecret}`], { cwd: root, stdio: "ignore" });
+
+  const provider: Server = createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      choices: [{
+        message: {
+          content: `loadConfig reads ${replySecret} and ${commentSecret} and ${encSecret}`,
+        },
+      }],
+    }));
+  });
+  await new Promise<void>((up) => provider.listen(0, "127.0.0.1", () => up()));
+  const providerPort = (provider.address() as { port: number }).port;
+
+  try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
+    await withGui(root, async (h) => {
+      await json(h, "/api/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: "openai",
+          endpoint: `http://127.0.0.1:${providerPort}/v1/chat/completions`,
+          model: "m",
+          key: "sk-test",
+        }),
+      });
+
+      const answer = await json(h, "/api/ask", {
+        method: "POST",
+        body: JSON.stringify({ prompt: "Explain loadConfig", path: "src/sample.ts", start: 5, end: 6 }),
+      });
+
+      assert.equal(answer.status, 200);
+      const data = answer.body;
+      assert.ok(typeof data.text === "string");
+      assert.ok(data.referenceTrace !== undefined);
+      assert.ok(data.referenceTrace.enclosing !== undefined);
+      assert.ok(data.referenceTrace.nodes.some((n: any) => n.symbol === "readSecretConfig" && typeof n.jsdoc === "string"));
+      assert.ok(data.referenceTrace.comments.length > 0);
+      assert.ok(data.referenceTrace.tests.length > 0);
+      assert.ok(data.referenceTrace.git !== undefined);
+
+      const serialized = JSON.stringify(data);
+      for (const secret of allSecrets) {
+        assert.ok(!serialized.includes(secret), `unredacted secret leaked in /api/ask response: ${secret}`);
+      }
+      assert.ok(data.text.includes("[redacted github token]"));
+      assert.ok(data.referenceTrace.selection.snippet.includes("[redacted github token]"));
+      assert.ok(data.referenceTrace.enclosing.snippet.includes("[redacted gitlab token]"));
+      assert.ok(data.referenceTrace.comments.some((c: string) => c.includes("[redacted aws access key]")));
+      assert.ok(data.referenceTrace.tests.some((t: any) => t.snippet.includes("[redacted aws access key]")));
+      assert.ok(data.referenceTrace.git.subject.includes("[redacted gitlab token]"));
+    });
+  } finally {
+    __setTestAllowedByokOrigins(undefined);
+    await new Promise<void>((down) => provider.close(() => down()));
+  }
+});

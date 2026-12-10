@@ -16,6 +16,7 @@ const REPLACEMENT_LABELS = [
   "aws access key",
   "private key",
   "github token",
+  "gitlab token",
   "slack token",
   "anthropic key",
   "openai key",
