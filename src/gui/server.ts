@@ -24,7 +24,8 @@ import { providerFor, providerList } from "./models-dev.js";
 import { deriveHome } from "../core/home-data.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { elapsed } from "../ui/rocky.js";
-import { fileIndex, getCachedDiff, groupMomentsByChange, defaultDiffIo, lineOverlapPredicate, parsePatch, type DiffRow } from "../core/compare-data.js";
+import { fileIndex, groupMomentsByChange, parsePatch, spansOverlap, touchedSpans, type DiffRow } from "../core/compare-data.js";
+import { defaultDiffIoAsync, getCachedDiffAsync } from "./async-compare-data.js";
 import { resolveContext } from "../core/context-resolve.js";
 import { filteredFiles, TEACH_MAX_LINES } from "../core/file-filter.js";
 import { repoForPath, type RepoCache } from "../core/repo-groups.js";
@@ -195,11 +196,11 @@ const ago = (ts: number, now: number): string => {
 };
 
 /** One moment as the GUI reads it: identity, labels, and its diff if any. */
-function momentsFor(path: string, root: string, now: number) {
+async function momentsFor(path: string, root: string, now: number) {
   const entry = fileIndex(records().list).find((file) => file.path === path);
   if (entry === undefined) return { changes: [], unattributed: [] };
-  const flat = entry.recs.map((rec, index) => {
-    const diff = getCachedDiff(path, rec, defaultDiffIo) ?? undefined;
+  const flat = await Promise.all(entry.recs.map(async (rec, index) => {
+    const diff = (await getCachedDiffAsync(path, rec, defaultDiffIoAsync)) ?? undefined;
     return {
       id: `${rec.ts}-${index}`,
       kind: rec.kind,
@@ -213,13 +214,13 @@ function momentsFor(path: string, root: string, now: number) {
       intent: rec.intent,
       diff,
     };
-  });
+  }));
   return groupMomentsByChange(flat);
 }
 
 /** Flat moment list recovered from grouped output: compare, strict, and the
  *  picker need per-moment granularity with diffs intact. */
-function flatMoments(grouped: ReturnType<typeof momentsFor>) {
+function flatMoments(grouped: Awaited<ReturnType<typeof momentsFor>>) {
   return [...grouped.changes.flatMap((c) => c.witnesses), ...grouped.unattributed];
 }
 
@@ -282,29 +283,31 @@ async function computeBundles(q = "", repoFilter: string | null = null): Promise
     const files = fileIndex(list);
     const shown = filteredFiles({ files, fquery: q });
     const repos: RepoCache = new Map();
-    const inputs: BundleInput[] = [];
+    const pending: Array<Promise<BundleInput>> = [];
     for (const file of shown) {
       const repo = (await repoForPath(file.path, repos)) ?? "";
       if (repoFilter && repo !== repoFilter) continue;
       for (const rec of file.recs) {
         if (!repo) {
-          inputs.push({
+          pending.push(Promise.resolve({
             path: file.path,
             repo: "",
             rec,
             diff: { rows: [] },
-          });
+          }));
           continue;
         }
-        const diff = getCachedDiff(file.path, rec, defaultDiffIo);
-        inputs.push({
-          path: file.path,
-          repo,
-          rec,
-          diff,
-        });
+        pending.push(
+          getCachedDiffAsync(file.path, rec, defaultDiffIoAsync).then((diff) => ({
+            path: file.path,
+            repo,
+            rec,
+            diff,
+          })),
+        );
       }
     }
+    const inputs = await Promise.all(pending);
     const result = bundleGroups(inputs);
     const payload = {
       bundles: result.bundles,
@@ -424,15 +427,22 @@ async function handleApi(
 
   if (pathname === "/api/moments") {
     const rel = url.searchParams.get("path") ?? "";
-    const all = flatMoments(momentsFor(rel, root, now));
+    const all = flatMoments(await momentsFor(rel, root, now));
     if (url.searchParams.get("strict") !== "1") return sendJson(response, 200, all);
     // strict keeps only the moments touching the same lines as the other side
     const near = url.searchParams.get("near");
     const anchor = all.find((m) => m.id === near);
-    const related = lineOverlapPredicate(rel);
-    const kept = anchor === undefined
-      ? all.filter((m) => m.diff !== undefined)
-      : all.filter((m) => m.id === anchor.id || related(anchor as never, m as never));
+    if (anchor === undefined) {
+      return sendJson(response, 200, all.filter((m) => m.diff !== undefined));
+    }
+    const anchorSpans = anchor.diff ? touchedSpans(anchor.diff.rows) : [];
+    const kept = all.filter((m) => {
+      if (m.id === anchor.id) return true;
+      if (anchorSpans.length === 0) return true;
+      const mSpans = m.diff ? touchedSpans(m.diff.rows) : [];
+      if (mSpans.length === 0) return true;
+      return spansOverlap(anchorSpans, mSpans);
+    });
     return sendJson(response, 200, kept);
   }
 
@@ -440,7 +450,7 @@ async function handleApi(
     const rel = url.searchParams.get("path") ?? "";
     const a = url.searchParams.get("a");
     const b = url.searchParams.get("b");
-    const grouped = momentsFor(rel, root, now);
+    const grouped = await momentsFor(rel, root, now);
     if (a === null || b === null) return sendJson(response, 200, grouped);
     const all = flatMoments(grouped);
     const pick = (id: string) => {

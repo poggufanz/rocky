@@ -19,7 +19,7 @@ export interface GitDiffResult {
 }
 
 /** Check whether a candidate git ref / commit string is syntactically safe. */
-function isValidGitRef(ref: unknown): ref is string {
+export function isValidGitRef(ref: unknown): ref is string {
   return typeof ref === "string"
     && ref.length > 0
     && ref.length <= 128
@@ -28,7 +28,7 @@ function isValidGitRef(ref: unknown): ref is string {
 }
 
 /** Extract clean unified diff patch lines from raw git output. */
-function extractPatchText(raw: string): string {
+export function extractPatchText(raw: string): string {
   const lines = raw.split(/\r?\n/);
   // Find where diff content starts (either "--- " or "diff --git ")
   const startIdx = lines.findIndex((line) => line.startsWith("--- ") || line.startsWith("diff --git "));
@@ -154,7 +154,7 @@ export function resolveGitDiff(options: GitDiffOptions): GitDiffResult | undefin
   return undefined;
 }
 
-function firstShaFromOutput(stdout: string): string {
+export function firstShaFromOutput(stdout: string): string {
   const sha = stdout.split(/\r?\n/).map((line) => line.trim()).find((line) => /^[0-9a-fA-F]{4,128}$/.test(line));
   return sha ?? "";
 }
