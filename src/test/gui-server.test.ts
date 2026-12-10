@@ -976,6 +976,7 @@ test("POST /api/ask redacts secrets in referenceTrace fields and provider reply 
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -1014,6 +1015,7 @@ test("POST /api/ask redacts secrets in referenceTrace fields and provider reply 
       assert.ok(data.referenceTrace.git.subject.includes("[redacted gitlab token]"));
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
