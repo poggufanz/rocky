@@ -2,11 +2,22 @@ import { agentStampFromEnv } from "../core/agent-session.js";
 import { proposeRuleEnabled } from "../core/mcp-write-input.js";
 import { loadMemoryChecked, tailReadable, type MemoryRecord, type RationaleRecord } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
-import { validateRuleProposal, type ProposalInput, type RuleGateRejectCode, type RuleGateResult } from "../core/rule-gate.js";
+import { redactSecretsAtBoundary } from "../core/redact.js";
+import {
+  CLAIM_MAX_BYTES,
+  CLAIM_MIN_BYTES,
+  QUOTE_MAX_BYTES,
+  QUOTE_MIN_BYTES,
+  validateRuleProposal,
+  type ProposalInput,
+  type RuleGateRejectCode,
+  type RuleGateResult,
+} from "../core/rule-gate.js";
 import { resolveRockyPaths, type RockyPaths } from "../core/state-paths.js";
 import { headCommit } from "../listening/git-map.js";
 
 export const PROPOSE_RULE_STDIN_CAP_BYTES = 16 * 1024;
+export const MAX_PROPOSE_DETAIL_CHARS = 200;
 
 export type ProposalOutcome =
   | { ok: true; record: RationaleRecord; files: string[]; citations: number }
@@ -56,6 +67,62 @@ const SAFE_DECLINE_DETAILS: Readonly<Record<RuleGateRejectCode, string>> = Objec
   invalid_supersedes: "supersedes must be a valid record id",
 });
 
+const SAFE_UNKNOWN_SYMBOL_RE = /^(?:[A-Za-z_$][\w$]{0,63}(?:\.[A-Za-z_$][\w$]{0,63})?\(\)|`[A-Za-z_$][\w$]{0,63}`)$/u;
+const SAFE_QUANTIFIER_RE = /^[a-z]+(?:\s+[a-z]+){0,2}$/u;
+
+export function formatSafeDeclineDetail(outcome: Extract<RuleGateResult, { ok: false }>): string {
+  const fallback = SAFE_DECLINE_DETAILS[outcome.code];
+  let detail = fallback;
+  switch (outcome.code) {
+    case "invalid_claim_bounds":
+      if (outcome.claimBytes !== undefined) {
+        detail = `claim must be ${CLAIM_MIN_BYTES} to ${CLAIM_MAX_BYTES} bytes (got ${outcome.claimBytes})`;
+      }
+      break;
+    case "invalid_quotes":
+      if (outcome.quoteIndex !== undefined && outcome.quoteBytes !== undefined) {
+        detail = `quote #${outcome.quoteIndex} text must be ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes (got ${outcome.quoteBytes})`;
+      } else if (outcome.quoteIndex !== undefined) {
+        detail = `quote #${outcome.quoteIndex} must name a path in files with ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} byte text`;
+      }
+      break;
+    case "quote_not_found":
+      if (outcome.quoteIndex !== undefined) {
+        detail = `quote #${outcome.quoteIndex} did not appear verbatim (ignoring whitespace runs) in its named file`;
+      }
+      break;
+    case "low_specificity":
+      if (outcome.specificityTarget === "quote" && outcome.quoteIndex !== undefined) {
+        detail = `quote #${outcome.quoteIndex} names no specific identifier or constant`;
+      } else if (outcome.specificityTarget === "claim") {
+        detail = "claim must name an identifier, constant, or cited file from the quoted code";
+      }
+      break;
+    case "unknown_claim_symbol":
+      if (
+        outcome.unknownSymbol !== undefined
+        && SAFE_UNKNOWN_SYMBOL_RE.test(outcome.unknownSymbol)
+        && redactSecretsAtBoundary(outcome.unknownSymbol) === outcome.unknownSymbol
+      ) {
+        detail = `claim symbol ${outcome.unknownSymbol} was not found in the cited files`;
+      }
+      break;
+    case "unanchored_exclusive":
+      if (
+        outcome.matchedQuantifier !== undefined
+        && outcome.matchedQuantifier.length <= 32
+        && SAFE_QUANTIFIER_RE.test(outcome.matchedQuantifier)
+      ) {
+        detail = `exclusive word "${outcome.matchedQuantifier}" requires a quote from a test file`;
+      }
+      break;
+  }
+  if (detail.length > MAX_PROPOSE_DETAIL_CHARS || redactSecretsAtBoundary(detail) !== detail) {
+    return fallback;
+  }
+  return detail;
+}
+
 function decline(reason: string, existingId?: string, detail?: string): string {
   return JSON.stringify({
     recorded: false,
@@ -93,11 +160,7 @@ export function proposeRuleHook(stdin: Buffer, opts: { now: number; cwd: string;
     const agent = vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
     const outcome = recordProposal(input, { cwd, now, records, agent, paths });
     if (!outcome.ok) {
-      const baseDetail = SAFE_DECLINE_DETAILS[outcome.code];
-      const detail = outcome.code === "quote_not_found" && outcome.quoteIndex !== undefined
-        ? `quote #${outcome.quoteIndex} did not appear verbatim (ignoring whitespace runs) in its named file`
-        : baseDetail;
-      return decline(outcome.code, outcome.existingId, detail);
+      return decline(outcome.code, outcome.existingId, formatSafeDeclineDetail(outcome));
     }
     return JSON.stringify({ recorded: true, id: outcome.record.id, files: outcome.files, citations: outcome.citations });
   } catch {
