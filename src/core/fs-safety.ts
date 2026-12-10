@@ -1,4 +1,11 @@
 import { constants, type BigIntStats, type Stats } from "node:fs";
+import { posix, win32 } from "node:path";
+
+export function isStrictlyUnder(child: string, parent: string, platform: NodeJS.Platform = process.platform): boolean {
+  const api = platform === "win32" ? win32 : posix;
+  const relative = api.relative(parent, child);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${api.sep}`) && !api.isAbsolute(relative);
+}
 
 /**
  * Node exposes O_NOFOLLOW on POSIX but not on native Windows.  Keep this

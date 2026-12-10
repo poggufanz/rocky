@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExplainRecord, FailureRecord, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
@@ -212,8 +212,14 @@ test("teach_lookup renders a sanitized witness card and keeps cwd and id opaque"
   assert.doesNotMatch(JSON.stringify(raw), /\/private|secret-project/u);
 });
 
-test("teach_lookup assembles a ladder card when no witness matches", async () => {
+test("teach_lookup assembles a ladder card when no witness matches", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rocky-mcp-teach-"));
+  const prevCwd = process.cwd();
+  t.after(() => {
+    process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.chdir(dir);
   const file = join(dir, "ladder.ts");
   writeFileSync(file, [
     "export async function loadFeed() {",
@@ -228,6 +234,87 @@ test("teach_lookup assembles a ladder card when no witness matches", async () =>
   assert.ok((result.structuredContent.lines as string[])[0]?.includes("· line 2"));
   assert.ok((result.structuredContent.lines as string[])[1]?.startsWith("reason:"));
   assert.match(result.structuredContent.evidence as string, /^evidence: /);
+});
+
+test("teach_lookup refuses absolute, traversal, and symlink paths escaping workspace while serving in-workspace files", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-mcp-teach-confine-"));
+  const workspace = join(base, "workspace");
+  const outside = join(base, "outside");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const canaryFile = join(outside, "canary.ts");
+  writeFileSync(canaryFile, [
+    "// CANARY_OUTSIDE_WORKSPACE_9f3a",
+    "export async function canaryOutsideWorkspaceFn() {",
+    "  const v = await fetchSecret();",
+    "  return v;",
+    "}",
+  ].join("\n"), "utf8");
+
+  const insideFile = join(workspace, "inside.ts");
+  writeFileSync(insideFile, [
+    'import { canaryOutsideWorkspaceFn } from "../outside/canary.ts";',
+    "export async function runInside() {",
+    "  return await canaryOutsideWorkspaceFn();",
+    "}",
+  ].join("\n"), "utf8");
+
+  const symlinkFile = join(workspace, "link-canary.ts");
+  const symlinkDir = join(workspace, "linked-outside");
+  let symlinksCreated = false;
+  try {
+    symlinkSync(canaryFile, symlinkFile);
+    symlinkSync(outside, symlinkDir);
+    symlinksCreated = true;
+  } catch {
+    // Windows without symlink privileges skips only symlink assertions.
+  }
+
+  const reg = createToolRegistry({
+    writeToolsEnabled: false,
+    exposure: "sanitized",
+    memory: createMemoryQueries(() => []),
+    recallWithAi: disabledRecallWithAi,
+    cards: emptyCards,
+    workspaceRoot: workspace,
+  });
+  const signal = new AbortController().signal;
+
+  // Absolute path outside workspace must be refused
+  const absOut = await reg.call("teach_lookup", { path: canaryFile, line: 3 }, signal);
+  assert.equal(absOut.structuredContent.match, "empty");
+  assert.doesNotMatch(JSON.stringify(absOut), /CANARY_OUTSIDE_WORKSPACE_9f3a|canaryOutsideWorkspaceFn/u);
+
+  // Relative ../ traversal outside workspace must be refused
+  const relOut = await reg.call("teach_lookup", { path: "../outside/canary.ts", line: 3 }, signal);
+  assert.equal(relOut.structuredContent.match, "empty");
+  assert.doesNotMatch(JSON.stringify(relOut), /CANARY_OUTSIDE_WORKSPACE_9f3a|canaryOutsideWorkspaceFn/u);
+
+  if (symlinksCreated) {
+    // Direct symlink pointing outside workspace must be refused
+    const symFileRes = await reg.call("teach_lookup", { path: "link-canary.ts", line: 3 }, signal);
+    assert.equal(symFileRes.structuredContent.match, "empty");
+    assert.doesNotMatch(JSON.stringify(symFileRes), /CANARY_OUTSIDE_WORKSPACE_9f3a|canaryOutsideWorkspaceFn/u);
+
+    // File inside symlinked directory pointing outside workspace must be refused
+    const symDirRes = await reg.call("teach_lookup", { path: "linked-outside/canary.ts", line: 3 }, signal);
+    assert.equal(symDirRes.structuredContent.match, "empty");
+    assert.doesNotMatch(JSON.stringify(symDirRes), /CANARY_OUTSIDE_WORKSPACE_9f3a|canaryOutsideWorkspaceFn/u);
+  }
+
+  // Valid in-workspace file still works and its ../outside import does not leak outside canary JSDoc/body
+  const insideRes = await reg.call("teach_lookup", { path: "inside.ts", line: 3 }, signal);
+  assert.equal(insideRes.isError, undefined);
+  assert.equal(insideRes.structuredContent.match, "ladder");
+  assert.doesNotMatch(JSON.stringify(insideRes), /CANARY_OUTSIDE_WORKSPACE_9f3a/u);
+
+  // Valid absolute path inside workspace also works
+  const insideAbsRes = await reg.call("teach_lookup", { path: insideFile, line: 3 }, signal);
+  assert.equal(insideAbsRes.isError, undefined);
+  assert.equal(insideAbsRes.structuredContent.match, "ladder");
+  assert.doesNotMatch(JSON.stringify(insideAbsRes), /CANARY_OUTSIDE_WORKSPACE_9f3a/u);
 });
 
 test("teach_lookup forwards git provenance through the fifth projectExplain argument", async () => {
@@ -3085,7 +3172,12 @@ test("teach_lookup projects secrets out of change card prompt under sanitized ex
 
 test("teach_lookup falls through to ladder when change card read throws", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rocky-mcp-teach-card-fail-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const prevCwd = process.cwd();
+  t.after(() => {
+    process.chdir(prevCwd);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.chdir(dir);
   const file = join(dir, "ladder.ts");
   writeFileSync(file, [
     "export async function loadFeed() {",

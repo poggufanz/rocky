@@ -1,9 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import {
   buildLadder,
+  defaultTeachNeighbor,
   MAX_LADDER_HOPS,
   resolveRelativePath,
   type LadderResult,
@@ -289,4 +293,55 @@ test("suppressed git runs no tier and reports no exhaustion", () => {
   });
   assert.equal(ladder.rungs.some((r) => r.source === "git"), false);
   assert.equal(ladder.provenanceExhausted, false);
+});
+
+test("defaultTeachNeighbor confines reads to workspace root and rejects traversal and symlinks", (t) => {
+  const base = mkdtempSync(join(tmpdir(), "rocky-neighbor-confine-"));
+  const workspace = join(base, "workspace");
+  const srcDir = join(workspace, "src");
+  const outside = join(base, "outside");
+  mkdirSync(srcDir, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  const helperFile = join(srcDir, "helper.ts");
+  writeFileSync(helperFile, "export function helper() { return 42; }\n", "utf8");
+
+  const canaryFile = join(outside, "canary.ts");
+  writeFileSync(canaryFile, "// CANARY_NEIGHBOR_OUTSIDE\nexport function secret() {}\n", "utf8");
+
+  const symlinkFile = join(srcDir, "link-canary.ts");
+  const symlinkDir = join(workspace, "linked-outside");
+  let symlinksCreated = false;
+  try {
+    symlinkSync(canaryFile, symlinkFile);
+    symlinkSync(outside, symlinkDir);
+    symlinksCreated = true;
+  } catch {
+    // Windows without symlink privileges skips only symlink assertions.
+  }
+
+  const readNeighbor = defaultTeachNeighbor("src/main.ts", workspace);
+
+  // Valid in-workspace neighbors work (relative to root, relative to file dir, and absolute within root)
+  assert.match(readNeighbor("src/helper.ts") ?? "", /return 42/);
+  assert.match(readNeighbor("./helper.ts") ?? "", /return 42/);
+  assert.match(readNeighbor(helperFile) ?? "", /return 42/);
+
+  // Absolute path outside workspace must be refused
+  assert.equal(readNeighbor(canaryFile), undefined);
+
+  // Relative ../ traversal outside workspace must be refused
+  assert.equal(readNeighbor("../outside/canary.ts"), undefined);
+  assert.equal(readNeighbor("../../outside/canary.ts"), undefined);
+
+  if (symlinksCreated) {
+    // Direct symlink to outside file must be refused
+    assert.equal(readNeighbor("src/link-canary.ts"), undefined);
+    assert.equal(readNeighbor("./link-canary.ts"), undefined);
+    assert.equal(readNeighbor(symlinkFile), undefined);
+
+    // File inside symlinked directory pointing outside must be refused
+    assert.equal(readNeighbor("linked-outside/canary.ts"), undefined);
+  }
 });

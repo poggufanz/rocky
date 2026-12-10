@@ -1,12 +1,14 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import type { Exposure } from "../core/config-read.js";
 import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, searchKnowledgeWithStanding, queryStats, whyFilePathRelation } from "../core/memory-query.js";
 import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
 import { discoverRelatedAndRepoInvariants, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry } from "../core/dictionary.js";
-import { evaluateRationaleStanding, foldRationaleLifecycle, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
+import { canonicalWorkspaceRoot, evaluateRationaleStanding, foldRationaleLifecycle, readConfinedFileUtf8, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
+import { isStrictlyUnder } from "../core/fs-safety.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
 import { buildProblems, selectProblemEntries, type ProblemEntry } from "../core/attempts.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -137,6 +139,7 @@ export interface CreateToolRegistryOptions {
   cards?: (path: string, limit: number) => CardsForFile;
   buildProblems?: typeof buildProblems;
   cardsFor?: (cwd: string) => CardJoin;
+  workspaceRoot?: string;
 }
 
 const ANNOTATIONS = {
@@ -932,16 +935,19 @@ function optionalProviderText(
   return boundedProviderText(value, maximumChars, maximumBytes);
 }
 
-/** Bounded local file read for the teach ladder; a too-large or missing file is a miss, never an error. */
-function readFileBounded(path: string, maximum = MAX_TEACH_FILE_BYTES): string | undefined {
-  try {
-    const stat = statSync(path);
-    if (!stat.isFile() || stat.size > maximum) return undefined;
-    const text = readFileSync(path, "utf8");
-    return Buffer.byteLength(text, "utf8") > maximum ? undefined : text;
-  } catch {
-    return undefined;
-  }
+function isPathWithinWorkspace(path: string, rawRoot: string, canonicalRoot: string | undefined): boolean {
+  if (canonicalRoot === undefined || path.length === 0 || path.includes("\0")) return false;
+  const resolvedCanonical = resolve(canonicalRoot, path);
+  const resolvedRaw = resolve(rawRoot, path);
+  return (
+    isStrictlyUnder(resolvedCanonical, canonicalRoot, process.platform) ||
+    isStrictlyUnder(resolvedRaw, rawRoot, process.platform)
+  );
+}
+
+/** Bounded local file read for the teach ladder; escaping, symlinked, too-large, or missing files are a miss, never an error. */
+function readFileBounded(path: string, workspaceRoot: string, maximum = MAX_TEACH_FILE_BYTES): string | undefined {
+  return readConfinedFileUtf8(workspaceRoot, path, maximum);
 }
 
 /** Snapshot one custom explain record into plain bounded data before teachLookup touches it. */
@@ -2602,6 +2608,8 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           }
           case "teach_lookup": {
             const input = parseTeachLookupArgs(args);
+            const rawWorkspaceRoot = resolve(options.workspaceRoot ?? process.cwd());
+            const workspaceRoot = canonicalWorkspaceRoot(rawWorkspaceRoot);
             const readState: SafeMemoryReadState = { failed: false };
             const snapshot = safeReadMemory<DurableMemorySnapshot | undefined>(
               () => (hasDurableMemoryQueries(options.memory) ? loadDurableMemorySnapshot(options.memory) : undefined),
@@ -2611,16 +2619,19 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             pairedCoverage = snapshot !== undefined
               ? snapshot.coverage
               : memoryCoverage(options.memory, readState.failed, coverageReader);
-            let fileText: string | undefined;
-            if (input.line !== undefined || input.snippet !== undefined) {
-              fileText = safeReadMemory(() => readFileBounded(input.path), undefined, false, readState);
-            }
-            const fileLines = fileText === undefined ? [] : fileText.split(/\r?\n/);
-            const total = fileLines.length;
             const empty = {
               exposure: options.exposure, header: "", lines: [] as string[], evidence: "",
               match: "empty" as const, truncatedFields: [] as string[], truncated: false,
             };
+            if (workspaceRoot === undefined || !isPathWithinWorkspace(input.path, rawWorkspaceRoot, workspaceRoot)) {
+              return cappedResult(empty);
+            }
+            let fileText: string | undefined;
+            if (input.line !== undefined || input.snippet !== undefined) {
+              fileText = safeReadMemory(() => readFileBounded(input.path, rawWorkspaceRoot), undefined, false, readState);
+            }
+            const fileLines = fileText === undefined ? [] : fileText.split(/\r?\n/);
+            const total = fileLines.length;
             const tryCardAnswer = (query: { snippet?: string; line?: number }) => {
               const foundCards = safeReadMemory<CardsForFile | undefined>(
                 () => (options.cards
@@ -2663,7 +2674,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                   startLine,
                   endLine,
                   fileText,
-                  readNeighbor: defaultTeachNeighbor(input.path),
+                  readNeighbor: defaultTeachNeighbor(input.path, workspaceRoot),
                   git: undefined,
                 });
                 gapRung = gapRungFor(hit, ladder);
@@ -2683,7 +2694,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 startLine,
                 endLine,
                 fileText,
-                readNeighbor: defaultTeachNeighbor(input.path),
+                readNeighbor: defaultTeachNeighbor(input.path, workspaceRoot),
                 git: gitProvenanceChain,
               });
               if (ladder.rungs.length > 0) {

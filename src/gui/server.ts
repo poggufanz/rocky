@@ -17,6 +17,7 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "n
 import { fileURLToPath } from "node:url";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { canonicalWorkspaceRoot } from "../core/anchor-status.js";
 import { loadMemoryChecked, type MemoryRecord } from "../core/memory-read.js";
 import { redactSecretsAtBoundary } from "../core/redact.js";
 import { publicSettings, readSettings, writeSettings, type GuiSettings } from "./settings.js";
@@ -562,12 +563,13 @@ async function handleApi(
       }
     }
 
+    const canonicalRoot = canonicalWorkspaceRoot(root) ?? root;
     const result = resolveRefer({
       path: rel,
       fileText,
       line,
       symbol,
-      readNeighbor: defaultTeachNeighbor(full),
+      readNeighbor: defaultTeachNeighbor(full, canonicalRoot),
       texts,
       witnesses,
     });
@@ -624,13 +626,14 @@ async function handleApi(
       expanded = { start: ctx.start, end: ctx.end, why: ctx.why };
     }
 
+    const canonicalRoot = canonicalWorkspaceRoot(root) ?? root;
     const hit = teachLookup(list, { path: rel, snippet, cwd: root });
     const ladder = buildLadder({
       file: rel,
       startLine: start,
       endLine: end,
       fileText: lines.join("\n"),
-      readNeighbor: defaultTeachNeighbor(rel),
+      readNeighbor: defaultTeachNeighbor(rel, canonicalRoot),
     });
     if (hit !== undefined) {
       const card = renderWitnessCard(hit, gapRungFor(hit, ladder));

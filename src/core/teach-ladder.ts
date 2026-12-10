@@ -1,5 +1,6 @@
-import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { canonicalWorkspaceRoot, readConfinedFileUtf8 } from "./anchor-status.js";
+import { isStrictlyUnder } from "./fs-safety.js";
 import { tokens } from "./fingerprint.js";
 import { gitProvenanceChain, pickaxeTouch, type Provenance } from "./git-diff.js";
 
@@ -26,25 +27,36 @@ export const TEACH_NEIGHBOR_CAP_BYTES = 64 * 1024;
 /**
  * Default bounded neighbor reader shared by the CLI, MCP, and TUI surfaces so
  * hop 3 (relative imports) and hop 5 (`src/test/<basename>.test.ts`) fire in
- * production. Each candidate resolves against the process cwd and the file's
- * own directory, reads with a 64 KB byte cap, and any missing, oversized, or
- * unreadable file is a miss (undefined), never an error -- the same
- * fail-open discipline the MCP surface applies to its own reads.
+ * production. Each candidate resolves against the canonical workspace `root`
+ * and (when `file` is itself inside `root`) the file's own directory, reads
+ * only regular files strictly inside canonical `root` with a 64 KB byte cap
+ * and no-follow descriptor checks, and any missing, oversized, symlinked,
+ * escaping, or unreadable file is a miss (undefined), never an error.
  */
-export function defaultTeachNeighbor(file: string): (relPath: string) => string | undefined {
+export function defaultTeachNeighbor(
+  file: string,
+  root: string = process.cwd(),
+): (relPath: string) => string | undefined {
+  const canonicalRoot = canonicalWorkspaceRoot(root);
+  if (canonicalRoot === undefined) return () => undefined;
+  const rawRoot = resolve(root);
+  const resolvedFile = resolve(canonicalRoot, file);
+  const fileDir =
+    isStrictlyUnder(resolvedFile, canonicalRoot, process.platform) ||
+    isStrictlyUnder(resolvedFile, rawRoot, process.platform)
+      ? dirname(resolvedFile)
+      : undefined;
+
   return (relPath: string): string | undefined => {
-    if (typeof relPath !== "string" || relPath.length === 0) return undefined;
-    const candidates: string[] = [];
-    if (isAbsolute(relPath)) candidates.push(relPath);
-    candidates.push(resolve(process.cwd(), relPath), resolve(dirname(file), relPath));
+    if (typeof relPath !== "string" || relPath.length === 0 || relPath.includes("\0")) return undefined;
+    const candidates: string[] = [resolve(canonicalRoot, relPath)];
+    if (fileDir !== undefined && !isAbsolute(relPath)) {
+      const fromFileDir = resolve(fileDir, relPath);
+      if (fromFileDir !== candidates[0]) candidates.push(fromFileDir);
+    }
     for (const candidate of candidates) {
-      try {
-        const stat = statSync(candidate);
-        if (!stat.isFile() || stat.size > TEACH_NEIGHBOR_CAP_BYTES) continue;
-        return readFileSync(candidate, "utf8");
-      } catch {
-        // Fail open: an unreadable neighbor is a miss, never an error.
-      }
+      const text = readConfinedFileUtf8(root, candidate, TEACH_NEIGHBOR_CAP_BYTES);
+      if (text !== undefined) return text;
     }
     return undefined;
   };

@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import { NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
+import { isStrictlyUnder, NO_BLOCK_FLAG, NO_FOLLOW_FLAG, regularDescriptorSafe, sameFilesystemIdentity } from "./fs-safety.js";
 import {
   isLifecycleRationaleSource,
   isOperationalMemoryRecord,
@@ -94,11 +94,83 @@ export function readSafePrefix(
 }
 
 /** Real path of `cwd`, or undefined when it cannot be resolved (reads then report absent). */
-function realRoot(cwd: string): string | undefined {
+export function canonicalWorkspaceRoot(cwd: string): string | undefined {
   try {
     return realpathSync(cwd);
   } catch {
     // fail-open for the caller: an unresolvable root reads as absent.
+    return undefined;
+  }
+}
+
+function realRoot(cwd: string): string | undefined {
+  return canonicalWorkspaceRoot(cwd);
+}
+
+/**
+ * Bounded, no-follow UTF-8 read of a single regular file strictly inside the
+ * canonical workspace root. Rejects paths escaping the root, symlinks,
+ * symlinked ancestor directories escaping the root, non-regular files,
+ * oversized files, and identity mismatches (including Windows reparse points
+ * where `NO_FOLLOW_FLAG` is 0).
+ */
+export function readConfinedFileUtf8(
+  root: string,
+  candidatePath: string,
+  maxBytes: number,
+): string | undefined {
+  if (typeof candidatePath !== "string" || candidatePath.length === 0 || candidatePath.includes("\0")) {
+    return undefined;
+  }
+  const canonicalRoot = canonicalWorkspaceRoot(root);
+  if (canonicalRoot === undefined) return undefined;
+  const rawRoot = resolve(root);
+  const candidate = resolve(canonicalRoot, candidatePath);
+  if (
+    !isStrictlyUnder(candidate, canonicalRoot, process.platform) &&
+    !isStrictlyUnder(candidate, rawRoot, process.platform)
+  ) {
+    return undefined;
+  }
+  try {
+    const listed = lstatSync(candidate, { bigint: true });
+    if (!regularDescriptorSafe(listed) || listed.size > BigInt(maxBytes)) return undefined;
+    const realCandidate = realpathSync(candidate);
+    if (!isStrictlyUnder(realCandidate, canonicalRoot, process.platform)) return undefined;
+    if (realCandidate !== candidate) {
+      const realListed = lstatSync(realCandidate, { bigint: true });
+      if (!regularDescriptorSafe(realListed) || !sameFilesystemIdentity(listed, realListed)) return undefined;
+    }
+    const fd = openSync(realCandidate, constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG);
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!regularDescriptorSafe(opened) || !sameFilesystemIdentity(listed, opened) || opened.size > BigInt(maxBytes)) {
+        return undefined;
+      }
+      const buf = Buffer.alloc(Number(opened.size) + 1);
+      let offset = 0;
+      while (offset < buf.byteLength) {
+        const read = readSync(fd, buf, offset, buf.byteLength - offset, null);
+        if (read <= 0) break;
+        offset += read;
+      }
+      if (BigInt(offset) > opened.size || offset > maxBytes) return undefined;
+      const after = fstatSync(fd, { bigint: true });
+      if (!regularDescriptorSafe(after) || !sameFilesystemIdentity(opened, after) || after.size !== opened.size) {
+        return undefined;
+      }
+      if (NO_FOLLOW_FLAG === 0) {
+        const postListed = lstatSync(realCandidate, { bigint: true });
+        if (!regularDescriptorSafe(postListed) || !sameFilesystemIdentity(opened, postListed)) {
+          return undefined;
+        }
+      }
+      const text = buf.subarray(0, offset).toString("utf8");
+      return Buffer.byteLength(text, "utf8") > maxBytes ? undefined : text;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
     return undefined;
   }
 }
