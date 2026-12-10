@@ -757,3 +757,29 @@ test("EOF shares one deadline across abort-ignoring work and permanent output ba
   assert.equal(output.chunks.length, 1);
   assert.equal(diagnostics.text(), "");
 });
+
+test("createMcpMessageServer appends safeHint on McpInvalidParamsError only when present", async () => {
+  const responses: JsonRpcResponse[] = [];
+  const server = serverWith(fakeRegistry({
+    recall: () => { throw new McpInvalidParamsError("invalid params"); },
+    stats: () => { throw new McpInvalidParamsError("invalid params", "files must be an array of 1 to 3 non-empty repo-relative paths"); },
+  }), async (response) => { responses.push(response); });
+
+  server.accept(modernToolCall("plain", "recall", {}));
+  server.accept(modernToolCall("hinted", "stats", {}));
+  await server.whenIdle();
+
+  assert.deepEqual(responses.find((r) => r.id === "plain"), {
+    jsonrpc: "2.0",
+    id: "plain",
+    error: { code: JSON_RPC_ERROR.INVALID_PARAMS, message: "Invalid params" },
+  });
+  assert.deepEqual(responses.find((r) => r.id === "hinted"), {
+    jsonrpc: "2.0",
+    id: "hinted",
+    error: {
+      code: JSON_RPC_ERROR.INVALID_PARAMS,
+      message: "Invalid params: files must be an array of 1 to 3 non-empty repo-relative paths",
+    },
+  });
+});

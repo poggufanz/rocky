@@ -3263,8 +3263,8 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
   for (const bad of [
     { ...proposeArgs, extra: true },
     { claim: proposeArgs.claim, files: proposeArgs.files },
-    { ...proposeArgs, claim: "too short to be a rule" },
-    { ...proposeArgs, claim: "x".repeat(441) },
+    { ...proposeArgs, claim: "" },
+    { ...proposeArgs, claim: "x".repeat(1025) },
     { ...proposeArgs, files: [] },
     { ...proposeArgs, files: ["a", "b", "c", "d"] },
     { ...proposeArgs, files: [42] },
@@ -3279,9 +3279,21 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
     { ...proposeArgs, quotes: [{ path: "src/retry.ts", text: "t".repeat(4097) }] },
     null,
   ]) {
-    await assert.rejects(tools.call("propose_rule", bad, signal), McpInvalidParamsError, JSON.stringify(bad));
+    await assert.rejects(
+      tools.call("propose_rule", bad, signal),
+      (err: unknown) => err instanceof McpInvalidParamsError && typeof err.safeHint === "string" && err.safeHint.length > 0,
+      JSON.stringify(bad),
+    );
   }
   assert.deepEqual(calls, []);
+
+  // Short or >440-char claims within the envelope cap delegate to the broker/rule-gate for UTF-8 byte enforcement.
+  const delegatedShort = { ...proposeArgs, claim: "too short to be a rule" };
+  const delegatedLong = { ...proposeArgs, claim: "x".repeat(441) };
+  await tools.call("propose_rule", delegatedShort, signal);
+  await tools.call("propose_rule", delegatedLong, signal);
+  assert.deepEqual(calls, [delegatedShort, delegatedLong]);
+  calls.length = 0;
 
   const recorded = await tools.call("propose_rule", { ...proposeArgs, supersedes: "rationale-old" }, signal);
   assert.deepEqual(calls, [{ ...proposeArgs, supersedes: "rationale-old" }]);
@@ -3291,7 +3303,14 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
   const declined = await tools.call("propose_rule", proposeArgs, signal);
   assert.deepEqual(declined.structuredContent, { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" });
 
+  assert.match(definition.description, /supersedes/u);
+  assert.match(definition.description, /regular files/u);
+  assert.equal(/\btracked\b/iu.test(definition.description), false);
   const schemaProps = definition.inputSchema.properties as Record<string, Record<string, unknown>>;
+  assert.equal(schemaProps.claim.minLength, 1);
+  assert.equal(schemaProps.claim.maxLength, 1024);
+  assert.equal(/\btracked\b/iu.test(String(schemaProps.files.description)), false);
+  assert.match(String(schemaProps.supersedes.description), /duplicate/u);
   assert.equal((schemaProps.files.items as Record<string, unknown>).maxLength, 512);
   const quoteProps = (schemaProps.quotes.items as { properties: Record<string, Record<string, unknown>> }).properties;
   assert.equal(quoteProps.path.maxLength, 512);
@@ -3299,7 +3318,7 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
   assert.equal(schemaProps.supersedes.maxLength, 128);
 
   const atBounds = {
-    claim: "c".repeat(440),
+    claim: "c".repeat(1024),
     files: ["f".repeat(512)],
     quotes: [{ path: "p".repeat(512), text: "t".repeat(4096) }],
     supersedes: "r".repeat(128),

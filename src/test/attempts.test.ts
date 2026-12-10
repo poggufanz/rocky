@@ -979,3 +979,193 @@ test("hook origin stays command", () => {
   assert.equal(result.entries[0]!.keyStrength, "command");
 });
 
+test("single-fingerprint mode matches full history for migrated legacy fingerprints across cwds", () => {
+  const sig = ["error: postgres connection refused"];
+  const legacyFp = legacyFingerprint("Error: postgres connection refused", "npm test", 1);
+  const canonicalFp = fingerprint("Error: postgres connection refused", "npm test", 1);
+  assert.notEqual(legacyFp, canonicalFp);
+
+  const fLegacyDirA: FailureRecord = {
+    ...makeFailure({
+      id: "f-legacy-a",
+      ts: NOW - 4 * HOUR,
+      cwd: "/app-a",
+      cmd: "npm test",
+      fingerprint: legacyFp,
+      signature: sig,
+      excerpt: "Error: postgres connection refused",
+    }),
+    fingerprintV: undefined,
+  };
+  const fV2DirA = makeFailure({
+    id: "f-v2-a",
+    ts: NOW - 3 * HOUR,
+    cwd: "/app-a",
+    cmd: "npm test",
+    fingerprint: canonicalFp,
+    signature: sig,
+    excerpt: "Error: postgres connection refused",
+  });
+  const fV2DirB = makeFailure({
+    id: "f-v2-b",
+    ts: NOW - 2 * HOUR,
+    cwd: "/app-b",
+    cmd: "npm test",
+    fingerprint: canonicalFp,
+    signature: sig,
+    excerpt: "Error: postgres connection refused",
+  });
+  const unprovenLegacy: FailureRecord = {
+    ...makeFailure({
+      id: "f-unproven",
+      ts: NOW - HOUR,
+      cwd: "/app-c",
+      fingerprint: "deadbeef00001111",
+      signature: ["error: unprovable legacy"],
+      excerpt: "Error: unprovable legacy",
+    }),
+    fingerprintV: undefined,
+  };
+
+  const records: MemoryRecord[] = [fLegacyDirA, fV2DirA, fV2DirB, unprovenLegacy];
+  const coverage = completeCoverage(records.length);
+  const full = buildProblems(records, coverage, { now: NOW });
+
+  const byLegacy = buildProblems(records, coverage, { now: NOW, fingerprint: legacyFp });
+  const expectedByLegacy = full.entries.filter(
+    (entry) => entry.fingerprint === legacyFp || entry.family.includes(legacyFp),
+  );
+  assert.deepEqual(byLegacy.entries, expectedByLegacy);
+  assert.equal(byLegacy.entries.length, 1);
+  assert.equal(byLegacy.entries[0]!.cwd, "/app-a");
+  assert.equal(byLegacy.entries[0]!.attempts.length, 2);
+  assert.equal(byLegacy.ungroupedLegacy, full.ungroupedLegacy);
+
+  const byCanonical = buildProblems(records, coverage, { now: NOW, fingerprint: canonicalFp });
+  const expectedByCanonical = full.entries.filter(
+    (entry) => entry.fingerprint === canonicalFp || entry.family.includes(canonicalFp),
+  );
+  assert.deepEqual(byCanonical.entries, expectedByCanonical);
+  assert.equal(byCanonical.entries.length, 2);
+  assert.equal(byCanonical.ungroupedLegacy, full.ungroupedLegacy);
+});
+
+test("single-fingerprint mode preserves different_failure, MCP expectations, problemId fallback, and ungroupedLegacy", () => {
+  const targetFp = "aaaa111122223333";
+  const otherLegacySig = ["error: lint rule broken"];
+  const otherLegacyFp = legacyFingerprint("Error: lint rule broken", "npm test", 1);
+  const otherCanonicalFp = fingerprint("Error: lint rule broken", "npm test", 1);
+  assert.notEqual(otherLegacyFp, otherCanonicalFp);
+
+  const f1 = makeFailure({
+    id: "f1",
+    ts: NOW - 300_000,
+    cwd: "/app",
+    cmd: "npm test",
+    fingerprint: targetFp,
+  });
+  // Non-matching migrated legacy failure in the same cwd with same command -> triggers different_failure
+  const fOtherLegacy: FailureRecord = {
+    ...makeFailure({
+      id: "f-other-legacy",
+      ts: NOW - 240_000,
+      cwd: "/app",
+      cmd: "npm test",
+      fingerprint: otherLegacyFp,
+      signature: otherLegacySig,
+      excerpt: "Error: lint rule broken",
+    }),
+    fingerprintV: undefined,
+  };
+  const fOtherWitness = makeFailure({
+    id: "f-other-v2",
+    ts: NOW - 210_000,
+    cwd: "/elsewhere",
+    cmd: "npm test",
+    fingerprint: otherCanonicalFp,
+    signature: otherLegacySig,
+    excerpt: "Error: lint rule broken",
+  });
+  const f2 = makeFailure({
+    id: "f2",
+    ts: NOW - 180_000,
+    cwd: "/app",
+    cmd: "npm test",
+    fingerprint: targetFp,
+  });
+  const mcpRationale: RationaleRecord = {
+    kind: "rationale",
+    id: "r-mcp",
+    ts: NOW - 150_000,
+    v: 1,
+    cwd: "/expectation-dir",
+    agent: "generic",
+    rationale_fidelity: "raw",
+    source: "mcp",
+    excerpt: "check build in expectation dir",
+    expectedCommand: "npm run build",
+    links: { failureId: "f2" },
+  };
+  const expectationFailure = makeFailure({
+    id: "f-exp-fail",
+    ts: NOW - 120_000,
+    cwd: "/expectation-dir",
+    cmd: "npm run build",
+    fingerprint: "cccc999988887777",
+  });
+  const unprovenLegacy: FailureRecord = {
+    ...makeFailure({
+      id: "f-unproven",
+      ts: NOW - 60_000,
+      cwd: "/unrelated",
+      fingerprint: "feedface00009999",
+      signature: ["error: unproven"],
+      excerpt: "Error: unproven",
+    }),
+    fingerprintV: undefined,
+  };
+
+  const records: MemoryRecord[] = [
+    f1,
+    fOtherLegacy,
+    fOtherWitness,
+    f2,
+    mcpRationale,
+    expectationFailure,
+    unprovenLegacy,
+  ];
+  const coverage = completeCoverage(records.length);
+  const full = buildProblems(records, coverage, { now: NOW, platform: "linux" });
+  const expectedEntry = full.entries.find((entry) => entry.fingerprint === targetFp)!;
+  assert.ok(expectedEntry);
+
+  const byFp = buildProblems(records, coverage, {
+    now: NOW,
+    platform: "linux",
+    fingerprint: targetFp,
+  });
+  assert.deepEqual(byFp.entries, [expectedEntry]);
+  assert.equal(byFp.entries[0]!.attempts[0]!.outcome, "different_failure");
+  assert.equal(byFp.entries[0]!.attempts[0]!.outcomeRecordId, "f-other-legacy");
+  assert.equal(byFp.entries[0]!.attempts[0]!.nextFingerprint, otherCanonicalFp);
+  assert.equal(byFp.entries[0]!.attempts[1]!.expectations?.[0]?.observed, "same_command_failed");
+  assert.equal(byFp.ungroupedLegacy, 1);
+
+  // Fallback lookup by problemId must return the exact same entry and ungroupedLegacy count
+  const byProblemId = buildProblems(records, coverage, {
+    now: NOW,
+    platform: "linux",
+    fingerprint: expectedEntry.problemId,
+  });
+  assert.deepEqual(byProblemId.entries, [expectedEntry]);
+  assert.equal(byProblemId.ungroupedLegacy, 1);
+
+  // Non-matching 16-hex filter exercises problemId fallback miss and preserves ungroupedLegacy
+  const byMissingHex = buildProblems(records, coverage, {
+    now: NOW,
+    platform: "linux",
+    fingerprint: "0000000000000000",
+  });
+  assert.deepEqual(byMissingHex.entries, []);
+  assert.equal(byMissingHex.ungroupedLegacy, 1);
+});

@@ -23,7 +23,10 @@ impl DeskView {
         let now = now_ms();
         let mut changed = self.ctl.on_worker();
         // A presented frame since the last tick is the only evidence a note was on screen.
-        changed |= self.settle_syntax_notes(surface, now);
+        let settled = self.settle_syntax_notes(surface, now);
+        changed |= settled;
+        let mut detail_dirty = false;
+        let mut syntax_dirty = settled;
         let mut requests = Vec::new();
         let mut snapshot_seen = false;
         let mut inbox_query_needed = false;
@@ -71,6 +74,7 @@ impl DeskView {
                                 refreshed.set_syntax_notes_enabled(settings.syntax_notes_in_diff);
                                 *diff = refreshed;
                                 self.send_card_msg(request);
+                                detail_dirty = true;
                             }
                         }
                         if let ServerMsg::Ack { id, ok, .. } = &msg
@@ -80,7 +84,7 @@ impl DeskView {
                         }
                         let for_notify = msg.clone();
                         self.setup.on_server_msg(&for_notify);
-                        self.on_glossary_msg(&for_notify);
+                        syntax_dirty |= self.on_glossary_msg(&for_notify);
                         let inbox_effect = self.attention.on_server_msg(&for_notify, now);
                         inbox_query_needed |= inbox_effect.need_query;
                         let knowledge_effect = self
@@ -96,6 +100,7 @@ impl DeskView {
                         {
                             self.ctl.view = View::Agents;
                             self.workspace_state.set_inspector_open(false);
+                            detail_dirty = true;
                         }
                         if let ServerMsg::Snapshot { translate, .. }
                         | ServerMsg::Translate { status: translate } = &for_notify
@@ -109,7 +114,7 @@ impl DeskView {
                             .map(|setting| resolve_lang(setting, self.ctl.detected))
                             .unwrap_or(self.ctl.ui_lang);
                         let previous_view = self.ctl.view;
-                        cards_nav::route_card_msg(
+                        let card_outcome = cards_nav::route_card_msg_outcome(
                             &for_notify,
                             &mut self.ctl.view,
                             self.cards.listing_for(&for_notify),
@@ -117,6 +122,7 @@ impl DeskView {
                             &mut self.block_diff,
                             card_lang,
                         );
+                        detail_dirty |= card_outcome.detail_changed;
                         self.workspace_state
                             .close_inspector_if_selection_lost(previous_view, self.ctl.view);
                         self.linger.observe_inbox(
@@ -126,7 +132,8 @@ impl DeskView {
                             self.ctl.cmd_id,
                         );
                         if let Some(live) = self.live_detail.as_mut() {
-                            live.track_grace(&self.linger, &self.ctl.model, now, Some(&msg));
+                            detail_dirty |=
+                                live.track_grace(&self.linger, &self.ctl.model, now, Some(&msg));
                         }
                         let legacy_requests = self.ctl.model.apply(msg);
                         if self.ctl.view == View::CardDetail {
@@ -145,7 +152,7 @@ impl DeskView {
                                 requests.push(key);
                             }
                         }
-                        self.on_syntax_msg(&for_notify, surface, now);
+                        syntax_dirty |= self.on_syntax_msg(&for_notify, surface, now);
                         if settings_msg {
                             self.register_notices();
                         }
@@ -184,7 +191,7 @@ impl DeskView {
                 self.ctl.outbox = None;
                 self.ctl.timeline_fetch.reset();
                 // A restarted pipe must not bring a previous connection's note back.
-                self.syntax_notes.clear(now_ms());
+                syntax_dirty |= self.syntax_notes.clear(now_ms());
                 self.attention.on_disconnect();
                 self.knowledge.on_disconnect();
                 self.desk_config.on_disconnect();
@@ -228,7 +235,9 @@ impl DeskView {
         }
         // Settle against the screen this tick ends on: a consent screen can replace Activity
         // above, and a note admitted earlier must not outlive the view that showed it.
-        changed |= self.settle_syntax_notes(surface, now);
+        let settled = self.settle_syntax_notes(surface, now);
+        changed |= settled;
+        syntax_dirty |= settled;
         if let Some(lang) = pending_lang {
             self.sync_lang(lang, cx);
         }
@@ -236,6 +245,7 @@ impl DeskView {
             self.ctl.request_timeline(key);
         }
         if snapshot_seen {
+            detail_dirty |= self.card_detail.is_some() || self.block_diff.is_some();
             for msg in self.cards_refresh_msgs() {
                 self.send_card_msg(msg);
             }
@@ -262,6 +272,7 @@ impl DeskView {
             && let Some(msg) = detail.refresh_revision(|| self.ctl.next_id())
         {
             self.send_card_msg(msg);
+            detail_dirty = true;
             changed = true;
         }
         if self.ctl.view == View::CardDetail && self.live_detail.is_some() {
@@ -280,6 +291,7 @@ impl DeskView {
             ) {
                 self.ctl.set_inspected_timeline(None, now);
                 self.send_card_msg(msg);
+                detail_dirty = true;
                 changed = true;
             }
         }
@@ -294,13 +306,16 @@ impl DeskView {
             }
             self.workspace_state
                 .close_inspector_if_selection_lost(previous_view, self.ctl.view);
+            detail_dirty = true;
             changed = true;
         }
         let minute = now / 60_000;
         if minute != self.last_clock_minute {
             self.last_clock_minute = minute;
-            changed |=
-                !self.ctl.model.agents().is_empty() || !self.cards.history.items().is_empty();
+            if !self.ctl.model.agents().is_empty() || !self.cards.history.items().is_empty() {
+                self.display_now_ms = now;
+                changed = true;
+            }
         }
         if self.atlas_copied_until.is_some_and(|until| now >= until) {
             self.atlas_copied_until = None;
@@ -310,10 +325,13 @@ impl DeskView {
             self.removed_copied_until = None;
             changed = true;
         }
-        if changed {
-            self.display_now_ms = now;
+        if detail_dirty {
             self.detail_revision = self.detail_revision.wrapping_add(1);
+        }
+        if syntax_dirty {
             self.syntax_revision = self.syntax_revision.wrapping_add(1);
+        }
+        if changed {
             cx.notify();
         }
     }

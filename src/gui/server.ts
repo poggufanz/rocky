@@ -12,10 +12,16 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+
+import {
+  confineCanonicalPath,
+  isSameOrUnder,
+  readRegularFileBounded,
+  readRegularFileBufferBounded,
+} from "../core/fs-safety.js";
 
 import { loadMemoryChecked, type MemoryRecord } from "../core/memory-read.js";
 import { redactSecretsAtBoundary } from "../core/redact.js";
@@ -56,6 +62,7 @@ import { createOllamaClient } from "../ai/ollama.js";
 import { chatByokKeyPresent } from "../ai/chat-llm.js";
 import { analyzeExplainDecision } from "../ai/explain-decision.js";
 import { executeAnswer } from "../ai/answer.js";
+import { InvalidByokEndpointError, validateByokEndpoint } from "../ai/byok-endpoint.js";
 // Listening v1 seams: read-only projection plus GUI repo-consent writes.
 // handleApi stays read-only; only the consent POST route writes.
 import { getRepoConsentDetail, isRepoCaptureAllowed, listConsentedRepos } from "../listening/repo-consent-read.js";
@@ -143,20 +150,35 @@ function hostAllowed(host: string | undefined, port: number): boolean {
 }
 
 /**
- * A path input may be read two ways: it sits inside the repo the server was
- * launched in, or memory already names it. The dash lists exactly what memory
- * names, so refusing such a read only breaks the page when rocky was launched
- * outside that file's tree.
+ * A path input may be read two ways: it sits canonically inside the repo the
+ * server was launched in, or memory already names it. The dash lists exactly
+ * what memory names, so refusing such a read only breaks the page when rocky
+ * was launched outside that file's tree.
  *
- * The comparison is case-insensitive on Windows because the filesystem is:
- * memory canonicalises paths to lower case, so a case-sensitive prefix test
- * refused the repo's own files and the page showed no records.
+ * Witnessed paths are still read through `readRegularFileBounded`, which uses
+ * `lstatSync` + `NO_FOLLOW_FLAG` + `fstatSync` identity checks so recorded
+ * paths cannot be swapped for symlinks after recording.
  */
-function confine(root: string, candidate: string): string | undefined {
-  const full = resolve(root, candidate);
-  const fold = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value);
-  const inside = fold(full) === fold(root) || fold(full).startsWith(fold(root) + sep);
-  return inside ? full : undefined;
+type ResolvedTarget =
+  | { kind: "ok"; path: string }
+  | { kind: "missing" }
+  | { kind: "forbidden" };
+
+function resolveReadableTarget(root: string, candidate: string, allowWitnessed = true): ResolvedTarget {
+  const canonical = confineCanonicalPath(root, candidate);
+  if (canonical !== undefined) return { kind: "ok", path: canonical };
+  if (allowWitnessed) {
+    const recorded = witnessed(candidate);
+    if (recorded !== undefined) return { kind: "ok", path: recorded };
+  }
+  const lexical = resolve(root, candidate);
+  if (!isSameOrUnder(lexical, root)) return { kind: "forbidden" };
+  try {
+    const entry = lstatSync(lexical, { throwIfNoEntry: false });
+    return entry === undefined ? { kind: "missing" } : { kind: "forbidden" };
+  } catch {
+    return { kind: "forbidden" };
+  }
 }
 
 /** Memory already discloses these paths to the page, so reading one leaks nothing new. */
@@ -257,15 +279,19 @@ async function ask(body: Record<string, unknown>, root: string): Promise<{ statu
 
 async function serveAsset(pathname: string, response: ServerResponse): Promise<void> {
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/assets\//, "");
-  const full = confine(ASSET_ROOT, rel);
-  if (full === undefined) return forbid(response);
-  try {
-    const body = await readFile(full);
-    response.writeHead(200, baseHeaders(TYPES[extname(full)] ?? "application/octet-stream"));
-    response.end(body);
-  } catch {
+  const target = resolveReadableTarget(ASSET_ROOT, rel, false);
+  if (target.kind === "forbidden") return forbid(response);
+  if (target.kind === "missing") {
     response.writeHead(404, baseHeaders("text/plain; charset=utf-8")).end("no");
+    return;
   }
+  const body = readRegularFileBufferBounded(target.path, READ_CAP_BYTES);
+  if (body === undefined) {
+    response.writeHead(404, baseHeaders("text/plain; charset=utf-8")).end("no");
+    return;
+  }
+  response.writeHead(200, baseHeaders(TYPES[extname(target.path)] ?? "application/octet-stream"));
+  response.end(body);
 }
 
 async function computeBundles(q = "", repoFilter: string | null = null): Promise<{ bundles: unknown[]; unattributed: number }> {
@@ -409,17 +435,14 @@ async function handleApi(
 
   if (pathname === "/api/file") {
     const rel = url.searchParams.get("path") ?? "";
-    const full = confine(root, rel) ?? witnessed(rel);
-    if (full === undefined) return forbid(response);
-    try {
-      const info = await stat(full);
-      if (!info.isFile() || info.size > READ_CAP_BYTES) throw new Error("bounded read miss");
-      const raw = (await readFile(full, "utf8")).split(/\r?\n/);
-      const capped = raw.length > TEACH_MAX_LINES ? raw.slice(0, TEACH_MAX_LINES) : raw;
-      return sendJson(response, 200, { lines: capped, truncated: raw.length > TEACH_MAX_LINES });
-    } catch {
-      return sendJson(response, 200, { lines: [], missing: true });
-    }
+    const target = resolveReadableTarget(root, rel);
+    if (target.kind === "forbidden") return forbid(response);
+    if (target.kind === "missing") return sendJson(response, 200, { lines: [], missing: true });
+    const text = readRegularFileBounded(target.path, READ_CAP_BYTES);
+    if (text === undefined) return sendJson(response, 200, { lines: [], missing: true });
+    const raw = text.split(/\r?\n/);
+    const capped = raw.length > TEACH_MAX_LINES ? raw.slice(0, TEACH_MAX_LINES) : raw;
+    return sendJson(response, 200, { lines: capped, truncated: raw.length > TEACH_MAX_LINES });
   }
 
   if (pathname === "/api/moments") {
@@ -485,19 +508,15 @@ async function handleApi(
     if (!rel) {
       return sendJson(response, 400, { error: "A file path is required." });
     }
-    const full = confine(root, rel) ?? witnessed(rel);
-    if (full === undefined) return forbid(response);
+    const target = resolveReadableTarget(root, rel);
+    if (target.kind === "forbidden") return forbid(response);
+    if (target.kind === "missing") return sendJson(response, 200, null);
 
-    let fileText = "";
-    try {
-      const info = await stat(full);
-      if (!info.isFile() || info.size > READ_CAP_BYTES) return sendJson(response, 200, null);
-      const raw = (await readFile(full, "utf8")).split(/\r?\n/);
-      const capped = raw.length > TEACH_MAX_LINES ? raw.slice(0, TEACH_MAX_LINES) : raw;
-      fileText = capped.join("\n");
-    } catch {
-      return sendJson(response, 200, null);
-    }
+    const text = readRegularFileBounded(target.path, READ_CAP_BYTES);
+    if (text === undefined) return sendJson(response, 200, null);
+    const raw = text.split(/\r?\n/);
+    const capped = raw.length > TEACH_MAX_LINES ? raw.slice(0, TEACH_MAX_LINES) : raw;
+    const fileText = capped.join("\n");
 
     const lineParam = url.searchParams.get("line");
     const line = lineParam !== null && !isNaN(Number(lineParam)) && Number(lineParam) > 0
@@ -546,15 +565,11 @@ async function handleApi(
           });
 
           if (texts.size < 10) {
-            const neighborFull = confine(root, file.path) ?? witnessed(file.path);
+            const neighborFull = confineCanonicalPath(root, file.path) ?? witnessed(file.path);
             if (neighborFull !== undefined) {
-              try {
-                const st = statSync(neighborFull);
-                if (st.isFile() && st.size <= 64 * 1024) {
-                  texts.set(file.path, readFileSync(neighborFull, "utf8"));
-                }
-              } catch {
-                // fail open
+              const content = readRegularFileBounded(neighborFull, 64 * 1024);
+              if (content !== undefined) {
+                texts.set(file.path, content);
               }
             }
           }
@@ -567,7 +582,7 @@ async function handleApi(
       fileText,
       line,
       symbol,
-      readNeighbor: defaultTeachNeighbor(full),
+      readNeighbor: defaultTeachNeighbor(target.path, root),
       texts,
       witnesses,
     });
@@ -590,10 +605,11 @@ async function handleApi(
     const rel = String(body.path ?? "");
     let start = Number(body.start ?? 0);
     let end = Number(body.end ?? 0);
-    const full = confine(root, rel) ?? witnessed(rel);
-    if (full === undefined) return forbid(response);
+    const target = resolveReadableTarget(root, rel);
+    if (target.kind === "forbidden") return forbid(response);
 
-    const lines = existsSync(full) ? readFileSync(full, "utf8").split(/\r?\n/) : [];
+    const content = target.kind === "ok" ? readRegularFileBounded(target.path, READ_CAP_BYTES) : undefined;
+    const lines = content !== undefined ? content.split(/\r?\n/) : [];
     const snippet = lines.slice(Math.max(0, start - 1), end).join("\n");
     const { list } = records();
 
@@ -630,7 +646,7 @@ async function handleApi(
       startLine: start,
       endLine: end,
       fileText: lines.join("\n"),
-      readNeighbor: defaultTeachNeighbor(rel),
+      readNeighbor: defaultTeachNeighbor(rel, root),
     });
     if (hit !== undefined) {
       const card = renderWitnessCard(hit, gapRungFor(hit, ladder));
@@ -726,6 +742,12 @@ async function handleApi(
   if (pathname === "/api/settings") {
     if (request.method === "POST") {
       const patch = (await readBody(request)) as Record<string, unknown>;
+      if (typeof patch.endpoint === "string" && patch.endpoint.trim().length > 0) {
+        const check = validateByokEndpoint(patch.endpoint);
+        if (!check.ok) {
+          return sendJson(response, 400, { error: check.error });
+        }
+      }
       // The GUI provider selector writes the non-secret choice into config.json
       // (strict allowlist); keys stay in gui.json via writeSettings. A failed
       // provider write keeps the previous public settings so the page can retry.
@@ -743,8 +765,15 @@ async function handleApi(
           return sendJson(response, 200, { ...publicSettings(readSettings()), jevProvider: readDecisionSelection().jevProvider });
         }
       }
-      const saved = writeSettings(patch);
-      return sendJson(response, 200, { ...publicSettings(saved), jevProvider: readDecisionSelection().jevProvider });
+      try {
+        const saved = writeSettings(patch);
+        return sendJson(response, 200, { ...publicSettings(saved), jevProvider: readDecisionSelection().jevProvider });
+      } catch (error) {
+        if (error instanceof InvalidByokEndpointError) {
+          return sendJson(response, 400, { error: error.message });
+        }
+        throw error;
+      }
     }
     return sendJson(response, 200, { ...publicSettings(readSettings()), jevProvider: readDecisionSelection().jevProvider });
   }
@@ -765,12 +794,13 @@ async function handleApi(
     const rel = url.searchParams.get("path") ?? "";
     const start = Number(url.searchParams.get("start") ?? "1");
     const end = Number(url.searchParams.get("end") ?? String(start));
-    const full = confine(root, rel) ?? witnessed(rel);
-    if (full === undefined) return forbid(response);
+    const target = resolveReadableTarget(root, rel);
+    if (target.kind === "forbidden") return forbid(response);
+    if (target.kind === "missing") return sendJson(response, 200, null);
+    const text = readRegularFileBounded(target.path, READ_CAP_BYTES);
+    if (text === undefined) return sendJson(response, 200, null);
     try {
-      const info = await stat(full);
-      if (!info.isFile() || info.size > READ_CAP_BYTES) return sendJson(response, 200, null);
-      const raw = (await readFile(full, "utf8")).split(/\r?\n/);
+      const raw = text.split(/\r?\n/);
       const s = Math.max(1, Math.floor(start) || 1);
       const e = Math.max(s, Math.floor(end) || s);
       const snippet = raw.slice(Math.max(0, s - 1), e).join("\n").slice(0, 2000);

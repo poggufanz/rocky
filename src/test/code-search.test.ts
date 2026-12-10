@@ -20,6 +20,7 @@ import {
 } from "../gui/code-search.js";
 import { startGui, type GuiHandle } from "../gui/server.js";
 import { writeSettings } from "../gui/settings.js";
+import { __setTestAllowedByokOrigins } from "../ai/byok-endpoint.js";
 
 /* --------------------------------------------------------------- fixtures */
 
@@ -124,9 +125,11 @@ async function withProvider(
   });
   await new Promise<void>((up) => provider.listen(0, "127.0.0.1", () => up()));
   const port = (provider.address() as { port: number }).port;
+  __setTestAllowedByokOrigins([`http://127.0.0.1:${port}`]);
   try {
     await run(`http://127.0.0.1:${port}/v1/chat/completions`, seen);
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 }
