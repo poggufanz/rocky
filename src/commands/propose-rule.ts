@@ -1,4 +1,5 @@
 import { agentStampFromEnv } from "../core/agent-session.js";
+import { isTestFilePath } from "../core/anchor-status.js";
 import { proposeRuleEnabled } from "../core/mcp-write-input.js";
 import { loadMemoryChecked, tailReadable, type MemoryRecord, type RationaleRecord } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
@@ -19,8 +20,10 @@ import { headCommit } from "../listening/git-map.js";
 export const PROPOSE_RULE_STDIN_CAP_BYTES = 16 * 1024;
 export const MAX_PROPOSE_DETAIL_CHARS = 200;
 
+export type ProposalTier = "test-anchored" | "candidate";
+
 export type ProposalOutcome =
-  | { ok: true; record: RationaleRecord; files: string[]; citations: number }
+  | { ok: true; record: RationaleRecord; files: string[]; citations: number; tier: ProposalTier; testAnchored: boolean }
   | Extract<RuleGateResult, { ok: false }>;
 
 /**
@@ -48,7 +51,9 @@ export function recordProposal(
     ...(gate.proposedSupersedes === undefined ? {} : { proposedSupersedes: gate.proposedSupersedes }),
     ...(base === undefined ? {} : { git: { base } }),
   }, ctx.paths, { requireReadableTail: true });
-  return { ok: true, record, files: gate.files, citations: gate.citations.length };
+  const testAnchored = gate.citations.some((citation) => isTestFilePath(citation.path));
+  const tier: ProposalTier = testAnchored ? "test-anchored" : "candidate";
+  return { ok: true, record, files: gate.files, citations: gate.citations.length, tier, testAnchored };
 }
 
 const SAFE_DECLINE_DETAILS: Readonly<Record<RuleGateRejectCode, string>> = Object.freeze({
@@ -61,7 +66,7 @@ const SAFE_DECLINE_DETAILS: Readonly<Record<RuleGateRejectCode, string>> = Objec
   unsafe_path: "cited path must stay inside the repository without symlinks",
   low_specificity: "each quote must include a specific identifier/constant and the claim must reference cited code",
   unknown_claim_symbol: "explicit function call or backticked symbol in claim was not found in the cited files",
-  duplicate: "an active rationale already covers this on the same file",
+  duplicate: "an active rationale already covers this on the same file; pass supersedes with existingId to refine it",
   rate_limited: "proposal rate limit reached for this repository",
   unanchored_exclusive: "claims using exclusive words (only/never/always/must not) require a quote from a test file",
   invalid_supersedes: "supersedes must be a valid record id",
@@ -79,16 +84,40 @@ export function formatSafeDeclineDetail(outcome: Extract<RuleGateResult, { ok: f
         detail = `claim must be ${CLAIM_MIN_BYTES} to ${CLAIM_MAX_BYTES} bytes (got ${outcome.claimBytes})`;
       }
       break;
+    case "invalid_files":
+      if (outcome.fileIndex !== undefined) {
+        detail = `file #${outcome.fileIndex} must be an existing repo-relative regular file`;
+      }
+      break;
     case "invalid_quotes":
       if (outcome.quoteIndex !== undefined && outcome.quoteBytes !== undefined) {
         detail = `quote #${outcome.quoteIndex} text must be ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes (got ${outcome.quoteBytes})`;
+      } else if (outcome.quoteIndex !== undefined && outcome.quoteIssue === "path_not_in_files") {
+        detail = `quote #${outcome.quoteIndex} path must match one of the entries in files`;
+      } else if (outcome.quoteIndex !== undefined && outcome.quoteIssue === "invalid_text") {
+        detail = `quote #${outcome.quoteIndex} text must be a string (${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes)`;
       } else if (outcome.quoteIndex !== undefined) {
         detail = `quote #${outcome.quoteIndex} must name a path in files with ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} byte text`;
+      }
+      break;
+    case "secret_in_quote":
+      if (outcome.quoteIndex !== undefined) {
+        detail = `quote #${outcome.quoteIndex} contains a secret or control characters`;
       }
       break;
     case "quote_not_found":
       if (outcome.quoteIndex !== undefined) {
         detail = `quote #${outcome.quoteIndex} did not appear verbatim (ignoring whitespace runs) in its named file`;
+      }
+      break;
+    case "file_too_large":
+      if (outcome.fileIndex !== undefined) {
+        detail = `file #${outcome.fileIndex} exceeds the 1 MiB anchor size limit`;
+      }
+      break;
+    case "unsafe_path":
+      if (outcome.fileIndex !== undefined) {
+        detail = `file #${outcome.fileIndex} must stay inside the repository without symlinks`;
       }
       break;
     case "low_specificity":
@@ -162,7 +191,14 @@ export function proposeRuleHook(stdin: Buffer, opts: { now: number; cwd: string;
     if (!outcome.ok) {
       return decline(outcome.code, outcome.existingId, formatSafeDeclineDetail(outcome));
     }
-    return JSON.stringify({ recorded: true, id: outcome.record.id, files: outcome.files, citations: outcome.citations });
+    return JSON.stringify({
+      recorded: true,
+      id: outcome.record.id,
+      files: outcome.files,
+      citations: outcome.citations,
+      tier: outcome.tier,
+      testAnchored: outcome.testAnchored,
+    });
   } catch {
     return decline("memory_unavailable");
   }

@@ -622,6 +622,195 @@ describe("rule gate (M3-A)", () => {
         assert.equal(lowQuote.specificityTarget, "quote");
         assert.equal(lowQuote.quoteIndex, 1);
       }
+
+      // fileIndex on missing file (2nd entry), file_too_large, unsafe_path, and quoteIndex/quoteIssue on invalid_quotes & secret_in_quote.
+      const missingSecond = validateRuleProposal(proposal({
+        files: ["src/cache.ts", "src/does-not-exist.ts"],
+      }), ctx);
+      assert.equal(missingSecond.ok, false);
+      if (!missingSecond.ok) {
+        assert.equal(missingSecond.code, "invalid_files");
+        assert.equal(missingSecond.fileIndex, 2);
+      }
+
+      const pathNotInFiles = validateRuleProposal(proposal({
+        quotes: [
+          { path: "src/cache.ts", text: QUOTE },
+          { path: "src/other.ts", text: QUOTE },
+        ],
+      }), ctx);
+      assert.equal(pathNotInFiles.ok, false);
+      if (!pathNotInFiles.ok) {
+        assert.equal(pathNotInFiles.code, "invalid_quotes");
+        assert.equal(pathNotInFiles.quoteIndex, 2);
+        assert.equal(pathNotInFiles.quoteIssue, "path_not_in_files");
+      }
+
+      const secretSecond = validateRuleProposal(proposal({
+        quotes: [
+          { path: "src/cache.ts", text: QUOTE },
+          { path: "src/cache.ts", text: `const k = "AKIA${"ABCDEFGHIJKLMNOP"}";` },
+        ],
+      }), ctx);
+      assert.equal(secretSecond.ok, false);
+      if (!secretSecond.ok) {
+        assert.equal(secretSecond.code, "secret_in_quote");
+        assert.equal(secretSecond.quoteIndex, 2);
+      }
+
+      writeFileSync(join(dir, "src", "huge.ts"), "x".repeat(1024 * 1024 + 16), "utf8");
+      const tooLarge = validateRuleProposal(proposal({
+        files: ["src/cache.ts", "src/huge.ts"],
+      }), ctx);
+      assert.equal(tooLarge.ok, false);
+      if (!tooLarge.ok) {
+        assert.equal(tooLarge.code, "file_too_large");
+        assert.equal(tooLarge.fileIndex, 2);
+      }
+
+      const outsideDir = mkdtempSync(join(tmpdir(), "rocky-outside-"));
+      try {
+        writeFileSync(join(outsideDir, "escape.ts"), "export const ESC = 1;\n", "utf8");
+        symlinkSync(join(outsideDir, "escape.ts"), join(dir, "src", "link.ts"));
+        const unsafeSecond = validateRuleProposal(proposal({
+          files: ["src/cache.ts", "src/link.ts"],
+        }), ctx);
+        assert.equal(unsafeSecond.ok, false);
+        if (!unsafeSecond.ok) {
+          assert.equal(unsafeSecond.code, "unsafe_path");
+          assert.equal(unsafeSecond.fileIndex, 2);
+        }
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("G4: allows forbidden APIs in prohibition clauses while rejecting unknown calls in positive clauses", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const testQuote = { path: "src/test/cache.test.ts", text: TEST_SRC.trim() };
+
+      // Prohibition clause naming absent forbidden API passes when test-anchored.
+      const prohibited = validateRuleProposal({
+        claim: "Never call execSync() when checking cacheMaxEntries in shouldRemind.",
+        files: ["src/cache.ts", "src/test/cache.test.ts"],
+        quotes: [{ path: "src/cache.ts", text: QUOTE }, testQuote],
+      }, ctx);
+      assert.equal(prohibited.ok, true, JSON.stringify(prohibited));
+
+      // Non-exclusive prohibition cue ("avoid") without exclusive quantifier passes even without test quote.
+      const avoidCall = validateRuleProposal(proposal({
+        claim: "Callers avoid child_process.execSync() when checking cacheMaxEntries in shouldRemind.",
+      }), ctx);
+      assert.equal(avoidCall.ok, true, JSON.stringify(avoidCall));
+
+      // Prohibition in first clause must NOT suppress unknown call in a following positive clause.
+      const nextClause = validateRuleProposal({
+        claim: "Never call execSync(); callers invoke fakeHelper() for cacheMaxEntries.",
+        files: ["src/cache.ts", "src/test/cache.test.ts"],
+        quotes: [{ path: "src/cache.ts", text: QUOTE }, testQuote],
+      }, ctx);
+      assert.equal(nextClause.ok, false);
+      if (!nextClause.ok) {
+        assert.equal(nextClause.code, "unknown_claim_symbol");
+        assert.equal(nextClause.unknownSymbol, "fakeHelper()");
+      }
+
+      const contrastClause = validateRuleProposal({
+        claim: "Avoid execSync() but call fakeHelper() when checking cacheMaxEntries.",
+        files: ["src/cache.ts", "src/test/cache.test.ts"],
+        quotes: [{ path: "src/cache.ts", text: QUOTE }, testQuote],
+      }, ctx);
+      assert.equal(contrastClause.ok, false);
+      if (!contrastClause.ok) {
+        assert.equal(contrastClause.code, "unknown_claim_symbol");
+        assert.equal(contrastClause.unknownSymbol, "fakeHelper()");
+      }
+    });
+  });
+
+  it("G4: allows dotted STD_METHODS on generic lowercase variables while rejecting compound receivers and unknown methods", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const allowed = validateRuleProposal(proposal({
+        claim: "Callers normalize input with str.trim() and check map.get() before cacheMaxEntries comparison.",
+      }), ctx);
+      assert.equal(allowed.ok, true, JSON.stringify(allowed));
+
+      const unknownCompound = validateRuleProposal(proposal({
+        claim: "Callers check fakeCache.get() before comparing size against cacheMaxEntries.",
+      }), ctx);
+      assert.equal(unknownCompound.ok, false);
+      if (!unknownCompound.ok) {
+        assert.equal(unknownCompound.code, "unknown_claim_symbol");
+        assert.equal(unknownCompound.unknownSymbol, "fakeCache.get()");
+      }
+
+      const unknownPascal = validateRuleProposal(proposal({
+        claim: "Callers check Store.get() before comparing size against cacheMaxEntries.",
+      }), ctx);
+      assert.equal(unknownPascal.ok, false);
+      if (!unknownPascal.ok) {
+        assert.equal(unknownPascal.code, "unknown_claim_symbol");
+        assert.equal(unknownPascal.unknownSymbol, "Store.get()");
+      }
+
+      const unknownMethod = validateRuleProposal(proposal({
+        claim: "Callers invoke str.nonexistentMethod() before comparing against cacheMaxEntries.",
+      }), ctx);
+      assert.equal(unknownMethod.ok, false);
+      if (!unknownMethod.ok) {
+        assert.equal(unknownMethod.code, "unknown_claim_symbol");
+        assert.equal(unknownMethod.unknownSymbol, "str.nonexistentMethod()");
+      }
+    });
+  });
+
+  it("G4: recognizes non-ESM single-word exports in Python, Rust, Go, CommonJS, and Java/C#", () => {
+    withRepo((dir) => {
+      const ctx = { cwd: dir, records: [], now: NOW };
+      const cases: Array<{ file: string; content: string; quote: string; claim: string }> = [
+        {
+          file: "src/parser.py",
+          content: "def parse(raw):\n    return raw.strip()\n",
+          quote: "def parse(raw): return raw.strip()",
+          claim: "The parse function strips surrounding whitespace before returning the token.",
+        },
+        {
+          file: "src/router.rs",
+          content: "pub fn route(req: &str) -> bool {\n    !req.is_empty()\n}\n",
+          quote: "pub fn route(req: &str) -> bool {",
+          claim: "The route function returns false for empty request paths in this module.",
+        },
+        {
+          file: "src/router.go",
+          content: "package net\nfunc Route(raw string) bool {\n\treturn len(raw) > 0\n}\n",
+          quote: "func Route(raw string) bool {",
+          claim: "The Route function requires a non-empty raw path before dispatching.",
+        },
+        {
+          file: "src/legacy.cjs",
+          content: "function parse(x) { return x; }\nmodule.exports = { parse };\n",
+          quote: "function parse(x) { return x; }",
+          claim: "The parse helper returns the input value unchanged for legacy callers.",
+        },
+        {
+          file: "src/Router.java",
+          content: "public final class Router {\n  int count;\n}\n",
+          quote: "public final class Router {",
+          claim: "The Router class stays final so callers do not subclass routing state.",
+        },
+      ];
+      for (const tc of cases) {
+        writeFileSync(join(dir, tc.file), tc.content, "utf8");
+        const res = validateRuleProposal({
+          claim: tc.claim,
+          files: [tc.file],
+          quotes: [{ path: tc.file, text: tc.quote }],
+        }, ctx);
+        assert.equal(res.ok, true, `${tc.file}: ${JSON.stringify(res)}`);
+      }
     });
   });
 });

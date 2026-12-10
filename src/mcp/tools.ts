@@ -209,8 +209,6 @@ function isBoundedString(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= max;
 }
 
-const isProposePath = (value: unknown): value is string => isBoundedString(value, PROPOSE_PATH_MAX);
-
 function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
   if (typeof args !== "object" || args === null || Array.isArray(args)) {
     throw new McpInvalidParamsError("invalid params", "propose_rule arguments must be an object");
@@ -220,35 +218,54 @@ function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
     throw new McpInvalidParamsError("invalid params", "propose_rule accepts only claim, files, quotes, and optional supersedes");
   }
   const { claim, files, quotes, supersedes } = value;
-  if (!isBoundedString(claim, PROPOSE_CLAIM_TEXT_MAX)) {
+  if (typeof claim !== "string" || claim.length === 0) {
     throw new McpInvalidParamsError("invalid params", "claim must be a non-empty string (40 to 440 UTF-8 bytes)");
   }
-  if (!isBoundedArray(files) || !files.every(isProposePath)) {
+  if (claim.length > PROPOSE_CLAIM_TEXT_MAX) {
+    throw new McpInvalidParamsError("invalid params", `claim exceeds ${PROPOSE_CLAIM_TEXT_MAX} characters (keep it within 40 to 440 UTF-8 bytes)`);
+  }
+  if (!isBoundedArray(files)) {
     throw new McpInvalidParamsError("invalid params", "files must be an array of 1 to 3 non-empty repo-relative paths");
+  }
+  for (let fi = 0; fi < files.length; fi += 1) {
+    const file = files[fi];
+    if (typeof file !== "string" || file.length === 0) {
+      throw new McpInvalidParamsError("invalid params", `file #${fi + 1} must be a non-empty repo-relative path`);
+    }
+    if (file.length > PROPOSE_PATH_MAX) {
+      throw new McpInvalidParamsError("invalid params", `file #${fi + 1} exceeds ${PROPOSE_PATH_MAX} characters`);
+    }
   }
   if (!isBoundedArray(quotes)) {
     throw new McpInvalidParamsError("invalid params", "quotes must be an array of 1 to 3 { path, text } objects");
   }
   if (supersedes !== undefined && !isBoundedString(supersedes, PROPOSE_SUPERSEDES_MAX)) {
-    throw new McpInvalidParamsError("invalid params", "supersedes must be a non-empty record id string");
+    throw new McpInvalidParamsError("invalid params", `supersedes must be a non-empty record id string (at most ${PROPOSE_SUPERSEDES_MAX} characters)`);
   }
-  const parsedQuotes = quotes.map((quote) => {
+  const parsedQuotes = quotes.map((quote, qi) => {
+    const idx = qi + 1;
     if (typeof quote !== "object" || quote === null || Array.isArray(quote)) {
-      throw new McpInvalidParamsError("invalid params", "each quote must be an object with only path and text");
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} must be an object with only path and text`);
     }
     const item = quote as Record<string, unknown>;
     if (Object.keys(item).some((key) => !(PROPOSE_QUOTE_ALLOWED_KEYS as readonly string[]).includes(key))) {
-      throw new McpInvalidParamsError("invalid params", "each quote must be an object with only path and text");
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} must be an object with only path and text`);
     }
-    if (!isProposePath(item.path)) {
-      throw new McpInvalidParamsError("invalid params", "each quote.path must be a non-empty repo-relative path");
+    if (typeof item.path !== "string" || item.path.length === 0) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} path must be a non-empty repo-relative path`);
     }
-    if (!isBoundedString(item.text, PROPOSE_QUOTE_TEXT_MAX)) {
-      throw new McpInvalidParamsError("invalid params", "each quote.text must be a non-empty string");
+    if (item.path.length > PROPOSE_PATH_MAX) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} path exceeds ${PROPOSE_PATH_MAX} characters`);
+    }
+    if (typeof item.text !== "string" || item.text.length === 0) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} text must be a non-empty string`);
+    }
+    if (item.text.length > PROPOSE_QUOTE_TEXT_MAX) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} text exceeds ${PROPOSE_QUOTE_TEXT_MAX} characters (keep it within 16 to 200 UTF-8 bytes)`);
     }
     return { path: item.path, text: item.text };
   });
-  return { claim, files: [...files], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
+  return { claim, files: [...(files as string[])], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
 }
 
 function expectationAgent(clientName = ""): Parameters<ExpectationBroker["note"]>[0]["agent"] {
@@ -2289,7 +2306,14 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           const opaque = (id: string, path: string): string =>
             options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
           return buildResult(reply.recorded
-            ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
+            ? {
+              recorded: true,
+              id: opaque(reply.id, "id"),
+              files: reply.files,
+              citations: reply.citations,
+              ...(reply.tier === undefined ? {} : { tier: reply.tier }),
+              ...(reply.testAnchored === undefined ? {} : { testAnchored: reply.testAnchored }),
+            }
             : {
               recorded: false,
               reason: reply.reason,
