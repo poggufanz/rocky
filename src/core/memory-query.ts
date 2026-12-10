@@ -1,4 +1,5 @@
 import {
+  addRetrievalTokens,
   commandBase,
   commandIdentity,
   fingerprint,
@@ -368,10 +369,12 @@ export function retrievalEvidenceTokens(record: FailureRecord): Set<string> {
   // stderr, so `signature`/`excerpt` carry almost no free-form evidence)
   // findable by the distinctive part of the command instead of only by
   // program name.
-  fillRawCommandTokens(record.cmd, evidence);
+  if (record.cmd.includes("/") || record.cmd.includes("\\")) {
+    fillRawCommandTokens(record.cmd, evidence);
+  }
   if (record.origin === "hook" || record.excerpt.length === 0) return evidence;
   if (record.fingerprintV === 2) {
-    for (const token of retrievalTokens(record.excerpt)) evidence.add(token);
+    addRetrievalTokens(record.excerpt, evidence);
     return evidence;
   }
   if (record.signature.length === 0) return evidence;
@@ -380,7 +383,7 @@ export function retrievalEvidenceTokens(record: FailureRecord): Set<string> {
     legacyFingerprint(signature, record.cmd, record.exitCode) === record.fingerprint ||
     legacyFingerprint(record.excerpt, record.cmd, record.exitCode) === record.fingerprint;
   if (!proven) return evidence;
-  for (const token of retrievalTokens(record.excerpt)) evidence.add(token);
+  addRetrievalTokens(record.excerpt, evidence);
   return evidence;
 }
 
@@ -392,10 +395,12 @@ export function retrievalEvidenceTokens(record: FailureRecord): Set<string> {
  */
 function fillRetrievalEvidenceTokens(record: FailureRecord, target: Set<string>): void {
   fillRetrievalTokens(`${record.cmd} ${record.signature.join(" ")}`, target);
-  fillRawCommandTokens(record.cmd, target);
+  if (record.cmd.includes("/") || record.cmd.includes("\\")) {
+    fillRawCommandTokens(record.cmd, target);
+  }
   if (record.origin === "hook" || record.excerpt.length === 0) return;
   if (record.fingerprintV === 2) {
-    for (const token of retrievalTokens(record.excerpt)) target.add(token);
+    addRetrievalTokens(record.excerpt, target);
     return;
   }
   if (record.signature.length === 0) return;
@@ -404,7 +409,7 @@ function fillRetrievalEvidenceTokens(record: FailureRecord, target: Set<string>)
     legacyFingerprint(signature, record.cmd, record.exitCode) === record.fingerprint ||
     legacyFingerprint(record.excerpt, record.cmd, record.exitCode) === record.fingerprint;
   if (!proven) return;
-  for (const token of retrievalTokens(record.excerpt)) target.add(token);
+  addRetrievalTokens(record.excerpt, target);
 }
 
 /**
@@ -621,6 +626,9 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
     mask: number;
     matches: readonly number[] | undefined;
   }>();
+  const rareFrequency = candidates.length >= 10
+    ? Math.min(8, Math.max(2, Math.ceil(candidates.length * 0.05)))
+    : 1;
   for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
     const record = candidates[candidateIndex]!;
     const key = canonicalFingerprint(record, migration);
@@ -647,7 +655,7 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
       else (matches ??= []).push(queryIndex);
       const seenKeys = documentFrequency.get(token);
       if (seenKeys === undefined) documentFrequency.set(token, new Set([key]));
-      else seenKeys.add(key);
+      else if (seenKeys.size <= rareFrequency) seenKeys.add(key);
     }
     candidateIntersections[candidateIndex] = intersection;
     candidateMasks[candidateIndex] = mask;
@@ -667,9 +675,6 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
   // walk the full history newest-first instead of only the single record
   // recall's dedup happened to pick.
   const occurrencesByKey = new Map<string, FailureRecord[]>();
-  const rareFrequency = candidates.length >= 10
-    ? Math.min(8, Math.max(2, Math.ceil(candidates.length * 0.05)))
-    : 1;
   for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex += 1) {
     const record = candidates[candidateIndex]!;
     const candidateSize = candidateSizes[candidateIndex] ?? 0;
