@@ -1,6 +1,6 @@
-import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { tokens } from "./fingerprint.js";
+import { readConfinedFile } from "./fs-safety.js";
 import { gitProvenanceChain, pickaxeTouch, type Provenance } from "./git-diff.js";
 
 export type RungSource = "catalog" | "ast" | "def" | "comment" | "test" | "git";
@@ -31,20 +31,22 @@ export const TEACH_NEIGHBOR_CAP_BYTES = 64 * 1024;
  * unreadable file is a miss (undefined), never an error -- the same
  * fail-open discipline the MCP surface applies to its own reads.
  */
-export function defaultTeachNeighbor(file: string): (relPath: string) => string | undefined {
+export function defaultTeachNeighbor(
+  file: string,
+  root: string = process.cwd(),
+): (relPath: string) => string | undefined {
   return (relPath: string): string | undefined => {
     if (typeof relPath !== "string" || relPath.length === 0) return undefined;
+    const baseDir = isAbsolute(file) ? dirname(file) : dirname(resolve(root, file));
     const candidates: string[] = [];
-    if (isAbsolute(relPath)) candidates.push(relPath);
-    candidates.push(resolve(process.cwd(), relPath), resolve(dirname(file), relPath));
+    if (isAbsolute(relPath)) {
+      candidates.push(relPath);
+    } else {
+      candidates.push(resolve(root, relPath), resolve(baseDir, relPath));
+    }
     for (const candidate of candidates) {
-      try {
-        const stat = statSync(candidate);
-        if (!stat.isFile() || stat.size > TEACH_NEIGHBOR_CAP_BYTES) continue;
-        return readFileSync(candidate, "utf8");
-      } catch {
-        // Fail open: an unreadable neighbor is a miss, never an error.
-      }
+      const content = readConfinedFile(root, candidate, TEACH_NEIGHBOR_CAP_BYTES);
+      if (content !== undefined) return content;
     }
     return undefined;
   };

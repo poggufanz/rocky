@@ -6,9 +6,11 @@
  * renderer, and error/fallback reporting across `/api/chat` and `/api/ask`.
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { confineCanonicalPath } from "../core/fs-safety.js";
 
 import {
   loadMemoryChecked,
@@ -251,10 +253,7 @@ export function records(): MemorySnapshot {
 }
 
 export function confine(root: string, candidate: string): string | undefined {
-  const full = resolve(root, candidate);
-  const fold = (value: string): string => (process.platform === "win32" ? value.toLowerCase() : value);
-  const inside = fold(full) === fold(root) || fold(full).startsWith(fold(root) + sep);
-  return inside ? full : undefined;
+  return confineCanonicalPath(root, candidate);
 }
 
 export function witnessed(candidate: string): string | undefined {
@@ -264,11 +263,17 @@ export function witnessed(candidate: string): string | undefined {
 }
 
 export function witnessedRepoPaths(list: MemoryRecord[], root: string): string[] {
+  let canonicalRoot = resolve(root);
+  try {
+    canonicalRoot = realpathSync(canonicalRoot);
+  } catch {
+    // fall back to resolved root
+  }
   const out: string[] = [];
   for (const file of fileIndex(list)) {
     const full = confine(root, file.path);
     if (full === undefined) continue;
-    const rel = relative(root, full).replace(/\\/g, "/");
+    const rel = relative(canonicalRoot, full).replace(/\\/g, "/");
     if (rel.length > 0 && !out.includes(rel)) out.push(rel);
   }
   return out;
