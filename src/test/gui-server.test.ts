@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 
 import { startGui, type GuiHandle } from "../gui/server.js";
 import { publicSettings, readSettings, writeSettings } from "../gui/settings.js";
+import { __setTestAllowedByokOrigins } from "../ai/byok-endpoint.js";
 import { defaultDiffIo } from "../core/compare-data.js";
 
 /**
@@ -383,7 +384,7 @@ test("settings hand back everything except the key", async () => {
 
     await json(h, "/api/settings", {
       method: "POST",
-      body: JSON.stringify({ provider: "openai", endpoint: "http://127.0.0.1:1/v1/chat/completions", model: "m", key: "sk-secret" }),
+      body: JSON.stringify({ provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "m", key: "sk-secret" }),
     });
 
     const after = await json(h, "/api/settings");
@@ -406,7 +407,7 @@ test("settings report english as the teach language on a fresh home and keep a s
 
 test("saving one field leaves the stored key alone", () => {
   const { home } = hermetic();
-  writeSettings({ provider: "openai", endpoint: "e", model: "m", key: "sk-keep" });
+  writeSettings({ provider: "openai", endpoint: "https://api.openai.com/v1/chat/completions", model: "m", key: "sk-keep" });
   writeSettings({ model: "other" });
   assert.equal(readSettings().key, "sk-keep");
   assert.equal(readSettings().model, "other");
@@ -416,7 +417,7 @@ test("saving one field leaves the stored key alone", () => {
 
 test("an empty key is an explicit erase", () => {
   hermetic();
-  writeSettings({ endpoint: "e", model: "m", key: "sk-gone" });
+  writeSettings({ endpoint: "https://api.openai.com/v1/chat/completions", model: "m", key: "sk-gone" });
   writeSettings({ key: "" });
   assert.equal(readSettings().key, "");
   assert.equal(publicSettings(readSettings()).hasKey, false);
@@ -444,6 +445,7 @@ test("the ask rides the english spec when the settings say en", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -462,6 +464,7 @@ test("the ask rides the english spec when the settings say en", async () => {
       assert.ok(!seen.includes("Output language: Indonesian."), "the wrong spec rode the ask");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -483,6 +486,7 @@ test("the ask digs the file and its imports before forwarding", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -505,6 +509,7 @@ test("the ask digs the file and its imports before forwarding", async () => {
       assert.ok(!seen.includes("ghp_DDDDDDDDEEEEEEEEFFFFFFFFGGGGGGGG1111"), "a neighbour's secret reached the provider");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -535,6 +540,7 @@ test("the ask digs a php neighbour through psr-4", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -555,6 +561,7 @@ test("the ask digs a php neighbour through psr-4", async () => {
       assert.ok(seen.includes("marker-in-b-close"), "the neighbour method did not ride the ask");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });
@@ -573,6 +580,7 @@ test("the prompt is redacted before it leaves the machine", async () => {
   const providerPort = (provider.address() as { port: number }).port;
 
   try {
+    __setTestAllowedByokOrigins([`http://127.0.0.1:${providerPort}`]);
     await withGui(root, async (h) => {
       await json(h, "/api/settings", {
         method: "POST",
@@ -595,6 +603,7 @@ test("the prompt is redacted before it leaves the machine", async () => {
       assert.ok(seen.includes("HARD STOP"), "the teach spec did not reach the provider whole");
     });
   } finally {
+    __setTestAllowedByokOrigins(undefined);
     await new Promise<void>((down) => provider.close(() => down()));
   }
 });

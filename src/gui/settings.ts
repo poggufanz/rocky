@@ -18,6 +18,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import {
+  InvalidByokEndpointError,
+  normalizedEndpointOrigin,
+  validateByokEndpoint,
+} from "../ai/byok-endpoint.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 
 export interface GuiSettings {
@@ -99,19 +104,41 @@ export function publicSettings(settings: GuiSettings): PublicSettings {
 
 /**
  * Writes the config atomically with mode 0600. An absent `key` leaves the
- * stored one alone, so the page can save an endpoint change without ever
- * having held the secret; an empty string is an explicit erase.
+ * stored one alone when the endpoint origin does not change; changing the
+ * endpoint origin without supplying a new `key` clears the stored key so
+ * credentials cannot be redirected to a different host. An empty string is
+ * an explicit erase.
  */
 export function writeSettings(
   patch: Partial<GuiSettings>,
   env: NodeJS.ProcessEnv = process.env,
 ): GuiSettings {
   const current = readSettings(env);
+  let nextEndpoint = current.endpoint;
+  let endpointOriginChanged = false;
+  if (typeof patch.endpoint === "string") {
+    const trimmed = patch.endpoint.trim();
+    if (trimmed.length > 0) {
+      const check = validateByokEndpoint(trimmed);
+      if (!check.ok) {
+        throw new InvalidByokEndpointError(check.error);
+      }
+    }
+    nextEndpoint = trimmed;
+    endpointOriginChanged = normalizedEndpointOrigin(current.endpoint) !== normalizedEndpointOrigin(nextEndpoint);
+  }
+
+  const nextKey = typeof patch.key === "string"
+    ? patch.key
+    : endpointOriginChanged
+      ? ""
+      : current.key;
+
   const next: GuiSettings = {
     provider: patch.provider === "anthropic" ? "anthropic" : patch.provider === "openrouter" ? "openrouter" : patch.provider === "openai" ? "openai" : current.provider,
-    endpoint: typeof patch.endpoint === "string" ? patch.endpoint : current.endpoint,
+    endpoint: nextEndpoint,
     model: typeof patch.model === "string" ? patch.model : current.model,
-    key: typeof patch.key === "string" ? patch.key : current.key,
+    key: nextKey,
     jevKey: typeof patch.jevKey === "string" ? patch.jevKey : current.jevKey,
     openRouterKey: typeof patch.openRouterKey === "string" ? patch.openRouterKey : current.openRouterKey,
     lang: patch.lang === "en" ? "en" : patch.lang === "id" ? "id" : current.lang,

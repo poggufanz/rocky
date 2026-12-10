@@ -12,6 +12,7 @@ import {
 import { DEFAULT_WATCH_NOTIFY } from "../core/config-read.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { hasSettingsFile, readSettings, writeSettings, type GuiSettings } from "../gui/settings.js";
+import { validateByokEndpoint } from "../ai/byok-endpoint.js";
 import { detail, say } from "../ui/rocky.js";
 
 export const CONFIG_PATCH_MAX_BYTES = 16 * 1024;
@@ -162,6 +163,12 @@ export function parseConfigPatch(raw: unknown): ConfigPatch {
   }
 
   const byok_endpoint = validateStringField(raw, "byok_endpoint");
+  if (byok_endpoint !== undefined && byok_endpoint.trim().length > 0) {
+    const check = validateByokEndpoint(byok_endpoint);
+    if (!check.ok) {
+      throw new Error(check.error);
+    }
+  }
   const byok_model = validateStringField(raw, "byok_model");
 
   const set_byok_key = validateStringField(raw, "set_byok_key");
