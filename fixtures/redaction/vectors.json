@@ -6,6 +6,12 @@
     "expected": "[redacted anthropic key]"
   },
   {
+    "name": "ansi sequence between a letter and a gitlab token",
+    "input": "x\u001b[31mglpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "x[redacted gitlab token]"
+  },
+  {
     "name": "ansi sequence between a letter and an aws key",
     "input": "x\u001b[31mAKIAABCDEFGHIJKLMNOP",
     "may_be_truncated": false,
@@ -300,6 +306,42 @@
     "expected": "😀[redacted github token]"
   },
   {
+    "name": "gitlab near miss with short body",
+    "input": "glpat-abcdefg",
+    "may_be_truncated": false,
+    "expected": "glpat-abcdefg"
+  },
+  {
+    "name": "gitlab token after a removed arabic letter mark",
+    "input": "prefix؜glpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "prefix[redacted gitlab token]"
+  },
+  {
+    "name": "gitlab token inside git url",
+    "input": "git clone https://oauth2:glpat-canary1234567890@gitlab.example.invalid/org/repo.git",
+    "may_be_truncated": false,
+    "expected": "git clone https://oauth2:[redacted gitlab token]@gitlab.example.invalid/org/repo.git"
+  },
+  {
+    "name": "gitlab token keeps its whole body after a removed boundary",
+    "input": "😀glpat-abcdefghij1234567890؜uvw",
+    "may_be_truncated": false,
+    "expected": "😀[redacted gitlab token]"
+  },
+  {
+    "name": "gitlab token standalone",
+    "input": "glpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "[redacted gitlab token]"
+  },
+  {
+    "name": "gitlab token whose body has no other family prefix",
+    "input": "glpat-01XY2Z3wV4uT5sR6qP7n",
+    "may_be_truncated": false,
+    "expected": "[redacted gitlab token]"
+  },
+  {
     "name": "ideographic space after a credential keyword",
     "input": "token:　abc",
     "may_be_truncated": false,
@@ -370,6 +412,12 @@
     "input": "xghp_abcdefghijklmnopqrstuvwxyz1234567890",
     "may_be_truncated": false,
     "expected": "xghp_abcdefghijklmnopqrstuvwxyz1234567890"
+  },
+  {
+    "name": "letter directly before a gitlab token",
+    "input": "xglpat-abcdefghij1234567890",
+    "may_be_truncated": false,
+    "expected": "xglpat-abcdefghij1234567890"
   },
   {
     "name": "line feed after a complete-looking password value",
@@ -922,6 +970,18 @@
     "input": "prefix؜ghp_abcdefgh",
     "may_be_truncated": true,
     "expected": "prefix"
+  },
+  {
+    "name": "truncated gitlab fragment at end of input",
+    "input": "prefix؜glpat-abcd",
+    "may_be_truncated": true,
+    "expected": "prefix"
+  },
+  {
+    "name": "truncated gitlab fragment without the truncation flag",
+    "input": "prefix؜glpat-abcd",
+    "may_be_truncated": false,
+    "expected": "prefixglpat-abcd"
   },
   {
     "name": "truncated npm fragment at end of input",
