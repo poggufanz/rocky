@@ -2,7 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setRepoCapture } from "../listening/consent.js";
@@ -11,7 +23,7 @@ import { loadEventsForProjection } from "../listening/event-log-read.js";
 import { projectGraph } from "../listening/graph-store.js";
 import { consentsPath, eventsPath } from "../listening/store-paths.js";
 import type { EventEnvelope } from "../listening/types.js";
-import { ensureBaseline, reconcileRepo } from "../listening/watcher.js";
+import { ensureBaseline, reconcileRepo, watcherMetrics } from "../listening/watcher.js";
 
 function freshHome(): string {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "rocky-listen-watch-")));
@@ -384,4 +396,191 @@ test("events without the new refs still load", () => {
   assert.equal(aEvents.length, 2);
   assert.equal(aEvents[1].refs.prev, oneSha);
   assert.equal(aEvents[1].refs.created, undefined);
+});
+
+function backdateFile(path: string, secondsAgo = 10): void {
+  const past = new Date(Date.now() - secondsAgo * 1000);
+  utimesSync(path, past, past);
+}
+
+test("unchanged file is not reopened on a second reconcileRepo pass", () => {
+  const home = freshHome();
+  const root = consentedRepo(home);
+  const filePath = join(root, "a.txt");
+  writeFileSync(filePath, "stable content\n");
+  backdateFile(filePath);
+
+  const first = reconcileRepo(root, {}, home);
+  assert.equal(first.coverage, "complete");
+  assert.equal(first.versions.length, 1);
+
+  const before = watcherMetrics();
+  if (process.platform !== "win32") chmodSync(filePath, 0o000);
+  let second;
+  try {
+    second = reconcileRepo(root, {}, home);
+  } finally {
+    if (process.platform !== "win32") chmodSync(filePath, 0o644);
+  }
+  const after = watcherMetrics();
+
+  assert.equal(second.coverage, "complete");
+  assert.deepEqual(second.versions, []);
+  assert.deepEqual(second.gaps, []);
+  assert.equal(after.fileReads - before.fileReads, 0);
+  assert.equal(after.statCacheHits - before.statCacheHits, 1);
+});
+
+test("same-size edit within the same second still emits file_version and generated_hunk", () => {
+  const home = freshHome();
+  const root = consentedRepo(home);
+  const filePath = join(root, "a.txt");
+  writeFileSync(filePath, "aaaa\n");
+  assert.equal(ensureBaseline(root, home).ok, true);
+
+  // Preserve exact mtimeMs and byte length to simulate coarse 1s FS granularity.
+  const originalMtime = new Date(lstatSync(filePath).mtimeMs);
+  writeFileSync(filePath, "bbbb\n");
+  utimesSync(filePath, originalMtime, originalMtime);
+
+  const out = reconcileRepo(root, {}, home);
+  assert.equal(out.coverage, "complete");
+  assert.equal(out.versions.length, 1);
+  assert.equal(out.hunks, 1);
+
+  const events = fileVersionEvents(root, home, "a.txt");
+  assert.equal(events.length, 2);
+  assert.equal(events[1].refs.prev, events[0].refs.version);
+  assert.notEqual(events[1].refs.version, events[0].refs.version);
+});
+
+test("cached binary and oversized gaps replay without reopening unchanged files", () => {
+  const home = freshHome();
+  const root = consentedRepo(home);
+  const okPath = join(root, "ok.txt");
+  const binPath = join(root, "bin.dat");
+  const bigPath = join(root, "big.txt");
+  writeFileSync(okPath, "text\n");
+  writeFileSync(binPath, Buffer.from([0x41, 0x00, 0x42]));
+  writeFileSync(bigPath, "x".repeat(1 * 1024 * 1024 + 8));
+  backdateFile(okPath);
+  backdateFile(binPath);
+  backdateFile(bigPath);
+
+  const first = reconcileRepo(root, {}, home);
+  assert.equal(first.coverage, "partial");
+  assert.ok(first.gaps.includes("bin.dat: binary"));
+  assert.ok(first.gaps.includes("big.txt: oversized"));
+
+  const before = watcherMetrics();
+  if (process.platform !== "win32") chmodSync(binPath, 0o000);
+  let second;
+  try {
+    second = reconcileRepo(root, {}, home);
+  } finally {
+    if (process.platform !== "win32") chmodSync(binPath, 0o644);
+  }
+  const after = watcherMetrics();
+
+  assert.equal(second.coverage, "partial");
+  assert.deepEqual(second.gaps, first.gaps);
+  assert.deepEqual(second.versions, []);
+  assert.equal(after.fileReads - before.fileReads, 0);
+  assert.equal(after.statCacheHits - before.statCacheHits, 3);
+
+  // Replacing binary and oversized files with small text files captures them.
+  writeFileSync(binPath, "now text\n");
+  writeFileSync(bigPath, "small now\n");
+  const third = reconcileRepo(root, {}, home);
+  assert.equal(third.coverage, "complete");
+  assert.deepEqual(third.gaps, []);
+  assert.equal(third.versions.length, 2);
+});
+
+test("truncating, rotating, or removing events.jsonl invalidates caches cleanly", () => {
+  const home = freshHome();
+  const root = consentedRepo(home);
+  const filePath = join(root, "a.txt");
+  const logPath = eventsPath(root, home);
+  writeFileSync(filePath, "one\n");
+  backdateFile(filePath);
+
+  assert.equal(ensureBaseline(root, home).ok, true);
+  assert.deepEqual(reconcileRepo(root, {}, home).versions, []);
+
+  // 1. Truncate events.jsonl in place.
+  writeFileSync(logPath, "");
+  const afterTruncate = reconcileRepo(root, {}, home);
+  assert.equal(afterTruncate.coverage, "complete");
+  assert.equal(afterTruncate.versions.length, 1);
+  const truncatedEvents = fileVersionEvents(root, home, "a.txt");
+  assert.equal(truncatedEvents.length, 1);
+  assert.equal(truncatedEvents[0].refs.prev, undefined);
+  assert.equal(truncatedEvents[0].refs.created, true);
+
+  // 2. Rotate events.jsonl (new inode) with an eviction tombstone.
+  const tombstone = JSON.stringify({
+    v: 1,
+    eventId: "gap-rotate-1",
+    source: "watcher",
+    repoRoot: root,
+    ts: Date.now(),
+    adapterVersion: "listening-store/1",
+    consent: { host: false, repo: true, rawTrace: false },
+    redaction: { applied: false, truncated: false },
+    coverage: "partial",
+    refs: {},
+    gapEvicted: 5,
+  });
+  const tmpLog = `${logPath}.rotate.tmp`;
+  writeFileSync(tmpLog, `${tombstone}\n`);
+  renameSync(tmpLog, logPath);
+
+  const afterRotate = reconcileRepo(root, {}, home);
+  assert.equal(afterRotate.coverage, "complete");
+  assert.equal(afterRotate.versions.length, 1);
+  const rotatedEvents = fileVersionEvents(root, home, "a.txt");
+  assert.equal(rotatedEvents.length, 1);
+  assert.equal(rotatedEvents[0].refs.prev, undefined);
+  assert.equal(rotatedEvents[0].refs.created, undefined);
+
+  // 3. Delete events.jsonl completely (e.g., after purge/revocation).
+  rmSync(logPath);
+  const afterDelete = reconcileRepo(root, {}, home);
+  assert.equal(afterDelete.coverage, "complete");
+  assert.equal(afterDelete.versions.length, 1);
+  const deletedLogEvents = fileVersionEvents(root, home, "a.txt");
+  assert.equal(deletedLogEvents.length, 1);
+  assert.equal(deletedLogEvents[0].refs.prev, undefined);
+  assert.equal(deletedLogEvents[0].refs.created, true);
+});
+
+test("knownVersions caches idle events.jsonl and incrementally reads appended bytes", () => {
+  const home = freshHome();
+  const root = consentedRepo(home);
+  const filePath = join(root, "a.txt");
+  writeFileSync(filePath, "one\n");
+  backdateFile(filePath);
+
+  assert.equal(ensureBaseline(root, home).ok, true);
+  // First pass after baseline loads events.jsonl into cache.
+  assert.deepEqual(reconcileRepo(root, {}, home).versions, []);
+
+  // Idle pass hits the event log cache with zero reads.
+  const beforeIdle = watcherMetrics();
+  assert.deepEqual(reconcileRepo(root, {}, home).versions, []);
+  const afterIdle = watcherMetrics();
+  assert.equal(afterIdle.eventLogCacheHits - beforeIdle.eventLogCacheHits, 1);
+  assert.equal(afterIdle.eventLogFullReads - beforeIdle.eventLogFullReads, 0);
+  assert.equal(afterIdle.eventLogIncrementalReads - beforeIdle.eventLogIncrementalReads, 0);
+
+  // Appending a new version triggers an incremental read on the following pass.
+  writeFileSync(filePath, "two\n");
+  assert.equal(reconcileRepo(root, {}, home).versions.length, 1);
+
+  const beforeIncremental = watcherMetrics();
+  assert.deepEqual(reconcileRepo(root, {}, home).versions, []);
+  const afterIncremental = watcherMetrics();
+  assert.equal(afterIncremental.eventLogIncrementalReads - beforeIncremental.eventLogIncrementalReads, 1);
+  assert.equal(afterIncremental.eventLogFullReads - beforeIncremental.eventLogFullReads, 0);
 });
