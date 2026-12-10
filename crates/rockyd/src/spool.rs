@@ -111,6 +111,93 @@ pub struct IngestOutput {
     pub tool_started_turn_events: HashSet<usize>,
 }
 
+/// A single staged spool file read and parsed outside the daemon state lock.
+#[derive(Debug)]
+enum StagedItem {
+    Record {
+        path: PathBuf,
+        name: String,
+        record: Box<SpoolRecord>,
+    },
+    Bad {
+        path: PathBuf,
+        name: String,
+        newer_version: bool,
+    },
+}
+
+/// Spool files scanned, read, and parsed outside `shared.lock()`.
+#[derive(Debug, Default)]
+pub struct StagedBatch {
+    items: Vec<StagedItem>,
+    unconsumed: u64,
+}
+
+impl StagedBatch {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn unconsumed(&self) -> u64 {
+        self.unconsumed
+    }
+
+    /// True if any staged non-`SessionStart` event carries a `cwd`.
+    pub fn has_non_start_cwd(&self) -> bool {
+        self.items.iter().any(|item| match item {
+            StagedItem::Record { record, .. } => matches!(
+                &record.body,
+                SpoolBody::Event { event }
+                    if event.hook_event_name != "SessionStart" && event.cwd.is_some()
+            ),
+            StagedItem::Bad { .. } => false,
+        })
+    }
+
+    /// Unique `cwd` paths that [`StatusState::apply`] may need resolved for
+    /// this batch: `SessionStart` events with a `cwd`, plus other events with
+    /// a `cwd` whose session does not yet have a resolved repo.
+    pub fn candidate_cwds(&self, needs_repo: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen_cwds: HashSet<&str> = HashSet::new();
+        let mut session_has_cwd: HashSet<&str> = HashSet::new();
+        for item in &self.items {
+            let StagedItem::Record { record, .. } = item else {
+                continue;
+            };
+            let SpoolBody::Event { event } = &record.body else {
+                continue;
+            };
+            let Some(cwd) = event.cwd.as_deref() else {
+                continue;
+            };
+            let is_start = event.hook_event_name == "SessionStart";
+            if is_start
+                || (!session_has_cwd.contains(event.session_id.as_str())
+                    && needs_repo(&event.session_id))
+            {
+                if seen_cwds.insert(cwd) {
+                    out.push(cwd.to_string());
+                }
+                if Path::new(cwd).file_name().is_some() {
+                    session_has_cwd.insert(event.session_id.as_str());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// History writes and spool file cleanups deferred until after `shared.lock()`
+/// is released.
+#[derive(Debug, Default)]
+pub struct PendingCommit {
+    history_lines: Vec<HistoryLine>,
+    delete_paths: Vec<PathBuf>,
+    bad_paths: Vec<PathBuf>,
+    unconsumed: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Ingestor {
     pub health: Health,
@@ -130,51 +217,95 @@ impl Ingestor {
         }
     }
 
-    /// Scan `spool` once: apply every top-level `*.json` in file-name order,
-    /// write one history line per consumed file, delete what was applied, and
-    /// quarantine the rest to `bad/`. Returns merged [`Changes`], gaps, and the
-    /// config locations the pass saw.
-    pub fn ingest_once(
-        &mut self,
-        spool: &Path,
-        state: &mut StatusState,
-        repo_of: &mut dyn FnMut(&str) -> RepoInfo,
-        history: &mut History,
-        now_ms: u64,
-    ) -> IngestOutput {
-        let mut changes = Changes::default();
-        let mut gaps = Vec::new();
-        let mut history_errors = 0u64;
-        let mut seen_upserted = HashSet::new();
-        let mut seen_removed = HashSet::new();
-        let mut config_locations = Vec::new();
-        let mut prompts = Vec::new();
-        let mut events = Vec::new();
-        let mut tool_started_turn_events = HashSet::new();
+    /// Phase 1 (unlocked): scan `spool` once, retry deletes for already-applied
+    /// files, and read + parse every remaining `*.json` file into memory.
+    pub fn stage(&mut self, spool: &Path) -> StagedBatch {
+        let mut items = Vec::new();
+        let mut unconsumed = 0u64;
         for path in json_files(spool) {
             if self.applied.contains(&path) {
                 // Applied earlier, history line already written; only re-try
                 // the delete, never re-apply.
                 if try_delete(&path) {
                     self.applied.remove(&path);
+                } else {
+                    unconsumed += 1;
                 }
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
-                // Transient (vanished mid-scan or locked): leave it for the next scan.
-                continue;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    // Transient (vanished mid-scan or locked): leave it for the next scan.
+                    if e.kind() != io::ErrorKind::NotFound {
+                        unconsumed += 1;
+                    }
+                    continue;
+                }
             };
             let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
             match serde_json::from_slice::<SpoolRecord>(&bytes) {
-                Ok(rec) if rec.v == SPOOL_VERSION => {
-                    match rec.body {
+                Ok(record) if record.v == SPOOL_VERSION => {
+                    items.push(StagedItem::Record {
+                        path,
+                        name,
+                        record: Box::new(record),
+                    });
+                }
+                Ok(record) => {
+                    items.push(StagedItem::Bad {
+                        path,
+                        name,
+                        newer_version: record.v > SPOOL_VERSION,
+                    });
+                }
+                Err(_) => {
+                    items.push(StagedItem::Bad {
+                        path,
+                        name,
+                        newer_version: peek_spool_version(&bytes)
+                            .is_some_and(|v| v > SPOOL_VERSION),
+                    });
+                }
+            }
+        }
+        StagedBatch { items, unconsumed }
+    }
+
+    /// Phase 2 (locked, pure in-memory): apply staged records to `state` in
+    /// file-name order, returning the in-memory [`IngestOutput`] and deferred
+    /// history/file operations in [`PendingCommit`].
+    pub fn apply_staged(
+        &mut self,
+        staged: StagedBatch,
+        state: &mut StatusState,
+        repo_of: &mut dyn FnMut(&str) -> RepoInfo,
+        now_ms: u64,
+    ) -> (IngestOutput, PendingCommit) {
+        let mut changes = Changes::default();
+        let mut gaps = Vec::new();
+        let mut seen_upserted = HashSet::new();
+        let mut seen_removed = HashSet::new();
+        let mut config_locations = Vec::new();
+        let mut prompts = Vec::new();
+        let mut events = Vec::new();
+        let mut tool_started_turn_events = HashSet::new();
+        let mut history_lines = Vec::new();
+        let mut delete_paths = Vec::new();
+        let mut bad_paths = Vec::new();
+
+        for item in staged.items {
+            match item {
+                StagedItem::Record { path, name, record } => {
+                    let record = *record;
+                    match record.body {
                         SpoolBody::Event { mut event } => {
-                            if let Some(dir) = rec.config_dir
-                                && SHELL_ENV_VARS.iter().any(|&(_, id)| id == rec.harness)
+                            if let Some(dir) = record.config_dir
+                                && SHELL_ENV_VARS.iter().any(|&(_, id)| id == record.harness)
                             {
-                                config_locations.push((rec.harness.clone(), dir));
+                                config_locations.push((record.harness.clone(), dir));
                             }
                             let cards_enabled = state.prompts_enabled();
                             let prompt_text =
@@ -185,7 +316,7 @@ impl Ingestor {
                                 };
                             // Like prompts, Codex Stop quotes are card inputs kept out of history.
                             let last_assistant_message = if cards_enabled
-                                && rec.harness == "codex"
+                                && record.harness == "codex"
                                 && event.hook_event_name == "Stop"
                             {
                                 event.last_assistant_message.take()
@@ -204,11 +335,12 @@ impl Ingestor {
                                     session_id: ev.session_id.clone(),
                                     text,
                                     truncated: prompt_truncated,
-                                    recv_ms: rec.recv_ms,
+                                    recv_ms: record.recv_ms,
                                 });
                             }
-                            state.set_session_harness(&ev.session_id, &rec.harness);
-                            if let ApplyOutcome::Changed(c) = state.apply(&ev, rec.recv_ms, repo_of)
+                            state.set_session_harness(&ev.session_id, &record.harness);
+                            if let ApplyOutcome::Changed(c) =
+                                state.apply(&ev, record.recv_ms, repo_of)
                             {
                                 for key in c.upserted {
                                     if seen_upserted.insert(key.clone()) {
@@ -223,7 +355,7 @@ impl Ingestor {
                             } else {
                                 self.health.late_events += 1;
                             }
-                            if rec.harness == "antigravity"
+                            if record.harness == "antigravity"
                                 && matches!(
                                     ev.hook_event_name.as_str(),
                                     "PreToolUse" | "Stop" | "StopFailure"
@@ -236,34 +368,28 @@ impl Ingestor {
                                     last_assistant_message,
                                     ..ev.clone()
                                 },
-                                rec.recv_ms,
+                                record.recv_ms,
                             ));
-                            let line = HistoryLine {
+                            history_lines.push(HistoryLine {
                                 v: HISTORY_VERSION,
                                 body: HistoryBody::Event {
-                                    harness: rec.harness,
-                                    recv_ms: rec.recv_ms,
+                                    harness: record.harness,
+                                    recv_ms: record.recv_ms,
                                     event: ev,
                                 },
                                 src: Some(name),
-                            };
-                            if !append_line(history, &line, now_ms, &mut gaps) {
-                                history_errors += 1;
-                            }
+                            });
                         }
                         SpoolBody::Dropped { .. } => {
                             self.health.dropped_events += 1;
                             let gap = Gap {
-                                from_ms: rec.recv_ms,
-                                to_ms: rec.recv_ms,
+                                from_ms: record.recv_ms,
+                                to_ms: record.recv_ms,
                                 count: 1,
                                 reason: GapReason::HookDropped,
                             };
                             gaps.push(gap);
-                            let line = gap_line(gap, Some(name));
-                            if !append_line(history, &line, now_ms, &mut gaps) {
-                                history_errors += 1;
-                            }
+                            history_lines.push(gap_line(gap, Some(name)));
                         }
                         SpoolBody::ShellEnv { env } => {
                             for (var, harness) in SHELL_ENV_VARS {
@@ -273,91 +399,126 @@ impl Ingestor {
                             }
                         }
                     }
-                    if !try_delete(&path) {
-                        self.applied.insert(path);
-                    }
+                    delete_paths.push(path);
                 }
-                Ok(rec) => {
-                    if rec.v > SPOOL_VERSION {
+                StagedItem::Bad {
+                    path,
+                    name,
+                    newer_version,
+                } => {
+                    if newer_version {
                         self.health.hook_newer_than_daemon = true;
                     }
-                    self.record_bad_file(
-                        spool,
-                        &path,
-                        name,
-                        history,
-                        now_ms,
-                        &mut gaps,
-                        &mut history_errors,
-                    );
-                }
-                Err(_) => {
-                    if peek_spool_version(&bytes).is_some_and(|v| v > SPOOL_VERSION) {
-                        self.health.hook_newer_than_daemon = true;
-                    }
-                    self.record_bad_file(
-                        spool,
-                        &path,
-                        name,
-                        history,
-                        now_ms,
-                        &mut gaps,
-                        &mut history_errors,
-                    );
+                    let ms = spool_name_ms(&name).unwrap_or(now_ms);
+                    let gap = Gap {
+                        from_ms: ms,
+                        to_ms: ms,
+                        count: 1,
+                        reason: GapReason::BadFile,
+                    };
+                    gaps.push(gap);
+                    history_lines.push(gap_line(gap, Some(name)));
+                    bad_paths.push(path);
                 }
             }
         }
-        self.health.spool_pending = json_files(spool).len() as u64;
-        IngestOutput {
+
+        let output = IngestOutput {
             changes,
             gaps,
-            history_errors,
+            history_errors: 0,
             config_locations,
             prompts,
             events,
             tool_started_turn_events,
-        }
+        };
+        let pending = PendingCommit {
+            history_lines,
+            delete_paths,
+            bad_paths,
+            unconsumed: staged.unconsumed,
+        };
+        (output, pending)
     }
 
-    /// Writes the `bad_file` gap line, then quarantines the file.
-    #[allow(clippy::too_many_arguments)]
-    fn record_bad_file(
+    /// Phase 3 (unlocked): write buffered history lines in one batch, then
+    /// delete consumed spool files and quarantine bad ones. Computes
+    /// `spool_pending` from unconsumed files without a second directory scan.
+    /// Returns any `GapReason::HistoryFull` gap produced by history eviction.
+    pub fn commit_staged(
         &mut self,
         spool: &Path,
-        path: &Path,
-        name: String,
+        pending: PendingCommit,
         history: &mut History,
         now_ms: u64,
-        gaps: &mut Vec<Gap>,
-        history_errors: &mut u64,
-    ) {
-        let ms = spool_name_ms(&name).unwrap_or(now_ms);
-        let gap = Gap {
-            from_ms: ms,
-            to_ms: ms,
-            count: 1,
-            reason: GapReason::BadFile,
+        out: &mut IngestOutput,
+    ) -> Option<Gap> {
+        let history_gap = if !pending.history_lines.is_empty() {
+            match history.append_batch(&pending.history_lines, now_ms) {
+                Ok(Some(gap)) => {
+                    out.gaps.push(gap);
+                    Some(gap)
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    out.history_errors += pending.history_lines.len() as u64;
+                    None
+                }
+            }
+        } else {
+            None
         };
-        gaps.push(gap);
-        let line = gap_line(gap, Some(name));
-        if !append_line(history, &line, now_ms, gaps) {
-            *history_errors += 1;
+
+        let mut remaining_pending = 0u64;
+        for path in pending.delete_paths {
+            if !try_delete(&path) {
+                self.applied.insert(path);
+                remaining_pending += 1;
+            }
         }
-        self.move_to_bad(spool, path);
+        for path in pending.bad_paths {
+            if !self.move_to_bad(spool, &path) {
+                remaining_pending += 1;
+            }
+        }
+        self.health.spool_pending = pending.unconsumed + remaining_pending;
+        history_gap
     }
 
-    fn move_to_bad(&mut self, spool: &Path, path: &Path) {
+    /// Scan `spool` once: apply every top-level `*.json` in file-name order,
+    /// write one history line per consumed file, delete what was applied, and
+    /// quarantine the rest to `bad/`. Returns merged [`Changes`], gaps, and the
+    /// config locations the pass saw.
+    pub fn ingest_once(
+        &mut self,
+        spool: &Path,
+        state: &mut StatusState,
+        repo_of: &mut dyn FnMut(&str) -> RepoInfo,
+        history: &mut History,
+        now_ms: u64,
+    ) -> IngestOutput {
+        let staged = self.stage(spool);
+        let (mut out, pending) = self.apply_staged(staged, state, repo_of, now_ms);
+        self.commit_staged(spool, pending, history, now_ms, &mut out);
+        out
+    }
+
+    /// Quarantines a bad file to `bad/`. Returns `true` once the file is no
+    /// longer in `spool`.
+    fn move_to_bad(&mut self, spool: &Path, path: &Path) -> bool {
         let bad = spool.join("bad");
         if fs::create_dir_all(&bad).is_err() {
-            return;
+            return false;
         }
         let Some(name) = path.file_name() else {
-            return;
+            return false;
         };
         let dest = bad.join(name);
         let _ = fs::remove_file(&dest);
-        if fs::rename(path, &dest).is_err() {
-            return;
+        match fs::rename(path, &dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
         }
         self.health.bad_files += 1;
         let files = json_files(&bad);
@@ -366,24 +527,7 @@ impl Ingestor {
                 let _ = fs::remove_file(victim);
             }
         }
-    }
-}
-
-/// Appends one history line; a failure is counted and never stops ingest.
-/// Returns the `history_full` gap, if any, through `gaps`.
-fn append_line(
-    history: &mut History,
-    line: &HistoryLine,
-    now_ms: u64,
-    gaps: &mut Vec<Gap>,
-) -> bool {
-    match history.append(line, now_ms) {
-        Ok(Some(gap)) => {
-            gaps.push(gap);
-            true
-        }
-        Ok(None) => true,
-        Err(_) => false,
+        true
     }
 }
 

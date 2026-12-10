@@ -423,3 +423,55 @@ fn replay_drops_prompt_from_history_event() {
         "{timeline_json}"
     );
 }
+
+#[test]
+fn append_batch_recovers_torn_tail_and_evicts_once() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("history");
+    fs::create_dir_all(&dir).unwrap();
+    let oldest = segment_name(H0);
+    let current = segment_name(H0 + 2 * HOUR);
+    pad_segment(&dir, &oldest, 4, 150);
+    // Write a torn line in the current segment.
+    fs::write(dir.join(&current), "{\"v\":1,\"kind\":\"ev").unwrap();
+
+    let mut history = History::open(&dir, 900, true);
+    let batch = vec![
+        event_line(event("SessionStart", "S1"), 10, Some("f1")),
+        event_line(event("UserPromptSubmit", "S1"), 20, Some("f2")),
+        tool_line("S1", "cargo test", 30, Some("f3")),
+    ];
+    let gap = history.append_batch(&batch, H0 + 2 * HOUR).unwrap();
+    let expected = Gap {
+        from_ms: H0,
+        to_ms: H0 + 3_599_999,
+        count: 4,
+        reason: GapReason::HistoryFull,
+    };
+    assert_eq!(gap, Some(expected));
+    assert!(!dir.join(&oldest).exists());
+
+    let text = fs::read_to_string(dir.join(&current)).unwrap();
+    assert!(text.starts_with("{\"v\":1,\"kind\":\"ev\n"), "{text}");
+
+    let mut state = StatusState::new();
+    let mut gaps = Gaps::new();
+    let srcs = replay(&history, &mut state, &mut gaps, &mut repo);
+    assert_eq!(
+        srcs,
+        HashSet::from(["f1".to_string(), "f2".to_string(), "f3".to_string()])
+    );
+    assert_eq!(gaps.to_vec(), vec![expected]);
+    assert_eq!(
+        kinds(&state, &main_key("S1")),
+        vec![
+            TimelineKind::SessionStart,
+            TimelineKind::TurnStart,
+            TimelineKind::Tool,
+            TimelineKind::Gap,
+        ]
+    );
+
+    // Empty batch is a no-op.
+    assert_eq!(history.append_batch(&[], H0 + 2 * HOUR).unwrap(), None);
+}

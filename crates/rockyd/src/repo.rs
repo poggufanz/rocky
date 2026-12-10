@@ -1,5 +1,6 @@
 //! Repo resolution: map a session cwd to a git root/branch or a plain folder name.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,18 +11,112 @@ use rocky_proto::pipe::RepoInfo;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-/// Bound for `git rev-parse`: `resolve_repo` runs under the daemon state
-/// lock, so a hung git would stall ingest and snapshots. On timeout the
-/// child is killed and the caller gets the plain-folder fallback.
+/// Bound for `git rev-parse`: on timeout the child is killed and the caller
+/// gets the plain-folder fallback.
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub fn resolve_repo(cwd: &str) -> RepoInfo {
-    let fallback = || RepoInfo {
+/// Maximum number of distinct `cwd` entries kept in [`RepoCache`].
+pub const REPO_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Short TTL for cached `cwd` → [`RepoInfo`] entries so branch switches are
+/// noticed quickly while rescans and hook bursts avoid repeated git spawns.
+pub const REPO_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Plain-folder fallback when `cwd` is outside git or `git rev-parse` fails.
+pub fn fallback_repo(cwd: &str) -> RepoInfo {
+    RepoInfo {
         root: None,
         main_root: None,
         name: basename(cwd),
         branch: None,
-    };
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    info: RepoInfo,
+    cached_at: Instant,
+}
+
+/// Bounded persistent `cwd` → [`RepoInfo`] cache with a short TTL.
+/// Used outside the daemon state lock to avoid repeated `git rev-parse`
+/// subprocesses across rescans and startup replay.
+#[derive(Debug)]
+pub struct RepoCache {
+    entries: HashMap<String, CacheEntry>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl Default for RepoCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RepoCache {
+    pub fn new() -> Self {
+        Self::with_config(REPO_CACHE_MAX_ENTRIES, REPO_CACHE_TTL)
+    }
+
+    pub fn with_config(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            ttl,
+        }
+    }
+
+    pub fn resolve(&mut self, cwd: &str) -> RepoInfo {
+        self.resolve_with(cwd, Instant::now(), &mut resolve_repo)
+    }
+
+    pub fn resolve_with(
+        &mut self,
+        cwd: &str,
+        now: Instant,
+        resolve: &mut dyn FnMut(&str) -> RepoInfo,
+    ) -> RepoInfo {
+        if let Some(entry) = self.entries.get(cwd)
+            && now.saturating_duration_since(entry.cached_at) < self.ttl
+        {
+            return entry.info.clone();
+        }
+        let info = resolve(cwd);
+        if !self.entries.contains_key(cwd) && self.entries.len() >= self.max_entries {
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.cached_at) < self.ttl);
+            if self.entries.len() >= self.max_entries
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            cwd.to_string(),
+            CacheEntry {
+                info: info.clone(),
+                cached_at: now,
+            },
+        );
+        info
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+pub fn resolve_repo(cwd: &str) -> RepoInfo {
+    let fallback = || fallback_repo(cwd);
     let mut cmd = Command::new("git");
     cmd.args([
         "-C",
@@ -311,5 +406,63 @@ mod tests {
         let mut c = Command::new("echo");
         c.arg("ok");
         c
+    }
+
+    #[test]
+    fn repo_cache_reuses_within_ttl_and_expires() {
+        let mut cache = RepoCache::with_config(4, Duration::from_secs(10));
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0usize);
+        let mut resolve = |cwd: &str| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            RepoInfo {
+                root: Some(cwd.to_string()),
+                main_root: Some(cwd.to_string()),
+                name: format!("call-{n}"),
+                branch: Some("main".into()),
+            }
+        };
+
+        let first = cache.resolve_with("/repo/a", t0, &mut resolve);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(first.name, "call-1");
+
+        // Within TTL: cached value returned without re-resolving.
+        let second = cache.resolve_with("/repo/a", t0 + Duration::from_secs(9), &mut resolve);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(second.name, "call-1");
+
+        // At/past TTL: re-resolved and updated.
+        let third = cache.resolve_with("/repo/a", t0 + Duration::from_secs(10), &mut resolve);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(third.name, "call-2");
+    }
+
+    #[test]
+    fn repo_cache_bounds_capacity_by_evicting_oldest() {
+        let mut cache = RepoCache::with_config(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0usize);
+        let mut resolve = |cwd: &str| {
+            calls.set(calls.get() + 1);
+            fallback_repo(cwd)
+        };
+
+        cache.resolve_with("/repo/1", t0, &mut resolve);
+        cache.resolve_with("/repo/2", t0 + Duration::from_secs(1), &mut resolve);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(calls.get(), 2);
+
+        // Third entry evicts oldest (/repo/1).
+        cache.resolve_with("/repo/3", t0 + Duration::from_secs(2), &mut resolve);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(calls.get(), 3);
+
+        // /repo/2 is still cached; /repo/1 must re-resolve.
+        cache.resolve_with("/repo/2", t0 + Duration::from_secs(3), &mut resolve);
+        assert_eq!(calls.get(), 3);
+        cache.resolve_with("/repo/1", t0 + Duration::from_secs(4), &mut resolve);
+        assert_eq!(calls.get(), 4);
     }
 }

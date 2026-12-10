@@ -74,8 +74,20 @@ impl History {
     /// newline first. Over cap, the oldest other segment is deleted and one
     /// `history_full` gap line is written for what was lost.
     pub fn append(&mut self, line: &HistoryLine, now_ms: u64) -> io::Result<Option<Gap>> {
-        if !self.enabled {
+        self.append_batch(std::slice::from_ref(line), now_ms)
+    }
+
+    /// Appends a batch of lines to the segment for `now_ms`, opening the
+    /// segment once, checking for a torn trailing line once, writing all
+    /// buffered lines, and running cap eviction once.
+    pub fn append_batch(&mut self, lines: &[HistoryLine], now_ms: u64) -> io::Result<Option<Gap>> {
+        if !self.enabled || lines.is_empty() {
             return Ok(None);
+        }
+        let mut buf = Vec::new();
+        for line in lines {
+            serde_json::to_writer(&mut buf, line).map_err(io::Error::other)?;
+            buf.push(b'\n');
         }
         let name = segment_name(now_ms);
         let path = self.dir.join(&name);
@@ -94,7 +106,8 @@ impl History {
                 written += 1;
             }
         }
-        written += write_line(&mut file, line)?;
+        file.write_all(&buf)?;
+        written += buf.len() as u64;
         self.total_bytes = self.total_bytes.saturating_add(written);
 
         let mut deleted: Vec<(u64, u64)> = Vec::new();
@@ -102,7 +115,7 @@ impl History {
             let Some((other, other_start, size)) = self.oldest_segment_except(&name) else {
                 break;
             };
-            let lines = fs::read(&other)
+            let line_count = fs::read(&other)
                 .map(|bytes| count_lines(&bytes))
                 .unwrap_or(0);
             let removed = match fs::remove_file(&other) {
@@ -114,7 +127,7 @@ impl History {
                 break;
             }
             self.total_bytes = self.total_bytes.saturating_sub(size);
-            deleted.push((other_start, lines));
+            deleted.push((other_start, line_count));
         }
         if deleted.is_empty() {
             return Ok(None);
@@ -122,7 +135,7 @@ impl History {
         let gap = Gap {
             from_ms: deleted[0].0,
             to_ms: deleted[deleted.len() - 1].0.saturating_add(SEGMENT_MS - 1),
-            count: deleted.iter().map(|(_, lines)| lines).sum(),
+            count: deleted.iter().map(|(_, count)| count).sum(),
             reason: GapReason::HistoryFull,
         };
         let gap_line = HistoryLine {

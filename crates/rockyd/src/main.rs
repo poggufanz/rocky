@@ -43,7 +43,7 @@ use rockyd::knowledge::{
     KnowledgeActRequest, KnowledgeDetailRequest, KnowledgeQueryRequest, KnowledgeWorker,
 };
 use rockyd::log::RotatingLog;
-use rockyd::repo::resolve_repo;
+use rockyd::repo::{RepoCache, fallback_repo, resolve_repo};
 use rockyd::server::{BindError, Control, Hub, serve};
 use rockyd::settings;
 use rockyd::spool::{Ingestor, MAX_BYTES, MAX_FILES, prune};
@@ -75,7 +75,6 @@ struct Shared {
     settings: Settings,
     settings_unreadable: bool,
     gaps: Gaps,
-    history: History,
     /// The setup guard's status. `take_health` carries it into the broadcast health.
     setup: SetupHealth,
     /// Repos waiting for a capture decision, as the last broadcast listed them.
@@ -112,12 +111,6 @@ impl Shared {
         (next, changed)
     }
 
-    /// Rebuilds state and gaps from history; returns every src it saw.
-    fn replay_history(&mut self) -> HashSet<String> {
-        let mut repo_of = resolve_repo;
-        replay(&self.history, &mut self.state, &mut self.gaps, &mut repo_of)
-    }
-
     /// Records every agent the desk can have been told about, so a later
     /// removal can name it. Replay writes agents without an upsert broadcast;
     /// call this after it.
@@ -126,6 +119,48 @@ impl Shared {
             self.last_known.insert(agent.key.clone(), agent);
         }
     }
+}
+
+/// Opens history, prunes expired segments, and replays into local `StatusState`
+/// and `Gaps` using `repo_cache` outside `shared.lock()`, acquiring the lock
+/// only for the final state swap and `remember_agents`.
+#[allow(clippy::too_many_arguments)]
+fn startup_replay_with(
+    home: &Path,
+    spool: &Path,
+    settings: &Settings,
+    now: u64,
+    shared: &Arc<Mutex<Shared>>,
+    ingest: &mut Ingestor,
+    repo_cache: &mut RepoCache,
+    log: &RotatingLog,
+    resolve: &mut dyn FnMut(&str) -> RepoInfo,
+) -> History {
+    let mut history = History::open(&history_dir(home), HISTORY_CAP_BYTES, settings.history);
+    if settings.history {
+        if let Err(e) = history.prune_old(now) {
+            log.line(&format!("history prune failed: {e}"));
+        }
+        let mut replayed_state = StatusState::new();
+        replayed_state.set_tool_text(settings.tool_text);
+        replayed_state.set_prompts_enabled(settings.cards);
+        let mut replayed_gaps = Gaps::new();
+        let mut repo_of = |cwd: &str| repo_cache.resolve_with(cwd, Instant::now(), resolve);
+        let srcs = replay(
+            &history,
+            &mut replayed_state,
+            &mut replayed_gaps,
+            &mut repo_of,
+        );
+        ingest.seed_applied(spool, &srcs);
+        let mut s = shared.lock().unwrap();
+        s.state = replayed_state;
+        s.gaps = replayed_gaps;
+        s.remember_agents();
+    } else if let Err(e) = history.set_enabled(false) {
+        log.line(&format!("history disable failed: {e}"));
+    }
+    history
 }
 
 /// One full snapshot, used by the subscriber closure and the startup broadcast.
@@ -178,7 +213,6 @@ fn main() {
         settings: Settings::default(),
         settings_unreadable: false,
         gaps: Gaps::new(),
-        history: History::open(&history_dir(&home), HISTORY_CAP_BYTES, false),
         setup,
         repo_pending: Vec::new(),
         capture: Vec::new(),
@@ -250,41 +284,44 @@ fn main() {
         }
     };
 
-    // 3. History off deletes old segments and skips replay; on prunes, replay,
-    // and seeds the ingestor with every replayed src.
-    {
-        let mut s = shared.lock().unwrap();
-        s.history = History::open(&history_dir(&home), HISTORY_CAP_BYTES, settings.history);
-        if settings.history {
-            if let Err(e) = s.history.prune_old(now) {
-                log.line(&format!("history prune failed: {e}"));
-            }
-            let srcs = s.replay_history();
-            ingest.seed_applied(&spool, &srcs);
-            s.remember_agents();
-        } else if let Err(e) = s.history.set_enabled(false) {
-            log.line(&format!("history disable failed: {e}"));
-        }
-    }
+    // 3. History off deletes old segments and skips replay; on prunes, replays
+    // into local state with the persistent cwd cache outside shared.lock(),
+    // seeds the ingestor with every replayed src, and swaps into Shared.
+    let mut repo_cache = RepoCache::new();
+    let mut resolve = resolve_repo;
+    let mut history = startup_replay_with(
+        &home,
+        &spool,
+        &settings,
+        now,
+        &shared,
+        &mut ingest,
+        &mut repo_cache,
+        &log,
+        &mut resolve,
+    );
 
-    // 4. The startup prune gap: in health, on every live timeline, and in
-    // history so a later restart still reports it.
+    // 4. The startup prune gap: in history first (outside shared.lock()), then
+    // in health and on every live timeline.
     if let Some(gap) = pruned.and_then(|p| p.gap) {
-        let mut s = shared.lock().unwrap();
-        s.gaps.push(gap);
-        s.state.record_gap(&gap);
         let line = HistoryLine {
             v: HISTORY_VERSION,
             body: HistoryBody::Gap(gap),
             src: None,
         };
-        match s.history.append(&line, now) {
-            Ok(Some(full)) => {
-                s.gaps.push(full);
-                s.state.record_gap(&full);
+        let full_gap = match history.append(&line, now) {
+            Ok(full) => full,
+            Err(e) => {
+                log.line(&format!("history append failed: {e}"));
+                None
             }
-            Ok(None) => {}
-            Err(e) => log.line(&format!("history append failed: {e}")),
+        };
+        let mut s = shared.lock().unwrap();
+        s.gaps.push(gap);
+        s.state.record_gap(&gap);
+        if let Some(full) = full_gap {
+            s.gaps.push(full);
+            s.state.record_gap(&full);
         }
     }
 
@@ -309,6 +346,8 @@ fn main() {
         &hub,
         &log,
         &mut ingest,
+        &mut history,
+        &mut repo_cache,
         &mut guards,
         &mut cards,
         None,
@@ -322,7 +361,7 @@ fn main() {
 
     // 6. Settle what replay and ingest produced, and drop day-old history and
     // gaps. Runs after ingest so pending spool events are never idled away.
-    tick_once(&shared, &hub, &log);
+    tick_once(&shared, &mut history, &hub, &log);
 
     // 7. One full snapshot for desks that connected during startup.
     {
@@ -374,6 +413,7 @@ fn main() {
             let action = handle_control(
                 ctrl,
                 &shared,
+                &mut history,
                 &hub,
                 &log,
                 &home,
@@ -442,6 +482,8 @@ fn main() {
                 &hub,
                 &log,
                 &mut ingest,
+                &mut history,
+                &mut repo_cache,
                 &mut guards,
                 &mut cards,
                 Some(&mut captures),
@@ -456,7 +498,7 @@ fn main() {
         let now = Instant::now();
         if now.duration_since(last_tick) >= TICK_EVERY {
             last_tick = now;
-            tick_once(&shared, &hub, &log);
+            tick_once(&shared, &mut history, &hub, &log);
             reload_syntax_packs(&home, &shared, &hub, &log);
             guards.check(&shared, &hub, &log);
             captures.check(&guards.allowed_roots());
@@ -530,6 +572,8 @@ fn rescan(
     hub: &Hub,
     log: &RotatingLog,
     ingest: &mut Ingestor,
+    history: &mut History,
+    repo_cache: &mut RepoCache,
     guards: &mut GuardLoop,
     cards: &mut Engine,
     captures: Option<&mut CaptureLoop>,
@@ -543,6 +587,8 @@ fn rescan(
         hub,
         log,
         ingest,
+        history,
+        repo_cache,
         guards,
         cards,
         captures,
@@ -577,6 +623,8 @@ fn rescan_with(
     hub: &Hub,
     log: &RotatingLog,
     ingest: &mut Ingestor,
+    history: &mut History,
+    repo_cache: &mut RepoCache,
     guards: &mut GuardLoop,
     cards: &mut Engine,
     captures: Option<&mut CaptureLoop>,
@@ -584,25 +632,53 @@ fn rescan_with(
     resolve: &mut dyn FnMut(&str) -> RepoInfo,
 ) {
     let now = now_ms();
-    let mut seen_cwds: HashMap<String, RepoInfo> = HashMap::new();
-    let mut cached_resolve = |cwd: &str| {
-        if let Some(info) = seen_cwds.get(cwd) {
-            return info.clone();
+
+    // Phase 1 (unlocked): scan spool once, retry applied deletes, and read/parse *.json.
+    let staged = ingest.stage(spool);
+    if staged.is_empty() {
+        ingest.health.spool_pending = staged.unconsumed();
+        let health_msg = {
+            let mut s = shared.lock().unwrap();
+            s.counters = ingest.health.clone();
+            let (health, changed) = s.take_health();
+            changed.then_some(ServerMsg::Health { health })
+        };
+        if let Some(msg) = health_msg {
+            hub.broadcast(&msg);
+            log.line(&format!(
+                "ingest: 0 agents updated, {} files pending",
+                ingest.health.spool_pending
+            ));
         }
-        let info = resolve(cwd);
-        seen_cwds.insert(cwd.to_string(), info.clone());
-        info
+        return;
+    }
+
+    // Phase 2 (unlocked): pre-resolve candidate cwds outside shared.lock()
+    // using the bounded persistent TTL RepoCache.
+    let candidate_cwds = if staged.has_non_start_cwd() {
+        let s = shared.lock().unwrap();
+        staged.candidate_cwds(|sid| s.state.session_needs_repo(sid))
+    } else {
+        staged.candidate_cwds(|_| false)
     };
-    let (msgs, health, upserts, health_changed, out, cards_enabled) = {
+    let mut resolved_repos: HashMap<String, RepoInfo> =
+        HashMap::with_capacity(candidate_cwds.len());
+    for cwd in candidate_cwds {
+        let info = repo_cache.resolve_with(&cwd, Instant::now(), resolve);
+        resolved_repos.insert(cwd, info);
+    }
+    let mut lookup_repo = |cwd: &str| {
+        resolved_repos
+            .get(cwd)
+            .cloned()
+            .unwrap_or_else(|| fallback_repo(cwd))
+    };
+
+    // Phase 3 (locked, pure in-memory): apply staged records to StatusState.
+    let (mut msgs, upserts, mut out, pending, cards_enabled) = {
         let mut guard = shared.lock().unwrap();
         let s = &mut *guard;
-        let mut out = ingest.ingest_once(
-            spool,
-            &mut s.state,
-            &mut cached_resolve,
-            &mut s.history,
-            now,
-        );
+        let (mut out, pending) = ingest.apply_staged(staged, &mut s.state, &mut lookup_repo, now);
         for gap in &out.gaps {
             s.gaps.push(*gap);
             s.state.record_gap(gap);
@@ -639,13 +715,6 @@ fn rescan_with(
         for key in &out.changes.removed {
             push_removal(s, &mut msgs, key);
         }
-        s.counters = ingest.health.clone();
-        let (health, health_changed) = s.take_health();
-        if health_changed {
-            msgs.push(ServerMsg::Health {
-                health: health.clone(),
-            });
-        }
         if cards_enabled {
             let sessions_starting: HashSet<&str> = out
                 .events
@@ -664,12 +733,34 @@ fn rescan_with(
                 }
             }
         }
-        (msgs, health, upserts, health_changed, out, cards_enabled)
+        (msgs, upserts, out, pending, cards_enabled)
     };
+
+    // Phase 4 (unlocked): write history batch once, then delete/quarantine spool files.
+    let history_gap = ingest.commit_staged(spool, pending, history, now, &mut out);
+
+    // Phase 5 (brief lock, pure in-memory): apply any HistoryFull gap and refresh health.
+    let (health, health_changed) = {
+        let mut s = shared.lock().unwrap();
+        if let Some(gap) = history_gap {
+            s.gaps.push(gap);
+            s.state.record_gap(&gap);
+        }
+        s.counters = ingest.health.clone();
+        let (health, health_changed) = s.take_health();
+        if health_changed {
+            msgs.push(ServerMsg::Health {
+                health: health.clone(),
+            });
+        }
+        (health, health_changed)
+    };
+
     for m in &msgs {
         hub.broadcast(m);
     }
     if cards_enabled {
+        let mut cached_resolve = |cwd: &str| repo_cache.resolve_with(cwd, Instant::now(), resolve);
         let flushes = cards.on_ingest(&out, &mut cached_resolve, now);
         if let Some(cap) = captures {
             let (live_on, covered) = {
@@ -1311,16 +1402,16 @@ fn reload_syntax_packs(home: &Path, shared: &Arc<Mutex<Shared>>, hub: &Hub, log:
     hub.broadcast(&ServerMsg::SyntaxGlossary { glossary });
 }
 
-/// Minute tick: prune old history and gaps, then broadcast done→idle upserts,
-/// ended/child removals, and health when it moved.
-fn tick_once(shared: &Arc<Mutex<Shared>>, hub: &Hub, log: &RotatingLog) {
+/// Minute tick: prune old history (outside `shared.lock()`) and gaps, then
+/// broadcast done→idle upserts, ended/child removals, and health when it moved.
+fn tick_once(shared: &Arc<Mutex<Shared>>, history: &mut History, hub: &Hub, log: &RotatingLog) {
     let now = now_ms();
+    if let Err(e) = history.prune_old(now) {
+        log.line(&format!("history prune failed: {e}"));
+    }
     let (msgs, removed) = {
         let mut guard = shared.lock().unwrap();
         let s = &mut *guard;
-        if let Err(e) = s.history.prune_old(now) {
-            log.line(&format!("history prune failed: {e}"));
-        }
         let changes = s.state.tick(now);
         s.gaps.prune(now);
         let mut msgs = Vec::with_capacity(changes.upserted.len() + changes.removed.len() + 1);
@@ -1350,84 +1441,86 @@ fn tick_once(shared: &Arc<Mutex<Shared>>, hub: &Hub, log: &RotatingLog) {
     }
 }
 
-/// Applies one `set` control request: validate, save, sync the markers and the
-/// machine's tool-text flag, switch history, broadcast, then return the ack.
+/// Applies one `set` control request: validate, save, sync the markers and
+/// history (outside `shared.lock()`), update in-memory state, broadcast, then
+/// return the ack.
+#[allow(clippy::too_many_arguments)]
 fn handle_set(
     id: u64,
     name: &str,
     value: &Value,
     shared: &Arc<Mutex<Shared>>,
+    history: &mut History,
     hub: &Hub,
     log: &RotatingLog,
     home: &Path,
 ) -> ServerMsg {
-    let mut msgs = Vec::new();
-    let ack = {
-        let mut s = shared.lock().unwrap();
-        let current = s.settings.clone();
-        match settings::apply_set(&current, name, value) {
-            Err(e) => ServerMsg::Ack {
+    let current = shared.lock().unwrap().settings.clone();
+    let next = match settings::apply_set(&current, name, value) {
+        Err(e) => {
+            return ServerMsg::Ack {
                 id,
                 ok: false,
                 error: Some(e.to_string()),
                 cleanup_errors: 0,
                 notes: Vec::new(),
-            },
-            Ok(next) => match settings::save(&settings_path(home), &next) {
-                Err(e) => {
-                    log.line(&format!("settings save failed: {e}"));
-                    ServerMsg::Ack {
-                        id,
-                        ok: false,
-                        error: Some("save failed".into()),
-                        cleanup_errors: 0,
-                        notes: Vec::new(),
-                    }
-                }
-                Ok(()) => {
-                    if (next.tool_text != current.tool_text || next.cards != current.cards)
-                        && let Err(e) = settings::sync_markers(home, &next)
-                    {
-                        log.line(&format!("marker sync failed: {e}"));
-                    }
-                    if next.tool_text != current.tool_text {
-                        let keys = s.state.set_tool_text(next.tool_text);
-                        push_status_upserts(&mut s, keys, &mut msgs);
-                    }
-                    if next.cards != current.cards {
-                        let cards_on = next.cards && !s.cards_removed;
-                        let keys = s.state.set_prompts_enabled(cards_on);
-                        push_status_upserts(&mut s, keys, &mut msgs);
-                    }
-                    if next.history != current.history
-                        && let Err(e) = s.history.set_enabled(next.history)
-                    {
-                        log.line(&format!("history switch failed: {e}"));
-                    }
-                    s.settings = next.clone();
-                    s.settings_unreadable = false;
-                    msgs.push(ServerMsg::Settings {
-                        settings: next.clone(),
-                    });
-                    let (health, changed) = s.take_health();
-                    if changed {
-                        msgs.push(ServerMsg::Health { health });
-                    }
-                    ServerMsg::Ack {
-                        id,
-                        ok: true,
-                        error: None,
-                        cleanup_errors: 0,
-                        notes: Vec::new(),
-                    }
-                }
-            },
+            };
         }
+        Ok(next) => next,
     };
+    if let Err(e) = settings::save(&settings_path(home), &next) {
+        log.line(&format!("settings save failed: {e}"));
+        return ServerMsg::Ack {
+            id,
+            ok: false,
+            error: Some("save failed".into()),
+            cleanup_errors: 0,
+            notes: Vec::new(),
+        };
+    }
+    if (next.tool_text != current.tool_text || next.cards != current.cards)
+        && let Err(e) = settings::sync_markers(home, &next)
+    {
+        log.line(&format!("marker sync failed: {e}"));
+    }
+    if next.history != current.history
+        && let Err(e) = history.set_enabled(next.history)
+    {
+        log.line(&format!("history switch failed: {e}"));
+    }
+
+    let mut msgs = Vec::new();
+    {
+        let mut s = shared.lock().unwrap();
+        if next.tool_text != current.tool_text {
+            let keys = s.state.set_tool_text(next.tool_text);
+            push_status_upserts(&mut s, keys, &mut msgs);
+        }
+        if next.cards != current.cards {
+            let cards_on = next.cards && !s.cards_removed;
+            let keys = s.state.set_prompts_enabled(cards_on);
+            push_status_upserts(&mut s, keys, &mut msgs);
+        }
+        s.settings = next.clone();
+        s.settings_unreadable = false;
+        msgs.push(ServerMsg::Settings {
+            settings: next.clone(),
+        });
+        let (health, changed) = s.take_health();
+        if changed {
+            msgs.push(ServerMsg::Health { health });
+        }
+    }
     for m in &msgs {
         hub.broadcast(m);
     }
-    ack
+    ServerMsg::Ack {
+        id,
+        ok: true,
+        error: None,
+        cleanup_errors: 0,
+        notes: Vec::new(),
+    }
 }
 
 enum LoopAction {
@@ -1445,6 +1538,7 @@ enum LoopAction {
 fn handle_control(
     ctrl: Control,
     shared: &Arc<Mutex<Shared>>,
+    history: &mut History,
     hub: &Hub,
     log: &RotatingLog,
     home: &Path,
@@ -1472,7 +1566,7 @@ fn handle_control(
             value,
             reply,
         } => {
-            let msg = handle_set(id, &name, &value, shared, hub, log, home);
+            let msg = handle_set(id, &name, &value, shared, history, hub, log, home);
             let (cards_on, removed) = {
                 let s = shared.lock().unwrap();
                 (s.settings.cards, s.cards_removed)
@@ -1594,6 +1688,7 @@ fn handle_control(
                         "translate_quotes",
                         &serde_json::json!(false),
                         shared,
+                        history,
                         hub,
                         log,
                         home,
@@ -1641,6 +1736,10 @@ mod tests {
     use rockyd::syntax_pack::PackCoverage;
     use std::path::PathBuf;
 
+    fn disabled_history() -> History {
+        History::open(Path::new(""), HISTORY_CAP_BYTES, false)
+    }
+
     fn make_test_shared(home: &Path) -> Arc<Mutex<Shared>> {
         Arc::new(Mutex::new(Shared {
             state: StatusState::new(),
@@ -1650,7 +1749,6 @@ mod tests {
             settings: Settings::default(),
             settings_unreadable: false,
             gaps: Gaps::new(),
-            history: History::open(&history_dir(home), HISTORY_CAP_BYTES, false),
             setup: SetupHealth::default(),
             repo_pending: Vec::new(),
             capture: Vec::new(),
@@ -2194,6 +2292,7 @@ mod tests {
                     reply: detail_tx,
                 },
                 &shared_bg,
+                &mut disabled_history(),
                 &hub_bg,
                 &log_bg,
                 &home_bg,
@@ -2217,6 +2316,8 @@ mod tests {
                 &hub_bg,
                 &log_bg,
                 &mut ingest,
+                &mut disabled_history(),
+                &mut RepoCache::new(),
                 &mut guards,
                 &mut cards,
                 None,
@@ -2346,6 +2447,7 @@ mod tests {
                     reply: tx1,
                 },
                 &shared,
+                &mut disabled_history(),
                 &hub,
                 &log,
                 &home,
@@ -2363,6 +2465,7 @@ mod tests {
                     reply: tx2,
                 },
                 &shared,
+                &mut disabled_history(),
                 &hub,
                 &log,
                 &home,
@@ -2414,6 +2517,7 @@ mod tests {
                     reply: tx3,
                 },
                 &shared,
+                &mut disabled_history(),
                 &hub,
                 &log,
                 &home,
@@ -2448,6 +2552,8 @@ mod tests {
                 &hub,
                 &log,
                 &mut ingest,
+                &mut disabled_history(),
+                &mut RepoCache::new(),
                 &mut guards,
                 &mut cards,
                 None,
@@ -2598,6 +2704,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -2618,6 +2726,7 @@ mod tests {
                 reply: reply_tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -2646,6 +2755,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -2666,6 +2777,7 @@ mod tests {
                 reply: set_tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -2690,6 +2802,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -2818,6 +2932,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -2847,6 +2963,7 @@ mod tests {
                     reply: tx,
                 },
                 &shared,
+                &mut disabled_history(),
                 &hub,
                 &log,
                 &home,
@@ -2895,6 +3012,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -3016,6 +3135,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -3064,6 +3185,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -3123,6 +3246,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -3145,6 +3270,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -3165,6 +3292,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -3864,6 +3993,7 @@ mod tests {
                     reply,
                 },
                 &self.shared,
+                &mut disabled_history(),
                 &self.hub,
                 &self.log,
                 &self.home,
@@ -4244,8 +4374,7 @@ mod tests {
         std::fs::create_dir_all(&spool).unwrap();
         let log = RotatingLog::new(&log_path(&home));
         let shared = make_test_shared(&home);
-        shared.lock().unwrap().history =
-            History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
+        let mut history = History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
         let hub = Hub::new();
         let rx = hub.subscribe_for_test();
         let mut ingest = Ingestor::new();
@@ -4270,6 +4399,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut history,
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4327,8 +4458,7 @@ mod tests {
         std::fs::create_dir_all(&spool).unwrap();
         let log = RotatingLog::new(&log_path(&home));
         let shared = make_test_shared(&home);
-        shared.lock().unwrap().history =
-            History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
+        let mut history = History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
         let hub = Hub::new();
         let rx = hub.subscribe_for_test();
         let mut ingest = Ingestor::new();
@@ -4357,6 +4487,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut history,
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4404,6 +4536,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut history,
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4455,8 +4589,7 @@ mod tests {
 
         let log = RotatingLog::new(&log_path(&home));
         let shared = make_test_shared(&home);
-        shared.lock().unwrap().history =
-            History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
+        let mut history = History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
         let hub = Hub::new();
         let rx = hub.subscribe_for_test();
         let mut ingest = Ingestor::new();
@@ -4485,6 +4618,7 @@ mod tests {
                 reply: tx,
             },
             &shared,
+            &mut history,
             &hub,
             &log,
             &home,
@@ -4544,6 +4678,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut history,
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4651,6 +4787,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4700,6 +4838,7 @@ mod tests {
                 reply: tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -4765,6 +4904,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4792,6 +4933,7 @@ mod tests {
                 reply: tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -4848,6 +4990,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4934,6 +5078,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -4965,6 +5111,7 @@ mod tests {
                 reply: reply_tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -5001,6 +5148,8 @@ mod tests {
             &hub,
             &log,
             &mut ingest,
+            &mut disabled_history(),
+            &mut RepoCache::new(),
             &mut guards,
             &mut cards,
             None,
@@ -5139,6 +5288,7 @@ mod tests {
                 reply: tx,
             },
             shared,
+            &mut disabled_history(),
             &hub,
             &log,
             home,
@@ -5470,6 +5620,7 @@ mod tests {
                 reply: reply_tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -5532,6 +5683,7 @@ mod tests {
                 reply: reply_tx,
             },
             &shared,
+            &mut disabled_history(),
             &hub,
             &log,
             &home,
@@ -5648,6 +5800,7 @@ mod tests {
                 reply: tx,
             },
             shared,
+            &mut disabled_history(),
             &hub,
             &log,
             home,
@@ -5959,5 +6112,285 @@ mod tests {
         );
         assert_eq!(translator.pending_len(), 0);
         assert!(!translator.has_job());
+    }
+
+    #[test]
+    fn snapshot_stays_unblocked_during_500_file_burst_with_slow_repo_resolution() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let spool = spool_dir(&home);
+        std::fs::create_dir_all(&spool).unwrap();
+        let log = Arc::new(RotatingLog::new(&log_path(&home)));
+        let shared = make_test_shared(&home);
+        let hub = Arc::new(Hub::new());
+        let sub_rx = hub.subscribe_for_test();
+
+        // Write a 500-file spool burst across 5 distinct cwds (100 sessions, 5 events each).
+        for i in 0..500u64 {
+            let sid = format!("burst-s{}", i % 100);
+            let cwd = format!("/tmp/burst-repo-{}", i % 5);
+            let ev_name = if i < 100 {
+                "SessionStart"
+            } else {
+                "UserPromptSubmit"
+            };
+            let record = serde_json::json!({
+                "v": 1,
+                "harness": "claude-code",
+                "recv_ms": 1_000 + i,
+                "kind": "event",
+                "event": {
+                    "hook_event_name": ev_name,
+                    "session_id": sid,
+                    "cwd": cwd,
+                }
+            });
+            std::fs::write(
+                spool.join(format!("{:013}-{i:04}.json", 1_000 + i)),
+                record.to_string(),
+            )
+            .unwrap();
+        }
+
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+
+        let shared_bg = Arc::clone(&shared);
+        let hub_bg = Arc::clone(&hub);
+        let log_bg = Arc::clone(&log);
+        let home_bg = home.clone();
+        let spool_bg = spool.clone();
+        let resolve_calls_bg = Arc::clone(&resolve_calls);
+        let done_bg = Arc::clone(&done);
+
+        let worker = thread::spawn(move || {
+            let mut ingest = Ingestor::new();
+            let mut history = History::open(&history_dir(&home_bg), HISTORY_CAP_BYTES, true);
+            let mut repo_cache = RepoCache::new();
+            let mut guards = GuardLoop::new(home_bg.clone(), &log_bg, now_ms());
+            let mut cards = Engine::new(home_bg.clone(), 1).with_user_home(None);
+            let mut slow_resolve = |cwd: &str| {
+                if resolve_calls_bg.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = entered_tx.send(());
+                }
+                thread::sleep(Duration::from_millis(30));
+                stub_repo_resolver(cwd)
+            };
+            rescan_with(
+                &spool_bg,
+                &shared_bg,
+                &hub_bg,
+                &log_bg,
+                &mut ingest,
+                &mut history,
+                &mut repo_cache,
+                &mut guards,
+                &mut cards,
+                None,
+                None,
+                &mut slow_resolve,
+            );
+            done_bg.store(true, Ordering::SeqCst);
+            (ingest, history, repo_cache, guards, cards)
+        });
+
+        // Wait until the worker is actively inside the slow repo resolution.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow resolver should have started");
+
+        // Measure snapshot() and hub.broadcast() latency continuously while the
+        // 500-file burst (slow resolve + apply + batched history + 500 deletes) runs.
+        let mut snapshot_samples = Vec::new();
+        let mut broadcast_samples = Vec::new();
+        while !done.load(Ordering::SeqCst) || snapshot_samples.len() < 5 {
+            let t0 = Instant::now();
+            let _snap = snapshot_of(&shared.lock().unwrap());
+            snapshot_samples.push(t0.elapsed());
+
+            let t1 = Instant::now();
+            hub.broadcast(&ServerMsg::Show);
+            broadcast_samples.push(t1.elapsed());
+
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let (mut ingest, mut history, mut repo_cache, mut guards, mut cards) =
+            worker.join().unwrap();
+        let first_snapshot = snapshot_samples[0];
+        snapshot_samples.sort();
+        broadcast_samples.sort();
+        let median_snapshot = snapshot_samples[snapshot_samples.len() / 2];
+        let median_broadcast = broadcast_samples[broadcast_samples.len() / 2];
+        assert!(
+            first_snapshot < Duration::from_millis(10),
+            "snapshot() during slow resolve stalled for {first_snapshot:?} (expected < 10ms)"
+        );
+        assert!(
+            median_snapshot < Duration::from_millis(10),
+            "median snapshot() stalled for {median_snapshot:?} during 500-file burst (expected < 10ms)"
+        );
+        assert!(
+            median_broadcast < Duration::from_millis(10),
+            "median hub.broadcast() stalled for {median_broadcast:?} during 500-file burst (expected < 10ms)"
+        );
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(ingest.health.spool_pending, 0);
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+        assert_eq!(shared.lock().unwrap().state.agents().len(), 100);
+        assert!(!drain_server_msgs(&sub_rx).is_empty());
+
+        let history_lines = read_history_text(&home).lines().count();
+        assert_eq!(history_lines, 500);
+
+        // Second rescan for the same cwds hits the persistent RepoCache without calling resolve.
+        std::fs::write(
+            spool.join("0000000009000-0001.json"),
+            r#"{"v":1,"harness":"claude-code","recv_ms":9000,"kind":"event","event":{"hook_event_name":"SessionStart","session_id":"burst-cached","cwd":"/tmp/burst-repo-0"}}"#,
+        )
+        .unwrap();
+        let mut panic_if_called = |cwd: &str| -> RepoInfo {
+            panic!("expected persistent RepoCache hit for {cwd}");
+        };
+        rescan_with(
+            &spool,
+            &shared,
+            &hub,
+            &log,
+            &mut ingest,
+            &mut history,
+            &mut repo_cache,
+            &mut guards,
+            &mut cards,
+            None,
+            None,
+            &mut panic_if_called,
+        );
+        assert_eq!(shared.lock().unwrap().state.agents().len(), 101);
+    }
+
+    #[test]
+    fn startup_replay_uses_repo_cache_and_keeps_snapshot_unblocked() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let spool = spool_dir(&home);
+        std::fs::create_dir_all(&spool).unwrap();
+        let log = Arc::new(RotatingLog::new(&log_path(&home)));
+        let shared = make_test_shared(&home);
+        let now = now_ms();
+
+        // Seed history with multiple sessions sharing two cwds.
+        {
+            let mut seed_history = History::open(&history_dir(&home), HISTORY_CAP_BYTES, true);
+            let lines: Vec<HistoryLine> = (0..10u64)
+                .map(|i| HistoryLine {
+                    v: HISTORY_VERSION,
+                    body: HistoryBody::Event {
+                        harness: "claude-code".into(),
+                        recv_ms: now.saturating_sub(1_000) + i,
+                        event: rocky_proto::hook::HookEvent {
+                            hook_event_name: "SessionStart".into(),
+                            session_id: format!("replay-s{i}"),
+                            cwd: Some(format!("/tmp/replay-repo-{}", i % 2)),
+                            ..Default::default()
+                        },
+                    },
+                    src: Some(format!("{i:013}-1.json")),
+                })
+                .collect();
+            seed_history.append_batch(&lines, now).unwrap();
+        }
+
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+
+        let shared_bg = Arc::clone(&shared);
+        let log_bg = Arc::clone(&log);
+        let home_bg = home.clone();
+        let spool_bg = spool.clone();
+        let resolve_calls_bg = Arc::clone(&resolve_calls);
+
+        let worker = thread::spawn(move || {
+            let mut ingest = Ingestor::new();
+            let mut repo_cache = RepoCache::new();
+            let settings = Settings::default();
+            let mut slow_resolve = |cwd: &str| {
+                if resolve_calls_bg.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = entered_tx.send(());
+                }
+                thread::sleep(Duration::from_millis(40));
+                stub_repo_resolver(cwd)
+            };
+            let history = startup_replay_with(
+                &home_bg,
+                &spool_bg,
+                &settings,
+                now,
+                &shared_bg,
+                &mut ingest,
+                &mut repo_cache,
+                &log_bg,
+                &mut slow_resolve,
+            );
+            (ingest, history, repo_cache)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("startup replay resolver should have started");
+
+        // Snapshot must not block while startup replay is resolving repos.
+        let t0 = Instant::now();
+        let _snap = snapshot_of(&shared.lock().unwrap());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "snapshot() blocked for {elapsed:?} during startup replay"
+        );
+
+        let (mut ingest, mut history, mut repo_cache) = worker.join().unwrap();
+        // 10 sessions across 2 cwds -> only 2 resolve calls thanks to RepoCache.
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+        {
+            let s = shared.lock().unwrap();
+            assert_eq!(s.state.agents().len(), 10);
+            assert_eq!(s.last_known.len(), 10);
+        }
+
+        // Subsequent rescan reuses the same RepoCache warmed by startup replay.
+        std::fs::write(
+            spool.join("0000000009999-1.json"),
+            r#"{"v":1,"harness":"claude-code","recv_ms":9999,"kind":"event","event":{"hook_event_name":"SessionStart","session_id":"post-replay","cwd":"/tmp/replay-repo-0"}}"#,
+        )
+        .unwrap();
+        let hub = Hub::new();
+        let mut guards = GuardLoop::new(home.clone(), &log, now_ms());
+        let mut cards = Engine::new(home.clone(), 1).with_user_home(None);
+        let mut panic_if_called = |cwd: &str| -> RepoInfo {
+            panic!("expected RepoCache warmed by startup replay to hit for {cwd}");
+        };
+        rescan_with(
+            &spool,
+            &shared,
+            &hub,
+            &log,
+            &mut ingest,
+            &mut history,
+            &mut repo_cache,
+            &mut guards,
+            &mut cards,
+            None,
+            None,
+            &mut panic_if_called,
+        );
+        assert_eq!(shared.lock().unwrap().state.agents().len(), 11);
     }
 }
