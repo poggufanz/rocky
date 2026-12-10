@@ -164,6 +164,7 @@ static SECRET_DEFINITIONS: [SecretDefinition; 10] = [
         trailing_boundary: true,
         fragment_source: r"glpat-[A-Za-z0-9_-]{4,}",
         assignment: false,
+        multiline: false,
         anchors: &["glpat-"],
         lowercase_anchors: &[],
         full: OnceLock::new(),
