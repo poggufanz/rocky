@@ -5,8 +5,9 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use rocky_proto::cards::Card;
 use rocky_proto::paths::{cards_dir, cards_file, cards_none_file, desk_dir};
@@ -19,6 +20,11 @@ pub const ROTATE_TARGET_BYTES: u64 = 6 * 1024 * 1024;
 
 /// Maximum number of cards returned by a single [`CardStore::page`] call.
 pub const MAX_PAGE_LIMIT: usize = 20;
+
+/// Cooldown after a failed rotation before retrying on the same card file.
+const ROTATE_COOLDOWN: Duration = Duration::from_secs(30);
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct CachedFile {
@@ -36,8 +42,14 @@ pub struct CardStore {
     files: BTreeMap<PathBuf, CachedFile>,
     loading: Option<JoinHandle<LoadedFiles>>,
     removed: bool,
+    rotate_cooldowns: HashMap<PathBuf, Instant>,
+    rotate_cooldown: Duration,
     #[cfg(test)]
     disk_reads: u64,
+    #[cfg(test)]
+    rotate_attempts: u64,
+    #[cfg(test)]
+    force_rotate_error: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +74,14 @@ impl CardStore {
             files: BTreeMap::new(),
             loading: None,
             removed: false,
+            rotate_cooldowns: HashMap::new(),
+            rotate_cooldown: ROTATE_COOLDOWN,
             #[cfg(test)]
             disk_reads: 0,
+            #[cfg(test)]
+            rotate_attempts: 0,
+            #[cfg(test)]
+            force_rotate_error: false,
         }
     }
 
@@ -72,6 +90,7 @@ impl CardStore {
         self.removed = true;
         self.files.clear();
         self.loading = None;
+        self.rotate_cooldowns.clear();
     }
 
     /// Imports a card revision, keeping any equal or newer stored revision.
@@ -194,25 +213,59 @@ impl CardStore {
             }
             file.write_all(&line)?;
             file.flush()?;
+            file.sync_all()?;
             (before, file.metadata()?, written)
         };
 
-        if after.len() > MAX_CARD_FILE_BYTES {
+        let needs_rotate = after.len() > MAX_CARD_FILE_BYTES
+            && self
+                .rotate_cooldowns
+                .get(path)
+                .is_none_or(|until| Instant::now() >= *until);
+        if needs_rotate {
             self.files.remove(path);
-            if let Err(error) = rotate_file(path) {
-                // The append succeeded, but a concurrent purge can remove it before rotation.
-                check_cards_dir(&self.rocky_home)?;
-                let mut current = open_nofollow_readonly(path)?;
-                let mut tail = vec![0; line.len()];
-                if current.metadata()?.len() != after.len() {
-                    return Err(error);
+            #[cfg(test)]
+            {
+                self.rotate_attempts += 1;
+            }
+            let rotate_res = {
+                #[cfg(test)]
+                {
+                    if self.force_rotate_error {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "simulated rotation rename failure",
+                        ))
+                    } else {
+                        rotate_file(path)
+                    }
                 }
-                current.seek(SeekFrom::End(-(line.len() as i64)))?;
-                current.read_exact(&mut tail)?;
-                if tail != line {
-                    return Err(error);
+                #[cfg(not(test))]
+                {
+                    rotate_file(path)
                 }
-                rotation_failed(error)?;
+            };
+            match rotate_res {
+                Ok(()) => {
+                    self.rotate_cooldowns.remove(path);
+                }
+                Err(error) => {
+                    self.rotate_cooldowns
+                        .insert(path.to_path_buf(), Instant::now() + self.rotate_cooldown);
+                    // The append succeeded, but a concurrent purge can remove it before rotation.
+                    check_cards_dir(&self.rocky_home)?;
+                    let mut current = open_nofollow_readonly(path)?;
+                    let mut tail = vec![0; line.len()];
+                    if current.metadata()?.len() != after.len() {
+                        return Err(error);
+                    }
+                    current.seek(SeekFrom::End(-(line.len() as i64)))?;
+                    current.read_exact(&mut tail)?;
+                    if tail != line {
+                        return Err(error);
+                    }
+                    rotation_failed(error)?;
+                }
             }
         } else if let Some(cached) = self.files.get_mut(path)
             && cached.len == before.len()
@@ -629,9 +682,15 @@ fn open_nofollow_private(path: &Path, opts: &mut OpenOptions) -> io::Result<File
         opts.mode(0o600);
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     let opened = file.metadata()?;
-    if !opened.file_type().is_file() {
+    if !is_real_file(&opened) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "opened card file is not a regular file",
@@ -652,24 +711,26 @@ fn open_append_private(path: &Path) -> io::Result<File> {
     open_nofollow_private(path, &mut opts)
 }
 
-fn prepare_tmp_file(tmp_path: &Path) -> io::Result<File> {
-    match fs::symlink_metadata(tmp_path) {
-        Ok(meta) => {
-            if !is_real_file(&meta) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "temporary card file must not be a link",
-                ));
-            }
-            fs::remove_file(tmp_path)?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+fn prepare_unique_tmp_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp_path = PathBuf::from(tmp);
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    open_nofollow_private(tmp_path, &mut opts)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        match open_nofollow_private(&tmp_path, &mut opts) {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary card file",
+    ))
 }
 
 fn open_nofollow_readonly(path: &Path) -> io::Result<File> {
@@ -818,15 +879,16 @@ fn rotate_file(path: &Path) -> io::Result<()> {
     }
     kept_lines.sort_by_key(|(idx, _)| *idx);
 
-    let tmp_path = tmp_file_path(path);
-    let file = prepare_tmp_file(&tmp_path)?;
+    let (tmp_path, file) = prepare_unique_tmp_file(path)?;
     let write_res = (|| -> io::Result<()> {
         let mut writer = BufWriter::new(file);
         for (_, bytes) in &kept_lines {
             writer.write_all(bytes)?;
             writer.write_all(b"\n")?;
         }
-        writer.flush()
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()
     })();
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
@@ -843,6 +905,7 @@ fn rotate_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn tmp_file_path(path: &Path) -> PathBuf {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
@@ -1764,8 +1827,8 @@ mod tests {
 
         let overflow = prepare_near_limit_file(&mut store, &path, repo, "overflow-card");
 
-        // Block `<file>.tmp` with a directory so rewriting fails.
-        fs::create_dir(tmp_file_path(&path)).unwrap();
+        // Simulate a rename failure (e.g. concurrent Windows reader) so rotation fails.
+        store.force_rotate_error = true;
 
         assert!(store.append(&overflow).is_err());
 
@@ -1775,6 +1838,8 @@ mod tests {
         assert!(store.get("overflow-card").is_some());
         assert!(store.get("pre-0001").is_some());
 
+        // Expire the per-path rotation cooldown to verify poll_publish reports rotation errors.
+        store.rotate_cooldowns.clear();
         let mut revised = overflow.clone();
         revised.rev += 1;
         let mut errors = 0;
@@ -2057,6 +2122,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_rotation_enters_cooldown_and_skips_immediate_rerotation() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = CardStore::new(dir.path().to_path_buf());
+        store.rotate_cooldown = Duration::from_secs(60);
+        let repo = "edededededededededededededededed";
+        let path = cards_file(dir.path(), repo);
+
+        let overflow = prepare_near_limit_file(&mut store, &path, repo, "overflow-cd");
+        store.force_rotate_error = true;
+
+        assert!(store.append(&overflow).is_err());
+        assert_eq!(store.rotate_attempts, 1);
+
+        // Subsequent appends during the cooldown window skip rotate_file instead of repeating O(N) work.
+        let mut next = overflow.clone();
+        next.rev += 1;
+        store.append(&next).unwrap();
+        assert_eq!(store.rotate_attempts, 1);
+        assert_eq!(store.get("overflow-cd").unwrap().rev, 2);
+
+        // Once cooldown expires and rotation can succeed, the next append rotates and trims the file.
+        store.force_rotate_error = false;
+        store
+            .rotate_cooldowns
+            .insert(path.clone(), Instant::now() - Duration::from_secs(1));
+        let mut after_cd = next.clone();
+        after_cd.rev += 1;
+        store.append(&after_cd).unwrap();
+        assert_eq!(store.rotate_attempts, 2);
+        assert!(!store.rotate_cooldowns.contains_key(&path));
+        let final_len = fs::metadata(&path).unwrap().len();
+        assert!(final_len > 0 && final_len <= ROTATE_TARGET_BYTES);
+        assert_eq!(store.get("overflow-cd").unwrap().rev, 3);
+    }
+
+    #[test]
     fn rotation_refuses_symlinked_tmp_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = CardStore::new(dir.path().to_path_buf());
@@ -2078,7 +2181,13 @@ mod tests {
             panic!("failed to create symlink: {err}");
         }
 
-        assert!(store.append(&overflow).is_err());
+        // Opening the symlinked path directly with open_nofollow_private must fail.
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        assert!(super::open_nofollow_private(&tmp, &mut opts).is_err());
+
+        // Rotation uses a unique temp file so it succeeds without touching the symlink or its target.
+        store.append(&overflow).unwrap();
         assert_eq!(fs::read(&protected).unwrap(), b"must-not-truncate\n");
         assert!(fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink());
     }
@@ -2096,10 +2205,18 @@ mod tests {
         fs::write(&tmp, b"stale partial tmp\n").unwrap();
 
         store.append(&overflow).unwrap();
-        assert!(!tmp.exists());
         let final_len = fs::metadata(&path).unwrap().len();
         assert!(final_len > 0 && final_len <= ROTATE_TARGET_BYTES);
         assert!(store.get("overflow-stale").is_some());
+        let leftover_unique_tmps: Vec<_> = fs::read_dir(cards_dir(dir.path()))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.contains(".tmp.")
+            })
+            .collect();
+        assert!(leftover_unique_tmps.is_empty());
     }
 
     #[test]
