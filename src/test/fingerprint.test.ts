@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   FINGERPRINT_ALGORITHM_VERSION,
+  appendRetrievalTokens,
   commandFingerprint,
   fillRawCommandTokens,
+  fillRetrievalTokens,
   fingerprint,
   fingerprintCandidates,
   fingerprintTokens,
@@ -235,6 +237,37 @@ test("fillRawCommandTokens keeps a path segment retrievalTokens would mask", () 
   fillRawCommandTokens(cmd, existing);
   assert.ok(existing.has("<path>"));
   assert.ok(existing.has("another-missing-thing"));
+
+  // Direct callers with an empty target set still receive tokens when cmd has no slash.
+  const slashless = new Set<string>();
+  fillRawCommandTokens("npm run build-widget", slashless);
+  assert.deepEqual([...slashless].sort(), ["build", "build-widget", "npm", "run", "widget"]);
+
+  // Unicode and Windows-style backslash paths normalize consistently.
+  const winAndUnicode = new Set<string>();
+  fillRawCommandTokens("type C:\\proj\\caf\u0065\u0301-module\\index.ts", winAndUnicode);
+  assert.ok(winAndUnicode.has("caf\u00e9-module"));
+  assert.ok(winAndUnicode.has("caf\u00e9"));
+  assert.ok(winAndUnicode.has("index.ts"));
+});
+
+test("appendRetrievalTokens matches retrievalTokens without clearing caller sets", () => {
+  const bag = new Set<string>(["preexisting-token"]);
+  const inputs = [
+    "node benchmark-needle-42",
+    "HTTP 404 NotFoundError caf\u0065\u0301",
+    "line 41 pid 1234 hash deadbeef 2026-08-14",
+  ];
+  const expected = new Set<string>(["preexisting-token"]);
+  for (const input of inputs) {
+    appendRetrievalTokens(input, bag);
+    for (const token of retrievalTokens(input)) expected.add(token);
+  }
+  assert.deepEqual([...bag].sort(), [...expected].sort());
+
+  // fillRetrievalTokens clears before filling and matches retrievalTokens.
+  fillRetrievalTokens("error code 503", bag);
+  assert.deepEqual([...bag].sort(), [...retrievalTokens("error code 503")].sort());
 });
 
 test("retrieval fast path agrees with the full volatile-line corpus", () => {
@@ -242,17 +275,26 @@ test("retrieval fast path agrees with the full volatile-line corpus", () => {
     ["plain command words 404", "plain command words 404"],
     ["component-name_2.1", "component-name_2.1"],
     ["caf\u00e9 12", "caf\u00e9 12"],
+    ["caf\u0065\u0301 12", "caf\u00e9 12"],
     ["failed 2026-08-14", "failed <time>"],
     ["line-41", "line-41"],
     ["request-id-17", "request-id-17"],
     ["trace_42", "trace_42"],
     ["line 41", "line #"],
+    ["PID 1234", "pid #"],
     ["request id 17", "request id #"],
     ["trace id 42", "trace id #"],
     ["hash deadbeef", "hash <hex>"],
+    ["hash DEADBEEF", "hash <hex>"],
     ["address 0xdeadbeef", "address <hex>"],
+    ["address 0XDEADBEEF", "address <hex>"],
     ["uuid 550e8400-e29b-41d4-a716-446655440000", "uuid <hex>"],
+    ["digest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "digest <hex>"],
     ["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sha256:<hex>"],
+    ["  Mixed   Case\tWords  ", "mixed case words"],
+    ["line \u0661\u0662\u0663\u0664", "line #"],
+    ["nbsp\u00a0separated", "nbsp separated"],
+    ["", ""],
   ];
   for (const [line, expected] of corpus) assert.equal(normalizeRetrievalLine(line), expected, line);
   const safeCorpus = ["alpha beta", "node task-17", "error code 404", "unicode \u03a3\u03c6\u03ac\u03bb\u03bc\u03b1"];
