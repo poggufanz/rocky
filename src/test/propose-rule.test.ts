@@ -118,6 +118,8 @@ test("hook records a pointer-only proposal when enabled", (t) => {
   assert.equal(typeof reply.id, "string");
   assert.deepEqual(reply.files, ["src/cache.ts"]);
   assert.equal(reply.citations, 1);
+  assert.equal(reply.tier, "candidate");
+  assert.equal(reply.testAnchored, false);
   const [record] = rationales();
   assert.equal(record?.id, reply.id);
   assert.equal(record?.source, "propose");
@@ -141,6 +143,8 @@ test("hook reports gate rejections with their code, actionable detail, and the d
   assert.equal(dup.reason, "duplicate");
   assert.equal(dup.existingId, first.id);
   assert.equal(typeof dup.detail, "string");
+  assert.match(String(dup.detail), /supersedes/u);
+  assert.ok(String(dup.detail).length <= MAX_PROPOSE_DETAIL_CHARS);
   const slop = hook({ ...payload, claim: SLOP });
   assert.equal(slop.recorded, false);
   assert.equal(slop.reason, "low_specificity");
@@ -205,6 +209,68 @@ test("hook reports gate rejections with their code, actionable detail, and the d
     unknownSymbol: "/etc/passwd()",
   });
   assert.equal(pathDetail.includes("/etc/passwd"), false);
+
+  // Indexed recovery hints for file/quote failures stay path-free and within MAX_PROPOSE_DETAIL_CHARS.
+  const missingFile = hook({ ...payload, files: ["src/cache.ts", "src/missing-secret-name.ts"] });
+  assert.equal(missingFile.reason, "invalid_files");
+  assert.match(String(missingFile.detail), /file #2/u);
+  assert.equal(String(missingFile.detail).includes("missing-secret-name.ts"), false);
+
+  const quotePathMismatch = hook({
+    ...payload,
+    quotes: [
+      { path: "src/cache.ts", text: QUOTE },
+      { path: "src/unlisted.ts", text: QUOTE },
+    ],
+  });
+  assert.equal(quotePathMismatch.reason, "invalid_quotes");
+  assert.match(String(quotePathMismatch.detail), /quote #2 path must match/u);
+  assert.equal(String(quotePathMismatch.detail).includes("unlisted.ts"), false);
+
+  const secretQuote2 = hook({
+    ...payload,
+    quotes: [
+      { path: "src/cache.ts", text: QUOTE },
+      { path: "src/cache.ts", text: `const k = "AKIA${"ABCDEFGHIJKLMNOP"}";` },
+    ],
+  });
+  assert.equal(secretQuote2.reason, "secret_in_quote");
+  assert.match(String(secretQuote2.detail), /quote #2 contains a secret/u);
+  assert.equal(String(secretQuote2.detail).includes("AKIA"), false);
+
+  const tooLargeDetail = formatSafeDeclineDetail({
+    ok: false,
+    code: "file_too_large",
+    reason: "src/huge.ts exceeds limit",
+    fileIndex: 2,
+  });
+  assert.match(tooLargeDetail, /file #2 exceeds/u);
+  assert.equal(tooLargeDetail.includes("huge.ts"), false);
+
+  const unsafePathDetail = formatSafeDeclineDetail({
+    ok: false,
+    code: "unsafe_path",
+    reason: "src/link.ts is a symlink",
+    fileIndex: 1,
+  });
+  assert.match(unsafePathDetail, /file #1 must stay inside/u);
+  assert.equal(unsafePathDetail.includes("link.ts"), false);
+});
+
+test("hook returns tier=test-anchored and testAnchored=true when a test file is cited", (t) => {
+  const { repo, hook } = fixture(t);
+  writeFileSync(join(repo, "src", "cache-test.ts"), "assert.equal(shouldRemind(21, 10), true);\n", "utf8");
+  const reply = hook({
+    claim: "The reminder fires only past 2 * cacheMaxEntries so small caches stay quiet.",
+    files: ["src/cache.ts", "src/cache-test.ts"],
+    quotes: [
+      { path: "src/cache.ts", text: QUOTE },
+      { path: "src/cache-test.ts", text: "assert.equal(shouldRemind(21, 10), true);" },
+    ],
+  });
+  assert.equal(reply.recorded, true);
+  assert.equal(reply.tier, "test-anchored");
+  assert.equal(reply.testAnchored, true);
 });
 
 test("hook never throws on invalid JSON, a non-object, or oversized stdin", (t) => {

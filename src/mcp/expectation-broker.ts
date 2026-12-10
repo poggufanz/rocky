@@ -27,7 +27,7 @@ export interface ProposeRuleBrokerRequest {
 }
 
 export type ProposeRuleBrokerResult =
-  | { recorded: true; id: string; files: string[]; citations: number }
+  | { recorded: true; id: string; files: string[]; citations: number; tier?: "test-anchored" | "candidate"; testAnchored?: boolean }
   | { recorded: false; reason: string; detail?: string; existingId?: string };
 
 export interface ProposeRuleBroker {
@@ -87,17 +87,28 @@ function parseReply(stdout: Buffer): ExpectationReply {
 function parseProposeReply(stdout: Buffer): ProposeRuleBrokerResult {
   const value = parseObject(stdout);
   if (value === undefined) return PROPOSE_FAILED;
-  const { recorded, id, files, citations, reason, detail, existingId } = value;
+  const { recorded, id, files, citations, tier, testAnchored, reason, detail, existingId } = value;
+  const validTier = tier === undefined || tier === "test-anchored" || tier === "candidate";
+  const validTestAnchored = testAnchored === undefined || typeof testAnchored === "boolean";
   if (recorded === true && typeof id === "string" && id.length > 0 && reason === undefined && detail === undefined && existingId === undefined
     && Array.isArray(files) && files.length <= MAX_PROPOSE_FILES && files.every((file) => typeof file === "string")
-    && Number.isSafeInteger(citations) && (citations as number) >= 0) {
-    return { recorded: true, id, files: [...files] as string[], citations: citations as number };
+    && Number.isSafeInteger(citations) && (citations as number) >= 0
+    && validTier && validTestAnchored) {
+    return {
+      recorded: true,
+      id,
+      files: [...files] as string[],
+      citations: citations as number,
+      ...(tier === undefined ? {} : { tier }),
+      ...(testAnchored === undefined ? {} : { testAnchored }),
+    };
   }
   const validDetail = detail === undefined || (
     typeof detail === "string" && detail.length > 0 && detail.length <= MAX_PROPOSE_DETAIL_CHARS
     && !/[\u0000-\u001f\u007f-\u009f]/u.test(detail)
   );
-  if (recorded === false && id === undefined && typeof reason === "string" && PROPOSE_DECLINE_REASONS.has(reason)
+  if (recorded === false && id === undefined && tier === undefined && testAnchored === undefined
+    && typeof reason === "string" && PROPOSE_DECLINE_REASONS.has(reason)
     && validDetail
     && (existingId === undefined || (typeof existingId === "string" && existingId.length > 0))) {
     return {

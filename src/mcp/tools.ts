@@ -227,8 +227,6 @@ function isBoundedString(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= max;
 }
 
-const isProposePath = (value: unknown): value is string => isBoundedString(value, PROPOSE_PATH_MAX);
-
 function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
   if (typeof args !== "object" || args === null || Array.isArray(args)) {
     throw new McpInvalidParamsError("invalid params", "propose_rule arguments must be an object");
@@ -238,35 +236,54 @@ function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
     throw new McpInvalidParamsError("invalid params", "propose_rule accepts only claim, files, quotes, and optional supersedes");
   }
   const { claim, files, quotes, supersedes } = value;
-  if (!isBoundedString(claim, PROPOSE_CLAIM_TEXT_MAX)) {
+  if (typeof claim !== "string" || claim.length === 0) {
     throw new McpInvalidParamsError("invalid params", "claim must be a non-empty string (40 to 440 UTF-8 bytes)");
   }
-  if (!isBoundedArray(files) || !files.every(isProposePath)) {
+  if (claim.length > PROPOSE_CLAIM_TEXT_MAX) {
+    throw new McpInvalidParamsError("invalid params", `claim exceeds ${PROPOSE_CLAIM_TEXT_MAX} characters (keep it within 40 to 440 UTF-8 bytes)`);
+  }
+  if (!isBoundedArray(files)) {
     throw new McpInvalidParamsError("invalid params", "files must be an array of 1 to 3 non-empty repo-relative paths");
+  }
+  for (let fi = 0; fi < files.length; fi += 1) {
+    const file = files[fi];
+    if (typeof file !== "string" || file.length === 0) {
+      throw new McpInvalidParamsError("invalid params", `file #${fi + 1} must be a non-empty repo-relative path`);
+    }
+    if (file.length > PROPOSE_PATH_MAX) {
+      throw new McpInvalidParamsError("invalid params", `file #${fi + 1} exceeds ${PROPOSE_PATH_MAX} characters`);
+    }
   }
   if (!isBoundedArray(quotes)) {
     throw new McpInvalidParamsError("invalid params", "quotes must be an array of 1 to 3 { path, text } objects");
   }
   if (supersedes !== undefined && !isBoundedString(supersedes, PROPOSE_SUPERSEDES_MAX)) {
-    throw new McpInvalidParamsError("invalid params", "supersedes must be a non-empty record id string");
+    throw new McpInvalidParamsError("invalid params", `supersedes must be a non-empty record id string (at most ${PROPOSE_SUPERSEDES_MAX} characters)`);
   }
-  const parsedQuotes = quotes.map((quote) => {
+  const parsedQuotes = quotes.map((quote, qi) => {
+    const idx = qi + 1;
     if (typeof quote !== "object" || quote === null || Array.isArray(quote)) {
-      throw new McpInvalidParamsError("invalid params", "each quote must be an object with only path and text");
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} must be an object with only path and text`);
     }
     const item = quote as Record<string, unknown>;
     if (Object.keys(item).some((key) => !(PROPOSE_QUOTE_ALLOWED_KEYS as readonly string[]).includes(key))) {
-      throw new McpInvalidParamsError("invalid params", "each quote must be an object with only path and text");
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} must be an object with only path and text`);
     }
-    if (!isProposePath(item.path)) {
-      throw new McpInvalidParamsError("invalid params", "each quote.path must be a non-empty repo-relative path");
+    if (typeof item.path !== "string" || item.path.length === 0) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} path must be a non-empty repo-relative path`);
     }
-    if (!isBoundedString(item.text, PROPOSE_QUOTE_TEXT_MAX)) {
-      throw new McpInvalidParamsError("invalid params", "each quote.text must be a non-empty string");
+    if (item.path.length > PROPOSE_PATH_MAX) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} path exceeds ${PROPOSE_PATH_MAX} characters`);
+    }
+    if (typeof item.text !== "string" || item.text.length === 0) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} text must be a non-empty string`);
+    }
+    if (item.text.length > PROPOSE_QUOTE_TEXT_MAX) {
+      throw new McpInvalidParamsError("invalid params", `quote #${idx} text exceeds ${PROPOSE_QUOTE_TEXT_MAX} characters (keep it within 16 to 200 UTF-8 bytes)`);
     }
     return { path: item.path, text: item.text };
   });
-  return { claim, files: [...files], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
+  return { claim, files: [...(files as string[])], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
 }
 
 function expectationAgent(clientName = ""): Parameters<ExpectationBroker["note"]>[0]["agent"] {
@@ -449,6 +466,9 @@ function withCwd(exposure: Exposure, properties: Record<string, unknown>): Recor
 const INCLUDE_ALL_DESCRIPTION =
   "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.";
 
+const STALE_GUIDANCE =
+  "Matching notes hidden because referenced code changed. Trust current code on disk; do not retry.";
+
 function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
   const definitions: readonly McpToolDefinition[] = [
     {
@@ -478,7 +498,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "search_knowledge", title: "Search project knowledge",
-      description: "Search failures, fixes, and agent changes. Example: 'npm permission denied'. Returns bounded metadata and id; call fetch_record(id) for detail. anchorStatus 'fresh' matches disk; stale rules hidden unless includeAll. .rocky/invariants.md (tier repo-invariant) ranks first live.",
+      description: "Search failures, fixes, and agent changes. Example: 'npm permission denied'. Returns bounded metadata and id; call fetch_record(id) for detail. anchorStatus 'fresh' matches disk; stale rules hidden (hiddenStale) unless includeAll. When hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying. .rocky/invariants.md (tier repo-invariant) ranks first live.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -493,7 +513,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "File triples, rationales, 1-hop relatedRationales, repoIndex (fetch_record only if summary ends with '...'), and recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\":\"src/app.css\"}. .rocky/invariants.md (tier repo-invariant) ranks first; 'fresh' matches disk, 'drifted'/unanchored is advisory.",
+      description: "File triples, rationales, 1-hop relatedRationales, repoIndex (fetch_record only if summary ends with '...'), and recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\":\"src/app.css\"}. .rocky/invariants.md (tier repo-invariant) ranks first; 'fresh' matches disk, 'drifted'/unanchored is advisory. Stale notes are hidden (hiddenStale); when hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -1646,17 +1666,26 @@ function readStatedReasons(
   const fileCache = new Map<string, CachedFileRead>();
   const found = safeReadMemory(
     () => rationalesForFileWithStanding(snapshot.records, path, cwd, now, limit, { includeAll, fileCache }),
-    { entries: [], hiddenStale: 0 }, false, state,
+    { entries: [], hiddenStale: 0, hiddenStaleIds: [] }, false, state,
   );
   const discovered = safeReadMemory(
     () => discoverRelatedAndRepoInvariants(snapshot.records, path, cwd, now, found.entries, { includeAll, fileCache }),
-    { related: [], repoIndex: [] }, false, state,
+    { related: [], repoIndex: [], hiddenStale: 0, hiddenStaleIds: [] }, false, state,
   );
+  const combinedStaleIds = new Set<string>([
+    ...(found.hiddenStaleIds ?? []),
+    ...(discovered.hiddenStaleIds ?? []),
+  ]);
+  const hiddenStale = includeAll
+    ? 0
+    : combinedStaleIds.size > 0
+      ? combinedStaleIds.size
+      : found.hiddenStale + discovered.hiddenStale;
   return {
     reasons: found.entries,
     related: discovered.related,
     repoIndex: discovered.repoIndex,
-    hiddenStale: includeAll ? 0 : found.hiddenStale,
+    hiddenStale,
     coverage: snapshot.coverage,
   };
 }
@@ -2311,7 +2340,14 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           const opaque = (id: string, path: string): string =>
             options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
           return buildResult(reply.recorded
-            ? { recorded: true, id: opaque(reply.id, "id"), files: reply.files, citations: reply.citations }
+            ? {
+              recorded: true,
+              id: opaque(reply.id, "id"),
+              files: reply.files,
+              citations: reply.citations,
+              ...(reply.tier === undefined ? {} : { tier: reply.tier }),
+              ...(reply.testAnchored === undefined ? {} : { testAnchored: reply.testAnchored }),
+            }
             : {
               recorded: false,
               reason: reply.reason,
@@ -2524,9 +2560,11 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               () => projectKnowledgeHits(hits, options.exposure, projector),
               { exposure: options.exposure, items: [], truncated: true, ...memoryCoveragePayload(coverage) },
             );
+            const staleGuidance = hiddenStale > 0 && projected.items.length === 0 ? STALE_GUIDANCE : undefined;
             const enriched = {
               ...projected,
               ...(hiddenStale > 0 ? { hiddenStale } : {}),
+              ...(staleGuidance === undefined ? {} : { staleGuidance }),
               ...memoryCoveragePayload(coverage),
               ...(readState.failed ? { truncated: true } : {}),
             };
@@ -2536,6 +2574,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 exposure: options.exposure,
                 items: [],
                 ...(hiddenStale > 0 ? { hiddenStale } : {}),
+                ...(hiddenStale > 0 ? { staleGuidance: STALE_GUIDANCE } : {}),
                 truncated: true,
                 ...memoryCoveragePayload(coverage),
               }),
@@ -2704,6 +2743,23 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               const omitCardsCoverage = cardProjection.cards.length === 0
                 && cardProjection.cardsCoverage.complete === true
                 && cardProjection.cardsCoverage.skipped === 0;
+              const cleanEmptyCoverage = memoryScan?.complete === true
+                && !readState.failed
+                && evidence.ambiguousPath !== true
+                && evidence.possible.length === 0
+                && projectedItems.length === 0
+                && evidence.coverage.truncatedFiles === 0
+                && evidence.coverage.status !== "truncated";
+              const projectedCoverage = cleanEmptyCoverage
+                ? { ...evidence.coverage, status: "complete" as const, complete: true }
+                : evidence.coverage;
+              const coverageIncomplete = cleanEmptyCoverage ? false : evidence.coverageIncomplete;
+              const hasActiveResults = projectedItems.length > 0
+                || possible.length > 0
+                || reasons.rationales.length > 0
+                || related.relatedRationales.length > 0
+                || repoIdx.repoIndex.length > 0
+                || cardProjection.cards.length > 0;
               return {
                 exposure: options.exposure,
                 ...memoryCoveragePayload(memoryScan),
@@ -2713,11 +2769,12 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ...(related.relatedRationales.length === 0 ? {} : { relatedRationales: related.relatedRationales }),
                 ...(repoIdx.repoIndex.length === 0 ? {} : { repoIndex: repoIdx.repoIndex }),
                 ...(stated.hiddenStale > 0 ? { hiddenStale: stated.hiddenStale } : {}),
+                ...(stated.hiddenStale > 0 && !hasActiveResults ? { staleGuidance: STALE_GUIDANCE } : {}),
                 ...(cardProjection.cards.length === 0 ? {} : { cards: cardProjection.cards }),
                 ...(omitCardsCoverage ? {} : { cardsCoverage: cardProjection.cardsCoverage }),
-                coverage: evidence.coverage,
-                coverageStatus: evidence.coverage.status,
-                coverageIncomplete: evidence.coverageIncomplete,
+                coverage: projectedCoverage,
+                coverageStatus: projectedCoverage.status,
+                coverageIncomplete,
                 ...(evidence.ambiguousPath ? { ambiguousPath: true } : {}),
                 truncated: reasons.truncated || related.truncated || repoIdx.truncated || cardProjection.truncated,
               };

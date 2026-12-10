@@ -3299,6 +3299,31 @@ test("propose_rule appears and validates schema + delegates to proposeRuleBroker
   assert.deepEqual(calls, [{ ...proposeArgs, supersedes: "rationale-old" }]);
   assert.deepEqual(recorded.structuredContent, { recorded: true, id: "rationale-proposal-1", files: ["src/retry.ts"], citations: 1 });
 
+  reply = { recorded: true, id: "rationale-proposal-2", files: ["src/retry.ts", "src/retry.test.ts"], citations: 2, tier: "test-anchored", testAnchored: true };
+  const anchored = await tools.call("propose_rule", proposeArgs, signal);
+  assert.deepEqual(anchored.structuredContent, {
+    recorded: true,
+    id: "rationale-proposal-2",
+    files: ["src/retry.ts", "src/retry.test.ts"],
+    citations: 2,
+    tier: "test-anchored",
+    testAnchored: true,
+  });
+
+  // Oversized claim/quote and indexed file/quote errors report specific, path-free hints.
+  await assert.rejects(
+    tools.call("propose_rule", { ...proposeArgs, claim: "x".repeat(1025) }, signal),
+    (err: unknown) => err instanceof McpInvalidParamsError && /claim exceeds 1024/u.test(String(err.safeHint)),
+  );
+  await assert.rejects(
+    tools.call("propose_rule", { ...proposeArgs, files: ["src/retry.ts", ""] }, signal),
+    (err: unknown) => err instanceof McpInvalidParamsError && /file #2 must be a non-empty/u.test(String(err.safeHint)),
+  );
+  await assert.rejects(
+    tools.call("propose_rule", { ...proposeArgs, quotes: [proposeArgs.quotes[0], { path: "src/retry.ts", text: "t".repeat(4097) }] }, signal),
+    (err: unknown) => err instanceof McpInvalidParamsError && /quote #2 text exceeds 4096/u.test(String(err.safeHint)),
+  );
+
   reply = { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" };
   const declined = await tools.call("propose_rule", proposeArgs, signal);
   assert.deepEqual(declined.structuredContent, { recorded: false, reason: "duplicate", existingId: "rationale-proposal-1" });
@@ -3502,6 +3527,10 @@ test("propose_rule broker spawns hook propose-rule and accepts only known replie
     const send = (reply: unknown) => broker.propose({ ...proposeArgs, claim: JSON.stringify(reply) }, signal);
     assert.deepEqual(await send({ recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1 }),
       { recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1 });
+    assert.deepEqual(await send({ recorded: true, id: "r2", files: ["src/retry.ts", "src/retry.test.ts"], citations: 2, tier: "test-anchored", testAnchored: true }),
+      { recorded: true, id: "r2", files: ["src/retry.ts", "src/retry.test.ts"], citations: 2, tier: "test-anchored", testAnchored: true });
+    assert.deepEqual(await send({ recorded: true, id: "r3", files: ["src/retry.ts"], citations: 1, tier: "candidate", testAnchored: false }),
+      { recorded: true, id: "r3", files: ["src/retry.ts"], citations: 1, tier: "candidate", testAnchored: false });
     assert.deepEqual(await send({ recorded: false, reason: "duplicate", existingId: "r0" }),
       { recorded: false, reason: "duplicate", existingId: "r0" });
     assert.deepEqual(await send({ recorded: false, reason: "invalid_quotes", detail: "quote text must be 16 to 200 bytes" }),
@@ -3514,6 +3543,8 @@ test("propose_rule broker spawns hook propose-rule and accepts only known replie
       { recorded: true, id: "", files: [], citations: 0 },
       { recorded: true, id: "r1", files: "src/retry.ts", citations: 1 },
       { recorded: true, id: "r1", files: [], citations: -1 },
+      { recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1, tier: "human" },
+      { recorded: true, id: "r1", files: ["src/retry.ts"], citations: 1, testAnchored: "yes" },
       { recorded: false, reason: "duplicate", existingId: 5 },
       { recorded: false, reason: "invalid_quotes", detail: "" },
       { recorded: false, reason: "invalid_quotes", detail: "bad\nline" },

@@ -51,7 +51,9 @@ export type RuleGateRejectCode =
   | "unanchored_exclusive" | "invalid_supersedes";
 export interface RuleGateRejectDiagnostics {
   existingId?: string;
+  fileIndex?: number;
   quoteIndex?: number;
+  quoteIssue?: "path_not_in_files" | "invalid_text" | "bounds";
   claimBytes?: number;
   quoteBytes?: number;
   unknownSymbol?: string;
@@ -213,21 +215,43 @@ function existsAsCodeSymbol(strippedContents: readonly string[], symbol: string)
 
 const EXPORT_DECL_RE = /\bexport\s+(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gu;
 const EXPORT_LIST_RE = /\bexport\s*\{([^}]+)\}/gu;
+const CJS_PROP_EXPORT_RE = /(?:^|[^\w$.])(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/gu;
+const CJS_ASSIGN_IDENT_RE = /(?:^|[^\w$.])module\.exports\s*=\s*(?:(?:async\s+)?function\*?\s+|class\s+)?([A-Za-z_$][\w$]*)\b/gu;
+const CJS_OBJECT_EXPORT_RE = /(?:^|[^\w$.])module\.exports\s*=\s*\{([^}]{1,2000})\}/gu;
+const PY_TOPLEVEL_EXPORT_RE = /^(?:async\s+)?(?:def|class)\s+([A-Za-z][A-Za-z0-9_]*)\b/gmu;
+const RUST_PUB_EXPORT_RE = /^\s*pub(?:\([^)\n]{1,40}\))?\s+(?:(?:async|unsafe|const)\s+){0,3}(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z_][A-Za-z0-9_]*)\b/gmu;
+const GO_EXPORT_RE = /^func\s+(?:\([^)\n]{1,80}\)\s+)?([A-Z][A-Za-z0-9_]*)\b|^type\s+([A-Z][A-Za-z0-9_]*)\b/gmu;
+const JVM_CS_PUBLIC_TYPE_RE = /^\s*public\s+(?:(?:static|final|abstract|sealed|partial|readonly|data|open)\s+){0,3}(?:class|interface|enum|record|struct|object)\s+([A-Za-z_][A-Za-z0-9_]*)\b/gmu;
 
 function extractExportedSymbols(content: string): Set<string> {
   const exported = new Set<string>();
-  for (const m of content.matchAll(EXPORT_DECL_RE)) {
-    if (m[1]) exported.add(m[1]);
-  }
+  const add = (name: string | undefined): void => {
+    if (name && !KEYWORDS.has(name.toLowerCase()) && name !== "require") exported.add(name);
+  };
+  for (const m of content.matchAll(EXPORT_DECL_RE)) add(m[1]);
   for (const m of content.matchAll(EXPORT_LIST_RE)) {
     const body = m[1] ?? "";
     for (const part of body.split(",")) {
       const cleaned = part.replace(/\btype\s+/u, "").trim();
       const asMatch = /\bas\s+([A-Za-z_$][\w$]*)$/u.exec(cleaned);
       const name = asMatch ? asMatch[1] : /^([A-Za-z_$][\w$]*)$/u.exec(cleaned)?.[1];
-      if (name) exported.add(name);
+      add(name);
     }
   }
+  for (const m of content.matchAll(CJS_PROP_EXPORT_RE)) add(m[1]);
+  for (const m of content.matchAll(CJS_ASSIGN_IDENT_RE)) add(m[1]);
+  for (const m of content.matchAll(CJS_OBJECT_EXPORT_RE)) {
+    const body = m[1] ?? "";
+    for (const part of body.split(",")) {
+      const cleaned = part.trim();
+      const keyMatch = /^([A-Za-z_$][\w$]*)(?:\s*:|$)/u.exec(cleaned);
+      add(keyMatch?.[1]);
+    }
+  }
+  for (const m of content.matchAll(PY_TOPLEVEL_EXPORT_RE)) add(m[1]);
+  for (const m of content.matchAll(RUST_PUB_EXPORT_RE)) add(m[1]);
+  for (const m of content.matchAll(GO_EXPORT_RE)) add(m[1] ?? m[2]);
+  for (const m of content.matchAll(JVM_CS_PUBLIC_TYPE_RE)) add(m[1]);
   return exported;
 }
 
@@ -241,18 +265,40 @@ function isClaimIdentifier(word: string): boolean {
   return /[A-Za-z0-9]_[A-Za-z0-9]/u.test(word) || /[a-z0-9][A-Z]/u.test(word);
 }
 
+const CLAUSE_CONTRAST_RE = /\b(?:but|however|whereas|while|instead(?!\s+of))\b/iu;
+const PROHIBITION_CUE_RE = /\b(?:never|must\s+not|mustn't|do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|should\s+not|shouldn't|cannot|can't|avoid(?:s|ing)?|forbid(?:s|ding|den)?|prohibit(?:s|ing|ed)?|disallow(?:s|ing|ed)?|ban(?:s|ning|ned)?|without|instead\s+of|rather\s+than)\b/iu;
+const GENERIC_LOWERCASE_VAR_RE = /^[a-z][a-z0-9]*$/u;
+
+function hasProhibitionCueInClause(excerpt: string, matchIndex: number): boolean {
+  const before = excerpt.slice(0, matchIndex);
+  const lastPunct = Math.max(
+    before.lastIndexOf("."),
+    before.lastIndexOf(";"),
+    before.lastIndexOf(","),
+    before.lastIndexOf("!"),
+    before.lastIndexOf("?"),
+    before.lastIndexOf("\n"),
+  );
+  const segment = lastPunct === -1 ? before : before.slice(lastPunct + 1);
+  const contrastParts = segment.split(CLAUSE_CONTRAST_RE);
+  const clause = contrastParts[contrastParts.length - 1] ?? "";
+  return PROHIBITION_CUE_RE.test(clause);
+}
+
 /**
  * Rejects explicit function calls (`foo()`) or backticked specific identifiers
  * (`\`fooBar\``) in the claim that do not appear in any of the cited files.
  */
 function findUnknownExplicitClaimSymbol(excerpt: string, contents: ReadonlyMap<string, string>): string | undefined {
   for (const match of excerpt.matchAll(CALL_SYMBOL_RE)) {
+    if (hasProhibitionCueInClause(excerpt, match.index ?? 0)) continue;
     const raw = match[1]!;
     const dot = raw.indexOf(".");
     if (dot !== -1) {
       const base = raw.slice(0, dot);
       const member = raw.slice(dot + 1);
       if (KEYWORDS.has(base.toLowerCase()) || RUNTIME_GLOBALS.has(base)) continue;
+      if (STD_METHODS.has(member) && !isClaimIdentifier(base) && GENERIC_LOWERCASE_VAR_RE.test(base)) continue;
       if (existsInAnyFile(contents, base) || (!STD_METHODS.has(member) && existsInAnyFile(contents, member))) continue;
       return `${raw}()`;
     }
@@ -414,7 +460,9 @@ function reject(
     code,
     reason,
     ...(diagnostics?.existingId === undefined ? {} : { existingId: diagnostics.existingId }),
+    ...(diagnostics?.fileIndex === undefined ? {} : { fileIndex: diagnostics.fileIndex }),
     ...(diagnostics?.quoteIndex === undefined ? {} : { quoteIndex: diagnostics.quoteIndex }),
+    ...(diagnostics?.quoteIssue === undefined ? {} : { quoteIssue: diagnostics.quoteIssue }),
     ...(diagnostics?.claimBytes === undefined ? {} : { claimBytes: diagnostics.claimBytes }),
     ...(diagnostics?.quoteBytes === undefined ? {} : { quoteBytes: diagnostics.quoteBytes }),
     ...(diagnostics?.unknownSymbol === undefined ? {} : { unknownSymbol: diagnostics.unknownSymbol }),
@@ -588,9 +636,9 @@ function checkShape(
 ): { files: string[]; quotes: ProposalQuoteInput[] } | RuleGateResult {
   if (!Array.isArray(input.files) || input.files.length === 0) return reject("invalid_files", "at least one file is required");
   const files: string[] = [];
-  for (const raw of input.files) {
-    const path = normalizeRepoPath(raw);
-    if (path === undefined) return reject("invalid_files", "files must be safe repo-relative paths");
+  for (let fi = 0; fi < input.files.length; fi += 1) {
+    const path = normalizeRepoPath(input.files[fi]);
+    if (path === undefined) return reject("invalid_files", `file #${fi + 1} must be a safe repo-relative path`, { fileIndex: fi + 1 });
     if (!files.includes(path)) files.push(path);
   }
   if (files.length > MAX_FILES) return reject("invalid_files", `at most ${MAX_FILES} files are allowed`);
@@ -603,16 +651,17 @@ function checkShape(
     const quote = input.quotes[qi];
     const path = normalizeRepoPath(quote?.path);
     if (path === undefined || !files.includes(path)) {
-      return reject("invalid_quotes", "each quote must name one of the files", { quoteIndex: qi + 1 });
+      return reject("invalid_quotes", "each quote must name one of the files", { quoteIndex: qi + 1, quoteIssue: "path_not_in_files" });
     }
     if (typeof quote.text !== "string") {
-      return reject("invalid_quotes", "quote text must be a string", { quoteIndex: qi + 1 });
+      return reject("invalid_quotes", "quote text must be a string", { quoteIndex: qi + 1, quoteIssue: "invalid_text" });
     }
     const size = bytes(quote.text.replace(/\s+/gu, " ").trim());
     if (size < QUOTE_MIN_BYTES || size > QUOTE_MAX_BYTES) {
       return reject("invalid_quotes", `quote #${qi + 1} text must be ${QUOTE_MIN_BYTES} to ${QUOTE_MAX_BYTES} bytes, got ${size}`, {
         quoteIndex: qi + 1,
         quoteBytes: size,
+        quoteIssue: "bounds",
       });
     }
     quotes.push({ path, text: quote.text });
@@ -650,9 +699,12 @@ function findDuplicate(
 export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext): RuleGateResult {
   // G1: privacy. A quote that redaction would change is refused, never stored redacted.
   if (typeof input.claim !== "string") return reject("invalid_claim_bounds", "claim must be a string");
-  for (const quote of Array.isArray(input.quotes) ? input.quotes : []) {
-    if (typeof quote?.text === "string" && quoteContainsSecret(quote.text)) {
-      return reject("secret_in_quote", "a quote contains a secret or hidden control characters");
+  if (Array.isArray(input.quotes)) {
+    for (let qi = 0; qi < input.quotes.length; qi += 1) {
+      const quote = input.quotes[qi];
+      if (typeof quote?.text === "string" && quoteContainsSecret(quote.text)) {
+        return reject("secret_in_quote", `quote #${qi + 1} contains a secret or hidden control characters`, { quoteIndex: qi + 1 });
+      }
     }
   }
   const excerpt = sanitizeTestimony(input.claim).trim();
@@ -677,9 +729,10 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     return reject("unsafe_path", "the working directory cannot be resolved");
   }
   const contents = new Map<string, string>();
-  for (const path of files) {
+  for (let fi = 0; fi < files.length; fi += 1) {
+    const path = files[fi]!;
     const read = readRepoFile(root, path);
-    if (!read.ok) return reject(read.code, read.reason);
+    if (!read.ok) return reject(read.code, read.reason, { fileIndex: fi + 1 });
     contents.set(path, read.content);
   }
   const exportedByFile = new Map<string, Set<string>>();
@@ -694,10 +747,10 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     const quote = quotes[qi]!;
     const span = locateQuote(contents.get(quote.path)!, quote.text);
     if (span === undefined) return reject("quote_not_found", `quote #${qi + 1} not found verbatim in ${quote.path}`, { quoteIndex: qi + 1 });
-    if (quoteContainsSecret(span.matchedText)) return reject("secret_in_quote", "a quote contains a secret");
+    if (quoteContainsSecret(span.matchedText)) return reject("secret_in_quote", `quote #${qi + 1} contains a secret`, { quoteIndex: qi + 1 });
     const witnessTokens = extractWitnessTokens(span.matchedText, exportedByFile.get(quote.path));
     if (witnessTokens.some((token) => token.includes("[redacted"))) {
-      return reject("secret_in_quote", "a quote contains a secret");
+      return reject("secret_in_quote", `quote #${qi + 1} contains a secret`, { quoteIndex: qi + 1 });
     }
     if (witnessTokens.length === 0) {
       return reject("low_specificity", `quote #${qi + 1} in ${quote.path} names no specific identifier or constant`, {
