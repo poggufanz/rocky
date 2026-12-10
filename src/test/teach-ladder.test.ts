@@ -302,7 +302,7 @@ test("defaultTeachNeighbor confines reads to workspace root and rejects traversa
   const outside = join(base, "outside");
   mkdirSync(srcDir, { recursive: true });
   mkdirSync(outside, { recursive: true });
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
 
   const helperFile = join(srcDir, "helper.ts");
   writeFileSync(helperFile, "export function helper() { return 42; }\n", "utf8");
@@ -344,4 +344,31 @@ test("defaultTeachNeighbor confines reads to workspace root and rejects traversa
     // File inside symlinked directory pointing outside must be refused
     assert.equal(readNeighbor("linked-outside/canary.ts"), undefined);
   }
+});
+
+test("defaultTeachNeighbor confines reads to root and rejects outside symlinks and ../ escapes", (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "rocky-neighbor-confine-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const root = join(parent, "repo");
+  mkdirSync(join(root, "src"), { recursive: true });
+  writeFileSync(join(root, "src", "ok.ts"), "export const ok = 1;\n");
+  writeFileSync(join(parent, "outside.ts"), "export const secret = 'NEIGHBOR_CANARY';\n");
+
+  const reader = defaultTeachNeighbor("src/entry.ts", root);
+  assert.equal(reader("src/ok.ts"), "export const ok = 1;\n");
+  assert.equal(reader("../outside.ts"), undefined);
+  assert.equal(reader(join(parent, "outside.ts")), undefined);
+
+  try {
+    symlinkSync(join(parent, "outside.ts"), join(root, "src", "link.ts"), "file");
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("symlinks require elevated privileges on this Windows host");
+      return;
+    }
+    throw error;
+  }
+
+  assert.equal(reader("src/link.ts"), undefined);
 });
