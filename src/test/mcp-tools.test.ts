@@ -315,6 +315,39 @@ test("teach_lookup refuses absolute, traversal, and symlink paths escaping works
   assert.equal(insideAbsRes.isError, undefined);
   assert.equal(insideAbsRes.structuredContent.match, "ladder");
   assert.doesNotMatch(JSON.stringify(insideAbsRes), /CANARY_OUTSIDE_WORKSPACE_9f3a/u);
+
+  if (symlinksCreated) {
+    // Absolute path through a symlinked ancestor alias of the canonical workspace
+    // (as happens with macOS /var -> /private/var or Windows 8.3 short paths) must work,
+    // while a direct symlink outside the workspace pointing inside must still be refused.
+    const workspaceAlias = join(base, "workspace-alias");
+    const externalLinkToInside = join(outside, "link-to-inside.ts");
+    let aliasCreated = false;
+    try {
+      symlinkSync(workspace, workspaceAlias);
+      symlinkSync(insideFile, externalLinkToInside);
+      aliasCreated = true;
+    } catch {
+      // Skip if symlink creation is unsupported on this host.
+    }
+    if (aliasCreated) {
+      const canonicalReg = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(() => []),
+        recallWithAi: disabledRecallWithAi,
+        cards: emptyCards,
+        workspaceRoot: realpathSync(workspace),
+      });
+      const aliasRes = await canonicalReg.call("teach_lookup", { path: join(workspaceAlias, "inside.ts"), line: 3 }, signal);
+      assert.equal(aliasRes.isError, undefined);
+      assert.equal(aliasRes.structuredContent.match, "ladder");
+      assert.doesNotMatch(JSON.stringify(aliasRes), /CANARY_OUTSIDE_WORKSPACE_9f3a/u);
+
+      const extLinkRes = await canonicalReg.call("teach_lookup", { path: externalLinkToInside, line: 3 }, signal);
+      assert.equal(extLinkRes.structuredContent.match, "empty");
+    }
+  }
 });
 
 test("teach_lookup forwards git provenance through the fifth projectExplain argument", async () => {

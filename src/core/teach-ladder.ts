@@ -1,6 +1,5 @@
-import { dirname, isAbsolute, resolve } from "node:path";
-import { canonicalWorkspaceRoot, readConfinedFileUtf8 } from "./anchor-status.js";
-import { isStrictlyUnder } from "./fs-safety.js";
+import { isAbsolute, resolve } from "node:path";
+import { canonicalWorkspaceRoot, readConfinedFileUtf8, resolveConfinedFileDir } from "./anchor-status.js";
 import { tokens } from "./fingerprint.js";
 import { gitProvenanceChain, pickaxeTouch, type Provenance } from "./git-diff.js";
 
@@ -39,13 +38,7 @@ export function defaultTeachNeighbor(
 ): (relPath: string) => string | undefined {
   const canonicalRoot = canonicalWorkspaceRoot(root);
   if (canonicalRoot === undefined) return () => undefined;
-  const rawRoot = resolve(root);
-  const resolvedFile = resolve(canonicalRoot, file);
-  const fileDir =
-    isStrictlyUnder(resolvedFile, canonicalRoot, process.platform) ||
-    isStrictlyUnder(resolvedFile, rawRoot, process.platform)
-      ? dirname(resolvedFile)
-      : undefined;
+  const fileDir = resolveConfinedFileDir(root, file);
 
   return (relPath: string): string | undefined => {
     if (typeof relPath !== "string" || relPath.length === 0 || relPath.includes("\0")) return undefined;

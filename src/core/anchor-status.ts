@@ -108,6 +108,53 @@ function realRoot(cwd: string): string | undefined {
 }
 
 /**
+ * Resolves `candidatePath` when it stays strictly inside `root` — either
+ * lexically under `root` / its canonical realpath, or for an absolute path
+ * whose canonical realpath resolves to a regular file strictly inside canonical
+ * `root` (such as macOS `/var` -> `/private/var` or Windows 8.3 short-name
+ * aliases). Rejects escaping paths and direct file symlinks.
+ */
+function resolveConfinedWorkspacePath(root: string, candidatePath: string): string | undefined {
+  if (typeof candidatePath !== "string" || candidatePath.length === 0 || candidatePath.includes("\0")) {
+    return undefined;
+  }
+  const canonicalRoot = canonicalWorkspaceRoot(root);
+  if (canonicalRoot === undefined) return undefined;
+  const rawRoot = resolve(root);
+  const resolvedCanonical = resolve(canonicalRoot, candidatePath);
+  if (isStrictlyUnder(resolvedCanonical, canonicalRoot, process.platform)) {
+    return resolvedCanonical;
+  }
+  const resolvedRaw = resolve(rawRoot, candidatePath);
+  if (isStrictlyUnder(resolvedRaw, rawRoot, process.platform)) {
+    return resolvedRaw;
+  }
+  if (!isAbsolute(candidatePath)) return undefined;
+  try {
+    const listed = lstatSync(resolvedCanonical, { bigint: true });
+    if (!regularDescriptorSafe(listed)) return undefined;
+    const realCandidate = realpathSync(resolvedCanonical);
+    if (!isStrictlyUnder(realCandidate, canonicalRoot, process.platform)) return undefined;
+    if (realCandidate !== resolvedCanonical) {
+      const realListed = lstatSync(realCandidate, { bigint: true });
+      if (!regularDescriptorSafe(realListed) || !sameFilesystemIdentity(listed, realListed)) return undefined;
+    }
+    return realCandidate;
+  } catch {
+    return undefined;
+  }
+}
+
+export function isConfinedWorkspacePath(root: string, candidatePath: string): boolean {
+  return resolveConfinedWorkspacePath(root, candidatePath) !== undefined;
+}
+
+export function resolveConfinedFileDir(root: string, file: string): string | undefined {
+  const confined = resolveConfinedWorkspacePath(root, file);
+  return confined === undefined ? undefined : dirname(confined);
+}
+
+/**
  * Bounded, no-follow UTF-8 read of a single regular file strictly inside the
  * canonical workspace root. Rejects paths escaping the root, symlinks,
  * symlinked ancestor directories escaping the root, non-regular files,
@@ -126,10 +173,10 @@ export function readConfinedFileUtf8(
   if (canonicalRoot === undefined) return undefined;
   const rawRoot = resolve(root);
   const candidate = resolve(canonicalRoot, candidatePath);
-  if (
-    !isStrictlyUnder(candidate, canonicalRoot, process.platform) &&
-    !isStrictlyUnder(candidate, rawRoot, process.platform)
-  ) {
+  const lexicallyInside =
+    isStrictlyUnder(candidate, canonicalRoot, process.platform) ||
+    isStrictlyUnder(resolve(rawRoot, candidatePath), rawRoot, process.platform);
+  if (!lexicallyInside && !isAbsolute(candidatePath)) {
     return undefined;
   }
   try {

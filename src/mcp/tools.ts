@@ -7,8 +7,7 @@ import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySn
 import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
 import { discoverRelatedAndRepoInvariants, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry } from "../core/dictionary.js";
-import { canonicalWorkspaceRoot, evaluateRationaleStanding, foldRationaleLifecycle, readConfinedFileUtf8, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
-import { isStrictlyUnder } from "../core/fs-safety.js";
+import { canonicalWorkspaceRoot, evaluateRationaleStanding, foldRationaleLifecycle, isConfinedWorkspacePath, readConfinedFileUtf8, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
 import { buildProblems, selectProblemEntries, type ProblemEntry } from "../core/attempts.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -933,16 +932,6 @@ function optionalProviderText(
 ): { value: string | undefined; valid: true } | { value: undefined; valid: false } {
   if (value === undefined) return { value: undefined, valid: true };
   return boundedProviderText(value, maximumChars, maximumBytes);
-}
-
-function isPathWithinWorkspace(path: string, rawRoot: string, canonicalRoot: string | undefined): boolean {
-  if (canonicalRoot === undefined || path.length === 0 || path.includes("\0")) return false;
-  const resolvedCanonical = resolve(canonicalRoot, path);
-  const resolvedRaw = resolve(rawRoot, path);
-  return (
-    isStrictlyUnder(resolvedCanonical, canonicalRoot, process.platform) ||
-    isStrictlyUnder(resolvedRaw, rawRoot, process.platform)
-  );
 }
 
 /** Bounded local file read for the teach ladder; escaping, symlinked, too-large, or missing files are a miss, never an error. */
@@ -2623,7 +2612,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               exposure: options.exposure, header: "", lines: [] as string[], evidence: "",
               match: "empty" as const, truncatedFields: [] as string[], truncated: false,
             };
-            if (workspaceRoot === undefined || !isPathWithinWorkspace(input.path, rawWorkspaceRoot, workspaceRoot)) {
+            if (workspaceRoot === undefined || !isConfinedWorkspacePath(rawWorkspaceRoot, input.path)) {
               return cappedResult(empty);
             }
             let fileText: string | undefined;
