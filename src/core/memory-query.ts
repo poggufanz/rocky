@@ -20,6 +20,7 @@ import {
   rationaleStandingPath,
   type AnchorStatus,
   type CachedFileRead,
+  type LifecycleState,
   type RationaleTier,
 } from "./anchor-status.js";
 import { invariantRationale, loadRepoInvariants, promotedInvariantIds, type InvariantNote } from "./invariants.js";
@@ -100,6 +101,7 @@ export interface KnowledgeSearchHit {
   /** Derived at read time by `searchKnowledgeWithStanding`; rationale hits only. */
   tier?: RationaleTier;
   anchorStatus?: AnchorStatus;
+  lifecycle?: LifecycleState;
   exclusiveWarning?: boolean;
   witnessMatched?: number;
   witnessTotal?: number;
@@ -942,6 +944,13 @@ export function searchKnowledgeWithStanding(
     ) hiddenStale += 1;
     const hidden = standing.hidden || promotedToRepo;
     if (hidden && input.includeAll !== true) continue;
+    const effectiveLifecycle: LifecycleState = promotedToRepo && !standing.lifecycle.promoted
+      ? { ...standing.lifecycle, promoted: true }
+      : standing.lifecycle;
+    const hasLifecycleSignal = effectiveLifecycle.retired
+      || effectiveLifecycle.accepted
+      || effectiveLifecycle.promoted
+      || effectiveLifecycle.supersededBy !== undefined;
     const standingPath = rationaleStandingPath(record);
     scored.push({
       hit: {
@@ -949,6 +958,7 @@ export function searchKnowledgeWithStanding(
         ...(standingPath === undefined ? {} : { standingPath }),
         tier: standing.tier,
         anchorStatus: standing.status,
+        ...(hasLifecycleSignal ? { lifecycle: effectiveLifecycle } : {}),
         exclusiveWarning: standing.exclusiveWarning,
         witnessMatched: standing.witnessMatched,
         witnessTotal: standing.witnessTotal,
