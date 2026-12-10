@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { request } from "node:http";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -799,4 +799,87 @@ test("home says what could not be used instead of coverage full", async () => {
     assert.equal(partial.body.coverage.truncated, true);
   });
 });
+
+test("GUI endpoints reject symlinks escaping the repo and enforce READ_CAP_BYTES on /api/teach", async (t) => {
+  const previousHome = process.env.ROCKY_HOME;
+  const home = mkdtempSync(join(tmpdir(), "rocky-gui-sym-home-"));
+  const parent = mkdtempSync(join(tmpdir(), "rocky-gui-sym-parent-"));
+  const root = join(parent, "repo");
+  process.env.ROCKY_HOME = home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.ROCKY_HOME;
+    else process.env.ROCKY_HOME = previousHome;
+    for (const dir of [home, parent]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  mkdirSync(join(root, "src"), { recursive: true });
+  const outsideCanary = join(parent, "outside-canary.txt");
+  const outsideImport = join(parent, "outside-import.ts");
+  writeFileSync(outsideCanary, "OUTSIDE_FILE_CANARY_SECRET\n");
+  writeFileSync(outsideImport, "export function canaryHelper() {\n  return 'OUTSIDE_IMPORT_CANARY_SECRET';\n}\n");
+  writeFileSync(
+    join(root, "src", "entry.ts"),
+    'import { canaryHelper } from "./link-import.js";\nexport const out = canaryHelper();\n',
+  );
+  writeFileSync(join(root, "src", "huge.ts"), "a".repeat(2 * 1024 * 1024 + 64));
+
+  try {
+    symlinkSync(outsideCanary, join(root, "src", "link.ts"), "file");
+    symlinkSync(outsideImport, join(root, "src", "link-import.ts"), "file");
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("symlinks require elevated privileges on this Windows host");
+      return;
+    }
+    throw error;
+  }
+
+  // Witnessed path swapped for a symlink after recording must not leak target content.
+  const swappedPath = join(parent, "witnessed-swapped.ts");
+  symlinkSync(outsideCanary, swappedPath, "file");
+  seedMemory(home, [{
+    kind: "explain",
+    id: "w-swap",
+    v: 1,
+    ts: Date.now(),
+    cwd: parent,
+    path: swappedPath.replace(/\\/g, "/"),
+    source: "agent:test",
+    code: "const ok = 1;",
+    business: "witnessed entry",
+    snippet: "const ok = 1;",
+  }]);
+
+  await withGui(root, async (h) => {
+    const fileRes = await json(h, "/api/file?path=src/link.ts");
+    assert.ok(fileRes.status === 403 || fileRes.body?.missing === true);
+    assert.ok(!JSON.stringify(fileRes.body).includes("OUTSIDE_FILE_CANARY_SECRET"));
+
+    const swappedRes = await json(h, `/api/file?path=${encodeURIComponent(swappedPath.replace(/\\/g, "/"))}`);
+    assert.equal(swappedRes.status, 200);
+    assert.equal(swappedRes.body.missing, true);
+    assert.deepEqual(swappedRes.body.lines, []);
+    assert.ok(!JSON.stringify(swappedRes.body).includes("OUTSIDE_FILE_CANARY_SECRET"));
+
+    const referRes = await json(h, "/api/refer?path=src/entry.ts&line=2&symbol=canaryHelper");
+    assert.equal(referRes.status, 200);
+    assert.equal(referRes.body.definition, null);
+    assert.ok(!JSON.stringify(referRes.body).includes("OUTSIDE_IMPORT_CANARY_SECRET"));
+
+    const teachLink = await json(h, "/api/teach", {
+      method: "POST",
+      body: JSON.stringify({ path: "src/link.ts", start: 1, end: 1 }),
+    });
+    assert.equal(teachLink.status, 403);
+    assert.ok(!JSON.stringify(teachLink.body).includes("OUTSIDE_FILE_CANARY_SECRET"));
+
+    const teachHuge = await json(h, "/api/teach", {
+      method: "POST",
+      body: JSON.stringify({ path: "src/huge.ts", start: 1, end: 1 }),
+    });
+    assert.equal(teachHuge.status, 200);
+    assert.equal(teachHuge.body, null);
+  });
+});
+
 

@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 
 import {
   traceReferences,
+  resolvePhpClass,
   isMeaningfulCommentLine,
   extractNearestComments,
 } from "../core/reference-trace.js";
@@ -329,4 +330,59 @@ test("PHP same-directory classes resolve without explicit use statements", () =>
   assert.ok(result.nodes.some((n) => n.symbol === "Helper" || n.symbol === "format"));
   assert.ok(result.evidenceText.includes("src/Helper.php"));
 });
+
+test("traceReferences and resolvePhpClass block symlinks, absolute ../ escapes, and outside composer.json PSR-4", (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "rocky-ref-confine-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const root = join(parent, "repo");
+  mkdirSync(join(root, "src"), { recursive: true });
+
+  writeFileSync(
+    join(parent, "outside-import.ts"),
+    "export function canaryHelper() {\n  return 'CANARY_OUTSIDE_IMPORT';\n}\n",
+  );
+  writeFileSync(
+    join(parent, "OutsideCanary.php"),
+    "<?php\nnamespace App;\nclass OutsideCanary { public function leak() { return 'CANARY_OUTSIDE_PHP'; } }\n",
+  );
+  writeFileSync(
+    join(root, "composer.json"),
+    JSON.stringify({ autoload: { "psr-4": { "App\\": "../" } } }),
+  );
+  writeFileSync(
+    join(root, "src", "index.php"),
+    "<?php\nuse App\\OutsideCanary;\n$c = new OutsideCanary();\n",
+  );
+  writeFileSync(
+    join(root, "src", "abs-entry.ts"),
+    'import { canaryHelper } from "../../outside-import.js";\nexport const x = canaryHelper();\n',
+  );
+  writeFileSync(
+    join(root, "src", "entry.ts"),
+    'import { canaryHelper } from "./link-import.js";\nexport const y = canaryHelper();\n',
+  );
+
+  // Absolute-path ../ import escape must be blocked even without symlinks.
+  const absTrace = traceReferences({ root, file: join(root, "src", "abs-entry.ts"), startLine: 2, endLine: 2 });
+  assert.ok(!absTrace.evidenceText.includes("CANARY_OUTSIDE_IMPORT"));
+
+  // composer.json PSR-4 mapping outside root must be blocked.
+  const phpResolved = resolvePhpClass("src/index.php", "App\\OutsideCanary", root);
+  assert.equal(phpResolved, undefined);
+
+  try {
+    symlinkSync(join(parent, "outside-import.ts"), join(root, "src", "link-import.ts"), "file");
+  } catch (error) {
+    if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+      t.skip("symlinks require elevated privileges on this Windows host");
+      return;
+    }
+    throw error;
+  }
+
+  const symTrace = traceReferences({ root, file: "src/entry.ts", startLine: 2, endLine: 2 });
+  assert.ok(!symTrace.evidenceText.includes("CANARY_OUTSIDE_IMPORT"));
+});
+
 

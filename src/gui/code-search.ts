@@ -15,10 +15,11 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { basename, dirname, extname } from "node:path";
 
 import { queryTokens, retrievalTokens, similarity } from "../core/fingerprint.js";
+import { readRegularFileBounded, regularDescriptorSafe } from "../core/fs-safety.js";
 import { GIT_DIFF_MAX_BYTES, GIT_DIFF_TIMEOUT_MS } from "../core/git-diff.js";
 import { redactSecretsAtBoundary } from "../core/redact.js";
 import {
@@ -153,19 +154,13 @@ export const defaultCodeScanIo: CodeScanIo = {
   },
   statSize: (full) => {
     try {
-      const info = statSync(full);
-      return info.isFile() ? info.size : undefined;
+      const info = lstatSync(full);
+      return regularDescriptorSafe(info) ? info.size : undefined;
     } catch {
       return undefined;
     }
   },
-  readText: (full) => {
-    try {
-      return readFileSync(full, "utf8");
-    } catch {
-      return undefined;
-    }
-  },
+  readText: (full) => readRegularFileBounded(full, CODE_MAX_FILE_BYTES),
 };
 
 export interface RepoScan {
