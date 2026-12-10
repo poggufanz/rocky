@@ -1,0 +1,78 @@
+name: Benchmarks
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  node-benchmarks:
+    name: benchmarks / node 22 (ubuntu)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'perf')
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Prepare scorecard directory
+        run: mkdir -p "${{ runner.temp }}/benchmark-scorecards"
+      - name: Run warm-reads benchmark
+        env:
+          NODE_OPTIONS: --require ${{ github.workspace }}/test/fixtures/throw-fetch.cjs
+        run: |
+          set -o pipefail
+          npm run benchmark:warm-reads | tee "${{ runner.temp }}/benchmark-scorecards/warm-reads.json"
+      - name: Run attempts benchmark
+        env:
+          NODE_OPTIONS: --require ${{ github.workspace }}/test/fixtures/throw-fetch.cjs
+        run: |
+          set -o pipefail
+          npm run benchmark:attempts | tee "${{ runner.temp }}/benchmark-scorecards/attempts.json"
+      - name: Run MCP benchmark
+        env:
+          NODE_OPTIONS: --require ${{ github.workspace }}/test/fixtures/throw-fetch.cjs
+        run: npm run benchmark:mcp -- --output "${{ runner.temp }}/benchmark-scorecards/mcp.json"
+      - name: Run memory-query benchmark
+        env:
+          NODE_OPTIONS: --require ${{ github.workspace }}/test/fixtures/throw-fetch.cjs
+        run: |
+          set -o pipefail
+          npm run benchmark:memory-query | tee "${{ runner.temp }}/benchmark-scorecards/memory-query.json"
+      - name: Run memory-budget benchmark
+        env:
+          NODE_OPTIONS: --require ${{ github.workspace }}/test/fixtures/throw-fetch.cjs
+        run: |
+          set -o pipefail
+          npm run benchmark:memory-budget | tee "${{ runner.temp }}/benchmark-scorecards/memory-budget.json"
+      - name: Upload benchmark scorecards
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: benchmark-scorecards
+          path: ${{ runner.temp }}/benchmark-scorecards/*.json
+          if-no-files-found: ignore
+
+  rust-benchmarks:
+    name: benchmarks / rust release (ubuntu)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'perf')
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+      - name: Run rockyd release latency test
+        run: cargo test --release -p rockyd --test cards_engine typical_load_under_500ms -- --ignored --nocapture

@@ -154,14 +154,18 @@ impl GraceEntry {
         (!timeline.is_empty() || entries.is_empty()).then_some(timeline)
     }
 
-    fn scrub_tool_text(&mut self) {
+    fn scrub_tool_text(&mut self) -> bool {
+        let mut changed = !self.tool_text_scrubbed;
         self.tool_text_scrubbed = true;
-        if let Some(action) = &mut self.agent.action {
-            action.command = None;
+        if let Some(action) = &mut self.agent.action
+            && action.command.take().is_some()
+        {
+            changed = true;
         }
-        if !self.agent.key.agent_id.is_empty() {
-            self.agent.description = None;
+        if !self.agent.key.agent_id.is_empty() && self.agent.description.take().is_some() {
+            changed = true;
         }
+        changed
     }
 }
 
@@ -176,10 +180,14 @@ struct SelectedGrace {
     timeline: Option<Vec<TimelineEntry>>,
 }
 
-fn scrub_timeline(entries: &mut [TimelineEntry]) {
+fn scrub_timeline(entries: &mut [TimelineEntry]) -> bool {
+    let mut changed = false;
     for entry in entries {
-        entry.text = None;
+        if entry.text.take().is_some() {
+            changed = true;
+        }
     }
+    changed
 }
 
 impl LiveSelection {
@@ -192,27 +200,32 @@ impl LiveSelection {
     }
 
     /// Pin the selected turn before the model changes, and accept replies while it is current.
+    /// Returns whether the pinned grace state changed.
     pub(crate) fn track_grace(
         &mut self,
         linger: &SessionLinger,
         model: &Model,
         now_ms: u64,
         msg: Option<&ServerMsg>,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         let entry = self.list_grace(linger, now_ms);
         if let Some(grace) = &mut self.grace {
             if !linger.capture_tool_text {
-                grace.entry.scrub_tool_text();
+                changed |= grace.entry.scrub_tool_text();
                 if model.settings().is_none_or(|settings| settings.tool_text)
                     && let Some(timeline) = &mut grace.timeline
                 {
-                    scrub_timeline(timeline);
+                    changed |= scrub_timeline(timeline);
                 }
             }
             let current = entry.filter(|entry| entry.same_turn(&grace.entry));
-            if !linger.capture_prompts || current.is_some_and(|entry| entry.agent.prompt.is_none())
+            if (!linger.capture_prompts
+                || current.is_some_and(|entry| entry.agent.prompt.is_none()))
+                && grace.entry.agent.prompt.is_some()
             {
                 grace.entry.agent.prompt = None;
+                changed = true;
             }
             // An empty reply may come from a daemon that has already dropped the agent.
             if current.is_some()
@@ -230,7 +243,10 @@ impl LiveSelection {
                 {
                     scrub_timeline(&mut timeline);
                 }
-                grace.timeline = Some(timeline);
+                if grace.timeline.as_ref() != Some(&timeline) {
+                    grace.timeline = Some(timeline);
+                    changed = true;
+                }
             }
         } else if let Some(entry) = entry {
             let mut timeline = model
@@ -248,7 +264,9 @@ impl LiveSelection {
                 entry: entry.clone(),
                 timeline,
             });
+            changed = true;
         }
+        changed
     }
 
     fn list_grace<'a>(&self, linger: &'a SessionLinger, now_ms: u64) -> Option<&'a GraceEntry> {

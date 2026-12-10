@@ -175,10 +175,13 @@ impl DeskView {
     ///
     /// The shown note is re-filtered only when a dictionary actually arrived, not on every
     /// inbox message.
-    pub(super) fn on_glossary_msg(&mut self, msg: &ServerMsg) {
+    pub(super) fn on_glossary_msg(&mut self, msg: &ServerMsg) -> bool {
         if apply_glossary_msg(&mut self.syntax_glossary, self.block_diff.as_mut(), msg) {
             self.syntax_notes
                 .prune_glossary(&self.syntax_glossary, now_ms());
+            true
+        } else {
+            false
         }
     }
 
@@ -186,10 +189,15 @@ impl DeskView {
     ///
     /// The live setting is authoritative on Desk too: a settings update or snapshot that turns
     /// it off prunes the shown candidate, and no note is admitted until it comes back on.
-    pub(super) fn on_syntax_msg(&mut self, msg: &ServerMsg, surface: WindowSurface, now: u64) {
-        end_shown_turn(&mut self.syntax_notes, msg, now);
+    pub(super) fn on_syntax_msg(
+        &mut self,
+        msg: &ServerMsg,
+        surface: WindowSurface,
+        now: u64,
+    ) -> bool {
+        let mut dirty = end_shown_turn(&mut self.syntax_notes, msg, now);
         let enabled = live_notes_enabled(self.ctl.model.settings());
-        apply_live_setting(&mut self.syntax_notes, msg, enabled, now);
+        dirty |= apply_live_setting(&mut self.syntax_notes, msg, enabled, now);
         match msg {
             ServerMsg::Card { item } if item.status != CardStatus::Open => {
                 self.syntax_notes.mark_card_known(&item.card_id, now);
@@ -201,7 +209,7 @@ impl DeskView {
             }
             ServerMsg::SyntaxNote { note } => {
                 let live = self.live_activity_keys(now, surface.width);
-                admit_live_note(
+                dirty |= admit_live_note(
                     &mut self.syntax_notes,
                     note,
                     &live,
@@ -213,6 +221,7 @@ impl DeskView {
             }
             _ => {}
         }
+        dirty
     }
 
     /// Confirms a presented panel frame, then drops a note whose row, turn, or window is gone.

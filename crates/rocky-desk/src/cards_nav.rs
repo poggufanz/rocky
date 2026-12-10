@@ -207,6 +207,13 @@ pub fn on_reconnect(
     out
 }
 
+/// Outcome of routing one card-related server message through the list, detail, and diff models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CardMsgOutcome {
+    pub(crate) any_changed: bool,
+    pub(crate) detail_changed: bool,
+}
+
 /// Routes card-related server messages into the list, detail, and diff models.
 pub fn route_card_msg(
     msg: &ServerMsg,
@@ -216,12 +223,27 @@ pub fn route_card_msg(
     diff: &mut Option<DiffModel>,
     lang: UiLang,
 ) -> bool {
+    route_card_msg_outcome(msg, view, cards, detail, diff, lang).any_changed
+}
+
+/// Routes card-related server messages and reports whether detail or diff state mutated.
+pub(crate) fn route_card_msg_outcome(
+    msg: &ServerMsg,
+    view: &mut View,
+    cards: &mut CardsModel,
+    detail: &mut Option<DetailModel>,
+    diff: &mut Option<DiffModel>,
+    lang: UiLang,
+) -> CardMsgOutcome {
     match msg {
         ServerMsg::Snapshot { settings, .. } => {
-            if let Some(diff) = diff.as_mut() {
-                diff.on_reconnect_settings(settings.syntax_notes_in_diff);
+            let detail_changed = diff
+                .as_mut()
+                .is_some_and(|diff| diff.on_reconnect_settings(settings.syntax_notes_in_diff));
+            CardMsgOutcome {
+                any_changed: false,
+                detail_changed,
             }
-            false
         }
         ServerMsg::Cards {
             id,
@@ -229,6 +251,7 @@ pub fn route_card_msg(
             next,
             translations,
         } => {
+            let mut detail_changed = false;
             if cards.on_cards(*id, items.clone(), next.clone(), translations.clone())
                 && let Some(d) = detail.as_mut()
                 && let Some(item) = cards
@@ -236,20 +259,31 @@ pub fn route_card_msg(
                     .iter()
                     .find(|item| item.card_id == d.card_id())
                 && d.observe_revision(item)
-                && *view == View::BlockDiff
             {
-                back_from_diff(view, diff);
+                detail_changed = true;
+                if *view == View::BlockDiff {
+                    back_from_diff(view, diff);
+                }
             }
-            true
+            CardMsgOutcome {
+                any_changed: true,
+                detail_changed,
+            }
         }
         ServerMsg::Card { item } => {
             cards.on_push(item.clone());
-            if detail.as_mut().is_some_and(|d| d.observe_revision(item)) && *view == View::BlockDiff
-            {
-                // The same sequence can point at a different block after a revision.
-                back_from_diff(view, diff);
+            let mut detail_changed = false;
+            if detail.as_mut().is_some_and(|d| d.observe_revision(item)) {
+                detail_changed = true;
+                if *view == View::BlockDiff {
+                    // The same sequence can point at a different block after a revision.
+                    back_from_diff(view, diff);
+                }
             }
-            true
+            CardMsgOutcome {
+                any_changed: true,
+                detail_changed,
+            }
         }
         ServerMsg::CardDetail {
             id,
@@ -272,27 +306,48 @@ pub fn route_card_msg(
                     pending.clone(),
                     lang,
                 );
-                return true;
+                return CardMsgOutcome {
+                    any_changed: true,
+                    detail_changed: true,
+                };
             }
-            false
+            CardMsgOutcome::default()
         }
         ServerMsg::RelatedAttempts {
             card_id,
             rev,
             items,
-        } => detail
-            .as_mut()
-            .is_some_and(|d| d.on_related(card_id, *rev, items)),
-        ServerMsg::QuoteTranslated { card_id, item } => detail
-            .as_mut()
-            .is_some_and(|d| d.on_translated(card_id, item)),
+        } => {
+            let changed = detail
+                .as_mut()
+                .is_some_and(|d| d.on_related(card_id, *rev, items));
+            CardMsgOutcome {
+                any_changed: changed,
+                detail_changed: changed,
+            }
+        }
+        ServerMsg::QuoteTranslated { card_id, item } => {
+            let changed = detail
+                .as_mut()
+                .is_some_and(|d| d.on_translated(card_id, item));
+            CardMsgOutcome {
+                any_changed: changed,
+                detail_changed: changed,
+            }
+        }
         ServerMsg::QuoteSettled {
             card_id,
             quote_key,
             to,
-        } => detail
-            .as_mut()
-            .is_some_and(|d| d.on_settled(card_id, quote_key, *to)),
+        } => {
+            let changed = detail
+                .as_mut()
+                .is_some_and(|d| d.on_settled(card_id, quote_key, *to));
+            CardMsgOutcome {
+                any_changed: changed,
+                detail_changed: changed,
+            }
+        }
         ServerMsg::BlockDiff {
             id,
             lines,
@@ -304,13 +359,19 @@ pub fn route_card_msg(
                 && df.pending_id() == Some(*id)
             {
                 df.on_diff(*id, lines.clone(), *page, *pages, *missing);
-                return true;
+                return CardMsgOutcome {
+                    any_changed: true,
+                    detail_changed: true,
+                };
             }
-            false
+            CardMsgOutcome::default()
         }
         ServerMsg::Ack { id, ok, .. } => {
             if cards.on_ack(*id, *ok) {
-                return true;
+                return CardMsgOutcome {
+                    any_changed: true,
+                    detail_changed: false,
+                };
             }
             if let Some(d) = detail.as_mut()
                 && d.pending_id() == Some(*id)
@@ -319,7 +380,10 @@ pub fn route_card_msg(
                 if d.reopened_not_found() {
                     back_from_detail(view, detail, diff);
                 }
-                return true;
+                return CardMsgOutcome {
+                    any_changed: true,
+                    detail_changed: true,
+                };
             }
             if let Some(df) = diff.as_mut()
                 && df.pending_id() == Some(*id)
@@ -328,11 +392,14 @@ pub fn route_card_msg(
                 if df.reopened_not_found() {
                     back_from_detail(view, detail, diff);
                 }
-                return true;
+                return CardMsgOutcome {
+                    any_changed: true,
+                    detail_changed: true,
+                };
             }
-            false
+            CardMsgOutcome::default()
         }
-        _ => false,
+        _ => CardMsgOutcome::default(),
     }
 }
 

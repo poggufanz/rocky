@@ -200,12 +200,15 @@ impl DiffModel {
     }
 
     /// Use the first page on reconnect if the saved preference changed pagination.
-    pub fn on_reconnect_settings(&mut self, syntax_notes: bool) {
+    pub fn on_reconnect_settings(&mut self, syntax_notes: bool) -> bool {
         if self.set_syntax_notes_enabled(syntax_notes) {
             self.page = 0;
             self.known_pages = None;
             self.pending_id = None;
             self.state = DiffState::Loading;
+            true
+        } else {
+            false
         }
     }
 

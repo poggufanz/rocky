@@ -13,6 +13,7 @@ import {
   queryRecentFailures,
   queryStats,
   recentUnresolvedFailures,
+  retrievalEvidenceTokens,
   searchKnowledge,
   whyFile,
   whyFileEvidence,
@@ -1586,6 +1587,81 @@ test("an unproven legacy record's excerpt never becomes retrieval evidence", () 
     excerpt: "generic signature text and a distinctive-excerpt-only-word",
   };
   assert.deepEqual(queryRecall([record], { query: "distinctive-excerpt-only-word" }), []);
+});
+
+test("retrievalEvidenceTokens preserves slashless commands, path segments, and v2 excerpts identically", () => {
+  const slashless: FailureRecord = {
+    kind: "failure", id: "ev-slashless", ts: 100, cwd: "/work", cmd: "npm run build-widget",
+    exitCode: 1, fingerprint: "0000000000000001", fingerprintV: 2,
+    signature: ["error compiling widget"], excerpt: "missing-excerpt-symbol",
+  };
+  const slashlessTokens = retrievalEvidenceTokens(slashless);
+  assert.ok(slashlessTokens.has("build-widget") && slashlessTokens.has("widget"));
+  assert.ok(slashlessTokens.has("missing-excerpt-symbol"));
+
+  const withPath: FailureRecord = {
+    kind: "failure", id: "ev-path", ts: 101, cwd: "/work", cmd: "node ./scripts/deploy-canary.mjs",
+    exitCode: 1, fingerprint: "0000000000000002", fingerprintV: 2,
+    signature: ["error running script"], excerpt: "canary-timeout",
+  };
+  const pathTokens = retrievalEvidenceTokens(withPath);
+  assert.ok(pathTokens.has("deploy-canary.mjs") && pathTokens.has("canary"));
+  assert.ok(pathTokens.has("canary-timeout"));
+
+  const withBackslash: FailureRecord = {
+    kind: "failure", id: "ev-win-path", ts: 102, cwd: "C:\\work", cmd: "type C:\\proj\\alpha-beta\\run.cmd",
+    exitCode: 1, fingerprint: "0000000000000003", fingerprintV: 2,
+    signature: ["file not found"], excerpt: "win-excerpt-clue",
+  };
+  const winTokens = retrievalEvidenceTokens(withBackslash);
+  assert.ok(winTokens.has("alpha-beta") && winTokens.has("run.cmd") && winTokens.has("win-excerpt-clue"));
+});
+
+test("rareFrequency cap preserves exact rare-token floor at the boundary of 8 vs 9 distinct fingerprints", () => {
+  // With 200 candidates, rareFrequency = min(8, max(2, ceil(200 * 0.05))) = 8.
+  // Each candidate has 30 padding tokens so a single-token Jaccard score is
+  // 1 / 31 ~= 0.032 < 0.05; only the rare-token floor (0.06) makes it visible.
+  const makePadding = (seed: number) =>
+    Array.from({ length: 30 }, (_, index) => `padword${seed}x${index}`).join(" ");
+  const makeRecord = (id: string, fp: string, token: string, seed: number): FailureRecord => ({
+    kind: "failure",
+    id,
+    ts: 1000 + seed,
+    cwd: "/work/rare-cap",
+    cmd: `cmd-${seed}`,
+    exitCode: 1,
+    fingerprint: fp,
+    fingerprintV: 2,
+    signature: [`${token} ${makePadding(seed)}`],
+    excerpt: "",
+  });
+
+  const filler: FailureRecord[] = Array.from({ length: 180 }, (_, index) =>
+    makeRecord(`filler-${index}`, (1000 + index).toString(16).padStart(16, "0"), "unrelated", index),
+  );
+
+  // Exactly 8 distinct fingerprints (plus duplicate occurrences of the same key) -> rare (<= 8) -> visible.
+  const atBoundary: FailureRecord[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    const fp = (100 + i).toString(16).padStart(16, "0");
+    atBoundary.push(makeRecord(`rare-at-${i}-a`, fp, "boundaryrare", 200 + i));
+    // Duplicate canonical fingerprint must not inflate distinct document frequency past 8.
+    atBoundary.push(makeRecord(`rare-at-${i}-b`, fp, "boundaryrare", 300 + i));
+  }
+  const atBoundaryHits = queryRecall([...filler, ...atBoundary], { query: "boundaryrare", limit: 20 });
+  assert.equal(atBoundaryHits.length, 8);
+  assert.ok(atBoundaryHits.every((hit) => hit.score === 0.06));
+
+  // 9 distinct fingerprints (and 20 distinct fingerprints) -> above rareFrequency (8) -> not boosted.
+  const aboveBoundary: FailureRecord[] = Array.from({ length: 9 }, (_, i) =>
+    makeRecord(`rare-above-${i}`, (400 + i).toString(16).padStart(16, "0"), "aboveboundary", 400 + i),
+  );
+  assert.deepEqual(queryRecall([...filler, ...aboveBoundary], { query: "aboveboundary", limit: 20 }), []);
+
+  const wayAboveBoundary: FailureRecord[] = Array.from({ length: 20 }, (_, i) =>
+    makeRecord(`rare-way-${i}`, (500 + i).toString(16).padStart(16, "0"), "wayaboveboundary", 500 + i),
+  );
+  assert.deepEqual(queryRecall([...filler, ...wayAboveBoundary], { query: "wayaboveboundary", limit: 20 }), []);
 });
 
 test("searchKnowledge retrieves standalone rationale and explain records by text and files", () => {
