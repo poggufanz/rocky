@@ -152,9 +152,15 @@ test("cancelled MCP local-AI request leaves all state untouched and never emits 
 
     const statsLine = await withTimeout(lines.next(), "stats response");
     assert.equal(statsLine.done, false);
-    const stats = JSON.parse(statsLine.value ?? "") as { id: string; result?: { structuredContent?: { failures?: number } } };
+    const stats = JSON.parse(statsLine.value ?? "") as {
+      id: string;
+      result?: { content?: readonly [{ type: "text"; text: string }]; structuredContent?: unknown };
+    };
     assert.equal(stats.id, "stats-after-cancel");
-    assert.equal(stats.result?.structuredContent?.failures, 2);
+    assert.ok(stats.result !== undefined);
+    assert.equal("structuredContent" in stats.result, false);
+    const statsPayload = JSON.parse(stats.result.content?.[0]?.text ?? "{}") as { failures?: number };
+    assert.equal(statsPayload.failures, 2);
 
     const exit = await stopChild(child, closed);
     closedByTest = true;

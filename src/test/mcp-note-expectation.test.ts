@@ -82,6 +82,14 @@ function result(response: JsonRpcResponse | undefined) {
   return response.result;
 }
 
+function wirePayload(response: JsonRpcResponse | undefined): Record<string, unknown> {
+  const res = result(response);
+  assert.equal("structuredContent" in res, false);
+  const content = res.content as readonly [{ type: "text"; text: string }];
+  assert.ok(Array.isArray(content) && content.length === 1 && content[0]?.type === "text");
+  return JSON.parse(content[0].text) as Record<string, unknown>;
+}
+
 function invalidParams(id: number) {
   return { jsonrpc: "2.0", id, error: { code: JSON_RPC_ERROR.INVALID_PARAMS, message: "Invalid params" } };
 }
@@ -117,7 +125,7 @@ test("note_expectation enforces field names, identifier syntax, and text and com
   server.accept(modern(10, "tools/call", noteParams(boundary)));
   await server.whenIdle();
   invalid.forEach((_, i) => assert.deepEqual(responses.find(({ id }) => id === i), invalidParams(i)));
-  assert.deepEqual(result(responses.find(({ id }) => id === 10)).structuredContent, {
+  assert.deepEqual(wirePayload(responses.find(({ id }) => id === 10)), {
     recorded: true, id: "rationale-example", linkedFailure: true, notice,
   });
   assert.deepEqual(broker.calls, [{ ...boundary, agent: "generic" }]);
@@ -134,7 +142,7 @@ test("legacy initialize supplies the Claude label and sanitized calls project th
   server.accept({ jsonrpc: "2.0", id: 2, method: "tools/call", params: noteParams() });
   await server.whenIdle();
   assert.deepEqual(broker.calls, [{ ...noteArgs, agent: "claude-code" }]);
-  assert.deepEqual(result(responses.find(({ id }) => id === 2)).structuredContent, {
+  assert.deepEqual(wirePayload(responses.find(({ id }) => id === 2)), {
     recorded: true, id: "[redacted]", linkedFailure: true, notice,
   });
 });
@@ -149,7 +157,7 @@ test("modern client names persist until another request provides a name", async 
   server.accept(modern(5, "tools/list", {}, "unrecognized client"));
   server.accept(modern(6, "tools/call", noteParams({ text: "remember list" })));
   await server.whenIdle();
-  for (const id of [1, 3, 4, 6]) assert.equal(result(responses.find((response) => response.id === id)).structuredContent !== undefined, true);
+  for (const id of [1, 3, 4, 6]) assert.equal(wirePayload(responses.find((response) => response.id === id)).recorded, true);
   assert.deepEqual(broker.calls, [
     { text: "no name", agent: "generic" },
     { text: "remember discover", agent: "codex" },
@@ -162,7 +170,7 @@ test("an enabled tool without a broker gives a broker_failed result", async () =
   const { server, responses } = messageServer(registry(true));
   server.accept(modern(1, "tools/call", noteParams()));
   await server.whenIdle();
-  assert.deepEqual(result(responses[0]).structuredContent, { ...brokerFailed, notice });
+  assert.deepEqual(wirePayload(responses[0]), { ...brokerFailed, notice });
 });
 
 function brokerOptions(mode: string) {
@@ -349,7 +357,7 @@ test("GitLab tokens in expectations stay out of memory, CLI output, and both MCP
       name: "attempt_history", arguments: { fingerprint: failure.fingerprint },
     }));
     await server.whenIdle();
-    const { entries } = result(responses[0]).structuredContent as { entries: ProjectedProblemEntry[] };
+    const { entries } = wirePayload(responses[0]) as { entries: ProjectedProblemEntry[] };
     assert.equal(JSON.stringify(responses).includes(token), false);
     const [expectation] = entries[0]!.attempts[0]!.expectations!;
     const redaction = exposure === "raw" ? "[redacted gitlab token]" : "[redacted]";
@@ -389,7 +397,7 @@ test("runMcpStdio writes one MCP rationale through the CLI and reads it as testi
     input.write(JSON.stringify(message) + "\n");
     const line = await reader.next();
     assert.equal(line.done, false);
-    return result(JSON.parse(line.value) as JsonRpcResponse).structuredContent;
+    return wirePayload(JSON.parse(line.value) as JsonRpcResponse);
   }
   try {
     const note = await request(modern(1, "tools/call", noteParams(), "Codex CLI"));

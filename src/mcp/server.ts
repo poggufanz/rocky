@@ -51,6 +51,15 @@ function unexpectedDetail(error: unknown): string {
   return String(error);
 }
 
+function toolDeclaresOutputSchema(tools: McpToolRegistry, name: string): boolean {
+  const definition = tools.list().find((entry) => entry.name === name);
+  return definition?.outputSchema !== undefined;
+}
+
+function wireStructuredContentEnabled(): boolean {
+  return process.env.ROCKY_MCP_WIRE_STRUCTURED_CONTENT === "1";
+}
+
 function requestResult(
   routed: Extract<RoutedMessage, { kind: "request" }>,
   tools: McpToolRegistry,
@@ -78,8 +87,14 @@ function requestResult(
       return { tools: tools.list() };
     case "tools/call": {
       if (typeof routed.params.name !== "string") throw new McpInvalidParamsError("invalid params");
+      const toolName = routed.params.name;
       const args = routed.params.arguments === undefined ? {} : routed.params.arguments;
-      return tools.call(routed.params.name, args, signal, context).then((result) => ({ ...result }));
+      const keepStructured = wireStructuredContentEnabled() || toolDeclaresOutputSchema(tools, toolName);
+      return tools.call(toolName, args, signal, context).then((result) => {
+        if (keepStructured) return { ...result };
+        const { structuredContent: _omitted, ...wireResult } = result;
+        return wireResult;
+      });
     }
   }
 }

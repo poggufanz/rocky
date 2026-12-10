@@ -305,3 +305,79 @@ test("isolated real rocky MCP child process passes catalog health", { timeout: 1
   assert.equal(result.healthy, true, result.detail);
   assert.equal(result.era, "modern");
 });
+
+test("MCP catalog exports frozen optionalTools and health accepts core read tools without optional or write tools", async (t) => {
+  const { optionalTools, writeTools, tools } = MCP_TOOL_CATALOG_CONTRACT;
+  assert.equal(Object.isFrozen(optionalTools), true);
+  assert.deepEqual([...optionalTools], [
+    "recall_with_ai",
+    "activity_recent",
+    "activity_for_file",
+    "bundles_list",
+    "bundle_get",
+    "session_timeline",
+  ]);
+  const optionalSet = new Set<string>([...optionalTools, ...writeTools]);
+  const coreReadTools = tools.filter((name) => !optionalSet.has(name));
+  assert.deepEqual(coreReadTools, [
+    "recall",
+    "recent_failures",
+    "stats",
+    "search_knowledge",
+    "fetch_record",
+    "why_file",
+    "teach_lookup",
+    "attempt_history",
+  ]);
+
+  for (const [era, runner] of [["modern", fakeModernRunner], ["legacy", fakeLegacyRunner]] as const) {
+    await t.test(era, async () => {
+      const coreOnly = await checkMcpRegistration(registration, runner(coreReadTools), 250);
+      assert.equal(coreOnly.healthy, true, coreOnly.detail);
+      assert.equal(coreOnly.era, era);
+
+      const missingCore = await checkMcpRegistration(
+        registration,
+        runner(coreReadTools.filter((name) => name !== "why_file")),
+        250,
+      );
+      assert.equal(missingCore.healthy, false);
+      assert.equal(missingCore.era, era);
+    });
+  }
+});
+
+test("createToolRegistry gates listening and AI tools when disabled and rejects disabled calls while keeping in-process structuredContent", async () => {
+  const gated = createToolRegistry({
+    writeToolsEnabled: false,
+    listeningToolsEnabled: false,
+    aiToolsEnabled: false,
+    exposure: "sanitized",
+    memory: {
+      recall: () => [],
+      recentFailures: () => [],
+      stats: () => ({ failures: 1, fixEvents: 0, resolved: 0, unresolved: 1 }),
+      searchKnowledge: () => [],
+      fetchRecord: () => undefined,
+      whyFile: () => [],
+    },
+    recallWithAi: disabledRecallWithAi,
+  });
+  const names = gated.list().map((d) => d.name);
+  assert.deepEqual(names, [
+    "recall",
+    "recent_failures",
+    "stats",
+    "search_knowledge",
+    "fetch_record",
+    "why_file",
+    "teach_lookup",
+    "attempt_history",
+  ]);
+  const signal = new AbortController().signal;
+  await assert.rejects(() => gated.call("recall_with_ai", { query: "x" }, signal), /unknown tool/);
+  await assert.rejects(() => gated.call("activity_recent", { repo: "/work/repo" }, signal), /unknown tool/);
+  const stats = await gated.call("stats", {}, signal);
+  assert.equal(stats.structuredContent.failures, 1);
+  assert.deepEqual(JSON.parse(stats.content[0].text), stats.structuredContent);
+});

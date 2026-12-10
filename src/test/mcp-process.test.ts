@@ -144,7 +144,14 @@ class McpCliProcess {
   private readonly stderrChunks: Buffer[] = [];
   private readonly closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
-  constructor(home: string, exposure = "sanitized", preload?: string, writeSetting?: "off", proposeRuleSetting?: "off") {
+  constructor(
+    home: string,
+    exposure = "sanitized",
+    preload?: string,
+    writeSetting?: "off",
+    proposeRuleSetting?: "off",
+    extraEnv: Record<string, string | undefined> = {},
+  ) {
     this.child = spawn(process.execPath, [
       ...(preload === undefined ? [] : ["--require", preload]),
       cli, "mcp",
@@ -156,6 +163,7 @@ class McpCliProcess {
         ROCKY_MCP_EXPOSURE: exposure,
         ROCKY_MCP_WRITE: writeSetting,
         ...(proposeRuleSetting === undefined ? {} : { ROCKY_PROPOSE_RULE: proposeRuleSetting }),
+        ...extraEnv,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -237,15 +245,18 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 
 function assertToolCatalog(response: JsonRpcResponse): void {
   assert.deepEqual((response.result?.tools as { name: string }[]).map((tool) => tool.name), [
-    "recall", "recent_failures", "stats", "recall_with_ai", "search_knowledge", "fetch_record", "why_file", "teach_lookup",
-    "activity_recent", "activity_for_file", "bundles_list", "bundle_get", "session_timeline", "attempt_history", "note_expectation", "propose_rule",
+    "recall", "recent_failures", "stats", "search_knowledge", "fetch_record", "why_file", "teach_lookup",
+    "attempt_history", "note_expectation", "propose_rule",
   ]);
   assert.equal(JSON.stringify(response).includes('"cwd"'), false);
 }
 
 function structured(response: JsonRpcResponse): Record<string, unknown> {
   assert.ok(response.result !== undefined, JSON.stringify(response));
-  const value = response.result.structuredContent;
+  assert.equal("structuredContent" in response.result, false, "wire tools/call must omit structuredContent by default");
+  const content = response.result.content as readonly [{ type: "text"; text: string }];
+  assert.ok(Array.isArray(content) && content.length === 1 && content[0]?.type === "text");
+  const value = JSON.parse(content[0].text) as unknown;
   assert.equal(typeof value, "object");
   assert.notEqual(value, null);
   return value as Record<string, unknown>;
@@ -255,7 +266,6 @@ const calls = [
   ["recall", { query: "missing module" }],
   ["recent_failures", {}],
   ["stats", {}],
-  ["recall_with_ai", { query: "missing module" }],
   ["search_knowledge", { query: "missing module" }],
   ["fetch_record", { id: "fixture-failure-resolved" }],
   ["why_file", { path: "src/app.css", limit: 1 }],
@@ -279,7 +289,14 @@ test("compiled CLI serves modern discovery, listing, and every read-only tool wi
     responses.set(name, await server.request(modernRequest(`modern-${name}`, "tools/call", { name, arguments: args })));
   }
   assert.equal((structured(responses.get("stats")!).failures), 2);
-  assert.equal(structured(responses.get("recall_with_ai")!).aiStatus, "disabled");
+  const disabledAi = await server.request(modernRequest("modern-ai-disabled", "tools/call", {
+    name: "recall_with_ai", arguments: { query: "missing module" },
+  }));
+  assert.deepEqual(disabledAi.error, { code: -32602, message: "Invalid params" });
+  const disabledListening = await server.request(modernRequest("modern-listening-disabled", "tools/call", {
+    name: "activity_recent", arguments: { repo: "/work/repo" },
+  }));
+  assert.deepEqual(disabledListening.error, { code: -32602, message: "Invalid params" });
   assert.equal(JSON.stringify([...responses.values()]).includes("fixture-secret-value"), false);
   assert.equal(JSON.stringify([...responses.values()]).includes("/private/rocky"), false);
 
@@ -310,10 +327,10 @@ test("compiled MCP command honors both write toggles and propose_rule kill switc
         const definitions = result?.tools as { name: string }[];
         const names = definitions.map((d) => d.name);
         if (setting === "enabled") {
-          assert.equal(definitions.length, 16);
+          assert.equal(definitions.length, 10);
           assert.equal(names.includes("propose_rule"), true);
         } else if (setting === "propose-env-off" || setting === "propose-sentinel-off") {
-          assert.equal(definitions.length, 15);
+          assert.equal(definitions.length, 9);
           assert.equal(names.includes("note_expectation"), true);
           assert.equal(names.includes("propose_rule"), false);
           const proposeRes = await server.request(modernRequest("propose", "tools/call", {
@@ -326,7 +343,7 @@ test("compiled MCP command honors both write toggles and propose_rule kill switc
           }));
           assert.deepEqual(proposeRes.error, { code: -32602, message: "Invalid params" });
         } else {
-          assert.equal(definitions.length, 14);
+          assert.equal(definitions.length, 8);
           assert.equal(names.includes("note_expectation"), false);
           assert.equal(names.includes("propose_rule"), false);
         }
@@ -612,7 +629,6 @@ test("compiled CLI serves a separate legacy lifecycle and reloads externally app
     responses.set(name, await server.request(legacyRequest(`legacy-${name}`, "tools/call", { name, arguments: args })));
   }
   assert.equal(structured(responses.get("stats")!).failures, 3);
-  assert.equal(structured(responses.get("recall_with_ai")!).aiStatus, "disabled");
   assert.equal(JSON.stringify([...responses.values()]).includes("/external/private/path"), false);
 
   const exit = await server.close();
@@ -702,4 +718,73 @@ test("child completion waits for inherited stdout and stderr pipes before traili
   assert.equal(stderrEnded, true, "completion preceded stderr EOF");
   assert.match(stdout, /trailing text\n$/);
   assert.match(stderr, /trailing diagnostic\n$/);
+});
+
+test("compiled CLI gates listening and AI tools by capability, keeps tools/list compact, and honors ROCKY_MCP_WIRE_STRUCTURED_CONTENT=1", { timeout: PROCESS_HANG_GUARD_MS * 4 }, async (t) => {
+  const inactiveHome = seedHome(t);
+  for (const era of ["modern", "legacy"] as const) {
+    await t.test(`inactive ${era}`, async () => {
+      const server = new McpCliProcess(inactiveHome, "sanitized", undefined, undefined, "off");
+      try {
+        if (era === "legacy") {
+          await server.request({
+            jsonrpc: "2.0",
+            id: "init",
+            method: "initialize",
+            params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } },
+          });
+          server.notify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+        }
+        const listed = await server.request(
+          era === "modern" ? modernRequest("list", "tools/list") : legacyRequest("list", "tools/list"),
+        );
+        const names = (listed.result?.tools as { name: string }[]).map((tool) => tool.name);
+        assert.equal(names.includes("recall_with_ai"), false);
+        assert.equal(names.includes("activity_recent"), false);
+        assert.equal(names.includes("session_timeline"), false);
+        const listLine = server.stdoutLines.at(-1) ?? "";
+        const listBytes = Buffer.byteLength(listLine, "utf8");
+        assert.ok(listBytes < 5_800, `${era} tools/list was ${listBytes} B, expected < 5800 B`);
+      } finally {
+        await server.close();
+      }
+    });
+  }
+
+  await t.test("active listening consent and local AI advertise gated tools, and wire escape hatch restores structuredContent", async (subtest) => {
+    const activeHome = seedHome(subtest);
+    writeFileSync(join(activeHome, "config.json"), JSON.stringify({
+      version: 1,
+      ai: { enabled: true, provider: "ollama", model: "test-model", exposure: "sanitized" },
+    }) + "\n");
+    mkdirSync(join(activeHome, "listening"), { recursive: true });
+    writeFileSync(join(activeHome, "listening", "repo-consents.json"), JSON.stringify({
+      "/work/consented-repo": true,
+    }) + "\n");
+    const server = new McpCliProcess(activeHome, "sanitized", undefined, undefined, undefined, {
+      ROCKY_MCP_WIRE_STRUCTURED_CONTENT: "1",
+    });
+    try {
+      const listed = await server.request(modernRequest("list", "tools/list"));
+      const names = (listed.result?.tools as { name: string }[]).map((tool) => tool.name);
+      assert.equal(names.length, 16);
+      for (const expected of [
+        "recall_with_ai",
+        "activity_recent",
+        "activity_for_file",
+        "bundles_list",
+        "bundle_get",
+        "session_timeline",
+      ]) {
+        assert.equal(names.includes(expected), true, `expected ${expected} to be advertised`);
+      }
+      const statsRes = await server.request(modernRequest("stats", "tools/call", { name: "stats", arguments: {} }));
+      assert.ok(statsRes.result !== undefined);
+      assert.equal((statsRes.result.structuredContent as Record<string, unknown>).failures, 2);
+      const content = statsRes.result.content as readonly [{ type: "text"; text: string }];
+      assert.deepEqual(JSON.parse(content[0].text), statsRes.result.structuredContent);
+    } finally {
+      await server.close();
+    }
+  });
 });

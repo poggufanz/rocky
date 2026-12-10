@@ -307,8 +307,11 @@ async function coldStartSample(sampleRoot, index) {
 }
 
 function statsCount(result) {
-  const structured = result.structuredContent;
-  if (structured === null || typeof structured !== "object" || structured.failures !== FIXTURE_RECORDS) {
+  let payload = result.structuredContent;
+  if (payload === undefined && Array.isArray(result.content) && typeof result.content[0]?.text === "string") {
+    payload = JSON.parse(result.content[0].text);
+  }
+  if (payload === null || typeof payload !== "object" || payload.failures !== FIXTURE_RECORDS) {
     throw new Error("MCP stats did not load exactly 10,000 fixture records");
   }
 }
