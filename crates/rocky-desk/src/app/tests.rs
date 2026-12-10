@@ -5302,3 +5302,786 @@ fn desk_view_settings_packs_ai_decision_watch_and_secret_clearing() {
         });
     assert!(done.get());
 }
+
+fn build_100_test_cards(now: u64) -> Vec<rocky_proto::cards::Card> {
+    use rocky_proto::cards::{Card, CardStatus, Coverage, CoverageState, Importance};
+
+    (0..100)
+        .map(|i| Card {
+            v: 1,
+            card_id: format!("c-{i:03}"),
+            rev: 1,
+            repo_id: "r".into(),
+            session_id: format!("s-{}", i % 10),
+            agent_id: String::new(),
+            agent_type: String::new(),
+            parent_card_id: None,
+            root: format!("/repos/repo-{}", i % 3),
+            main_root: None,
+            branch: Some("main".into()),
+            status: if i % 10 == 0 {
+                CardStatus::Failed
+            } else {
+                CardStatus::Done
+            },
+            started_ms: now.saturating_sub((i as u64 + 1) * 10_000),
+            ended_ms: Some(now.saturating_sub((i as u64 + 1) * 10_000)),
+            prompt: format!("Activity item {i}"),
+            prompt_truncated: false,
+            importance: Importance::None,
+            blocks: Vec::new(),
+            more_count: 0,
+            reads: Vec::new(),
+            reads_more: 0,
+            flow: Vec::new(),
+            flow_more: 0,
+            outside_count: 0,
+            coverage: Coverage {
+                state: CoverageState::Full,
+                reasons: Vec::new(),
+            },
+            sequence: None,
+            cwd: None,
+        })
+        .collect()
+}
+
+fn build_test_syntax_glossary() -> rocky_proto::pipe::SyntaxGlossary {
+    use rocky_proto::pipe::{GlossaryEntry, LocalizedText, PackInfo, SyntaxGlossary};
+
+    SyntaxGlossary {
+        packs: vec![PackInfo {
+            id: "rust".into(),
+            version: "1.0.0".into(),
+            pinned: true,
+        }],
+        entries: vec![GlossaryEntry {
+            concept: 20,
+            pack: "rust@1.0.0".into(),
+            title: LocalizedText {
+                en: "Option type".into(),
+                id: "Tipe Option".into(),
+            },
+            summary: LocalizedText {
+                en: "Summary".into(),
+                id: "Ringkasan".into(),
+            },
+            best_practice: LocalizedText {
+                en: "Practice".into(),
+                id: "Praktik".into(),
+            },
+            recall: None,
+            link: "https://example.com/docs".into(),
+        }],
+    }
+}
+
+fn build_test_working_agent(now: u64) -> rocky_proto::pipe::AgentStatus {
+    use rocky_proto::pipe::{AgentKey, AgentStatus, RepoInfo, Status};
+
+    AgentStatus {
+        key: AgentKey {
+            session_id: "s-live".into(),
+            agent_id: String::new(),
+        },
+        agent_type: None,
+        status: Status::Working,
+        action: None,
+        summary: None,
+        description: None,
+        failures: 0,
+        last_event_ms: now,
+        quiet_10m: false,
+        repo: RepoInfo {
+            root: Some("/repos/repo-0".into()),
+            main_root: None,
+            name: "repo-0".into(),
+            branch: Some("main".into()),
+        },
+        prompt: None,
+        harness: None,
+    }
+}
+
+fn build_test_settled_health() -> rocky_proto::pipe::Health {
+    use rocky_proto::pipe::{ConsentState, Health, SetupHealth};
+
+    Health {
+        setup: SetupHealth {
+            consent_state: ConsentState::Approved,
+            ..SetupHealth::default()
+        },
+        ..Health::default()
+    }
+}
+
+fn build_test_syntax_note(
+    id: &str,
+    card_id: &str,
+    emitted_ms: u64,
+) -> rocky_proto::syntax::SyntaxNote {
+    use rocky_proto::pipe::{AgentKey, DiffSyntaxNote};
+    use rocky_proto::syntax::SyntaxNote;
+
+    SyntaxNote {
+        note_id: id.into(),
+        key: AgentKey {
+            session_id: "s-live".into(),
+            agent_id: String::new(),
+        },
+        card_id: card_id.into(),
+        file_rel: "src/main.rs".into(),
+        edit_ms: emitted_ms.saturating_sub(10),
+        emitted_ms,
+        line_no: 12,
+        line: "let value = 1;".into(),
+        notes: vec![DiffSyntaxNote {
+            concept: 20,
+            span: [4, 9],
+            symbol: None,
+        }],
+        recall: None,
+        relations: Vec::new(),
+    }
+}
+
+#[test]
+fn on_inbox_scopes_revisions_and_display_timestamp_headless() {
+    use gpui::AppContext;
+    use rocky_proto::pipe::StatusOp;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>();
+        let (in_tx, in_rx) = mpsc::channel::<Option<ServerMsg>>();
+        let now = super::now_ms();
+        let cards = build_100_test_cards(now);
+        let detail_card = cards[5].clone();
+
+        let desk = cx.new(|cx| {
+            let mut desk = build_test_desk_view(&dir, cx);
+            desk.ctl.outbox = Some(out_tx);
+            desk.ctl.inbox = Some(in_rx);
+            desk.ctl.set_conn(Conn::Connected);
+            desk.display_now_ms = now;
+            desk.last_clock_minute = now / 60_000;
+            desk.workspace_state.set_inspector_open(true);
+            desk.syntax_glossary.replace(build_test_syntax_glossary());
+            let _ = desk.ctl.model.apply(ServerMsg::Status {
+                op: StatusOp::Upsert,
+                agent: build_test_working_agent(now),
+            });
+            let req_id = match desk.cards.history.request_first_page(1) {
+                ClientMsg::Cards { id, .. } => id,
+                _ => unreachable!(),
+            };
+            desk.cards
+                .history
+                .on_cards(req_id, cards, Some("next".into()), vec![]);
+            let detail_req = crate::cards_nav::open_detail(
+                &mut desk.ctl.view,
+                &mut desk.card_detail,
+                &mut desk.block_diff,
+                detail_card.card_id.clone(),
+                42,
+                None,
+            );
+            assert!(detail_req.is_some());
+            desk.ensure_subviews(cx);
+            desk.on_desk_notified(cx);
+            desk
+        });
+
+        let (sidebar, activity_feed, inspector) = desk.read_with(cx, |desk, _| {
+            let sub = desk.subviews.as_ref().expect("subviews created");
+            (
+                sub.sidebar.clone(),
+                sub.activity_feed.clone(),
+                sub.inspector.clone(),
+            )
+        });
+
+        let snapshot_state = |cx: &gpui::App| {
+            let d = desk.read(cx);
+            (
+                d.display_now_ms,
+                d.detail_revision,
+                d.syntax_revision,
+                sidebar.read(cx).sync_invalidations,
+                activity_feed.read(cx).sync_invalidations,
+                inspector.read(cx).sync_invalidations,
+                activity_feed.read(cx).remeasure_splices,
+            )
+        };
+        let baseline = snapshot_state(cx);
+        assert_eq!(
+            baseline.6, 0,
+            "initial sync builds items without remeasure splice"
+        );
+
+        let surface = WindowSurface {
+            visible: true,
+            width: 1120.0,
+        };
+
+        // 1. Unrelated daemon messages must NOT change display_now_ms, detail_revision,
+        // syntax_revision, subview invalidations, or trigger any remeasure splice.
+        in_tx
+            .send(Some(ServerMsg::Health {
+                health: build_test_settled_health(),
+            }))
+            .unwrap();
+        in_tx
+            .send(Some(ServerMsg::KnowledgeUpdated { revision: 1 }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        assert_eq!(
+            snapshot_state(cx),
+            baseline,
+            "unrelated messages must keep revisions, timestamp, subviews, and splice count unchanged"
+        );
+
+        // 2. ServerMsg::CardDetail increments detail_revision and invalidates ONLY InspectorView.
+        in_tx
+            .send(Some(ServerMsg::CardDetail {
+                id: 42,
+                card: detail_card,
+                snippets: Vec::new(),
+                translations: Vec::new(),
+                pending: Vec::new(),
+            }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        let after_detail = snapshot_state(cx);
+        assert_eq!(
+            after_detail.0, baseline.0,
+            "display_now_ms unchanged on CardDetail"
+        );
+        assert_eq!(
+            after_detail.1,
+            baseline.1 + 1,
+            "detail_revision incremented on CardDetail"
+        );
+        assert_eq!(
+            after_detail.2, baseline.2,
+            "syntax_revision unchanged on CardDetail"
+        );
+        assert_eq!(
+            after_detail.3, baseline.3,
+            "SidebarView stays cached on CardDetail"
+        );
+        assert_eq!(
+            after_detail.4, baseline.4,
+            "ActivityFeedView stays cached on CardDetail"
+        );
+        assert_eq!(
+            after_detail.5,
+            baseline.5 + 1,
+            "InspectorView invalidated on CardDetail"
+        );
+        assert_eq!(
+            after_detail.6, baseline.6,
+            "zero remeasure splices on CardDetail"
+        );
+
+        // 3. Admitting a ServerMsg::SyntaxNote increments syntax_revision and invalidates ONLY ActivityFeedView.
+        in_tx
+            .send(Some(ServerMsg::SyntaxNote {
+                note: build_test_syntax_note("n-1", "c-live-1", super::now_ms()),
+            }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        let after_note = snapshot_state(cx);
+        assert_eq!(
+            after_note.0, after_detail.0,
+            "display_now_ms unchanged on SyntaxNote"
+        );
+        assert_eq!(
+            after_note.1, after_detail.1,
+            "detail_revision unchanged on SyntaxNote"
+        );
+        assert_eq!(
+            after_note.2,
+            after_detail.2 + 1,
+            "syntax_revision incremented on SyntaxNote"
+        );
+        assert_eq!(
+            after_note.3, after_detail.3,
+            "SidebarView stays cached on SyntaxNote"
+        );
+        assert_eq!(
+            after_note.4,
+            after_detail.4 + 1,
+            "ActivityFeedView invalidated on SyntaxNote"
+        );
+        assert_eq!(
+            after_note.5, after_detail.5,
+            "InspectorView stays cached on SyntaxNote"
+        );
+        assert_eq!(
+            after_note.6,
+            after_detail.6 + 1,
+            "legitimate syntax note splices once"
+        );
+
+        // 4. Settling/pruning the shown note (window hidden) increments syntax_revision only.
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(
+                cx,
+                false,
+                WindowSurface {
+                    visible: false,
+                    width: 1120.0,
+                },
+            );
+            desk.on_desk_notified(cx);
+        });
+        let after_settle = snapshot_state(cx);
+        assert_eq!(
+            after_settle.0, after_note.0,
+            "display_now_ms unchanged on settle"
+        );
+        assert_eq!(
+            after_settle.1, after_note.1,
+            "detail_revision unchanged on settle"
+        );
+        assert_eq!(
+            after_settle.2,
+            after_note.2 + 1,
+            "syntax_revision incremented on settle"
+        );
+        assert_eq!(
+            after_settle.3, after_note.3,
+            "SidebarView stays cached on settle"
+        );
+        assert_eq!(
+            after_settle.4,
+            after_note.4 + 1,
+            "ActivityFeedView invalidated on settle"
+        );
+        assert_eq!(
+            after_settle.5, after_note.5,
+            "InspectorView stays cached on settle"
+        );
+
+        // 5. Clock minute boundary updates display_now_ms when history/agents exist.
+        desk.update(cx, |desk, cx| {
+            desk.last_clock_minute = (super::now_ms() / 60_000).saturating_sub(1);
+            desk.display_now_ms = desk.display_now_ms.saturating_sub(1_000);
+            let before_ts = desk.display_now_ms;
+            desk.on_inbox(cx, true, surface);
+            assert!(
+                desk.display_now_ms > before_ts,
+                "minute boundary with history must refresh display_now_ms"
+            );
+        });
+
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}
+
+#[test]
+fn bench_inbox_10hz_burst_100_cards() {
+    use gpui::AppContext;
+    use rocky_proto::pipe::StatusOp;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>();
+        let (in_tx, in_rx) = mpsc::channel::<Option<ServerMsg>>();
+        let now = super::now_ms();
+        let cards = build_100_test_cards(now);
+        let detail_card = cards[5].clone();
+
+        let desk = cx.new(|cx| {
+            let mut desk = build_test_desk_view(&dir, cx);
+            desk.ctl.outbox = Some(out_tx);
+            desk.ctl.inbox = Some(in_rx);
+            desk.ctl.set_conn(Conn::Connected);
+            desk.display_now_ms = now;
+            desk.last_clock_minute = now / 60_000;
+            desk.workspace_state.set_inspector_open(true);
+            desk.syntax_glossary.replace(build_test_syntax_glossary());
+            let _ = desk.ctl.model.apply(ServerMsg::Status {
+                op: StatusOp::Upsert,
+                agent: build_test_working_agent(now),
+            });
+            let req_id = match desk.cards.history.request_first_page(1) {
+                ClientMsg::Cards { id, .. } => id,
+                _ => unreachable!(),
+            };
+            desk.cards
+                .history
+                .on_cards(req_id, cards, Some("next".into()), vec![]);
+            let _ = crate::cards_nav::open_detail(
+                &mut desk.ctl.view,
+                &mut desk.card_detail,
+                &mut desk.block_diff,
+                detail_card.card_id.clone(),
+                100,
+                None,
+            );
+            desk.ensure_subviews(cx);
+            desk.on_desk_notified(cx);
+            desk
+        });
+
+        let (sidebar, activity_feed, inspector) = desk.read_with(cx, |desk, _| {
+            let sub = desk.subviews.as_ref().expect("subviews created");
+            (
+                sub.sidebar.clone(),
+                sub.activity_feed.clone(),
+                sub.inspector.clone(),
+            )
+        });
+
+        let base_sidebar = sidebar.read(cx).sync_invalidations;
+        let base_feed = activity_feed.read(cx).sync_invalidations;
+        let base_inspector = inspector.read(cx).sync_invalidations;
+        let base_splices = activity_feed.read(cx).remeasure_splices;
+        let surface = WindowSurface {
+            visible: true,
+            width: 1120.0,
+        };
+
+        let start = std::time::Instant::now();
+        // Simulate a 5-second 10 Hz burst (50 ticks): 46 unrelated Health/KnowledgeUpdated
+        // messages, 2 CardDetail replies, 1 SyntaxNote admission, and 1 SyntaxNote settle.
+        for tick in 0..50u64 {
+            match tick {
+                10 | 30 => {
+                    let req_id = 100 + tick;
+                    desk.update(cx, |desk, _| {
+                        let _ = crate::cards_nav::open_detail(
+                            &mut desk.ctl.view,
+                            &mut desk.card_detail,
+                            &mut desk.block_diff,
+                            format!("c-{:03}", (tick / 10) as usize),
+                            req_id,
+                            None,
+                        );
+                    });
+                    let mut card = detail_card.clone();
+                    card.card_id = format!("c-{:03}", (tick / 10) as usize);
+                    in_tx
+                        .send(Some(ServerMsg::CardDetail {
+                            id: req_id,
+                            card,
+                            snippets: Vec::new(),
+                            translations: Vec::new(),
+                            pending: Vec::new(),
+                        }))
+                        .unwrap();
+                }
+                20 => {
+                    in_tx
+                        .send(Some(ServerMsg::SyntaxNote {
+                            note: build_test_syntax_note(
+                                "n-bench",
+                                "c-live-bench",
+                                super::now_ms(),
+                            ),
+                        }))
+                        .unwrap();
+                }
+                40 => {
+                    // Hidden surface settles the note.
+                    desk.update(cx, |desk, cx| {
+                        desk.on_inbox(
+                            cx,
+                            false,
+                            WindowSurface {
+                                visible: false,
+                                width: 1120.0,
+                            },
+                        );
+                        desk.on_desk_notified(cx);
+                    });
+                    continue;
+                }
+                _ if tick % 2 == 0 => {
+                    in_tx
+                        .send(Some(ServerMsg::Health {
+                            health: build_test_settled_health(),
+                        }))
+                        .unwrap();
+                }
+                _ => {
+                    in_tx
+                        .send(Some(ServerMsg::KnowledgeUpdated { revision: tick }))
+                        .unwrap();
+                }
+            }
+            desk.update(cx, |desk, cx| {
+                desk.on_inbox(cx, true, surface);
+                desk.on_desk_notified(cx);
+            });
+        }
+        let elapsed = start.elapsed();
+
+        let sidebar_inv = sidebar.read(cx).sync_invalidations - base_sidebar;
+        let feed_inv = activity_feed.read(cx).sync_invalidations - base_feed;
+        let inspector_inv = inspector.read(cx).sync_invalidations - base_inspector;
+        let splices = activity_feed.read(cx).remeasure_splices - base_splices;
+
+        eprintln!(
+            "[bench_inbox_10hz_burst_100_cards] 50 ticks elapsed={elapsed:?} \
+             sidebar_invalidations={sidebar_inv} feed_invalidations={feed_inv} \
+             inspector_invalidations={inspector_inv} remeasure_splices={splices}"
+        );
+
+        assert_eq!(
+            sidebar_inv, 0,
+            "unrelated burst must never invalidate SidebarView"
+        );
+        assert_eq!(
+            inspector_inv, 2,
+            "InspectorView must only invalidate on the 2 CardDetail updates"
+        );
+        assert_eq!(
+            feed_inv, 4,
+            "ActivityFeedView must only invalidate on the 2 selection changes + 2 syntax note events"
+        );
+        assert_eq!(
+            splices, 2,
+            "ActivityFeedView must only splice on the 2 syntax note events (0 on 46 unrelated messages)"
+        );
+
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
+)]
+fn subviews_stay_cached_on_unrelated_inbox_messages_and_scope_detail_syntax_updates() {
+    use gpui::{AnyWindowHandle, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+    use rocky_proto::pipe::StatusOp;
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless()
+        .with_assets(crate::assets::DeskAssets)
+        .run(move |cx| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>();
+            let (in_tx, in_rx) = mpsc::channel::<Option<ServerMsg>>();
+            let now = super::now_ms();
+            let cards = build_100_test_cards(now);
+            let detail_card = cards[5].clone();
+
+            let options = WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1120.), px(720.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_window, cx| {
+                    cx.new(|cx| {
+                        let mut desk = build_test_desk_view(&dir, cx);
+                        desk.viewport_override = Some((1120.0, 720.0));
+                        desk.ctl.outbox = Some(out_tx);
+                        desk.ctl.inbox = Some(in_rx);
+                        desk.ctl.set_conn(Conn::Connected);
+                        desk.display_now_ms = now;
+                        desk.last_clock_minute = now / 60_000;
+                        desk.workspace_state.set_inspector_open(true);
+                        desk.syntax_glossary.replace(build_test_syntax_glossary());
+                        let _ = desk.ctl.model.apply(ServerMsg::Status {
+                            op: StatusOp::Upsert,
+                            agent: build_test_working_agent(now),
+                        });
+                        let req_id = match desk.cards.history.request_first_page(1) {
+                            ClientMsg::Cards { id, .. } => id,
+                            _ => unreachable!(),
+                        };
+                        desk.cards
+                            .history
+                            .on_cards(req_id, cards, Some("next".into()), vec![]);
+                        let _ = crate::cards_nav::open_detail(
+                            &mut desk.ctl.view,
+                            &mut desk.card_detail,
+                            &mut desk.block_diff,
+                            detail_card.card_id.clone(),
+                            42,
+                            None,
+                        );
+                        desk
+                    })
+                })
+                .unwrap();
+
+            let any_window: AnyWindowHandle = handle.into();
+            let draw = |cx: &mut gpui::App| {
+                any_window
+                    .update(cx, |_, window, cx| {
+                        window.draw(cx).clear();
+                    })
+                    .unwrap();
+            };
+
+            // Frame 1: initial render of all cached subviews.
+            draw(cx);
+            let (sidebar, activity_feed, inspector) = handle
+                .read_with(cx, |desk, _| {
+                    let sub = desk.subviews.as_ref().expect("subviews created");
+                    (
+                        sub.sidebar.clone(),
+                        sub.activity_feed.clone(),
+                        sub.inspector.clone(),
+                    )
+                })
+                .unwrap();
+
+            let counts = |cx: &gpui::App| {
+                let (ts, d_rev, s_rev) = handle
+                    .read_with(cx, |d, _| {
+                        (d.display_now_ms, d.detail_revision, d.syntax_revision)
+                    })
+                    .unwrap();
+                (
+                    ts,
+                    d_rev,
+                    s_rev,
+                    sidebar.read(cx).renders,
+                    activity_feed.read(cx).renders,
+                    inspector.read(cx).renders,
+                    activity_feed.read(cx).remeasure_splices,
+                )
+            };
+            let surface = WindowSurface {
+                visible: true,
+                width: 1120.0,
+            };
+            let first = counts(cx);
+            assert_eq!((first.3, first.4, first.5), (1, 1, 1));
+            assert_eq!(first.6, 0);
+
+            // Frame 2: unrelated daemon messages keep all three cached views untouched.
+            in_tx
+                .send(Some(ServerMsg::Health {
+                    health: build_test_settled_health(),
+                }))
+                .unwrap();
+            in_tx
+                .send(Some(ServerMsg::KnowledgeUpdated { revision: 1 }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _, cx| desk.on_inbox(cx, true, surface))
+                .unwrap();
+            draw(cx);
+            assert_eq!(
+                counts(cx),
+                first,
+                "unrelated daemon messages must not redraw SidebarView, ActivityFeedView, or InspectorView"
+            );
+
+            // Frame 3: ServerMsg::CardDetail redraws InspectorView only.
+            in_tx
+                .send(Some(ServerMsg::CardDetail {
+                    id: 42,
+                    card: detail_card,
+                    snippets: Vec::new(),
+                    translations: Vec::new(),
+                    pending: Vec::new(),
+                }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _, cx| desk.on_inbox(cx, true, surface))
+                .unwrap();
+            draw(cx);
+            let after_detail = counts(cx);
+            assert_eq!(after_detail.0, first.0);
+            assert_eq!(after_detail.1, first.1 + 1);
+            assert_eq!(after_detail.2, first.2);
+            assert_eq!(after_detail.3, 1, "SidebarView stays cached on CardDetail");
+            assert_eq!(
+                after_detail.4, 1,
+                "ActivityFeedView stays cached on CardDetail"
+            );
+            assert_eq!(after_detail.5, 2, "InspectorView redraws on CardDetail");
+            assert_eq!(after_detail.6, 0, "no remeasure splice on CardDetail");
+
+            // Frame 4: admitting ServerMsg::SyntaxNote redraws ActivityFeedView only.
+            in_tx
+                .send(Some(ServerMsg::SyntaxNote {
+                    note: build_test_syntax_note("n-win-1", "c-live-1", super::now_ms()),
+                }))
+                .unwrap();
+            handle
+                .update(cx, |desk, _, cx| desk.on_inbox(cx, true, surface))
+                .unwrap();
+            draw(cx);
+            let after_note = counts(cx);
+            assert_eq!(after_note.0, after_detail.0);
+            assert_eq!(after_note.1, after_detail.1);
+            assert_eq!(after_note.2, after_detail.2 + 1);
+            assert_eq!(after_note.3, 1, "SidebarView stays cached on SyntaxNote");
+            assert_eq!(after_note.4, 2, "ActivityFeedView redraws on SyntaxNote");
+            assert_eq!(after_note.5, 2, "InspectorView stays cached on SyntaxNote");
+
+            // Frame 5: settling the shown SyntaxNote redraws ActivityFeedView only.
+            handle
+                .update(cx, |desk, _, cx| {
+                    desk.on_inbox(
+                        cx,
+                        false,
+                        WindowSurface {
+                            visible: false,
+                            width: 1120.0,
+                        },
+                    );
+                })
+                .unwrap();
+            draw(cx);
+            let after_settle = counts(cx);
+            assert_eq!(after_settle.1, after_note.1);
+            assert_eq!(after_settle.2, after_note.2 + 1);
+            assert_eq!(after_settle.3, 1, "SidebarView stays cached on settle");
+            assert_eq!(after_settle.4, 3, "ActivityFeedView redraws on settle");
+            assert_eq!(after_settle.5, 2, "InspectorView stays cached on settle");
+
+            done_inner.set(true);
+            cx.spawn(async move |cx| {
+                let _ = cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(done.get());
+}
