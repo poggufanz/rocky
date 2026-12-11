@@ -52,6 +52,18 @@ import type { ExplainRecord, FailureRecord, FixRecord, GitAnchor, LinkConfidence
 
 /** Versioned catalog used by MCP discovery and setup health. */
 const MCP_WRITE_TOOL_NAMES = Object.freeze(["note_expectation"] as const);
+const MCP_LISTENING_TOOL_NAMES = Object.freeze([
+  "activity_recent",
+  "activity_for_file",
+  "bundles_list",
+  "bundle_get",
+  "session_timeline",
+] as const);
+const MCP_AI_TOOL_NAMES = Object.freeze(["recall_with_ai"] as const);
+const MCP_OPTIONAL_TOOL_NAMES = Object.freeze([
+  ...MCP_AI_TOOL_NAMES,
+  ...MCP_LISTENING_TOOL_NAMES,
+] as const);
 const MCP_TOOL_NAMES = [
   "recall",
   "recent_failures",
@@ -74,6 +86,7 @@ export const MCP_TOOL_CATALOG_CONTRACT = Object.freeze({
   version: 1 as const,
   tools: MCP_TOOL_NAMES_FROZEN,
   writeTools: MCP_WRITE_TOOL_NAMES,
+  optionalTools: MCP_OPTIONAL_TOOL_NAMES,
 });
 /** Backward-compatible aliases for callers that consumed the original exports. */
 export const MCP_TOOL_CATALOG = MCP_TOOL_CATALOG_CONTRACT.tools;
@@ -87,6 +100,7 @@ export interface McpToolDefinition {
   title: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
   annotations: {
     readOnlyHint: boolean;
     destructiveHint: boolean;
@@ -133,6 +147,10 @@ export interface CreateToolRegistryOptions {
   memory: MemoryQueries;
   recallWithAi: RecallWithAiPort;
   writeToolsEnabled: boolean;
+  /** Defaults to true when omitted so in-process callers stay backward compatible. */
+  listeningToolsEnabled?: boolean;
+  /** Defaults to true when omitted so in-process callers stay backward compatible. */
+  aiToolsEnabled?: boolean;
   expectationBroker?: ExpectationBroker;
   /** Enabled by `proposeRuleEnabled()` in `rocky mcp`; listed only when write tools are also enabled. */
   proposeRuleEnabled?: boolean;
@@ -468,7 +486,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
       })), annotations: ANNOTATIONS,
     },
     {
-      name: "stats", title: "Memory statistics", description: "Read bounded memory statistics and coverage metadata: scanned, skipped, truncated, and memory version.",
+      name: "stats", title: "Memory statistics", description: "Read bounded memory stats and coverage metadata.",
       inputSchema: schema(withCwd(exposure, {})), annotations: ANNOTATIONS,
     },
     {
@@ -480,8 +498,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "search_knowledge", title: "Search project knowledge",
-      description: "Search remembered failures, fixes, AND agent-change knowledge (user intent, agent rationale, changed files). " +
-        "Example queries: 'npm permission denied', 'naikin button', 'margin'. Returns bounded metadata with record id, timestamp, source, covered files, and truncation status; call fetch_record with an id for full detail. Items with anchorStatus \"fresh\" have code/test quotes verified against current files on disk; stale rules are hidden by default (counted in hiddenStale) unless includeAll is true. When hiddenStale > 0 and items is empty, trust current code on disk without retrying. Matching notes from the repository's .rocky/invariants.md rank first, with tier repo-invariant; they are read live and have no fetch_record detail.",
+      description: "Search failures, fixes, and agent changes. Example: 'npm permission denied'. Returns bounded metadata and id; call fetch_record(id) for detail. anchorStatus 'fresh' matches disk; stale rules hidden (hiddenStale) unless includeAll. When hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying. .rocky/invariants.md (tier repo-invariant) ranks first live.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -491,12 +508,12 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "fetch_record", title: "Fetch memory record",
-      description: "Fetch full detail for one id returned by search_knowledge or a truncated why_file repoIndex entry. Example: {\"id\": \"a1b2\"}. For rationale records, check tier and anchorStatus: 'fresh' entries cite code/tests currently present on disk; unanchored triple records carry recorded agent reasoning.",
+      description: "Fetch full detail for one id from search_knowledge or truncated why_file repoIndex. Example: {\"id\":\"a1b2\"}. Check tier/anchorStatus: 'fresh' cites disk; unanchored triples carry recorded reasoning.",
       inputSchema: schema({ id: { type: "string" } }, ["id"]), annotations: ANNOTATIONS,
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "Remembered triples that touched one file (items, possible), recorded rationales for the file, inline relatedRationales from 1-hop import/same-directory neighbors, and repoIndex of other active non-stale repository conventions (full text up to 440 bytes; call fetch_record only when a summary ends with '...'). It also returns recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\": \"src/app.css\"}. Entries from .rocky/invariants.md (tier repo-invariant) rank first, followed by human and test-anchored conventions. Entries with anchorStatus 'fresh' cite code/tests currently present on disk; treat 'drifted' or unanchored notes as advisory. Stale notes whose referenced code changed are hidden and counted in hiddenStale; when hiddenStale > 0 with empty active lists, trust current code on disk without retrying.",
+      description: "File triples, rationales, 1-hop relatedRationales, repoIndex (fetch_record only if summary ends with '...'), and recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\":\"src/app.css\"}. .rocky/invariants.md (tier repo-invariant) ranks first; 'fresh' matches disk, 'drifted'/unanchored is advisory. Stale notes are hidden (hiddenStale); when hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -506,7 +523,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "teach_lookup", title: "Teach selection",
-      description: "Read-only teach card for a path and optional line or snippet: a remembered witness explanation when one matches, else a matching change card, else an assembled evidence ladder. Example: {\"path\": \"src/app.css\", \"line\": 12}. Reasons are quotes recorded from a human or agent, not verified facts.",
+      description: "Teach card for path (optional line/snippet): witness, change card, or ladder. Example: {\"path\":\"src/app.css\",\"line\":12}. Reasons are quotes recorded from a human or agent, not verified facts.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         line: { type: "integer", minimum: 1 },
@@ -515,7 +532,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "activity_recent", title: "Recent listening activity",
-      description: "Newest listening events with metadata only: locators, hashes, evidence IDs, edge basis, coverage. Example: {\"repo\": \"/work/repo\", \"limit\": 20}. Requests cause no scan, write, network, or consent change.",
+      description: "Newest listening events (metadata only; no scan/write). Example: {\"repo\": \"/work/repo\", \"limit\": 20}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -524,7 +541,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "activity_for_file", title: "Listening evidence for file",
-      description: "Evidence chain for one relative path in a consented repo: metadata only, weak links stay candidates. Example: {\"repo\": \"/work/repo\", \"path\": \"src/app.ts\"}. Requests cause no scan, write, network, or consent change.",
+      description: "Listening evidence chain for one relative path (metadata only; no scan/write). Example: {\"repo\": \"/work/repo\", \"path\": \"src/app.ts\"}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
@@ -533,7 +550,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "bundles_list", title: "List work bundles",
-      description: "Work-episode and commit bundles from exact IDs only, never time similarity. Example: {\"repo\": \"/work/repo\", \"limit\": 20}. Requests cause no scan, write, network, or consent change.",
+      description: "Work-episode and commit bundles by exact IDs only (no scan/write). Example: {\"repo\": \"/work/repo\", \"limit\": 20}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -542,7 +559,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "bundle_get", title: "Get one bundle",
-      description: "Graph subview for one bundle: per-file evidence, sources, edge bases, coverage. Example: {\"repo\": \"/work/repo\", \"bundle\": \"episode-1\"}. Requests cause no scan, write, network, or consent change.",
+      description: "Graph subview for one bundle: per-file evidence, sources, coverage (no scan/write). Example: {\"repo\": \"/work/repo\", \"bundle\": \"episode-1\"}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         bundle: { type: "string", maxLength: MAX_FIELD_BYTES },
@@ -550,7 +567,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "session_timeline", title: "Native session timeline",
-      description: "Graph events for one native session with pagination, metadata only. Example: {\"repo\": \"/work/repo\", \"session\": \"s1\"}. Requests cause no scan, write, network, or consent change.",
+      description: "Paginated graph events for one native session (metadata only; no scan/write). Example: {\"repo\": \"/work/repo\", \"session\": \"s1\"}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         session: { type: "string", maxLength: MAX_FIELD_BYTES },
@@ -589,20 +606,20 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
 
 const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   name: "propose_rule", title: "Propose rule",
-  description: "Propose a durable project rule backed by verbatim code quotes from repo-relative regular files. State behavioral/contract invariants referencing exported APIs or constants rather than ephemeral private local helpers; every quote path must appear in files and include a specific identifier or constant; exclusive claims (only/never/always/must not) require a test-file quote. Include a test-file quote whenever tests cover the contract so the rule earns test-anchored tier. Pass supersedes with an existing record id to propose a refinement without triggering a duplicate rejection.",
+  description: "Propose a durable rule backed by verbatim quotes from repo-relative regular files. Cite exported APIs/constants; quote paths must be in files with a concrete identifier. Exclusive claims (only/never/always/must not) need a test-file quote (earns test-anchored tier). Pass supersedes(id) to refine.",
   inputSchema: schema({
     claim: {
       type: "string", minLength: 1, maxLength: PROPOSE_CLAIM_TEXT_MAX,
-      description: "40-440 UTF-8 byte behavioral invariant referencing exported/public APIs or constants in the cited files (avoid naming private local helpers).",
+      description: "40-440 B invariant citing exported APIs/constants.",
     },
     files: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      description: "1-3 existing repo-relative regular file paths covered by this rule.",
+      description: "1-3 existing repo-relative regular file paths.",
       items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
     },
     quotes: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      description: "1-3 verbatim code snippets (16-200 UTF-8 bytes after collapsing whitespace) from paths listed in files; prefer exported signatures, constants, or contract lines over internal local variables.",
+      description: "1-3 verbatim snippets (16-200 B) from files.",
       items: schema({
         path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
         text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
@@ -610,7 +627,7 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
     },
     supersedes: {
       type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX,
-      description: "Optional existing rationale record id that this proposal refines or replaces; skips duplicate checks against that id.",
+      description: "Optional record id to refine; skips duplicate check.",
     },
   }, ["claim", "files", "quotes"]),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -2147,10 +2164,15 @@ interface StatsFlightResult {
 }
 
 export function createToolRegistry(options: CreateToolRegistryOptions): McpToolRegistry {
+  const listeningToolsEnabled = options.listeningToolsEnabled ?? true;
+  const aiToolsEnabled = options.aiToolsEnabled ?? true;
   const allDefinitions = descriptors(options.exposure);
-  const enabledDefinitions = options.writeToolsEnabled
-    ? allDefinitions
-    : allDefinitions.filter(({ name }) => !MCP_WRITE_TOOL_NAMES.some((writeName) => writeName === name));
+  const enabledDefinitions = allDefinitions.filter(({ name }) => {
+    if (!options.writeToolsEnabled && MCP_WRITE_TOOL_NAMES.some((writeName) => writeName === name)) return false;
+    if (!listeningToolsEnabled && MCP_LISTENING_TOOL_NAMES.some((listeningName) => listeningName === name)) return false;
+    if (!aiToolsEnabled && MCP_AI_TOOL_NAMES.some((aiName) => aiName === name)) return false;
+    return true;
+  });
   const definitions = freezeDeep(options.writeToolsEnabled && options.proposeRuleEnabled === true
     ? [...enabledDefinitions, PROPOSE_RULE_DEFINITION]
     : enabledDefinitions);

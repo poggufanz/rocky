@@ -146,8 +146,12 @@ function hasRequiredTools(result: unknown): boolean {
     }
     names.add(tool.name);
   }
-  const { tools, writeTools } = MCP_TOOL_CATALOG_CONTRACT;
-  return tools.every((name) => names.has(name) || writeTools.some((writeTool) => writeTool === name));
+  const { tools, writeTools, optionalTools } = MCP_TOOL_CATALOG_CONTRACT;
+  return tools.every((name) =>
+    names.has(name)
+    || writeTools.some((writeTool) => writeTool === name)
+    || optionalTools.some((optionalTool) => optionalTool === name),
+  );
 }
 
 async function cleanup(

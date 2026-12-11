@@ -165,12 +165,18 @@ function parseLine(line: string | undefined): JsonRpcResponse {
   return JSON.parse(line ?? "") as JsonRpcResponse;
 }
 
+function wirePayload(result: Record<string, unknown>): Record<string, unknown> {
+  const content = result.content as readonly [{ type: "text"; text: string }];
+  assert.ok(Array.isArray(content) && content.length === 1 && content[0]?.type === "text");
+  return JSON.parse(content[0].text) as Record<string, unknown>;
+}
+
 function expectedRecallSuccess(id: JsonRpcId): JsonRpcResponse {
   return {
     jsonrpc: "2.0",
     id,
     result: {
-      ...toolResult({ completed: true }),
+      content: [{ type: "text", text: JSON.stringify({ completed: true }) }],
       resultType: "complete",
       _meta: { "io.modelcontextprotocol/serverInfo": serverInfo },
     },
@@ -577,7 +583,8 @@ for (const era of ["modern", "legacy"] as const) {
       complete: false,
       reason: "read-race",
     };
-    assert.deepEqual(response.result.structuredContent, {
+    assert.equal("structuredContent" in response.result, false);
+    assert.deepEqual(wirePayload(response.result), {
       error: { code: "memory_unavailable", message: "memory unavailable" },
       coverage: unknownCoverage,
       memoryCoverage: unknownCoverage,
@@ -606,7 +613,8 @@ for (const era of ["modern", "legacy"] as const) {
     const response = sent.find((message) => message.id === "unexpected");
     assert.ok(response !== undefined && "result" in response);
     assert.equal(response.result.isError, undefined);
-    assert.equal((response.result.structuredContent as Record<string, unknown>).total, 0);
+    assert.equal("structuredContent" in response.result, false);
+    assert.equal(wirePayload(response.result).total, 0);
     assert.doesNotMatch(JSON.stringify(sent), /private|rocky-secret|invariant/);
     assert.equal(diagnostics.length, 0);
   });
@@ -782,4 +790,95 @@ test("createMcpMessageServer appends safeHint on McpInvalidParamsError only when
       message: "Invalid params: files must be an array of 1 to 3 non-empty repo-relative paths",
     },
   });
+});
+
+for (const era of ["modern", "legacy"] as const) {
+  test(`${era} runMcpStdio strips wire structuredContent by default, preserves JSON parity, and keeps wire multiplier <= 1.15x`, async () => {
+    const payload = {
+      exposure: "sanitized",
+      items: Array.from({ length: 12 }, (_, idx) => ({
+        id: `rec-${idx}`,
+        summary: `Record ${idx} explaining a bounded project invariant with deterministic tokens.`,
+        files: [`src/module_${idx}.ts`],
+      })),
+      truncated: false,
+    };
+    const input = new PassThrough();
+    const output = new RecordingWritable();
+    const diagnostics = new RecordingWritable();
+    const running = runMcpStdio({ input, output, diagnostics }, {
+      serverInfo,
+      tools: fakeRegistry({
+        search_knowledge: () => toolResult(payload),
+      }),
+    });
+
+    if (era === "legacy") {
+      input.write(`${JSON.stringify(legacyInitialize("init"))}\n`);
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`);
+    }
+    input.write(`${JSON.stringify(eraToolCall(era, "call-1", "search_knowledge", { query: "invariant" }))}\n`);
+    input.end();
+    await running;
+
+    const lines = output.text().split("\n").filter((line) => line.length > 0);
+    const callLine = lines.find((line) => (JSON.parse(line) as JsonRpcResponse).id === "call-1");
+    assert.ok(callLine !== undefined);
+    const response = JSON.parse(callLine) as JsonRpcResponse;
+    assert.ok("result" in response);
+    assert.equal("structuredContent" in response.result, false);
+    assert.deepEqual(wirePayload(response.result), payload);
+
+    // Wire multiplier: wire bytes compared to the JSON-encoded text string in content[0].text.
+    // On a realistic ~1.2 KiB payload, stripping duplicate structuredContent drops the ratio from >2.1x to <=1.15x.
+    const wireBytes = Buffer.byteLength(callLine, "utf8");
+    const textEncodedBytes = Buffer.byteLength(JSON.stringify(JSON.stringify(payload)), "utf8");
+    const multiplier = wireBytes / textEncodedBytes;
+    assert.ok(multiplier <= 1.15, `${era} wire multiplier ${multiplier.toFixed(3)} exceeded 1.15x`);
+  });
+
+  test(`${era} ROCKY_MCP_WIRE_STRUCTURED_CONTENT=1 restores wire structuredContent`, async () => {
+    const previous = process.env.ROCKY_MCP_WIRE_STRUCTURED_CONTENT;
+    process.env.ROCKY_MCP_WIRE_STRUCTURED_CONTENT = "1";
+    try {
+      const sent: JsonRpcResponse[] = [];
+      const server = serverWith(fakeRegistry({
+        stats: () => toolResult(statsPayload),
+      }), async (message) => { sent.push(message); });
+      if (era === "legacy") legacyReady(server);
+      server.accept(eraToolCall(era, "legacy-compat", "stats", {}));
+      await server.whenIdle();
+      const response = sent.find((message) => message.id === "legacy-compat");
+      assert.ok(response !== undefined && "result" in response);
+      assert.deepEqual(response.result.structuredContent, statsPayload);
+      assert.deepEqual(wirePayload(response.result), statsPayload);
+    } finally {
+      if (previous === undefined) delete process.env.ROCKY_MCP_WIRE_STRUCTURED_CONTENT;
+      else process.env.ROCKY_MCP_WIRE_STRUCTURED_CONTENT = previous;
+    }
+  });
+}
+
+test("tools/call preserves wire structuredContent when tool definition declares outputSchema", async () => {
+  const sent: JsonRpcResponse[] = [];
+  const registryWithOutputSchema: McpToolRegistry = {
+    list: () => [{
+      name: "stats",
+      title: "Stats",
+      description: "Stats with outputSchema.",
+      inputSchema: { type: "object", additionalProperties: false, properties: {} },
+      outputSchema: { type: "object" },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }],
+    async call() {
+      return toolResult(statsPayload);
+    },
+  };
+  const server = serverWith(registryWithOutputSchema, async (message) => { sent.push(message); });
+  server.accept(modernToolCall("with-schema", "stats", {}));
+  await server.whenIdle();
+  const response = sent.find((message) => message.id === "with-schema");
+  assert.ok(response !== undefined && "result" in response);
+  assert.deepEqual(response.result.structuredContent, statsPayload);
+  assert.deepEqual(wirePayload(response.result), statsPayload);
 });
