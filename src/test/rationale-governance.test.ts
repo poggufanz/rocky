@@ -24,7 +24,7 @@ import { rationalesForFileWithStanding } from "../core/dictionary.js";
 import { createMemoryQueries, searchKnowledgeWithStanding } from "../core/memory-query.js";
 import { search } from "../commands/search.js";
 import { projectWhyRationales } from "../mcp/privacy.js";
-import { createToolRegistry } from "../mcp/tools.js";
+import { createToolRegistry, McpInvalidParamsError } from "../mcp/tools.js";
 import { disabledRecallWithAi } from "../ai/port.js";
 
 describe("rationale governance schema (M0-A)", () => {
@@ -1784,6 +1784,735 @@ describe("MCP stop guidance, clean empty coverage, and neighbor hiddenStale", ()
       assert.equal(matchedTruncated.coverageIncomplete, true);
       assert.equal(matchedTruncated.coverageStatus, "unknown");
       assert.equal((matchedTruncated.items as Array<Record<string, unknown>>)[0]?.coverageStatus, "truncated");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("MCP overview mode and P0 hardening", () => {
+  it("rejects search_knowledge filters without query while keeping empty query invalid", async () => {
+    const registry = createToolRegistry({
+      writeToolsEnabled: false,
+      exposure: "sanitized",
+      memory: createMemoryQueries(() => []),
+      recallWithAi: disabledRecallWithAi,
+      cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+    });
+    const signal = new AbortController().signal;
+    for (const badArgs of [
+      { query: "" },
+      { kind: "rationale" },
+      { limit: 5 },
+      { includeAll: true },
+      { kind: "failure", limit: 3 },
+    ]) {
+      await assert.rejects(
+        registry.call("search_knowledge", badArgs, signal),
+        (err: unknown) => {
+          assert.ok(err instanceof McpInvalidParamsError);
+          if (!("query" in badArgs)) {
+            assert.match(err.safeHint ?? "", /pass \{\} for repo overview/i);
+          }
+          return true;
+        },
+      );
+    }
+  });
+
+  it("handles empty, all-stale, stale-with-other-evidence, and mixed lifecycle overview states", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-overview-states-")));
+    const otherDir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-overview-other-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-overview-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, ".git"), { recursive: true });
+      mkdirSync(join(dir, "packages/core/router"), { recursive: true });
+      mkdirSync(join(dir, ".rocky"), { recursive: true });
+      mkdirSync(join(otherDir, "src"), { recursive: true });
+      const routerPath = "packages/core/router/router-execution-context.ts";
+      writeFileSync(join(dir, routerPath), "export const CURRENT_HOOK = 2;\nexport function bindContext() { return CURRENT_HOOK; }\n", "utf8");
+      writeFileSync(join(otherDir, "src/other.ts"), "export const OTHER_RULE = 1;\n", "utf8");
+      process.chdir(dir);
+
+      const memFile = resolveRockyPaths({ ROCKY_HOME: home }).memory;
+      const makeRegistry = (exposure: "sanitized" | "raw" = "sanitized") => createToolRegistry({
+        writeToolsEnabled: false,
+        exposure,
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const signal = new AbortController().signal;
+
+      // 1. Empty store
+      writeFileSync(memFile, "", "utf8");
+      const emptyRes = await makeRegistry().call("search_knowledge", {}, signal);
+      const emptyBody = emptyRes.structuredContent as Record<string, unknown>;
+      assert.equal(emptyBody.mode, "overview");
+      assert.deepEqual(emptyBody.repoIndex, []);
+      assert.deepEqual(emptyBody.counts, { activeRules: 0, failures: 0, triples: 0 });
+      assert.equal(emptyBody.truncated, false);
+      assert.equal(emptyBody.staleGuidance, undefined);
+      assert.ok(Buffer.byteLength(emptyRes.content[0]!.text, "utf8") < 500);
+
+      // 2. All rules stale -> emits staleGuidance within <500 B without leaking stale text
+      const now = Date.now();
+      const staleRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-stale-only",
+        ts: now - 5_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "Always use OLD_REMOVED_HOOK in router context.",
+        files: [routerPath],
+        anchors: [{ path: routerPath, digest: "0".repeat(32) }],
+        citations: [{ path: routerPath, lineStart: 1, lineEnd: 1, snippetHash: "1".repeat(32), witnessTokens: ["OLD_REMOVED_HOOK"] }],
+        claimSymbols: ["OLD_REMOVED_HOOK"],
+      };
+      writeFileSync(memFile, `${JSON.stringify(staleRule)}\n`, "utf8");
+      const allStaleRes = await makeRegistry().call("search_knowledge", {}, signal);
+      const allStaleBody = allStaleRes.structuredContent as Record<string, unknown>;
+      const allStaleText = allStaleRes.content[0]!.text;
+      assert.deepEqual(allStaleBody.repoIndex, []);
+      assert.equal(allStaleBody.hiddenStale, 1);
+      assert.match(String(allStaleBody.staleGuidance), /trust current code on disk/i);
+      assert.equal(allStaleText.includes("OLD_REMOVED_HOOK"), false);
+      assert.ok(Buffer.byteLength(allStaleText, "utf8") < 580, `all-stale overview ${Buffer.byteLength(allStaleText, "utf8")} B must be < 580 B`);
+
+      // 3. All rules stale + repo failure exists -> omits absolute stop staleGuidance
+      const repoFailure = {
+        kind: "failure",
+        id: "f-repo-1",
+        ts: now - 4_000,
+        cwd: dir,
+        cmd: "npm test",
+        exitCode: 1,
+        fingerprint: "a1b2c3d4e5f60708",
+        signature: ["TypeError: router failed"],
+        excerpt: "TypeError: router failed",
+        origin: "run",
+      };
+      writeFileSync(memFile, `${JSON.stringify(staleRule)}\n${JSON.stringify(repoFailure)}\n`, "utf8");
+      const staleWithFailure = (await makeRegistry().call("search_knowledge", {}, signal)).structuredContent as Record<string, unknown>;
+      assert.deepEqual(staleWithFailure.repoIndex, []);
+      assert.equal(staleWithFailure.hiddenStale, 1);
+      assert.equal(staleWithFailure.staleGuidance, undefined);
+      assert.deepEqual(staleWithFailure.counts, { activeRules: 0, failures: 1, triples: 0 });
+
+      // 4. Mixed active + stale + retired + promoted + cross-cwd + replacement + virtual invariant with unsafe Id
+      const anchor = computeFileAnchor(dir, routerPath)!;
+      const otherAnchor = computeFileAnchor(otherDir, "src/other.ts")!;
+      writeFileSync(
+        join(dir, ".rocky/invariants.md"),
+        [
+          "Invariant: Keep CURRENT_HOOK enabled for router binding.",
+          "Id: /synthetic/path",
+          "Promoted-from: r-promoted",
+          `Guarded by: ${routerPath}`,
+          "Witness: CURRENT_HOOK",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const activeRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-active-1",
+        ts: now - 3_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "bindContext reads CURRENT_HOOK directly from router execution context.",
+        files: [routerPath],
+        anchors: [anchor],
+        citations: [{ path: routerPath, lineStart: 2, lineEnd: 2, snippetHash: "2".repeat(32), witnessTokens: ["bindContext", "CURRENT_HOOK"] }],
+        claimSymbols: ["bindContext", "CURRENT_HOOK"],
+      };
+      const replacedStale: RationaleRecord = {
+        ...staleRule,
+        id: "r-replaced-stale",
+        ts: now - 6_000,
+      };
+      const replacementActive: RationaleRecord = {
+        ...activeRule,
+        id: "r-replacement-active",
+        ts: now - 2_000,
+        proposedSupersedes: "r-replaced-stale",
+      };
+      const retiredRule: RationaleRecord = {
+        ...activeRule,
+        id: "r-retired-1",
+        ts: now - 7_000,
+      };
+      const retireEvent: RationaleRecord = {
+        kind: "rationale",
+        id: "r-retire-evt",
+        ts: now - 1_500,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "summary",
+        source: "retire",
+        excerpt: "retired",
+        target: "r-retired-1",
+      };
+      const promotedLocal: RationaleRecord = {
+        ...activeRule,
+        id: "r-promoted",
+        ts: now - 8_000,
+      };
+      const otherCwdRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-other-cwd",
+        ts: now - 1_000,
+        v: 1,
+        cwd: otherDir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "OTHER_RULE belongs to another directory.",
+        files: ["src/other.ts"],
+        anchors: [otherAnchor],
+        citations: [{ path: "src/other.ts", lineStart: 1, lineEnd: 1, snippetHash: "3".repeat(32), witnessTokens: ["OTHER_RULE"] }],
+        claimSymbols: ["OTHER_RULE"],
+      };
+      writeFileSync(
+        memFile,
+        [staleRule, replacedStale, replacementActive, activeRule, retiredRule, retireEvent, promotedLocal, otherCwdRule, repoFailure]
+          .map((r) => JSON.stringify(r))
+          .join("\n") + "\n",
+        "utf8",
+      );
+
+      const mixedRes = await makeRegistry("sanitized").call("search_knowledge", {}, signal);
+      const mixed = mixedRes.structuredContent as {
+        repoIndex: Array<{ id: string; tier: string; files: string[]; invariantId?: string }>;
+        hiddenStale: number;
+        staleGuidance?: string;
+        counts: { activeRules: number; failures: number; triples: number };
+      };
+      assert.equal(mixed.repoIndex[0]?.tier, "repo-invariant");
+      assert.equal(mixed.repoIndex[0]?.id, "[redacted]");
+      assert.equal(mixed.repoIndex[0]?.invariantId, "[redacted]");
+      assert.equal(mixed.repoIndex[0]?.files[0], routerPath);
+      const ids = mixed.repoIndex.map((entry) => entry.id);
+      assert.equal(ids.includes("r-active-1"), true);
+      assert.equal(ids.includes("r-replacement-active"), true);
+      assert.equal(ids.includes("r-retired-1"), false);
+      assert.equal(ids.includes("r-promoted"), false);
+      assert.equal(ids.includes("r-other-cwd"), false);
+      // Only `r-stale-only` counts as hiddenStale; `r-replaced-stale` is covered by replacementActive.
+      assert.equal(mixed.hiddenStale, 1);
+      assert.equal(mixed.staleGuidance, undefined);
+      assert.deepEqual(mixed.counts, { activeRules: 3, failures: 1, triples: 0 });
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(otherDir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("discloses >10 active rules, >64 candidate cap, 4 KiB byte cap, and commits handles only for surviving entries", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-overview-caps-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-overview-caps-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/core.ts"), "export const ACTIVE_GUARD = 1;\n", "utf8");
+      process.chdir(dir);
+      const anchor = computeFileAnchor(dir, "src/core.ts")!;
+      const memFile = resolveRockyPaths({ ROCKY_HOME: home }).memory;
+      const now = Date.now();
+      const signal = new AbortController().signal;
+
+      // 1. 12 short active rules -> repoIndex capped at 10, activeRules=12, truncated=true
+      const twelveRules: RationaleRecord[] = Array.from({ length: 12 }, (_, idx) => ({
+        kind: "rationale",
+        id: `r-twelve-${idx}`,
+        ts: now - (12 - idx) * 1_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: `Rule #${idx} keeps ACTIVE_GUARD enabled.`,
+        files: ["src/core.ts"],
+        anchors: [anchor],
+        citations: [{ path: "src/core.ts", lineStart: 1, lineEnd: 1, snippetHash: "a".repeat(32), witnessTokens: ["ACTIVE_GUARD"] }],
+        claimSymbols: ["ACTIVE_GUARD"],
+      }));
+      writeFileSync(memFile, `${twelveRules.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+      const twelveReg = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+      });
+      const twelveBody = (await twelveReg.call("search_knowledge", {}, signal)).structuredContent as {
+        repoIndex: unknown[];
+        counts: { activeRules: number };
+        truncated: boolean;
+      };
+      assert.equal(twelveBody.repoIndex.length, 10);
+      assert.equal(twelveBody.counts.activeRules, 12);
+      assert.equal(twelveBody.truncated, true);
+
+      // 2. 69 newest stale + 1 oldest active -> candidatesTruncated disclosed and no absolute staleGuidance
+      const oldestActive: RationaleRecord = {
+        ...twelveRules[0]!,
+        id: "r-oldest-active",
+        ts: now - 100_000,
+      };
+      const sixtyNineStale: RationaleRecord[] = Array.from({ length: 69 }, (_, idx) => ({
+        kind: "rationale",
+        id: `r-stale-${idx}`,
+        ts: now - (69 - idx) * 1_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: `Stale #${idx} uses REMOVED_SYM_${idx}.`,
+        files: ["src/core.ts"],
+        anchors: [{ path: "src/core.ts", digest: "0".repeat(32) }],
+        citations: [{ path: "src/core.ts", lineStart: 1, lineEnd: 1, snippetHash: "b".repeat(32), witnessTokens: [`REMOVED_SYM_${idx}`] }],
+        claimSymbols: [`REMOVED_SYM_${idx}`],
+      }));
+      writeFileSync(memFile, `${[oldestActive, ...sixtyNineStale].map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+      const cap64Body = (await twelveReg.call("search_knowledge", {}, signal)).structuredContent as {
+        repoIndex: unknown[];
+        hiddenStale: number;
+        staleGuidance?: string;
+        truncated: boolean;
+        counts: { activeRules: number; evaluatedCandidates?: number; totalCandidates?: number };
+      };
+      assert.deepEqual(cap64Body.repoIndex, []);
+      assert.equal(cap64Body.hiddenStale, 64);
+      assert.equal(cap64Body.counts.evaluatedCandidates, 64);
+      assert.equal(cap64Body.counts.totalCandidates, 70);
+      assert.equal(cap64Body.truncated, true);
+      assert.equal(cap64Body.staleGuidance, undefined);
+
+      // 3. 10 max-length 440-char rules with unsafe IDs -> trimmed to <=4096 B; surviving handle fetches, popped handle does not
+      const tenLongUnsafe: RationaleRecord[] = Array.from({ length: 10 }, (_, idx) => ({
+        kind: "rationale",
+        id: `/private/rule-${idx}`,
+        ts: now - (10 - idx) * 1_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: `ACTIVE_GUARD rule-${idx}: ${"detail ".repeat(58)}end`,
+        files: ["src/core.ts"],
+        anchors: [anchor],
+        citations: [{ path: "src/core.ts", lineStart: 1, lineEnd: 1, snippetHash: "c".repeat(32), witnessTokens: ["ACTIVE_GUARD"] }],
+        claimSymbols: ["ACTIVE_GUARD"],
+      }));
+      writeFileSync(memFile, `${tenLongUnsafe.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+      const longReg = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const longRes = await longReg.call("search_knowledge", {}, signal);
+      const longText = longRes.content[0]!.text;
+      const longBody = longRes.structuredContent as {
+        repoIndex: Array<{ id: string }>;
+        truncated: boolean;
+      };
+      assert.ok(Buffer.byteLength(longText, "utf8") <= 4_096, `overview text ${Buffer.byteLength(longText, "utf8")} B must be <= 4096 B`);
+      assert.equal(longText.includes("/private/rule-"), false, "unsafe durable IDs must not leak");
+      assert.equal(longBody.truncated, true);
+      assert.ok(longBody.repoIndex.length > 0 && longBody.repoIndex.length < 10);
+      const survivingHandle = longBody.repoIndex[0]!.id;
+      assert.match(survivingHandle, /^rk-h-[0-9a-f]{64}$/u);
+      const fetched = await longReg.call("fetch_record", { id: survivingHandle }, signal);
+      assert.equal(fetched.isError, undefined);
+
+      // Compute what the popped oldest entry's handle would have been and verify it was NOT committed.
+      const { createHash } = await import("node:crypto");
+      const poppedHandle = `rk-h-${createHash("sha256").update(Buffer.from("/private/rule-0", "utf16le")).digest("hex")}`;
+      const poppedFetch = await longReg.call("fetch_record", { id: poppedHandle }, signal);
+      assert.equal(poppedFetch.isError, true);
+
+      // Verify why_file repoIndex also uses opaque handles and never leaks raw unsafe IDs
+      writeFileSync(join(dir, "src/other.ts"), "export const OTHER = 1;\n", "utf8");
+      const whyRes = await longReg.call("why_file", { path: "src/other.ts" }, signal);
+      assert.equal(whyRes.content[0]!.text.includes("/private/rule-"), false);
+      const whyBody = whyRes.structuredContent as { repoIndex?: Array<{ id: string }> };
+      assert.ok(whyBody.repoIndex && whyBody.repoIndex.length > 0);
+      assert.match(whyBody.repoIndex[0]!.id, /^rk-h-[0-9a-f]{64}$/u);
+
+      // 4. Non-durable custom provider fails open with truncated: true
+      const customReg = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: {
+          recall: () => [],
+          recentFailures: () => [],
+          stats: () => ({ failures: 0, fixEvents: 0, resolved: 0, unresolved: 0 }),
+          searchKnowledge: () => [],
+          fetchRecord: () => undefined,
+          whyFile: () => [],
+        },
+        recallWithAi: disabledRecallWithAi,
+      });
+      const customBody = (await customReg.call("search_knowledge", {}, signal)).structuredContent as Record<string, unknown>;
+      assert.equal(customBody.mode, "overview");
+      assert.deepEqual(customBody.repoIndex, []);
+      assert.equal(customBody.truncated, true);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks stale linked rationale excerpts from leaking through failures and preserves anchorCorrupt in fetch_record", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-p0-stale-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-p0-stale-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/billing.ts"), "export const CURRENT_BILLING = 2;\n", "utf8");
+      process.chdir(dir);
+
+      const now = Date.now();
+      const failure = {
+        kind: "failure",
+        id: "f-linked-1",
+        ts: now - 5_000,
+        cwd: dir,
+        cmd: "npm test -- billing",
+        exitCode: 1,
+        fingerprint: "1122334455667788",
+        signature: ["AssertionError: billing mismatch"],
+        excerpt: "AssertionError: billing mismatch",
+        origin: "run",
+      };
+      const staleLinked = {
+        kind: "rationale",
+        id: "r-stale-linked",
+        ts: now - 4_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "Always pass STALE_LINKED_TOKEN when billing runs.",
+        links: { failureId: "f-linked-1" },
+        files: ["src/billing.ts"],
+        anchors: [{ path: "src/billing.ts", digest: "0".repeat(32) }],
+        citations: [{ path: "src/billing.ts", lineStart: 1, lineEnd: 1, snippetHash: "9".repeat(32), witnessTokens: ["STALE_LINKED_TOKEN"] }],
+        claimSymbols: ["STALE_LINKED_TOKEN"],
+      };
+      // Malformed anchors array triggers anchorCorrupt: true during loadMemoryChecked -> parseMemoryRecord
+      const corruptAnchorRationale = {
+        kind: "rationale",
+        id: "r-corrupt-anchor",
+        ts: now - 3_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "Keep CURRENT_BILLING synchronized.",
+        files: ["src/billing.ts"],
+        anchors: [{ path: "src/billing.ts", digest: "not-a-valid-hex" }],
+      };
+
+      const memFile = resolveRockyPaths({ ROCKY_HOME: home }).memory;
+      writeFileSync(
+        memFile,
+        [failure, staleLinked, corruptAnchorRationale].map((r) => JSON.stringify(r)).join("\n") + "\n",
+        "utf8",
+      );
+
+      const registry = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+      });
+      const signal = new AbortController().signal;
+
+      // 1. Searching for the stale linked token must NOT leak it via the linked failure
+      const staleSearchRes = await registry.call("search_knowledge", { query: "STALE_LINKED_TOKEN" }, signal);
+      const staleSearch = staleSearchRes.structuredContent as { items: unknown[]; hiddenStale?: number; staleGuidance?: string };
+      assert.deepEqual(staleSearch.items, []);
+      assert.equal(staleSearch.hiddenStale, 1);
+      assert.match(String(staleSearch.staleGuidance), /trust current code on disk/i);
+      assert.equal(staleSearchRes.content[0]!.text.includes("STALE_LINKED_TOKEN"), false);
+
+      // 2. Searching for the failure itself must NOT include the stale linked rationale excerpt
+      const failureSearchRes = await registry.call("search_knowledge", { query: "billing mismatch", kind: "failure" }, signal);
+      assert.equal(failureSearchRes.content[0]!.text.includes("STALE_LINKED_TOKEN"), false);
+
+      // 3. fetch_record preserves anchorCorrupt: true so the record stays anchorStatus: "stale"
+      const corruptFetchRes = await registry.call("fetch_record", { id: "r-corrupt-anchor" }, signal);
+      const corruptFetch = corruptFetchRes.structuredContent as { record: { anchorStatus?: string } };
+      assert.equal(corruptFetch.record.anchorStatus, "stale");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("handles lone-surrogate handles, future retire, glob/multi-file invariants, unscoped rationales, promoted/triple links, and custom loader boundary", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-review-fixes-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-review-fixes-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, ".git"), { recursive: true });
+      mkdirSync(join(dir, ".rocky"), { recursive: true });
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "src/a.ts"), "export const ALPHA = 1;\n", "utf8");
+      writeFileSync(join(dir, "src/b.ts"), "export const BETA = 2;\n", "utf8");
+      process.chdir(dir);
+
+      const now = Date.now();
+      const anchorA = computeFileAnchor(dir, "src/a.ts")!;
+      const memFile = resolveRockyPaths({ ROCKY_HOME: home }).memory;
+      const signal = new AbortController().signal;
+
+      // 1. Glob-only invariant stays "unanchored", multi-file invariant keeps both files,
+      //    future retire does NOT hide active rule, and >440 char summary marks truncated: true.
+      writeFileSync(
+        join(dir, ".rocky/invariants.md"),
+        [
+          "Id: inv-glob",
+          "Invariant: Glob invariant checks ALPHA.",
+          "Guarded by: src/**/*.ts",
+          "Witness: ALPHA",
+          "",
+          "Id: inv-multi",
+          "Invariant: Multi-file invariant guards ALPHA and BETA.",
+          "Promoted-from: r-promoted-linked",
+          "Guarded by: src/a.ts, src/b.ts",
+          "Witness: ALPHA",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const longActive: RationaleRecord = {
+        kind: "rationale",
+        id: "r-future-retire-target",
+        ts: now - 5_000,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "raw",
+        source: "human",
+        excerpt: `Keep ALPHA active: ${"x".repeat(480)}`,
+        files: ["src/a.ts"],
+        anchors: [anchorA],
+      };
+      const futureRetire: RationaleRecord = {
+        kind: "rationale",
+        id: "r-future-retire-evt",
+        ts: now + 86_400_000,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "summary",
+        source: "retire",
+        excerpt: "retired tomorrow",
+        target: "r-future-retire-target",
+      };
+      // Lone surrogate distinct IDs
+      const surrogate1: RationaleRecord = {
+        ...longActive,
+        id: "/\ud800",
+        excerpt: "Surrogate one keeps ALPHA.",
+      };
+      const surrogate2: RationaleRecord = {
+        ...longActive,
+        id: "/\ud801",
+        excerpt: "Surrogate two keeps ALPHA.",
+      };
+      writeFileSync(memFile, [longActive, futureRetire, surrogate1, surrogate2].map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
+      const reg = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+      });
+      const ov = (await reg.call("search_knowledge", {}, signal)).structuredContent as {
+        repoIndex: Array<{ id: string; anchorStatus: string; files: string[]; summary: string; invariantId?: string }>;
+        truncated: boolean;
+      };
+      assert.equal(ov.truncated, true, "summary > 440 chars must mark overview truncated");
+      const globEntry = ov.repoIndex.find((e) => e.invariantId === "inv-glob");
+      assert.equal(globEntry?.anchorStatus, "unanchored");
+      const multiEntry = ov.repoIndex.find((e) => e.invariantId === "inv-multi");
+      assert.deepEqual(multiEntry?.files, ["src/a.ts", "src/b.ts"]);
+      assert.ok(ov.repoIndex.some((e) => e.id === "r-future-retire-target"), "future retire must not hide current rule");
+
+      const surrEntries = ov.repoIndex.filter((e) => e.summary.startsWith("Surrogate "));
+      assert.equal(surrEntries.length, 2);
+      assert.notEqual(surrEntries[0]!.id, surrEntries[1]!.id, "lone surrogates must hash to distinct handles");
+      const fetchSurr1 = (await reg.call("fetch_record", { id: surrEntries[0]!.id }, signal)).structuredContent as { record: { text: string } };
+      const fetchSurr2 = (await reg.call("fetch_record", { id: surrEntries[1]!.id }, signal)).structuredContent as { record: { text: string } };
+      assert.equal(typeof fetchSurr1.record.text, "string");
+      assert.equal(typeof fetchSurr2.record.text, "string");
+      assert.notEqual(fetchSurr1.record.text, fetchSurr2.record.text);
+
+      // 2. Unscoped active human rationale suppresses staleGuidance in overview
+      rmSync(join(dir, ".rocky/invariants.md"), { force: true });
+      const staleScoped: RationaleRecord = {
+        kind: "rationale",
+        id: "r-stale-scoped",
+        ts: now - 4_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "Use GONE_SYMBOL here.",
+        files: ["src/a.ts"],
+        anchors: [{ path: "src/a.ts", digest: "0".repeat(32) }],
+        citations: [{ path: "src/a.ts", lineStart: 1, lineEnd: 1, snippetHash: "1".repeat(32), witnessTokens: ["GONE_SYMBOL"] }],
+        claimSymbols: ["GONE_SYMBOL"],
+      };
+      const unscopedHuman: RationaleRecord = {
+        kind: "rationale",
+        id: "r-unscoped-human",
+        ts: now - 2_000,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "raw",
+        source: "human",
+        excerpt: "General architectural guidance without files.",
+      };
+      writeFileSync(memFile, [staleScoped, unscopedHuman].map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      const ovUnscoped = (await reg.call("search_knowledge", {}, signal)).structuredContent as { hiddenStale?: number; staleGuidance?: string };
+      assert.equal(ovUnscoped.hiddenStale, 1);
+      assert.equal(ovUnscoped.staleGuidance, undefined);
+
+      // 3. Non-file-scoped stale linked rationale, tripleId linked stale, retired link, and Promoted-from on kind="failure"
+      writeFileSync(
+        join(dir, ".rocky/invariants.md"),
+        "Id: inv-prom\nInvariant: Promoted rule.\nPromoted-from: r-promoted-linked\nGuarded by: src/a.ts\n",
+        "utf8",
+      );
+      const failure = {
+        kind: "failure",
+        id: "f-prom-1",
+        ts: now - 6_000,
+        cwd: dir,
+        cmd: "npm test -- alpha",
+        exitCode: 1,
+        fingerprint: "2233445566778899",
+        signature: ["Error: alpha failed"],
+        excerpt: "Error: alpha failed",
+        origin: "run",
+      };
+      const triple = {
+        kind: "triple",
+        id: "t-link-1",
+        ts: now - 5_500,
+        cwd: dir,
+        schemaV: 1,
+        agent: "codex",
+        origin: "agent-hook",
+        intent: { text: "fix beta" },
+        mechanism: {
+          files: [{ path: "src/b.ts", plusMinus: [1, 0], props: ["BETA"], provenance: "tool-observed" }],
+          truncatedFiles: 0,
+          baseline: "captured",
+          coverageStatus: "complete",
+        },
+      };
+      const staleTripleLinkNoFiles: RationaleRecord = {
+        kind: "rationale",
+        id: "r-stale-triple-nofiles",
+        ts: now - 4_000,
+        v: 1,
+        cwd: dir,
+        agent: "codex",
+        rationale_fidelity: "raw",
+        source: "propose",
+        excerpt: "Uses REMOVED_TRIPLE_SYM without files field.",
+        links: { tripleId: "t-link-1" },
+        anchors: [{ path: "src/b.ts", digest: "0".repeat(32) }],
+        citations: [{ path: "src/b.ts", lineStart: 1, lineEnd: 1, snippetHash: "2".repeat(32), witnessTokens: ["REMOVED_TRIPLE_SYM"] }],
+        claimSymbols: ["REMOVED_TRIPLE_SYM"],
+      };
+      const promotedLinked: RationaleRecord = {
+        kind: "rationale",
+        id: "r-promoted-linked",
+        ts: now - 3_500,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "raw",
+        source: "human",
+        excerpt: "PROMOTED_LINK_SECRET_TEXT",
+        links: { failureId: "f-prom-1" },
+      };
+      writeFileSync(memFile, [failure, triple, staleTripleLinkNoFiles, promotedLinked].map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
+      const tripleLeak = await reg.call("search_knowledge", { query: "REMOVED_TRIPLE_SYM" }, signal);
+      assert.deepEqual((tripleLeak.structuredContent as { items: unknown[] }).items, []);
+      assert.equal((tripleLeak.structuredContent as { hiddenStale?: number }).hiddenStale, 1);
+      assert.equal(tripleLeak.content[0]!.text.includes("REMOVED_TRIPLE_SYM"), false);
+
+      const promFailure = await reg.call("search_knowledge", { query: "alpha failed", kind: "failure" }, signal);
+      assert.equal(promFailure.content[0]!.text.includes("PROMOTED_LINK_SECRET_TEXT"), false, "Promoted-from must stay hidden under kind='failure'");
+
+      // 4. Non-durable custom loader cannot forge anchorCorrupt: true via fetch_record
+      const forged = {
+        kind: "rationale" as const,
+        id: "r-custom-forged",
+        ts: now - 1_000,
+        v: 1 as const,
+        cwd: dir,
+        agent: "human" as const,
+        rationale_fidelity: "raw" as const,
+        source: "human" as const,
+        excerpt: "Plain unanchored human note.",
+        anchorCorrupt: true as const,
+      };
+      const customLoaderReg = createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(() => [forged]),
+        recallWithAi: disabledRecallWithAi,
+      });
+      const customFetch = (await customLoaderReg.call("fetch_record", { id: "r-custom-forged" }, signal)).structuredContent as {
+        record: { anchorStatus?: string };
+      };
+      assert.equal(customFetch.record.anchorStatus, "unanchored");
     } finally {
       process.chdir(prevCwd);
       if (prevHome === undefined) delete process.env.ROCKY_HOME;

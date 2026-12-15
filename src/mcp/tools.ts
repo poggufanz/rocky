@@ -5,7 +5,7 @@ import type { Exposure } from "../core/config-read.js";
 import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, searchKnowledgeWithStanding, queryStats, whyFilePathRelation } from "../core/memory-query.js";
 import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
-import { discoverRelatedAndRepoInvariants, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry } from "../core/dictionary.js";
+import { discoverRelatedAndRepoInvariants, discoverRepoOverview, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry, type RepoOverviewResult } from "../core/dictionary.js";
 import { evaluateRationaleStanding, foldRationaleLifecycle, type CachedFileRead, type RationaleStanding } from "../core/anchor-status.js";
 import { loadRepoInvariants, promotedInvariantIds } from "../core/invariants.js";
 import { joinAttemptCards, type CardJoin } from "../core/attempt-cards.js";
@@ -381,9 +381,24 @@ function parseStatsArgs(args: unknown, exposure: Exposure): StatsQuery {
   return cwd === undefined ? {} : { cwd };
 }
 
-function parseKnowledgeArgs(args: unknown): KnowledgeSearchQuery {
+const OVERVIEW_MAX_TEXT_BYTES = 4_096;
+
+type ParsedKnowledgeArgs =
+  | { mode: "overview" }
+  | { mode: "search"; query: KnowledgeSearchQuery };
+
+function parseKnowledgeArgs(args: unknown): ParsedKnowledgeArgs {
   const value = objectArgs(args);
   rejectUnknown(value, ["query", "kind", "limit", "includeAll"]);
+  if (value.query === undefined) {
+    if (value.kind !== undefined || value.limit !== undefined || value.includeAll !== undefined) {
+      throw new McpInvalidParamsError(
+        "invalid params",
+        "pass {} for repo overview, or include query when using kind, limit, or includeAll",
+      );
+    }
+    return { mode: "overview" };
+  }
   if (typeof value.query !== "string" || [...value.query].length < 1 || [...value.query].length > 500) {
     throw new McpInvalidParamsError("invalid params");
   }
@@ -391,10 +406,13 @@ function parseKnowledgeArgs(args: unknown): KnowledgeSearchQuery {
     throw new McpInvalidParamsError("invalid params");
   }
   return {
-    query: value.query,
-    ...(value.kind === undefined ? {} : { kind: value.kind }),
-    limit: parseLimit(value.limit, 1, 20, 10),
-    ...(parseIncludeAll(value) ? { includeAll: true } : {}),
+    mode: "search",
+    query: {
+      query: value.query,
+      ...(value.kind === undefined ? {} : { kind: value.kind }),
+      limit: parseLimit(value.limit, 1, 20, 10),
+      ...(parseIncludeAll(value) ? { includeAll: true } : {}),
+    },
   };
 }
 
@@ -498,13 +516,13 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "search_knowledge", title: "Search project knowledge",
-      description: "Search failures, fixes, and agent changes. Example: 'npm permission denied'. Returns bounded metadata and id; call fetch_record(id) for detail. anchorStatus 'fresh' matches disk; stale rules hidden (hiddenStale) unless includeAll. When hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying. .rocky/invariants.md (tier repo-invariant) ranks first live.",
+      description: "Start with {} for active repo rules and counts, or pass query (Example: 'npm permission denied') to search failures, fixes, and changes; call fetch_record(id) only if truncated. anchorStatus 'fresh' matches disk; stale rules hidden (hiddenStale) unless includeAll. When hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying. .rocky/invariants.md ranks first live.",
       inputSchema: schema({
         query: { type: "string", minLength: 1, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
         limit: { type: "integer", minimum: 1, maximum: 20 },
         includeAll: { type: "boolean", description: INCLUDE_ALL_DESCRIPTION },
-      }, ["query"]), annotations: ANNOTATIONS,
+      }), annotations: ANNOTATIONS,
     },
     {
       name: "fetch_record", title: "Fetch memory record",
@@ -694,6 +712,7 @@ function cappedResult(
   payload: object,
   isError = false,
   trimFirst: readonly string[] = [],
+  maxTextBytes?: number,
 ): ToolCallResult {
   const source = payload as Record<string, unknown>;
   const copy: Record<string, unknown> = { ...source };
@@ -741,9 +760,14 @@ function cappedResult(
     // The wire envelope contains both structuredContent and its serialized
     // text. A conservative 2x payload estimate avoids repeatedly stringifying
     // a growing object while still checking the exact final envelope once.
-    if (estimatePayloadBytes() * 2 + 1024 <= RESPONSE_CAP_BYTES) {
+    if (
+      estimatePayloadBytes() * 2 + 1024 <= RESPONSE_CAP_BYTES
+      && (maxTextBytes === undefined || estimatePayloadBytes() <= maxTextBytes + 256)
+    ) {
       const output = buildResult(copy, isError);
-      if (Buffer.byteLength(JSON.stringify(output), "utf8") <= RESPONSE_CAP_BYTES) return output;
+      const textWithinBudget = maxTextBytes === undefined
+        || Buffer.byteLength(output.content[0].text, "utf8") <= maxTextBytes;
+      if (textWithinBudget && Buffer.byteLength(JSON.stringify(output), "utf8") <= RESPONSE_CAP_BYTES) return output;
     }
     const key = arrayKeys.find((candidate) => {
       const values = copy[candidate];
@@ -2262,7 +2286,9 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
       if (options.exposure !== "sanitized" || safeDirectKnowledgeId(value)) return undefined;
       const rawBytes = Buffer.byteLength(value, "utf8");
       if (rawBytes > maxKnowledgeHandleRawBytes) return undefined;
-      const handle = `rk-h-${createHash("sha256").update(value, "utf8").digest("hex")}`;
+      // Hash lossless UTF-16LE code units so distinct strings containing lone
+      // surrogates never collapse to the same U+FFFD UTF-8 byte sequence.
+      const handle = `rk-h-${createHash("sha256").update(Buffer.from(value, "utf16le")).digest("hex")}`;
       if (pending.has(handle)) return handle;
       const bytes = rawBytes + Buffer.byteLength(handle, "utf8");
       if (pending.size >= maxPendingHandleEntries || pendingBytes + bytes > maxPendingHandleBytes) return undefined;
@@ -2304,7 +2330,15 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
   };
   let sessionRecordedProposals = 0;
   let sessionInFlightProposals = 0;
-  const resolveKnowledgeId = (value: string): string => knowledgeHandles.get(value)?.raw ?? value;
+  const KNOWLEDGE_HANDLE_PATTERN = /^rk-h-[0-9a-f]{64}$/u;
+  const resolveKnowledgeId = (value: string): string | undefined => {
+    const entry = knowledgeHandles.get(value);
+    if (entry !== undefined) return entry.raw;
+    // Reserve the opaque handle namespace so evicted/unknown handles never
+    // fall through to raw record IDs.
+    if (KNOWLEDGE_HANDLE_PATTERN.test(value)) return undefined;
+    return value;
+  };
   return {
     list: () => definitions,
     async call(name, args, signal, context) {
@@ -2542,8 +2576,106 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             }));
           }
           case "search_knowledge": {
-            const input = parseKnowledgeArgs(args);
+            const parsed = parseKnowledgeArgs(args);
             const readState: SafeMemoryReadState = { failed: false };
+            if (parsed.mode === "overview") {
+              const now = Date.now();
+              const snapshot = safeReadMemory<DurableMemorySnapshot | undefined>(
+                () => loadDurableMemorySnapshotOrThrow(options.memory, now),
+                undefined,
+                canonicalMemory,
+                readState,
+              );
+              const overviewState: SafeMemoryReadState = { failed: false };
+              const overview = snapshot === undefined
+                ? undefined
+                : safeReadMemory<RepoOverviewResult | undefined>(
+                  () => discoverRepoOverview(snapshot.records, process.cwd(), now),
+                  undefined,
+                  false,
+                  overviewState,
+                );
+              const overviewFailed = readState.failed || overviewState.failed;
+              const coverage = snapshot !== undefined && !readState.failed
+                ? snapshot.coverage
+                : memoryCoverage(options.memory, readState.failed, coverageReader);
+              pairedCoverage = coverage;
+              if (overview === undefined) {
+                const unavailable = {
+                  exposure: options.exposure,
+                  mode: "overview" as const,
+                  repoIndex: [] as unknown[],
+                  truncated: true,
+                  ...memoryCoveragePayload(coverage),
+                };
+                return safeProjection(
+                  () => cappedResult(unavailable, false, ["repoIndex"], OVERVIEW_MAX_TEXT_BYTES),
+                  cappedResult(unavailable, false, ["repoIndex"]),
+                );
+              }
+              const { projector, pending } = createPendingKnowledgeIdProjector();
+              const repoIdx = safeProjection(
+                () => projectRepoIndex(overview.repoIndex, options.exposure, projector),
+                { repoIndex: [], truncated: true },
+              );
+              const scanComplete = !overviewFailed
+                && !overview.candidatesTruncated
+                && coverage !== undefined
+                && !memoryScanIncomplete(coverage);
+              const staleGuidance = overview.hiddenStale > 0
+                && overview.activeRules === 0
+                && repoIdx.repoIndex.length === 0
+                && !repoIdx.truncated
+                && scanComplete
+                && overview.repoFailures === 0
+                && overview.repoTriples === 0
+                && overview.unscopedRationales === 0
+                ? STALE_GUIDANCE
+                : undefined;
+              const counts = {
+                activeRules: overview.activeRules,
+                failures: overview.repoFailures,
+                triples: overview.repoTriples,
+                ...(overview.candidatesTruncated
+                  ? { evaluatedCandidates: overview.evaluatedCandidates, totalCandidates: overview.totalCandidates }
+                  : {}),
+              };
+              const enriched = {
+                exposure: options.exposure,
+                mode: "overview" as const,
+                repoIndex: repoIdx.repoIndex,
+                counts,
+                ...(overview.hiddenStale > 0 ? { hiddenStale: overview.hiddenStale } : {}),
+                ...(staleGuidance === undefined ? {} : { staleGuidance }),
+                truncated: repoIdx.truncated || overview.rulesTruncated || overviewFailed,
+                ...memoryCoveragePayload(coverage),
+              };
+              const fallbackPayload = {
+                exposure: options.exposure,
+                mode: "overview" as const,
+                repoIndex: [] as unknown[],
+                counts,
+                ...(overview.hiddenStale > 0 ? { hiddenStale: overview.hiddenStale } : {}),
+                ...(staleGuidance === undefined ? {} : { staleGuidance }),
+                truncated: true,
+                ...memoryCoveragePayload(coverage),
+              };
+              const result = safeProjection(
+                () => cappedResult(enriched, false, ["repoIndex"], OVERVIEW_MAX_TEXT_BYTES),
+                cappedResult(fallbackPayload, false, ["repoIndex"]),
+              );
+              safeProjection(() => {
+                const entries = (result.structuredContent as { repoIndex?: unknown[] } | undefined)?.repoIndex;
+                const returnedIds = Array.isArray(entries)
+                  ? entries.map((entry) => (typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string"
+                    ? (entry as { id: string }).id
+                    : ""))
+                  : [];
+                commitKnowledgeHandles(returnedIds, pending);
+              }, undefined);
+              return result;
+            }
+            const input = parsed.query;
             // The durable reader ranks with derived standing; a custom provider has no anchors to read and keeps its own order.
             const found = safeReadMemory(() => {
               const snapshot = loadDurableMemorySnapshotOrThrow(options.memory);
@@ -2560,7 +2692,13 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               () => projectKnowledgeHits(hits, options.exposure, projector),
               { exposure: options.exposure, items: [], truncated: true, ...memoryCoveragePayload(coverage) },
             );
-            const staleGuidance = hiddenStale > 0 && projected.items.length === 0 ? STALE_GUIDANCE : undefined;
+            const staleGuidance = hiddenStale > 0
+              && projected.items.length === 0
+              && !readState.failed
+              && coverage !== undefined
+              && !memoryScanIncomplete(coverage)
+              ? STALE_GUIDANCE
+              : undefined;
             const enriched = {
               ...projected,
               ...(hiddenStale > 0 ? { hiddenStale } : {}),
@@ -2593,7 +2731,10 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
           case "fetch_record": {
             const id = parseFetchArgs(args);
             const readState: SafeMemoryReadState = { failed: false };
-            const record = safeReadMemory(() => options.memory.fetchRecord(resolveKnowledgeId(id)), undefined, canonicalMemory, readState);
+            const resolvedId = resolveKnowledgeId(id);
+            const record = resolvedId === undefined
+              ? undefined
+              : safeReadMemory(() => options.memory.fetchRecord(resolvedId), undefined, canonicalMemory, readState);
             const coverage = memoryCoverage(options.memory, readState.failed, coverageReader);
             pairedCoverage = coverage;
             try {
@@ -2608,8 +2749,12 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               // read, every supported kind must stay on a bounded snapshot
               // path.  The durable parser may inspect canonical records, but
               // must never reread a changing custom object.
+              const durableCanonical = canonicalMemory && hasDurableMemoryQueries(options.memory);
+              const parsedCanonical = canonicalMemory ? parseMemoryRecord(record) : undefined;
               const normalized = canonicalMemory
-                ? parseMemoryRecord(record)
+                ? (durableCanonical && parsedCanonical?.kind === "rationale" && recordObject.anchorCorrupt === true
+                  ? { ...parsedCanonical, anchorCorrupt: true as const }
+                  : parsedCanonical)
                 : recordKind === "triple"
                 ? safeTripleRecord(record, recordKind)
                 : recordKind === "failure"
@@ -2735,10 +2880,11 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               coverageIncomplete: true,
               truncated: true,
             };
+            const { projector, pending } = createPendingKnowledgeIdProjector();
             const projected = safeProjection(() => {
               const reasons = projectWhyRationales(stated.reasons, options.exposure);
               const related = projectRelatedRationales(stated.related, options.exposure);
-              const repoIdx = projectRepoIndex(stated.repoIndex, options.exposure);
+              const repoIdx = projectRepoIndex(stated.repoIndex, options.exposure, projector);
               const possible = projectWhyPossible(evidence.possible, input.limit, options.exposure);
               const omitCardsCoverage = cardProjection.cards.length === 0
                 && cardProjection.cardsCoverage.complete === true
@@ -2779,10 +2925,20 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 truncated: reasons.truncated || related.truncated || repoIdx.truncated || cardProjection.truncated,
               };
             }, fallbackPayload);
-            return safeProjection(
+            const result = safeProjection(
               () => cappedResult(projected, false, ["repoIndex", "relatedRationales", "cards"]),
               cappedResult(fallbackPayload, false, ["repoIndex", "relatedRationales", "cards"]),
             );
+            safeProjection(() => {
+              const entries = (result.structuredContent as { repoIndex?: unknown[] } | undefined)?.repoIndex;
+              const returnedIds = Array.isArray(entries)
+                ? entries.map((entry) => (typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string"
+                  ? (entry as { id: string }).id
+                  : ""))
+                : [];
+              commitKnowledgeHandles(returnedIds, pending);
+            }, undefined);
+            return result;
           }
           case "teach_lookup": {
             const input = parseTeachLookupArgs(args);

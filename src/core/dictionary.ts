@@ -109,6 +109,20 @@ export interface DiscoveryResult {
   hiddenStale: number;
   hiddenStaleIds?: string[];
 }
+export interface RepoOverviewResult {
+  repoIndex: RepoInvariantIndexEntry[];
+  hiddenStale: number;
+  hiddenStaleIds: string[];
+  activeRules: number;
+  evaluatedCandidates: number;
+  totalCandidates: number;
+  candidatesTruncated: boolean;
+  rulesTruncated: boolean;
+  summaryTruncated: boolean;
+  repoFailures: number;
+  repoTriples: number;
+  unscopedRationales: number;
+}
 
 const DEFAULT_RELATED_LIMIT = 3;
 const DEFAULT_REPO_INDEX_LIMIT = 10;
@@ -378,6 +392,175 @@ export function discoverRelatedAndRepoInvariants(
 
   const hiddenStaleIds = [...hiddenStaleIdSet];
   return { related: keptRelated, repoIndex, hiddenStale: hiddenStaleIds.length, hiddenStaleIds };
+}
+
+/**
+ * Pathless repository overview for `search_knowledge({})` strictly scoped to `cwd`.
+ * Uses a single snapshot, `now`, `fileCache`, lifecycle fold, and replacement
+ * checker so callers get active non-stale repo rules (`.rocky/invariants.md` +
+ * same-cwd human/propose rationales), stale counts, and same-cwd store counts in
+ * one bounded call without fabricating a target file path.
+ */
+export function discoverRepoOverview(
+  records: readonly MemoryRecord[],
+  cwd: string,
+  now: number,
+  options?: {
+    repoIndexLimit?: number;
+    fileCache?: Map<string, CachedFileRead>;
+  },
+): RepoOverviewResult {
+  const repoIndexLimit = Math.max(0, options?.repoIndexLimit ?? DEFAULT_REPO_INDEX_LIMIT);
+  const fileCache = options?.fileCache ?? new Map<string, CachedFileRead>();
+  const operationalRecords = records.filter((record) => isOperationalMemoryRecord(record, now));
+  const lifecycle = foldRationaleLifecycle(operationalRecords);
+  const repo = loadRepoInvariants(cwd);
+  const promotedIds = promotedInvariantIds(repo?.notes);
+
+  const seenIds = new Set<string>();
+  const candidates: RationaleRecord[] = [];
+  let repoFailures = 0;
+  let repoTriples = 0;
+  let unscopedRationales = 0;
+
+  // Walk newest-first with deduplication so duplicate JSONL ids cannot double-count.
+  for (let i = operationalRecords.length - 1; i >= 0; i -= 1) {
+    const record = operationalRecords[i]!;
+    if (seenIds.has(record.id)) continue;
+    seenIds.add(record.id);
+    if (record.kind !== "failure" && record.kind !== "triple" && record.kind !== "rationale") continue;
+    if (!sameCwd(record.cwd, cwd, process.platform)) continue;
+    if (record.kind === "failure") {
+      repoFailures += 1;
+      continue;
+    }
+    if (record.kind === "triple") {
+      repoTriples += 1;
+      continue;
+    }
+    if (isLifecycleRationaleSource(record.source)) continue;
+    if (promotedIds.has(record.id)) continue;
+    if ((record.source !== "human" && record.source !== "propose") || !Array.isArray(record.files) || record.files.length === 0) {
+      const lc = lifecycle.get(record.id);
+      if (record.excerpt.trim().length > 0 && !lc?.retired && !lc?.promoted && lc?.supersededBy === undefined) {
+        unscopedRationales += 1;
+      }
+      continue;
+    }
+    candidates.push(record);
+  }
+
+  const repoPool: Array<FileRationaleEntry & { allFiles?: string[] }> = [];
+  if (repo !== undefined) {
+    for (const note of repo.notes) {
+      const literal = note.guardedBy.find((pattern) => !/[*?]/u.test(pattern));
+      const virtual = invariantRationale(note, repo.root, literal, fileCache, now);
+      repoPool.push({ ...virtual, allFiles: [...note.guardedBy] });
+    }
+  }
+
+  // Share one standing cache and one MAX_DISCOVERY_EVALS budget across both
+  // primary candidate evaluation and active-replacement checks.
+  const standingCache = new Map<string, RationaleStanding>();
+  let evaluatedCandidates = 0;
+  const evalStanding = (record: RationaleRecord): RationaleStanding | undefined => {
+    const cached = standingCache.get(record.id);
+    if (cached !== undefined) return cached;
+    if (evaluatedCandidates >= MAX_DISCOVERY_EVALS) return undefined;
+    evaluatedCandidates += 1;
+    const computed = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+    standingCache.set(record.id, computed);
+    return computed;
+  };
+
+  const staleCandidates: RationaleRecord[] = [];
+  const activeSupersedesTargets = new Set<string>();
+  const replacementsByTarget = new Map<string, RationaleRecord[]>();
+  for (const record of candidates) {
+    if (record.source === "propose" && record.proposedSupersedes !== undefined) {
+      const list = replacementsByTarget.get(record.proposedSupersedes) ?? [];
+      list.push(record);
+      replacementsByTarget.set(record.proposedSupersedes, list);
+    }
+  }
+
+  for (const record of candidates) {
+    const standing = evalStanding(record);
+    if (standing === undefined) break;
+    if (standing.hidden) {
+      if (
+        standing.status === "stale"
+        && !standing.lifecycle.retired
+        && !standing.lifecycle.promoted
+      ) {
+        staleCandidates.push(record);
+      }
+      continue;
+    }
+    if (record.source === "propose" && record.proposedSupersedes !== undefined) {
+      activeSupersedesTargets.add(record.proposedSupersedes);
+    }
+    repoPool.push({ record, standing });
+  }
+
+  const hiddenStaleIdSet = new Set<string>();
+  for (const stale of staleCandidates) {
+    if (activeSupersedesTargets.has(stale.id)) continue;
+    const replacements = replacementsByTarget.get(stale.id);
+    let covered = false;
+    if (replacements !== undefined) {
+      for (const rep of replacements) {
+        const repStanding = evalStanding(rep);
+        if (repStanding !== undefined && !repStanding.hidden) {
+          covered = true;
+          break;
+        }
+      }
+    }
+    if (!covered) hiddenStaleIdSet.add(stale.id);
+  }
+
+  repoPool.sort((a, b) =>
+    compareRationaleStandings(a.standing, b.standing)
+    || b.record.ts - a.record.ts
+    || a.record.id.localeCompare(b.record.id));
+
+  let summaryTruncated = false;
+  const repoIndex: RepoInvariantIndexEntry[] = repoPool
+    .slice(0, repoIndexLimit)
+    .map(({ record, standing, allFiles }) => {
+      const single = record.excerpt.replace(/\s+/gu, " ").trim();
+      if (single.length > MAX_REPO_INDEX_SUMMARY_CHARS) summaryTruncated = true;
+      return {
+        id: record.id,
+        tier: standing.tier,
+        anchorStatus: standing.status,
+        files: allFiles ?? record.files ?? [],
+        summary: compactSummary(record.excerpt),
+        ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+        ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),
+      };
+    });
+
+  const hiddenStaleIds = [...hiddenStaleIdSet];
+  const totalCandidates = candidates.length;
+  const candidatesTruncated = totalCandidates > standingCache.size;
+  const activeRules = repoPool.length;
+  const rulesTruncated = activeRules > repoIndex.length || candidatesTruncated || summaryTruncated;
+  return {
+    repoIndex,
+    hiddenStale: hiddenStaleIds.length,
+    hiddenStaleIds,
+    activeRules,
+    evaluatedCandidates: standingCache.size,
+    totalCandidates,
+    candidatesTruncated,
+    rulesTruncated,
+    summaryTruncated,
+    repoFailures,
+    repoTriples,
+    unscopedRationales,
+  };
 }
 
 /**

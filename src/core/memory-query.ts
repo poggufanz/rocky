@@ -21,6 +21,7 @@ import {
   type AnchorStatus,
   type CachedFileRead,
   type LifecycleState,
+  type RationaleStanding,
   type RationaleTier,
 } from "./anchor-status.js";
 import { invariantRationale, loadRepoInvariants, promotedInvariantIds, type InvariantNote } from "./invariants.js";
@@ -913,19 +914,41 @@ export function searchKnowledgeWithStanding(
 ): { hits: KnowledgeSearchHit[]; hiddenStale: number } {
   const limitHint = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
   const standingWindow = Math.max(limitHint * 3, STANDING_WINDOW_MIN);
-  const ranked = rankKnowledge(records, input, standingWindow);
-  const lifecycle = foldRationaleLifecycle(records);
-  const fileCache = new Map<string, CachedFileRead>();
-  let hiddenStale = 0;
-  const scored: Array<{ hit: KnowledgeSearchHit; hidden: boolean }> = [];
   const now = input.now ?? Date.now();
-  const repo = input.kind === undefined || input.kind === "rationale"
-    ? loadRepoInvariants(input.cwd || process.cwd())
-    : undefined;
-  const invariantHits = repo === undefined ? [] : repoInvariantHits(repo, input.query, fileCache, now);
-  for (const hit of invariantHits) scored.push({ hit, hidden: false });
+  const lifecycle = foldRationaleLifecycle(records.filter((record) => isOperationalMemoryRecord(record, now)));
+  const fileCache = new Map<string, CachedFileRead>();
+  // Load repo invariants unconditionally so `Promoted-from` hides promoted local
+  // rationales even when filtering to parent kinds (`failure` / `triple`).
+  const repo = loadRepoInvariants(input.cwd || process.cwd());
   // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
   const promotedIds = promotedInvariantIds(repo?.notes);
+  const standingCache = new Map<string, RationaleStanding>();
+  let linkedStandingEvals = 0;
+  const getStanding = (record: RationaleRecord): RationaleStanding => {
+    const cached = standingCache.get(record.id);
+    if (cached !== undefined) return cached;
+    const computed = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
+    standingCache.set(record.id, computed);
+    return computed;
+  };
+  const includeLinkedRationale = (record: RationaleRecord): boolean => {
+    if (!isOperationalMemoryRecord(record, now) || isLifecycleRationaleSource(record.source)) return false;
+    if (input.includeAll === true) return true;
+    if (promotedIds.has(record.id)) return false;
+    if (!standingCache.has(record.id)) {
+      if (linkedStandingEvals >= standingWindow) return false;
+      linkedStandingEvals += 1;
+    }
+    const standing = getStanding(record);
+    return !standing.hidden;
+  };
+  const ranked = rankKnowledge(records, input, standingWindow, includeLinkedRationale);
+  let hiddenStale = 0;
+  const scored: Array<{ hit: KnowledgeSearchHit; hidden: boolean }> = [];
+  const invariantHits = repo !== undefined && (input.kind === undefined || input.kind === "rationale")
+    ? repoInvariantHits(repo, input.query, fileCache, now)
+    : [];
+  for (const hit of invariantHits) scored.push({ hit, hidden: false });
   const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, input.cwd || process.cwd(), now, fileCache);
   for (const hit of ranked.hits.slice(0, Math.max(ranked.limit * 3, STANDING_WINDOW_MIN))) {
     const record = hit.kind === "rationale" ? ranked.rationales.get(hit.id) : undefined;
@@ -933,7 +956,7 @@ export function searchKnowledgeWithStanding(
       scored.push({ hit, hidden: false });
       continue;
     }
-    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
+    const standing = getStanding(record);
     const promotedToRepo = promotedIds.has(record.id);
     if (
       !promotedToRepo
@@ -1022,6 +1045,7 @@ function rankKnowledge(
   records: readonly MemoryRecord[],
   input: KnowledgeSearchQuery,
   maxHits?: number,
+  includeLinkedRationale?: (record: RationaleRecord) => boolean,
 ): RankedKnowledge {
   const rationales = new Map<string, RationaleRecord>();
   const limit = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
@@ -1030,29 +1054,43 @@ function rankKnowledge(
   const hits: KnowledgeSearchHit[] = [];
   const wants = (kind: KnowledgeSearchHit["kind"]): boolean => input.kind === undefined || input.kind === kind;
 
-  const linkedRationalesByTriple = new Map<string, string[]>();
-  const linkedRationalesByFailure = new Map<string, string[]>();
-  for (const record of records) {
-    if (record.kind === "rationale" && record.excerpt) {
-      if (record.links?.tripleId) {
-        const list = linkedRationalesByTriple.get(record.links.tripleId) ?? [];
-        list.push(record.excerpt);
-        linkedRationalesByTriple.set(record.links.tripleId, list);
-      }
-      if (record.links?.failureId) {
-        const list = linkedRationalesByFailure.get(record.links.failureId) ?? [];
-        list.push(record.excerpt);
-        linkedRationalesByFailure.set(record.links.failureId, list);
-      }
-    }
-  }
-
   const knownTripleIds = new Set<string>();
   const knownFailureIds = new Set<string>();
   for (const record of records) {
     if (isOperationalMemoryRecord(record, now)) {
       if (record.kind === "triple") knownTripleIds.add(record.id);
       if (record.kind === "failure") knownFailureIds.add(record.id);
+    }
+  }
+
+  const linkedRationalesByTriple = new Map<string, string[]>();
+  const linkedRationalesByFailure = new Map<string, string[]>();
+  const excludedLinkedIds = new Set<string>();
+  if (wants("triple") || wants("failure")) {
+    for (const record of uniqueRecords(records)) {
+      if (record.kind !== "rationale" || !record.excerpt) continue;
+      if (!isOperationalMemoryRecord(record, now) || isLifecycleRationaleSource(record.source)) continue;
+      const tripleParent = wants("triple") && record.links?.tripleId && knownTripleIds.has(record.links.tripleId)
+        ? record.links.tripleId
+        : undefined;
+      const failureParent = wants("failure") && record.links?.failureId && knownFailureIds.has(record.links.failureId)
+        ? record.links.failureId
+        : undefined;
+      if (tripleParent === undefined && failureParent === undefined) continue;
+      if (includeLinkedRationale !== undefined && !includeLinkedRationale(record)) {
+        excludedLinkedIds.add(record.id);
+        continue;
+      }
+      if (tripleParent !== undefined) {
+        const list = linkedRationalesByTriple.get(tripleParent) ?? [];
+        list.push(record.excerpt);
+        linkedRationalesByTriple.set(tripleParent, list);
+      }
+      if (failureParent !== undefined) {
+        const list = linkedRationalesByFailure.get(failureParent) ?? [];
+        list.push(record.excerpt);
+        linkedRationalesByFailure.set(failureParent, list);
+      }
     }
   }
 
@@ -1074,8 +1112,10 @@ function rankKnowledge(
       const isLinkedToKnownParent = (record.links?.tripleId && knownTripleIds.has(record.links.tripleId))
         || (record.links?.failureId && knownFailureIds.has(record.links.failureId));
       // A file-scoped reason is its own answer even when it also joins a parent's snippet.
+      // A hidden/stale linked rationale was kept out of its parent's snippet, so let it enter
+      // ranking so standing evaluation can drop it and still account for `hiddenStale`.
       const fileScoped = Array.isArray(record.files) && record.files.length > 0;
-      if (!isLinkedToKnownParent || fileScoped || input.kind === "rationale") {
+      if (!isLinkedToKnownParent || excludedLinkedIds.has(record.id) || fileScoped || input.kind === "rationale") {
         entries.push(record);
       }
     } else if (record.kind === "explain" && wants("explain")) {
