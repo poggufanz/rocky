@@ -12,6 +12,7 @@ import {
   foldRationaleLifecycle,
   hasExclusiveQuantifier,
   isTestFilePath,
+  MAX_ANCHOR_HASH_BYTES,
   MAX_READ_ANCHOR_BYTES,
   tierRank,
   type CachedFileRead,
@@ -265,13 +266,60 @@ describe("anchor-status engine coverage (M1-A fix round)", () => {
     }
   }
 
-  it("preflight ruling: a file over 128 KiB caches digest undefined and is drifted, never fresh", () => {
+  it("aligned read cap: an untouched 200 KiB file in (128 KiB, 1 MiB] caches digest and stays fresh/visible for early and late witnesses", () => {
+    assert.equal(MAX_READ_ANCHOR_BYTES, MAX_ANCHOR_HASH_BYTES);
+    withDir("rocky-m1a-200k-", (dir) => {
+      const filler = "// filler line for the 200 KiB aligned read-time cap case\n".repeat(Math.ceil((200 * 1024) / 58));
+      const content = `const early_witness = 1;\n${filler}const late_witness = 2;\n`;
+      const sizeBytes = Buffer.byteLength(content, "utf8");
+      assert.ok(sizeBytes > 128 * 1024 && sizeBytes <= MAX_ANCHOR_HASH_BYTES, `expected 128 KiB < size <= 1 MiB, got ${sizeBytes}`);
+      writeFileSync(join(dir, "medium.ts"), content, "utf8");
+      const anchor = computeFileAnchor(dir, "medium.ts");
+      assert.ok(anchor !== undefined, "under the 1 MiB write cap, so an anchor exists");
+
+      const cache = new Map<string, CachedFileRead>();
+      const earlyRec = makeRec({
+        cwd: dir,
+        anchors: [anchor],
+        citations: [{ path: "medium.ts", snippetHash: "0".repeat(32), witnessTokens: ["early_witness"] }],
+      });
+      const earlyStanding = evaluateRationaleStanding(earlyRec, new Map(), dir, cache);
+      assert.equal(earlyStanding.status, "fresh");
+      assert.equal(earlyStanding.hidden, false);
+      assert.equal(earlyStanding.witnessMatched, 1);
+
+      const entry = [...cache.values()][0]!;
+      assert.equal(entry.exists, true);
+      assert.equal(entry.digest, anchor.digest);
+
+      const lateRec = makeRec({
+        cwd: dir,
+        anchors: [anchor],
+        citations: [{ path: "medium.ts", snippetHash: "0".repeat(32), witnessTokens: ["late_witness"] }],
+      });
+      const lateStanding = evaluateRationaleStanding(lateRec, new Map(), dir, cache);
+      assert.equal(lateStanding.status, "fresh");
+      assert.equal(lateStanding.hidden, false);
+      assert.equal(lateStanding.witnessMatched, 1);
+
+      const anchorOnly = evaluateRationaleStanding(makeRec({ cwd: dir, anchors: [anchor] }), new Map(), dir, cache);
+      assert.equal(anchorOnly.status, "fresh");
+      assert.equal(anchorOnly.hidden, false);
+    });
+  });
+
+  it("preflight ruling: a file that grows past MAX_READ_ANCHOR_BYTES (1 MiB) caps content, leaves digest undefined, drifts prefix witnesses, and hides witnesses past 1 MiB", () => {
     withDir("rocky-m1a-big-", (dir) => {
-      const filler = "// filler line for the oversized read-time cap case\n".repeat(Math.ceil((MAX_READ_ANCHOR_BYTES * 1.5) / 52));
-      // Witness inside the first 128 KiB, a second token only past it.
-      writeFileSync(join(dir, "big.ts"), `const early_witness = 1;\n${filler}const late_witness = 2;\n`, "utf8");
+      // Anchor the file while it is under the 1 MiB write cap.
+      writeFileSync(join(dir, "big.ts"), "const early_witness = 1;\n", "utf8");
       const anchor = computeFileAnchor(dir, "big.ts");
       assert.ok(anchor !== undefined, "under the 1 MiB write cap, so an anchor exists");
+
+      // Grow the file past MAX_READ_ANCHOR_BYTES (1 MiB) with early_witness in the prefix and late_witness past 1 MiB.
+      const filler = "// filler line for the oversized read-time cap case\n".repeat(Math.ceil((MAX_READ_ANCHOR_BYTES + 64 * 1024) / 52));
+      const grown = `const early_witness = 1;\n${filler}const late_witness = 2;\n`;
+      assert.ok(Buffer.byteLength(grown, "utf8") > MAX_READ_ANCHOR_BYTES);
+      writeFileSync(join(dir, "big.ts"), grown, "utf8");
 
       const cache = new Map<string, CachedFileRead>();
       const prefixRec = makeRec({
