@@ -18,8 +18,8 @@ import { explainContentHash } from "./teach.js";
 
 /** Write-time cap: larger files are not hashed, so they get no anchor. */
 export const MAX_ANCHOR_HASH_BYTES = 1024 * 1024;
-/** Read-time cap: at most this many bytes per file per query; no `git` subprocess. */
-export const MAX_READ_ANCHOR_BYTES = 128 * 1024;
+/** Read-time cap: aligned with write-time cap (1 MiB per file per query); no `git` subprocess. */
+export const MAX_READ_ANCHOR_BYTES = MAX_ANCHOR_HASH_BYTES;
 /** A cited span's hash is searched this many lines either side of its recorded start. */
 const CITATION_LINE_SLACK = 25;
 /** Longer cited spans are not re-hashed at read time; witnesses still apply. */

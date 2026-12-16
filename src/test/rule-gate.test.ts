@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
-import { computeFileAnchor } from "../core/anchor-status.js";
+import { computeFileAnchor, evaluateRationaleStanding } from "../core/anchor-status.js";
 import type { MemoryRecord, RationaleRecord } from "../core/memory-read.js";
 import { DEFAULT_MAX_IN_WINDOW, extractClaimSymbols, extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
 import { explainContentHash } from "../core/teach.js";
@@ -811,6 +811,39 @@ describe("rule gate (M3-A)", () => {
         }, ctx);
         assert.equal(res.ok, true, `${tc.file}: ${JSON.stringify(res)}`);
       }
+    });
+  });
+
+  it("G5: keeps proposals citing lines past 128 KiB on a 200 KiB file fresh, visible, and deduplicated", () => {
+    withRepo((dir) => {
+      const filler = "// padding line to push the cited function past 128 KiB\n".repeat(Math.ceil((200 * 1024) / 56));
+      const content = `${filler}${CACHE_SRC}`;
+      assert.ok(Buffer.byteLength(content, "utf8") > 200 * 1024);
+      writeFileSync(join(dir, "src", "large.ts"), content, "utf8");
+
+      const largeProposal = proposal({
+        files: ["src/large.ts"],
+        quotes: [{ path: "src/large.ts", text: QUOTE }],
+      });
+      const first = validateRuleProposal(largeProposal, { cwd: dir, records: [], now: NOW });
+      assert.equal(first.ok, true, JSON.stringify(first));
+      if (!first.ok) return;
+
+      const stored = rationale(dir, {
+        id: "rat-large",
+        excerpt: first.excerpt,
+        files: first.files,
+        anchors: first.anchors,
+        citations: first.citations,
+        claimSymbols: first.claimSymbols,
+      });
+      const standing = evaluateRationaleStanding(stored, new Map(), dir, new Map());
+      assert.equal(standing.status, "fresh");
+      assert.equal(standing.hidden, false);
+
+      const second = validateRuleProposal(largeProposal, { cwd: dir, records: [stored], now: NOW });
+      assert.equal(rejectCode(second), "duplicate");
+      assert.equal(!second.ok && second.existingId, "rat-large");
     });
   });
 });
