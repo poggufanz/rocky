@@ -717,8 +717,8 @@ function rationaleAttribution(
       : "Retired note (no longer active)";
   }
   if (lifecycle?.promoted) return "Promoted to repo invariant (.rocky/invariants.md)";
-  if (tier === "human") return "Recorded by a person";
   if (anchorStatus === "stale") return "Stale note (cited code no longer matches disk)";
+  if (tier === "human") return "Recorded by a person";
   if (tier === "test-anchored") {
     return anchorStatus === "fresh"
       ? "Active repo convention (cited code and test present on disk)"

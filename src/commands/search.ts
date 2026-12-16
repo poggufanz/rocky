@@ -249,7 +249,7 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
   speak(`Found ${hits.length} match${hits.length === 1 ? "" : "es"} in memory.`);
   for (const [index, hit] of hits.entries()) {
     const snippet = terminalSafe(hit.snippet, MAX_SNIPPET_BYTES);
-    const label = hit.tier === undefined ? "" : `${rationaleTierLabel(hit.tier)}: `;
+    const label = hit.tier === undefined ? "" : `${rationaleTierLabel(hit.tier, hit.anchorStatus)}: `;
     head(terminalSafe(`${index + 1}. [${hit.kind}] ${label}${snippet}`, MAX_OUTPUT_LINE_BYTES));
     support(hit.tier === "repo-invariant" ? REPO_INVARIANT_EVIDENCE : formatMeta(hit, now));
     if (hit.tier !== undefined) {
