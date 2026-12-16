@@ -216,6 +216,33 @@ describe("T0 overlay in why and search (M5-A)", () => {
     }
   });
 
+  it("searchKnowledgeWithStanding matches invariants by guarded filename for literal and glob guards", () => {
+    const guardedInvariants = [
+      "# Repo invariants",
+      "",
+      "Id: inv-anchor-literal",
+      "Invariant: standing evaluation stays read-only",
+      "Guarded by: src/core/anchor-status.ts",
+      "",
+      "Id: inv-anchor-glob",
+      "Invariant: witness checks stay deterministic",
+      "Guarded by: **/anchor-status.ts",
+      "",
+    ].join("\n");
+    const repo = makeRepo("rocky-m5a-guard-query-", guardedInvariants);
+    try {
+      const byName = searchKnowledgeWithStanding([], { query: "anchor-status", cwd: repo });
+      const byNameIds = byName.hits.filter((h) => h.tier === "repo-invariant").map((h) => h.invariantId).sort();
+      assert.deepEqual(byNameIds, ["inv-anchor-glob", "inv-anchor-literal"]);
+
+      const byPath = searchKnowledgeWithStanding([], { query: "src/core/anchor-status.ts", cwd: repo });
+      const byPathIds = byPath.hits.filter((h) => h.tier === "repo-invariant").map((h) => h.invariantId).sort();
+      assert.deepEqual(byPathIds, ["inv-anchor-glob", "inv-anchor-literal"]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it("renders the repo invariant label in why and search within output rules", () => {
     const repo = makeRepo("rocky-m5a-cli-");
     const previous = process.cwd();

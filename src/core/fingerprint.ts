@@ -45,6 +45,7 @@ export type FingerprintAlgorithmVersion =
 // terminal quote that is clearly surrounding punctuation.
 const URL = /\bhttps?:\/\/[^\s<>"`]+/giu;
 const ABSOLUTE_PATH = /(?:[A-Za-z]:[\\/]|\/)(?:[^\\/\s"'<>]+[\\/])*[^\\/\s"'<>]*/gu;
+const BOUNDED_ABSOLUTE_PATH = /(?<![\p{L}\p{N}._-])(?:[A-Za-z]:[\\/]|\/)(?:[^\\/\s"'<>]+[\\/])*[^\\/\s"'<>]*/gu;
 // `_` is an identifier character too. Treating it as a boundary would turn
 // `cache_deadbeef` or `job_550e8400-e29b-41d4-a716-446655440000` into a
 // masked value even though it is part of a stable application token.
@@ -194,11 +195,14 @@ function maskUrls(text: string): string {
  * UUID, digest, hex address, timestamp) is a deliberate, pre-existing design
  * choice for matching stability that stays in force even for raw commands.
  */
-function maskCommonVolatile(text: string, options: { maskPaths?: boolean } = {}): string {
-  const { maskPaths = true } = options;
+function maskCommonVolatile(
+  text: string,
+  options: { maskPaths?: boolean; boundedAbsolutePaths?: boolean } = {},
+): string {
+  const { maskPaths = true, boundedAbsolutePaths = false } = options;
   let result = text.includes("://") ? maskUrls(text) : text;
   if (maskPaths && (result.includes("/") || result.includes("\\"))) {
-    result = result.replace(ABSOLUTE_PATH, "<path>");
+    result = result.replace(boundedAbsolutePaths ? BOUNDED_ABSOLUTE_PATH : ABSOLUTE_PATH, "<path>");
   }
   const hasDash = result.includes("-");
   if (hasDash) result = result.replace(UUID, "<hex>");
@@ -319,7 +323,7 @@ function maskNumbers(text: string, role: NumberRole): string {
 function normalizeWithNumbers(line: string, role: NumberRole): string {
   const clean = stripAnsi(line);
   const nfc = NON_ASCII.test(clean) ? clean.normalize("NFC") : clean;
-  const prepared = maskCommonVolatile(nfc.trim());
+  const prepared = maskCommonVolatile(nfc.trim(), { boundedAbsolutePaths: role === "query" });
   const normalized = maskNumbers(prepared, role);
   return normalized.replace(/\s+/gu, " ").toLowerCase();
 }

@@ -372,3 +372,43 @@ test("unwrapRockyRun unwraps single complete quoted rocky run invocations and le
   assert.equal(unwrapRockyRun('cd a && rocky run "x"'), 'cd a && rocky run "x"');
 });
 
+test("queryTokens preserves relative paths and slash terms while still masking absolute paths", () => {
+  const rel = queryTokens("src/mcp/tools.ts");
+  assert.ok(rel.has("src"));
+  assert.ok(rel.has("mcp"));
+  assert.ok(rel.has("tools.ts"));
+  assert.ok(rel.has("tools"));
+  assert.equal(rel.has("<path>"), false);
+
+  const dotRel = queryTokens("./foo/bar.ts");
+  assert.ok(dotRel.has("foo"));
+  assert.ok(dotRel.has("bar.ts"));
+  assert.ok(dotRel.has("bar"));
+  assert.equal(dotRel.has("<path>"), false);
+
+  const slashTerm = queryTokens("read/write cache");
+  assert.ok(slashTerm.has("read"));
+  assert.ok(slashTerm.has("write"));
+  assert.ok(slashTerm.has("cache"));
+  assert.equal(slashTerm.has("<path>"), false);
+
+  const unixAbs = queryTokens("/home/you/app/x.ts");
+  assert.ok(unixAbs.has("<path>"));
+  assert.equal(unixAbs.has("home"), false);
+  assert.equal(unixAbs.has("x.ts"), false);
+
+  const unixErr = queryTokens("Error at /home/you/app/src/x.ts:41:7");
+  assert.ok(unixErr.has("error"));
+  assert.ok(unixErr.has("<path>"));
+  assert.equal(unixErr.has("home"), false);
+  assert.equal(unixErr.has("x.ts"), false);
+
+  const winAbs = queryTokens("C:\\proj\\a.ts");
+  assert.ok(winAbs.has("<path>"));
+  assert.equal(winAbs.has("proj"), false);
+  assert.equal(winAbs.has("a.ts"), false);
+
+  // normalizeLine and retrievalTokens must keep masking relative paths for fingerprintV: 2 stability.
+  assert.equal(normalizeLine("Get-Item ./another-missing-thing"), "get-item .<path>");
+  assert.ok(retrievalTokens("src/mcp/tools.ts").has("<path>"));
+});
