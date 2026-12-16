@@ -3,13 +3,22 @@ import { dictionaryRankPortFromConfig, type DictionaryRankPort } from "../ai/dic
 import { loadConfig } from "../core/config.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { csConceptCounts, digestBuckets, listProposalTriageEntries, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
-import { rationaleStandingPath, type AnchorStatus, type RationaleTier } from "../core/anchor-status.js";
+import {
+  captureFileAnchors,
+  createProposedReplacementChecker,
+  evaluateRationaleStanding,
+  foldRationaleLifecycle,
+  rationaleStandingPath,
+  type AnchorStatus,
+  type CachedFileRead,
+  type RationaleTier,
+} from "../core/anchor-status.js";
+import { loadRepoInvariants, promotedInvariantIds } from "../core/invariants.js";
 import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemoryRecord, loadMemoryChecked, MAX_EXPECTED_COMMAND_CODE_POINTS, SAFE_ID_PATTERN, sameCwd, tailReadable } from "../core/memory-read.js";
 import type { ProposalInput } from "../core/rule-gate.js";
 import { recordProposal, type ProposalOutcome } from "./propose-rule.js";
 import { recordRationale } from "../core/memory.js";
 import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
-import { captureFileAnchors } from "../core/anchor-status.js";
 import { headCommit } from "../listening/git-map.js";
 import { LINK_WINDOW_MS, MAX_WHY_RECORDS, whyFile, whyFileEvidence, whyFilePathRelation } from "../core/memory-query.js";
 import type { MemoryCoverage, MemoryRecord, RationaleLinks, RationaleRecord, RationaleSource } from "../core/memory-read.js";
@@ -617,9 +626,13 @@ function capitalizeFirst(text: string): string {
 }
 
 /** Rationale records join `why` by link, not by guessing at excerpt text. */
-function linkedRationales(memory: readonly MemoryRecord[], tripleId: string): RationaleRecord[] {
+function linkedRationales(memory: readonly MemoryRecord[], tripleId: string, now: number): RationaleRecord[] {
   return memory
-    .filter((record): record is RationaleRecord => record.kind === "rationale" && record.links?.tripleId === tripleId)
+    .filter((record): record is RationaleRecord =>
+      record.kind === "rationale"
+      && record.links?.tripleId === tripleId
+      && isOperationalMemoryRecord(record, now)
+      && !isLifecycleRationaleSource(record.source))
     .sort((a, b) => a.ts - b.ts);
 }
 
@@ -655,11 +668,14 @@ export const REPO_INVARIANT_LABEL = "Repo invariant (.rocky/invariants.md)";
 export const REPO_INVARIANT_EVIDENCE = "  (.rocky/invariants.md)";
 
 /** Who stands behind a file-scoped reason, derived from its standing, never from a stored field. */
-export function rationaleTierLabel(tier: RationaleTier): string {
+export function rationaleTierLabel(tier: RationaleTier, anchorStatus?: AnchorStatus): string {
   switch (tier) {
     case "repo-invariant": return REPO_INVARIANT_LABEL;
     case "human": return "You said";
-    case "test-anchored": return "Agent proposed (quoted in test file)";
+    case "test-anchored":
+      return anchorStatus === "fresh"
+        ? "Active repo convention (quoted in test file)"
+        : "Agent proposed (quoted in test file)";
     case "candidate": return "Agent proposed, not reviewed";
   }
 }
@@ -695,7 +711,7 @@ function sayFileRationales(
 ): void {
   for (const { record, standing } of entries) {
     const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
-    speak(terminalSafe(`${rationaleTierLabel(standing.tier)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
+    speak(terminalSafe(`${rationaleTierLabel(standing.tier, standing.status)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
     support(standing.tier === "repo-invariant"
       ? REPO_INVARIANT_EVIDENCE
       : terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
@@ -1427,10 +1443,14 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       : evidenceResult.matches;
   // Reasons the human or an agent stated for exactly this file (`--files`). They
   // are spoken last, so no disclosure line below can be pushed out by one.
-  const { entries: fileRationales, hiddenStale } = rationalesForFileWithStanding(
-    memory, path, process.cwd(), now, MAX_FILE_RATIONALES, { includeAll },
+  const cwd = process.cwd();
+  const fileCache = new Map<string, CachedFileRead>();
+  const { entries: fileRationales, hiddenStaleIds } = rationalesForFileWithStanding(
+    memory, path, cwd, now, MAX_FILE_RATIONALES, { includeAll, fileCache },
   );
+  const hiddenStaleIdSet = new Set<string>(hiddenStaleIds);
   const sayHiddenStale = (): void => {
+    const hiddenStale = hiddenStaleIdSet.size;
     if (hiddenStale > 0 && !includeAll) speak(terminalSafe(hiddenStaleWhyLine(hiddenStale, safePath), MAX_OUTPUT_LINE_BYTES));
   };
   const cardResult = readChangeCards(path, deps.cards);
@@ -1468,7 +1488,7 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       // examined every record, and no record that might hide this path still leave one fact: no
       // record names the file. Say that and no more, and not even that when a stated reason or
       // change card does.
-      if (fileRationales.length === 0 && hiddenStale === 0 && !hasCards) {
+      if (fileRationales.length === 0 && hiddenStaleIdSet.size === 0 && !hasCards) {
         speak(terminalSafe(`No record names "${safePath}". It is not known whether an agent touched it.`, MAX_OUTPUT_LINE_BYTES));
       }
     }
@@ -1480,6 +1500,10 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   if (scan !== undefined && coverageIncomplete(scan)) support(coverageLine(scan, memory.length));
   if (evidenceResult.coverageIncomplete) support(someMayBeOmittedLine);
   const gitDiffFn = deps.gitDiff ?? resolveGitDiff;
+  const lifecycle = foldRationaleLifecycle(memory.filter((record) => isOperationalMemoryRecord(record, now)));
+  const repo = loadRepoInvariants(cwd);
+  const promotedIds = promotedInvariantIds(repo?.notes);
+  const hasActiveReplacement = createProposedReplacementChecker(memory, lifecycle, cwd, now, fileCache);
   for (const triple of hits) {
     const selected = fileForQuery(triple, path);
     const where = selected
@@ -1503,8 +1527,21 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
       speak(terminalSafe("Change recorded. No reason recorded for this change.", MAX_OUTPUT_LINE_BYTES));
       for (const line of boundedDetailLines(`  (${where}, ${ago(triple.ts)};`, provenance, ")")) support(line);
     }
-    for (const rationaleRecord of linkedRationales(memory, triple.id)) {
+    for (const rationaleRecord of linkedRationales(memory, triple.id, now)) {
+      const standing = evaluateRationaleStanding(rationaleRecord, lifecycle, rationaleRecord.cwd || cwd, fileCache);
+      const promotedToRepo = promotedIds.has(rationaleRecord.id);
+      if (
+        !promotedToRepo
+        && standing.status === "stale"
+        && !standing.lifecycle.retired
+        && !standing.lifecycle.promoted
+        && !hasActiveReplacement(rationaleRecord)
+      ) {
+        hiddenStaleIdSet.add(rationaleRecord.id);
+      }
+      if ((standing.hidden || promotedToRepo) && !includeAll) continue;
       sayRationale(speak, support, rationaleRecord, linkedReasonEvidence(rationaleRecord));
+      rationaleStandingNotes(support, standing, rationaleStandingPath(rationaleRecord));
     }
     if (showDiff) {
       let diffResult: GitDiffResult | undefined;

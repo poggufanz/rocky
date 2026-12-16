@@ -15,9 +15,10 @@ import {
 } from "../core/memory-read.js";
 import { recordRationale } from "../core/memory.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
-import { exportCommand, why } from "../commands/dictionary.js";
+import { exportCommand, rationaleTierLabel, why } from "../commands/dictionary.js";
 import { CliUsageError } from "../commands/cli-args.js";
 import { captureFileAnchors, computeFileAnchor, MAX_ANCHOR_HASH_BYTES } from "../core/anchor-status.js";
+import { explainContentHash } from "../core/teach.js";
 import { validateOutputLine } from "../ui/phrases.js";
 import { skipIfSymlinkUnavailable } from "./symlink-capability.js";
 import { rationalesForFileWithStanding } from "../core/dictionary.js";
@@ -2653,6 +2654,184 @@ describe("MCP overview mode and P0 hardening", () => {
       else process.env.ROCKY_HOME = prevHome;
       rmSync(dir, { recursive: true, force: true });
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("stale human MCP attribution and fresh test-anchored CLI labels", () => {
+  it("labels stale human notes as stale in MCP why_file and search_knowledge while keeping unanchored human and lifecycle precedence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rocky-stale-human-mcp-"));
+    const home = mkdtempSync(join(tmpdir(), "rocky-stale-human-home-"));
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      writeFileSync(join(dir, "a.ts"), "export const QUOTA = 3;\n", "utf8");
+      writeFileSync(join(dir, "b.ts"), "export const QUOTA_B = 4;\n", "utf8");
+      writeFileSync(join(dir, "gone.ts"), "export const OLD = 1;\n", "utf8");
+      const staleAnchor = computeFileAnchor(dir, "gone.ts")!;
+      rmSync(join(dir, "gone.ts"));
+      const now = Date.now();
+      const records: RationaleRecord[] = [
+        {
+          kind: "rationale", id: "h-unanchored", ts: now - 6_000, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "summary", source: "human",
+          excerpt: "quota policy unanchored human guidance", files: ["a.ts"],
+        },
+        {
+          kind: "rationale", id: "h-stale", ts: now - 5_000, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "summary", source: "human",
+          excerpt: "quota policy stale human note on gone module", files: ["a.ts"],
+          anchors: [staleAnchor],
+        },
+        {
+          kind: "rationale", id: "p-accepted-stale", ts: now - 4_000, v: 1, cwd: dir,
+          agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+          excerpt: "quota policy stale accepted proposal on gone module", files: ["a.ts"],
+          anchors: [staleAnchor],
+        },
+        {
+          kind: "rationale", id: "ev-accept", ts: now - 3_500, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "raw", source: "accept",
+          excerpt: "accept p-accepted-stale", target: "p-accepted-stale",
+        },
+        {
+          kind: "rationale", id: "h-retired-stale", ts: now - 3_000, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "summary", source: "human",
+          excerpt: "quota policy retired stale human note", files: ["a.ts"],
+          anchors: [staleAnchor],
+        },
+        {
+          kind: "rationale", id: "ev-retire", ts: now - 2_500, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "raw", source: "retire",
+          excerpt: "retire h-retired-stale", target: "h-retired-stale",
+        },
+        {
+          kind: "rationale", id: "h-superseded-stale", ts: now - 2_000, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "summary", source: "human",
+          excerpt: "quota policy superseded stale human note", files: ["a.ts"],
+          anchors: [staleAnchor],
+        },
+        {
+          kind: "rationale", id: "ev-supersede", ts: now - 1_500, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "raw", source: "supersede",
+          excerpt: "supersede h-superseded-stale", target: "h-superseded-stale", supersededBy: "h-unanchored",
+        },
+        {
+          kind: "rationale", id: "h-promoted-stale", ts: now - 1_000, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "summary", source: "human",
+          excerpt: "quota policy promoted stale human note", files: ["b.ts"],
+          anchors: [staleAnchor],
+        },
+        {
+          kind: "rationale", id: "ev-promote", ts: now - 500, v: 1, cwd: dir,
+          agent: "human", rationale_fidelity: "raw", source: "promote",
+          excerpt: "promote h-promoted-stale", target: "h-promoted-stale",
+        },
+      ];
+      writeFileSync(resolveRockyPaths({ ROCKY_HOME: home }).memory, records.map((r) => `${JSON.stringify(r)}\n`).join(""), "utf8");
+      const registry = createToolRegistry({
+        writeToolsEnabled: false, exposure: "sanitized", memory: createMemoryQueries(), recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const res = await registry.call(name, args, new AbortController().signal);
+        assert.equal(res.isError, undefined, JSON.stringify(res.structuredContent));
+        return res.structuredContent as Record<string, unknown>;
+      };
+
+      const whyDefault = await call("why_file", { path: join(dir, "a.ts") });
+      assert.equal(whyDefault.hiddenStale, 2);
+      const defaultReasons = whyDefault.rationales as Array<Record<string, unknown>>;
+      assert.deepEqual(defaultReasons.map((r) => [r.tier, r.anchorStatus, r.attribution]), [
+        ["human", "unanchored", "Recorded by a person"],
+      ]);
+
+      const whyAll = await call("why_file", { path: join(dir, "a.ts"), includeAll: true });
+      const whyByText = new Map(
+        (whyAll.rationales as Array<Record<string, unknown>>).map((r) => [String(r.text), r]),
+      );
+      assert.equal(whyByText.get("quota policy unanchored human guidance")?.attribution, "Recorded by a person");
+      assert.equal(whyByText.get("quota policy stale human note on gone module")?.attribution, "Stale note (cited code no longer matches disk)");
+      assert.equal(whyByText.get("quota policy stale accepted proposal on gone module")?.attribution, "Stale note (cited code no longer matches disk)");
+      assert.equal(whyByText.get("quota policy retired stale human note")?.attribution, "Retired note (no longer active)");
+      assert.equal(whyByText.get("quota policy superseded stale human note")?.attribution, "Superseded note (replaced by a newer rule)");
+
+      const whyPromoted = await call("why_file", { path: join(dir, "b.ts"), includeAll: true });
+      const promotedReasons = whyPromoted.rationales as Array<Record<string, unknown>>;
+      assert.equal(promotedReasons[0]?.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+
+      const searchAll = await call("search_knowledge", { query: "quota policy", kind: "rationale", includeAll: true, limit: 10 });
+      const searchItems = searchAll.items as Array<Record<string, unknown>>;
+      const findSearch = (phrase: string) => searchItems.find((i) => String(i.snippet).includes(phrase));
+      assert.equal(findSearch("unanchored human guidance")?.attribution, "Recorded by a person");
+      assert.equal(findSearch("stale human note on gone module")?.attribution, "Stale note (cited code no longer matches disk)");
+      assert.equal(findSearch("stale accepted proposal on gone module")?.attribution, "Stale note (cited code no longer matches disk)");
+      assert.equal(findSearch("retired stale human note")?.attribution, "Retired note (no longer active)");
+      assert.equal(findSearch("superseded stale human note")?.attribution, "Superseded note (replaced by a newer rule)");
+      assert.equal(findSearch("promoted stale human note")?.attribution, "Promoted to repo invariant (.rocky/invariants.md)");
+    } finally {
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("labels fresh test-anchored proposals as active repo conventions in CLI why and search while preserving drifted labels", () => {
+    assert.equal(rationaleTierLabel("test-anchored", "fresh"), "Active repo convention (quoted in test file)");
+    assert.equal(rationaleTierLabel("test-anchored", "drifted"), "Agent proposed (quoted in test file)");
+    assert.equal(rationaleTierLabel("test-anchored"), "Agent proposed (quoted in test file)");
+    assert.equal(rationaleTierLabel("candidate", "fresh"), "Agent proposed, not reviewed");
+
+    const dir = mkdtempSync(join(tmpdir(), "rocky-fresh-test-cli-"));
+    try {
+      const testLine = "assert.equal(cacheMaxEntries, 50);";
+      writeFileSync(join(dir, "cache.ts"), "export const cacheMaxEntries = 50;\n", "utf8");
+      writeFileSync(join(dir, "cache.test.ts"), `${testLine}\n`, "utf8");
+      const freshProposal: RationaleRecord = {
+        kind: "rationale", id: "t-fresh", ts: Date.now() - 60_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "cacheMaxEntries stays pinned at fifty.",
+        files: ["cache.ts"],
+        anchors: [computeFileAnchor(dir, "cache.ts")!, computeFileAnchor(dir, "cache.test.ts")!],
+        citations: [{
+          path: "cache.test.ts",
+          lineStart: 1,
+          lineEnd: 1,
+          snippetHash: explainContentHash(testLine),
+          witnessTokens: ["cacheMaxEntries"],
+        }],
+      };
+
+      const whySaid: string[] = [];
+      const whyOut: string[] = [];
+      assert.equal(why([join(dir, "cache.ts")], {
+        load: () => [freshProposal],
+        say: (l) => whySaid.push(l),
+        out: (l) => whyOut.push(l),
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      }), 0);
+      assert.ok(
+        whySaid.some((l) => l === "Active repo convention (quoted in test file): cacheMaxEntries stays pinned at fifty."),
+        whySaid.join("\n"),
+      );
+      for (const l of [...whySaid, ...whyOut]) assert.deepEqual(validateOutputLine(l), [], `violation on: ${l}`);
+
+      const searchSaid: string[] = [];
+      const searchOut: string[] = [];
+      assert.equal(search(["cacheMaxEntries", "pinned"], {
+        load: () => ({ records: [freshProposal] }),
+        say: (l) => searchSaid.push(l),
+        out: (l) => searchOut.push(l),
+        head: (l) => searchOut.push(l),
+      }), 0);
+      assert.ok(
+        searchOut.some((l) => l.startsWith("1. [rationale] Active repo convention (quoted in test file): cacheMaxEntries stays pinned at fifty.")),
+        searchOut.join("\n"),
+      );
+      for (const l of [...searchSaid, ...searchOut]) assert.deepEqual(validateOutputLine(l), [], `violation on: ${l}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

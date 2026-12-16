@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MemoryCoverage, MemoryRecord, RationaleRecord, RationaleSource, TripleRecord } from "../core/memory-read.js";
+import { computeFileAnchor } from "../core/anchor-status.js";
 import { CliUsageError } from "../commands/cli-args.js";
 import { rationaleSourceLabel, why } from "../commands/dictionary.js";
 import { validateOutputLine } from "../ui/phrases.js";
@@ -435,5 +436,222 @@ test("why <file> keeps a hostile stated reason bounded, terminal-safe, and quest
     assert.ok(!line.includes("\u001b"), JSON.stringify(line));
     assert.ok(!/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(line), JSON.stringify(line));
     assert.ok(Buffer.byteLength(line, "utf8") <= 512, JSON.stringify(line));
+  }
+});
+
+test("why gates linked rationales by standing and shows hidden ones under --all with standing notes", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "rocky-why-linked-gate-")));
+  const previousCwd = process.cwd();
+  try {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, ".rocky"), { recursive: true });
+    writeFileSync(join(dir, "src", "app.ts"), "export const ACTIVE_LIMIT = 5;\n", "utf8");
+    writeFileSync(
+      join(dir, ".rocky", "invariants.md"),
+      [
+        "# Repo invariants",
+        "",
+        "Id: inv-active-limit",
+        "Invariant: ACTIVE_LIMIT stays positive",
+        "Guarded by: src/app.ts",
+        "Witness: ACTIVE_LIMIT",
+        "Promoted-from: r-promoted-inv",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    process.chdir(dir);
+    const now = Date.now();
+    const triple: TripleRecord = {
+      kind: "triple", id: "triple-gate-1", ts: now - 10_000, cwd: dir, platform: "linux",
+      schemaV: 1, agent: "codex", origin: "agent-hook",
+      intent: { text: "adjust active limit" },
+      mechanism: {
+        files: [{ path: "src/app.ts", plusMinus: [1, 1], props: ["ACTIVE_LIMIT"], provenance: "tool-observed" }],
+        truncatedFiles: 0, baseline: "captured", coverageStatus: "complete",
+      },
+    };
+    const memory: MemoryRecord[] = [
+      triple,
+      {
+        kind: "rationale", id: "r-active", ts: now - 9_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "active linked note stays visible",
+        links: { tripleId: triple.id },
+      },
+      {
+        kind: "rationale", id: "r-stale", ts: now - 8_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "stale linked note about removed legacy symbol",
+        links: { tripleId: triple.id },
+        citations: [{ path: "src/app.ts", snippetHash: "e".repeat(32), witnessTokens: ["LEGACY_ONE", "LEGACY_TWO"] }],
+      },
+      {
+        kind: "rationale", id: "r-retired", ts: now - 7_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "retired linked note",
+        links: { tripleId: triple.id },
+      },
+      {
+        kind: "rationale", id: "r-retire-ev", ts: now - 6_500, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "raw", source: "retire",
+        excerpt: "retire r-retired", target: "r-retired",
+        links: { tripleId: triple.id },
+      },
+      {
+        kind: "rationale", id: "r-superseded", ts: now - 6_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "notify",
+        excerpt: "superseded linked note",
+        links: { tripleId: triple.id },
+      },
+      {
+        kind: "rationale", id: "r-supersede-ev", ts: now - 5_500, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "raw", source: "supersede",
+        excerpt: "supersede r-superseded", target: "r-superseded", supersededBy: "r-active",
+      },
+      {
+        kind: "rationale", id: "r-promoted-local", ts: now - 5_000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "locally promoted linked note",
+        links: { tripleId: triple.id },
+      },
+      {
+        kind: "rationale", id: "r-promote-ev", ts: now - 4_500, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "raw", source: "promote",
+        excerpt: "promote r-promoted-local", target: "r-promoted-local",
+      },
+      {
+        kind: "rationale", id: "r-promoted-inv", ts: now - 4_000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "invariant promoted linked note",
+        links: { tripleId: triple.id },
+      },
+      {
+        kind: "rationale", id: "r-future", ts: now + 60 * 60 * 1000, v: 1, cwd: dir,
+        agent: "human", rationale_fidelity: "summary", source: "human",
+        excerpt: "future dated linked note",
+        links: { tripleId: triple.id },
+      },
+    ];
+
+    const run = (argv: string[]) => {
+      const said: string[] = [];
+      const out: string[] = [];
+      assert.equal(why(argv, {
+        load: () => memory,
+        now,
+        say: (line) => said.push(line),
+        out: (line) => out.push(line),
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      }), 0);
+      for (const line of [...said, ...out]) assert.deepEqual(validateOutputLine(line), [], `violation on: ${line}`);
+      return { said, out };
+    };
+
+    const plain = run(["src/app.ts"]);
+    assert.ok(plain.said.some((l) => l.includes("active linked note stays visible")), plain.said.join("\n"));
+    for (const hidden of [
+      "stale linked note",
+      "retired linked note",
+      "superseded linked note",
+      "locally promoted linked note",
+      "invariant promoted linked note",
+      "retire r-retired",
+      "future dated linked note",
+    ]) {
+      assert.equal(plain.said.some((l) => l.includes(hidden)), false, `should hide: ${hidden}`);
+    }
+    assert.ok(
+      plain.said.some((l) => l === "1 recorded reason for this file quotes code that is no longer present. Run rocky why --all src/app.ts to see it."),
+      plain.said.join("\n"),
+    );
+
+    const all = run(["--all", "src/app.ts"]);
+    for (const shown of [
+      "active linked note stays visible",
+      "stale linked note about removed legacy symbol",
+      "retired linked note",
+      "superseded linked note",
+      "locally promoted linked note",
+      "invariant promoted linked note",
+    ]) {
+      assert.ok(all.said.some((l) => l.includes(shown)), `should show under --all: ${shown}`);
+    }
+    assert.equal(all.said.some((l) => l.includes("retire r-retired")), false, "lifecycle record must stay skipped under --all");
+    assert.equal(all.said.some((l) => l.includes("future dated linked note")), false, "non-operational record must stay skipped under --all");
+    assert.equal(all.said.some((l) => l.includes("no longer present")), false);
+    assert.ok(
+      all.out.includes("  (src/app.ts changed since recorded; 0/2 cited tokens present)"),
+      all.out.join("\n"),
+    );
+  } finally {
+    process.chdir(previousCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("why deduplicates hiddenStale across file-scoped and linked rationales and honors proposedSupersedes", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "rocky-why-linked-dedup-")));
+  const previousCwd = process.cwd();
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "app.ts"), "export const FRESH_LIMIT = 10;\n", "utf8");
+    const freshAnchor = computeFileAnchor(dir, "src/app.ts")!;
+    process.chdir(dir);
+    const now = Date.now();
+    const triple: TripleRecord = {
+      kind: "triple", id: "triple-dedup-1", ts: now - 10_000, cwd: dir, platform: "linux",
+      schemaV: 1, agent: "codex", origin: "agent-hook",
+      intent: { text: "update limit" },
+      mechanism: {
+        files: [{ path: "src/app.ts", plusMinus: [1, 1], props: ["FRESH_LIMIT"], provenance: "tool-observed" }],
+        truncatedFiles: 0, baseline: "captured", coverageStatus: "complete",
+      },
+    };
+    const memory: MemoryRecord[] = [
+      triple,
+      {
+        kind: "rationale", id: "r-dual-stale", ts: now - 8_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "dual file-scoped and linked stale note",
+        files: ["src/app.ts"],
+        links: { tripleId: triple.id },
+        citations: [{ path: "src/app.ts", snippetHash: "e".repeat(32), witnessTokens: ["GONE_A", "GONE_B"] }],
+      },
+      {
+        kind: "rationale", id: "r-replaced-stale", ts: now - 7_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "stale linked note covered by replacement",
+        links: { tripleId: triple.id },
+        citations: [{ path: "src/app.ts", snippetHash: "e".repeat(32), witnessTokens: ["OLD_X", "OLD_Y"] }],
+      },
+      {
+        kind: "rationale", id: "r-replacement", ts: now - 6_000, v: 1, cwd: dir,
+        agent: "claude-code", rationale_fidelity: "summary", source: "propose",
+        excerpt: "FRESH_LIMIT replaces old ceiling",
+        files: ["src/app.ts"],
+        anchors: [freshAnchor],
+        proposedSupersedes: "r-replaced-stale",
+      },
+    ];
+    const said: string[] = [];
+    const out: string[] = [];
+    assert.equal(why(["src/app.ts"], {
+      load: () => memory,
+      now,
+      say: (line) => said.push(line),
+      out: (line) => out.push(line),
+      cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+    }), 0);
+    assert.equal(said.some((l) => l.includes("dual file-scoped and linked stale note")), false);
+    assert.equal(said.some((l) => l.includes("stale linked note covered by replacement")), false);
+    assert.ok(
+      said.some((l) => l === "1 recorded reason for this file quotes code that is no longer present. Run rocky why --all src/app.ts to see it."),
+      said.join("\n"),
+    );
+  } finally {
+    process.chdir(previousCwd);
+    rmSync(dir, { recursive: true, force: true });
   }
 });
