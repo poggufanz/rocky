@@ -5170,7 +5170,7 @@ fn desk_view_settings_packs_ai_decision_watch_and_secret_clearing() {
                     .unwrap();
             }
 
-            // 3. Syntax Pack Add & Remove actions.
+            // 3. Syntax Pack Add (immediate) & Remove (two-step inline confirmation).
             handle
                 .update(cx, |desk, _window, cx| {
                     desk.on_desk_config_action(
@@ -5187,6 +5187,7 @@ fn desk_view_settings_packs_ai_decision_watch_and_secret_clearing() {
                         },
                         cx,
                     );
+                    assert!(desk.desk_config.is_remove_pack_pending("ts-core"));
                 })
                 .unwrap();
             assert!(matches!(
@@ -5197,6 +5198,19 @@ fn desk_view_settings_packs_ai_decision_watch_and_secret_clearing() {
                     ..
                 } if pack_id == "rust-core"
             ));
+            assert!(
+                out_rx.try_recv().is_err(),
+                "PackAction::Remove must arm inline confirmation before dispatching PackAct"
+            );
+            handle
+                .update(cx, |desk, _window, cx| {
+                    desk.on_desk_config_action(
+                        DeskConfigUiAction::PackRemoveConfirm("ts-core".into()),
+                        cx,
+                    );
+                    assert!(!desk.desk_config.is_remove_pack_pending("ts-core"));
+                })
+                .unwrap();
             assert!(matches!(
                 out_rx.try_recv().unwrap(),
                 ClientMsg::PackAct {
@@ -5300,6 +5314,154 @@ fn desk_view_settings_packs_ai_decision_watch_and_secret_clearing() {
             })
             .detach();
         });
+    assert!(done.get());
+}
+
+#[test]
+fn desk_config_pack_remove_and_secret_clear_require_two_step_confirmation_headless() {
+    use gpui::AppContext;
+    use rocky_proto::config::{ConfigPatch, PackAction, PackSummary, PublicDeskConfig};
+
+    use crate::desk_config_model::{DeskConfigUiAction, SecretKeySlot};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let done = Rc::new(Cell::new(false));
+    let done_inner = Rc::clone(&done);
+
+    gpui::Application::headless().run(move |cx: &mut gpui::App| {
+        let (out_tx, out_rx) = mpsc::channel();
+        let entity = cx.new(|cx| {
+            let mut desk = build_test_desk_view(&dir, cx);
+            desk.ctl.outbox = Some(out_tx);
+            desk.ctl.model.set_conn(Conn::Connected);
+            desk.desk_config.on_server_msg(&ServerMsg::ConfigState {
+                id: None,
+                config: PublicDeskConfig {
+                    ai_enabled: false,
+                    ai_provider: "ollama".into(),
+                    ai_model: "qwen2.5:7b".into(),
+                    ai_exposure: "sanitized".into(),
+                    decision_engine: "heuristic".into(),
+                    jev_provider: Some("typesafe".into()),
+                    watch_notify: false,
+                    check_registry: true,
+                    byok_provider: "openai".into(),
+                    byok_endpoint: "https://api.openai.com/v1".into(),
+                    byok_model: "gpt-4o-mini".into(),
+                    has_byok_key: false,
+                    has_jev_key: true,
+                    has_openrouter_key: false,
+                    jev_key_env_override: false,
+                    openrouter_key_env_override: false,
+                },
+            });
+            desk.desk_config.on_server_msg(&ServerMsg::PackList {
+                id: None,
+                packs: vec![
+                    PackSummary {
+                        id: "rust-core".into(),
+                        name: "Rust Core".into(),
+                        version: "1.0.0".into(),
+                        language: "rust".into(),
+                        concept_count: 18,
+                        installed: false,
+                        installed_version: None,
+                    },
+                    PackSummary {
+                        id: "ts-core".into(),
+                        name: "TypeScript Core".into(),
+                        version: "1.1.0".into(),
+                        language: "typescript".into(),
+                        concept_count: 24,
+                        installed: true,
+                        installed_version: Some("1.1.0".into()),
+                    },
+                ],
+            });
+            desk
+        });
+
+        entity.update(cx, |desk, cx| {
+            desk.on_desk_config_action(
+                DeskConfigUiAction::PackAct {
+                    pack_id: "rust-core".into(),
+                    action: PackAction::Add,
+                },
+                cx,
+            );
+            desk.on_desk_config_action(
+                DeskConfigUiAction::PackAct {
+                    pack_id: "ts-core".into(),
+                    action: PackAction::Remove,
+                },
+                cx,
+            );
+            assert!(desk.desk_config.is_remove_pack_pending("ts-core"));
+        });
+        assert!(matches!(
+            out_rx.try_recv().unwrap(),
+            ClientMsg::PackAct {
+                ref pack_id,
+                action: PackAction::Add,
+                ..
+            } if pack_id == "rust-core"
+        ));
+        assert!(
+            out_rx.try_recv().is_err(),
+            "PackAction::Remove must not dispatch without inline confirmation"
+        );
+
+        entity.update(cx, |desk, cx| {
+            desk.on_desk_config_action(DeskConfigUiAction::PackRemoveCancel, cx);
+            assert!(!desk.desk_config.is_remove_pack_pending("ts-core"));
+            desk.on_desk_config_action(DeskConfigUiAction::PackRemoveAsk("ts-core".into()), cx);
+            assert!(desk.desk_config.is_remove_pack_pending("ts-core"));
+            desk.on_desk_config_action(DeskConfigUiAction::PackRemoveConfirm("ts-core".into()), cx);
+            assert!(!desk.desk_config.is_remove_pack_pending("ts-core"));
+        });
+        assert!(matches!(
+            out_rx.try_recv().unwrap(),
+            ClientMsg::PackAct {
+                ref pack_id,
+                action: PackAction::Remove,
+                ..
+            } if pack_id == "ts-core"
+        ));
+
+        entity.update(cx, |desk, cx| {
+            desk.on_desk_config_action(DeskConfigUiAction::ClearSecretAsk(SecretKeySlot::Jev), cx);
+            assert!(desk.desk_config.is_clear_secret_pending(SecretKeySlot::Jev));
+        });
+        assert!(
+            out_rx.try_recv().is_err(),
+            "ClearSecretAsk must not dispatch ConfigSet before confirmation"
+        );
+
+        entity.update(cx, |desk, cx| {
+            desk.on_desk_config_action(
+                DeskConfigUiAction::ClearSecretConfirm(SecretKeySlot::Jev),
+                cx,
+            );
+            assert!(!desk.desk_config.is_clear_secret_pending(SecretKeySlot::Jev));
+        });
+        assert!(matches!(
+            out_rx.try_recv().unwrap(),
+            ClientMsg::ConfigSet {
+                patch: ConfigPatch {
+                    clear_jev_key: true,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
     assert!(done.get());
 }
 
