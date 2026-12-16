@@ -326,7 +326,7 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         kit::row(
             theme,
             knowledge_text(lang, &KnowledgeMsg::AiOllamaExposure),
-            None,
+            Some(knowledge_text(lang, &KnowledgeMsg::AiOllamaExposureNote)),
             Some(kit::segments(theme, exposure_opts).into_any_element()),
         )
         .into_any_element(),
@@ -364,7 +364,7 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         kit::row(
             theme,
             knowledge_text(lang, &KnowledgeMsg::ByokProvider),
-            None,
+            Some(knowledge_text(lang, &KnowledgeMsg::ByokProviderNote)),
             Some(kit::segments(theme, byok_opts).into_any_element()),
         )
         .into_any_element(),
@@ -455,7 +455,7 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         kit::row(
             theme,
             knowledge_text(lang, &KnowledgeMsg::DecisionEngine),
-            None,
+            Some(knowledge_text(lang, &KnowledgeMsg::DecisionEngineNote)),
             Some(kit::segments(theme, engine_opts).into_any_element()),
         )
         .into_any_element(),
@@ -486,7 +486,7 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         kit::row(
             theme,
             knowledge_text(lang, &KnowledgeMsg::JevProvider),
-            None,
+            Some(knowledge_text(lang, &KnowledgeMsg::JevProviderNote)),
             Some(kit::segments(theme, jev_opts).into_any_element()),
         )
         .into_any_element(),
@@ -781,10 +781,12 @@ fn secret_field_row<T: 'static>(
         );
     }
 
+    let note = env_override.then(|| knowledge_text(lang, &KnowledgeMsg::SecretEnvOverrideNote));
+
     kit::row(
         theme,
         label_with_badge,
-        None,
+        note,
         Some(trailing.into_any_element()),
     )
     .into_any_element()

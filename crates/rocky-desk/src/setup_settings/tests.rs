@@ -63,30 +63,22 @@ fn workspace_review_approval_routes_the_codex_trust_note() {
 }
 
 #[test]
-fn workspace_review_harness_version_projection_names_the_daemon_limit() {
+fn workspace_review_harness_version_projection_omits_unreported_version_notice() {
     let rows = harness_rows(
         &[
             plan_target("codex", TargetState::Ok),
+            plan_target("opencode", TargetState::Ok),
             plan_target(SHELL_HARNESS, TargetState::Ok),
         ],
         &[],
         &SetupHealth::default(),
         &crate::clock::utc_hhmm,
     );
-    let codex = rows.iter().find(|row| row.harness == "codex").unwrap();
-    assert_eq!(
-        codex.version_notice(UiLang::En),
-        Some("Not reported by daemon")
-    );
-    assert_eq!(
-        codex.version_notice(UiLang::Id),
-        Some("Tidak dilaporkan oleh daemon")
-    );
-    let shell = rows
-        .iter()
-        .find(|row| row.harness == SHELL_HARNESS)
-        .unwrap();
-    assert_eq!(shell.version_notice(UiLang::En), None);
+    for harness in ["codex", "opencode", SHELL_HARNESS] {
+        let row = rows.iter().find(|row| row.harness == harness).unwrap();
+        assert_eq!(row.version_notice(UiLang::En), None, "{harness}");
+        assert_eq!(row.version_notice(UiLang::Id), None, "{harness}");
+    }
 }
 
 #[test]
@@ -689,7 +681,13 @@ fn harness_names_read_like_the_tools() {
     assert_eq!(harness_name("codex"), "Codex");
     assert_eq!(harness_name("copilot-cli"), "Copilot CLI");
     assert_eq!(harness_name("gemini-cli"), "Gemini CLI");
-    assert_eq!(harness_name("opencode"), "opencode");
+    assert_eq!(harness_name("antigravity"), "Antigravity");
+    assert_eq!(harness_name("cursor"), "Cursor");
+    assert_eq!(harness_name("vscode"), "VS Code Local");
+    assert_eq!(harness_name("opencode"), "OpenCode");
+    assert_eq!(harness_name("pi"), "Pi");
+    assert_eq!(harness_name("omp"), "OMP");
+    assert_eq!(harness_name("generic"), "Generic CLI");
     assert_eq!(harness_name("new-tool"), "new-tool");
 }
 

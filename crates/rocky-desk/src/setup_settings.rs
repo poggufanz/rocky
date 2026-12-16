@@ -9,10 +9,11 @@ use rocky_proto::pipe::{
     ServerMsg, SetupHealth, SetupTarget, TargetHealth, TargetState,
 };
 
-use crate::i18n::{Msg, SetupMsg, UiLang, workspace_text};
+use crate::i18n::{Msg, SetupMsg, UiLang};
 use crate::requests::{Outcome, RequestKind, Requests};
 use crate::root_match::same_root;
 use crate::settings_view::View;
+use crate::ui::harness::HarnessKind;
 
 /// The command that removes the command line itself, which Rocky cannot do.
 pub const UNINSTALL_COMMAND: &str = "npm uninstall -g @poggufanz/rocky-cli";
@@ -54,12 +55,8 @@ pub enum HarnessConnection {
 }
 
 impl HarnessRow {
-    pub(crate) fn version_notice(&self, lang: UiLang) -> Option<&'static str> {
-        (self.harness != SHELL_HARNESS).then_some(workspace_text(
-            lang,
-            "Not reported by daemon",
-            "Tidak dilaporkan oleh daemon",
-        ))
+    pub fn version_notice(&self, _lang: UiLang) -> Option<&'static str> {
+        None
     }
 
     pub fn connection(&self) -> HarnessConnection {
@@ -76,16 +73,7 @@ impl HarnessRow {
 
 /// The tool's own name for a harness id; an unknown id shows as it is.
 pub fn harness_name(id: &str) -> String {
-    match id {
-        "claude-code" => "Claude Code",
-        "codex" => "Codex",
-        "copilot-cli" => "Copilot CLI",
-        "gemini-cli" => "Gemini CLI",
-        "cursor" => "Cursor",
-        "antigravity" => "Antigravity",
-        other => other,
-    }
-    .to_string()
+    HarnessKind::from_id(Some(id)).display_name()
 }
 
 /// Splits the shell hook target off the harness rows.

@@ -75,10 +75,12 @@ pub enum KnowledgeMsg {
     AiOllamaModel,
     AiOllamaModelPlaceholder,
     AiOllamaExposure,
+    AiOllamaExposureNote,
     AiExposureSanitized,
     AiExposureRaw,
     ByokHeading,
     ByokProvider,
+    ByokProviderNote,
     ByokProviderNone,
     ByokProviderOpenAi,
     ByokProviderAnthropic,
@@ -91,10 +93,12 @@ pub enum KnowledgeMsg {
     ByokApiKeyPlaceholder,
     DecisionHeading,
     DecisionEngine,
+    DecisionEngineNote,
     DecisionHeuristic,
     DecisionLocal,
     DecisionJev,
     JevProvider,
+    JevProviderNote,
     JevProviderTypeSafe,
     JevProviderOpenRouter,
     JevApiKey,
@@ -104,6 +108,7 @@ pub enum KnowledgeMsg {
     SecretSaved,
     SecretNotSet,
     SecretEnvOverride,
+    SecretEnvOverrideNote,
     Save,
     Clear,
     Saving,
@@ -191,10 +196,12 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::AiOllamaModel,
         KnowledgeMsg::AiOllamaModelPlaceholder,
         KnowledgeMsg::AiOllamaExposure,
+        KnowledgeMsg::AiOllamaExposureNote,
         KnowledgeMsg::AiExposureSanitized,
         KnowledgeMsg::AiExposureRaw,
         KnowledgeMsg::ByokHeading,
         KnowledgeMsg::ByokProvider,
+        KnowledgeMsg::ByokProviderNote,
         KnowledgeMsg::ByokProviderNone,
         KnowledgeMsg::ByokProviderOpenAi,
         KnowledgeMsg::ByokProviderAnthropic,
@@ -207,10 +214,12 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::ByokApiKeyPlaceholder,
         KnowledgeMsg::DecisionHeading,
         KnowledgeMsg::DecisionEngine,
+        KnowledgeMsg::DecisionEngineNote,
         KnowledgeMsg::DecisionHeuristic,
         KnowledgeMsg::DecisionLocal,
         KnowledgeMsg::DecisionJev,
         KnowledgeMsg::JevProvider,
+        KnowledgeMsg::JevProviderNote,
         KnowledgeMsg::JevProviderTypeSafe,
         KnowledgeMsg::JevProviderOpenRouter,
         KnowledgeMsg::JevApiKey,
@@ -220,6 +229,7 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::SecretSaved,
         KnowledgeMsg::SecretNotSet,
         KnowledgeMsg::SecretEnvOverride,
+        KnowledgeMsg::SecretEnvOverrideNote,
         KnowledgeMsg::Save,
         KnowledgeMsg::Clear,
         KnowledgeMsg::Saving,
@@ -329,10 +339,17 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::AiOllamaModel => "Ollama model".to_string(),
         KnowledgeMsg::AiOllamaModelPlaceholder => "e.g. qwen2.5:7b".to_string(),
         KnowledgeMsg::AiOllamaExposure => "Data exposure".to_string(),
+        KnowledgeMsg::AiOllamaExposureNote => {
+            "Sanitized strips secrets and paths before local model calls.".to_string()
+        }
         KnowledgeMsg::AiExposureSanitized => "Sanitized".to_string(),
         KnowledgeMsg::AiExposureRaw => "Raw".to_string(),
         KnowledgeMsg::ByokHeading => "BYOK cloud provider".to_string(),
         KnowledgeMsg::ByokProvider => "Provider".to_string(),
+        KnowledgeMsg::ByokProviderNote => {
+            "Choose a cloud API provider for bring-your-own-key requests, or None to stay local."
+                .to_string()
+        }
         KnowledgeMsg::ByokProviderNone => "None".to_string(),
         KnowledgeMsg::ByokProviderOpenAi => "OpenAI".to_string(),
         KnowledgeMsg::ByokProviderAnthropic => "Anthropic".to_string(),
@@ -345,10 +362,16 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::ByokApiKeyPlaceholder => "Paste new API key…".to_string(),
         KnowledgeMsg::DecisionHeading => "Decision engine & Jev".to_string(),
         KnowledgeMsg::DecisionEngine => "Decision engine".to_string(),
+        KnowledgeMsg::DecisionEngineNote => {
+            "Heuristic uses fast local rules. Local or Jev adds model reasoning.".to_string()
+        }
         KnowledgeMsg::DecisionHeuristic => "Heuristic".to_string(),
         KnowledgeMsg::DecisionLocal => "Local".to_string(),
         KnowledgeMsg::DecisionJev => "Jev".to_string(),
         KnowledgeMsg::JevProvider => "Jev provider".to_string(),
+        KnowledgeMsg::JevProviderNote => {
+            "Select the backend that handles Jev reasoning requests.".to_string()
+        }
         KnowledgeMsg::JevProviderTypeSafe => "TypeSafe".to_string(),
         KnowledgeMsg::JevProviderOpenRouter => "OpenRouter".to_string(),
         KnowledgeMsg::JevApiKey => "TypeSafe API key".to_string(),
@@ -358,6 +381,10 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::SecretSaved => "Saved".to_string(),
         KnowledgeMsg::SecretNotSet => "Not set".to_string(),
         KnowledgeMsg::SecretEnvOverride => "Env override".to_string(),
+        KnowledgeMsg::SecretEnvOverrideNote => {
+            "Set by an environment variable; saving or clearing here will not override it."
+                .to_string()
+        }
         KnowledgeMsg::Save => "Save".to_string(),
         KnowledgeMsg::Clear => "Clear".to_string(),
         KnowledgeMsg::Saving => "Saving…".to_string(),
@@ -468,10 +495,17 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::AiOllamaModel => "Model Ollama".to_string(),
         KnowledgeMsg::AiOllamaModelPlaceholder => "mis. qwen2.5:7b".to_string(),
         KnowledgeMsg::AiOllamaExposure => "Paparan data".to_string(),
+        KnowledgeMsg::AiOllamaExposureNote => {
+            "Disanitasi menghapus rahasia dan path sebelum dikirim ke model lokal.".to_string()
+        }
         KnowledgeMsg::AiExposureSanitized => "Disanitasi".to_string(),
         KnowledgeMsg::AiExposureRaw => "Mentah".to_string(),
         KnowledgeMsg::ByokHeading => "Penyedia cloud BYOK".to_string(),
         KnowledgeMsg::ByokProvider => "Penyedia".to_string(),
+        KnowledgeMsg::ByokProviderNote => {
+            "Pilih penyedia API cloud untuk kunci sendiri, atau Tidak ada agar tetap lokal."
+                .to_string()
+        }
         KnowledgeMsg::ByokProviderNone => "Tidak ada".to_string(),
         KnowledgeMsg::ByokProviderOpenAi => "OpenAI".to_string(),
         KnowledgeMsg::ByokProviderAnthropic => "Anthropic".to_string(),
@@ -484,10 +518,17 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::ByokApiKeyPlaceholder => "Tempel kunci API baru…".to_string(),
         KnowledgeMsg::DecisionHeading => "Mesin keputusan & Jev".to_string(),
         KnowledgeMsg::DecisionEngine => "Mesin keputusan".to_string(),
+        KnowledgeMsg::DecisionEngineNote => {
+            "Heuristik memakai aturan lokal cepat. Lokal atau Jev menambahkan penalaran model."
+                .to_string()
+        }
         KnowledgeMsg::DecisionHeuristic => "Heuristik".to_string(),
         KnowledgeMsg::DecisionLocal => "Lokal".to_string(),
         KnowledgeMsg::DecisionJev => "Jev".to_string(),
         KnowledgeMsg::JevProvider => "Penyedia Jev".to_string(),
+        KnowledgeMsg::JevProviderNote => {
+            "Pilih backend yang menangani permintaan penalaran Jev.".to_string()
+        }
         KnowledgeMsg::JevProviderTypeSafe => "TypeSafe".to_string(),
         KnowledgeMsg::JevProviderOpenRouter => "OpenRouter".to_string(),
         KnowledgeMsg::JevApiKey => "Kunci API TypeSafe".to_string(),
@@ -497,6 +538,10 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::SecretSaved => "Tersimpan".to_string(),
         KnowledgeMsg::SecretNotSet => "Belum diatur".to_string(),
         KnowledgeMsg::SecretEnvOverride => "Override env".to_string(),
+        KnowledgeMsg::SecretEnvOverrideNote => {
+            "Diatur oleh variabel lingkungan; menyimpan atau menghapus di sini tidak menimpanya."
+                .to_string()
+        }
         KnowledgeMsg::Save => "Simpan".to_string(),
         KnowledgeMsg::Clear => "Hapus".to_string(),
         KnowledgeMsg::Saving => "Menyimpan…".to_string(),

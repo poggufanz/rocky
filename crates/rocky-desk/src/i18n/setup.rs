@@ -293,6 +293,14 @@ pub enum SetupMsg {
     OnboardingTourTabSyntaxDesc,
     OnboardingTourTabAttention,
     OnboardingTourTabAttentionDesc,
+    OnboardingTargetKind {
+        kind: String,
+    },
+    OnboardingTourPreviewTurns {
+        count: usize,
+    },
+    OnboardingTourPreviewRuleProposal,
+    OnboardingTourPreviewTestAnchored,
     OnboardingWhatsNewHeading,
     OnboardingWhatsNewSubtitle,
     OnboardingWhatsNewWorkspaceTitle,
@@ -600,6 +608,19 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::OnboardingTourTabSyntaxDesc,
         SetupMsg::OnboardingTourTabAttention,
         SetupMsg::OnboardingTourTabAttentionDesc,
+        SetupMsg::OnboardingTargetKind { kind: "mcp".into() },
+        SetupMsg::OnboardingTargetKind {
+            kind: "agent-hooks".into(),
+        },
+        SetupMsg::OnboardingTargetKind {
+            kind: "desk-hooks".into(),
+        },
+        SetupMsg::OnboardingTargetKind {
+            kind: "shell-hook".into(),
+        },
+        SetupMsg::OnboardingTourPreviewTurns { count: 4 },
+        SetupMsg::OnboardingTourPreviewRuleProposal,
+        SetupMsg::OnboardingTourPreviewTestAnchored,
         SetupMsg::OnboardingWhatsNewHeading,
         SetupMsg::OnboardingWhatsNewSubtitle,
         SetupMsg::OnboardingWhatsNewWorkspaceTitle,
@@ -984,6 +1005,18 @@ pub fn setup_en(m: &SetupMsg) -> String {
             "Catch risky edits early and review MCP rule proposals before adopting them."
                 .to_string()
         }
+        SetupMsg::OnboardingTargetKind { kind } => match kind.as_str() {
+            "mcp" => "MCP server".to_string(),
+            "agent-hooks" => "Agent hooks".to_string(),
+            "desk-hooks" => "Desk hooks".to_string(),
+            "shell-hook" => "Shell hook".to_string(),
+            other => title_case_kind(other, "Integration"),
+        },
+        SetupMsg::OnboardingTourPreviewTurns { count } => {
+            format!("{count} {}", plural(*count as u64, "turn", "turns"))
+        }
+        SetupMsg::OnboardingTourPreviewRuleProposal => "Rule proposal".to_string(),
+        SetupMsg::OnboardingTourPreviewTestAnchored => "Test-anchored".to_string(),
         SetupMsg::OnboardingWhatsNewHeading => "What's new in Rocky".to_string(),
         SetupMsg::OnboardingWhatsNewSubtitle => {
             "Key improvements since your previous Rocky version.".to_string()
@@ -1448,5 +1481,41 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::UpgradeBannerAction => "Periksa & Tur".to_string(),
         SetupMsg::UpgradeBannerDismiss => "Tutup".to_string(),
+        SetupMsg::OnboardingTargetKind { kind } => match kind.as_str() {
+            "mcp" => "Server MCP".to_string(),
+            "agent-hooks" => "Hook agen".to_string(),
+            "desk-hooks" => "Hook desk".to_string(),
+            "shell-hook" => "Hook shell".to_string(),
+            other => title_case_kind(other, "Integrasi"),
+        },
+        SetupMsg::OnboardingTourPreviewTurns { count } => format!("{count} giliran"),
+        SetupMsg::OnboardingTourPreviewRuleProposal => "Usulan aturan".to_string(),
+        SetupMsg::OnboardingTourPreviewTestAnchored => "Bertumpu tes".to_string(),
+    }
+}
+
+fn title_case_kind(raw: &str, empty_fallback: &str) -> String {
+    let words: Vec<String> = raw
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = String::new();
+                    for ch in first.to_uppercase() {
+                        out.push(ch);
+                    }
+                    out.push_str(&chars.as_str().to_lowercase());
+                    out
+                }
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        empty_fallback.to_string()
+    } else {
+        words.join(" ")
     }
 }

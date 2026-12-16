@@ -118,12 +118,92 @@ pub fn row(
     out
 }
 
-/// Secondary text under a row label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoteSegment<'a> {
+    Text(&'a str),
+    Code(&'a str),
+}
+
+/// Splits a note string into plain text and backtick-delimited inline-code segments,
+/// stripping matched surrounding backticks while preserving unmatched backticks verbatim.
+pub(crate) fn parse_inline_code_segments(text: &str) -> Vec<NoteSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    let mut plain_start = 0;
+
+    while let Some(rel_open) = text[cursor..].find('`') {
+        let open = cursor + rel_open;
+        let after_open = open + 1;
+        let Some(rel_close) = text[after_open..].find('`') else {
+            break;
+        };
+        let close = after_open + rel_close;
+        if close == after_open {
+            // Empty `` — leave as plain text and keep scanning after the pair.
+            cursor = close + 1;
+            continue;
+        }
+        if plain_start < open {
+            segments.push(NoteSegment::Text(&text[plain_start..open]));
+        }
+        segments.push(NoteSegment::Code(&text[after_open..close]));
+        cursor = close + 1;
+        plain_start = cursor;
+    }
+
+    if plain_start < text.len() {
+        segments.push(NoteSegment::Text(&text[plain_start..]));
+    } else if segments.is_empty() {
+        segments.push(NoteSegment::Text(""));
+    }
+
+    segments
+}
+
+/// Secondary text under a row label. Renders backtick-delimited spans as subtle
+/// monospace inline-code chips without literal backticks.
 pub fn note_line(theme: &ThemePalette, text: String) -> Div {
-    div()
+    let segments = parse_inline_code_segments(&text);
+    if !segments
+        .iter()
+        .any(|segment| matches!(segment, NoteSegment::Code(_)))
+    {
+        return div()
+            .text_size(px(12.0))
+            .text_color(rgb(theme.text_secondary))
+            .child(text);
+    }
+
+    let mut line = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_y(px(2.0))
         .text_size(px(12.0))
-        .text_color(rgb(theme.text_secondary))
-        .child(text)
+        .text_color(rgb(theme.text_secondary));
+    for segment in segments {
+        match segment {
+            NoteSegment::Text(plain) => {
+                line = line.child(plain.to_string());
+            }
+            NoteSegment::Code(code) => {
+                line = line.child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(12.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(theme.bg_tooltip_kbd))
+                        .border_hairline()
+                        .border_color(theme.border_tooltip_kbd)
+                        .text_color(rgb(theme.text_tooltip_kbd))
+                        .child(code.to_string()),
+                );
+            }
+        }
+    }
+    line
 }
 
 /// Lay out at the natural text width, then fit the painted line to the resolved width.
@@ -768,5 +848,47 @@ mod tests {
             assert!((status.left() - clock.right() - px(8.0)).abs() <= px(1.0));
             assert!((clock.center().y - status.center().y).abs() <= px(1.0));
         }
+    }
+
+    #[test]
+    fn parse_inline_code_strips_backticks_for_check_registry_note_in_en_and_id() {
+        use crate::i18n::{KnowledgeMsg, UiLang, knowledge_text};
+
+        for lang in [UiLang::En, UiLang::Id] {
+            let raw = knowledge_text(lang, &KnowledgeMsg::CheckRegistryNote);
+            let segments = parse_inline_code_segments(&raw);
+            assert!(
+                segments.contains(&NoteSegment::Code("rocky check")),
+                "expected inline code span for {lang:?}, got {segments:?}"
+            );
+            for segment in &segments {
+                match segment {
+                    NoteSegment::Text(t) | NoteSegment::Code(t) => {
+                        assert!(
+                            !t.contains('`'),
+                            "rendered segment must not leak backticks: {t:?}"
+                        );
+                    }
+                }
+            }
+            let _ = note_line(&ThemePalette::dark(), raw.clone());
+            let _ = note_line(&ThemePalette::light(), raw);
+        }
+    }
+
+    #[test]
+    fn parse_inline_code_handles_plain_unmatched_and_empty_backticks() {
+        assert_eq!(
+            parse_inline_code_segments("Plain note without code."),
+            vec![NoteSegment::Text("Plain note without code.")]
+        );
+        assert_eq!(
+            parse_inline_code_segments("Unmatched `backtick stays intact"),
+            vec![NoteSegment::Text("Unmatched `backtick stays intact")]
+        );
+        assert_eq!(
+            parse_inline_code_segments("Empty `` ticks stay plain"),
+            vec![NoteSegment::Text("Empty `` ticks stay plain")]
+        );
     }
 }

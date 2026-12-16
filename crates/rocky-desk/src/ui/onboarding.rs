@@ -523,6 +523,17 @@ fn brand_header(theme: &ThemePalette, lang: UiLang, trailing: Option<AnyElement>
     row
 }
 
+fn format_plan_row_title(lang: UiLang, harness: &str, target_kind: &str) -> String {
+    let kind = HarnessKind::from_id(Some(harness));
+    let target_label = text(
+        lang,
+        SetupMsg::OnboardingTargetKind {
+            kind: target_kind.to_string(),
+        },
+    );
+    format!("{} \u{00b7} {}", kind.display_name(), target_label)
+}
+
 fn plan_row(
     theme: &'static ThemePalette,
     idx: usize,
@@ -538,7 +549,7 @@ fn plan_row(
             .text_size(px(13.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_primary))
-            .child(format!("{} \u{00b7} {}", kind.display_name(), row.kind)),
+            .child(format_plan_row_title(lang, &row.harness, &row.kind)),
     );
     if row.installed {
         head = head.child(
@@ -1096,7 +1107,11 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                                     &crate::i18n::AtlasMsg::Constellation,
                                 ),
                             ))
-                            .child(kit::chip(theme, "4 turns".into(), Tone::Neutral)),
+                            .child(kit::chip(
+                                theme,
+                                tour_preview_labels(lang).turns,
+                                Tone::Neutral,
+                            )),
                     ),
             ),
         TourTab::LiveSyntaxNotes => preview_card_shell(theme, "icons/book.svg", title)
@@ -1161,9 +1176,13 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme.text_primary))
-                                    .child("propose_rule"),
+                                    .child(tour_preview_labels(lang).rule_proposal),
                             )
-                            .child(kit::chip(theme, "test-anchored".into(), Tone::Ok)),
+                            .child(kit::chip(
+                                theme,
+                                tour_preview_labels(lang).test_anchored,
+                                Tone::Ok,
+                            )),
                     )
                     .child(kit::note_line(
                         theme,
@@ -1186,8 +1205,28 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                             .into(),
                         Tone::Warn,
                     ))
-                    .child(kit::chip(theme, "Local only".into(), Tone::Neutral)),
+                    .child(kit::chip(
+                        theme,
+                        tour_preview_labels(lang).local_only,
+                        Tone::Neutral,
+                    )),
             ),
+    }
+}
+
+struct TourPreviewLabels {
+    turns: String,
+    rule_proposal: String,
+    test_anchored: String,
+    local_only: String,
+}
+
+fn tour_preview_labels(lang: UiLang) -> TourPreviewLabels {
+    TourPreviewLabels {
+        turns: text(lang, SetupMsg::OnboardingTourPreviewTurns { count: 4 }),
+        rule_proposal: text(lang, SetupMsg::OnboardingTourPreviewRuleProposal),
+        test_anchored: text(lang, SetupMsg::OnboardingTourPreviewTestAnchored),
+        local_only: text(lang, SetupMsg::ConsentLocalOnly),
     }
 }
 
@@ -2259,6 +2298,52 @@ mod tests {
                     let _ = tour_preview_card(theme, lang, tab);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn plan_row_target_kind_formatting_is_localized_and_hides_raw_wire_slugs() {
+        let raw_slugs = ["mcp", "agent-hooks", "desk-hooks", "shell-hook"];
+        for slug in raw_slugs {
+            let en = format_plan_row_title(UiLang::En, "opencode", slug);
+            let id = format_plan_row_title(UiLang::Id, "opencode", slug);
+            assert!(en.starts_with("OpenCode \u{00b7} "), "{en}");
+            assert!(id.starts_with("OpenCode \u{00b7} "), "{id}");
+            assert_ne!(en, id, "EN and ID labels must differ for {slug}");
+            assert!(!en.contains(slug), "raw wire slug leaked in EN: {en}");
+            assert!(!id.contains(slug), "raw wire slug leaked in ID: {id}");
+        }
+        assert_eq!(
+            format_plan_row_title(UiLang::En, "vscode", "custom-bridge"),
+            "VS Code Local \u{00b7} Custom Bridge"
+        );
+        assert_eq!(
+            format_plan_row_title(UiLang::Id, "pi", "future_sync"),
+            "Pi \u{00b7} Future Sync"
+        );
+    }
+
+    #[test]
+    fn tour_preview_labels_are_distinct_in_en_and_id_without_raw_slugs() {
+        let en = tour_preview_labels(UiLang::En);
+        let id = tour_preview_labels(UiLang::Id);
+        assert_ne!(en.turns, id.turns);
+        assert_ne!(en.rule_proposal, id.rule_proposal);
+        assert_ne!(en.test_anchored, id.test_anchored);
+        assert_ne!(en.local_only, id.local_only);
+        assert_eq!(en.local_only, "Local only");
+        assert_eq!(id.local_only, "Hanya lokal");
+        for label in [
+            &en.turns,
+            &id.turns,
+            &en.rule_proposal,
+            &id.rule_proposal,
+            &en.test_anchored,
+            &id.test_anchored,
+            &en.local_only,
+            &id.local_only,
+        ] {
+            assert!(!label.contains("propose_rule"), "raw slug leaked: {label}");
         }
     }
 

@@ -270,14 +270,6 @@ fn harness_detail<T: 'static>(
             ));
         }
     }
-    if let Some(version) = row.version_notice(lang) {
-        detail = detail.child(kit::row(
-            theme,
-            workspace_text(lang, "Detected version", "Versi terdeteksi"),
-            Some(version.into()),
-            None,
-        ));
-    }
     if !shell {
         detail = detail.child(kit::note_line(
             theme,
