@@ -1707,6 +1707,140 @@ describe("MCP stop guidance, clean empty coverage, and neighbor hiddenStale", ()
     }
   });
 
+  it("emits staleGuidance on drifted direct and 1-hop neighbor why_file calls even when repoIndex is non-empty, and omits it when file-scoped active or 1-hop related rationales exist", async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-drift-repoindex-")));
+    const home = mkdtempSync(join(tmpdir(), "rocky-drift-repoindex-home-"));
+    const prevCwd = process.cwd();
+    const prevHome = process.env.ROCKY_HOME;
+    process.env.ROCKY_HOME = home;
+    try {
+      mkdirSync(join(dir, "src/billing"), { recursive: true });
+      mkdirSync(join(dir, "src/auth"), { recursive: true });
+      writeFileSync(join(dir, "src/billing/invoice.ts"), "export function chargeInvoice(amount: number) { return amount * 100; }\n", "utf8");
+      writeFileSync(join(dir, "src/billing/checkout.ts"), 'import { chargeInvoice } from "./invoice.js";\nexport const runCheckout = (n: number) => chargeInvoice(n);\n', "utf8");
+      writeFileSync(join(dir, "src/auth/session.ts"), "export const SESSION_TTL_SECONDS = 3600;\n", "utf8");
+      writeFileSync(join(dir, "src/billing/legacy-fee.ts"), "export const LEGACY_FEE_CENTS = 50;\n", "utf8");
+      const goneAnchor = computeFileAnchor(dir, "src/billing/legacy-fee.ts")!;
+      rmSync(join(dir, "src/billing/legacy-fee.ts"));
+
+      const staleBillingRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-drift-billing-repoindex",
+        ts: Date.now() - 5_000,
+        v: 1,
+        cwd: dir,
+        agent: "generic",
+        rationale_fidelity: "summary",
+        source: "propose",
+        excerpt: "Always add LEGACY_FEE_CENTS surcharge in billing settlement.",
+        files: ["src/billing/invoice.ts"],
+        anchors: [goneAnchor],
+        citations: [{ path: "src/billing/legacy-fee.ts", lineStart: 1, lineEnd: 1, snippetHash: "a".repeat(32), witnessTokens: ["LEGACY_FEE_CENTS"] }],
+      };
+
+      const unrelatedActiveRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-active-auth-session",
+        ts: Date.now() - 3_000,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "summary",
+        source: "human",
+        excerpt: "Keep SESSION_TTL_SECONDS at 3600 so refresh rotation matches gateway cookies.",
+        files: ["src/auth/session.ts"],
+        anchors: captureFileAnchors(dir, ["src/auth/session.ts"]),
+      };
+
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(staleBillingRule)}\n${JSON.stringify(unrelatedActiveRule)}\n`,
+        "utf8",
+      );
+      process.chdir(dir);
+
+      const makeRegistry = () => createToolRegistry({
+        writeToolsEnabled: false,
+        exposure: "sanitized",
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        cards: () => ({ cards: [], matched: new Map(), coverage: { complete: true, skipped: 0 } }),
+      });
+      const signal = new AbortController().signal;
+
+      // 1. Direct drifted why_file with unrelated active rule in repoIndex
+      const directRes = await makeRegistry().call("why_file", { path: "src/billing/invoice.ts" }, signal);
+      const direct = directRes.structuredContent as Record<string, unknown>;
+      const directText = directRes.content[0]!.text;
+      assert.deepEqual(direct.items, []);
+      assert.deepEqual(direct.rationales, []);
+      assert.ok(Array.isArray(direct.repoIndex) && direct.repoIndex.length >= 1, "unrelated active rule must populate repoIndex");
+      assert.equal(direct.hiddenStale, 1);
+      assert.equal(direct.coverageStatus, "complete");
+      assert.equal(direct.coverageIncomplete, false);
+      assert.equal(typeof direct.staleGuidance, "string", "repoIndex must not suppress staleGuidance on drifted direct why_file");
+      assert.match(String(direct.staleGuidance), /trust current code on disk/i);
+      assert.equal(directText.includes("LEGACY_FEE_CENTS"), false, "must never leak retired symbol names");
+      assert.equal(directText.includes("surcharge"), false, "must never leak stale rationale excerpt");
+      assert.ok(Buffer.byteLength(directText, "utf8") <= 1_800, `direct why_file payload ${Buffer.byteLength(directText, "utf8")} B must be <= 1,800 B`);
+
+      // 2. 1-hop importing neighbor why_file with unrelated active rule in repoIndex
+      const neighborRes = await makeRegistry().call("why_file", { path: "src/billing/checkout.ts" }, signal);
+      const neighbor = neighborRes.structuredContent as Record<string, unknown>;
+      const neighborText = neighborRes.content[0]!.text;
+      assert.deepEqual(neighbor.items, []);
+      assert.deepEqual(neighbor.rationales, []);
+      assert.ok(Array.isArray(neighbor.repoIndex) && neighbor.repoIndex.length >= 1, "unrelated active rule must populate repoIndex on neighbor call");
+      assert.equal(neighbor.hiddenStale, 1);
+      assert.equal(neighbor.coverageStatus, "complete");
+      assert.equal(neighbor.coverageIncomplete, false);
+      assert.equal(typeof neighbor.staleGuidance, "string", "repoIndex must not suppress staleGuidance on drifted 1-hop neighbor why_file");
+      assert.match(String(neighbor.staleGuidance), /trust current code on disk/i);
+      assert.equal(neighborText.includes("LEGACY_FEE_CENTS"), false, "must never leak retired symbol names");
+      assert.equal(neighborText.includes("surcharge"), false, "must never leak stale rationale excerpt");
+      assert.ok(Buffer.byteLength(neighborText, "utf8") <= 1_800, `neighbor why_file payload ${Buffer.byteLength(neighborText, "utf8")} B must be <= 1,800 B`);
+
+      // 3. Guard: when a file-scoped active rationale exists alongside repoIndex and hiddenStale > 0,
+      //    staleGuidance stays omitted on both the direct file and its 1-hop importing neighbor.
+      const activeBillingRule: RationaleRecord = {
+        kind: "rationale",
+        id: "r-active-billing-cents",
+        ts: Date.now() - 1_000,
+        v: 1,
+        cwd: dir,
+        agent: "human",
+        rationale_fidelity: "summary",
+        source: "human",
+        excerpt: "chargeInvoice multiplies whole currency units by 100 to stay in integer cents.",
+        files: ["src/billing/invoice.ts"],
+        anchors: captureFileAnchors(dir, ["src/billing/invoice.ts"]),
+      };
+      writeFileSync(
+        resolveRockyPaths({ ROCKY_HOME: home }).memory,
+        `${JSON.stringify(staleBillingRule)}\n${JSON.stringify(unrelatedActiveRule)}\n${JSON.stringify(activeBillingRule)}\n`,
+        "utf8",
+      );
+
+      const activeDirect = (await makeRegistry().call("why_file", { path: "src/billing/invoice.ts" }, signal)).structuredContent as Record<string, unknown>;
+      assert.ok(Array.isArray(activeDirect.rationales) && activeDirect.rationales.length >= 1);
+      assert.ok(Array.isArray(activeDirect.repoIndex) && activeDirect.repoIndex.length >= 1);
+      assert.equal(activeDirect.hiddenStale, 1);
+      assert.equal("staleGuidance" in activeDirect, false, "direct file-scoped active rationale must omit staleGuidance");
+
+      const activeNeighbor = (await makeRegistry().call("why_file", { path: "src/billing/checkout.ts" }, signal)).structuredContent as Record<string, unknown>;
+      assert.ok(Array.isArray(activeNeighbor.relatedRationales) && activeNeighbor.relatedRationales.length >= 1);
+      assert.ok(Array.isArray(activeNeighbor.repoIndex) && activeNeighbor.repoIndex.length >= 1);
+      assert.equal(activeNeighbor.hiddenStale, 1);
+      assert.equal("staleGuidance" in activeNeighbor, false, "1-hop related active rationale must omit staleGuidance");
+    } finally {
+      process.chdir(prevCwd);
+      if (prevHome === undefined) delete process.env.ROCKY_HOME;
+      else process.env.ROCKY_HOME = prevHome;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("preserves coverageIncomplete: true for incomplete scans, ambiguous paths, and truncated triples", async () => {
     const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-cov-preserve-")));
     const home = mkdtempSync(join(tmpdir(), "rocky-cov-preserve-home-"));

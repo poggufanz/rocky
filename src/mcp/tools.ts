@@ -2900,11 +2900,10 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ? { ...evidence.coverage, status: "complete" as const, complete: true }
                 : evidence.coverage;
               const coverageIncomplete = cleanEmptyCoverage ? false : evidence.coverageIncomplete;
-              const hasActiveResults = projectedItems.length > 0
+              const hasFileActiveResults = projectedItems.length > 0
                 || possible.length > 0
                 || reasons.rationales.length > 0
                 || related.relatedRationales.length > 0
-                || repoIdx.repoIndex.length > 0
                 || cardProjection.cards.length > 0;
               return {
                 exposure: options.exposure,
@@ -2915,7 +2914,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ...(related.relatedRationales.length === 0 ? {} : { relatedRationales: related.relatedRationales }),
                 ...(repoIdx.repoIndex.length === 0 ? {} : { repoIndex: repoIdx.repoIndex }),
                 ...(stated.hiddenStale > 0 ? { hiddenStale: stated.hiddenStale } : {}),
-                ...(stated.hiddenStale > 0 && !hasActiveResults ? { staleGuidance: STALE_GUIDANCE } : {}),
+                ...(stated.hiddenStale > 0 && !hasFileActiveResults ? { staleGuidance: STALE_GUIDANCE } : {}),
                 ...(cardProjection.cards.length === 0 ? {} : { cards: cardProjection.cards }),
                 ...(omitCardsCoverage ? {} : { cardsCoverage: cardProjection.cardsCoverage }),
                 coverage: projectedCoverage,
