@@ -15,6 +15,7 @@ import {
   recentUnresolvedFailures,
   retrievalEvidenceTokens,
   searchKnowledge,
+  searchKnowledgeWithStanding,
   whyFile,
   whyFileEvidence,
   getFix,
@@ -1713,3 +1714,49 @@ test("searchKnowledge retrieves standalone rationale and explain records by text
   assert.equal(fileHits.length, 2);
 });
 
+test("searchKnowledgeWithStanding ranks matching file rationales first for relative path queries", () => {
+  const mcpRationale: RationaleRecord = {
+    kind: "rationale",
+    id: "rat-mcp-tools",
+    ts: 1000,
+    v: 1,
+    cwd: "/repo",
+    agent: "human",
+    rationale_fidelity: "raw",
+    source: "human",
+    excerpt: "keep tool responses compact and deterministic",
+    files: ["src/mcp/tools.ts"],
+  };
+  const anchorRationale: RationaleRecord = {
+    kind: "rationale",
+    id: "rat-anchor-status",
+    ts: 2000,
+    v: 1,
+    cwd: "/repo",
+    agent: "human",
+    rationale_fidelity: "raw",
+    source: "human",
+    excerpt: "keep tool responses compact and deterministic",
+    files: ["src/core/anchor-status.ts"],
+  };
+
+  const mcpSearch = searchKnowledgeWithStanding([mcpRationale, anchorRationale], {
+    query: "src/mcp/tools.ts",
+    cwd: "/repo",
+  });
+  assert.equal(mcpSearch.hits[0]?.id, "rat-mcp-tools");
+  assert.ok(
+    mcpSearch.hits.length === 1 || mcpSearch.hits[0]!.score > mcpSearch.hits[1]!.score,
+    `expected rat-mcp-tools to strictly outrank non-matching file: ${JSON.stringify(mcpSearch.hits)}`,
+  );
+
+  const anchorSearch = searchKnowledgeWithStanding([mcpRationale, anchorRationale], {
+    query: "src/core/anchor-status.ts",
+    cwd: "/repo",
+  });
+  assert.equal(anchorSearch.hits[0]?.id, "rat-anchor-status");
+  assert.ok(
+    anchorSearch.hits.length === 1 || anchorSearch.hits[0]!.score > anchorSearch.hits[1]!.score,
+    `expected rat-anchor-status to strictly outrank non-matching file: ${JSON.stringify(anchorSearch.hits)}`,
+  );
+});

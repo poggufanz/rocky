@@ -1018,7 +1018,8 @@ function repoInvariantHits(
   const wanted = queryTokens(query);
   const hits: KnowledgeSearchHit[] = [];
   for (const note of repo.notes) {
-    const score = similarity(wanted, queryTokens(`${note.invariant} ${note.why ?? ""} ${note.guardedBy.join(" ")}`));
+    const guardedBy = note.guardedBy.map((pattern) => pattern.replace(/[\\/]/g, " ")).join(" ");
+    const score = similarity(wanted, queryTokens(`${note.invariant} ${note.why ?? ""} ${guardedBy}`));
     if (score <= 0) continue;
     const literal = note.guardedBy.find((pattern) => !/[*?]/u.test(pattern));
     const { record, standing } = invariantRationale(note, repo.root, literal, fileCache, now);
