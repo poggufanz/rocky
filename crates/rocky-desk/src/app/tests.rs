@@ -6085,3 +6085,304 @@ fn subviews_stay_cached_on_unrelated_inbox_messages_and_scope_detail_syntax_upda
         });
     assert!(done.get());
 }
+
+#[test]
+fn repo_banner_state_changes_invalidate_activity_feed_and_remeasure_banner_slot() {
+    use crate::ui::setup_settings::SettingsAction;
+    use gpui::{AppContext, ListOffset, px};
+    use rocky_proto::pipe::{PendingRepo, StatusOp};
+
+    let _guard = HEADLESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done_inner = std::rc::Rc::clone(&done);
+
+    gpui::Application::headless().run(move |cx| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (out_tx, out_rx) = mpsc::channel::<ClientMsg>();
+        let (in_tx, in_rx) = mpsc::channel::<Option<ServerMsg>>();
+        let now = super::now_ms();
+        let cards = build_100_test_cards(now);
+        let alpha = PendingRepo {
+            key: "k-alpha".to_string(),
+            main: "/repos/alpha".to_string(),
+            name: "alpha".to_string(),
+        };
+        let beta = PendingRepo {
+            key: "k-beta".to_string(),
+            main: "/repos/beta".to_string(),
+            name: "beta".to_string(),
+        };
+        let gamma = PendingRepo {
+            key: "k-gamma".to_string(),
+            main: "/repos/gamma".to_string(),
+            name: "gamma".to_string(),
+        };
+
+        let desk = cx.new(|cx| {
+            let mut desk = build_test_desk_view(&dir, cx);
+            desk.ctl.outbox = Some(out_tx);
+            desk.ctl.inbox = Some(in_rx);
+            desk.ctl.set_conn(Conn::Connected);
+            desk.display_now_ms = now;
+            desk.last_clock_minute = now / 60_000;
+            desk.workspace_state.set_inspector_open(true);
+            let _ = desk.ctl.model.apply(ServerMsg::Status {
+                op: StatusOp::Upsert,
+                agent: build_test_working_agent(now),
+            });
+            let req_id = match desk.cards.history.request_first_page(1) {
+                ClientMsg::Cards { id, .. } => id,
+                _ => unreachable!(),
+            };
+            desk.cards
+                .history
+                .on_cards(req_id, cards, Some("next".into()), vec![]);
+            desk.setup.on_server_msg(&ServerMsg::RepoPending {
+                repos: vec![alpha.clone()],
+            });
+            desk.ensure_subviews(cx);
+            desk.on_desk_notified(cx);
+            desk
+        });
+
+        let (sidebar, activity_feed, inspector) = desk.read_with(cx, |desk, _| {
+            let sub = desk.subviews.as_ref().expect("subviews created");
+            (
+                sub.sidebar.clone(),
+                sub.activity_feed.clone(),
+                sub.inspector.clone(),
+            )
+        });
+
+        let surface = WindowSurface {
+            visible: true,
+            width: 1120.0,
+        };
+        let scrolled = ListOffset {
+            item_ix: 5,
+            offset_in_item: px(12.0),
+        };
+        activity_feed.read(cx).list_state().scroll_to(scrolled);
+
+        let snapshot = |cx: &gpui::App| {
+            let top = activity_feed.read(cx).list_state().logical_scroll_top();
+            (
+                sidebar.read(cx).sync_invalidations,
+                activity_feed.read(cx).sync_invalidations,
+                inspector.read(cx).sync_invalidations,
+                activity_feed.read(cx).remeasure_splices,
+                (top.item_ix, f32::from(top.offset_in_item)),
+            )
+        };
+        let base = snapshot(cx);
+        assert_eq!(
+            base.3, 0,
+            "initial render must not trigger a remeasure splice"
+        );
+        assert_eq!(base.4, (5, 12.0));
+
+        // 1. Unrelated daemon ticks keep invalidations and remeasure splices at zero.
+        in_tx
+            .send(Some(ServerMsg::Health {
+                health: build_test_settled_health(),
+            }))
+            .unwrap();
+        in_tx
+            .send(Some(ServerMsg::KnowledgeUpdated { revision: 1 }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        assert_eq!(
+            snapshot(cx),
+            base,
+            "unrelated daemon ticks must keep sync_invalidations and remeasure_splices at zero"
+        );
+
+        let recv_repo_decision = |expected_root: &str, expected_allow: bool| -> u64 {
+            while let Ok(msg) = out_rx.try_recv() {
+                if let ClientMsg::RepoDecision { id, root, allow } = msg {
+                    assert_eq!(root, expected_root);
+                    assert_eq!(allow, expected_allow);
+                    return id;
+                }
+            }
+            panic!("expected RepoDecision({expected_root}, allow={expected_allow}) in outbox");
+        };
+
+        // 2. Clicking Allow starts RequestKind::RepoAllow, invalidating and remeasuring banner slot.
+        desk.update(cx, |desk, cx| {
+            desk.handle_setup_action(SettingsAction::RepoAllow(alpha.main.clone()), cx);
+            desk.on_desk_notified(cx);
+        });
+        let allow_req_id = recv_repo_decision(&alpha.main, true);
+        let after_allow = snapshot(cx);
+        assert_eq!(
+            after_allow.0, base.0,
+            "SidebarView stays cached on Allow click"
+        );
+        assert_eq!(
+            after_allow.1,
+            base.1 + 1,
+            "ActivityFeedView must invalidate on Allow click"
+        );
+        assert_eq!(
+            after_allow.2, base.2,
+            "InspectorView stays cached on Allow click"
+        );
+        assert_eq!(
+            after_allow.3,
+            base.3 + 1,
+            "ActivityFeedView must remeasure banner slot on Allow click"
+        );
+        assert_eq!(
+            after_allow.4,
+            (5, 12.0),
+            "banner slot splice must preserve scroll offset"
+        );
+
+        // 3. Failed daemon ack clears in-flight state and shows Control::Repo error.
+        in_tx
+            .send(Some(ServerMsg::Ack {
+                id: allow_req_id,
+                ok: false,
+                error: Some("permission denied".to_string()),
+                cleanup_errors: 0,
+                notes: Vec::new(),
+            }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        let after_error = snapshot(cx);
+        assert_eq!(
+            after_error.1,
+            after_allow.1 + 1,
+            "ActivityFeedView must invalidate on Control::Repo error"
+        );
+        assert_eq!(
+            after_error.3,
+            after_allow.3 + 1,
+            "ActivityFeedView must remeasure banner slot on Control::Repo error"
+        );
+        assert_eq!(after_error.4, (5, 12.0));
+
+        // 4. Clicking No starts RequestKind::RepoDecline and clears the previous error.
+        desk.update(cx, |desk, cx| {
+            desk.handle_setup_action(SettingsAction::RepoRevoke(alpha.main.clone()), cx);
+            desk.on_desk_notified(cx);
+        });
+        let decline_req_id = recv_repo_decision(&alpha.main, false);
+        let after_decline = snapshot(cx);
+        assert_eq!(
+            after_decline.1,
+            after_error.1 + 1,
+            "ActivityFeedView must invalidate on No click"
+        );
+        assert_eq!(
+            after_decline.3,
+            after_error.3 + 1,
+            "ActivityFeedView must remeasure banner slot on No click"
+        );
+        assert_eq!(after_decline.4, (5, 12.0));
+
+        // 5. Daemon error after No click invalidates and remeasures again.
+        in_tx
+            .send(Some(ServerMsg::Ack {
+                id: decline_req_id,
+                ok: false,
+                error: Some("write failed".to_string()),
+                cleanup_errors: 0,
+                notes: Vec::new(),
+            }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        let after_decline_error = snapshot(cx);
+        assert_eq!(after_decline_error.1, after_decline.1 + 1);
+        assert_eq!(after_decline_error.3, after_decline.3 + 1);
+        assert_eq!(after_decline_error.4, (5, 12.0));
+
+        // 6. Same-length pending repo swap (alpha -> beta) invalidates and remeasures.
+        in_tx
+            .send(Some(ServerMsg::RepoPending {
+                repos: vec![beta.clone()],
+            }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        let after_swap = snapshot(cx);
+        assert_eq!(
+            after_swap.1,
+            after_decline_error.1 + 1,
+            "same-length pending repo swap must invalidate ActivityFeedView"
+        );
+        assert_eq!(
+            after_swap.3,
+            after_decline_error.3 + 1,
+            "same-length pending repo swap must remeasure banner slot"
+        );
+        assert_eq!(after_swap.4, (5, 12.0));
+
+        // 7. Simultaneous activity_gen (structure_changed) + banner_sig update while
+        // has_banners remains true still remeasures the FeedItem::Banners slot.
+        let mut second_agent = build_test_working_agent(now + 1_000);
+        second_agent.key.agent_id = "agent-live-2".to_string();
+        in_tx
+            .send(Some(ServerMsg::Status {
+                op: StatusOp::Upsert,
+                agent: second_agent,
+            }))
+            .unwrap();
+        in_tx
+            .send(Some(ServerMsg::RepoPending { repos: vec![gamma] }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        let after_simultaneous = snapshot(cx);
+        assert_eq!(
+            after_simultaneous.1,
+            after_swap.1 + 1,
+            "simultaneous structure + banner update must invalidate ActivityFeedView"
+        );
+        assert_eq!(
+            after_simultaneous.3,
+            after_swap.3 + 1,
+            "simultaneous structure + banner update must still splice FeedItem::Banners"
+        );
+
+        // 8. Unrelated daemon ticks after banner updates remain zero-invalidation and zero-splice.
+        in_tx
+            .send(Some(ServerMsg::Health {
+                health: build_test_settled_health(),
+            }))
+            .unwrap();
+        in_tx
+            .send(Some(ServerMsg::KnowledgeUpdated { revision: 2 }))
+            .unwrap();
+        desk.update(cx, |desk, cx| {
+            desk.on_inbox(cx, true, surface);
+            desk.on_desk_notified(cx);
+        });
+        assert_eq!(
+            snapshot(cx),
+            after_simultaneous,
+            "unrelated daemon ticks after banner updates must not invalidate or splice"
+        );
+
+        done_inner.set(true);
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(done.get());
+}

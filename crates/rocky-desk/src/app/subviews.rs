@@ -523,6 +523,7 @@ pub(super) struct ActivityFeedView {
     last_width_bucket: u32,
     last_syntax_rev: u64,
     last_inbox_rev: u64,
+    last_banner_sig: u64,
     #[cfg(test)]
     pub(super) renders: usize,
     #[cfg(test)]
@@ -552,6 +553,7 @@ impl ActivityFeedView {
             last_width_bucket: 0,
             last_syntax_rev: 0,
             last_inbox_rev: 0,
+            last_banner_sig: 0,
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -570,6 +572,7 @@ impl ActivityFeedView {
         search: SearchInput,
     ) -> bool {
         let changed = self.key.as_ref() != Some(&next) || self.search != search;
+        let prev_has_banners = self.key.as_ref().is_some_and(|prev| prev.has_banners);
         let reset_scroll = self.key.as_ref().is_some_and(|prev| {
             prev.filter != next.filter
                 || prev.search_text != next.search_text
@@ -587,6 +590,8 @@ impl ActivityFeedView {
         let remeasure_needed = next.width_bucket != self.last_width_bucket
             || next.syntax_rev != self.last_syntax_rev
             || next.inbox_rev != self.last_inbox_rev;
+        let banner_remeasure_needed =
+            prev_has_banners && next.has_banners && next.banner_sig != self.last_banner_sig;
         self.groups = groups;
         self.search = search;
         if structure_changed {
@@ -600,6 +605,9 @@ impl ActivityFeedView {
                 next.has_more,
             );
             self.sync_list_items(next_items, reset_scroll);
+            if banner_remeasure_needed {
+                self.remeasure_banner_slot();
+            }
             let mut nav = self.nav.borrow_mut();
             nav.rows = rows;
             nav.row_to_feed_index = row_to_feed_index;
@@ -616,10 +624,13 @@ impl ActivityFeedView {
             self.list_state
                 .splice(0..self.items.len(), self.items.len());
             self.list_state.scroll_to(top);
+        } else if banner_remeasure_needed {
+            self.remeasure_banner_slot();
         }
         self.last_width_bucket = next.width_bucket;
         self.last_syntax_rev = next.syntax_rev;
         self.last_inbox_rev = next.inbox_rev;
+        self.last_banner_sig = next.banner_sig;
         if changed {
             #[cfg(test)]
             {
@@ -630,8 +641,29 @@ impl ActivityFeedView {
         changed
     }
 
+    fn remeasure_banner_slot(&mut self) {
+        if let Some(ix) = self
+            .items
+            .iter()
+            .position(|item| matches!(item, FeedItem::Banners))
+        {
+            #[cfg(test)]
+            {
+                self.remeasure_splices += 1;
+            }
+            let top = self.list_state.logical_scroll_top();
+            self.list_state.splice(ix..ix + 1, 1);
+            self.list_state.scroll_to(top);
+        }
+    }
+
     fn sync_list_items(&mut self, next_items: Vec<FeedItem>, reset_scroll: bool) {
         apply_feed_list_sync(&self.list_state, &mut self.items, next_items, reset_scroll);
+    }
+
+    #[cfg(test)]
+    pub(super) fn list_state(&self) -> &ListState {
+        &self.list_state
     }
 
     fn on_card_action(&mut self, action: CardAction, window: &mut Window, cx: &mut Context<Self>) {

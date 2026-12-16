@@ -1,5 +1,7 @@
 //! Window composition for the workspace and its overlays.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -28,9 +30,10 @@ use crate::i18n::{
 };
 use crate::now_model::LiveDetail;
 use crate::onboarding_view::{OnboardingMode, autostart_banner_hidden, show_upgrade_banner};
+use crate::requests::RequestKind;
 use crate::settings_view::{View, show_autostart_banner};
 use crate::setup_lines::setup_status_summary;
-use crate::setup_settings::unassigned_connection_notices;
+use crate::setup_settings::{Control, unassigned_connection_notices};
 use crate::theme_pref::ThemePreference;
 #[cfg(test)]
 use crate::ui::atlas::LegendTestHooks;
@@ -747,21 +750,31 @@ impl DeskView {
     }
 
     fn activity_banner_signature(&self) -> u64 {
-        let conn = self.ctl.model.conn() as u64;
-        let connecting = u64::from(self.ctl.state.is_connecting());
-        let upgrade = u64::from(self.upgrade_banner_visible());
-        let autostart = u64::from(
-            !autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
-                && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings()),
-        );
-        let autostart_fail = u64::from(self.ctl.autostart_failed);
-        let repos = self.setup.pending().len() as u64;
-        (conn << 16)
-            | (connecting << 12)
-            | (upgrade << 11)
-            | (autostart << 10)
-            | (autostart_fail << 8)
-            | repos
+        let mut hasher = DefaultHasher::new();
+        (self.ctl.model.conn() as u8).hash(&mut hasher);
+        self.ctl.state.is_connecting().hash(&mut hasher);
+        self.upgrade_banner_visible().hash(&mut hasher);
+        (!autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
+            && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings()))
+        .hash(&mut hasher);
+        self.ctl.autostart_failed.hash(&mut hasher);
+        let pending = self.setup.pending();
+        pending.len().hash(&mut hasher);
+        for repo in pending {
+            repo.key.hash(&mut hasher);
+            repo.main.hash(&mut hasher);
+            repo.name.hash(&mut hasher);
+            self.requests
+                .pending(&RequestKind::RepoAllow(repo.main.clone()))
+                .hash(&mut hasher);
+            self.requests
+                .pending(&RequestKind::RepoDecline(repo.main.clone()))
+                .hash(&mut hasher);
+            self.setup
+                .error(&Control::Repo(repo.main.clone()))
+                .hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     fn upgrade_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
