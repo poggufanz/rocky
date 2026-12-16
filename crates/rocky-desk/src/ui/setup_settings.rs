@@ -36,6 +36,9 @@ pub enum SettingsAction {
     Shell {
         on: bool,
     },
+    ConnectionRemoveAsk(String),
+    ConnectionRemoveConfirm(String),
+    ConnectionRemoveCancel,
     /// `enabled` is the desired next value of `propose_rule`.
     ProposeRule {
         enabled: bool,

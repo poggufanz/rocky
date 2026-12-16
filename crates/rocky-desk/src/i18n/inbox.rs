@@ -43,6 +43,10 @@ pub enum InboxMsg {
     BatchAccept { n: usize },
     BatchRetire { n: usize },
     BatchNotUseful { n: usize },
+    RetireRuleAsk { title: String },
+    RetireBatchAsk { n: usize },
+    RetireConfirm,
+    RetireCancel,
     Retry,
     Dismiss,
     ActionFailed { reason: String },
@@ -126,6 +130,13 @@ pub(super) fn inbox_samples() -> Vec<InboxMsg> {
         InboxMsg::BatchAccept { n: 2 },
         InboxMsg::BatchRetire { n: 2 },
         InboxMsg::BatchNotUseful { n: 2 },
+        InboxMsg::RetireRuleAsk {
+            title: "Avoid raw SQL interpolation".into(),
+        },
+        InboxMsg::RetireBatchAsk { n: 1 },
+        InboxMsg::RetireBatchAsk { n: 3 },
+        InboxMsg::RetireConfirm,
+        InboxMsg::RetireCancel,
         InboxMsg::Retry,
         InboxMsg::Dismiss,
         InboxMsg::ActionFailed {
@@ -215,6 +226,14 @@ pub fn inbox_en(m: &InboxMsg) -> String {
         InboxMsg::BatchAccept { n } => format!("Accept ({n})"),
         InboxMsg::BatchRetire { n } => format!("Retire ({n})"),
         InboxMsg::BatchNotUseful { n } => format!("Not useful ({n})"),
+        InboxMsg::RetireRuleAsk { title } => {
+            format!("Retire \"{title}\"? This rule will be marked retired.")
+        }
+        InboxMsg::RetireBatchAsk { n } => {
+            format!("Retire {n} {}?", plural(*n as u64, "rule", "rules"))
+        }
+        InboxMsg::RetireConfirm => "Retire".to_string(),
+        InboxMsg::RetireCancel => "Cancel".to_string(),
         InboxMsg::Retry => "Retry".to_string(),
         InboxMsg::Dismiss => "Dismiss".to_string(),
         InboxMsg::ActionFailed { reason } => format!("Action failed: {reason}"),
@@ -299,6 +318,12 @@ pub fn inbox_id(m: &InboxMsg) -> String {
         InboxMsg::BatchAccept { n } => format!("Terima ({n})"),
         InboxMsg::BatchRetire { n } => format!("Pensiunkan ({n})"),
         InboxMsg::BatchNotUseful { n } => format!("Kurang relevan ({n})"),
+        InboxMsg::RetireRuleAsk { title } => {
+            format!("Pensiunkan \"{title}\"? Aturan ini akan ditandai pensiun.")
+        }
+        InboxMsg::RetireBatchAsk { n } => format!("Pensiunkan {n} aturan?"),
+        InboxMsg::RetireConfirm => "Pensiunkan".to_string(),
+        InboxMsg::RetireCancel => "Batal".to_string(),
         InboxMsg::Retry => "Coba lagi".to_string(),
         InboxMsg::Dismiss => "Tutup".to_string(),
         InboxMsg::ActionFailed { reason } => format!("Aksi gagal: {reason}"),

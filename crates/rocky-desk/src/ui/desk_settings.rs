@@ -136,23 +136,7 @@ fn pack_row<T: 'static>(
     on_action: OnDeskConfigAction<T>,
 ) -> AnyElement {
     let busy = model.is_pack_busy(&pack.id);
-    let action = if pack.installed {
-        PackAction::Remove
-    } else {
-        PackAction::Add
-    };
-    let btn_label = if busy {
-        knowledge_text(lang, &KnowledgeMsg::PacksWorking)
-    } else if pack.installed {
-        knowledge_text(lang, &KnowledgeMsg::PacksRemove)
-    } else {
-        knowledge_text(lang, &KnowledgeMsg::PacksInstall)
-    };
-    let weight = if pack.installed {
-        Weight::Quiet
-    } else {
-        Weight::Normal
-    };
+    let confirming = pack.installed && model.is_remove_pack_pending(&pack.id);
     let ver = pack
         .installed_version
         .as_deref()
@@ -177,6 +161,64 @@ fn pack_row<T: 'static>(
             Tone::Ok,
         ));
     }
+
+    if confirming {
+        let confirm_id = pack_id.clone();
+        let confirm_strip = kit::inline_confirm(
+            theme,
+            kit::InlineConfirmCopy {
+                id_prefix: SharedString::from(format!("pack-remove:{}", pack.id)),
+                question: knowledge_text(
+                    lang,
+                    &KnowledgeMsg::PacksRemoveAsk {
+                        name: pack.name.clone(),
+                    },
+                ),
+                confirm_label: if busy {
+                    knowledge_text(lang, &KnowledgeMsg::PacksWorking)
+                } else {
+                    knowledge_text(lang, &KnowledgeMsg::PacksRemoveConfirm)
+                },
+                cancel_label: knowledge_text(lang, &KnowledgeMsg::Cancel),
+            },
+            editable && !busy,
+            cx.listener(move |this, _, _, cx| {
+                on_action(
+                    this,
+                    DeskConfigUiAction::PackRemoveConfirm(confirm_id.clone()),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                on_action(this, DeskConfigUiAction::PackRemoveCancel, cx);
+            }),
+        );
+        return div()
+            .flex()
+            .flex_col()
+            .child(kit::row(
+                theme,
+                pack.name.clone(),
+                Some(note),
+                Some(trailing.into_any_element()),
+            ))
+            .child(div().px(px(14.0)).pb(px(10.0)).child(confirm_strip))
+            .into_any_element();
+    }
+
+    let btn_label = if busy {
+        knowledge_text(lang, &KnowledgeMsg::PacksWorking)
+    } else if pack.installed {
+        knowledge_text(lang, &KnowledgeMsg::PacksRemove)
+    } else {
+        knowledge_text(lang, &KnowledgeMsg::PacksInstall)
+    };
+    let weight = if pack.installed {
+        Weight::Quiet
+    } else {
+        Weight::Normal
+    };
+    let installed = pack.installed;
     trailing = trailing.child(
         kit::button(
             theme,
@@ -185,14 +227,15 @@ fn pack_row<T: 'static>(
             weight,
             editable && !busy,
             cx.listener(move |this, _, _, cx| {
-                on_action(
-                    this,
+                let action = if installed {
+                    DeskConfigUiAction::PackRemoveAsk(pack_id.clone())
+                } else {
                     DeskConfigUiAction::PackAct {
                         pack_id: pack_id.clone(),
-                        action,
-                    },
-                    cx,
-                );
+                        action: PackAction::Add,
+                    }
+                };
+                on_action(this, action, cx);
             }),
         )
         .tab_index(0),
@@ -713,12 +756,51 @@ fn secret_field_row<T: 'static>(
         )
     };
 
+    let label_for_prompt = label.clone();
     let label_with_badge = div()
         .flex()
         .items_center()
         .gap(px(6.0))
         .child(label)
         .child(kit::chip(theme, badge_text, badge_tone));
+
+    if has_saved && model.is_clear_secret_pending(slot) {
+        let confirm_strip = kit::inline_confirm(
+            theme,
+            kit::InlineConfirmCopy {
+                id_prefix: SharedString::from(format!("{id}:clear")),
+                question: knowledge_text(
+                    lang,
+                    &KnowledgeMsg::ClearSecretAsk {
+                        label: label_for_prompt,
+                    },
+                ),
+                confirm_label: knowledge_text(lang, &KnowledgeMsg::ClearSecretConfirm),
+                cancel_label: knowledge_text(lang, &KnowledgeMsg::Cancel),
+            },
+            enabled,
+            cx.listener(move |this, _, _, cx| {
+                on_action(this, DeskConfigUiAction::ClearSecretConfirm(slot), cx);
+            }),
+            cx.listener(move |this, _, _, cx| {
+                on_action(this, DeskConfigUiAction::ClearSecretCancel, cx);
+            }),
+        );
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.text_primary))
+                    .child(label_with_badge),
+            )
+            .child(confirm_strip)
+            .into_any_element();
+    }
 
     let input: Stateful<Div> = div()
         .id(SharedString::from(id))
@@ -774,7 +856,7 @@ fn secret_field_row<T: 'static>(
                 Weight::Quiet,
                 enabled,
                 cx.listener(move |this, _, _, cx| {
-                    on_action(this, DeskConfigUiAction::ClearSecret(slot), cx);
+                    on_action(this, DeskConfigUiAction::ClearSecretAsk(slot), cx);
                 }),
             )
             .tab_index(0),

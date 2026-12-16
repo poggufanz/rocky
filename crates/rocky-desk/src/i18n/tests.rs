@@ -1644,3 +1644,90 @@ fn inbox_catalog_renders_bilingual_labels_and_helpers() {
     assert_eq!(inbox_anchor_status_label(UiLang::En, "drifted"), "Drifted");
     assert_eq!(inbox_anchor_status_label(UiLang::Id, "drifted"), "Bergeser");
 }
+
+#[test]
+fn inline_confirm_copy_renders_in_both_languages() {
+    for m in inbox_samples() {
+        assert!(!inbox_text(UiLang::En, &m).trim().is_empty(), "{m:?}");
+        assert!(!inbox_text(UiLang::Id, &m).trim().is_empty(), "{m:?}");
+    }
+
+    assert_eq!(
+        knowledge_en(&KnowledgeMsg::ClearSecretAsk {
+            label: "BYOK API key".into()
+        }),
+        "Clear saved BYOK API key? You will need to enter a new key to use this provider."
+    );
+    assert_eq!(
+        knowledge_id(&KnowledgeMsg::ClearSecretAsk {
+            label: "Kunci API BYOK".into()
+        }),
+        "Hapus Kunci API BYOK yang tersimpan? Anda perlu memasukkan kunci baru untuk menggunakan penyedia ini."
+    );
+    assert_eq!(knowledge_en(&KnowledgeMsg::ClearSecretConfirm), "Clear key");
+    assert_eq!(
+        knowledge_id(&KnowledgeMsg::ClearSecretConfirm),
+        "Hapus kunci"
+    );
+    assert_eq!(
+        knowledge_en(&KnowledgeMsg::PacksRemoveAsk {
+            name: "Rust Core".into()
+        }),
+        "Remove Rust Core? You can reinstall it anytime."
+    );
+    assert_eq!(
+        knowledge_id(&KnowledgeMsg::PacksRemoveAsk {
+            name: "Rust Core".into()
+        }),
+        "Hapus Rust Core? Anda dapat memasangnya kembali kapan saja."
+    );
+    assert_eq!(
+        setup_en(&SetupMsg::ConnectionRemoveAsk {
+            name: "Claude Code".into()
+        }),
+        "Remove Claude Code connection? Rocky will stop observing this tool until you reinstall it."
+    );
+    assert_eq!(
+        setup_id(&SetupMsg::ConnectionRemoveAsk {
+            name: "Claude Code".into()
+        }),
+        "Hapus koneksi Claude Code? Rocky akan berhenti mengamati alat ini sampai Anda memasangnya kembali."
+    );
+    assert_eq!(
+        inbox_text(
+            UiLang::En,
+            &InboxMsg::RetireRuleAsk {
+                title: "Prefer ripgrep".into()
+            }
+        ),
+        "Retire \"Prefer ripgrep\"? This rule will be marked retired."
+    );
+    assert_eq!(
+        inbox_text(
+            UiLang::Id,
+            &InboxMsg::RetireRuleAsk {
+                title: "Prefer ripgrep".into()
+            }
+        ),
+        "Pensiunkan \"Prefer ripgrep\"? Aturan ini akan ditandai pensiun."
+    );
+    assert_eq!(
+        inbox_text(UiLang::En, &InboxMsg::RetireBatchAsk { n: 1 }),
+        "Retire 1 rule?"
+    );
+    assert_eq!(
+        inbox_text(UiLang::En, &InboxMsg::RetireBatchAsk { n: 3 }),
+        "Retire 3 rules?"
+    );
+    assert_eq!(
+        inbox_text(UiLang::Id, &InboxMsg::RetireBatchAsk { n: 3 }),
+        "Pensiunkan 3 aturan?"
+    );
+    assert_eq!(inbox_text(UiLang::En, &InboxMsg::RetireConfirm), "Retire");
+    assert_eq!(
+        inbox_text(UiLang::Id, &InboxMsg::RetireConfirm),
+        "Pensiunkan"
+    );
+    assert_eq!(inbox_text(UiLang::En, &InboxMsg::RetireCancel), "Cancel");
+    assert_eq!(inbox_text(UiLang::Id, &InboxMsg::RetireCancel), "Batal");
+}

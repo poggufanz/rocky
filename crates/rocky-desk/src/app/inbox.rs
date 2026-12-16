@@ -195,6 +195,7 @@ impl DeskView {
                 self.attention.on_disconnect();
                 self.knowledge.on_disconnect();
                 self.desk_config.on_disconnect();
+                self.setup.cancel_connection_remove();
                 let action = self.ctl.state.on_disconnect(now_ms());
                 self.ctl.act(action);
                 changed = true;

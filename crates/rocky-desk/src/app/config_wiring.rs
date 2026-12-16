@@ -2,7 +2,7 @@
 //! write-only secret buffer clearing, and Settings text input key handling.
 
 use gpui::{Context, KeyDownEvent, Window};
-use rocky_proto::config::ConfigPatch;
+use rocky_proto::config::{ConfigPatch, PackAction};
 use rocky_proto::pipe::ClientMsg;
 
 use super::{DeskView, now_ms};
@@ -145,15 +145,23 @@ impl DeskView {
                     }
                 }
             }
-            DeskConfigUiAction::ClearSecret(slot) => {
-                if self.ctl.outbox.is_none() {
-                    self.desk_config.clear_secrets();
-                    let msg = self.not_connected_text();
-                    self.desk_config.set_config_error(msg);
-                } else {
-                    let id = self.next_id();
-                    let msg = self.desk_config.build_clear_secret(id, slot, now);
-                    self.send_config_msg(msg);
+            DeskConfigUiAction::ClearSecretAsk(slot) => {
+                self.desk_config.ask_clear_secret(slot);
+            }
+            DeskConfigUiAction::ClearSecretCancel => {
+                self.desk_config.cancel_confirm();
+            }
+            DeskConfigUiAction::ClearSecretConfirm(slot) => {
+                if self.desk_config.confirm_clear_secret(slot) {
+                    if self.ctl.outbox.is_none() {
+                        self.desk_config.clear_secrets();
+                        let msg = self.not_connected_text();
+                        self.desk_config.set_config_error(msg);
+                    } else {
+                        let id = self.next_id();
+                        let msg = self.desk_config.build_clear_secret(id, slot, now);
+                        self.send_config_msg(msg);
+                    }
                 }
             }
             DeskConfigUiAction::SetDecisionEngine(engine) => {
@@ -189,13 +197,37 @@ impl DeskView {
                 }
             }
             DeskConfigUiAction::PackAct { pack_id, action } => {
-                if self.ctl.outbox.is_none() {
+                if action == PackAction::Remove {
+                    self.desk_config.ask_remove_pack(pack_id);
+                } else if self.ctl.outbox.is_none() {
                     let msg = self.not_connected_text();
                     self.desk_config.set_packs_error(msg);
                 } else {
                     let id = self.next_id();
                     if let Some(msg) = self.desk_config.build_pack_act(id, pack_id, action, now) {
                         self.send_config_msg(msg);
+                    }
+                }
+            }
+            DeskConfigUiAction::PackRemoveAsk(pack_id) => {
+                self.desk_config.ask_remove_pack(pack_id);
+            }
+            DeskConfigUiAction::PackRemoveCancel => {
+                self.desk_config.cancel_confirm();
+            }
+            DeskConfigUiAction::PackRemoveConfirm(pack_id) => {
+                if self.desk_config.confirm_remove_pack(&pack_id) {
+                    if self.ctl.outbox.is_none() {
+                        let msg = self.not_connected_text();
+                        self.desk_config.set_packs_error(msg);
+                    } else {
+                        let id = self.next_id();
+                        if let Some(msg) =
+                            self.desk_config
+                                .build_pack_act(id, pack_id, PackAction::Remove, now)
+                        {
+                            self.send_config_msg(msg);
+                        }
                     }
                 }
             }

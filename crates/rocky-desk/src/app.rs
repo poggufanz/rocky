@@ -563,6 +563,7 @@ impl DeskView {
         }
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
+        self.setup.cancel_connection_remove();
         self.atlas.legend_open = false;
         self.legend_closing_click = false;
         self.help_popover_open = false;
@@ -694,6 +695,7 @@ impl DeskView {
             self.request_inbox_query();
         }
         self.harness_modal = HarnessModal::Closed;
+        self.setup.cancel_connection_remove();
         self.atlas.session = None;
         self.atlas.step = None;
         self.atlas.turn = None;

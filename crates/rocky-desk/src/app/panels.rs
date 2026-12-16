@@ -43,6 +43,9 @@ impl DeskView {
             }
             self.modal_focus.focus(window);
         }
+        if self.harness_modal != modal {
+            self.setup.cancel_connection_remove();
+        }
         self.harness_modal = modal;
         cx.notify();
     }
@@ -95,6 +98,7 @@ impl DeskView {
         };
         if detail.is_none() && matches!(self.harness_modal, HarnessModal::Detail(_)) {
             // A removed row can take the focused detail control with it.
+            self.setup.cancel_connection_remove();
             self.harness_modal = HarnessModal::Picker;
             self.modal_focus.focus(window);
         }

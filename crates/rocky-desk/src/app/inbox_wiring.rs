@@ -51,6 +51,7 @@ impl DeskView {
             .select_scope(None, None, &mut self.ctl.view);
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
+        self.setup.cancel_connection_remove();
         self.atlas.legend_open = false;
         self.legend_closing_click = false;
         self.help_popover_open = false;
@@ -152,6 +153,26 @@ impl DeskView {
                 }
                 cx.notify();
             }
+            InboxUiAction::RetireSingleAsk { item_id, repo_key } => {
+                self.attention.ask_retire_single(item_id, repo_key);
+                self.detail_revision = self.detail_revision.wrapping_add(1);
+                cx.notify();
+            }
+            InboxUiAction::RetireSingleConfirm { item_id } => {
+                if self.ctl.outbox.is_none() {
+                    self.attention.cancel_retire();
+                    self.attention.set_not_connected();
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
+                    cx.notify();
+                    return;
+                }
+                let id = self.next_id();
+                if let Some(msg) = self.attention.confirm_retire_single(id, &item_id, now_ms()) {
+                    let _ = self.send_inbox_msg_or_error(msg);
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
+                }
+                cx.notify();
+            }
             InboxUiAction::ToggleBatchSelect(item_id) => {
                 self.attention.toggle_batch_select(&item_id);
                 cx.notify();
@@ -173,6 +194,29 @@ impl DeskView {
                 let id = self.next_id();
                 if let Some(msg) = self.attention.start_batch_act(id, action, now_ms()) {
                     let _ = self.send_inbox_msg_or_error(msg);
+                }
+                cx.notify();
+            }
+            InboxUiAction::RetireBatchAsk => {
+                self.attention.ask_retire_batch();
+                cx.notify();
+            }
+            InboxUiAction::RetireBatchConfirm => {
+                if self.ctl.outbox.is_none() {
+                    self.attention.cancel_retire();
+                    self.attention.set_not_connected();
+                    cx.notify();
+                    return;
+                }
+                let id = self.next_id();
+                if let Some(msg) = self.attention.confirm_retire_batch(id, now_ms()) {
+                    let _ = self.send_inbox_msg_or_error(msg);
+                }
+                cx.notify();
+            }
+            InboxUiAction::RetireCancel => {
+                if self.attention.cancel_retire() {
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
                 }
                 cx.notify();
             }

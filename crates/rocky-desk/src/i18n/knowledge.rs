@@ -63,6 +63,8 @@ pub enum KnowledgeMsg {
     PacksEmpty,
     PacksInstall,
     PacksRemove,
+    PacksRemoveAsk { name: String },
+    PacksRemoveConfirm,
     PacksInstalledBadge,
     PacksConceptsCount { n: u32 },
     PacksWorking,
@@ -106,6 +108,9 @@ pub enum KnowledgeMsg {
     SecretEnvOverride,
     Save,
     Clear,
+    ClearSecretAsk { label: String },
+    ClearSecretConfirm,
+    Cancel,
     Saving,
     ConfigLoading,
 
@@ -181,6 +186,10 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::PacksEmpty,
         KnowledgeMsg::PacksInstall,
         KnowledgeMsg::PacksRemove,
+        KnowledgeMsg::PacksRemoveAsk {
+            name: "Rust Core".into(),
+        },
+        KnowledgeMsg::PacksRemoveConfirm,
         KnowledgeMsg::PacksInstalledBadge,
         KnowledgeMsg::PacksConceptsCount { n: 12 },
         KnowledgeMsg::PacksWorking,
@@ -222,6 +231,11 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::SecretEnvOverride,
         KnowledgeMsg::Save,
         KnowledgeMsg::Clear,
+        KnowledgeMsg::ClearSecretAsk {
+            label: "BYOK API key".into(),
+        },
+        KnowledgeMsg::ClearSecretConfirm,
+        KnowledgeMsg::Cancel,
         KnowledgeMsg::Saving,
         KnowledgeMsg::ConfigLoading,
         KnowledgeMsg::WatchCheckSectionTitle,
@@ -314,6 +328,10 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::PacksEmpty => "No bundled syntax packs available.".to_string(),
         KnowledgeMsg::PacksInstall => "Install".to_string(),
         KnowledgeMsg::PacksRemove => "Remove".to_string(),
+        KnowledgeMsg::PacksRemoveAsk { name } => {
+            format!("Remove {name}? You can reinstall it anytime.")
+        }
+        KnowledgeMsg::PacksRemoveConfirm => "Remove".to_string(),
         KnowledgeMsg::PacksInstalledBadge => "Installed".to_string(),
         KnowledgeMsg::PacksConceptsCount { n } => format!("{n} concepts"),
         KnowledgeMsg::PacksWorking => "Working…".to_string(),
@@ -360,6 +378,11 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::SecretEnvOverride => "Env override".to_string(),
         KnowledgeMsg::Save => "Save".to_string(),
         KnowledgeMsg::Clear => "Clear".to_string(),
+        KnowledgeMsg::ClearSecretAsk { label } => {
+            format!("Clear saved {label}? You will need to enter a new key to use this provider.")
+        }
+        KnowledgeMsg::ClearSecretConfirm => "Clear key".to_string(),
+        KnowledgeMsg::Cancel => "Cancel".to_string(),
         KnowledgeMsg::Saving => "Saving…".to_string(),
         KnowledgeMsg::ConfigLoading => "Loading configuration…".to_string(),
 
@@ -453,6 +476,10 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::PacksEmpty => "Tidak ada paket sintaks bawaan yang tersedia.".to_string(),
         KnowledgeMsg::PacksInstall => "Pasang".to_string(),
         KnowledgeMsg::PacksRemove => "Hapus".to_string(),
+        KnowledgeMsg::PacksRemoveAsk { name } => {
+            format!("Hapus {name}? Anda dapat memasangnya kembali kapan saja.")
+        }
+        KnowledgeMsg::PacksRemoveConfirm => "Hapus".to_string(),
         KnowledgeMsg::PacksInstalledBadge => "Terpasang".to_string(),
         KnowledgeMsg::PacksConceptsCount { n } => format!("{n} konsep"),
         KnowledgeMsg::PacksWorking => "Memproses…".to_string(),
@@ -499,6 +526,13 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::SecretEnvOverride => "Override env".to_string(),
         KnowledgeMsg::Save => "Simpan".to_string(),
         KnowledgeMsg::Clear => "Hapus".to_string(),
+        KnowledgeMsg::ClearSecretAsk { label } => {
+            format!(
+                "Hapus {label} yang tersimpan? Anda perlu memasukkan kunci baru untuk menggunakan penyedia ini."
+            )
+        }
+        KnowledgeMsg::ClearSecretConfirm => "Hapus kunci".to_string(),
+        KnowledgeMsg::Cancel => "Batal".to_string(),
         KnowledgeMsg::Saving => "Menyimpan…".to_string(),
         KnowledgeMsg::ConfigLoading => "Memuat konfigurasi…".to_string(),
 

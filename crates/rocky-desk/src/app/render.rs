@@ -1379,6 +1379,36 @@ impl DeskView {
             }
         }
 
+        if key == "escape" && !ev.is_held && !m.control && !m.alt && !m.platform && !m.function {
+            if self.is_harness_modal_open() && self.setup.cancel_connection_remove() {
+                self.keyboard_nav = true;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.active_tab() == Tab::Settings && self.desk_config.cancel_confirm() {
+                self.keyboard_nav = true;
+                if self.settings_field_focused(window) {
+                    self.root_focus.focus(window);
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.active_tab() == Tab::Agents
+                && !self.is_harness_modal_open()
+                && !self.help_popover_visible(width)
+                && !self.legend_popover_visible(width)
+                && self.attention.cancel_retire()
+            {
+                self.keyboard_nav = true;
+                self.detail_revision = self.detail_revision.wrapping_add(1);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if self.active_tab() == Tab::Settings && self.settings_field_focused(window) {
             if key == "escape" && !ev.is_held {
                 self.root_focus.focus(window);
@@ -2052,6 +2082,7 @@ impl DeskView {
                 self.ctl.ui_lang,
                 triage_item,
                 self.attention.is_item_busy(&triage_item.id),
+                self.attention.is_single_retire_pending(&triage_item.id),
                 self.attention.error(),
                 self.attention.can_retry(),
                 now,
@@ -2244,6 +2275,7 @@ impl DeskView {
                 lang,
                 triage_item,
                 self.attention.is_item_busy(&triage_item.id),
+                self.attention.is_single_retire_pending(&triage_item.id),
                 self.attention.error(),
                 self.attention.can_retry(),
                 now,

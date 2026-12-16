@@ -797,3 +797,61 @@ fn translate_requests_have_no_setup_control_and_trigger_no_step() {
     let step = model.route(RequestKind::TranslateRemove, Outcome::Expired, "expired");
     assert_eq!(step, Step::default());
 }
+
+#[test]
+fn connection_remove_needs_two_steps_and_resets_on_plan() {
+    let mut model = SetupSettings::default();
+    assert!(!model.confirm_connection_remove("claude-code"));
+    assert_eq!(model.connection_remove_asked(), None);
+
+    model.ask_connection_remove("claude-code");
+    assert_eq!(model.connection_remove_asked(), Some("claude-code"));
+    assert!(!model.confirm_connection_remove("codex"));
+    assert_eq!(model.connection_remove_asked(), Some("claude-code"));
+
+    // Asking to remove another connection replaces the active prompt.
+    model.ask_connection_remove(SHELL_HARNESS);
+    assert_eq!(model.connection_remove_asked(), Some(SHELL_HARNESS));
+    assert!(model.confirm_connection_remove(SHELL_HARNESS));
+    assert_eq!(model.connection_remove_asked(), None);
+    assert!(!model.confirm_connection_remove(SHELL_HARNESS));
+
+    // Cancel clears the prompt.
+    model.ask_connection_remove("codex");
+    model.cancel_connection_remove();
+    assert_eq!(model.connection_remove_asked(), None);
+
+    // Plan turning a harness off clears its pending removal prompt.
+    model.ask_connection_remove("codex");
+    model.route(
+        RequestKind::Plan,
+        Outcome::Plan {
+            consent: ConsentState::Approved,
+            targets: vec![plan_target("codex", TargetState::Ok)],
+            harness_off: vec!["codex".into()],
+            shell_hook: true,
+            propose_rule_enabled: true,
+            propose_rule_env_override: None,
+            legacy_hooks: Vec::new(),
+        },
+        "",
+    );
+    assert_eq!(model.connection_remove_asked(), None);
+
+    // Plan turning shell hook off clears a pending shell removal prompt.
+    model.ask_connection_remove(SHELL_HARNESS);
+    model.route(
+        RequestKind::Plan,
+        Outcome::Plan {
+            consent: ConsentState::Approved,
+            targets: vec![plan_target(SHELL_HARNESS, TargetState::Ok)],
+            harness_off: Vec::new(),
+            shell_hook: false,
+            propose_rule_enabled: true,
+            propose_rule_env_override: None,
+            legacy_hooks: Vec::new(),
+        },
+        "",
+    );
+    assert_eq!(model.connection_remove_asked(), None);
+}

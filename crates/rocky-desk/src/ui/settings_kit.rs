@@ -501,6 +501,72 @@ pub fn button(
     b
 }
 
+/// Copy and element ID prefix for [`inline_confirm`].
+pub struct InlineConfirmCopy {
+    pub id_prefix: SharedString,
+    pub question: String,
+    pub confirm_label: String,
+    pub cancel_label: String,
+}
+
+/// Reusable inline two-step confirmation strip with a prompt, a danger confirm
+/// button, and a quiet cancel button (each with >= 24px click targets and
+/// visible keyboard focus rings).
+pub fn inline_confirm(
+    theme: &ThemePalette,
+    copy: InlineConfirmCopy,
+    enabled: bool,
+    on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let confirm_id = SharedString::from(format!("{}-confirm", copy.id_prefix));
+    let cancel_id = SharedString::from(format!("{}-cancel", copy.id_prefix));
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .w_full()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(6.0))
+        .bg(rgb(theme.bg_canvas))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(160.0))
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_secondary))
+                .child(copy.question),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .child(button(
+                    theme,
+                    confirm_id,
+                    copy.confirm_label,
+                    Weight::Danger,
+                    enabled,
+                    on_confirm,
+                ))
+                .child(button(
+                    theme,
+                    cancel_id,
+                    copy.cancel_label,
+                    Weight::Quiet,
+                    enabled,
+                    on_cancel,
+                )),
+        )
+}
+
 /// One option of a segmented control; the control is a row of these.
 pub fn segment(
     theme: &ThemePalette,

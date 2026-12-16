@@ -96,6 +96,9 @@ pub enum SetupMsg {
     /// A Settings request could not be sent because the daemon is unreachable.
     NotConnected,
     Connections,
+    ConnectionRemoveAsk {
+        name: String,
+    },
     ReviewConnections,
     NoticeCount {
         n: usize,
@@ -411,6 +414,9 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::ConsentInstall,
         SetupMsg::NotConnected,
         SetupMsg::Connections,
+        SetupMsg::ConnectionRemoveAsk {
+            name: "Claude Code".into(),
+        },
         SetupMsg::ReviewConnections,
         SetupMsg::NoticeCount { n: 1 },
         SetupMsg::NoticeCount { n: 3 },
@@ -715,6 +721,9 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::ConsentInstall => "Install".to_string(),
         SetupMsg::NotConnected => "Rocky is not connected yet.".to_string(),
         SetupMsg::Connections => "Connections".to_string(),
+        SetupMsg::ConnectionRemoveAsk { name } => format!(
+            "Remove {name} connection? Rocky will stop observing this tool until you reinstall it."
+        ),
         SetupMsg::ReviewConnections => "Review connections".to_string(),
         SetupMsg::NoticeCount { n } => format!("{n} {}", plural(*n as u64, "notice", "notices")),
         SetupMsg::ConnectionSummary { agents, notices } => format!(
@@ -1126,6 +1135,9 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::ConsentInstall => "Pasang".to_string(),
         SetupMsg::NotConnected => "Rocky belum terhubung.".to_string(),
         SetupMsg::Connections => "Koneksi".to_string(),
+        SetupMsg::ConnectionRemoveAsk { name } => format!(
+            "Hapus koneksi {name}? Rocky akan berhenti mengamati alat ini sampai Anda memasangnya kembali."
+        ),
         SetupMsg::ReviewConnections => "Lihat koneksi".to_string(),
         SetupMsg::NoticeCount { n } => format!("{n} catatan"),
         SetupMsg::ConnectionSummary { agents, notices } => {

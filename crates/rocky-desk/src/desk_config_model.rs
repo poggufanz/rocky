@@ -44,6 +44,13 @@ pub enum SecretKeySlot {
     OpenRouter,
 }
 
+/// Pending inline two-step confirmation inside Settings (at most one active).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeskConfigConfirm {
+    ClearSecret(SecretKeySlot),
+    RemovePack(String),
+}
+
 /// UI actions emitted by the Settings AI/Decision/Watch-Check/Syntax-Packs controls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeskConfigUiAction {
@@ -57,12 +64,17 @@ pub enum DeskConfigUiAction {
     SaveByokEndpoint,
     SaveByokModel,
     SaveSecret(SecretKeySlot),
-    ClearSecret(SecretKeySlot),
+    ClearSecretAsk(SecretKeySlot),
+    ClearSecretConfirm(SecretKeySlot),
+    ClearSecretCancel,
     SetDecisionEngine(String),
     SetJevProvider(String),
     ToggleWatchNotify,
     ToggleCheckRegistry,
     PackAct { pack_id: String, action: PackAction },
+    PackRemoveAsk(String),
+    PackRemoveConfirm(String),
+    PackRemoveCancel,
     DismissError,
 }
 
@@ -86,6 +98,8 @@ pub struct DeskConfigModel {
     byok_key_buf: SearchInput,
     jev_key_buf: SearchInput,
     openrouter_key_buf: SearchInput,
+    // Pending inline confirmation for clearing an API key or removing a syntax pack.
+    pending_confirm: Option<DeskConfigConfirm>,
 }
 
 impl fmt::Debug for DeskConfigModel {
@@ -102,6 +116,7 @@ impl fmt::Debug for DeskConfigModel {
             .field("byok_key_buf", &"[REDACTED]")
             .field("jev_key_buf", &"[REDACTED]")
             .field("openrouter_key_buf", &"[REDACTED]")
+            .field("pending_confirm", &self.pending_confirm)
             .finish()
     }
 }
@@ -143,6 +158,52 @@ impl DeskConfigModel {
 
     pub fn packs_error(&self) -> Option<&str> {
         self.packs_error.as_deref()
+    }
+
+    pub fn pending_confirm(&self) -> Option<&DeskConfigConfirm> {
+        self.pending_confirm.as_ref()
+    }
+
+    pub fn is_clear_secret_pending(&self, slot: SecretKeySlot) -> bool {
+        self.pending_confirm == Some(DeskConfigConfirm::ClearSecret(slot))
+    }
+
+    pub fn is_remove_pack_pending(&self, pack_id: &str) -> bool {
+        matches!(
+            self.pending_confirm,
+            Some(DeskConfigConfirm::RemovePack(ref id)) if id == pack_id
+        )
+    }
+
+    pub fn ask_clear_secret(&mut self, slot: SecretKeySlot) {
+        self.pending_confirm = Some(DeskConfigConfirm::ClearSecret(slot));
+    }
+
+    pub fn confirm_clear_secret(&mut self, slot: SecretKeySlot) -> bool {
+        if self.pending_confirm == Some(DeskConfigConfirm::ClearSecret(slot)) {
+            self.pending_confirm = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn ask_remove_pack(&mut self, pack_id: String) {
+        self.pending_confirm = Some(DeskConfigConfirm::RemovePack(pack_id));
+    }
+
+    pub fn confirm_remove_pack(&mut self, pack_id: &str) -> bool {
+        if matches!(
+            self.pending_confirm,
+            Some(DeskConfigConfirm::RemovePack(ref id)) if id == pack_id
+        ) {
+            self.pending_confirm = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_confirm(&mut self) -> bool {
+        self.pending_confirm.take().is_some()
     }
 
     pub fn field_text(&self, field: SettingsTextField) -> &str {
@@ -213,12 +274,13 @@ impl DeskConfigModel {
         true
     }
 
-    /// Immediately clears all write-only secret buffers.
+    /// Immediately clears all write-only secret buffers and any pending inline confirmation.
     /// Must be called on leaving Settings and on disconnect/close.
     pub fn clear_secrets(&mut self) {
         self.byok_key_buf.text.clear();
         self.jev_key_buf.text.clear();
         self.openrouter_key_buf.text.clear();
+        self.pending_confirm = None;
     }
 
     pub fn dismiss_errors(&mut self) {
@@ -277,6 +339,9 @@ impl DeskConfigModel {
             SecretKeySlot::Jev => patch.set_jev_key = Some(trimmed),
             SecretKeySlot::OpenRouter => patch.set_openrouter_key = Some(trimmed),
         }
+        if self.pending_confirm == Some(DeskConfigConfirm::ClearSecret(slot)) {
+            self.pending_confirm = None;
+        }
         Some(self.build_config_set(id, patch, now_ms))
     }
 
@@ -327,6 +392,16 @@ impl DeskConfigModel {
                     self.pending_config_set = None;
                 }
                 self.sync_drafts_from_config(config);
+                if let Some(DeskConfigConfirm::ClearSecret(slot)) = self.pending_confirm {
+                    let still_saved = match slot {
+                        SecretKeySlot::Byok => config.has_byok_key,
+                        SecretKeySlot::Jev => config.has_jev_key,
+                        SecretKeySlot::OpenRouter => config.has_openrouter_key,
+                    };
+                    if !still_saved {
+                        self.pending_confirm = None;
+                    }
+                }
                 self.config = Some(config.clone());
                 self.config_error = None;
                 true
@@ -340,6 +415,14 @@ impl DeskConfigModel {
                     self.pending_pack_list = None;
                 }
                 self.packs = packs.clone();
+                if let Some(DeskConfigConfirm::RemovePack(ref pending_id)) = self.pending_confirm
+                    && !self
+                        .packs
+                        .iter()
+                        .any(|pack| pack.id == *pending_id && pack.installed)
+                {
+                    self.pending_confirm = None;
+                }
                 self.packs_loaded = true;
                 self.packs_error = None;
                 true
@@ -603,5 +686,74 @@ mod tests {
             notes: Vec::new(),
         }));
         assert!(!model.is_pack_busy("rust-core"));
+    }
+
+    #[test]
+    fn inline_confirm_guards_clear_secret_and_remove_pack() {
+        let mut model = DeskConfigModel::default();
+
+        // Confirming without asking first is a no-op.
+        assert!(!model.confirm_clear_secret(SecretKeySlot::Byok));
+        assert!(!model.confirm_remove_pack("rust-core"));
+        assert!(!model.cancel_confirm());
+
+        // Asking to clear a secret arms only that slot.
+        model.ask_clear_secret(SecretKeySlot::Byok);
+        assert!(model.is_clear_secret_pending(SecretKeySlot::Byok));
+        assert!(!model.is_clear_secret_pending(SecretKeySlot::Jev));
+        assert!(!model.confirm_clear_secret(SecretKeySlot::Jev));
+        assert!(model.is_clear_secret_pending(SecretKeySlot::Byok));
+
+        // Asking to remove a pack replaces any other pending confirmation.
+        model.ask_remove_pack("rust-core".into());
+        assert!(!model.is_clear_secret_pending(SecretKeySlot::Byok));
+        assert!(model.is_remove_pack_pending("rust-core"));
+        assert!(!model.confirm_remove_pack("python-core"));
+        assert!(model.confirm_remove_pack("rust-core"));
+        assert_eq!(model.pending_confirm(), None);
+        assert!(!model.confirm_remove_pack("rust-core"));
+
+        // Confirming clear secret succeeds once and clears pending state.
+        model.ask_clear_secret(SecretKeySlot::OpenRouter);
+        assert!(model.confirm_clear_secret(SecretKeySlot::OpenRouter));
+        assert_eq!(model.pending_confirm(), None);
+
+        // Cancel, clear_secrets, and disconnect all clear pending prompts.
+        model.ask_clear_secret(SecretKeySlot::Jev);
+        assert!(model.cancel_confirm());
+        assert!(!model.cancel_confirm());
+
+        model.ask_clear_secret(SecretKeySlot::Jev);
+        model.clear_secrets();
+        assert_eq!(model.pending_confirm(), None);
+
+        model.ask_remove_pack("rust-core".into());
+        model.on_disconnect();
+        assert_eq!(model.pending_confirm(), None);
+
+        // Server updates that invalidate the target clear stale confirmation prompts.
+        let mut cfg = sample_config();
+        cfg.has_byok_key = false;
+        model.ask_clear_secret(SecretKeySlot::Byok);
+        model.on_server_msg(&ServerMsg::ConfigState {
+            id: None,
+            config: cfg,
+        });
+        assert_eq!(model.pending_confirm(), None);
+
+        model.ask_remove_pack("rust-core".into());
+        model.on_server_msg(&ServerMsg::PackList {
+            id: None,
+            packs: vec![PackSummary {
+                id: "rust-core".into(),
+                name: "Rust Core".into(),
+                version: "1.0.0".into(),
+                language: "rust".into(),
+                concept_count: 18,
+                installed: false,
+                installed_version: None,
+            }],
+        });
+        assert_eq!(model.pending_confirm(), None);
     }
 }

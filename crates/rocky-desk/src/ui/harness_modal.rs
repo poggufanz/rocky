@@ -311,27 +311,58 @@ fn harness_detail<T: 'static>(
     } else {
         workspace_text(lang, "Install", "Pasang").into()
     };
-    let mut buttons = div().flex().flex_wrap().gap_2().child(action_button(
-        theme,
-        format!("manage-harness-install:{id}"),
-        label,
-        editable,
-        set(true),
-        cx,
-        on_action,
-    ));
-    if row.on {
-        buttons = buttons.child(weighted_button(
+    let confirming_remove =
+        row.on && data.model.connection_remove_asked() == Some(row.harness.as_str());
+    if confirming_remove {
+        let name = if shell {
+            tr(lang, &Msg::Setup(SetupMsg::SettingsShell))
+        } else {
+            harness_name(&row.harness)
+        };
+        let confirm_id = id.clone();
+        detail = detail.child(kit::inline_confirm(
             theme,
-            format!("manage-harness-remove:{id}"),
-            workspace_text(lang, "Remove", "Hapus").into(),
-            (kit::Weight::QuietDanger, editable),
-            set(false),
+            kit::InlineConfirmCopy {
+                id_prefix: SharedString::from(format!("manage-harness-remove:{id}")),
+                question: tr(lang, &Msg::Setup(SetupMsg::ConnectionRemoveAsk { name })),
+                confirm_label: tr(lang, &Msg::Setup(SetupMsg::RemoveConfirm)),
+                cancel_label: tr(lang, &Msg::Setup(SetupMsg::RemoveCancel)),
+            },
+            editable,
+            cx.listener(move |this, _, _, cx| {
+                on_action(
+                    this,
+                    SettingsAction::ConnectionRemoveConfirm(confirm_id.clone()),
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, _, cx| {
+                on_action(this, SettingsAction::ConnectionRemoveCancel, cx);
+            }),
+        ));
+    } else {
+        let mut buttons = div().flex().flex_wrap().gap_2().child(action_button(
+            theme,
+            format!("manage-harness-install:{id}"),
+            label,
+            editable,
+            set(true),
             cx,
             on_action,
         ));
+        if row.on {
+            buttons = buttons.child(weighted_button(
+                theme,
+                format!("manage-harness-remove:{id}"),
+                workspace_text(lang, "Remove", "Hapus").into(),
+                (kit::Weight::QuietDanger, editable),
+                SettingsAction::ConnectionRemoveAsk(id.clone()),
+                cx,
+                on_action,
+            ));
+        }
+        detail = detail.child(buttons);
     }
-    detail = detail.child(buttons);
     let notes = data.model.harness_notes(&row.harness);
     let fallback_foreign = row
         .foreign_path

@@ -594,6 +594,7 @@ pub struct SetupSettings {
     notes: Vec<String>,
     harness_notes: BTreeMap<String, Vec<String>>,
     purge_ask: Option<String>,
+    connection_remove_ask: Option<String>,
     removed_cleanup_errors: u32,
 }
 
@@ -616,6 +617,7 @@ impl Default for SetupSettings {
             notes: Vec::new(),
             harness_notes: BTreeMap::new(),
             purge_ask: None,
+            connection_remove_ask: None,
             removed_cleanup_errors: 0,
         }
     }
@@ -795,6 +797,28 @@ impl SetupSettings {
         false
     }
 
+    pub fn ask_connection_remove(&mut self, harness: &str) {
+        self.connection_remove_ask = Some(harness.to_string());
+    }
+
+    pub fn cancel_connection_remove(&mut self) -> bool {
+        self.connection_remove_ask.take().is_some()
+    }
+
+    /// The harness (or `SHELL_HARNESS`) awaiting its second removal step, if any.
+    pub fn connection_remove_asked(&self) -> Option<&str> {
+        self.connection_remove_ask.as_deref()
+    }
+
+    /// Second step for connection removal. True only when `harness` was asked first.
+    pub fn confirm_connection_remove(&mut self, harness: &str) -> bool {
+        if self.connection_remove_ask.as_deref() == Some(harness) {
+            self.connection_remove_ask = None;
+            return true;
+        }
+        false
+    }
+
     pub fn ask_remove(&mut self) {
         if self.remove == RemoveFlow::Idle {
             self.remove = RemoveFlow::Confirm;
@@ -855,6 +879,16 @@ impl SetupSettings {
                     ..
                 },
             ) => {
+                if let Some(ref asked) = self.connection_remove_ask {
+                    let still_on = if asked == SHELL_HARNESS {
+                        shell_hook
+                    } else {
+                        !harness_off.iter().any(|off| off == asked)
+                    };
+                    if !still_on {
+                        self.connection_remove_ask = None;
+                    }
+                }
                 self.plan = Some(Plan {
                     consent,
                     targets,

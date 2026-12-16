@@ -46,11 +46,29 @@ impl DeskView {
     pub(super) fn handle_setup_action(&mut self, action: SettingsAction, cx: &mut Context<Self>) {
         match action {
             SettingsAction::Harness { harness, on } => {
+                self.setup.cancel_connection_remove();
                 let kind = SetupSettings::harness_request(&harness, on);
                 self.start_control(Control::Harness(harness), kind);
             }
             SettingsAction::Shell { on } => {
+                self.setup.cancel_connection_remove();
                 self.start_control(Control::Shell, SetupSettings::shell_request(on));
+            }
+            SettingsAction::ConnectionRemoveAsk(harness) => {
+                self.setup.ask_connection_remove(&harness);
+            }
+            SettingsAction::ConnectionRemoveCancel => {
+                self.setup.cancel_connection_remove();
+            }
+            SettingsAction::ConnectionRemoveConfirm(harness) => {
+                if self.setup.confirm_connection_remove(&harness) {
+                    if harness == crate::setup_settings::SHELL_HARNESS {
+                        self.start_control(Control::Shell, SetupSettings::shell_request(true));
+                    } else {
+                        let kind = SetupSettings::harness_request(&harness, true);
+                        self.start_control(Control::Harness(harness), kind);
+                    }
+                }
             }
             SettingsAction::ProposeRule { enabled } => {
                 if self

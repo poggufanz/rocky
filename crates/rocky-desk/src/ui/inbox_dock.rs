@@ -507,6 +507,47 @@ fn triage_batch_bar<T: 'static>(
     let retire_n = model.batch_eligible_ids(InboxAction::Retire).len();
     let not_useful_n = model.batch_eligible_ids(InboxAction::NotUseful).len();
 
+    if model.is_batch_retire_pending() && retire_n > 0 {
+        return div()
+            .id("inbox-triage-batch-bar")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(rgb(theme.bg_surface))
+            .border_hairline()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme.text_primary))
+                    .child(inbox_text(lang, &InboxMsg::BatchSelected { n: selected_n })),
+            )
+            .child(kit::inline_confirm(
+                theme,
+                kit::InlineConfirmCopy {
+                    id_prefix: SharedString::from("inbox-batch-retire"),
+                    question: inbox_text(lang, &InboxMsg::RetireBatchAsk { n: retire_n }),
+                    confirm_label: if busy {
+                        inbox_text(lang, &InboxMsg::Working)
+                    } else {
+                        inbox_text(lang, &InboxMsg::RetireConfirm)
+                    },
+                    cancel_label: inbox_text(lang, &InboxMsg::RetireCancel),
+                },
+                !busy,
+                cx.listener(move |this, _, window, cx| {
+                    on(this, InboxUiAction::RetireBatchConfirm, window, cx);
+                }),
+                cx.listener(move |this, _, window, cx| {
+                    on(this, InboxUiAction::RetireCancel, window, cx);
+                }),
+            ));
+    }
+
     let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
     if accept_n > 0 {
         actions = actions.child(
@@ -547,14 +588,7 @@ fn triage_batch_bar<T: 'static>(
                 kit::Weight::QuietDanger,
                 !busy,
                 cx.listener(move |this, _, window, cx| {
-                    on(
-                        this,
-                        InboxUiAction::BatchAct {
-                            action: InboxAction::Retire,
-                        },
-                        window,
-                        cx,
-                    );
+                    on(this, InboxUiAction::RetireBatchAsk, window, cx);
                 }),
             )
             .min_h(px(24.0)),
@@ -1010,77 +1044,108 @@ fn triage_item_card<T: 'static>(
     }
     header_row = header_row.child(body);
 
-    let mut quick_actions = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .pt(px(4.0));
+    let confirming_retire = model.is_single_retire_pending(&item.id);
+    let footer: Div = if confirming_retire {
+        let confirm_id = item.id.clone();
+        let title = truncate_confirm_title(&shorten_inline_targets_text(&item.statement).0, 60);
+        div().pt(px(4.0)).child(kit::inline_confirm(
+            theme,
+            kit::InlineConfirmCopy {
+                id_prefix: SharedString::from(format!("inbox-triage-retire:{}", item.id)),
+                question: inbox_text(lang, &InboxMsg::RetireRuleAsk { title }),
+                confirm_label: if busy {
+                    inbox_text(lang, &InboxMsg::Working)
+                } else {
+                    inbox_text(lang, &InboxMsg::RetireConfirm)
+                },
+                cancel_label: inbox_text(lang, &InboxMsg::RetireCancel),
+            },
+            !busy,
+            cx.listener(move |this, _, window, cx| {
+                on(
+                    this,
+                    InboxUiAction::RetireSingleConfirm {
+                        item_id: confirm_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, window, cx| {
+                on(this, InboxUiAction::RetireCancel, window, cx);
+            }),
+        ))
+    } else {
+        let mut quick_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .pt(px(4.0));
 
-    if item.available_actions.contains(&InboxAction::Accept) {
-        let id = item.id.clone();
-        let repo = Some(item.repo_key.clone());
-        quick_actions = quick_actions.child(
-            kit::button(
-                theme,
-                SharedString::from(format!("inbox-triage-accept:{}", item.id)),
-                if busy {
-                    inbox_text(lang, &InboxMsg::Working)
-                } else {
-                    inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Accept))
-                },
-                kit::Weight::Normal,
-                !busy,
-                cx.listener(move |this, _, window, cx| {
-                    on(
-                        this,
-                        InboxUiAction::ActSingle {
-                            item_id: id.clone(),
-                            lane: InboxLane::RuleTriage,
-                            action: InboxAction::Accept,
-                            snooze_ms: None,
-                            repo_key: repo.clone(),
-                        },
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .min_h(px(24.0)),
-        );
-    }
-    if item.available_actions.contains(&InboxAction::Retire) {
-        let id = item.id.clone();
-        let repo = Some(item.repo_key.clone());
-        quick_actions = quick_actions.child(
-            kit::button(
-                theme,
-                SharedString::from(format!("inbox-triage-retire:{}", item.id)),
-                if busy && !item.available_actions.contains(&InboxAction::Accept) {
-                    inbox_text(lang, &InboxMsg::Working)
-                } else {
-                    inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Retire))
-                },
-                kit::Weight::QuietDanger,
-                !busy,
-                cx.listener(move |this, _, window, cx| {
-                    on(
-                        this,
-                        InboxUiAction::ActSingle {
-                            item_id: id.clone(),
-                            lane: InboxLane::RuleTriage,
-                            action: InboxAction::Retire,
-                            snooze_ms: None,
-                            repo_key: repo.clone(),
-                        },
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .min_h(px(24.0)),
-        );
-    }
+        if item.available_actions.contains(&InboxAction::Accept) {
+            let id = item.id.clone();
+            let repo = Some(item.repo_key.clone());
+            quick_actions = quick_actions.child(
+                kit::button(
+                    theme,
+                    SharedString::from(format!("inbox-triage-accept:{}", item.id)),
+                    if busy {
+                        inbox_text(lang, &InboxMsg::Working)
+                    } else {
+                        inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Accept))
+                    },
+                    kit::Weight::Normal,
+                    !busy,
+                    cx.listener(move |this, _, window, cx| {
+                        on(
+                            this,
+                            InboxUiAction::ActSingle {
+                                item_id: id.clone(),
+                                lane: InboxLane::RuleTriage,
+                                action: InboxAction::Accept,
+                                snooze_ms: None,
+                                repo_key: repo.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .min_h(px(24.0)),
+            );
+        }
+        if item.available_actions.contains(&InboxAction::Retire) {
+            let id = item.id.clone();
+            let repo = Some(item.repo_key.clone());
+            quick_actions = quick_actions.child(
+                kit::button(
+                    theme,
+                    SharedString::from(format!("inbox-triage-retire:{}", item.id)),
+                    if busy && !item.available_actions.contains(&InboxAction::Accept) {
+                        inbox_text(lang, &InboxMsg::Working)
+                    } else {
+                        inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Retire))
+                    },
+                    kit::Weight::QuietDanger,
+                    !busy,
+                    cx.listener(move |this, _, window, cx| {
+                        on(
+                            this,
+                            InboxUiAction::RetireSingleAsk {
+                                item_id: id.clone(),
+                                repo_key: repo.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .min_h(px(24.0)),
+            );
+        }
+        quick_actions
+    };
 
     div()
         .flex()
@@ -1107,7 +1172,7 @@ fn triage_item_card<T: 'static>(
             }
         })
         .child(header_row)
-        .child(quick_actions)
+        .child(footer)
 }
 
 /// Action strip rendered inside the Right Inspector when a Lane 1 Risky Change item is active.
@@ -1300,6 +1365,7 @@ pub(crate) fn triage_inspector<T: 'static>(
     lang: UiLang,
     item: &RuleTriageItem,
     busy: bool,
+    confirming_retire: bool,
     error: Option<&InboxError>,
     can_retry: bool,
     now_ms: u64,
@@ -1512,19 +1578,77 @@ pub(crate) fn triage_inspector<T: 'static>(
     );
 
     // Actions section.
-    let mut primary_actions = div().flex().flex_wrap().items_center().gap(px(6.0));
-    if item.available_actions.contains(&InboxAction::Accept) {
-        let id = item.id.clone();
-        let repo = Some(item.repo_key.clone());
-        primary_actions = primary_actions.child(
-            kit::button(
-                theme,
-                SharedString::from("inspector-triage-accept"),
-                if busy {
+    let primary_block: Div = if confirming_retire {
+        let confirm_id = item.id.clone();
+        let title = truncate_confirm_title(&shorten_inline_targets_text(&item.statement).0, 60);
+        kit::inline_confirm(
+            theme,
+            kit::InlineConfirmCopy {
+                id_prefix: SharedString::from("inspector-triage-retire"),
+                question: inbox_text(lang, &InboxMsg::RetireRuleAsk { title }),
+                confirm_label: if busy {
                     inbox_text(lang, &InboxMsg::Working)
                 } else {
-                    inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Accept))
+                    inbox_text(lang, &InboxMsg::RetireConfirm)
                 },
+                cancel_label: inbox_text(lang, &InboxMsg::RetireCancel),
+            },
+            !busy,
+            cx.listener(move |this, _, window, cx| {
+                on_inbox(
+                    this,
+                    InboxUiAction::RetireSingleConfirm {
+                        item_id: confirm_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }),
+            cx.listener(move |this, _, window, cx| {
+                on_inbox(this, InboxUiAction::RetireCancel, window, cx);
+            }),
+        )
+    } else {
+        let mut primary_actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if item.available_actions.contains(&InboxAction::Accept) {
+            let id = item.id.clone();
+            let repo = Some(item.repo_key.clone());
+            primary_actions = primary_actions.child(
+                kit::button(
+                    theme,
+                    SharedString::from("inspector-triage-accept"),
+                    if busy {
+                        inbox_text(lang, &InboxMsg::Working)
+                    } else {
+                        inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Accept))
+                    },
+                    kit::Weight::Normal,
+                    !busy,
+                    cx.listener(move |this, _, window, cx| {
+                        on_inbox(
+                            this,
+                            InboxUiAction::ActSingle {
+                                item_id: id.clone(),
+                                lane: InboxLane::RuleTriage,
+                                action: InboxAction::Accept,
+                                snooze_ms: None,
+                                repo_key: repo.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .min_h(px(26.0)),
+            );
+        }
+        if item.available_actions.contains(&InboxAction::Promote) {
+            let id = item.id.clone();
+            let repo = Some(item.repo_key.clone());
+            let btn = kit::button(
+                theme,
+                SharedString::from("inspector-triage-promote"),
+                inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Promote)),
                 kit::Weight::Normal,
                 !busy,
                 cx.listener(move |this, _, window, cx| {
@@ -1533,7 +1657,7 @@ pub(crate) fn triage_inspector<T: 'static>(
                         InboxUiAction::ActSingle {
                             item_id: id.clone(),
                             lane: InboxLane::RuleTriage,
-                            action: InboxAction::Accept,
+                            action: InboxAction::Promote,
                             snooze_ms: None,
                             repo_key: repo.clone(),
                         },
@@ -1542,72 +1666,44 @@ pub(crate) fn triage_inspector<T: 'static>(
                     );
                 }),
             )
-            .min_h(px(26.0)),
-        );
-    }
-    if item.available_actions.contains(&InboxAction::Promote) {
-        let id = item.id.clone();
-        let repo = Some(item.repo_key.clone());
-        let btn = kit::button(
-            theme,
-            SharedString::from("inspector-triage-promote"),
-            inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Promote)),
-            kit::Weight::Normal,
-            !busy,
-            cx.listener(move |this, _, window, cx| {
-                on_inbox(
-                    this,
-                    InboxUiAction::ActSingle {
-                        item_id: id.clone(),
-                        lane: InboxLane::RuleTriage,
-                        action: InboxAction::Promote,
-                        snooze_ms: None,
-                        repo_key: repo.clone(),
-                    },
-                    window,
-                    cx,
-                );
-            }),
-        )
-        .min_h(px(26.0));
-        primary_actions = primary_actions.child(live_tooltip(
-            "inspector-triage-promote:tooltip",
-            theme,
-            vec![TooltipLine::text(inbox_text(
-                lang,
-                &InboxMsg::InspectorPromoteHint,
-            ))],
-            btn,
-        ));
-    }
-    if item.available_actions.contains(&InboxAction::Retire) {
-        let id = item.id.clone();
-        let repo = Some(item.repo_key.clone());
-        primary_actions = primary_actions.child(
-            kit::button(
+            .min_h(px(26.0));
+            primary_actions = primary_actions.child(live_tooltip(
+                "inspector-triage-promote:tooltip",
                 theme,
-                SharedString::from("inspector-triage-retire"),
-                inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Retire)),
-                kit::Weight::QuietDanger,
-                !busy,
-                cx.listener(move |this, _, window, cx| {
-                    on_inbox(
-                        this,
-                        InboxUiAction::ActSingle {
-                            item_id: id.clone(),
-                            lane: InboxLane::RuleTriage,
-                            action: InboxAction::Retire,
-                            snooze_ms: None,
-                            repo_key: repo.clone(),
-                        },
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .min_h(px(26.0)),
-        );
-    }
+                vec![TooltipLine::text(inbox_text(
+                    lang,
+                    &InboxMsg::InspectorPromoteHint,
+                ))],
+                btn,
+            ));
+        }
+        if item.available_actions.contains(&InboxAction::Retire) {
+            let id = item.id.clone();
+            let repo = Some(item.repo_key.clone());
+            primary_actions = primary_actions.child(
+                kit::button(
+                    theme,
+                    SharedString::from("inspector-triage-retire"),
+                    inbox_text(lang, &InboxMsg::ActionLabel(InboxAction::Retire)),
+                    kit::Weight::QuietDanger,
+                    !busy,
+                    cx.listener(move |this, _, window, cx| {
+                        on_inbox(
+                            this,
+                            InboxUiAction::RetireSingleAsk {
+                                item_id: id.clone(),
+                                repo_key: repo.clone(),
+                            },
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .min_h(px(26.0)),
+            );
+        }
+        primary_actions
+    };
 
     let mut secondary_actions = div().flex().flex_wrap().items_center().gap(px(6.0));
     if item.available_actions.contains(&InboxAction::Snooze) {
@@ -1696,7 +1792,7 @@ pub(crate) fn triage_inspector<T: 'static>(
 
     content = content.child(
         inspector_section(theme, inbox_text(lang, &InboxMsg::InspectorSectionActions))
-            .child(primary_actions)
+            .child(primary_block)
             .child(secondary_actions),
     );
 
@@ -1744,6 +1840,15 @@ pub(crate) fn triage_inspector<T: 'static>(
         panel = panel.child(header);
     }
     panel.child(scroll_body)
+}
+
+fn truncate_confirm_title(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}\u{2026}", prefix.trim_end())
 }
 
 fn inspector_section(theme: &ThemePalette, title: String) -> Div {

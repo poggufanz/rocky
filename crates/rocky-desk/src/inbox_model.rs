@@ -49,6 +49,16 @@ pub enum InboxSelectedItem {
     RuleTriage { item_id: String },
 }
 
+/// Pending inline confirmation for retiring one or multiple Lane 2 rules (at most one active).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxRetireConfirm {
+    Single {
+        item_id: String,
+        repo_key: Option<String>,
+    },
+    Batch,
+}
+
 /// UI actions emitted by the Inbox Cockpit Dock and Right Inspector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxUiAction {
@@ -70,12 +80,22 @@ pub enum InboxUiAction {
         snooze_ms: Option<u64>,
         repo_key: Option<String>,
     },
+    RetireSingleAsk {
+        item_id: String,
+        repo_key: Option<String>,
+    },
+    RetireSingleConfirm {
+        item_id: String,
+    },
     ToggleBatchSelect(String),
     SelectAllTriage,
     ClearBatchSelection,
     BatchAct {
         action: InboxAction,
     },
+    RetireBatchAsk,
+    RetireBatchConfirm,
+    RetireCancel,
     RetryLast,
     DismissError,
 }
@@ -143,6 +163,7 @@ pub struct InboxModel {
     pending_actions: BTreeMap<u64, PendingAction>,
     batch_selected: BTreeSet<String>,
     selected: Option<InboxSelectedItem>,
+    pending_retire: Option<InboxRetireConfirm>,
     error: Option<InboxError>,
     last_failed: Option<RetryAction>,
     revision: u64,
@@ -232,6 +253,78 @@ impl InboxModel {
 
     pub fn selected(&self) -> Option<&InboxSelectedItem> {
         self.selected.as_ref()
+    }
+
+    pub fn pending_retire(&self) -> Option<&InboxRetireConfirm> {
+        self.pending_retire.as_ref()
+    }
+
+    pub fn is_single_retire_pending(&self, item_id: &str) -> bool {
+        matches!(
+            self.pending_retire,
+            Some(InboxRetireConfirm::Single { item_id: ref id, .. }) if id == item_id
+        )
+    }
+
+    pub fn is_batch_retire_pending(&self) -> bool {
+        self.pending_retire == Some(InboxRetireConfirm::Batch)
+    }
+
+    pub fn ask_retire_single(&mut self, item_id: String, repo_key: Option<String>) {
+        self.pending_retire = Some(InboxRetireConfirm::Single { item_id, repo_key });
+        self.bump();
+    }
+
+    pub fn ask_retire_batch(&mut self) {
+        if self.batch_eligible_ids(InboxAction::Retire).is_empty() {
+            return;
+        }
+        self.pending_retire = Some(InboxRetireConfirm::Batch);
+        self.bump();
+    }
+
+    pub fn cancel_retire(&mut self) -> bool {
+        if self.pending_retire.take().is_some() {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Second step for retiring one rule. Dispatches only if `item_id` was asked first.
+    pub fn confirm_retire_single(
+        &mut self,
+        id: u64,
+        item_id: &str,
+        now_ms: u64,
+    ) -> Option<ClientMsg> {
+        let repo_key = match self.pending_retire.as_ref() {
+            Some(InboxRetireConfirm::Single {
+                item_id: pending_id,
+                repo_key,
+            }) if pending_id == item_id => repo_key.clone(),
+            _ => return None,
+        };
+        self.pending_retire = None;
+        self.start_single_act(
+            id,
+            item_id.to_string(),
+            InboxLane::RuleTriage,
+            InboxAction::Retire,
+            None,
+            repo_key,
+            now_ms,
+        )
+    }
+
+    /// Second step for batch-retiring selected rules. Dispatches only if batch retire was asked first.
+    pub fn confirm_retire_batch(&mut self, id: u64, now_ms: u64) -> Option<ClientMsg> {
+        if self.pending_retire != Some(InboxRetireConfirm::Batch) {
+            return None;
+        }
+        self.pending_retire = None;
+        self.start_batch_act(id, InboxAction::Retire, now_ms)
     }
 
     pub fn selected_risky_item(&self) -> Option<&RiskyChangeItem> {
@@ -335,12 +428,16 @@ impl InboxModel {
 
     pub fn toggle_collapsed(&mut self) {
         self.collapsed = !self.collapsed;
+        self.pending_retire = None;
         self.bump();
     }
 
     pub fn set_collapsed(&mut self, collapsed: bool) {
         if self.collapsed != collapsed {
             self.collapsed = collapsed;
+            if collapsed {
+                self.pending_retire = None;
+            }
             self.bump();
         }
     }
@@ -353,6 +450,7 @@ impl InboxModel {
         self.collapsed = false;
         self.repo_key = None;
         self.batch_selected.clear();
+        self.pending_retire = None;
         self.bump();
         !was_focus || repo_changed || self.snapshot_revision.is_none()
     }
@@ -371,6 +469,7 @@ impl InboxModel {
         self.repo_key = normalized;
         if repo_changed || snoozed_changed {
             self.batch_selected.clear();
+            self.pending_retire = None;
             // Clear stale items from the previous repo filter before the new snapshot arrives.
             if repo_changed {
                 self.risky_changes.items.clear();
@@ -394,24 +493,29 @@ impl InboxModel {
         }
         self.include_snoozed = include;
         self.batch_selected.clear();
+        self.pending_retire = None;
         self.bump();
         true
     }
 
     pub fn select_risky(&mut self, item_id: String, card_id: String) {
         self.selected = Some(InboxSelectedItem::RiskyChange { item_id, card_id });
+        self.pending_retire = None;
         self.bump();
     }
 
     pub fn select_triage(&mut self, item_id: String) {
         self.selected = Some(InboxSelectedItem::RuleTriage { item_id });
+        self.pending_retire = None;
         self.bump();
     }
 
     pub fn clear_selection(&mut self) -> bool {
-        if self.selected.take().is_some() {
+        let had_selection = self.selected.take().is_some();
+        let had_confirm = self.pending_retire.take().is_some();
+        if had_selection || had_confirm {
             self.bump();
-            true
+            had_selection
         } else {
             false
         }
@@ -427,6 +531,7 @@ impl InboxModel {
         if !self.batch_selected.remove(item_id) && self.batch_selected.len() < INBOX_BATCH_MAX {
             self.batch_selected.insert(item_id.to_string());
         }
+        self.pending_retire = None;
         self.bump();
     }
 
@@ -441,12 +546,14 @@ impl InboxModel {
             .take(INBOX_BATCH_MAX)
             .map(|item| item.id.clone())
             .collect();
+        self.pending_retire = None;
         self.bump();
     }
 
     pub fn clear_batch_selection(&mut self) {
-        if !self.batch_selected.is_empty() {
+        if !self.batch_selected.is_empty() || self.pending_retire.is_some() {
             self.batch_selected.clear();
+            self.pending_retire = None;
             self.bump();
         }
     }
@@ -623,6 +730,7 @@ impl InboxModel {
                 self.summary = inbox.clone();
                 self.pending_query = None;
                 self.pending_actions.clear();
+                self.pending_retire = None;
                 self.error = None;
                 self.last_failed = None;
                 self.bump();
@@ -674,6 +782,23 @@ impl InboxModel {
                         .iter()
                         .any(|item| item.id == *selected_id)
                 });
+                match self.pending_retire.as_ref() {
+                    Some(InboxRetireConfirm::Single { item_id, .. })
+                        if !self
+                            .rule_triage
+                            .items
+                            .iter()
+                            .any(|item| item.id == *item_id) =>
+                    {
+                        self.pending_retire = None;
+                    }
+                    Some(InboxRetireConfirm::Batch)
+                        if self.batch_eligible_ids(InboxAction::Retire).is_empty() =>
+                    {
+                        self.pending_retire = None;
+                    }
+                    _ => {}
+                }
                 let mut triage_selection_lost = false;
                 if let Some(selected) = self.selected.clone() {
                     match selected {
@@ -777,13 +902,17 @@ impl InboxModel {
         changed
     }
 
-    /// Clears in-flight requests when the daemon pipe drops.
+    /// Clears in-flight requests and pending confirmations when the daemon pipe drops.
     pub fn on_disconnect(&mut self) -> bool {
-        if self.pending_query.is_none() && self.pending_actions.is_empty() {
+        if self.pending_query.is_none()
+            && self.pending_actions.is_empty()
+            && self.pending_retire.is_none()
+        {
             return false;
         }
         self.pending_query = None;
         self.pending_actions.clear();
+        self.pending_retire = None;
         self.bump();
         true
     }
@@ -1296,5 +1425,110 @@ mod tests {
         assert!(model.is_loading());
         assert!(model.on_disconnect());
         assert!(!model.is_loading());
+    }
+
+    #[test]
+    fn retire_confirmation_guards_single_and_batch_and_resets_on_state_changes() {
+        let mut model = InboxModel::new();
+        let _ = model.build_query(1, 1_000);
+        model.on_server_msg(
+            &ServerMsg::InboxSnapshot {
+                id: 1,
+                revision: 1,
+                risky_changes: RiskyChangeLane::default(),
+                rule_triage: RuleTriageLane {
+                    items: vec![
+                        sample_triage("triage:r1", "r1", RuleTriageKind::Proposal),
+                        sample_triage("triage:r2", "r2", RuleTriageKind::Stale),
+                    ],
+                    batchable: true,
+                    ..Default::default()
+                },
+            },
+            1_050,
+        );
+
+        // Confirming without asking first does nothing.
+        assert!(model.confirm_retire_single(2, "triage:r1", 1_100).is_none());
+        assert!(model.confirm_retire_batch(2, 1_100).is_none());
+        assert!(!model.cancel_retire());
+
+        // Single retire ask/mismatch/confirm flow.
+        model.ask_retire_single("triage:r1".into(), Some("/repo-a".into()));
+        assert!(model.is_single_retire_pending("triage:r1"));
+        assert!(!model.is_single_retire_pending("triage:r2"));
+        assert!(model.confirm_retire_single(3, "triage:r2", 1_150).is_none());
+        assert!(model.is_single_retire_pending("triage:r1"));
+
+        // Batch ask replaces pending single retire (mutual exclusion) when items are selected.
+        model.select_all_triage();
+        assert!(!model.is_single_retire_pending("triage:r1"));
+        model.ask_retire_batch();
+        assert!(model.is_batch_retire_pending());
+
+        let batch_msg = model
+            .confirm_retire_batch(4, 1_200)
+            .expect("confirmed batch retire");
+        assert_eq!(
+            batch_msg,
+            ClientMsg::InboxBatchAct {
+                id: 4,
+                item_ids: vec!["triage:r1".into(), "triage:r2".into()],
+                action: InboxAction::Retire,
+                reason: None,
+                repo_key: Some("/repo-a".into()),
+            }
+        );
+        assert!(!model.is_batch_retire_pending());
+        model.on_server_msg(
+            &ServerMsg::Ack {
+                id: 4,
+                ok: true,
+                error: None,
+                cleanup_errors: 0,
+                notes: Vec::new(),
+            },
+            1_250,
+        );
+
+        // Single confirm emits InboxAct::Retire and clears pending state.
+        model.ask_retire_single("triage:r2".into(), Some("/repo-a".into()));
+        let single_msg = model
+            .confirm_retire_single(5, "triage:r2", 1_300)
+            .expect("confirmed single retire");
+        assert_eq!(
+            single_msg,
+            ClientMsg::InboxAct {
+                id: 5,
+                item_id: "triage:r2".into(),
+                lane: InboxLane::RuleTriage,
+                action: InboxAction::Retire,
+                snooze_ms: None,
+                reason: None,
+                repo_key: Some("/repo-a".into()),
+            }
+        );
+        assert!(!model.is_single_retire_pending("triage:r2"));
+
+        // Cancel, selection change, collapse, scope change, and disconnect clear pending retire.
+        model.ask_retire_single("triage:r1".into(), None);
+        assert!(model.cancel_retire());
+        assert!(!model.cancel_retire());
+
+        model.ask_retire_single("triage:r1".into(), None);
+        model.select_triage("triage:r2".into());
+        assert!(model.pending_retire().is_none());
+
+        model.ask_retire_single("triage:r1".into(), None);
+        model.toggle_collapsed();
+        assert!(model.pending_retire().is_none());
+
+        model.ask_retire_single("triage:r1".into(), None);
+        assert!(model.set_repo_scope(Some("/repo-b".into())));
+        assert!(model.pending_retire().is_none());
+
+        model.ask_retire_single("triage:r1".into(), None);
+        assert!(model.on_disconnect());
+        assert!(model.pending_retire().is_none());
     }
 }
