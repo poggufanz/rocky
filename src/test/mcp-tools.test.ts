@@ -138,7 +138,7 @@ test("new tool descriptions are concrete and schemas expose their bounds", () =>
     description: "Audit/debug only: includes stale or retired notes. Do NOT set true during normal coding; default reads already return all active conventions.",
   };
   assert.deepEqual(search.inputSchema, {
-    type: "object", additionalProperties: false, required: ["query"], properties: {
+    type: "object", additionalProperties: false, properties: {
       query: { type: "string", minLength: 1, maxLength: 500 },
       kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
       limit: { type: "integer", minimum: 1, maximum: 20 },

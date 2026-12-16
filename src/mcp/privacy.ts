@@ -3,8 +3,7 @@ import { homedir } from "node:os";
 import type { AttemptOutcome } from "../core/attempts.js";
 import type { Exposure } from "../core/config-read.js";
 import { safeOpaqueIdentifier } from "../core/mcp-write-input.js";
-import { boundTripleRecord, isBoundedLinkBasis, isConfirmableLinkBasis, isSafeNonNegativeInteger, isTripleAgent, MAX_TRIPLE_FILES, RATIONALE_SOURCE_PATTERN } from "../core/memory-read.js";
-import { canonicalPath } from "../core/memory-read.js";
+import { boundTripleRecord, canonicalPath, isBoundedLinkBasis, isConfirmableLinkBasis, isSafeNonNegativeInteger, isSafeRepoRelativePath, isTripleAgent, MAX_TRIPLE_FILES, RATIONALE_SOURCE_PATTERN } from "../core/memory-read.js";
 import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
@@ -247,25 +246,27 @@ export function truncateUtf8(value: string, maxBytes: number): { value: string; 
   return { value: output.join(""), truncated: true };
 }
 
-export function redactText(value: string, rockyHome = configuredRockyHome(process.env) ?? homedir()): string {
+function redactNonEntropy(value: string, rockyHome = configuredRockyHome(process.env) ?? homedir()): string {
   let output = normalizeOutputText(redactSecretsAtBoundary(value))
     .replace(/\[redacted (?!ambiguous continuation\])[^\]]+\]/g, "[redacted]");
   const home = normalizeOutputText(rockyHome);
   if (home) output = output.replaceAll(home, "[redacted]");
 
-  return redactHighEntropy(
-    output
-      .replace(/\b(?:https?|ftp):\/\/[^\s'"`]+/gi, "[redacted]")
-      .replace(/(["'])(?:\/[^\r\n]*?|[A-Za-z]:\\[^\r\n]*?|\\\\[^\r\n]*?)\1/g, "[redacted]")
-      .replace(/\\\\[^\\\s]+\\[^\s'"`]+/g, "[redacted]")
-      .replace(/(?<![A-Za-z0-9])\/(?:[^\s'"`]+)/g, "[redacted]")
-      .replace(/\b[A-Za-z]:\\(?:[^\s'"`\\]+\\)*[^\s'"`]*/g, "[redacted]")
-      .replace(/\b(Bearer)\s+(?:"[^"]*"|'[^']*'|\S+)/gi, "$1 [redacted]")
-      .replace(/\b(authorization|proxy-authorization)\s*:\s*(?:(?:Basic|Bearer|Token)\s+)?(?:"[^"]*"|'[^']*'|\S+)/gi, "$1: [redacted]")
-      .replace(/(^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:key|token|secret|password|passwd|authorization|credential)[A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/gi, "$1$2=[redacted]")
-      .replace(/(--[A-Za-z0-9_-]*(?:key|token|secret|password|passwd|authorization|auth|credential)[A-Za-z0-9_-]*|-[pkt])(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))/gi, "$1 [redacted]")
-      .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g, "[redacted]"),
-  );
+  return output
+    .replace(/\b(?:https?|ftp):\/\/[^\s'"`]+/gi, "[redacted]")
+    .replace(/(["'])(?:\/[^\r\n]*?|[A-Za-z]:\\[^\r\n]*?|\\\\[^\r\n]*?)\1/g, "[redacted]")
+    .replace(/\\\\[^\\\s]+\\[^\s'"`]+/g, "[redacted]")
+    .replace(/(?<![A-Za-z0-9])\/(?:[^\s'"`]+)/g, "[redacted]")
+    .replace(/\b[A-Za-z]:\\(?:[^\s'"`\\]+\\)*[^\s'"`]*/g, "[redacted]")
+    .replace(/\b(Bearer)\s+(?:"[^"]*"|'[^']*'|\S+)/gi, "$1 [redacted]")
+    .replace(/\b(authorization|proxy-authorization)\s*:\s*(?:(?:Basic|Bearer|Token)\s+)?(?:"[^"]*"|'[^']*'|\S+)/gi, "$1: [redacted]")
+    .replace(/(^|[^A-Za-z0-9_])([A-Za-z0-9_]*(?:key|token|secret|password|passwd|authorization|credential)[A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/gi, "$1$2=[redacted]")
+    .replace(/(--[A-Za-z0-9_-]*(?:key|token|secret|password|passwd|authorization|auth|credential)[A-Za-z0-9_-]*|-[pkt])(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))/gi, "$1 [redacted]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g, "[redacted]");
+}
+
+export function redactText(value: string, rockyHome = configuredRockyHome(process.env) ?? homedir()): string {
+  return redactHighEntropy(redactNonEntropy(value, rockyHome));
 }
 
 function redactHighEntropy(value: string): string {
@@ -274,6 +275,21 @@ function redactHighEntropy(value: string): string {
   // fallback — precisely the shape a leaked credential takes — so any key name
   // the named-key rule above does not recognise leaked in full.
   return value.replace(/(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])/g, "[redacted]");
+}
+
+/**
+ * Redacts structurally validated repo-relative path fields without letting the
+ * cross-slash high-entropy rule collapse normal multi-segment paths such as
+ * `packages/core/router/router-execution-context.ts` into `[redacted].ts`.
+ * Every individual segment still passes `redactHighEntropy`, and non-path
+ * strings fall back to full `redactText`.
+ */
+function redactRelativePath(value: string, rockyHome = configuredRockyHome(process.env) ?? homedir()): string {
+  if (!isSafeRepoRelativePath(value) || /[\s='"`]/u.test(value)) {
+    return redactText(value, rockyHome);
+  }
+  const nonEntropy = redactNonEntropy(value, rockyHome);
+  return nonEntropy.split("/").map((segment) => redactHighEntropy(segment)).join("/");
 }
 
 function boundProjectionInput(value: string): string {
@@ -287,6 +303,54 @@ export function projectText(value: string, exposure: Exposure, path: string, tru
   const clipped = truncateUtf8(normalized, MAX_FIELD_BYTES);
   if (clipped.truncated) truncation.fields.push(path);
   return clipped.value;
+}
+
+function projectRelativePath(value: string, exposure: Exposure, path: string, truncation: Truncation): string {
+  const boundedInput = boundProjectionInput(value);
+  if (boundedInput.length !== value.length) truncation.fields.push(path);
+  const normalized = exposure === "sanitized" ? redactRelativePath(boundedInput) : normalizeOutputText(boundedInput);
+  const clipped = truncateUtf8(normalized, MAX_FIELD_BYTES);
+  if (clipped.truncated) truncation.fields.push(path);
+  return clipped.value;
+}
+
+function projectRelativePathArray(
+  values: readonly string[],
+  exposure: Exposure,
+  path: string,
+  truncation: Truncation,
+): string[] {
+  let wasTruncated = false;
+  const output: string[] = [];
+  let bytes = 0;
+  try {
+    const length = Number.isSafeInteger(values.length) && values.length >= 0 ? values.length : 0;
+    const bound = Math.min(length, MAX_NESTED_ITEMS);
+    if (length > bound) wasTruncated = true;
+    for (let index = 0; index < bound; index += 1) {
+      const value = values[index];
+      if (typeof value !== "string") {
+        wasTruncated = true;
+        continue;
+      }
+      const boundedValue = boundProjectionInput(value);
+      if (boundedValue.length !== value.length) wasTruncated = true;
+      const normalized = exposure === "sanitized" ? redactRelativePath(boundedValue) : normalizeOutputText(boundedValue);
+      const clipped = truncateUtf8(normalized, MAX_FIELD_BYTES);
+      if (clipped.truncated) wasTruncated = true;
+      const itemBytes = Buffer.byteLength(clipped.value, "utf8");
+      if (bytes + itemBytes > MAX_NESTED_BYTES) {
+        wasTruncated = true;
+        break;
+      }
+      bytes += itemBytes;
+      output.push(clipped.value);
+    }
+  } catch {
+    wasTruncated = true;
+  }
+  if (wasTruncated) truncation.fields.push(path);
+  return output;
 }
 
 function projectSignature(
@@ -712,14 +776,14 @@ export function projectRelatedRationales(
       agent: record.agent,
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
-      files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
+      files: projectRelativePathArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
       attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record), standing.lifecycle),
       tier: standing.tier,
       anchorStatus: standing.status,
       relation,
-      viaFile: projectText(canonVia, exposure, `${at}.viaFile`, truncation),
+      viaFile: projectRelativePath(canonVia, exposure, `${at}.viaFile`, truncation),
       ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
-      ...(standing.invariantId === undefined ? {} : { invariantId: projectText(standing.invariantId, exposure, `${at}.invariantId`, truncation) }),
+      ...(standing.invariantId === undefined ? {} : { invariantId: projectOpaqueId(standing.invariantId, `${at}.invariantId`, truncation, exposure === "sanitized") }),
     });
   }
   return { relatedRationales, truncated: truncation.fields.length > 0 };
@@ -728,19 +792,24 @@ export function projectRelatedRationales(
 export function projectRepoIndex(
   entries: readonly RepoInvariantIndexEntry[],
   exposure: Exposure,
+  idProjector?: KnowledgeIdProjector,
 ): { repoIndex: ProjectedRepoIndexEntry[]; truncated: boolean } {
   const truncation: Truncation = { fields: [] };
   const repoIndex: ProjectedRepoIndexEntry[] = [];
   for (const entry of entries) {
     const at = `repoIndex[${repoIndex.length}]`;
+    // Virtual `.rocky/invariants.md` entries have no durable `fetch_record` row;
+    // keep them out of the handle map while still sanitizing unsafe IDs.
+    const projectedId = (entry.tier !== "repo-invariant" ? idProjector?.(entry.id) : undefined)
+      ?? projectOpaqueId(entry.id, `${at}.id`, truncation, exposure === "sanitized");
     repoIndex.push({
-      id: projectOpaqueId(entry.id, `${at}.id`, truncation),
+      id: projectedId,
       tier: entry.tier,
       anchorStatus: entry.anchorStatus,
       attribution: rationaleAttribution(entry.tier, entry.anchorStatus, entry.anchoredPropose === true),
-      files: projectStringArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
+      files: projectRelativePathArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
       summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
-      ...(entry.invariantId === undefined ? {} : { invariantId: projectText(entry.invariantId, exposure, `${at}.invariantId`, truncation) }),
+      ...(entry.invariantId === undefined ? {} : { invariantId: projectOpaqueId(entry.invariantId, `${at}.invariantId`, truncation, exposure === "sanitized") }),
     });
   }
   return { repoIndex, truncated: truncation.fields.length > 0 };
@@ -787,12 +856,12 @@ export function projectWhyRationales(
       agent: record.agent,
       ts: record.ts,
       text: projectText(record.excerpt, exposure, `${at}.text`, truncation),
-      files: projectStringArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
+      files: projectRelativePathArray(canonicalNamedFiles(record.files ?? []), exposure, `${at}.files`, truncation),
       attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(record), standing.lifecycle),
       tier: standing.tier,
       anchorStatus: standing.status,
       ...(standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
-      ...(standing.invariantId === undefined ? {} : { invariantId: projectText(standing.invariantId, exposure, `${at}.invariantId`, truncation) }),
+      ...(standing.invariantId === undefined ? {} : { invariantId: projectOpaqueId(standing.invariantId, `${at}.invariantId`, truncation, exposure === "sanitized") }),
     });
   }
   return { rationales, truncated: truncation.fields.length > 0 };
@@ -1562,7 +1631,7 @@ export function projectKnowledgeHits(
       if (coverageStatus !== "complete" && coverageStatus !== "truncated") coverageStatus = "unknown";
       if (invalid) coverageStatus = "unknown";
       complete = coverageStatus === "complete" && truncatedFiles === 0 && complete === true;
-      filesCovered = projectStringArray(bounded, exposure, "filesCovered", truncation);
+      filesCovered = projectRelativePathArray(bounded, exposure, "filesCovered", truncation);
       if (omitted > 0 || sourceFiles.length > inputBounded.length || (hit.filesCovered?.length ?? 0) > bounded.length) {
         truncation.fields.push("filesCovered");
       }
@@ -1590,7 +1659,7 @@ export function projectKnowledgeHits(
         ? { lifecycle: projectLifecycleState(hit.lifecycle, "lifecycle", truncation, exposure === "sanitized") }
         : {}),
       ...(hit.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
-      ...(hit.invariantId === undefined ? {} : { invariantId: projectText(hit.invariantId, exposure, "invariantId", truncation) }),
+      ...(hit.invariantId === undefined ? {} : { invariantId: projectOpaqueId(hit.invariantId, "invariantId", truncation, exposure === "sanitized") }),
       truncatedFields: truncation.fields,
     };
     return projected;
@@ -1741,7 +1810,7 @@ function projectRationaleRecord(
     source: rationale.source,
     agent: rationale.agent,
     text: projectText(rationale.excerpt, exposure, "record.text", truncation),
-    files: projectStringArray(canonicalNamedFiles(rationale.files ?? []), exposure, "record.files", truncation),
+    files: projectRelativePathArray(canonicalNamedFiles(rationale.files ?? []), exposure, "record.files", truncation),
     ...(standing === undefined
       ? {}
       : {

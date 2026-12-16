@@ -147,9 +147,13 @@ function trustedGitCandidates() {
 
 function trustedNpmCandidates() {
   const nodeDirectory = dirname(process.execPath);
+  const major = process.versions.node.split(".")[0];
   return [
     join(nodeDirectory, "node_modules", "npm", "bin", "npm-cli.js"),
     join(nodeDirectory, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+    ...(major && /^\d+$/.test(major)
+      ? [join(nodeDirectory, "..", "lib", `node_modules_${major}`, "npm", "bin", "npm-cli.js")]
+      : []),
     join(nodeDirectory, "..", "node_modules", "npm", "bin", "npm-cli.js"),
     join(nodeDirectory, "..", "share", "nodejs", "npm", "bin", "npm-cli.js"),
   ];

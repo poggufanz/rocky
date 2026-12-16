@@ -14,6 +14,7 @@ import {
   projectKnowledgeHits,
   projectRecentFailures,
   projectRecallHits,
+  projectRepoIndex,
   projectTriple,
   redactText,
   strictestExposure,
@@ -976,5 +977,99 @@ test("projectRecallHits accepts agent-origin failure and rejects Bad_Source orig
   );
   assert.equal(rejected.truncated, true);
   assert.deepEqual(rejected.items, []);
+});
+
+test("redactText keeps strict high-entropy redaction on free text while structural path fields preserve repo-relative paths", () => {
+  // Free text MUST keep strict high-entropy redaction (including slash-bearing tokens).
+  const freeTextTokens = [
+    'sig="qzmqfrtkhbnvcxls/jrypxvlnkwhdfbce"',
+    "sig= qzmqfrtkhbnvcxls/jrypxvlnkwhdfbce",
+    "--session qzmqfrtkhbnvcxls/jrypxvlnkwhdfbce",
+    "custom=packages/core/router/router-execution-context",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "a1b2c3d4/e5f6g7h8/i9j0k1l2/m3n4o5p6",
+    `foo/${"a".repeat(32)}`,
+    "base64/token+with/slashes_and-dashes1234567890==",
+  ];
+  for (const input of freeTextTokens) {
+    assert.match(redactText(input, "/home/ada"), /\[redacted\]/u, `expected free text redacted: ${input}`);
+  }
+
+  // Structural repo-relative path fields preserve normal multi-segment source paths,
+  // while still redacting 32+ char high-entropy segments and absolute paths.
+  const projected = projectRepoIndex([{
+    id: "rule-paths",
+    tier: "candidate",
+    anchorStatus: "fresh",
+    files: [
+      "packages/core/router/router-execution-context.ts",
+      "packages/core/RouterExecutionContext.ts",
+      "packages/A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6/app.ts",
+      "/opt/private/secret.ts",
+    ],
+    summary: "Keep router context bound",
+    anchoredPropose: true,
+  }], "sanitized");
+  assert.deepEqual(projected.repoIndex[0]?.files, [
+    "packages/core/router/router-execution-context.ts",
+    "packages/core/RouterExecutionContext.ts",
+    "packages/[redacted]/app.ts",
+    "[redacted]",
+  ]);
+});
+
+test("projectRepoIndex and projectKnowledgeHits sanitize unsafe IDs and invariantIds with opaque ID policy", () => {
+  const seenForHandle: string[] = [];
+  const entries = [
+    {
+      id: "/synthetic/path/rule",
+      tier: "candidate" as const,
+      anchorStatus: "fresh" as const,
+      files: ["packages/core/router/router-execution-context.ts"],
+      summary: "Keep router context bound",
+      anchoredPropose: true,
+    },
+    {
+      id: "invariant:sk-abcdefghijklm",
+      tier: "repo-invariant" as const,
+      anchorStatus: "fresh" as const,
+      files: ["packages/core/injector/instance-loader.ts"],
+      summary: "Repo invariant summary",
+      invariantId: "sk-abcdefghijklm",
+    },
+  ];
+  const projector = (value: string) => {
+    seenForHandle.push(value);
+    return `rk-h-test-${value.length}`;
+  };
+
+  const sanitized = projectRepoIndex(entries, "sanitized", projector);
+  assert.deepEqual(seenForHandle, ["/synthetic/path/rule"]);
+  assert.equal(sanitized.repoIndex[0]?.id, "rk-h-test-20");
+  assert.equal(sanitized.repoIndex[0]?.files[0], "packages/core/router/router-execution-context.ts");
+  assert.equal(sanitized.repoIndex[1]?.id, "[redacted]");
+  assert.equal(sanitized.repoIndex[1]?.invariantId, "[redacted]");
+
+  const knowledge = projectKnowledgeHits([{
+    id: "invariant:sk-abcdefghijklm",
+    ts: 100,
+    kind: "rationale",
+    snippet: "Repo invariant summary",
+    score: 1,
+    tier: "repo-invariant",
+    anchorStatus: "fresh",
+    invariantId: "sk-abcdefghijklm",
+  }], "sanitized");
+  assert.equal(knowledge.items[0]?.id, "[redacted]");
+  assert.equal(knowledge.items[0]?.invariantId, "[redacted]");
+
+  const sanitizedNoProjector = projectRepoIndex(entries, "sanitized");
+  assert.equal(sanitizedNoProjector.repoIndex[0]?.id, "[redacted]");
+  assert.equal(sanitizedNoProjector.repoIndex[1]?.id, "[redacted]");
+
+  const raw = projectRepoIndex(entries, "raw");
+  assert.equal(raw.repoIndex[0]?.id, "/synthetic/path/rule");
+  assert.equal(raw.repoIndex[1]?.id, "invariant:sk-abcdefghijklm");
+  assert.equal(raw.repoIndex[1]?.invariantId, "sk-abcdefghijklm");
 });
 
