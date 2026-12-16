@@ -322,6 +322,8 @@ test("duplicate live ID cannot commit a legacy state transition", async () => {
     id: "after-duplicate",
     result: {
       tools: [],
+      ttlMs: 60_000,
+      cacheScope: "private",
       resultType: "complete",
       _meta: { "io.modelcontextprotocol/serverInfo": serverInfo },
     },
@@ -497,6 +499,8 @@ test("dispatcher emits discovery, catalog, initialize, and ping envelopes", asyn
       id: "list",
       result: {
         tools: [],
+        ttlMs: 60_000,
+        cacheScope: "private",
         resultType: "complete",
         _meta: { "io.modelcontextprotocol/serverInfo": serverInfo },
       },
@@ -507,6 +511,7 @@ test("dispatcher emits discovery, catalog, initialize, and ping envelopes", asyn
   const legacy = serverWith(tools, async (message) => { legacySent.push(message); });
   legacyReady(legacy);
   legacy.accept({ jsonrpc: "2.0", id: "ping", method: "ping", params: {} });
+  legacy.accept({ jsonrpc: "2.0", id: "legacy-list", method: "tools/list", params: {} });
   await legacy.whenIdle();
   assert.deepEqual(legacySent, [
     {
@@ -520,6 +525,7 @@ test("dispatcher emits discovery, catalog, initialize, and ping envelopes", asyn
       },
     },
     { jsonrpc: "2.0", id: "ping", result: {} },
+    { jsonrpc: "2.0", id: "legacy-list", result: { tools: [] } },
   ]);
 });
 

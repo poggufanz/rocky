@@ -5,6 +5,8 @@ import {
   JSON_RPC_ERROR,
   LEGACY_PROTOCOL_VERSION,
   MODERN_PROTOCOL_VERSION,
+  MODERN_TOOLS_LIST_CACHE_SCOPE,
+  MODERN_TOOLS_LIST_TTL_MS,
   SERVER_INSTRUCTIONS,
   protocolError,
   resultResponse,
@@ -84,7 +86,13 @@ function requestResult(
     case "ping":
       return {};
     case "tools/list":
-      return { tools: tools.list() };
+      return routed.era === "modern"
+        ? {
+          tools: tools.list(),
+          ttlMs: MODERN_TOOLS_LIST_TTL_MS,
+          cacheScope: MODERN_TOOLS_LIST_CACHE_SCOPE,
+        }
+        : { tools: tools.list() };
     case "tools/call": {
       if (typeof routed.params.name !== "string") throw new McpInvalidParamsError("invalid params");
       const toolName = routed.params.name;

@@ -742,6 +742,13 @@ test("compiled CLI gates listening and AI tools by capability, keeps tools/list 
         assert.equal(names.includes("recall_with_ai"), false);
         assert.equal(names.includes("activity_recent"), false);
         assert.equal(names.includes("session_timeline"), false);
+        if (era === "modern") {
+          assert.equal(listed.result?.ttlMs, 60_000);
+          assert.equal(listed.result?.cacheScope, "private");
+        } else {
+          assert.equal("ttlMs" in (listed.result ?? {}), false);
+          assert.equal("cacheScope" in (listed.result ?? {}), false);
+        }
         const listLine = server.stdoutLines.at(-1) ?? "";
         const listBytes = Buffer.byteLength(listLine, "utf8");
         assert.ok(listBytes < 5_800, `${era} tools/list was ${listBytes} B, expected < 5800 B`);
