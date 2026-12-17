@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SHELL_ASSET_EXTENSIONS = [".bash", ".sh", ".ps1"];
+const SHELL_ASSET_EXTENSIONS = [".bash", ".zsh", ".sh", ".ps1"];
 
 function isShellAsset(name: string): boolean {
   return SHELL_ASSET_EXTENSIONS.some((extension) => name.endsWith(extension));

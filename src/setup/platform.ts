@@ -16,6 +16,7 @@ export interface PlatformServices {
   fileExists(path: string): boolean;
   hasClaudeDesktop(): boolean;
   hasBashHook(): boolean;
+  hasZshHook?(): boolean;
 }
 
 export interface PlatformServiceOverrides {
@@ -28,6 +29,7 @@ export interface PlatformServiceOverrides {
   fileExists?: (path: string) => boolean;
   listDirectory?: (path: string) => readonly string[];
   bashHookInstalled?: boolean;
+  zshHookInstalled?: boolean;
   wslDesktopConfigPaths?: readonly string[];
   wslExecutablePaths?: readonly string[];
   wslpathExecutablePaths?: readonly string[];
@@ -177,6 +179,18 @@ export function createPlatformServices(overrides: PlatformServiceOverrides = {})
       if (overrides.bashHookInstalled !== undefined) return overrides.bashHookInstalled;
       try {
         return readFileSync(join(home, ".bashrc"), "utf8").includes("# >>> rocky hook >>>");
+      } catch {
+        return false;
+      }
+    },
+    hasZshHook() {
+      if (overrides.zshHookInstalled !== undefined) return overrides.zshHookInstalled;
+      try {
+        const zdotdir = env.ZDOTDIR;
+        const rc = typeof zdotdir === "string" && zdotdir.trim().length > 0
+          ? join(zdotdir, ".zshrc")
+          : join(home, ".zshrc");
+        return readFileSync(rc, "utf8").includes("# >>> rocky hook >>>");
       } catch {
         return false;
       }

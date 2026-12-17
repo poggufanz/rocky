@@ -11,7 +11,7 @@ export function copyShellAssets(
   if (!existsSync(sourceDir)) return;
   mkdirSync(destinationDir, { recursive: true });
   const names = readdirSync(sourceDir)
-    .filter((name) => /\.(?:bash|sh|ps1|ts|js)$/u.test(name))
+    .filter((name) => /\.(?:bash|zsh|sh|ps1|ts|js)$/u.test(name))
     .sort();
   for (const name of names) {
     const sourcePath = join(sourceDir, name);
