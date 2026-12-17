@@ -44,7 +44,7 @@ usage: rocky <verb> [args]
   review  check | brief | what | how | why | teach | search
   memory  digest | quiz | export | concepts | sessions | invariants |
           journal | repl
-  setup   hook install|uninstall|status | setup | mcp | model | pack
+  setup   doctor | hook install|uninstall|status | setup | mcp | model | pack
 There is no telemetry. A registry lookup (rocky check) sends package names
 only, to registry.npmjs.org, and only with your consent. The GUI fetches its
 model list from models.dev. GUI chat code questions go to your BYOK model.
@@ -181,6 +181,10 @@ usage:
                             inside for the command list, quit or exit to leave.
   rocky mcp                 serve read-only memory tools over stdio.
                             note_expectation write tool enabled by default.
+  rocky doctor [--json] [--repo <path>]
+                            run read-only diagnostics across host/MCP setup,
+                            shell hooks, spool state, repo capture, and local
+                            model configuration. Never writes files.
   rocky setup               configure detected MCP hosts with sanitized exposure.
   rocky setup --check       verify owned host registrations and the rocky MCP tools.
   rocky setup --remove      remove owned rocky registrations from detected hosts,
@@ -847,6 +851,8 @@ async function main(): Promise<number> {
         return (await import("./commands/mcp.js")).mcp(rest);
       case "setup":
         return (await import("./commands/setup.js")).setup(rest, undefined, recordCliLocation);
+      case "doctor":
+        return await (await import("./commands/doctor.js")).doctorCommand(rest);
       case "check":
         return (await import("./commands/check.js")).check(rest);
       case "what":
