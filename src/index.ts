@@ -79,13 +79,13 @@ usage:
                             --ai polishes the wording via loopback Ollama only.
                             --decompose appends a behavior, fields, and verify
                             checklist.
-  rocky recall [--] <query...>
+  rocky recall [--cwd <path>] [--exit <code>] [--since|--after <time>] [--before <time>] [--limit 1..50] [--json] [--] <query...>
                             search remembered failures. Matches words from the
                             error or the command.
   rocky recall --ai [--] <query...>
                             --ai asks the configured local Ollama after the
                             deterministic recall.
-  rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--all] [--] <query...>
+  rocky search [--kind failure|fix|triple|note|rationale|explain] [--cwd <path>] [--exit <code>] [--since|--after <time>] [--before <time>] [--limit 1..20] [--all] [--json] [--] <query...>
                             search across all remembered knowledge by keyword,
                             including file-scoped rationales, failures, fixes,
                             intents, notes, and explain records. --all also
