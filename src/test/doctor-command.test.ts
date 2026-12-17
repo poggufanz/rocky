@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -43,7 +44,8 @@ import type { ProcessRunner } from "../setup/process.js";
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 function makeTempDir(t: TestContext, prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  // Canonicalize tmpdir (e.g. macOS /var -> /private/var) so read-only symlink-ancestor guards accept test homes.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -578,6 +580,7 @@ test("compiled CLI supports rocky doctor --json read-only and rejects rocky doct
 
   const env: NodeJS.ProcessEnv = {
     HOME: home,
+    USERPROFILE: home,
     PATH: dirname(process.execPath),
     SHELL: "/bin/bash",
     ROCKY_HOME: rockyHome,
