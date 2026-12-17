@@ -1154,11 +1154,14 @@ export async function setup(
     : legacyEntries.map(({ checked }) => checked);
   printLegacyVoiceSkillResults(legacyResults);
 
-  if (options.mode === "configure"
-    && dependencies.platform.shell !== undefined
-    && basename(dependencies.platform.shell) === "bash"
-    && !dependencies.platform.hasBashHook()) {
-    detail("Next step: rocky hook install");
+  if (options.mode === "configure" && dependencies.platform.shell !== undefined) {
+    const shellName = basename(dependencies.platform.shell);
+    const needsHook =
+      (shellName === "bash" && !dependencies.platform.hasBashHook())
+      || (shellName === "zsh" && !(dependencies.platform.hasZshHook?.() ?? false));
+    if (needsHook) {
+      detail("Next step: rocky hook install");
+    }
   }
 
   // The exit code certifies the MCP work. A legacy skill that rocky refuses to

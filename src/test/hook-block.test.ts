@@ -204,15 +204,23 @@ function bashrcSandbox(t: TestContext): BashrcSandbox {
     USERPROFILE: process.env.USERPROFILE,
     ROCKY_HOME: process.env.ROCKY_HOME,
     ROCKY_TEST_POWERSHELL_HOSTS: process.env.ROCKY_TEST_POWERSHELL_HOSTS,
+    SHELL: process.env.SHELL,
+    ZDOTDIR: process.env.ZDOTDIR,
+    ZSH_VERSION: process.env.ZSH_VERSION,
+    FISH_VERSION: process.env.FISH_VERSION,
   };
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   process.env.ROCKY_HOME = join(root, "rocky-home");
   // This sandbox exercises bashrc only. Without this override, hookInstall/
   // hookUninstall/hookStatus would also probe for real Windows PowerShell /
-  // PowerShell 7 hosts on whatever machine runs this suite and could reach
-  // that machine's real $PROFILE — forbidden regardless of test context.
+  // PowerShell 7 hosts or Zsh on macOS (SHELL=/bin/zsh) and could reach
+  // outside or create extra targets in Bash-only refusal tests.
   process.env.ROCKY_TEST_POWERSHELL_HOSTS = "[]";
+  process.env.SHELL = "/bin/bash";
+  delete process.env.ZDOTDIR;
+  delete process.env.ZSH_VERSION;
+  delete process.env.FISH_VERSION;
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
