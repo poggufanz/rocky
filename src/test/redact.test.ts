@@ -6,10 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { showCommitLine } from "../core/git-diff.js";
 import {
+  hasSecretRedaction,
+  PRIVATE_REDACTION_MARKER,
   redactSecrets,
   redactSecretsAtBoundary,
   sanitizeMultilineBlock,
   stripInvisibleControls,
+  stripPrivateTags,
 } from "../core/redact.js";
 import {
   AMBIGUOUS_CONTINUATION_MARKER,
@@ -350,3 +353,79 @@ test("redactSecretsAtBoundary handles large footer-less PEM inputs in linear tim
   assert.ok(elapsedMs < 1000, `expected linear-time redaction, took ${elapsedMs}ms`);
 });
 
+test("stripPrivateTags replaces case-insensitive, multiline, and nested <private> blocks with [PRIVATE]", () => {
+  assert.equal(PRIVATE_REDACTION_MARKER, "[PRIVATE]");
+  assert.equal(
+    stripPrivateTags("before <private>secret note</private> after"),
+    "before [PRIVATE] after",
+  );
+  assert.equal(
+    stripPrivateTags("before <PRIVATE>mixed</PrIvAtE> after"),
+    "before [PRIVATE] after",
+  );
+  assert.equal(
+    stripPrivateTags("before\n<private>line 1\nline 2\r\nline 3</private>\nafter"),
+    "before\n[PRIVATE]\nafter",
+  );
+  assert.equal(
+    stripPrivateTags("a <private>outer <private>inner</private> more</private> b"),
+    "a [PRIVATE] b",
+  );
+  assert.equal(
+    stripPrivateTags("a <private>one</private> b <private>two</private> c"),
+    "a [PRIVATE] b [PRIVATE] c",
+  );
+  assert.equal(stripPrivateTags("<private></private>"), "[PRIVATE]");
+});
+
+test("stripPrivateTags handles unclosed and stray tags deterministically without dropping trailing logs", () => {
+  assert.equal(
+    stripPrivateTags("before <private>unclosed trailing log"),
+    "before <private>unclosed trailing log",
+  );
+  assert.equal(
+    stripPrivateTags("const items: Array<Private> = [];"),
+    "const items: Array<Private> = [];",
+  );
+  assert.equal(
+    stripPrivateTags("<private>outer <private>inner</private> tail"),
+    "<private>outer [PRIVATE] tail",
+  );
+  assert.equal(
+    stripPrivateTags("before </private> middle <private>hidden</private> after"),
+    "before </private> middle [PRIVATE] after",
+  );
+});
+
+test("redactSecretsAtBoundary strips <private> spans before secret regexes and still redacts outside or unclosed secrets", () => {
+  const token = "sk-ant-abcdefghijklmnopqrst123";
+  assert.equal(
+    redactSecretsAtBoundary(`note <private>customer PII</private> with ${token}`),
+    "note [PRIVATE] with [redacted anthropic key]",
+  );
+  assert.equal(
+    redactSecretsAtBoundary(`before <private>${token}</private> after`),
+    "before [PRIVATE] after",
+  );
+  assert.equal(
+    redactSecretsAtBoundary(`<private>unclosed ${token} tail`),
+    "<private>unclosed [redacted anthropic key] tail",
+  );
+  assert.equal(hasSecretRedaction("note [PRIVATE] done"), true);
+});
+
+test("stripPrivateTags and redactSecretsAtBoundary handle large unclosed and nested inputs in linear time", () => {
+  const manyUnclosed = "<private>log line ".repeat(25_000);
+  const startedUnclosed = Date.now();
+  const outUnclosed = redactSecretsAtBoundary(manyUnclosed);
+  const elapsedUnclosed = Date.now() - startedUnclosed;
+  assert.equal(outUnclosed, manyUnclosed);
+  assert.ok(elapsedUnclosed < 1000, `expected linear-time unclosed scan, took ${elapsedUnclosed}ms`);
+
+  const deepNested = `${"<private>".repeat(10_000)}payload${"</private>".repeat(10_000)}`;
+  const startedNested = Date.now();
+  const outNested = redactSecretsAtBoundary(deepNested);
+  const elapsedNested = Date.now() - startedNested;
+  assert.equal(outNested, "[PRIVATE]");
+  assert.ok(elapsedNested < 1000, `expected linear-time nested scan, took ${elapsedNested}ms`);
+});

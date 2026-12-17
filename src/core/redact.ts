@@ -663,12 +663,76 @@ function collectReplacements(input: SecretBoundaryInput, context: SecretBoundary
   return replacements;
 }
 
+/** Stable replacement marker for user-authored `<private>...</private>` spans. */
+export const PRIVATE_REDACTION_MARKER = "[PRIVATE]";
+
+const PRIVATE_OPEN_TAG = "<private>";
+const PRIVATE_CLOSE_TAG = "</private>";
+
+function matchesAsciiTag(text: string, offset: number, lowerTag: string): boolean {
+  if (offset + lowerTag.length > text.length) return false;
+  for (let index = 0; index < lowerTag.length; index += 1) {
+    let code = text.charCodeAt(offset + index);
+    if (code >= 0x41 && code <= 0x5a) code += 0x20;
+    if (code !== lowerTag.charCodeAt(index)) return false;
+  }
+  return true;
+}
+
+/**
+ * Strip case-insensitive `<private>...</private>` spans in O(N) time without
+ * regex backtracking. Nested closed spans collapse into a single `[PRIVATE]`
+ * marker; unmatched opening or closing tags are left untouched so an unclosed
+ * `<private>` tag never drops unrelated trailing text.
+ */
+export function stripPrivateTags(text: string): string {
+  if (text.length < PRIVATE_OPEN_TAG.length + PRIVATE_CLOSE_TAG.length) return text;
+  const openStack: number[] = [];
+  const spans: Array<readonly [start: number, end: number]> = [];
+  let offset = 0;
+
+  while (offset < text.length) {
+    if (text.charCodeAt(offset) === 0x3c /* '<' */) {
+      if (matchesAsciiTag(text, offset, PRIVATE_OPEN_TAG)) {
+        openStack.push(offset);
+        offset += PRIVATE_OPEN_TAG.length;
+        continue;
+      }
+      if (matchesAsciiTag(text, offset, PRIVATE_CLOSE_TAG)) {
+        const start = openStack.pop();
+        if (start !== undefined) {
+          const end = offset + PRIVATE_CLOSE_TAG.length;
+          while (spans.length > 0 && spans[spans.length - 1]![0] >= start) {
+            spans.pop();
+          }
+          spans.push([start, end]);
+        }
+        offset += PRIVATE_CLOSE_TAG.length;
+        continue;
+      }
+    }
+    offset += 1;
+  }
+
+  if (spans.length === 0) return text;
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const [start, end] of spans) {
+    if (start > cursor) pieces.push(text.slice(cursor, start));
+    pieces.push(PRIVATE_REDACTION_MARKER);
+    cursor = end;
+  }
+  if (cursor < text.length) pieces.push(text.slice(cursor));
+  return pieces.join("");
+}
+
 /** Stable disclosure that a logical-record continuation was removed conservatively. */
 export const AMBIGUOUS_SECRET_CONTINUATION = "[redacted ambiguous continuation]";
 
 const SECRET_REDACTION_MARKERS = [
   ...SECRET_DEFINITIONS.map(({ replacementLabel }) => `[redacted ${replacementLabel}]`),
   AMBIGUOUS_SECRET_CONTINUATION,
+  PRIVATE_REDACTION_MARKER,
 ];
 
 /** A stored value with a redaction marker has lost information needed for comparison. */
@@ -707,7 +771,8 @@ function preserveLogicalControls(replacement: Replacement, input: SecretBoundary
  * know their input may be capped.
  */
 export function redactSecretsAtBoundary(text: string, options: SecretBoundaryOptions = {}): string {
-  const normalized = normalizeSecretBoundaryInput(text);
+  const withoutPrivate = stripPrivateTags(text);
+  const normalized = normalizeSecretBoundaryInput(withoutPrivate);
   const replacements = collectReplacements(normalized, {
     removedOffsets: normalized.removedOffsets,
     mayBeTruncated: options.mayBeTruncated,

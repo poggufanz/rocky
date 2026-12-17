@@ -1,8 +1,8 @@
 //! Parity check for the shared redaction vectors.
 
 use rocky_proto::redact::{
-    PROMPT_MAX_CHARS, PROMPT_SCAN_BYTES, TOOL_TEXT_SCAN_BYTES, bound_prompt, bound_tool_text,
-    redact_secrets_at_boundary,
+    PRIVATE_REDACTION_MARKER, PROMPT_MAX_CHARS, PROMPT_SCAN_BYTES, TOOL_TEXT_SCAN_BYTES,
+    bound_prompt, bound_tool_text, redact_secrets_at_boundary, strip_private_tags,
 };
 
 #[derive(serde::Deserialize)]
@@ -207,4 +207,47 @@ fn scrubs_truncated_pem_blocks_without_over_redacting_prose() {
     );
     let (bounded_prompt, _) = bound_prompt(&prompt);
     assert_eq!(bounded_prompt, "fix key:\n[redacted private key]");
+}
+
+#[test]
+fn strips_private_tags_across_multiline_nested_unclosed_and_mixed_inputs() {
+    assert_eq!(PRIVATE_REDACTION_MARKER, "[PRIVATE]");
+    assert_eq!(
+        strip_private_tags("before <PRIVATE>secret\nline2</PrIvAtE> after"),
+        "before [PRIVATE] after"
+    );
+    assert_eq!(
+        strip_private_tags("a <private>outer <private>inner</private> tail</private> b"),
+        "a [PRIVATE] b"
+    );
+    assert_eq!(
+        strip_private_tags("<private>outer <private>inner</private> tail"),
+        "<private>outer [PRIVATE] tail"
+    );
+    assert_eq!(
+        strip_private_tags("before <private>unclosed trailing log"),
+        "before <private>unclosed trailing log"
+    );
+
+    let (prompt, _) = bound_prompt(
+        "fix bug <private>customer SSN 123-45-6789</private> key AKIAABCDEFGHIJKLMNOP",
+    );
+    assert_eq!(prompt, "fix bug [PRIVATE] key [redacted aws access key]");
+
+    let (tool, _) = bound_tool_text("output <private>internal\nsecret</private> done");
+    assert_eq!(tool, "output [PRIVATE] done");
+
+    // Linear-time guard for pathological unclosed and deeply nested tags.
+    let many_unclosed = "<private>log ".repeat(25_000);
+    assert_eq!(
+        redact_secrets_at_boundary(&many_unclosed, false),
+        many_unclosed
+    );
+
+    let deep_nested = format!(
+        "{}payload{}",
+        "<private>".repeat(10_000),
+        "</private>".repeat(10_000)
+    );
+    assert_eq!(redact_secrets_at_boundary(&deep_nested, false), "[PRIVATE]");
 }
