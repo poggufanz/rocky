@@ -226,4 +226,154 @@ test("rocky search CLI subprocess finds rationale without stdout pollution", (t)
   assert.match(search.stderr, /rocky: Found 1 match in memory\./);
   assert.match(search.stderr, /\[rationale\]/);
   assert.match(search.stderr, /src\/tokens\/tokenize\.ts/);
+
+  const searchJson = spawnSync(
+    process.execPath,
+    [cli, "search", "--cwd", cwd, "--since", "1h", "--limit", "1", "--json", "endraw", "verbatim"],
+    { cwd, env, encoding: "utf8" },
+  );
+  assert.equal(searchJson.status, 0, searchJson.stderr);
+  assert.equal(searchJson.stderr, "", "rocky search --json must not write human prose to stderr");
+  assert.doesNotMatch(searchJson.stdout, /\u001b/u);
+  const items = JSON.parse(searchJson.stdout) as Array<{ kind: string; snippet: string }>;
+  assert.equal(items.length, 1);
+  assert.equal(items[0]!.kind, "rationale");
+  assert.match(items[0]!.snippet, /endraw/);
+});
+
+test("parseSearchArgs parses shared filter flags and rejects invalid values", () => {
+  const now = Date.UTC(2026, 4, 15, 12, 0, 0);
+  assert.deepEqual(
+    parseSearchArgs(
+      ["--cwd", "/repo", "--exit", "2", "--after", "2d", "--before", "1h", "--limit", "4", "--json", "cache"],
+      now,
+    ),
+    {
+      query: "cache",
+      limit: 4,
+      cwd: "/repo",
+      exit: 2,
+      after: now - 2 * 86_400_000,
+      before: now - 3_600_000,
+      json: true,
+    },
+  );
+
+  for (const bad of [
+    ["--limit", "-5", "q"],
+    ["--exit", "abc", "q"],
+    ["--since", "2026-02-30", "q"],
+    ["--after", "not-a-date", "q"],
+    ["--before", "0h", "q"],
+    ["--after", "2026-05-10", "--before", "2026-05-01", "q"],
+    ["--cwd", "", "q"],
+    ["q", "--json"],
+  ]) {
+    assert.throws(() => parseSearchArgs(bad, now), bad.join(" "));
+  }
+});
+
+test("searchCommand filters by --cwd, --exit, --after/--before and emits redacted ANSI-free --json", () => {
+  const now = 1_796_440_000_000;
+  const records: MemoryRecord[] = [
+    {
+      kind: "rationale",
+      id: "r-no-exit",
+      ts: now - 5 * 60_000,
+      v: 1,
+      cwd: "/repo-a",
+      agent: "human",
+      rationale_fidelity: "summary",
+      source: "human",
+      excerpt: "Cache adapter note without exitCode.",
+      files: ["src/cache.ts"],
+    },
+    {
+      kind: "failure",
+      id: "f-match",
+      ts: now - 20 * 60_000,
+      cwd: "/repo-a",
+      cmd: "npm test",
+      exitCode: 2,
+      fingerprint: "abcdef0123456789",
+      fingerprintV: 2,
+      signature: ["cache adapter failed"],
+      excerpt: "\u001b[31mCache adapter failed with key AKIAIOSFODNN7EXAMPLE\u001b[0m",
+    },
+    {
+      kind: "failure",
+      id: "f-old",
+      ts: now - 5 * 86_400_000,
+      cwd: "/repo-a",
+      cmd: "npm test",
+      exitCode: 2,
+      fingerprint: "abcdef0123456780",
+      fingerprintV: 2,
+      signature: ["cache adapter old failure"],
+      excerpt: "Cache adapter old failure",
+    },
+    {
+      kind: "failure",
+      id: "f-other-dir",
+      ts: now - 10 * 60_000,
+      cwd: "/repo-b",
+      cmd: "npm test",
+      exitCode: 2,
+      fingerprint: "abcdef0123456781",
+      fingerprintV: 2,
+      signature: ["cache adapter other dir"],
+      excerpt: "Cache adapter other dir",
+    },
+  ];
+
+  // --exit 2 excludes rationale (no exitCode), --cwd /repo-a excludes /repo-b, --since 1d excludes 5d-old record
+  const stdoutLines: string[] = [];
+  const stderrLines: string[] = [];
+  const code = searchCommand(
+    ["--cwd", "/repo-a/", "--exit", "2", "--since", "1d", "--before", "5m", "--json", "cache", "adapter"],
+    {
+      load: () => ({ records }),
+      say: (line) => stderrLines.push(line),
+      out: (line) => stderrLines.push(line),
+      head: (line) => stderrLines.push(line),
+      stdout: (line) => stdoutLines.push(line),
+      now,
+    },
+  );
+
+  assert.equal(code, 0);
+  assert.deepEqual(stderrLines, []);
+  assert.equal(stdoutLines.length, 1);
+  assert.doesNotMatch(stdoutLines[0]!, /\u001b/u);
+  assert.doesNotMatch(stdoutLines[0]!, /AKIAIOSFODNN7EXAMPLE/);
+
+  const hits = JSON.parse(stdoutLines[0]!) as Array<{ id: string; kind: string; exitCode?: number; snippet: string }>;
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]!.id, "f-match");
+  assert.equal(hits[0]!.kind, "failure");
+  assert.equal(hits[0]!.exitCode, 2);
+  assert.match(hits[0]!.snippet, /\[redacted /);
+
+  // Empty filter match with --json emits [] and exits 1 (memory is non-empty)
+  const missOut: string[] = [];
+  const missCode = searchCommand(["--exit", "99", "--json", "cache"], {
+    load: () => ({ records }),
+    say: () => undefined,
+    out: () => undefined,
+    stdout: (line) => missOut.push(line),
+    now,
+  });
+  assert.equal(missCode, 1);
+  assert.deepEqual(JSON.parse(missOut[0]!), []);
+
+  // Invalid date exits 2
+  const errSaid: string[] = [];
+  const badDateCode = searchCommand(["--before", "not-a-date", "cache"], {
+    load: () => ({ records }),
+    say: (line) => errSaid.push(line),
+    out: () => undefined,
+    now,
+  });
+  assert.equal(badDateCode, 2);
+  assert.match(errSaid[0]!, /--before must be a valid ISO date\/time or relative duration/);
 });

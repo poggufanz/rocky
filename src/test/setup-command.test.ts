@@ -214,6 +214,7 @@ function dependencies(
     runner?: ProcessRunner;
     shell?: string;
     bashHookInstalled?: boolean;
+    zshHookInstalled?: boolean;
     home?: string;
     env?: NodeJS.ProcessEnv;
     legacyVoiceSkills?: LegacyVoiceSkillServices;
@@ -228,6 +229,7 @@ function dependencies(
       env,
       isWsl: false,
       bashHookInstalled: options.bashHookInstalled,
+      zshHookInstalled: options.zshHookInstalled,
       fileExists: (path) => path === nodePath || path === entryPath,
     }),
     adapters,
@@ -1226,6 +1228,36 @@ test("Bash without installed ears prints next step but never installs hook", asy
   assert.equal(output.code, 0);
   assert.match(output.stderr, /rocky hook install/);
   assert.deepEqual(adapter.calls.map(({ method }) => method), ["configure"]);
+});
+
+test("Zsh without installed hook prints next step and omits it when already installed", async () => {
+  const adapter = new FakeAdapter("codex", {});
+  const withoutHook = await captureStderr(() => setup(["--yes"], dependencies([adapter], {
+    shell: "/bin/zsh",
+    zshHookInstalled: false,
+  })));
+
+  assert.equal(withoutHook.code, 0);
+  assert.match(withoutHook.stderr, /Next step: rocky hook install/);
+  assert.deepEqual(adapter.calls.map(({ method }) => method), ["configure"]);
+
+  const withHook = await captureStderr(() => setup(["--yes"], dependencies([adapter], {
+    shell: "/bin/zsh",
+    zshHookInstalled: true,
+  })));
+
+  assert.equal(withHook.code, 0);
+  assert.doesNotMatch(withHook.stderr, /Next step: rocky hook install/);
+});
+
+test("Fish does not print the Bash/Zsh hook install next step", async () => {
+  const adapter = new FakeAdapter("codex", {});
+  const output = await captureStderr(() => setup(["--yes"], dependencies([adapter], {
+    shell: "/usr/bin/fish",
+  })));
+
+  assert.equal(output.code, 0);
+  assert.doesNotMatch(output.stderr, /Next step: rocky hook install/);
 });
 
 test("setup honors process ROCKY_HOME when no explicit dependency override is supplied", async () => {

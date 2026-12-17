@@ -152,6 +152,15 @@ export function removeHookBlockBytes(content: Buffer): Buffer {
 }
 
 /**
+ * The Zsh hook line, matching the Bash line's default-with-override for
+ * `ROCKY_HOME` and "only source if the file exists" safety.
+ */
+export const ZSH_HOOK_LINE =
+  '[ -f "${ROCKY_HOME:-$HOME/.rocky}/rocky-hook.zsh" ] && . "${ROCKY_HOME:-$HOME/.rocky}/rocky-hook.zsh"';
+
+export const zshHookBlockCodec = createHookBlockCodec(ZSH_HOOK_LINE);
+
+/**
  * The PowerShell hook line, one physical line so the byte-parser story above
  * stays as simple as the Bash one. Same default-with-override for
  * `ROCKY_HOME`, same "only source if the file exists" safety as the Bash

@@ -68,6 +68,10 @@ function bashrcSandbox(t: TestContext): BashrcSandbox {
     USERPROFILE: process.env.USERPROFILE,
     ROCKY_HOME: process.env.ROCKY_HOME,
     ROCKY_TEST_POWERSHELL_HOSTS: process.env.ROCKY_TEST_POWERSHELL_HOSTS,
+    SHELL: process.env.SHELL,
+    ZDOTDIR: process.env.ZDOTDIR,
+    ZSH_VERSION: process.env.ZSH_VERSION,
+    FISH_VERSION: process.env.FISH_VERSION,
   };
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -75,6 +79,10 @@ function bashrcSandbox(t: TestContext): BashrcSandbox {
   // This sandbox exercises bashrc only — see the identical note in
   // hook-block.test.ts's bashrcSandbox.
   process.env.ROCKY_TEST_POWERSHELL_HOSTS = "[]";
+  process.env.SHELL = "/bin/bash";
+  delete process.env.ZDOTDIR;
+  delete process.env.ZSH_VERSION;
+  delete process.env.FISH_VERSION;
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];

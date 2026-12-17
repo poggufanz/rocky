@@ -12,6 +12,7 @@
 import { describeMemoryCoverage } from "../core/coverage.js";
 import {
   isCompleteMemoryCoverage,
+  isLifecycleRationaleSource,
   isOperationalMemoryRecord,
   loadMemoryChecked,
   type MemoryCoverage,
@@ -22,12 +23,20 @@ import {
   type KnowledgeSearchHit,
   type KnowledgeSearchQuery,
 } from "../core/memory-query.js";
+import { sanitizeTestimony } from "../core/redact.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { truncateUtf8 } from "../mcp/privacy.js";
 import { detail, elapsed, heading, isVerbose, say } from "../ui/rocky.js";
 import { safeTerminalLine } from "../ui/sanitize.js";
 import { CliUsageError, reportCliUsage } from "./cli-args.js";
 import { rationaleStandingNotes, rationaleTierLabel, REPO_INVARIANT_EVIDENCE } from "./dictionary.js";
+import {
+  consumeQueryFilterOption,
+  createQueryFilterMatcher,
+  hasRecordQueryFilters,
+  validateQueryFilters,
+  type QueryFilters,
+} from "./query-filters.js";
 
 export type SearchKind = NonNullable<KnowledgeSearchQuery["kind"]>;
 
@@ -48,9 +57,9 @@ const MAX_SNIPPET_BYTES = 440;
 const MAX_FILES_DISPLAY_BYTES = 220;
 
 export const SEARCH_USAGE =
-  "rocky search [--kind failure|fix|triple|note|rationale|explain] [--limit 1..20] [--all] [--] <query...>";
+  "rocky search [--kind failure|fix|triple|note|rationale|explain] [--cwd <path>] [--exit <code>] [--since|--after <time>] [--before <time>] [--limit 1..20] [--all] [--json] [--] <query...>";
 
-export interface ParsedSearchArgs {
+export interface ParsedSearchArgs extends Omit<QueryFilters, "limit"> {
   query: string;
   kind?: SearchKind;
   limit: number;
@@ -63,15 +72,17 @@ export interface SearchCommandDeps {
   say?: (line: string) => void;
   out?: (line: string) => void;
   head?: (line: string) => void;
+  stdout?: (line: string) => void;
   now?: number;
 }
 
-export function parseSearchArgs(argv: readonly string[]): ParsedSearchArgs {
+export function parseSearchArgs(argv: readonly string[], now = Date.now()): ParsedSearchArgs {
   let terminated = false;
   let kind: SearchKind | undefined;
-  let limit: number | undefined;
   let all = false;
+  const filters: QueryFilters = {};
   const query: string[] = [];
+  const createError = (message: string): CliUsageError => new CliUsageError(message, SEARCH_USAGE);
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!;
@@ -81,53 +92,50 @@ export function parseSearchArgs(argv: readonly string[]): ParsedSearchArgs {
     }
     if (!terminated && token === "--kind") {
       if (kind !== undefined || query.length > 0) {
-        throw new CliUsageError("unexpected option: --kind", SEARCH_USAGE);
+        throw createError("unexpected option: --kind");
       }
       const value = argv[i + 1];
       if (value === undefined || !SEARCH_KINDS.has(value)) {
-        throw new CliUsageError(
-          "--kind must be one of failure, fix, triple, note, rationale, explain",
-          SEARCH_USAGE,
-        );
+        throw createError("--kind must be one of failure, fix, triple, note, rationale, explain");
       }
       kind = value as SearchKind;
       i += 1;
       continue;
     }
-    if (!terminated && token === "--limit") {
-      if (limit !== undefined || query.length > 0) {
-        throw new CliUsageError("unexpected option: --limit", SEARCH_USAGE);
-      }
-      const value = argv[i + 1];
-      if (value === undefined || !/^\d+$/u.test(value)) {
-        throw new CliUsageError(`--limit must be an integer from ${MIN_LIMIT} to ${MAX_LIMIT}`, SEARCH_USAGE);
-      }
-      const parsed = Number(value);
-      if (!Number.isSafeInteger(parsed) || parsed < MIN_LIMIT || parsed > MAX_LIMIT) {
-        throw new CliUsageError(`--limit must be an integer from ${MIN_LIMIT} to ${MAX_LIMIT}`, SEARCH_USAGE);
-      }
-      limit = parsed;
-      i += 1;
-      continue;
-    }
     if (!terminated && token === "--all") {
       if (all || query.length > 0) {
-        throw new CliUsageError("unexpected option: --all", SEARCH_USAGE);
+        throw createError("unexpected option: --all");
       }
       all = true;
       continue;
     }
+    if (!terminated && query.length === 0) {
+      const consumed = consumeQueryFilterOption(argv, i, filters, {
+        minLimit: MIN_LIMIT,
+        maxLimit: MAX_LIMIT,
+        now,
+        createError,
+      });
+      if (consumed > 0) {
+        i += consumed - 1;
+        continue;
+      }
+    }
     if (!terminated && token.startsWith("-")) {
-      throw new CliUsageError(`unexpected option: ${token}`, SEARCH_USAGE);
+      throw createError(`unexpected option: ${token}`);
     }
     query.push(token);
   }
 
+  validateQueryFilters(filters, createError);
+
+  const { limit, ...extraFilters } = filters;
   return {
     query: query.join(" ").trim(),
     ...(kind === undefined ? {} : { kind }),
     limit: limit ?? DEFAULT_LIMIT,
     ...(all ? { all: true as const } : {}),
+    ...extraFilters,
   };
 }
 
@@ -167,14 +175,47 @@ function formatMeta(hit: KnowledgeSearchHit, now: number): string {
   return `    ${terminalSafe(line, MAX_OUTPUT_LINE_BYTES - 4)}`;
 }
 
+function recordCwd(record: MemoryRecord | undefined): string | undefined {
+  if (record === undefined) return undefined;
+  return "cwd" in record && typeof record.cwd === "string" ? record.cwd : undefined;
+}
+
+function recordExitCode(record: MemoryRecord | undefined): number | undefined {
+  if (record === undefined) return undefined;
+  return "exitCode" in record && typeof record.exitCode === "number" ? record.exitCode : undefined;
+}
+
+function formatSearchJsonHit(hit: KnowledgeSearchHit, sourceRecord: MemoryRecord | undefined): Record<string, unknown> {
+  const cwd = recordCwd(sourceRecord);
+  const exitCode = recordExitCode(sourceRecord);
+  return {
+    id: hit.id,
+    ts: hit.ts,
+    kind: hit.kind,
+    snippet: sanitizeTestimony(hit.snippet),
+    score: hit.score,
+    ...(cwd === undefined ? {} : { cwd: sanitizeTestimony(cwd) }),
+    ...(exitCode === undefined ? {} : { exitCode }),
+    ...(hit.source === undefined ? {} : { source: sanitizeTestimony(hit.source) }),
+    ...(hit.agent === undefined ? {} : { agent: hit.agent }),
+    ...(hit.filesCovered === undefined ? {} : { filesCovered: hit.filesCovered.map((file) => sanitizeTestimony(file)) }),
+    ...(hit.tier === undefined ? {} : { tier: hit.tier }),
+    ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
+  };
+}
+
 export function searchCommand(argv: readonly string[], deps: SearchCommandDeps = {}): number {
   const speak = deps.say ?? say;
   const support = deps.out ?? detail;
   const head = deps.head ?? heading;
+  const writeStdout = deps.stdout ?? ((line: string) => {
+    process.stdout.write(`${line}\n`);
+  });
+  const now = deps.now ?? Date.now();
 
   let parsed: ParsedSearchArgs;
   try {
-    parsed = parseSearchArgs(argv);
+    parsed = parseSearchArgs(argv, now);
   } catch (error) {
     const code = reportCliUsage(error, speak, support);
     if (code !== undefined) return code;
@@ -187,7 +228,6 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
     return 2;
   }
 
-  const now = deps.now ?? Date.now();
   let records: readonly MemoryRecord[];
   let coverage: MemoryCoverage | undefined;
   try {
@@ -208,19 +248,52 @@ export function searchCommand(argv: readonly string[], deps: SearchCommandDeps =
 
   const incomplete = coverage !== undefined && !isCompleteMemoryCoverage(coverage);
   const includeAll = parsed.all === true;
-  const { hits, hiddenStale } = searchKnowledgeWithStanding(records, {
+  const hasFilters = hasRecordQueryFilters(parsed);
+  const matchRecord = hasFilters ? createQueryFilterMatcher(parsed) : undefined;
+  const queryRecords = matchRecord === undefined
+    ? records
+    : records.filter((record) => (
+      (record.kind === "rationale" && isLifecycleRationaleSource(record.source))
+      || matchRecord({
+        ts: record.ts,
+        cwd: recordCwd(record),
+        exitCode: recordExitCode(record),
+      })
+    ));
+  const searchCwd = parsed.cwd ?? process.cwd();
+  const standing = searchKnowledgeWithStanding(queryRecords, {
     query: parsed.query,
     ...(parsed.kind === undefined ? {} : { kind: parsed.kind }),
     limit: parsed.limit,
     now,
-    cwd: process.cwd(),
+    cwd: searchCwd,
     includeAll,
   });
+  const hits = matchRecord === undefined
+    ? standing.hits
+    : standing.hits.filter((hit) => (
+      hit.tier !== "repo-invariant"
+      || matchRecord({ ts: hit.ts, cwd: searchCwd })
+    ));
+  const { hiddenStale } = standing;
   const sayHiddenStale = (): void => {
     if (hiddenStale > 0 && !includeAll) {
       speak(terminalSafe(hiddenStaleSearchLine(hiddenStale, parsed.query), MAX_OUTPUT_LINE_BYTES));
     }
   };
+
+  if (parsed.json === true) {
+    if (hits.length === 0) {
+      writeStdout("[]");
+      if (hiddenStale > 0 && !includeAll) return 1;
+      if (incomplete) return 1;
+      const hasOperational = records.some((record) => isOperationalMemoryRecord(record, now));
+      return hasOperational ? 1 : 0;
+    }
+    const recordById = new Map(records.map((record) => [record.id, record]));
+    writeStdout(JSON.stringify(hits.map((hit) => formatSearchJsonHit(hit, recordById.get(hit.id)))));
+    return 0;
+  }
 
   if (incomplete && coverage !== undefined) {
     support(coverageLine(coverage, records.length));

@@ -3,12 +3,12 @@
  *
  * This file owns:
  *  - hidden handlers `_hookfail` / `_hooksuccess`, spawned in the background
- *    by rocky-hook.bash and rocky-hook.ps1 (stderr discarded — they speak
- *    over the console device: `/dev/tty` on POSIX, `\\.\CON` on native
- *    Windows, see `ui/rocky.ts`)
- *  - `rocky hook install|uninstall|status` for both Bash (`.bashrc`) and
- *    PowerShell (`$PROFILE`, both Windows PowerShell and PowerShell 7 when
- *    detected)
+ *    by rocky-hook.bash, rocky-hook.zsh, and rocky-hook.ps1 (stderr discarded
+ *    — they speak over the console device: `/dev/tty` on POSIX, `\\.\CON` on
+ *    native Windows, see `ui/rocky.ts`)
+ *  - `rocky hook install|uninstall|status` dispatched through a typed
+ *    shell-adapter registry (`bash`, `zsh`, `powershell`) with graceful
+ *    unsupported-shell handling for Fish
  *
  * `.bashrc`/`$PROFILE` are user startup state: every mutation goes through
  * the strict byte parser in `core/hook-block.ts` and the recoverable
@@ -25,7 +25,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { CANCEL_CODES } from "../core/exec.js";
@@ -37,6 +37,7 @@ import {
   classifyHookBlock,
   powershellHookBlockCodec,
   removeHookBlockBytes,
+  zshHookBlockCodec,
 } from "../core/hook-block.js";
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
@@ -370,15 +371,43 @@ function bashrcPath(): string {
   return join(homedir(), ".bashrc");
 }
 
-/** The bare label the bash caller passes through the shared target machinery. */
+/** Resolve the Zsh startup file: `$ZDOTDIR/.zshrc` when ZDOTDIR is set, else `~/.zshrc`. */
+export function zshrcPath(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+  const zdotdir = env.ZDOTDIR;
+  if (typeof zdotdir === "string" && zdotdir.trim().length > 0) {
+    return join(zdotdir, ".zshrc");
+  }
+  return join(home, ".zshrc");
+}
+
+/** The bare labels the POSIX callers pass through the shared target machinery. */
 const BASHRC_LABEL = "bashrc";
+const ZSHRC_LABEL = "zshrc";
 
 /**
  * How a sentence names a target. Detail lines (`label: path`) keep the bare
  * label; prose writes the startup file the way people do, with its dot.
  */
 function targetName(label: string): string {
-  return label === BASHRC_LABEL ? ".bashrc" : label;
+  if (label === BASHRC_LABEL) return ".bashrc";
+  if (label === ZSHRC_LABEL) return ".zshrc";
+  return label;
+}
+
+/** Normalize the active shell name from environment variables (`SHELL`, `FISH_VERSION`). */
+export function detectedShellName(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (typeof env.FISH_VERSION === "string" && env.FISH_VERSION.length > 0) return "fish";
+  const shell = env.SHELL;
+  if (typeof shell !== "string" || shell.trim().length === 0) return undefined;
+  const base = basename(shell.trim()).toLowerCase();
+  return base.endsWith(".exe") ? base.slice(0, -4) : base;
+}
+
+/** True when the current environment indicates an active or configured Zsh shell. */
+export function isZshDetected(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): boolean {
+  if (typeof env.ZSH_VERSION === "string" && env.ZSH_VERSION.length > 0) return true;
+  if (detectedShellName(env) === "zsh") return true;
+  return pathExists(zshrcPath(env, home));
 }
 
 function assetDir(): string {
@@ -1348,43 +1377,199 @@ function statusPowerShellHost(host: PowerShellHost): number {
   return 0;
 }
 
-/**
- * Bash runs unconditionally, then every detected PowerShell host runs
- * unconditionally too — a stop or refusal on one target never skips another
- * (each target is independent; a user with two shells expects the hook checked
- * in both, not an early exit after the first). Exit code aggregation keeps
- * the Bash-only exit code byte-for-byte where it already was: every existing
- * bash-focused test suppresses PowerShell-host detection entirely (see
- * `testOverridePowerShellHosts`), so `hosts` is always empty there and these
- * loops are no-ops, leaving `bashExit` as the sole determinant exactly as
- * before this generalization.
- */
-export function hookInstall(): number {
-  const bashExit = runBashHookInstall();
-  let hostsFailed = false;
-  for (const host of detectPowerShellHosts()) {
-    if (installPowerShellHost(host) !== 0) hostsFailed = true;
+const ZSH_ASSET = "rocky-hook.zsh";
+
+function runZshHookInstall(): number {
+  if (!existsSync(join(assetDir(), ZSH_ASSET))) {
+    say(`A hook file is missing from the install: ${ZSH_ASSET}. The install is incomplete.`);
+    return 1;
   }
-  if (bashExit !== 0) return bashExit;
-  return hostsFailed ? 1 : 0;
+
+  const rc = zshrcPath();
+  const label = ZSHRC_LABEL;
+  const preparation = prepareTarget(rc, label);
+  if (preparation.status === "stop") return preparation.exit;
+  const classification = zshHookBlockCodec.classify(preparation.snapshot.bytes);
+  if (classification === "corrupt") return reportCorruptBlock(rc, label);
+
+  let recoveryPath: string | undefined;
+  const zshrcPublished = classification === "absent";
+  if (zshrcPublished) {
+    const published = publishTarget(
+      rc,
+      label,
+      zshHookBlockCodec.add(preparation.snapshot.bytes),
+      preparation.snapshot.prior,
+    );
+    if (published.exit !== 0) return published.exit;
+    recoveryPath = published.recoveryPath;
+  }
+
+  const home = rockyHome();
+  try {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    copyFileSync(join(assetDir(), ZSH_ASSET), join(home, ZSH_ASSET));
+  } catch {
+    return reportRockyHomeWriteFailure(rc, label, recoveryPath, zshrcPublished);
+  }
+
+  say("Hook installed in Zsh. Open a new shell to activate it.");
+  detail(`hook:  ${join(home, ZSH_ASSET)}`);
+  if (recoveryPath !== undefined) reportRetainedCopy(label, recoveryPath);
+  say("Set ROCKY_OFF=1 to turn the hook off.");
+  return 0;
+}
+
+function runZshHookUninstall(): number {
+  const rc = zshrcPath();
+  const label = ZSHRC_LABEL;
+  const preparation = prepareTarget(rc, label);
+  if (preparation.status === "stop") return preparation.exit;
+  const classification = zshHookBlockCodec.classify(preparation.snapshot.bytes);
+  if (classification === "corrupt") return reportCorruptBlock(rc, label);
+  if (classification === "absent") {
+    say("No hook installed in Zsh. Nothing to remove.");
+    return 0;
+  }
+  const published = publishTarget(
+    rc,
+    label,
+    zshHookBlockCodec.remove(preparation.snapshot.bytes),
+    preparation.snapshot.prior,
+  );
+  if (published.exit !== 0) return published.exit;
+  say(`Hook removed from Zsh. Memory stays in ${rockyHome()}.`);
+  if (published.recoveryPath !== undefined) reportRetainedCopy(label, published.recoveryPath);
+  return 0;
+}
+
+function runZshHookStatus(): number {
+  const rc = zshrcPath();
+  const label = ZSHRC_LABEL;
+  const preparation = prepareTarget(rc, label);
+  if (preparation.status === "stop") return preparation.exit;
+  const classification = zshHookBlockCodec.classify(preparation.snapshot.bytes);
+  if (classification === "corrupt") return reportCorruptBlock(rc, label);
+  if (classification !== "managed") {
+    say("Zsh: not installed. Run rocky hook install to enable it.");
+    return 0;
+  }
+  const hookFile = join(rockyHome(), ZSH_ASSET);
+  let version: string;
+  try {
+    version = existsSync(hookFile)
+      ? /ROCKY_HOOK_VERSION="([^"]+)"/.exec(readFileSync(hookFile, "utf8"))?.[1] ?? "unknown"
+      : "missing";
+  } catch {
+    say("Zsh: installed, but the rocky home folder could not be checked.");
+    detail(`${label}: ${rc}`);
+    return 1;
+  }
+  say(`Zsh: installed, hook version ${version}.`);
+  const stale = hookStaleLine(version);
+  if (stale) say(stale);
+  return 0;
+}
+
+function runPowerShellHookInstall(): number {
+  let failed = false;
+  for (const host of detectPowerShellHosts()) {
+    if (installPowerShellHost(host) !== 0) failed = true;
+  }
+  return failed ? 1 : 0;
+}
+
+function runPowerShellHookUninstall(): number {
+  let failed = false;
+  for (const host of detectPowerShellHosts()) {
+    if (uninstallPowerShellHost(host) !== 0) failed = true;
+  }
+  return failed ? 1 : 0;
+}
+
+function runPowerShellHookStatus(): number {
+  let failed = false;
+  for (const host of detectPowerShellHosts()) {
+    if (statusPowerShellHost(host) !== 0) failed = true;
+  }
+  return failed ? 1 : 0;
+}
+
+export type ShellAdapterId = "bash" | "zsh" | "powershell";
+
+export interface ShellHookAdapter {
+  readonly id: ShellAdapterId;
+  /** Whether this shell adapter should run in the current environment. */
+  detect(): boolean;
+  install(): number;
+  uninstall(): number;
+  status(): number;
+}
+
+/**
+ * Typed per-shell adapter table. New shells (such as Fish) plug in here
+ * without changing the dispatch loop or transaction engine.
+ */
+export const SHELL_HOOK_ADAPTERS: Readonly<Record<ShellAdapterId, ShellHookAdapter>> = Object.freeze({
+  bash: Object.freeze({
+    id: "bash",
+    detect: () => true,
+    install: runBashHookInstall,
+    uninstall: runBashHookUninstall,
+    status: runBashHookStatus,
+  }),
+  zsh: Object.freeze({
+    id: "zsh",
+    detect: () => isZshDetected(),
+    install: runZshHookInstall,
+    uninstall: runZshHookUninstall,
+    status: runZshHookStatus,
+  }),
+  powershell: Object.freeze({
+    id: "powershell",
+    detect: () => process.platform === "win32" || process.env.ROCKY_TEST_POWERSHELL_HOSTS !== undefined,
+    install: runPowerShellHookInstall,
+    uninstall: runPowerShellHookUninstall,
+    status: runPowerShellHookStatus,
+  }),
+});
+
+const SHELL_ADAPTER_ORDER: readonly ShellAdapterId[] = Object.freeze(["bash", "zsh", "powershell"]);
+
+type HookAction = "install" | "uninstall" | "status";
+
+/**
+ * Dispatch `install`, `uninstall`, or `status` across all active shell
+ * adapters. Invoking from Fish fails gracefully with a clear unsupported-shell
+ * message instead of silently editing `.bashrc`.
+ *
+ * Each detected adapter runs independently so a stop or refusal on one target
+ * never skips another. Exit codes preserve the first non-zero adapter exit.
+ */
+function runHookAction(action: HookAction): number {
+  if (detectedShellName() === "fish") {
+    say("Fish shell hook is not supported yet. Nothing was changed.");
+    return 1;
+  }
+
+  let firstFailure: number | undefined;
+  for (const id of SHELL_ADAPTER_ORDER) {
+    const adapter = SHELL_HOOK_ADAPTERS[id];
+    if (!adapter.detect()) continue;
+    const exit = adapter[action]();
+    if (exit !== 0 && firstFailure === undefined) firstFailure = exit;
+  }
+  return firstFailure ?? 0;
+}
+
+export function hookInstall(): number {
+  return runHookAction("install");
 }
 
 export function hookUninstall(): number {
-  const bashExit = runBashHookUninstall();
-  let hostsFailed = false;
-  for (const host of detectPowerShellHosts()) {
-    if (uninstallPowerShellHost(host) !== 0) hostsFailed = true;
-  }
-  if (bashExit !== 0) return bashExit;
-  return hostsFailed ? 1 : 0;
+  return runHookAction("uninstall");
 }
 
 export function hookStatus(): number {
-  const bashExit = runBashHookStatus();
-  let hostsFailed = false;
-  for (const host of detectPowerShellHosts()) {
-    if (statusPowerShellHost(host) !== 0) hostsFailed = true;
-  }
-  if (bashExit !== 0) return bashExit;
-  return hostsFailed ? 1 : 0;
+  return runHookAction("status");
 }

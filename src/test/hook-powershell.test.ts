@@ -136,6 +136,10 @@ function powerShellSandbox(t: TestContext, policy?: string): PowerShellSandbox {
     USERPROFILE: process.env.USERPROFILE,
     ROCKY_HOME: process.env.ROCKY_HOME,
     ROCKY_TEST_POWERSHELL_HOSTS: process.env.ROCKY_TEST_POWERSHELL_HOSTS,
+    SHELL: process.env.SHELL,
+    ZDOTDIR: process.env.ZDOTDIR,
+    ZSH_VERSION: process.env.ZSH_VERSION,
+    FISH_VERSION: process.env.FISH_VERSION,
   };
   process.env.HOME = home;
   process.env.USERPROFILE = home;
@@ -143,6 +147,10 @@ function powerShellSandbox(t: TestContext, policy?: string): PowerShellSandbox {
   process.env.ROCKY_TEST_POWERSHELL_HOSTS = JSON.stringify([
     { label: "Windows PowerShell", profile, version: "5.1.26100.9168", ...(policy === undefined ? {} : { policy }) },
   ]);
+  process.env.SHELL = "/bin/bash";
+  delete process.env.ZDOTDIR;
+  delete process.env.ZSH_VERSION;
+  delete process.env.FISH_VERSION;
   t.after(() => {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];

@@ -23,6 +23,7 @@ test("copy-assets copies only LF shell assets through Node", (t) => {
   mkdirSync(source, { recursive: true });
   writeFileSync(join(source, "z.sh"), "z\n", "utf8");
   writeFileSync(join(source, "a.bash"), "a\n", "utf8");
+  writeFileSync(join(source, "m.zsh"), "m\n", "utf8");
   writeFileSync(join(source, "ignored.txt"), "no\n", "utf8");
 
   const result = spawnSync(process.execPath, [
@@ -33,6 +34,7 @@ test("copy-assets copies only LF shell assets through Node", (t) => {
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(join(destination, "a.bash"), "utf8"), "a\n");
+  assert.equal(readFileSync(join(destination, "m.zsh"), "utf8"), "m\n");
   assert.equal(readFileSync(join(destination, "z.sh"), "utf8"), "z\n");
   assert.throws(() => readFileSync(join(destination, "ignored.txt"), "utf8"));
 
@@ -44,6 +46,17 @@ test("copy-assets copies only LF shell assets through Node", (t) => {
   ], { encoding: "utf8" });
   assert.notEqual(rejected.status, 0);
   assert.match(rejected.stderr, /shell asset contains CR: bad\.sh/);
+});
+
+test(".gitattributes pins every shell asset extension to LF for Windows checkouts", () => {
+  const attrs = readFileSync(join(repoRoot, ".gitattributes"), "utf8");
+  for (const ext of [".sh", ".bash", ".zsh", ".ps1"]) {
+    assert.match(
+      attrs,
+      new RegExp(`^\\*\\${ext}\\s+text\\s+eol=lf\\r?$`, "m"),
+      `.gitattributes must pin *${ext} to eol=lf so core.autocrlf=true on Windows does not inject CR`,
+    );
+  }
 });
 
 test("shell assets pass Bash syntax when Bash is available", (t) => {
