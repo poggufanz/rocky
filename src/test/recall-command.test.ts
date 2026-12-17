@@ -561,3 +561,139 @@ test("recall shows the decisive error line of a failure rocky really stored", as
   assert.equal(output.code, 0);
   assert.match(output.stderr, /Missing script: "build"/);
 });
+
+test("parseRecallArgs parses shared filters and rejects invalid filter values", () => {
+  const now = Date.UTC(2026, 4, 15, 12, 0, 0);
+  assert.deepEqual(
+    parseRecallArgs(
+      ["--cwd", "/tmp/work", "--exit", "2", "--since", "24h", "--before", "1h", "--limit", "4", "--json", "build", "error"],
+      now,
+    ),
+    {
+      useAi: false,
+      query: "build error",
+      cwd: "/tmp/work",
+      exit: 2,
+      after: now - 24 * 3_600_000,
+      before: now - 3_600_000,
+      limit: 4,
+      json: true,
+    },
+  );
+  assert.deepEqual(
+    parseRecallArgs(["--after", "2026-05-01T00:00:00Z", "timeout"], now),
+    {
+      useAi: false,
+      query: "timeout",
+      after: Date.UTC(2026, 4, 1, 0, 0, 0),
+    },
+  );
+
+  for (const bad of [
+    ["--limit", "-3", "err"],
+    ["--limit", "0", "err"],
+    ["--limit", "51", "err"],
+    ["--exit", "nope", "err"],
+    ["--since", "2026-02-30", "err"],
+    ["--after", "bad-date", "err"],
+    ["--before", "0d", "err"],
+    ["--since", "1h", "--after", "2h", "err"],
+    ["--after", "2026-05-10", "--before", "2026-05-01", "err"],
+    ["--cwd", "   ", "err"],
+  ]) {
+    assert.throws(() => parseRecallArgs(bad, now), bad.join(" "));
+  }
+});
+
+test("recall applies --cwd, --exit, --after/--before, --limit, and emits redacted ANSI-free --json", async () => {
+  const now = 1_750_000_000_000;
+  const h1: RecallHit = {
+    failure: {
+      kind: "failure",
+      id: "f1",
+      ts: now - 30 * 60_000,
+      cwd: "/tmp/app-a",
+      cmd: "npm test \u001b[31msecret=ghp_123456789012345678901234567890123456\u001b[0m",
+      exitCode: 2,
+      fingerprint: "fp-1",
+      signature: ["error-1"],
+      excerpt: "\u001b[31mError: token=AKIAIOSFODNN7EXAMPLE failed\u001b[0m",
+    },
+    score: 0.9,
+  };
+  const h2: RecallHit = {
+    failure: {
+      kind: "failure",
+      id: "f2",
+      ts: now - 3 * 86_400_000,
+      cwd: "/tmp/app-a",
+      cmd: "npm test old",
+      exitCode: 2,
+      fingerprint: "fp-2",
+      signature: ["error-2"],
+      excerpt: "Error: old failure",
+    },
+    score: 0.8,
+  };
+  const h3: RecallHit = {
+    failure: {
+      kind: "failure",
+      id: "f3",
+      ts: now - 10 * 60_000,
+      cwd: "/tmp/app-b",
+      cmd: "npm test other",
+      exitCode: 1,
+      fingerprint: "fp-3",
+      signature: ["error-3"],
+      excerpt: "Error: wrong dir and exit",
+    },
+    score: 0.7,
+  };
+
+  const source = memoryReturning([h1, h2, h3]);
+  const noAi: RecallWithAiPort = { async run() { throw new Error("AI must not run without --ai"); } };
+
+  const output = await captureStderr(() => recall(
+    ["--cwd", "/tmp/app-a/", "--exit", "2", "--after", "1d", "--before", "5m", "--limit", "1", "--json", "error"],
+    { memory: source.memory, recallWithAi: noAi, now },
+  ));
+
+  assert.equal(output.code, 0);
+  assert.equal(output.stderr, "");
+  assert.doesNotMatch(output.stdout, /\u001b/u);
+  assert.doesNotMatch(output.stdout, /ghp_1234567890/);
+  assert.doesNotMatch(output.stdout, /AKIAIOSFODNN7EXAMPLE/);
+
+  const parsed = JSON.parse(output.stdout) as Array<{ id: string; exitCode: number; cmd: string; excerpt: string }>;
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]!.id, "f1");
+  assert.equal(parsed[0]!.exitCode, 2);
+  assert.match(parsed[0]!.cmd, /\[redacted /);
+  assert.match(parsed[0]!.excerpt, /\[redacted /);
+
+  // No match with --json emits [] and exits 1
+  const miss = await captureStderr(() => recall(
+    ["--exit", "99", "--json", "error"],
+    { memory: source.memory, recallWithAi: noAi, now },
+  ));
+  assert.equal(miss.code, 1);
+  assert.equal(miss.stderr, "");
+  assert.deepEqual(JSON.parse(miss.stdout), []);
+
+  // Invalid flags exit 2 with concise error
+  const badLimit = await captureStderr(() => recall(["--limit", "-1", "error"], {
+    memory: source.memory,
+    recallWithAi: noAi,
+    now,
+  }));
+  assert.equal(badLimit.code, 2);
+  assert.match(badLimit.stderr, /--limit must be an integer/);
+
+  const badDate = await captureStderr(() => recall(["--since", "not-a-date", "error"], {
+    memory: source.memory,
+    recallWithAi: noAi,
+    now,
+  }));
+  assert.equal(badDate.code, 2);
+  assert.match(badDate.stderr, /--since must be a valid ISO date\/time or relative duration/);
+});

@@ -12,23 +12,38 @@ import { createRecallAiPort, formatModelExplanation, singleFlightRecallAi } from
 import { describeMemoryCoverage } from "../core/coverage.js";
 import { createMemoryQueries, fixFromElsewhere, loadDurableMemorySnapshot, queryRecall, queryRecentFailures, type MemoryQueries, type RecallHit } from "../core/memory-query.js";
 import { isCompleteMemoryCoverage, linkBasisRank, type MemoryCoverage } from "../core/memory-read.js";
+import { sanitizeMultilineBlock, sanitizeTestimony } from "../core/redact.js";
 import { resolveRockyPaths } from "../core/state-paths.js";
 import { ago, detail, gapSpan, heading, isVerbose, phrase, phraseForAct, say } from "../ui/rocky.js";
 import { safeTerminalBlock, safeTerminalLine } from "../ui/sanitize.js";
+import {
+  consumeQueryFilterOption,
+  createQueryFilterMatcher,
+  hasRecordQueryFilters,
+  validateQueryFilters,
+  type QueryFilters,
+} from "./query-filters.js";
 
-export type ParsedRecall = { useAi: boolean; query: string };
+const RECALL_MIN_LIMIT = 1;
+const RECALL_MAX_LIMIT = 50;
+
+export type ParsedRecall = { useAi: boolean; query: string } & QueryFilters;
 
 export interface RecallDependencies {
   memory: MemoryQueries;
   recallWithAi: RecallWithAiPort;
+  now?: number;
+  stdout?: (line: string) => void;
 }
 
-export function parseRecallArgs(argv: readonly string[]): ParsedRecall {
+export function parseRecallArgs(argv: readonly string[], now = Date.now()): ParsedRecall {
   let useAi = false;
   let parsingOptions = true;
+  const filters: QueryFilters = {};
   const query: string[] = [];
 
-  for (const token of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
     if (parsingOptions && token === "--") {
       parsingOptions = false;
       continue;
@@ -38,12 +53,25 @@ export function parseRecallArgs(argv: readonly string[]): ParsedRecall {
       useAi = true;
       continue;
     }
+    if (parsingOptions) {
+      const consumed = consumeQueryFilterOption(argv, i, filters, {
+        minLimit: RECALL_MIN_LIMIT,
+        maxLimit: RECALL_MAX_LIMIT,
+        now,
+      });
+      if (consumed > 0) {
+        i += consumed - 1;
+        continue;
+      }
+    }
     if (parsingOptions && token.startsWith("--")) throw new Error(`unknown option: ${token}`);
     parsingOptions = false;
     query.push(token);
   }
 
-  return { useAi, query: query.join(" ") };
+  validateQueryFilters(filters);
+
+  return { useAi, query: query.join(" "), ...filters };
 }
 
 function defaultDependencies(): RecallDependencies {
@@ -176,10 +204,44 @@ function coverageDetail(coverage: MemoryCoverage, recordCount: number): string {
   return `memory coverage incomplete: version ${coverage.version}, scanned ${coverage.scanned}, skipped ${coverage.skipped}, truncated ${coverage.truncated}, complete ${coverage.complete}${coverage.reason === undefined ? "" : `, reason ${coverage.reason}`}`;
 }
 
+function formatRecallJsonHit(hit: RecallHit): Record<string, unknown> {
+  return {
+    id: hit.failure.id,
+    ts: hit.failure.ts,
+    cwd: sanitizeTestimony(hit.failure.cwd),
+    cmd: sanitizeTestimony(hit.failure.cmd),
+    exitCode: hit.failure.exitCode,
+    excerpt: sanitizeMultilineBlock(hit.failure.excerpt),
+    score: hit.score,
+    ...(hit.fix === undefined ? {} : {
+      fix: {
+        id: hit.fix.id,
+        ts: hit.fix.ts,
+        cwd: sanitizeTestimony(hit.fix.cwd),
+        cmd: sanitizeTestimony(hit.fix.cmd),
+      },
+    }),
+    ...(hit.fix === undefined && hit.possible !== undefined ? {
+      possible: {
+        cmd: sanitizeTestimony(hit.possible.cmd),
+        ts: hit.possible.ts,
+        cwd: sanitizeTestimony(hit.possible.cwd),
+        basis: sanitizeTestimony(hit.possible.basis),
+        fromElsewhere: hit.possible.fromElsewhere,
+      },
+    } : {}),
+  };
+}
+
 export async function recall(argv: readonly string[], dependencies?: RecallDependencies): Promise<number> {
+  const now = dependencies?.now ?? Date.now();
+  const writeStdout = dependencies?.stdout ?? ((line: string) => {
+    process.stdout.write(`${line}\n`);
+  });
+
   let parsed: ParsedRecall;
   try {
-    parsed = parseRecallArgs(argv);
+    parsed = parseRecallArgs(argv, now);
   } catch (error) {
     say("Invalid option for recall.");
     detail(error instanceof Error ? error.message : "unknown option");
@@ -193,22 +255,39 @@ export async function recall(argv: readonly string[], dependencies?: RecallDepen
   }
 
   const deps = dependencies ?? defaultDependencies();
+  const hasFilters = hasRecordQueryFilters(parsed);
+  const effectiveLimit = parsed.useAi
+    ? Math.min(parsed.limit ?? 5, 5)
+    : parsed.limit;
+  const matchRecord = hasFilters ? createQueryFilterMatcher(parsed) : undefined;
   let hits: RecallHit[];
   let coverage;
   try {
-    const now = Date.now();
     const snapshot = loadDurableMemorySnapshot(deps.memory, now);
     if (snapshot !== undefined) {
       // Single durable load: reuse the paired records+coverage for recall and
       // the empty-memory check instead of a second full load on the miss path.
+      const queryRecords = matchRecord === undefined
+        ? snapshot.records
+        : snapshot.records.filter((record) => record.kind !== "failure" || matchRecord(record));
       hits = parsed.useAi
-        ? queryRecall(snapshot.records, { query, limit: 5, now }).slice(0, 5)
-        : queryRecall(snapshot.records, { query, now });
+        ? queryRecall(queryRecords, { query, limit: effectiveLimit, now }).slice(0, effectiveLimit)
+        : queryRecall(queryRecords, {
+          query,
+          ...(effectiveLimit === undefined ? {} : { limit: effectiveLimit }),
+          now,
+        });
       coverage = snapshot.coverage;
-      if (coverage !== undefined && !isCompleteMemoryCoverage(coverage)) {
+      if (coverage !== undefined && !isCompleteMemoryCoverage(coverage) && parsed.json !== true) {
         detail(coverageDetail(coverage, snapshot.records.length));
       }
       if (hits.length === 0) {
+        if (parsed.json === true) {
+          writeStdout("[]");
+          if (coverage !== undefined && !isCompleteMemoryCoverage(coverage)) return 1;
+          if (queryRecentFailures(snapshot.records, { limit: 1, now }).length === 0) return 0;
+          return 1;
+        }
         if (coverage !== undefined && !isCompleteMemoryCoverage(coverage)) {
           say(NO_MATCH_PARTIAL_LINE);
           return 1;
@@ -221,16 +300,34 @@ export async function recall(argv: readonly string[], dependencies?: RecallDepen
         return 1;
       }
     } else {
-      hits = parsed.useAi
-        ? deps.memory.recall({ query, limit: 5 }).slice(0, 5)
-        : deps.memory.recall({ query });
+      if (!hasFilters && parsed.limit === undefined) {
+        hits = parsed.useAi
+          ? deps.memory.recall({ query, limit: 5 }).slice(0, 5)
+          : deps.memory.recall({ query });
+      } else {
+        const rawHits = deps.memory.recall({
+          query,
+          ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }),
+          ...(effectiveLimit === undefined ? {} : { limit: effectiveLimit }),
+        });
+        const filtered = matchRecord === undefined
+          ? rawHits
+          : rawHits.filter((entry) => matchRecord(entry.failure));
+        hits = effectiveLimit === undefined ? filtered : filtered.slice(0, effectiveLimit);
+      }
       try { coverage = deps.memory.coverage?.(); } catch { coverage = undefined; }
-      if (coverage !== undefined && !isCompleteMemoryCoverage(coverage)) {
+      if (coverage !== undefined && !isCompleteMemoryCoverage(coverage) && parsed.json !== true) {
         // A custom provider reports coverage without the records it read, so the
         // nearest count is the lines it scanned less the ones it could not use.
         detail(coverageDetail(coverage, Math.max(0, coverage.scanned - coverage.skipped)));
       }
       if (hits.length === 0) {
+        if (parsed.json === true) {
+          writeStdout("[]");
+          if (coverage !== undefined && !isCompleteMemoryCoverage(coverage)) return 1;
+          if (deps.memory.recentFailures({ limit: 1 }).length === 0) return 0;
+          return 1;
+        }
         if (coverage !== undefined && !isCompleteMemoryCoverage(coverage)) {
           say(NO_MATCH_PARTIAL_LINE);
           return 1;
@@ -261,6 +358,11 @@ export async function recall(argv: readonly string[], dependencies?: RecallDepen
       outcome = { aiStatus: "unavailable", rankedCandidateIds: [] };
     }
     if (outcome.aiStatus === "used") displayed = deterministicOrder(hits, outcome.rankedCandidateIds);
+  }
+
+  if (parsed.json === true) {
+    writeStdout(JSON.stringify(displayed.map(formatRecallJsonHit)));
+    return 0;
   }
 
   say(`Found ${hits.length} match${hits.length === 1 ? "" : "es"} in memory.`);
