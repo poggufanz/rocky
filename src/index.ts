@@ -42,8 +42,8 @@ version: ${PACKAGE_NAME}@${PACKAGE_VERSION}
 usage: rocky <verb> [args]
   core    run | wrap | watch | recall | attempts | stats | dash
   review  check | brief | what | how | why | teach | search
-  memory  digest | quiz | export | concepts | sessions | invariants |
-          journal | repl
+  memory  digest | quiz | export | import | concepts | sessions |
+          invariants | journal | repl
   setup   hook install|uninstall|status | setup | mcp | model | pack
 There is no telemetry. A registry lookup (rocky check) sends package names
 only, to registry.npmjs.org, and only with your consent. The GUI fetches its
@@ -127,6 +127,10 @@ usage:
                             never grades.
   rocky export [--kind failure|fix|note|triple] [--since ISO|Nd]
                             dump raw memory as JSONL on stdout. triple = intent.
+  rocky import [<file>|-] [--apply] [--json]
+                            validate, redact, and restore native Rocky JSONL
+                            records from a file or stdin. Defaults to dry-run
+                            unless --apply is given.
   rocky concepts            list the concepts in memory, with counts and aliases.
   rocky concept <id>        show the newest-first evidence for one concept.
   rocky concept alias [--retract] "<phrase>" <id>
@@ -863,6 +867,8 @@ async function main(): Promise<number> {
         return (await import("./commands/dictionary.js")).quiz(rest);
       case "export":
         return (await import("./commands/dictionary.js")).exportCommand(rest);
+      case "import":
+        return await (await import("./commands/import.js")).importCommand(rest);
       case "concepts":
       case "concept":
         return (await import("./commands/concepts.js")).conceptsCommand(rest);
