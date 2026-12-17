@@ -267,6 +267,22 @@ const CASES = [
   { name: "cjk prose around an anthropic key", input: "トークン：sk-ant-abcdefghijklmnopqrst です" },
   { name: "cjk prose around a password assignment", input: "密码 password=pA7!cV2@kL9 は秘密です" },
   { name: "emoji before an anthropic key", input: "\u{1F600}sk-ant-abcdefghijklmnopqrst123 done" },
+
+  // User-authored <private>...</private> exclusion tags.
+  { name: "private tag simple span in prose", input: "before <private>sensitive note</private> after" },
+  { name: "private tag case-insensitive span", input: "before <PRIVATE>hidden</PrIvAtE> after" },
+  { name: "private tag multiline lf span", input: "before\n<private>line one\nline two\nline three</private>\nafter" },
+  { name: "private tag multiline crlf span", input: "before\r\n<private>line one\r\nline two</private>\r\nafter" },
+  { name: "private tag nested closed spans", input: "before <private>outer <private>inner</private> tail</private> after" },
+  { name: "private tag sibling spans", input: "a <private>first</private> b <private>second</private> c" },
+  { name: "private tag empty span", input: "a <private></private> b" },
+  { name: "private tag unclosed leaves trailing log intact", input: "before <private>unclosed trailing log" },
+  { name: "private tag unclosed outer with closed inner", input: "<private>outer <private>inner</private> tail" },
+  { name: "private tag stray closing tag", input: "before </private> middle <private>hidden</private> after" },
+  { name: "private tag mixed with external secret", input: "note <private>internal context</private> key sk-ant-abcdefghijklmnopqrst123 done" },
+  { name: "private tag containing secret token", input: "before <private>AKIAABCDEFGHIJKLMNOP</private> after" },
+  { name: "private tag unclosed still redacts trailing secret", input: "<private>unclosed AKIAABCDEFGHIJKLMNOP tail" },
+  { name: "private tag around non-ascii prose", input: "catatan <private>rahasia 秘密 \u{1F512}</private> selesai" },
 ];
 
 function fail(message) {

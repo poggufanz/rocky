@@ -28,6 +28,7 @@
 //! actually redacted and the family's mandatory literal occurs in that text.
 //! No function in this module may panic on arbitrary input.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -43,6 +44,75 @@ pub const PROMPT_SCAN_BYTES: usize = 16 * 1024;
 pub const PROMPT_MAX_CHARS: usize = 1000;
 
 const AMBIGUOUS_SECRET_CONTINUATION: &str = "[redacted ambiguous continuation]";
+/// Stable replacement marker for user-authored `<private>...</private>` spans.
+pub const PRIVATE_REDACTION_MARKER: &str = "[PRIVATE]";
+
+const PRIVATE_OPEN_TAG: &[u8] = b"<private>";
+const PRIVATE_CLOSE_TAG: &[u8] = b"</private>";
+
+/// Strip case-insensitive `<private>...</private>` spans in O(N) time without
+/// regex backtracking. Nested closed spans collapse into a single `[PRIVATE]`
+/// marker; unmatched opening or closing tags are left untouched so an unclosed
+/// `<private>` tag never drops unrelated trailing text.
+pub fn strip_private_tags(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    if bytes.len() < PRIVATE_OPEN_TAG.len() + PRIVATE_CLOSE_TAG.len() {
+        return Cow::Borrowed(text);
+    }
+
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0;
+
+    while offset < bytes.len() {
+        if bytes[offset] == b'<' {
+            if offset + PRIVATE_OPEN_TAG.len() <= bytes.len()
+                && bytes[offset..offset + PRIVATE_OPEN_TAG.len()]
+                    .eq_ignore_ascii_case(PRIVATE_OPEN_TAG)
+            {
+                open_stack.push(offset);
+                offset += PRIVATE_OPEN_TAG.len();
+                continue;
+            }
+            if offset + PRIVATE_CLOSE_TAG.len() <= bytes.len()
+                && bytes[offset..offset + PRIVATE_CLOSE_TAG.len()]
+                    .eq_ignore_ascii_case(PRIVATE_CLOSE_TAG)
+            {
+                if let Some(start) = open_stack.pop() {
+                    let end = offset + PRIVATE_CLOSE_TAG.len();
+                    while spans
+                        .last()
+                        .is_some_and(|&(prev_start, _)| prev_start >= start)
+                    {
+                        spans.pop();
+                    }
+                    spans.push((start, end));
+                }
+                offset += PRIVATE_CLOSE_TAG.len();
+                continue;
+            }
+        }
+        offset += 1;
+    }
+
+    if spans.is_empty() {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start > cursor {
+            out.push_str(&text[cursor..start]);
+        }
+        out.push_str(PRIVATE_REDACTION_MARKER);
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    Cow::Owned(out)
+}
 
 /// The reference `\s` set, spelled out: the lighter engine's `\s` is ASCII
 /// only (`[\t\n\v\f\r ]`), while the reference implementation also covers the
@@ -881,7 +951,8 @@ pub fn redact_secrets_at_boundary(text: &str, may_be_truncated: bool) -> String 
     if text.is_empty() {
         return String::new();
     }
-    let normalized = normalize_secret_boundary_input(text);
+    let without_private = strip_private_tags(text);
+    let normalized = normalize_secret_boundary_input(&without_private);
     let mut replacements = collect_replacements(&normalized, may_be_truncated);
     replacements.sort_by(|left, right| {
         left.start

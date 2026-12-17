@@ -539,6 +539,21 @@ function writeEmptyResponse(): Promise<void> {
   });
 }
 
+function redactAgentEvent(event: AgentEvent): AgentEvent {
+  if (event.kind === "intent") {
+    return { ...event, text: redactSecretsAtBoundary(event.text) };
+  }
+  if (event.kind === "mechanism") {
+    return event.excerpt === undefined
+      ? event
+      : { ...event, excerpt: redactSecretsAtBoundary(event.excerpt) };
+  }
+  if (event.kind === "rationale") {
+    return { ...event, text: redactSecretsAtBoundary(event.text) };
+  }
+  return event;
+}
+
 function applyParsedEvent(parsed: ParsedHookPayload, paths: RockyPaths, deps: AgentHookDeps): void {
   if (!parsed) return;
   if (parsed.action === "append") {
@@ -567,7 +582,8 @@ function applyParsedEvent(parsed: ParsedHookPayload, paths: RockyPaths, deps: Ag
       || parsed.coveragePaths !== undefined
       || parsed.coveragePathsComplete !== undefined;
     const preparedEvents: AgentEvent[] = [];
-    for (const original of parsed.events) {
+    for (const rawOriginal of parsed.events) {
+      const original = redactAgentEvent(rawOriginal);
       const attachCoverage = original.kind === "mechanism" && coveragePending;
       const event: AgentEvent = original.kind === "intent" && original.baseline === undefined
         ? ({ ...original, baseline: captureTurnBaseline(original.cwd, deps) } satisfies IntentEvent)
@@ -601,7 +617,7 @@ function applyParsedEvent(parsed: ParsedHookPayload, paths: RockyPaths, deps: Ag
   // Rationale persistence is intentionally attempted before the one annotate spawn.
   if (parsed.rationale) {
     try {
-      appendPayload(parsed.key, [parsed.rationale], undefined, paths);
+      appendPayload(parsed.key, [redactAgentEvent(parsed.rationale)], undefined, paths);
     } catch {
       safeLogFailure(paths);
     }
@@ -648,7 +664,9 @@ function spoolPostToolUseSnippet(payload: unknown): void {
     } else {
       filePath = toolInput.file_path;
     }
-    if (typeof filePath === "string" && filePath.length > 0) spoolPendingSnippet(filePath, snippet);
+    if (typeof filePath === "string" && filePath.length > 0) {
+      spoolPendingSnippet(filePath, redactSecretsAtBoundary(snippet));
+    }
   } catch {
     // Spooling is derived state; never block or throw from the payload lane.
   }

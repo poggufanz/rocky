@@ -576,3 +576,131 @@ test("CLI hook agent-event dispatch emits {} and appends the Claude event", (t) 
   assert.equal(readBatch("claude-code-s1-p1", paths).length, 1);
   assert.equal(existsSync(paths.memory), false);
 });
+
+test("agentEvent strips <private> spans and secrets from UserPromptSubmit before spooling or spawning ambiguity", async (t) => {
+  const paths = freshPaths(t);
+  enableLocalAi(paths);
+  const spawnedAmbiguity: string[] = [];
+  const prompt = [
+    "fix auth",
+    "<private>multiline",
+    "<PRIVATE>nested secret</private>",
+    "customer email user@example.invalid</PRIVATE>",
+    "with AKIAABCDEFGHIJKLMNOP and <private>unclosed trailing context",
+  ].join("\n");
+  const payload = JSON.stringify({
+    session_id: "spriv",
+    prompt_id: "ppriv",
+    hook_event_name: "UserPromptSubmit",
+    cwd: "/w",
+    prompt,
+  });
+
+  const result = await captureStdout(() => agentEvent("claude-code", {
+    stdin: async () => payload,
+    spawnAmbiguity: (text: string) => spawnedAmbiguity.push(text),
+    paths,
+  }));
+
+  assert.equal(result.code, 0);
+  const batch = readBatch("claude-code-spriv-ppriv", paths);
+  assert.equal(batch.length, 1);
+  const intent = batch[0];
+  assert.equal(intent?.kind, "intent");
+  if (intent?.kind === "intent") {
+    assert.equal(
+      intent.text,
+      "fix auth\n[PRIVATE]\nwith [redacted aws access key] and <private>unclosed trailing context",
+    );
+    assert.equal(intent.text.includes("user@example.invalid"), false);
+    assert.equal(intent.text.includes("AKIAABCDEFGHIJKLMNOP"), false);
+  }
+  assert.deepEqual(spawnedAmbiguity, [
+    "fix auth\n[PRIVATE]\nwith [redacted aws access key] and <private>unclosed trailing context",
+  ]);
+});
+
+test("agentEvent strips <private> spans from Stop transcript rationale and PostToolUse excerpts before spooling", async (t) => {
+  const paths = freshPaths(t);
+  const transcriptPath = join(paths.home, "transcript.jsonl");
+  mkdirSync(paths.home, { recursive: true });
+  writeFileSync(
+    transcriptPath,
+    `${JSON.stringify({
+      type: "assistant",
+      message: {
+        content: [
+          {
+            type: "text",
+            text: "Updated retry logic <private>internal ticket #42\nsecret note</private> with sk-ant-abcdefghijklmnopqrst123",
+          },
+        ],
+      },
+    })}\n`,
+    "utf8",
+  );
+
+  const stopPayload = JSON.stringify({
+    session_id: "sstop",
+    prompt_id: "pstop",
+    hook_event_name: "Stop",
+    transcript_path: transcriptPath,
+  });
+
+  const spawned: string[] = [];
+  const stopResult = await captureStdout(() => agentEvent("claude-code", {
+    stdin: async () => stopPayload,
+    spawnAnnotate: (key) => spawned.push(key),
+    paths,
+  }));
+  assert.equal(stopResult.code, 0);
+  assert.deepEqual(spawned, ["claude-code-sstop-pstop"]);
+
+  const stopBatch = readBatch("claude-code-sstop-pstop", paths);
+  assert.equal(stopBatch.length, 1);
+  const rationale = stopBatch[0];
+  assert.equal(rationale?.kind, "rationale");
+  if (rationale?.kind === "rationale") {
+    assert.equal(
+      rationale.text,
+      "Updated retry logic [PRIVATE] with [redacted anthropic key]",
+    );
+    assert.equal(rationale.text.includes("internal ticket #42"), false);
+  }
+
+  const editPayload = JSON.stringify({
+    session_id: "sedit",
+    prompt_id: "pedit",
+    hook_event_name: "PostToolUse",
+    cwd: "/w",
+    tool_name: "Edit",
+    tool_input: {
+      file_path: "src/config.ts",
+      new_string: "const note = '<private>do not persist</private>'; const k = 'AKIAABCDEFGHIJKLMNOP';",
+    },
+  });
+  const editResult = await captureStdout(() => agentEvent("claude-code", {
+    stdin: async () => editPayload,
+    paths,
+  }));
+  assert.equal(editResult.code, 0);
+
+  const editBatch = readBatch("claude-code-sedit-pedit", paths);
+  assert.equal(editBatch.length, 1);
+  const mech = editBatch[0];
+  assert.equal(mech?.kind, "mechanism");
+  if (mech?.kind === "mechanism") {
+    assert.equal(mech.excerpt?.includes("do not persist"), false);
+    assert.equal(mech.excerpt?.includes("AKIAABCDEFGHIJKLMNOP"), false);
+    assert.ok(mech.excerpt?.includes("[PRIVATE]"));
+    assert.ok(mech.excerpt?.includes("[redacted aws access key]"));
+  }
+});
+
+test("logHookError strips <private> spans before writing to agent.log", (t) => {
+  const paths = freshPaths(t);
+  logHookError("hook failed <private>internal stack\ncontext</private> ok", paths);
+  const log = readFileSync(paths.agentLog, "utf8");
+  assert.ok(log.includes("hook failed [PRIVATE] ok"));
+  assert.equal(log.includes("internal stack"), false);
+});
