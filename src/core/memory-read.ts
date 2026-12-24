@@ -235,6 +235,16 @@ export const HEX_32_PATTERN = /^[0-9a-f]{32}$/u;
 export const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
 /** A file the rationale covers, pinned by content digest (sha256, first 32 hex chars). */
 export interface RationaleFileAnchor { path: string; digest: string }
+/** Compact structural witness for a cited predicate (operators and literals only, never quoted code). */
+export interface PredicateSignature {
+  operators: string[];
+  constants: string[];
+  negated: boolean;
+  polarity: "positive" | "negative";
+  boundary?: string;
+  divisibility?: string;
+  equality?: string;
+}
 /** A pointer into code: never the quoted source, only its hash, line span, and short witness tokens. */
 export interface CodeCitation {
   path: string;
@@ -242,6 +252,7 @@ export interface CodeCitation {
   lineEnd?: number;
   snippetHash: string;
   witnessTokens: string[];
+  predicate?: PredicateSignature;
 }
 
 /** Repo-relative, non-empty, bounded, no `..` segment, no absolute or drive-rooted path, no controls. */
@@ -284,12 +295,37 @@ export function parseRationaleCitations(raw: unknown): { value?: CodeCitation[];
         entry.witnessTokens.some((t) => typeof t !== "string" || t.length === 0 || t.length > MAX_WITNESS_TOKEN_CHARS)) {
       return { corrupt: true };
     }
+    let predicate: PredicateSignature | undefined;
+    if (entry.predicate !== undefined) {
+      const p = objectValue(entry.predicate);
+      const bounded = (v: unknown): v is string[] =>
+        Array.isArray(v) && v.length <= 8 && v.every((x) => typeof x === "string" && x.length > 0 && x.length <= 24);
+      if (
+        !p || !bounded(p.operators) || !bounded(p.constants) || typeof p.negated !== "boolean" ||
+        (p.polarity !== "positive" && p.polarity !== "negative") ||
+        (p.boundary !== undefined && (typeof p.boundary !== "string" || p.boundary.length > 24)) ||
+        (p.divisibility !== undefined && (typeof p.divisibility !== "string" || p.divisibility.length > 24)) ||
+        (p.equality !== undefined && (typeof p.equality !== "string" || p.equality.length > 24))
+      ) {
+        return { corrupt: true };
+      }
+      predicate = {
+        operators: [...p.operators],
+        constants: [...p.constants],
+        negated: p.negated,
+        polarity: p.polarity,
+        ...(p.boundary === undefined ? {} : { boundary: p.boundary }),
+        ...(p.divisibility === undefined ? {} : { divisibility: p.divisibility }),
+        ...(p.equality === undefined ? {} : { equality: p.equality }),
+      };
+    }
     value.push({
       path: entry.path,
       ...(entry.lineStart === undefined ? {} : { lineStart: entry.lineStart }),
       ...(entry.lineEnd === undefined ? {} : { lineEnd: entry.lineEnd }),
       snippetHash: entry.snippetHash,
       witnessTokens: entry.witnessTokens as string[],
+      ...(predicate === undefined ? {} : { predicate }),
     });
   }
   return { value, corrupt: false };
@@ -1368,6 +1404,8 @@ function readFlags(): number {
   return constants.O_RDONLY | NO_FOLLOW_FLAG | NO_BLOCK_FLAG;
 }
 
+const MAX_MEMORY_CACHE_ENTRIES = 8;
+
 interface MemoryCacheEntry {
   path: string;
   key: string;
@@ -1386,6 +1424,12 @@ interface MemoryCacheEntry {
   fpRepresentative: Map<string, number>;
   /** True when any failure needs legacy/migration proof (exact fast path falls back for single-hex queries). */
   fpHasLegacy: boolean;
+  /** Precomputed flag: true when any record is a fix requiring resolution. */
+  needsRes: boolean;
+  /** Maximum ts across failure/fix records; for `now >= maxResTs`, resolved snapshot is invariant. */
+  maxResTs: number;
+  /** Cached frozen resolved snapshot for `now >= maxResTs` so WeakMap indexes stay warm across queries. */
+  resolvedRecords?: MemoryRecord[];
 }
 
 export interface MemoryFingerprintIndex {
@@ -1438,13 +1482,37 @@ function publishRecordOffsets(records: readonly MemoryRecord[], offsets: readonl
   } catch { /* best effort */ }
 }
 
-// One immutable entry is enough for the normal long-running CLI/MCP process
-// and prevents a sequence of arbitrary ROCKY_HOME paths from retaining large
-// snapshots. A changed identity, size, or timestamp replaces it.
-let memoryCache: MemoryCacheEntry | undefined;
+// Bounded stat-validated LRU cache (up to MAX_MEMORY_CACHE_ENTRIES)
+// so alternating stores in multi-store sessions or persistent MCP processes stay warm
+// without unbounded retention. A changed identity, size, or timestamp invalidates it.
+const memoryCacheByPath = new Map<string, MemoryCacheEntry>();
 let memoryParseCount = 0;
 let memoryCacheHitCount = 0;
 let memoryWitnessProbeCount = 0;
+
+function getMemoryCacheEntry(path: string): MemoryCacheEntry | undefined {
+  const entry = memoryCacheByPath.get(path);
+  if (entry !== undefined) {
+    // Refresh LRU recency
+    memoryCacheByPath.delete(path);
+    memoryCacheByPath.set(path, entry);
+  }
+  return entry;
+}
+
+function setMemoryCacheEntry(path: string, entry: MemoryCacheEntry): void {
+  memoryCacheByPath.delete(path);
+  while (memoryCacheByPath.size >= MAX_MEMORY_CACHE_ENTRIES) {
+    const oldest = memoryCacheByPath.keys().next().value;
+    if (oldest === undefined) break;
+    memoryCacheByPath.delete(oldest);
+  }
+  memoryCacheByPath.set(path, entry);
+}
+
+function clearMemoryCacheEntry(path: string): void {
+  memoryCacheByPath.delete(path);
+}
 
 /** Small observable counter used by the bounded-reader scorecard. */
 export function memoryReadMetrics(): { parses: number; cacheHits: number; witnessProbes: number } {
@@ -1510,8 +1578,8 @@ function memoryContentWitness(path: string, expected: BigIntStats): string | und
     if (!regularDescriptorSafe(opened) || !sameFilesystemIdentity(expected, opened) ||
         memorySnapshotKey(path, expected) !== memorySnapshotKey(path, opened)) return undefined;
     const hash = createHash("sha256");
-    const buffer = Buffer.alloc(MEMORY_READ_CHUNK_BYTES);
     const total = Math.min(statBytes(opened.size), MAX_MEMORY_FILE_BYTES);
+    const buffer = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, total)));
     let offset = 0;
     while (offset < total) {
       const requested = Math.min(buffer.byteLength, total - offset);
@@ -1597,10 +1665,6 @@ function materializeMemoryRecords(records: readonly MemoryRecord[]): MemoryRecor
   });
 }
 
-function needsResolution(records: readonly MemoryRecord[]): boolean {
-  return records.some((record) => record.kind === "fix");
-}
-
 function freezeMaterializedRecords(records: MemoryRecord[]): MemoryRecord[] {
   return Object.freeze(records.map(freezeMemoryRecord)) as unknown as MemoryRecord[];
 }
@@ -1648,6 +1712,8 @@ interface ParsedMemoryRange {
   fpRepresentative: Map<string, number>;
   recordOffsets: number[];
   fpHasLegacy: boolean;
+  needsRes: boolean;
+  maxResTs: number;
 }
 
 function parseMemoryRange(
@@ -1680,6 +1746,8 @@ function parseMemoryRange(
   const fpRepresentative = new Map<string, number>();
   const recordOffsets: number[] = [];
   let fpHasLegacy = false;
+  let needsRes = false;
+  let maxResTs = 0;
   let lineStartFileOffset = startOffset;
 
   const resetLine = (): void => {
@@ -1721,6 +1789,12 @@ function parseMemoryRange(
         }
         seenIds.add(record.id);
         records.push(record);
+        if (record.kind === "fix") {
+          needsRes = true;
+          if (record.ts > maxResTs) maxResTs = record.ts;
+        } else if (record.kind === "failure") {
+          if (record.ts > maxResTs) maxResTs = record.ts;
+        }
         trackFailureIndex(record, lineStartFileOffset);
       } else {
         skipped += 1;
@@ -1816,6 +1890,8 @@ function parseMemoryRange(
     fpRepresentative,
     recordOffsets,
     fpHasLegacy,
+    needsRes,
+    maxResTs,
   };
 }
 
@@ -1898,25 +1974,37 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
     }
 
     const listedKey = memorySnapshotKey(path, listed);
-    if (memoryCache?.path === path && memoryCache.key === listedKey && memoryCache.witness !== undefined) {
+    const cachedEntry = getMemoryCacheEntry(path);
+    if (cachedEntry !== undefined && cachedEntry.key === listedKey && cachedEntry.witness !== undefined) {
       // Metadata is only a fast candidate. Verify every accepted byte before
       // reusing records so rapid same-size rewrites cannot poison answers or
       // mutation decisions with a stale snapshot.
       const witness = memoryContentWitness(path, listed);
-      if (witness === memoryCache.witness) {
+      if (witness === cachedEntry.witness) {
         memoryCacheHitCount += 1;
-        if (!needsResolution(memoryCache.records)) {
-          const cached = memoryCache.records as MemoryRecord[];
-          publishFingerprintIndex(cached, memoryCache.fpByRaw, memoryCache.fpHasLegacy);
-          publishRecordOffsets(cached, memoryCache.fpOffsets);
-          return { records: cached, complete: memoryCache.complete, coverage: memoryCache.coverage };
+        if (!cachedEntry.needsRes) {
+          const cached = cachedEntry.records as MemoryRecord[];
+          publishFingerprintIndex(cached, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
+          publishRecordOffsets(cached, cachedEntry.fpOffsets);
+          return { records: cached, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
         }
-        const records = materializeMemoryRecords(memoryCache.records);
+        if (now >= cachedEntry.maxResTs) {
+          if (cachedEntry.resolvedRecords === undefined) {
+            const records = materializeMemoryRecords(cachedEntry.records);
+            resolveMemoryRecords(records, now);
+            const frozen = freezeMaterializedRecords(records);
+            publishFingerprintIndex(frozen, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
+            publishRecordOffsets(frozen, cachedEntry.fpOffsets);
+            cachedEntry.resolvedRecords = frozen;
+          }
+          return { records: cachedEntry.resolvedRecords, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
+        }
+        const records = materializeMemoryRecords(cachedEntry.records);
         resolveMemoryRecords(records, now);
         const frozen = freezeMaterializedRecords(records);
-        publishFingerprintIndex(frozen, memoryCache.fpByRaw, memoryCache.fpHasLegacy);
-        publishRecordOffsets(frozen, memoryCache.fpOffsets);
-        return { records: frozen, complete: memoryCache.complete, coverage: memoryCache.coverage };
+        publishFingerprintIndex(frozen, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
+        publishRecordOffsets(frozen, cachedEntry.fpOffsets);
+        return { records: frozen, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
       }
     }
 
@@ -1946,7 +2034,7 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
       if (!parsed) {
         // A regular file advertised bytes still remaining but returned no
         // bytes. Do not parse/cache this partial snapshot as complete.
-        memoryCache = undefined;
+        clearMemoryCacheEntry(path);
         return emptyLoad(false, totalBytes, "read-race");
       }
       if (parsed.stoppedAtRecordCap) {
@@ -1959,7 +2047,7 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
       parsed = undefined;
       const tailStart = findTailStartOffset(descriptor, totalBytes, recordCap);
       if (tailStart === undefined) {
-        memoryCache = undefined;
+        clearMemoryCacheEntry(path);
         return emptyLoad(false, totalBytes, "read-race");
       }
       startOffset = tailStart;
@@ -1968,7 +2056,7 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
         buildIndex: false,
       });
       if (!parsed) {
-        memoryCache = undefined;
+        clearMemoryCacheEntry(path);
         return emptyLoad(false, totalBytes, "read-race");
       }
     }
@@ -1979,7 +2067,7 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
       || !sameFilesystemIdentity(listed, after)
       || memorySnapshotKey(path, opened) !== afterKey
       || listedKey !== afterKey) {
-      memoryCache = undefined;
+      clearMemoryCacheEntry(path);
       return emptyLoad(false, totalBytes, "read-race");
     }
 
@@ -2013,8 +2101,9 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
     // bounded evidence and may be reused with explicit metadata. Tail
     // snapshots are intentionally not cached and publish no sidecar index.
     const witness = !isTailMode ? witnessHash?.digest("hex") : undefined;
+    let newEntry: MemoryCacheEntry | undefined;
     if (witness !== undefined) {
-      memoryCache = {
+      newEntry = {
         path,
         key: afterKey,
         witness,
@@ -2026,13 +2115,16 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
         fpOffsetsByRaw: parsed!.fpOffsetsByRaw,
         fpRepresentative: parsed!.fpRepresentative,
         fpHasLegacy: parsed!.fpHasLegacy,
+        needsRes: parsed!.needsRes,
+        maxResTs: parsed!.maxResTs,
       };
+      setMemoryCacheEntry(path, newEntry);
       publishFingerprintIndex(frozenRecords as MemoryRecord[], parsed!.fpByRaw, parsed!.fpHasLegacy);
       publishRecordOffsets(frozenRecords as MemoryRecord[], [...parsed!.recordOffsets]);
     } else {
-      memoryCache = undefined;
+      clearMemoryCacheEntry(path);
     }
-    if (!needsResolution(frozenRecords)) {
+    if (!parsed!.needsRes) {
       return { records: frozenRecords as MemoryRecord[], complete, coverage };
     }
     const materialized = materializeMemoryRecords(frozenRecords);
@@ -2041,6 +2133,9 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
     if (witness !== undefined) {
       publishFingerprintIndex(frozenMaterialized, parsed!.fpByRaw, parsed!.fpHasLegacy);
       publishRecordOffsets(frozenMaterialized, [...parsed!.recordOffsets]);
+      if (newEntry !== undefined && now >= newEntry.maxResTs) {
+        newEntry.resolvedRecords = frozenMaterialized;
+      }
     }
     return { records: frozenMaterialized, complete, coverage };
   } catch {
@@ -2049,18 +2144,18 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
     // If the first lstat succeeded, a later open/read failure is a replacement
     // or I/O race even when a second lstat now reports ENOENT.
     if (listed !== undefined) {
-      if (memoryCache?.path === path) memoryCache = undefined;
+      clearMemoryCacheEntry(path);
       return emptyLoad(false, statBytes(listed.size), "read-race");
     }
     try {
       if (lstatSync(path, { bigint: true }).isFile()) return emptyLoad(false, 0, "read-race");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        if (memoryCache?.path === path) memoryCache = undefined;
+        clearMemoryCacheEntry(path);
         return emptyLoad(true, 0);
       }
     }
-    if (memoryCache?.path === path) memoryCache = undefined;
+    clearMemoryCacheEntry(path);
     return emptyLoad(false, 0, "read-race");
   } finally {
     if (descriptor !== undefined) {

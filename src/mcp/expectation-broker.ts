@@ -22,7 +22,7 @@ export interface ExpectationBroker {
 export interface ProposeRuleBrokerRequest {
   claim: string;
   files: string[];
-  quotes: { path: string; text: string }[];
+  quotes: { path: string; text: string; digest?: string; lineStart?: number }[];
   supersedes?: string;
 }
 
@@ -31,6 +31,7 @@ export type ProposeRuleBrokerResult =
   | { recorded: false; reason: string; detail?: string; existingId?: string };
 
 export interface ProposeRuleBroker {
+  proposeBatch?(rules: ProposeRuleBrokerRequest[], signal: AbortSignal): Promise<ProposeRuleBrokerResult[] | ProposeRuleBrokerResult>;
   propose(payload: ProposeRuleBrokerRequest, signal: AbortSignal): Promise<ProposeRuleBrokerResult>;
 }
 
@@ -43,6 +44,8 @@ export interface ExpectationBrokerOptions {
 }
 
 const STDOUT_CAP_BYTES = 4 * 1024;
+/** Room for three rules with three paths each at the 512-character limit. */
+const PROPOSE_STDOUT_CAP_BYTES = 32 * 1024;
 const MAX_ACTIVE_WRITERS = 4;
 const CHILD_DECLINE_REASONS = new Set(["duplicate", "cap", "disabled", "invalid_input", "memory_unavailable"]);
 const PROPOSE_DECLINE_REASONS = new Set([
@@ -160,7 +163,7 @@ function createHookRunner(opts: ExpectationBrokerOptions) {
         child.stdout.on("error", onError);
         child.stdout.on("data", (chunk: Buffer) => {
           bytes += chunk.length;
-          if (bytes > STDOUT_CAP_BYTES) {
+          if (bytes > (hookSubcommand === "propose-rule" ? PROPOSE_STDOUT_CAP_BYTES : STDOUT_CAP_BYTES)) {
             onError();
             return;
           }
@@ -195,6 +198,17 @@ export function createExpectationBroker(opts: ExpectationBrokerOptions): Expecta
 export function createProposeRuleBroker(opts: ExpectationBrokerOptions): ProposeRuleBroker {
   const run = createHookRunner(opts);
   return {
+    async proposeBatch(rules,signal) {
+      const outcome = await run("propose-rule",{rules},signal);
+      if (!outcome.ok) return outcome.timedOut ? PROPOSE_TIMEOUT : PROPOSE_FAILED;
+      const response = parseObject(outcome.stdout);
+      if (!Array.isArray(response?.results)) return parseProposeReply(outcome.stdout);
+      const results = response.results.map(item=>parseProposeReply(Buffer.from(JSON.stringify(item))));
+      const partial = response.reason==="partial_io" && response.recorded===false;
+      if (!results.length || (partial ? results.length>=rules.length : results.length!==rules.length) ||
+          results.some(x=>!x.recorded) || new Set(results.map(x=>x.recorded && x.id)).size!==results.length) return PROPOSE_FAILED;
+      return results;
+    },
     async propose(payload, signal) {
       const outcome = await run("propose-rule", payload, signal);
       if (outcome.ok) return parseProposeReply(outcome.stdout);

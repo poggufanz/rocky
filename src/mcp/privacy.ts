@@ -8,7 +8,7 @@ import type { FailureOrigin, FailureRecord, FixRecord, LinkConfidence, MemoryRec
 import { hasCanonicalKnowledgeProof } from "../core/memory-query.js";
 import type { KnowledgeSearchHit, RecallHit, RecentFailureHit, WhyFilePossible } from "../core/memory-query.js";
 import type { ExplainRecord } from "../core/memory-read.js";
-import type { AnchorStatus, LifecycleState, RationaleStanding, RationaleTier } from "../core/anchor-status.js";
+import type { AnchorStatus, LifecycleState, RationaleEvidence, RationaleStanding, RationaleTier } from "../core/anchor-status.js";
 import type { FileRationaleEntry, FileRelation, RelatedRationaleEntry, RepoInvariantIndexEntry } from "../core/dictionary.js";
 import { redactSecretsAtBoundary, replaceAnsiAndControls, stripInvisibleControls } from "../core/redact.js";
 import { configuredRockyHome } from "../core/state-paths.js";
@@ -197,6 +197,7 @@ export interface ProjectedKnowledgeHit {
   /** Rationale hits only, derived at read time by `searchKnowledgeWithStanding`. */
   tier?: RationaleTier;
   anchorStatus?: AnchorStatus;
+  evidence?: RationaleEvidence;
   lifecycle?: ProjectedLifecycleState;
   exclusiveWarning?: true;
   attribution?: RationaleAttribution;
@@ -1550,6 +1551,19 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
     const invariantId = boundedInvariantId !== undefined && boundedInvariantId.slice(0, MAX_FIELD_BYTES * 2).trim().length > 0
       ? boundedInvariantId
       : undefined;
+    let evidence: RationaleEvidence | undefined;
+    if (kind === "rationale" && raw.evidence !== undefined && typeof raw.evidence === "object" && raw.evidence !== null) {
+      const ev = raw.evidence as Record<string, unknown>;
+      if (ev.status === "invalidated" || ev.status === "relocated" || ev.status === "renamed" || ev.status === "uncertain") {
+        const path = typeof ev.path === "string" && ev.path.length > 0 ? ev.path : undefined;
+        const unknown = typeof ev.unknown === "string" && ev.unknown.length > 0 ? ev.unknown : undefined;
+        evidence = {
+          status: ev.status,
+          ...(path === undefined ? {} : { path }),
+          ...(unknown === undefined ? {} : { unknown }),
+        };
+      }
+    }
     return {
       id,
       ts,
@@ -1560,6 +1574,7 @@ function normalizeKnowledgeHit(value: unknown, now = Date.now()): KnowledgeSearc
       ...(source === undefined ? {} : { source }),
       ...(tier === undefined ? {} : { tier }),
       ...(anchorStatus === undefined ? {} : { anchorStatus }),
+      ...(evidence === undefined ? {} : { evidence }),
       ...(lifecycle === undefined ? {} : { lifecycle }),
       ...(exclusiveWarning ? { exclusiveWarning } : {}),
       ...(anchoredPropose ? { anchoredPropose: true } : {}),
@@ -1655,6 +1670,13 @@ export function projectKnowledgeHits(
       ...(coverageStatus === undefined ? {} : { coverageStatus }),
       ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus, hit.anchoredPropose === true, hit.lifecycle) }),
       ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
+      ...(hit.evidence === undefined ? {} : {
+        evidence: {
+          status: hit.evidence.status,
+          ...(hit.evidence.path === undefined ? {} : { path: projectRelativePath(hit.evidence.path, exposure, "evidence.path", truncation) }),
+          ...(hit.evidence.unknown === undefined ? {} : { unknown: projectText(hit.evidence.unknown, exposure, "evidence.unknown", truncation) }),
+        },
+      }),
       ...(hit.lifecycle !== undefined && (hit.lifecycle.retired || hit.lifecycle.promoted || hit.lifecycle.supersededBy !== undefined)
         ? { lifecycle: projectLifecycleState(hit.lifecycle, "lifecycle", truncation, exposure === "sanitized") }
         : {}),

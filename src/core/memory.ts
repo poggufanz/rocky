@@ -42,7 +42,7 @@ import type { RockyPaths } from "./state-paths.js";
 import { boundTripleMechanism, differentAgentSession, getMemoryRecordOffsets, isCompleteMemoryCoverage, isKnownPathPlatform, isSafeNonNegativeInteger, loadMemoryChecked, MAX_MEMORY_FILE_BYTES, MAX_RATIONALE_FILES, MAX_RATIONALE_FILE_CHARS, MAX_MEMORY_LINE_BYTES, MAX_MEMORY_RECORDS, maxSupportedMemoryRecords, MEMORY_FORMAT_VERSION, sameCwd, tailReadable, windowCovered } from "./memory-read.js";
 import type { AgentStamp, AliasRecord, AssociationRecord, BriefRunRecord, ExplainRecord, FailureRecord, FixRecord, GeminiLifecycleRecord, GuardOutcome, GuardRecord, InvariantTouchRecord, KnownRationaleSource, MemoryCoverage, MemoryLoadResult, MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./memory-read.js";
 import { MAX_EXPECTED_COMMAND_CODE_POINTS, MAX_GIT_SNAPSHOT_CHARS, MAX_GIT_SNAPSHOT_PRE_REDACT_CHARS, parseExpectedCommand, type GitAnchor } from "./memory-read.js";
-import { HEX_32_PATTERN, isSafeRepoRelativePath, MAX_CLAIM_SYMBOLS, MAX_RATIONALE_CITATIONS, MAX_WITNESS_TOKEN_CHARS, MAX_WITNESS_TOKENS, SAFE_ID_PATTERN, type CodeCitation, type RationaleFileAnchor } from "./memory-read.js";
+import { HEX_32_PATTERN, isSafeRepoRelativePath, MAX_CLAIM_SYMBOLS, MAX_RATIONALE_CITATIONS, MAX_WITNESS_TOKEN_CHARS, MAX_WITNESS_TOKENS, SAFE_ID_PATTERN, type CodeCitation, type PredicateSignature, type RationaleFileAnchor } from "./memory-read.js";
 import { flattenControls, redactSecretsAtBoundary } from "./redact.js";
 import { plausibleFilePath } from "./compare-data.js";
 import { utf8Slice, utf8SliceFromEnd } from "./utf8.js";
@@ -1025,6 +1025,7 @@ export function withMemoryTransaction<T>(
     ? (initial.records.length === 0 ? [] : undefined)
     : [...seededOffsets];
   let appendedCount = 0;
+  let sinceReload = 0;
   const noteAppendedOffset = (offset: number): void => {
     if (allOffsets === undefined) return;
     if (!Number.isSafeInteger(offset) || offset < 0) {
@@ -1072,7 +1073,7 @@ export function withMemoryTransaction<T>(
       writeSidecarBestEffort(paths.memory, bigStats, rows, {
         version: MEMORY_FORMAT_VERSION,
         fpVersion: FINGERPRINT_ALGORITHM_VERSION,
-        scanned: coverage.scanned,
+        scanned: coverage.scanned + sinceReload,
         skipped: coverage.skipped,
         complete: true,
         hasLegacy,
@@ -1085,6 +1086,7 @@ export function withMemoryTransaction<T>(
     records = loaded.records;
     complete = loaded.complete;
     coverage = loaded.coverage;
+    sinceReload = 0;
     bytesTotal = loaded.coverage.bytesTotal;
     const fresh = getMemoryRecordOffsets(loaded.records);
     allOffsets = fresh === undefined ? (loaded.records.length === 0 ? [] : undefined) : [...fresh];
@@ -1098,6 +1100,7 @@ export function withMemoryTransaction<T>(
     get coverage() { return coverage; },
     append(record) {
       const appended = appendUnlocked(record, paths);
+      sinceReload += 1;
       records = [...records, record];
       appendedCount += 1;
       bytesTotal = bytesTotal > Number.MAX_SAFE_INTEGER - appended.bytesWritten
@@ -1850,8 +1853,24 @@ function boundRationaleCitations(citations: CodeCitation[] | undefined): { citat
       ...(positive(c.lineEnd) ? { lineEnd: c.lineEnd } : {}),
       snippetHash: c.snippetHash,
       witnessTokens: boundWitnessTokens(c.witnessTokens),
+      ...(c.predicate === undefined ? {} : { predicate: boundPredicateSignature(c.predicate) }),
     }));
   return bounded.length === 0 ? {} : { citations: bounded };
+}
+
+function boundPredicateSignature(predicate: PredicateSignature): PredicateSignature {
+  const bounded = (values: unknown): string[] => Array.isArray(values)
+    ? values.filter((v): v is string => typeof v === "string" && v.length > 0 && v.length <= 24).slice(0, 8)
+    : [];
+  return {
+    operators: bounded(predicate.operators),
+    constants: bounded(predicate.constants),
+    negated: predicate.negated === true,
+    polarity: predicate.polarity === "negative" ? "negative" : "positive",
+    ...(typeof predicate.boundary === "string" && predicate.boundary.length > 0 ? { boundary: predicate.boundary.slice(0, 24) } : {}),
+    ...(typeof predicate.divisibility === "string" && predicate.divisibility.length > 0 ? { divisibility: predicate.divisibility.slice(0, 24) } : {}),
+    ...(typeof predicate.equality === "string" && predicate.equality.length > 0 ? { equality: predicate.equality.slice(0, 24) } : {}),
+  };
 }
 
 function boundClaimSymbols(symbols: string[] | undefined): { claimSymbols?: string[] } {
@@ -1882,15 +1901,13 @@ function boundSafeIds(
   };
 }
 
-export function recordRationale(
+export function buildRationale(
   input: Omit<RationaleRecord, "kind" | "id" | "ts" | "v" | "excerpt" | "source" | "anchorCorrupt"> & {
     source: KnownRationaleSource;
     text: string;
     ts?: number;
     git?: GitAnchor;
   },
-  paths?: RockyPaths,
-  options: { requireReadableTail?: boolean } = {},
 ): RationaleRecord {
   const ts = input.ts ?? Date.now();
   // Each code point uses at most two UTF-16 code units.
@@ -1918,6 +1935,16 @@ export function recordRationale(
     ...boundClaimSymbols(input.claimSymbols),
     ...boundSafeIds(input),
   };
+  return rec;
+}
+
+export function recordRationale(
+  input: Parameters<typeof buildRationale>[0],
+  paths?: RockyPaths,
+  options: { requireReadableTail?: boolean } = {},
+): RationaleRecord {
+  const rec = buildRationale(input);
+  const ts = rec.ts;
   withMemoryTransaction((transaction) => {
     if (options.requireReadableTail === true && !tailReadable(transaction.coverage)) {
       throw new Error("Rocky rationale requires a readable memory tail");

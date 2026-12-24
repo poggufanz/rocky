@@ -1,8 +1,8 @@
 import { agentStampFromEnv } from "../core/agent-session.js";
 import { isTestFilePath } from "../core/anchor-status.js";
 import { proposeRuleEnabled } from "../core/mcp-write-input.js";
-import { loadMemoryChecked, tailReadable, type MemoryRecord, type RationaleRecord } from "../core/memory-read.js";
-import { recordRationale } from "../core/memory.js";
+import { tailReadable, type MemoryRecord, type RationaleRecord } from "../core/memory-read.js";
+import { buildRationale, withMemoryTransaction } from "../core/memory.js";
 import { redactSecretsAtBoundary } from "../core/redact.js";
 import {
   CLAIM_MAX_BYTES,
@@ -30,14 +30,14 @@ export type ProposalOutcome =
  * Run the seven gates, then append one pointer-only `propose` rationale. Quote
  * text never reaches the writer: only the gate's citations, files, and anchors.
  */
-export function recordProposal(
+function prepareProposal(
   input: ProposalInput,
   ctx: { cwd: string; now: number; records: readonly MemoryRecord[]; agent: RationaleRecord["agent"]; paths?: RockyPaths },
 ): ProposalOutcome {
   const gate = validateRuleProposal(input, { cwd: ctx.cwd, records: ctx.records, now: ctx.now });
   if (!gate.ok) return gate;
   const base = headCommit(ctx.cwd);
-  const record = recordRationale({
+  const record = buildRationale({
     cwd: ctx.cwd,
     ts: ctx.now,
     agent: ctx.agent,
@@ -50,10 +50,19 @@ export function recordProposal(
     ...(gate.claimSymbols === undefined ? {} : { claimSymbols: gate.claimSymbols }),
     ...(gate.proposedSupersedes === undefined ? {} : { proposedSupersedes: gate.proposedSupersedes }),
     ...(base === undefined ? {} : { git: { base } }),
-  }, ctx.paths, { requireReadableTail: true });
+  });
   const testAnchored = gate.citations.some((citation) => isTestFilePath(citation.path));
   const tier: ProposalTier = testAnchored ? "test-anchored" : "candidate";
   return { ok: true, record, files: gate.files, citations: gate.citations.length, tier, testAnchored };
+}
+
+export function recordProposal(input: ProposalInput, ctx: Parameters<typeof prepareProposal>[1]): ProposalOutcome {
+  return withMemoryTransaction(tx=>{
+    if (!tailReadable(tx.coverage)) throw new Error("Unreadable memory");
+    const result = prepareProposal(input,{ ...ctx, records: tx.records });
+    if (result.ok) tx.append(result.record);
+    return result;
+  },ctx.paths,{now:ctx.now});
 }
 
 const SAFE_DECLINE_DETAILS: Readonly<Record<RuleGateRejectCode, string>> = Object.freeze({
@@ -107,7 +116,9 @@ export function formatSafeDeclineDetail(outcome: Extract<RuleGateResult, { ok: f
       break;
     case "quote_not_found":
       if (outcome.quoteIndex !== undefined) {
-        detail = `quote #${outcome.quoteIndex} did not appear verbatim (ignoring whitespace runs) in its named file`;
+        detail = outcome.quoteIssue === "ambiguous"
+          ? `quote #${outcome.quoteIndex} appears more than once in its named file; quote a longer snippet`
+          : `quote #${outcome.quoteIndex} did not appear verbatim (ignoring whitespace runs) in its named file`;
       }
       break;
     case "file_too_large":
@@ -182,23 +193,37 @@ export function proposeRuleHook(stdin: Buffer, opts: { now: number; cwd: string;
     if (!proposeRuleEnabled(env, paths.home)) return decline("disabled");
     const input = parsePayload(stdin);
     if (input === undefined) return decline("invalid_payload");
-    const { records, coverage } = loadMemoryChecked(paths.memory, now);
-    if (!tailReadable(coverage)) return decline("memory_unavailable");
-    // The bridge is only reached by an agent: never record it as a human.
+    const batch = "rules" in input;
+    const inputs = batch ? input.rules : [input];
+    if (!Array.isArray(inputs) || !inputs.length || inputs.length>3 ||
+        (batch && Object.keys(input).length!==1) || inputs.some(x=>!x || typeof x!=="object" ||
+          Object.keys(x).some(k=>!["claim","files","quotes","supersedes"].includes(k)))) return decline("invalid_payload");
     const vendor = agentStampFromEnv(env)?.vendor;
     const agent = vendor === "claude-code" || vendor === "codex" ? vendor : "generic";
-    const outcome = recordProposal(input, { cwd, now, records, agent, paths });
-    if (!outcome.ok) {
-      return decline(outcome.code, outcome.existingId, formatSafeDeclineDetail(outcome));
-    }
-    return JSON.stringify({
-      recorded: true,
-      id: outcome.record.id,
-      files: outcome.files,
-      citations: outcome.citations,
-      tier: outcome.tier,
-      testAnchored: outcome.testAnchored,
-    });
+    return withMemoryTransaction(tx=>{
+      if (!tailReadable(tx.coverage)) return decline("memory_unavailable");
+      const records = [...tx.records];
+      const ready: Extract<ProposalOutcome,{ok:true}>[] = [];
+      for (const item of inputs) {
+        const outcome = prepareProposal(item,{cwd,now,records,agent,paths});
+        if (!outcome.ok) {
+          const existing = ready.some(x=>x.record.id===outcome.existingId) ? undefined : outcome.existingId;
+          return decline(outcome.code,existing,formatSafeDeclineDetail(outcome));
+        }
+        records.push(outcome.record);
+        ready.push(outcome);
+      }
+      const results = [];
+      for (const outcome of ready) {
+        try { tx.append(outcome.record); }
+        catch {
+          return results.length ? JSON.stringify({recorded:false,reason:"partial_io",results}) : decline("memory_unavailable");
+        }
+        results.push({recorded:true,id:outcome.record.id,files:outcome.files,citations:outcome.citations,
+          tier:outcome.tier,testAnchored:outcome.testAnchored});
+      }
+      return JSON.stringify(batch ? {results} : results[0]);
+    },paths,{now});
   } catch {
     return decline("memory_unavailable");
   }
