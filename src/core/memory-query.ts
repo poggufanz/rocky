@@ -12,15 +12,30 @@ import {
   retrievalTokens,
   similarity,
 } from "./fingerprint.js";
+import {
+  diffuseSymbolGraph,
+  extractGraphSeedSymbols,
+  identifierMatch,
+  resolveCallEdges,
+  type DiffusedSymbolHit,
+} from "./related-files.js";
 import { isAgentEnvelopeText } from "./envelope.js";
 import {
   createProposedReplacementChecker,
   evaluateRationaleStanding,
+  findInPlaceRenamedRecords,
+  hasWholeWord,
+  nearbySources,
+  matchingAnchor,
+  matchInPlaceRename,
+  readBoundedFile,
+  relocateMissingCitation,
   foldRationaleLifecycle,
   rationaleStandingPath,
   type AnchorStatus,
   type CachedFileRead,
   type LifecycleState,
+  type RationaleEvidence,
   type RationaleStanding,
   type RationaleTier,
 } from "./anchor-status.js";
@@ -40,6 +55,9 @@ import {
   sameCwd,
 } from "./memory-read.js";
 import type { AgentStamp, AssociationRecord, FailureRecord, FixRecord, GuardRecord, LinkBasis, LinkConfidence, MemoryCoverage, MemoryRecord, RationaleFidelity, RationaleRecord, TripleRecord } from "./memory-read.js";
+
+/** Missing cited files searched for in one query. Notes citing the same file share one search. */
+const MAX_RELOCATION_SEARCHES = 8;
 
 export interface RecallQuery { query: string; limit?: number; cwd?: string; now?: number }
 /**
@@ -108,6 +126,8 @@ export interface KnowledgeSearchHit {
   witnessTotal?: number;
   /** File the drift note names: first anchor, citation, or named file. */
   standingPath?: string;
+  /** Structured read-time verification evidence when a cited rationale drifted, relocated, renamed, or hit a search cap. */
+  evidence?: RationaleEvidence;
   /** Repo-invariant hits only: the `Id:` the invariant declares. */
   invariantId?: string;
   /** Internal only (never serialized to wire JSON): true for code-cited `propose` rationale hits. */
@@ -898,6 +918,13 @@ function standingDriftRank(status: AnchorStatus | undefined): number {
   return status === "drifted" ? 1 : status === "stale" ? 2 : 0;
 }
 
+function effectiveStandingScore(hit: KnowledgeSearchHit): number {
+  // Small tie-breaking penalty for ordinary drifted hits without explicit verification evidence;
+  // never put a hard lexicographic drift wall ahead of relevance score.
+  const penalty = hit.anchorStatus === "drifted" && hit.evidence === undefined ? 0.04 : 0;
+  return hit.score - penalty;
+}
+
 /**
  * `searchKnowledge` plus derived rationale standing: hidden rationales (stale,
  * retired, promoted) are dropped unless `includeAll`, `hiddenStale` counts the
@@ -915,7 +942,10 @@ export function searchKnowledgeWithStanding(
   const limitHint = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
   const standingWindow = Math.max(limitHint * 3, STANDING_WINDOW_MIN);
   const now = input.now ?? Date.now();
-  const lifecycle = foldRationaleLifecycle(records.filter((record) => isOperationalMemoryRecord(record, now)));
+  const storeIdx = getStoreKnowledgeIndex(records, now);
+  const lifecycle = storeIdx !== undefined
+    ? storeIdx.lifecycle
+    : foldRationaleLifecycle(records.filter((record) => isOperationalMemoryRecord(record, now)));
   const fileCache = new Map<string, CachedFileRead>();
   // Load repo invariants unconditionally so `Promoted-from` hides promoted local
   // rationales even when filtering to parent kinds (`failure` / `triple`).
@@ -923,13 +953,129 @@ export function searchKnowledgeWithStanding(
   // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
   const promotedIds = promotedInvariantIds(repo?.notes);
   const standingCache = new Map<string, RationaleStanding>();
+  let replacementByTarget: ReadonlyMap<string, readonly RationaleRecord[]>;
+  if (storeIdx !== undefined) {
+    replacementByTarget = storeIdx.replacementByTarget;
+  } else {
+    const built = new Map<string, RationaleRecord[]>();
+    for (const candidate of records) {
+      if (
+        candidate.kind !== "rationale"
+        || candidate.source !== "propose"
+        || candidate.proposedSupersedes === undefined
+        || !isOperationalMemoryRecord(candidate, now)
+      ) continue;
+      const list = built.get(candidate.proposedSupersedes);
+      if (list === undefined) built.set(candidate.proposedSupersedes, [candidate]);
+      else list.push(candidate);
+    }
+    replacementByTarget = built;
+  }
   let linkedStandingEvals = 0;
+  const cwd = input.cwd || process.cwd();
+  let nearby: ReturnType<typeof nearbySources> | undefined;
+  const inspect = () => nearby ??= nearbySources(cwd);
+  const relocated = new Map<string, string>();
+  let relocationChecks = 0;
+  const movedTo = new Map<string, string>();
   const getStanding = (record: RationaleRecord): RationaleStanding => {
     const cached = standingCache.get(record.id);
     if (cached !== undefined) return cached;
-    const computed = evaluateRationaleStanding(record, lifecycle, record.cwd || input.cwd || process.cwd(), fileCache);
+    const recCwd = record.cwd || cwd;
+    let computed = evaluateRationaleStanding(record, lifecycle, recCwd, fileCache);
+    if (record.source === "propose" && sameCwd(record.cwd, cwd, process.platform)) {
+      if (record.citations?.length) {
+        // Invalidated predicates skip relocation/rename completely.
+        // Existing cited files with intact/shifted snippets (drifted, !hidden) stay untouched with evidence: undefined.
+        if (computed.evidence?.status !== "invalidated" && computed.status === "stale") {
+          let missingCitation = undefined as (typeof record.citations)[number] | undefined;
+          for (const citation of record.citations) {
+            if (!readBoundedFile(recCwd, citation.path, fileCache).exists) {
+              missingCitation = citation;
+              break;
+            }
+          }
+          if (missingCitation === undefined) {
+            // All cited files exist on disk: check reversible in-place rename ONLY inside citation.path.
+            for (const citation of record.citations) {
+              const file = readBoundedFile(recCwd, citation.path, fileCache);
+              const renamed = matchInPlaceRename(record, citation, file);
+              if (renamed !== undefined) {
+                computed = {
+                  ...computed,
+                  status: "drifted",
+                  hidden: computed.lifecycle.retired || computed.lifecycle.promoted,
+                  evidence: { status: "renamed", path: citation.path },
+                };
+                break;
+              }
+            }
+          } else if (movedTo.has(missingCitation.path) || ++relocationChecks <= MAX_RELOCATION_SEARCHES) {
+            // Cited file is missing (ENOENT): run bounded two-stage cross-file relocation search.
+            const reloc = relocateMissingCitation(record, missingCitation, recCwd, fileCache, movedTo.get(missingCitation.path));
+            if (reloc?.status === "relocated") {
+              movedTo.set(missingCitation.path, reloc.path);
+              relocated.set(record.id, reloc.path);
+              computed = {
+                ...computed,
+                status: "drifted",
+                hidden: computed.lifecycle.retired || computed.lifecycle.promoted,
+                evidence: { status: "relocated", path: reloc.path },
+              };
+            } else if (reloc?.status === "uncertain") {
+              computed = {
+                ...computed,
+                status: "drifted",
+                hidden: computed.lifecycle.retired || computed.lifecycle.promoted,
+                evidence: { status: "uncertain", unknown: "cited file missing; relocation search capped" },
+              };
+            }
+            // If reloc is undefined (full walk found no unique target), keep status: "stale", hidden: true.
+          }
+        }
+      } else if (record.anchors?.length === 1 && (computed.status === "stale" || computed.status === "drifted")) {
+        const match = ++relocationChecks <= MAX_RELOCATION_SEARCHES ? matchingAnchor(record, inspect()) : undefined;
+        if (match) {
+          relocated.set(record.id, match.path);
+          computed = { ...computed, status: "drifted", hidden: computed.lifecycle.retired || computed.lifecycle.promoted };
+        } else {
+          computed = { ...computed, status: "stale", hidden: true };
+        }
+      }
+    }
     standingCache.set(record.id, computed);
     return computed;
+  };
+  const replacementFor = (record: RationaleRecord): RationaleRecord | undefined => {
+    let current = record;
+    let resolved: RationaleRecord | undefined;
+    const seen = new Set<string>([record.id]);
+    for (let depth = 0; depth < 8; depth += 1) {
+      const candidates = replacementByTarget.get(current.id);
+      if (candidates === undefined) break;
+      let active: RationaleRecord | undefined;
+      for (const candidate of candidates) {
+        if (seen.has(candidate.id) || !sameCwd(candidate.cwd, record.cwd, process.platform)) continue;
+        const standing = getStanding(candidate);
+        if (
+          !standing.lifecycle.retired
+          && standing.status !== "stale"
+          && standing.evidence?.status !== "invalidated"
+          // A promoted note speaks only through its repo invariant, so that must be present.
+          && (!standing.lifecycle.promoted || promotedIds.has(candidate.id))
+          && (active === undefined || candidate.ts > active.ts)
+        ) {
+          active = candidate;
+        }
+      }
+      if (active === undefined) break;
+      seen.add(active.id);
+      resolved = active;
+      current = active;
+      // A later proposal does not hide a note a person accepted.
+      if (getStanding(active).lifecycle.accepted) break;
+    }
+    return resolved;
   };
   const includeLinkedRationale = (record: RationaleRecord): boolean => {
     if (!isOperationalMemoryRecord(record, now) || isLifecycleRationaleSource(record.source)) return false;
@@ -942,9 +1088,13 @@ export function searchKnowledgeWithStanding(
     const standing = getStanding(record);
     return !standing.hidden;
   };
-  const ranked = rankKnowledge(records, input, standingWindow, includeLinkedRationale);
+  const isVisible = (record: RationaleRecord): boolean =>
+    !promotedIds.has(record.id) && !getStanding(record).hidden;
+  const ranked = rankKnowledge(records, input, standingWindow, includeLinkedRationale, inspect, fileCache, storeIdx, isVisible);
   let hiddenStale = 0;
   const scored: Array<{ hit: KnowledgeSearchHit; hidden: boolean }> = [];
+  const scoredById = new Map<string, { hit: KnowledgeSearchHit; hidden: boolean }>();
+  const inheritedBoosts = new Map<string, { record: RationaleRecord; score: number }>();
   const invariantHits = repo !== undefined && (input.kind === undefined || input.kind === "rationale")
     ? repoInvariantHits(repo, input.query, fileCache, now)
     : [];
@@ -957,28 +1107,45 @@ export function searchKnowledgeWithStanding(
       continue;
     }
     const standing = getStanding(record);
+    // An agent proposal never hides an accepted note, but it still answers for one that is already hidden.
+    const replacement = record.source === "propose" && (!standing.lifecycle.accepted || standing.hidden)
+      ? replacementFor(record)
+      : undefined;
     const promotedToRepo = promotedIds.has(record.id);
+    // Accumulate inherited score for any active successor BEFORE skipping the superseded predecessor.
+    if (replacement !== undefined && input.includeAll !== true) {
+      const inheritedScore = hit.score + 0.01;
+      const prev = inheritedBoosts.get(replacement.id);
+      if (prev === undefined || inheritedScore > prev.score) {
+        inheritedBoosts.set(replacement.id, { record: replacement, score: inheritedScore });
+      }
+      continue;
+    }
     if (
       !promotedToRepo
       && standing.status === "stale"
       && !standing.lifecycle.retired
       && !standing.lifecycle.promoted
+      && replacement === undefined
       && !hasActiveReplacement(record)
     ) hiddenStale += 1;
     const hidden = standing.hidden || promotedToRepo;
     if (hidden && input.includeAll !== true) continue;
-    const effectiveLifecycle: LifecycleState = promotedToRepo && !standing.lifecycle.promoted
+    const effectiveLifecycle: LifecycleState = replacement !== undefined
+      ? { ...standing.lifecycle, retired: true, supersededBy: replacement.id }
+      : promotedToRepo && !standing.lifecycle.promoted
       ? { ...standing.lifecycle, promoted: true }
       : standing.lifecycle;
     const hasLifecycleSignal = effectiveLifecycle.retired
       || effectiveLifecycle.accepted
       || effectiveLifecycle.promoted
       || effectiveLifecycle.supersededBy !== undefined;
-    const standingPath = rationaleStandingPath(record);
-    scored.push({
+    const standingPath = relocated.get(record.id) ?? rationaleStandingPath(record);
+    const entry = {
       hit: {
         ...hit,
         ...(standingPath === undefined ? {} : { standingPath }),
+        ...(standing.evidence === undefined ? {} : { evidence: standing.evidence }),
         tier: standing.tier,
         anchorStatus: standing.status,
         ...(hasLifecycleSignal ? { lifecycle: effectiveLifecycle } : {}),
@@ -987,8 +1154,61 @@ export function searchKnowledgeWithStanding(
         witnessTotal: standing.witnessTotal,
         ...(record.source === "propose" && Array.isArray(record.citations) && record.citations.length > 0 ? { anchoredPropose: true } : {}),
       },
-      hidden,
-    });
+      hidden: hidden || replacement !== undefined,
+    };
+    scored.push(entry);
+    scoredById.set(record.id, entry);
+  }
+  // Apply inherited relevance from superseded predecessors to their active successors.
+  const wantedTokens = queryTokens(input.query);
+  for (const [successorId, { record: successor, score: inheritedScore }] of inheritedBoosts) {
+    const existing = scoredById.get(successorId);
+    if (existing !== undefined) {
+      existing.hit = { ...existing.hit, score: Math.max(existing.hit.score, inheritedScore) };
+      continue;
+    }
+    if (promotedIds.has(successorId)) {
+      const note = repo?.notes.find((item) => item.promotedFrom?.includes(successorId));
+      if (repo === undefined || note === undefined) continue;
+      const hit = repoInvariantHit(repo.root, note, wantedTokens, inheritedScore, fileCache, now);
+      if (!scored.some((entry) => entry.hit.id === hit.id)) scored.push({ hit, hidden: false });
+      continue;
+    }
+    const successorStanding = getStanding(successor);
+    if (successorStanding.hidden || successorStanding.status === "stale") continue;
+    const parts: string[] = [];
+    if (successor.excerpt) parts.push(successor.excerpt);
+    if (successor.files && successor.files.length > 0) parts.push(successor.files.join(", "));
+    const snippet = extractRelevantSnippet(parts.join(" — ") || successor.excerpt || "rationale", wantedTokens, 500);
+    const standingPath = relocated.get(successor.id) ?? rationaleStandingPath(successor);
+    const hasLifecycleSignal = successorStanding.lifecycle.retired
+      || successorStanding.lifecycle.accepted
+      || successorStanding.lifecycle.promoted
+      || successorStanding.lifecycle.supersededBy !== undefined;
+    const added = {
+      hit: {
+        id: successor.id,
+        ts: successor.ts,
+        kind: "rationale" as const,
+        snippet,
+        score: inheritedScore,
+        agent: successor.agent === "claude-code" || successor.agent === "codex" ? successor.agent : undefined,
+        source: successor.source,
+        filesCovered: successor.files ? [...successor.files] : undefined,
+        ...(standingPath === undefined ? {} : { standingPath }),
+        ...(successorStanding.evidence === undefined ? {} : { evidence: successorStanding.evidence }),
+        tier: successorStanding.tier,
+        anchorStatus: successorStanding.status,
+        ...(hasLifecycleSignal ? { lifecycle: successorStanding.lifecycle } : {}),
+        exclusiveWarning: successorStanding.exclusiveWarning,
+        witnessMatched: successorStanding.witnessMatched,
+        witnessTotal: successorStanding.witnessTotal,
+        ...(Array.isArray(successor.citations) && successor.citations.length > 0 ? { anchoredPropose: true } : {}),
+      },
+      hidden: false,
+    };
+    scored.push(added);
+    scoredById.set(successorId, added);
   }
   // rankKnowledge clamps its limit to the memory size; live invariants are not in memory.
   const limit = Math.min(Math.max(input.limit ?? 10, 1), ranked.limit + invariantHits.length);
@@ -996,8 +1216,8 @@ export function searchKnowledgeWithStanding(
     .sort((a, b) => Number(a.hidden) - Number(b.hidden)
       || Number(a.hit.tier !== "repo-invariant") - Number(b.hit.tier !== "repo-invariant")
       || Number(a.hit.tier === "candidate") - Number(b.hit.tier === "candidate")
+      || effectiveStandingScore(b.hit) - effectiveStandingScore(a.hit)
       || standingDriftRank(a.hit.anchorStatus) - standingDriftRank(b.hit.anchorStatus)
-      || b.hit.score - a.hit.score
       || b.hit.ts - a.hit.ts)
     .slice(0, limit)
     .map(({ hit }) => hit);
@@ -1021,54 +1241,394 @@ function repoInvariantHits(
     const guardedBy = note.guardedBy.map((pattern) => pattern.replace(/[\\/]/g, " ")).join(" ");
     const score = similarity(wanted, queryTokens(`${note.invariant} ${note.why ?? ""} ${guardedBy}`));
     if (score <= 0) continue;
-    const literal = note.guardedBy.find((pattern) => !/[*?]/u.test(pattern));
-    const { record, standing } = invariantRationale(note, repo.root, literal, fileCache, now);
-    hits.push({
-      id: record.id,
-      ts: record.ts,
-      kind: "rationale",
-      snippet: extractRelevantSnippet(record.excerpt, wanted, 500),
-      score,
-      source: record.source,
-      ...(literal === undefined ? {} : { standingPath: literal }),
-      tier: standing.tier,
-      anchorStatus: standing.status,
-      exclusiveWarning: false,
-      witnessMatched: standing.witnessMatched,
-      witnessTotal: standing.witnessTotal,
-      ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
-    });
+    hits.push(repoInvariantHit(repo.root, note, wanted, score, fileCache, now));
   }
   return hits;
 }
+
+function repoInvariantHit(
+  root: string,
+  note: InvariantNote,
+  wanted: Set<string>,
+  score: number,
+  fileCache: Map<string, CachedFileRead>,
+  now: number,
+): KnowledgeSearchHit {
+  const literal = note.guardedBy.find((pattern) => !/[*?]/u.test(pattern));
+  const { record, standing } = invariantRationale(note, root, literal, fileCache, now);
+  return {
+    id: record.id,
+    ts: record.ts,
+    kind: "rationale",
+    snippet: extractRelevantSnippet(record.excerpt, wanted, 500),
+    score,
+    source: record.source,
+    ...(literal === undefined ? {} : { standingPath: literal }),
+    tier: standing.tier,
+    anchorStatus: standing.status,
+    exclusiveWarning: false,
+    witnessMatched: standing.witnessMatched,
+    witnessTotal: standing.witnessTotal,
+    ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+  };
+}
+
+
+function splitSymbolSubtokens(symbol: string): readonly string[] {
+  const split = symbol
+    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/u);
+  const out: string[] = [];
+  for (const part of split) {
+    if (part.length >= 2 && !out.includes(part)) out.push(part);
+  }
+  return out;
+}
+
+function extractRecordSymbolSubtokens(record: MemoryRecord): readonly (readonly string[])[] | undefined {
+  if (record.kind !== "rationale") return undefined;
+  const groups: Array<readonly string[]> = [];
+  if (record.claimSymbols !== undefined && record.claimSymbols.length > 0) {
+    for (const sym of record.claimSymbols) {
+      const sub = splitSymbolSubtokens(sym);
+      if (sub.length >= 2) groups.push(sub);
+    }
+    return groups.length > 0 ? groups : undefined;
+  }
+  const excerpt = record.excerpt;
+  if (!excerpt) return undefined;
+  const seen = new Set<string>();
+  for (const m of excerpt.matchAll(/\b[A-Za-z_]\w{4,95}\b/gu)) {
+    const word = m[0]!;
+    if (!/[a-z][A-Z]|_/u.test(word) || seen.has(word)) continue;
+    seen.add(word);
+    const sub = splitSymbolSubtokens(word);
+    if (sub.length >= 2) groups.push(sub);
+    if (groups.length >= 4) break;
+  }
+  return groups.length > 0 ? groups : undefined;
+}
+
+function singleSymbolCohesionBonus(
+  queryTokenList: readonly string[],
+  queryIdf: readonly number[],
+  queryIdfSum: number,
+  symGroups: readonly (readonly string[])[],
+): number {
+  const qLen = queryTokenList.length;
+  if (qLen < 2 || symGroups.length === 0) return 0;
+  let maxBonus = 0;
+  for (let g = 0; g < symGroups.length; g += 1) {
+    const symTokens = symGroups[g]!;
+    let matchedInSym = 0;
+    let matchedIdf = 0;
+    for (let qi = 0; qi < qLen; qi += 1) {
+      if (symTokens.includes(queryTokenList[qi]!)) {
+        matchedInSym += 1;
+        matchedIdf += queryIdf[qi]!;
+      }
+    }
+    if (matchedInSym < 2) continue;
+    const cov = matchedInSym / qLen;
+    if (cov < 0.5) continue;
+    const prec = matchedInSym / symTokens.length;
+    const f1 = (2 * cov * prec) / (cov + prec);
+    const idfRatio = queryIdfSum > 0 ? matchedIdf / queryIdfSum : cov;
+    const bonus = cov === 1
+      ? 0.22 * (0.5 + 0.5 * prec)
+      : 0.10 * cov * f1 * idfRatio;
+    if (bonus > maxBonus) maxBonus = bonus;
+  }
+  return maxBonus;
+}
+
+interface LexicalInvertedIndex {
+  entries: readonly MemoryRecord[];
+  migration: FingerprintMigrationIndex;
+  tokenCounts: Uint32Array;
+  postings: Map<string, number[]>;
+  docFreq: Map<string, number>;
+  symbolSubtokens: Array<readonly (readonly string[])[] | undefined>;
+}
+
+interface StoreKnowledgeIndex {
+  readonly unique: readonly MemoryRecord[];
+  readonly maxRecordTs: number;
+  readonly allOperational: boolean;
+  readonly lifecycle: Map<string, LifecycleState>;
+  readonly replacementByTarget: Map<string, RationaleRecord[]>;
+  readonly knownTripleIds: Set<string>;
+  readonly knownFailureIds: Set<string>;
+  readonly hasLinkedRationales: boolean;
+  readonly allCompoundCandidates: readonly RationaleRecord[];
+  readonly compoundById: Map<string, RationaleRecord>;
+  readonly citedByPath: Map<string, RationaleRecord[]>;
+  readonly graphFileToCandidates: Map<string, RationaleRecord[]>;
+  exactWordToCandidates?: Map<string, RationaleRecord[]>;
+  readonly lexicalByKind: Map<string, LexicalInvertedIndex>;
+}
+
+const storeKnowledgeIndexCache = new WeakMap<readonly MemoryRecord[], StoreKnowledgeIndex>();
+
+function buildStoreKnowledgeIndex(records: readonly MemoryRecord[]): StoreKnowledgeIndex {
+  const unique: MemoryRecord[] = [];
+  const seenIds = new Set<string>();
+  let maxRecordTs = 0;
+  let allOperational = true;
+  const knownTripleIds = new Set<string>();
+  const knownFailureIds = new Set<string>();
+  const replacementByTarget = new Map<string, RationaleRecord[]>();
+  const allCompoundCandidates: RationaleRecord[] = [];
+  const compoundById = new Map<string, RationaleRecord>();
+  const citedByPath = new Map<string, RationaleRecord[]>();
+  const graphFileToCandidates = new Map<string, RationaleRecord[]>();
+
+  for (let i = 0; i < records.length; i += 1) {
+    const raw = records[i]!;
+    if (!Number.isSafeInteger(raw.ts)) {
+      allOperational = false;
+    } else if (raw.ts > maxRecordTs) {
+      maxRecordTs = raw.ts;
+    }
+    if (seenIds.has(raw.id)) continue;
+    seenIds.add(raw.id);
+    const rec = raw.kind === "triple" ? boundTripleRecord(raw) : raw;
+    unique.push(rec);
+    if (rec.kind === "triple") knownTripleIds.add(rec.id);
+    else if (rec.kind === "failure") knownFailureIds.add(rec.id);
+  }
+
+  const lifecycle = foldRationaleLifecycle(unique);
+  let hasLinkedRationales = false;
+  const seenGraphPaths = new Set<string>();
+  for (let i = 0; i < unique.length; i += 1) {
+    const rec = unique[i]!;
+    if (rec.kind !== "rationale") continue;
+    if (isLifecycleRationaleSource(rec.source)) continue;
+    if (
+      (rec.links?.tripleId !== undefined && knownTripleIds.has(rec.links.tripleId))
+      || (rec.links?.failureId !== undefined && knownFailureIds.has(rec.links.failureId))
+    ) {
+      hasLinkedRationales = true;
+    }
+    if (rec.source === "propose") {
+      if (rec.proposedSupersedes !== undefined) {
+        const list = replacementByTarget.get(rec.proposedSupersedes);
+        if (list === undefined) replacementByTarget.set(rec.proposedSupersedes, [rec]);
+        else list.push(rec);
+      }
+      if (rec.anchors?.length || rec.citations?.length) {
+        allCompoundCandidates.push(rec);
+        compoundById.set(rec.id, rec);
+        seenGraphPaths.clear();
+        if (rec.citations !== undefined) {
+          for (const c of rec.citations) {
+            const norm = normalizeGraphRelPath(c.path);
+            const cited = citedByPath.get(norm);
+            if (cited === undefined) citedByPath.set(norm, [rec]);
+            else if (cited[cited.length - 1] !== rec) cited.push(rec);
+            seenGraphPaths.add(norm);
+          }
+        }
+        if (rec.anchors !== undefined) {
+          for (const a of rec.anchors) seenGraphPaths.add(normalizeGraphRelPath(a.path));
+        }
+        if (rec.files !== undefined) {
+          for (const f of rec.files) seenGraphPaths.add(normalizeGraphRelPath(f));
+        }
+        for (const p of seenGraphPaths) {
+          const list = graphFileToCandidates.get(p);
+          if (list === undefined) graphFileToCandidates.set(p, [rec]);
+          else list.push(rec);
+        }
+      }
+    }
+  }
+
+  return {
+    unique,
+    maxRecordTs,
+    allOperational,
+    lifecycle,
+    replacementByTarget,
+    knownTripleIds,
+    knownFailureIds,
+    hasLinkedRationales,
+    allCompoundCandidates,
+    compoundById,
+    citedByPath,
+    graphFileToCandidates,
+    lexicalByKind: new Map(),
+  };
+}
+
+function getStoreKnowledgeIndex(records: readonly MemoryRecord[], now: number): StoreKnowledgeIndex | undefined {
+  if (!Object.isFrozen(records)) return undefined;
+  let idx = storeKnowledgeIndexCache.get(records);
+  if (idx === undefined) {
+    idx = buildStoreKnowledgeIndex(records);
+    storeKnowledgeIndexCache.set(records, idx);
+  }
+  if (!idx.allOperational || now < idx.maxRecordTs) return undefined;
+  return idx;
+}
+
+function getExactWordMap(storeIdx: StoreKnowledgeIndex): Map<string, RationaleRecord[]> {
+  if (storeIdx.exactWordToCandidates !== undefined) return storeIdx.exactWordToCandidates;
+  const map = new Map<string, RationaleRecord[]>();
+  const addWord = (wordLower: string, rec: RationaleRecord): void => {
+    const list = map.get(wordLower);
+    if (list === undefined) map.set(wordLower, [rec]);
+    else if (list[list.length - 1] !== rec) list.push(rec);
+  };
+  for (const r of storeIdx.allCompoundCandidates) {
+    if (r.claimSymbols !== undefined) {
+      for (const s of r.claimSymbols) addWord(s.toLowerCase(), r);
+    }
+    const words = r.excerpt.match(/\b[A-Za-z_]\w{2,95}\b/g);
+    if (words !== null) {
+      for (let i = 0; i < words.length; i += 1) {
+        addWord(words[i]!.toLowerCase(), r);
+      }
+    }
+  }
+  storeIdx.exactWordToCandidates = map;
+  return map;
+}
+
+function normalizeGraphRelPath(path: string): string {
+  return path.replace(/\\/gu, "/").replace(/^\.\//u, "");
+}
+
+function recordMatchesDiffusedSymbol(
+  record: RationaleRecord,
+  relPath: string,
+  symbol: string,
+  symLower: string,
+): boolean {
+  if (record.claimSymbols?.some((s) => s.toLowerCase() === symLower)) return true;
+  if (record.citations?.some((c) =>
+    normalizeGraphRelPath(c.path) === relPath
+    && c.witnessTokens.some((w) => w.toLowerCase() === symLower),
+  )) return true;
+  return hasWholeWord(record.excerpt, symbol);
+}
+
+function applyGraphDiffusion(
+  allCandidates: readonly RationaleRecord[],
+  query: string,
+  queryCwd: string,
+  fileCache: Map<string, CachedFileRead>,
+  strengths: Map<string, number>,
+  graphFileToCandidates?: ReadonlyMap<string, readonly RationaleRecord[]>,
+): boolean {
+  const seeds = extractGraphSeedSymbols(query);
+  if (seeds.length === 0) return false;
+  const reached = diffuseSymbolGraph(queryCwd, seeds, fileCache);
+  if (reached.length === 0) return false;
+
+  const reachedByFile = new Map<string, DiffusedSymbolHit[]>();
+  for (const node of reached) {
+    const list = reachedByFile.get(node.file);
+    if (list === undefined) reachedByFile.set(node.file, [node]);
+    else list.push(node);
+  }
+
+  const exactMatches = new Map<string, number>();
+  const fileFallbackMatches = new Map<string, number>();
+  const scoreRecord = (r: RationaleRecord, relPath: string, nodes: readonly DiffusedSymbolHit[]): void => {
+    if (!sameCwd(r.cwd, queryCwd, process.platform)) return;
+    for (const node of nodes) {
+      const confidence = Math.max(0.5, Math.min(1, node.mass));
+      const symLower = node.symbol.toLowerCase();
+      if (recordMatchesDiffusedSymbol(r, relPath, node.symbol, symLower)) {
+        const score = (0.94 - 0.02 * node.hops) * confidence;
+        const prev = exactMatches.get(r.id);
+        if (prev === undefined || score > prev) exactMatches.set(r.id, score);
+      } else if (exactMatches.size === 0) {
+        const score = (0.80 - 0.02 * node.hops) * confidence;
+        const prev = fileFallbackMatches.get(r.id);
+        if (prev === undefined || score > prev) fileFallbackMatches.set(r.id, score);
+      }
+    }
+  };
+
+  if (graphFileToCandidates !== undefined) {
+    for (const [relPath, nodes] of reachedByFile) {
+      const candidates = graphFileToCandidates.get(relPath);
+      if (candidates === undefined) continue;
+      for (const r of candidates) scoreRecord(r, relPath, nodes);
+    }
+  } else {
+    const recordFiles = new Set<string>();
+    for (const r of allCandidates) {
+      if (!sameCwd(r.cwd, queryCwd, process.platform)) continue;
+      recordFiles.clear();
+      if (r.citations) for (const c of r.citations) recordFiles.add(normalizeGraphRelPath(c.path));
+      if (r.anchors) for (const a of r.anchors) recordFiles.add(normalizeGraphRelPath(a.path));
+      if (r.files) for (const f of r.files) recordFiles.add(normalizeGraphRelPath(f));
+      for (const relPath of recordFiles) {
+        const nodes = reachedByFile.get(relPath);
+        if (nodes !== undefined) scoreRecord(r, relPath, nodes);
+      }
+    }
+  }
+
+  const chosen = exactMatches.size > 0 ? exactMatches : fileFallbackMatches;
+  if (chosen.size === 0) return false;
+  for (const [id, score] of chosen) {
+    const prev = strengths.get(id);
+    if (prev === undefined || score > prev) strengths.set(id, score);
+  }
+  return true;
+}
+
+/** Most notes about one symbol that a search checks before it decides that none is visible. */
+const MAX_VISIBILITY_CHECKS = 32;
 
 function rankKnowledge(
   records: readonly MemoryRecord[],
   input: KnowledgeSearchQuery,
   maxHits?: number,
   includeLinkedRationale?: (record: RationaleRecord) => boolean,
+  inspect?: () => ReturnType<typeof nearbySources>,
+  fileCache?: Map<string, CachedFileRead>,
+  providedStoreIdx?: StoreKnowledgeIndex,
+  isVisible: (record: RationaleRecord) => boolean = () => true,
 ): RankedKnowledge {
   const rationales = new Map<string, RationaleRecord>();
   const limit = Math.min(Math.max(input.limit ?? 10, 1), Math.max(records.length, 1));
   const now = input.now ?? Date.now();
+  const storeIdx = providedStoreIdx ?? getStoreKnowledgeIndex(records, now);
   const queryTokenSet = queryTokens(input.query);
   const hits: KnowledgeSearchHit[] = [];
   const wants = (kind: KnowledgeSearchHit["kind"]): boolean => input.kind === undefined || input.kind === kind;
 
-  const knownTripleIds = new Set<string>();
-  const knownFailureIds = new Set<string>();
-  for (const record of records) {
-    if (isOperationalMemoryRecord(record, now)) {
-      if (record.kind === "triple") knownTripleIds.add(record.id);
-      if (record.kind === "failure") knownFailureIds.add(record.id);
+  let knownTripleIds: Set<string>;
+  let knownFailureIds: Set<string>;
+  if (storeIdx !== undefined) {
+    knownTripleIds = storeIdx.knownTripleIds;
+    knownFailureIds = storeIdx.knownFailureIds;
+  } else {
+    knownTripleIds = new Set<string>();
+    knownFailureIds = new Set<string>();
+    for (const record of records) {
+      if (isOperationalMemoryRecord(record, now)) {
+        if (record.kind === "triple") knownTripleIds.add(record.id);
+        if (record.kind === "failure") knownFailureIds.add(record.id);
+      }
     }
   }
 
   const linkedRationalesByTriple = new Map<string, string[]>();
   const linkedRationalesByFailure = new Map<string, string[]>();
   const excludedLinkedIds = new Set<string>();
-  if (wants("triple") || wants("failure")) {
-    for (const record of uniqueRecords(records)) {
+  const canSkipLinkedScan = storeIdx !== undefined && !storeIdx.hasLinkedRationales;
+  if ((wants("triple") || wants("failure")) && !canSkipLinkedScan) {
+    const sourceUnique = storeIdx !== undefined ? storeIdx.unique : uniqueRecords(records);
+    for (const record of sourceUnique) {
       if (record.kind !== "rationale" || !record.excerpt) continue;
       if (!isOperationalMemoryRecord(record, now) || isLifecycleRationaleSource(record.source)) continue;
       const tripleParent = wants("triple") && record.links?.tripleId && knownTripleIds.has(record.links.tripleId)
@@ -1095,34 +1655,70 @@ function rankKnowledge(
     }
   }
 
-  const entries: MemoryRecord[] = [];
-  for (const sourceRecord of uniqueRecords(records)) {
-    const record = sourceRecord.kind === "triple" ? boundTripleRecord(sourceRecord) : sourceRecord;
-    if (!isOperationalMemoryRecord(record, now)) continue;
-    // Lifecycle events (retire, accept, supersede, promote) change standing; they are not reasons themselves.
-    if (record.kind === "rationale" && isLifecycleRationaleSource(record.source)) continue;
-    if (record.kind === "failure" && wants("failure")) {
-      entries.push(record);
-    } else if (record.kind === "fix" && wants("fix")) {
-      entries.push(record);
-    } else if (record.kind === "triple" && wants("triple")) {
-      entries.push(record);
-    } else if (record.kind === "note" && wants("note")) {
-      entries.push(record);
-    } else if (record.kind === "rationale" && wants("rationale")) {
-      const isLinkedToKnownParent = (record.links?.tripleId && knownTripleIds.has(record.links.tripleId))
-        || (record.links?.failureId && knownFailureIds.has(record.links.failureId));
-      // A file-scoped reason is its own answer even when it also joins a parent's snippet.
-      // A hidden/stale linked rationale was kept out of its parent's snippet, so let it enter
-      // ranking so standing evaluation can drop it and still account for `hiddenStale`.
-      const fileScoped = Array.isArray(record.files) && record.files.length > 0;
-      if (!isLinkedToKnownParent || excludedLinkedIds.has(record.id) || fileScoped || input.kind === "rationale") {
-        entries.push(record);
+  const buildEntries = (): MemoryRecord[] => {
+    const out: MemoryRecord[] = [];
+    const sourceUnique = storeIdx !== undefined ? storeIdx.unique : uniqueRecords(records);
+    for (const sourceRecord of sourceUnique) {
+      const record = storeIdx !== undefined || sourceRecord.kind !== "triple"
+        ? sourceRecord
+        : boundTripleRecord(sourceRecord);
+      if (storeIdx === undefined && !isOperationalMemoryRecord(record, now)) continue;
+      // Lifecycle events (retire, accept, supersede, promote) change standing; they are not reasons themselves.
+      if (record.kind === "rationale" && isLifecycleRationaleSource(record.source)) continue;
+      if (record.kind === "failure" && wants("failure")) {
+        out.push(record);
+      } else if (record.kind === "fix" && wants("fix")) {
+        out.push(record);
+      } else if (record.kind === "triple" && wants("triple")) {
+        out.push(record);
+      } else if (record.kind === "note" && wants("note")) {
+        out.push(record);
+      } else if (record.kind === "rationale" && wants("rationale")) {
+        const isLinkedToKnownParent = (record.links?.tripleId && knownTripleIds.has(record.links.tripleId))
+          || (record.links?.failureId && knownFailureIds.has(record.links.failureId));
+        // A file-scoped reason is its own answer even when it also joins a parent's snippet.
+        // A hidden/stale linked rationale was kept out of its parent's snippet, so let it enter
+        // ranking so standing evaluation can drop it and still account for `hiddenStale`.
+        const fileScoped = Array.isArray(record.files) && record.files.length > 0;
+        if (!isLinkedToKnownParent || excludedLinkedIds.has(record.id) || fileScoped || input.kind === "rationale") {
+          out.push(record);
+        }
+      } else if (record.kind === "explain" && wants("explain")) {
+        out.push(record);
       }
-    } else if (record.kind === "explain" && wants("explain")) {
-      entries.push(record);
     }
+    return out;
+  };
+
+  // A concrete compound identifier gives a stronger evidence requirement
+  // than the ordinary bag of words. Keep plain prose and human notes intact.
+  const identifiers = input.query.match(/\b[A-Za-z_]\w{2,95}\b/g) ?? [];
+  const focus = identifiers.find((x) => /[a-z][A-Z]|_/.test(x)) ?? (identifiers.length === 1 ? identifiers[0] : undefined);
+  const compoundFocus = focus !== undefined && /[a-z][A-Z]|_/.test(focus);
+  // Words in other scripts make a question too, although they are not identifiers.
+  const isQuestion = identifiers.length > 1 || (focus !== undefined
+    && /[^\x00-\x7F]/u.test(input.query) && /\p{L}{2,}/u.test(input.query.replace(focus, " ")));
+
+  const canUseLexicalIndex = storeIdx !== undefined
+    && !storeIdx.hasLinkedRationales
+    && excludedLinkedIds.size === 0;
+  const kindKey = input.kind ?? "*";
+
+  let entries: readonly MemoryRecord[];
+  let allCompoundCandidates: readonly RationaleRecord[];
+  if (storeIdx !== undefined && canUseLexicalIndex && storeIdx.lexicalByKind.has(kindKey)) {
+    entries = storeIdx.lexicalByKind.get(kindKey)!.entries;
+    allCompoundCandidates = inspect && focus && wants("rationale") ? storeIdx.allCompoundCandidates : [];
+  } else {
+    entries = buildEntries();
+    allCompoundCandidates = inspect && focus && wants("rationale")
+      ? (storeIdx !== undefined
+        ? storeIdx.allCompoundCandidates
+        : entries.filter((r): r is RationaleRecord =>
+          r.kind === "rationale" && r.source === "propose" && Boolean(r.anchors?.length || r.citations?.length)))
+      : [];
   }
+
   const buildSnippet = (record: MemoryRecord): string => {
     if (record.kind === "failure") {
       const parts = [record.cmd];
@@ -1212,80 +1808,359 @@ function rankKnowledge(
       fillRetrievalTokens(`${path} ${record.code ?? ""} ${record.business ?? ""} ${record.snippet ?? ""}`, target);
     }
   };
-  // Moved ahead of the frequency pass below (finding 1, same fix as
-  // `queryRecall`): a failure entry's canonical key must be available while
-  // counting document frequency, not only afterward while deduplicating
-  // failure hits.
-  const migration = fingerprintMigrationIndex(
-    entries.filter((record): record is FailureRecord => record.kind === "failure"),
-  );
-  // Count each token once per document *identity*, not once per
-  // entry. A failure's identity is its canonical fingerprint, so two records
-  // of the same recurring failure no longer inflate a distinctive token's
-  // frequency past the rare-token floor (see `queryRecall` for the full
-  // rationale). Every other kind has no recurrence concept, so its identity
-  // stays one entry per record, exactly as the old per-entry count behaved.
-  const documentFrequency = new Map<string, Set<string>>();
-  const knowledgeScratch = new Set<string>();
-  // Single-pass tokenization: capture matched query tokens and token count in
-  // the frequency pass so scoring never re-tokenizes records a second time.
-  const knowledgeRepByKey = new Map<string, { record: FailureRecord; tokenCount: number; matched: string[] }>();
-  const matchedEntries: Array<{ record: MemoryRecord; tokenCount: number; matched: string[] }> = [];
-  if (queryTokenSet.size > 0) {
-    for (const record of entries) {
-      if (record.kind === "failure") {
-        const key = knowledgeFailureKey(record, migration);
-        const representative = knowledgeRepByKey.get(key);
-        if (representative !== undefined && sameRetrievalEvidence(representative.record, record)) {
-          if (representative.matched.length > 0) {
-            matchedEntries.push({ record, tokenCount: representative.tokenCount, matched: representative.matched });
+  // When every entry in the search space is an anchored/cited propose rationale and the query
+  // has a compound focus identifier, the compound-identifier pass below completely replaces all
+  // lexical scores for those entries; skip the throwaway tokenization pass in that exact case.
+  const skipLexicalForCompound = compoundFocus && !isQuestion && allCompoundCandidates.length > 0 && allCompoundCandidates.length === entries.length;
+  const queryTokenList = [...queryTokenSet];
+  const scoredRecords: Array<{ record: MemoryRecord; score: number }> = [];
+
+  if (queryTokenSet.size > 0 && !skipLexicalForCompound) {
+    if (canUseLexicalIndex && storeIdx !== undefined) {
+      let lex = storeIdx.lexicalByKind.get(kindKey);
+      if (lex === undefined) {
+        const entryList = entries;
+        const migration = fingerprintMigrationIndex(
+          entryList.filter((record): record is FailureRecord => record.kind === "failure"),
+        );
+        const tokenCounts = new Uint32Array(entryList.length);
+        const postings = new Map<string, number[]>();
+        const docFreq = new Map<string, number>();
+        const failureTokenDocs = new Map<string, Set<string>>();
+        const symbolSubtokens = new Array<readonly (readonly string[])[] | undefined>(entryList.length);
+        const scratch = new Set<string>();
+        const repByKey = new Map<string, { record: FailureRecord; tokens: string[] }>();
+
+        for (let idx = 0; idx < entryList.length; idx += 1) {
+          const record = entryList[idx]!;
+          symbolSubtokens[idx] = extractRecordSymbolSubtokens(record);
+          if (record.kind === "failure") {
+            const key = knowledgeFailureKey(record, migration);
+            const rep = repByKey.get(key);
+            if (rep !== undefined && sameRetrievalEvidence(rep.record, record)) {
+              tokenCounts[idx] = rep.tokens.length;
+              for (let ti = 0; ti < rep.tokens.length; ti += 1) {
+                const token = rep.tokens[ti]!;
+                const list = postings.get(token);
+                if (list === undefined) postings.set(token, [idx]);
+                else list.push(idx);
+              }
+              continue;
+            }
+            knowledgeTokens(record, scratch);
+            const tokens = [...scratch];
+            tokenCounts[idx] = tokens.length;
+            if (rep === undefined) repByKey.set(key, { record, tokens });
+            for (let ti = 0; ti < tokens.length; ti += 1) {
+              const token = tokens[ti]!;
+              const list = postings.get(token);
+              if (list === undefined) postings.set(token, [idx]);
+              else list.push(idx);
+              let seenFail = failureTokenDocs.get(token);
+              if (seenFail === undefined) {
+                seenFail = new Set([key]);
+                failureTokenDocs.set(token, seenFail);
+                docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
+              } else if (!seenFail.has(key)) {
+                seenFail.add(key);
+                docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
+              }
+            }
+          } else {
+            knowledgeTokens(record, scratch);
+            tokenCounts[idx] = scratch.size;
+            for (const token of scratch) {
+              const list = postings.get(token);
+              if (list === undefined) postings.set(token, [idx]);
+              else list.push(idx);
+              docFreq.set(token, (docFreq.get(token) ?? 0) + 1);
+            }
           }
-          continue;
+        }
+        lex = { entries: entryList, migration, tokenCounts, postings, docFreq, symbolSubtokens };
+        storeIdx.lexicalByKind.set(kindKey, lex);
+      }
+
+      const nEntries = lex.entries.length;
+      const qLen = queryTokenList.length;
+      const rareFrequency = nEntries >= 10 ? Math.min(8, Math.max(2, Math.ceil(nEntries * 0.05))) : 1;
+      const queryIdf = new Array<number>(qLen);
+      let queryIdfSum = 0;
+      const queryIsRare = new Array<boolean>(qLen);
+      for (let qi = 0; qi < qLen; qi += 1) {
+        const token = queryTokenList[qi]!;
+        const df = lex.docFreq.get(token) ?? 0;
+        const idf = Math.log((nEntries + 1) / (df + 1)) + 1;
+        queryIdf[qi] = idf;
+        queryIdfSum += idf;
+        queryIsRare[qi] = distinctiveToken(token) && df <= rareFrequency;
+      }
+
+      const matchCounts = new Uint16Array(nEntries);
+      const rareMatched = new Uint8Array(nEntries);
+      const touched: number[] = [];
+      for (let qi = 0; qi < qLen; qi += 1) {
+        const list = lex.postings.get(queryTokenList[qi]!);
+        if (list === undefined) continue;
+        const isRare = queryIsRare[qi]!;
+        for (let pi = 0; pi < list.length; pi += 1) {
+          const idx = list[pi]!;
+          if (matchCounts[idx] === 0) touched.push(idx);
+          matchCounts[idx] = matchCounts[idx]! + 1;
+          if (isRare) rareMatched[idx] = 1;
         }
       }
-      knowledgeTokens(record, knowledgeScratch);
-      const tokenCount = knowledgeScratch.size;
-      const matched: string[] = [];
-      for (const token of queryTokenSet) {
-        if (knowledgeScratch.has(token)) matched.push(token);
+
+      const failureHits = new Map<string, { record: FailureRecord; score: number; current: boolean }>();
+      for (let ti = 0; ti < touched.length; ti += 1) {
+        const idx = touched[ti]!;
+        const inter = matchCounts[idx]!;
+        const candSize = lex.tokenCounts[idx]!;
+        if (candSize === 0 || inter === 0) continue;
+        const jaccard = inter / (qLen + candSize - inter);
+        const coverage = inter / qLen;
+        const base = 0.5 * jaccard + 0.5 * coverage;
+        let score = rareMatched[idx] === 1 ? Math.min(1, Math.max(base, 0.06)) : base;
+        if (qLen >= 2 && inter >= 2) {
+          const symGroups = lex.symbolSubtokens[idx];
+          if (symGroups !== undefined) {
+            const bonus = singleSymbolCohesionBonus(queryTokenList, queryIdf, queryIdfSum, symGroups);
+            if (bonus > 0) score = Math.min(0.95, score + bonus);
+          }
+        }
+        if (score <= 0) continue;
+        const record = lex.entries[idx]!;
+        if (record.kind === "failure") {
+          const key = knowledgeFailureKey(record, lex.migration);
+          const previous = failureHits.get(key);
+          const current = record.fingerprintV === 2;
+          if (previous === undefined ||
+            (current && !previous.current) ||
+            (current === previous.current && (score > previous.score ||
+              (score === previous.score && record.ts > previous.record.ts)))) {
+            failureHits.set(key, { record, score, current });
+          }
+        } else {
+          scoredRecords.push({ record, score });
+        }
       }
-      if (record.kind === "failure") {
-        const key = knowledgeFailureKey(record, migration);
-        if (!knowledgeRepByKey.has(key)) knowledgeRepByKey.set(key, { record, tokenCount, matched });
-      }
-      if (matched.length === 0) continue;
-      const docId = record.kind === "failure"
-        ? knowledgeFailureKey(record, migration)
-        : `${record.kind}:${record.id}`;
-      for (const token of matched) {
-        const seenIds = documentFrequency.get(token);
-        if (seenIds === undefined) documentFrequency.set(token, new Set([docId]));
-        else seenIds.add(docId);
-      }
-      matchedEntries.push({ record, tokenCount, matched });
-    }
-  }
-  const failureHits = new Map<string, { record: FailureRecord; score: number; current: boolean }>();
-  const scoredRecords: Array<{ record: MemoryRecord; score: number }> = [];
-  for (const { record, tokenCount, matched } of matchedEntries) {
-    const score = semanticScoreFromMatched(queryTokenSet.size, tokenCount, matched, documentFrequency, entries.length);
-    if (score <= 0) continue;
-    if (record.kind === "failure") {
-      const key = knowledgeFailureKey(record, migration);
-      const previous = failureHits.get(key);
-      const current = record.fingerprintV === 2;
-      if (previous === undefined ||
-        (current && !previous.current) ||
-        (current === previous.current && (score > previous.score ||
-          (score === previous.score && record.ts > previous.record.ts)))) {
-        failureHits.set(key, { record, score, current });
+      for (const { record, score } of failureHits.values()) {
+        scoredRecords.push({ record, score });
       }
     } else {
-      scoredRecords.push({ record, score });
+      const asciiAlphaQueryTokens = queryTokenList;
+      const canAsciiPrefilter = asciiAlphaQueryTokens.length > 0
+        && asciiAlphaQueryTokens.every((t) => /^[a-z]{3,}$/.test(t));
+
+      const migration = fingerprintMigrationIndex(
+        entries.filter((record): record is FailureRecord => record.kind === "failure"),
+      );
+      const documentFrequency = new Map<string, Set<string>>();
+      const knowledgeScratch = new Set<string>();
+      const knowledgeRepByKey = new Map<string, { record: FailureRecord; tokenCount: number; matched: string[] }>();
+      const matchedEntries: Array<{ record: MemoryRecord; tokenCount: number; matched: string[] }> = [];
+      for (const record of entries) {
+        if (record.kind === "failure") {
+          const key = knowledgeFailureKey(record, migration);
+          const representative = knowledgeRepByKey.get(key);
+          if (representative !== undefined && sameRetrievalEvidence(representative.record, record)) {
+            if (representative.matched.length > 0) {
+              matchedEntries.push({ record, tokenCount: representative.tokenCount, matched: representative.matched });
+            }
+            continue;
+          }
+        } else if (record.kind === "rationale" && canAsciiPrefilter) {
+          const rawExcerpt = record.excerpt ?? "";
+          const rawFiles = record.files?.join(" ") ?? "";
+          const combined = rawFiles.length > 0 ? `${rawExcerpt} ${rawFiles}` : rawExcerpt;
+          if (!combined.includes("\u001b") && !/[^\x00-\x7F]/.test(combined)) {
+            const lower = combined.toLowerCase();
+            let anyHit = false;
+            for (let qi = 0; qi < asciiAlphaQueryTokens.length; qi += 1) {
+              if (lower.includes(asciiAlphaQueryTokens[qi]!)) { anyHit = true; break; }
+            }
+            if (!anyHit) continue;
+          }
+        }
+        knowledgeTokens(record, knowledgeScratch);
+        const tokenCount = knowledgeScratch.size;
+        const matched: string[] = [];
+        for (const token of queryTokenSet) {
+          if (knowledgeScratch.has(token)) matched.push(token);
+        }
+        if (record.kind === "failure") {
+          const key = knowledgeFailureKey(record, migration);
+          if (!knowledgeRepByKey.has(key)) knowledgeRepByKey.set(key, { record, tokenCount, matched });
+        }
+        if (matched.length === 0) continue;
+        const docId = record.kind === "failure"
+          ? knowledgeFailureKey(record, migration)
+          : `${record.kind}:${record.id}`;
+        for (const token of matched) {
+          const seenIds = documentFrequency.get(token);
+          if (seenIds === undefined) documentFrequency.set(token, new Set([docId]));
+          else seenIds.add(docId);
+        }
+        matchedEntries.push({ record, tokenCount, matched });
+      }
+      const qLen = queryTokenList.length;
+      const queryIdf = new Array<number>(qLen);
+      let queryIdfSum = 0;
+      if (qLen >= 2) {
+        for (let qi = 0; qi < qLen; qi += 1) {
+          const df = documentFrequency.get(queryTokenList[qi]!)?.size ?? 0;
+          const idf = Math.log((entries.length + 1) / (df + 1)) + 1;
+          queryIdf[qi] = idf;
+          queryIdfSum += idf;
+        }
+      }
+      const failureHits = new Map<string, { record: FailureRecord; score: number; current: boolean }>();
+      for (const { record, tokenCount, matched } of matchedEntries) {
+        let score = semanticScoreFromMatched(queryTokenSet.size, tokenCount, matched, documentFrequency, entries.length);
+        if (qLen >= 2 && matched.length >= 2 && record.kind === "rationale") {
+          const symGroups = extractRecordSymbolSubtokens(record);
+          if (symGroups !== undefined) {
+            const bonus = singleSymbolCohesionBonus(queryTokenList, queryIdf, queryIdfSum, symGroups);
+            if (bonus > 0) score = Math.min(0.95, score + bonus);
+          }
+        }
+        if (score <= 0) continue;
+        if (record.kind === "failure") {
+          const key = knowledgeFailureKey(record, migration);
+          const previous = failureHits.get(key);
+          const current = record.fingerprintV === 2;
+          if (previous === undefined ||
+            (current && !previous.current) ||
+            (current === previous.current && (score > previous.score ||
+              (score === previous.score && record.ts > previous.record.ts)))) {
+            failureHits.set(key, { record, score, current });
+          }
+        } else {
+          scoredRecords.push({ record, score });
+        }
+      }
+      for (const { record, score } of failureHits.values()) {
+        scoredRecords.push({ record, score });
+      }
     }
   }
-  for (const { record, score } of failureHits.values()) {
-    scoredRecords.push({ record, score });
+  if (inspect && focus && wants("rationale")) {
+    const allCandidates = allCompoundCandidates;
+    const strengths = new Map<string, number>();
+    const focusLower = focus.toLowerCase();
+    const compound = compoundFocus;
+    const here = input.cwd ?? process.cwd();
+    // The strongest match the reader can see in this checkout. A retired or stale note, or one from
+    // another checkout, must not stop the lookups or push out weaker matches.
+    const strongestVisible = (among: { has(id: string): boolean; size: number } = strengths): number | undefined => {
+      if (among.size === 0) return undefined;
+      const best = allCandidates
+        .filter((r) => among.has(r.id) && sameCwd(r.cwd, here, process.platform))
+        .sort((a, b) => strengths.get(b.id)! - strengths.get(a.id)! || b.ts - a.ts)
+        .slice(0, MAX_VISIBILITY_CHECKS)
+        .find(isVisible);
+      return best === undefined ? undefined : strengths.get(best.id);
+    };
+    // True when the best visible match only has a similar name.
+    let similarOnly = false;
+    // Notes that name the symbol or follow its rename, unlike notes on code that it calls or imports.
+    const aboutSymbol = new Set<string>();
+    const addStrength = (id: string, strength: number): void => {
+      strengths.set(id, Math.max(strength, strengths.get(id) ?? 0));
+    };
+    // Pass 1: exact verbatim symbol match across ALL propose rationales (no -512 cliff).
+    const exactBucket = storeIdx !== undefined
+      ? getExactWordMap(storeIdx).get(focusLower)
+      : allCandidates;
+    for (const r of exactBucket ?? []) {
+      const exactClaimSymbol = r.claimSymbols?.some((s) => s.toLowerCase() === focusLower) ?? false;
+      const exactExcerpt = !exactClaimSymbol && (hasWholeWord(r.excerpt, focus) || (r.excerpt.toLowerCase().includes(focusLower) && identifierMatch(focus, r.excerpt) === 1));
+      if (exactClaimSymbol || exactExcerpt) {
+        addStrength(r.id, 1);
+        aboutSymbol.add(r.id);
+      }
+    }
+    // Pass 2: only when no visible verbatim match exists, check in-place rename, symbol-tracked graph diffusion, then fuzzy fallback.
+    if (allCandidates.length > 0 && strongestVisible() === undefined) {
+      if (identifiers.length === 1 && compound && fileCache !== undefined) {
+        for (const id of findInPlaceRenamedRecords(allCandidates, focus, here, fileCache, storeIdx?.citedByPath)) {
+          addStrength(id, 1);
+          aboutSymbol.add(id);
+        }
+      }
+      if (fileCache !== undefined && strongestVisible() === undefined) {
+        applyGraphDiffusion(allCandidates, input.query, here, fileCache, strengths, storeIdx?.graphFileToCandidates);
+      }
+      if (strongestVisible() === undefined) {
+        for (const r of allCandidates.slice(-512)) {
+          const match = identifierMatch(focus, r.excerpt + " " + (r.files ?? []).join(" "));
+          if (match > 0) addStrength(r.id, match);
+        }
+        if (strongestVisible() !== 1) {
+          const nearby = inspect();
+          const edges = resolveCallEdges(nearby.files, focus);
+          for (const r of allCandidates) {
+            if (!sameCwd(r.cwd, here, process.platform)) continue;
+            const isRenamed = r.citations?.length
+              ? r.citations.some((c) => {
+                const live = nearby.files.get(c.path);
+                return live !== undefined && matchInPlaceRename(r, c, { exists: true, content: live }, focus) !== undefined;
+              })
+              : r.anchors?.some((a) => nearby.files.get(a.path)?.includes(focus))
+                && matchingAnchor(r, nearby)?.renamed === focus;
+            if (isRenamed) aboutSymbol.add(r.id);
+            if (isRenamed || r.anchors?.some((a) => edges.has(a.path))) addStrength(r.id, 1);
+          }
+        }
+        similarOnly = strongestVisible() !== 1;
+      }
+    }
+    if ((compound || strengths.size > 0) && allCandidates.length > 0) {
+      const visible = strongestVisible();
+      const threshold = (visible ?? Math.max(0, ...strengths.values())) * 0.9;
+      const isStrong = (id: string): boolean => (strengths.get(id) ?? -1) >= threshold;
+      // A plain word is no symbol, and a longer question keeps its word matches unless a note
+      // that the reader can see here is about the symbol.
+      const keepWordMatches = !compound || (isQuestion && (visible === undefined || similarOnly));
+      // A note on a neighbour says little about the question, so notes that share two words with it stay.
+      const neighbourOnly = !keepWordMatches && isQuestion && strongestVisible(aboutSymbol) === undefined;
+      const recordWords = new Set<string>();
+      const sharesTwoWords = (record: MemoryRecord): boolean => {
+        knowledgeTokens(record, recordWords);
+        return [...queryTokenSet].filter((token) => recordWords.has(token)).length >= 2;
+      };
+      // A question can name more than one symbol, and a note that names another one stays.
+      const otherSymbols = identifiers.filter((x) => x !== focus && /[a-z][A-Z]|_/.test(x));
+      const namesOther = (record: MemoryRecord): boolean => record.kind === "rationale"
+        && otherSymbols.some((x) => hasWholeWord(record.excerpt, x));
+      if (scoredRecords.length > 0) {
+        const considered = storeIdx !== undefined
+          ? storeIdx.compoundById
+          : new Set(allCandidates.map((r) => r.id));
+        for (let i = scoredRecords.length - 1; i >= 0; i -= 1) {
+          const { record } = scoredRecords[i]!;
+          if (!considered.has(record.id)) continue;
+          // A strong match is added again below with its own score.
+          const keep = !isStrong(record.id)
+            && (keepWordMatches || namesOther(record) || (neighbourOnly && sharesTwoWords(record)));
+          if (!keep) scoredRecords.splice(i, 1);
+        }
+      }
+      if (strengths.size > 0) {
+        if (storeIdx !== undefined) {
+          for (const [id, strength] of strengths) {
+            if (strength < threshold) continue;
+            const r = storeIdx.compoundById.get(id);
+            if (r !== undefined) scoredRecords.push({ record: r, score: strength });
+          }
+        } else {
+          for (const r of allCandidates) {
+            const strength = strengths.get(r.id);
+            if (strength !== undefined && strength >= threshold) scoredRecords.push({ record: r, score: strength });
+          }
+        }
+      }
+    }
   }
   scoredRecords.sort((a, b) => b.score - a.score || b.record.ts - a.record.ts);
   const topScored = maxHits === undefined ? scoredRecords : scoredRecords.slice(0, maxHits);
@@ -1882,7 +2757,9 @@ export function createMemoryQueries(load: () => MemoryRecord[] = loadMemory): Me
     recall: (input) => queryRecall(loadRecords(input.now), input),
     recentFailures: (input = {}) => queryRecentFailures(loadRecords(input.now), input),
     stats: (input = {}) => queryStats(loadRecords(input.now), input),
-    searchKnowledge: (input) => searchKnowledge(loadRecords(input.now), input),
+    searchKnowledge: (input) => durableLoader
+      ? searchKnowledgeWithStanding(loadRecords(input.now), { ...input, cwd:input.cwd ?? process.cwd() }).hits
+      : searchKnowledge(loadRecords(input.now), input),
     fetchRecord: (id) => fetchRecord(loadRecords(), id),
     whyFile: (path, limit = 5, now = Date.now()) => whyFile(loadRecords(now), path, limit, now),
     whyFileEvidence: (path, limit = 5) => {

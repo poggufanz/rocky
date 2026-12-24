@@ -217,7 +217,7 @@ const PROPOSE_PATH_MAX = 512;
 const PROPOSE_QUOTE_TEXT_MAX = 4096;
 const PROPOSE_SUPERSEDES_MAX = 128;
 const PROPOSE_RULE_ALLOWED_KEYS = ["claim", "files", "quotes", "supersedes"] as const;
-const PROPOSE_QUOTE_ALLOWED_KEYS = ["path", "text"] as const;
+const PROPOSE_QUOTE_ALLOWED_KEYS = ["path", "text", "digest", "lineStart"] as const;
 
 function isBoundedArray(value: unknown): value is unknown[] {
   return Array.isArray(value) && value.length >= 1 && value.length <= PROPOSE_MAX_ITEMS;
@@ -281,7 +281,12 @@ function parseProposeRuleArgs(args: unknown): ProposeRuleBrokerRequest {
     if (item.text.length > PROPOSE_QUOTE_TEXT_MAX) {
       throw new McpInvalidParamsError("invalid params", `quote #${idx} text exceeds ${PROPOSE_QUOTE_TEXT_MAX} characters (keep it within 16 to 200 UTF-8 bytes)`);
     }
-    return { path: item.path, text: item.text };
+    const {digest,lineStart}=item;
+    if ((digest!==undefined && (typeof digest!=="string" || !/^[0-9a-f]{32}$/.test(digest))) ||
+        (lineStart!==undefined && (typeof lineStart!=="number" || !Number.isSafeInteger(lineStart) || lineStart<1))) {
+      throw new McpInvalidParamsError("invalid params","invalid digest or line hint");
+    }
+    return {path:item.path,text:item.text,...(digest===undefined?{}:{digest}),...(lineStart===undefined?{}:{lineStart})};
   });
   return { claim, files: [...(files as string[])], quotes: parsedQuotes, ...(supersedes === undefined ? {} : { supersedes }) };
 }
@@ -641,6 +646,8 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
       items: schema({
         path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
         text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
+        digest: {type:"string",pattern:"^[0-9a-f]{32}$"},
+        lineStart: {type:"integer",minimum:1},
       }, ["path", "text"]),
     },
     supersedes: {
@@ -649,6 +656,16 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
     },
   }, ["claim", "files", "quotes"]),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+};
+
+const BATCH_DEFINITION: McpToolDefinition = {
+  ...PROPOSE_RULE_DEFINITION,
+  // Some model APIs reject a union at the top level, so the call checks which shape was sent.
+  description: `${PROPOSE_RULE_DEFINITION.description} Send claim, files and quotes for one rule, or only rules for one to three.`,
+  inputSchema: schema({
+    ...(PROPOSE_RULE_DEFINITION.inputSchema.properties as Record<string, unknown>),
+    rules: { type: "array", minItems: 1, maxItems: 3, items: PROPOSE_RULE_DEFINITION.inputSchema },
+  }),
 };
 
 function freezeDeep<T>(value: T): T {
@@ -2198,7 +2215,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
     return true;
   });
   const definitions = freezeDeep(options.writeToolsEnabled && options.proposeRuleEnabled === true
-    ? [...enabledDefinitions, PROPOSE_RULE_DEFINITION]
+    ? [...enabledDefinitions, options.proposeRuleBroker?.proposeBatch ? BATCH_DEFINITION : PROPOSE_RULE_DEFINITION]
     : enabledDefinitions);
   // Snapshot optional provider method once. Clean legacy queries without a
   // witness omit coverage; any forced-failure path emits explicit unknown.
@@ -2359,21 +2376,32 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
         });
       }
       if (name === "propose_rule") {
-        const input = parseProposeRuleArgs(args);
-        if (sessionRecordedProposals + sessionInFlightProposals >= MAX_PROPOSALS_PER_MCP_SESSION) {
+        const batch = typeof args==="object" && args!==null && "rules" in args;
+        const rules = batch ? args.rules : [args];
+        if (!isBoundedArray(rules) || (batch && (!options.proposeRuleBroker?.proposeBatch || Object.keys(args).length!==1))) {
+          throw new McpInvalidParamsError("invalid params","provide one to three rules");
+        }
+        const inputs = rules.map(parseProposeRuleArgs);
+        const placesLeft = MAX_PROPOSALS_PER_MCP_SESSION - sessionRecordedProposals - sessionInFlightProposals;
+        if (inputs.length > placesLeft) {
           return buildResult({
             recorded: false,
             reason: "rate_limited",
-            detail: `session proposal budget reached (max ${MAX_PROPOSALS_PER_MCP_SESSION} per session)`,
+            detail: placesLeft <= 0
+              ? `session proposal budget reached (max ${MAX_PROPOSALS_PER_MCP_SESSION} per session)`
+              : `only ${placesLeft} of ${MAX_PROPOSALS_PER_MCP_SESSION} session proposals left; send fewer rules`,
           });
         }
-        sessionInFlightProposals += 1;
+        sessionInFlightProposals += inputs.length;
         try {
-          const reply = await options.proposeRuleBroker?.propose(input, signal) ?? { recorded: false, reason: "broker_failed" };
-          if (reply.recorded) sessionRecordedProposals += 1;
+          const broker=options.proposeRuleBroker;
+          const outcome = (batch ? await broker?.proposeBatch?.(inputs,signal) : await broker?.propose(inputs[0]!,signal))
+            ?? {recorded:false as const,reason:"broker_failed"};
           const opaque = (id: string, path: string): string =>
             options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
-          return buildResult(reply.recorded
+          const project=(reply:import("./expectation-broker.js").ProposeRuleBrokerResult)=>{
+            if (reply.recorded) sessionRecordedProposals++;
+            return reply.recorded
             ? {
               recorded: true,
               id: opaque(reply.id, "id"),
@@ -2387,9 +2415,13 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               reason: reply.reason,
               ...(reply.detail === undefined ? {} : { detail: reply.detail }),
               ...(reply.existingId === undefined ? {} : { existingId: opaque(reply.existingId, "existingId") }),
-            });
+            };
+          };
+          if (!Array.isArray(outcome)) return buildResult(project(outcome));
+          const results=outcome.map(project);
+          return buildResult(results.length===inputs.length ? {results} : {recorded:false,reason:"partial_io",results});
         } finally {
-          sessionInFlightProposals -= 1;
+          sessionInFlightProposals -= inputs.length;
         }
       }
       let pairedCoverage: MemoryCoverage | undefined;
@@ -2701,9 +2733,20 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               : undefined;
             const enriched = {
               ...projected,
+              ...(options.exposure === "sanitized" && hasDurableMemoryQueries(options.memory)
+                ? { items: projected.items.map(item => {
+                    if (item.kind !== "rationale" || item.truncatedFields.length) return item;
+                    const { truncatedFields, ...intact } = item;
+                    return intact;
+                  }) }
+                : {}),
               ...(hiddenStale > 0 ? { hiddenStale } : {}),
               ...(staleGuidance === undefined ? {} : { staleGuidance }),
-              ...memoryCoveragePayload(coverage),
+              // Complete searches need one versioned witness. Keep both
+              // legacy aliases for degraded scans and error handling.
+              ...(coverage && !memoryScanIncomplete(coverage)
+                ? {memoryCoverage:coverage,memoryCoverageIncomplete:false}
+                : memoryCoveragePayload(coverage)),
               ...(readState.failed ? { truncated: true } : {}),
             };
             const result = safeProjection(

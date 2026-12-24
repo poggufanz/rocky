@@ -65,6 +65,10 @@ On Windows, a maximized desk window shows the switches and the language choice i
 
 A failed translation download or removal in desk Settings now says what went wrong in a sentence (translation is off, the rocky CLI could not start, the files could not be deleted) instead of showing the daemon's code word, and a failure with no reason reads `Request failed.` instead of ending in a colon.
 
+Memory search checks cited code when it reads a reason. It follows a cited file that moved or a symbol that was renamed in place (when the quote includes its declaration), hides a reason whose cited code is gone, and marks one whose condition changed. A reason is still shown, marked as moved, when an identical copy of its code exists in another file, and marked as uncertain when the repository is too large to search completely. A newer agent proposal takes the place of the agent proposal it names, but never of a reason a person wrote or accepted. A search for a symbol can also find reasons on code up to four imports or calls away in TypeScript, JavaScript, Rust, and Python.
+
+`propose_rule` accepts one to three rules in one call.
+
 On Windows, the desk's Done list shows a project's change cards again. It had compared the card's stored path (lowercase) with git's spelling of the project path, so no card matched.
 
 In the desk's change card detail, diff lines show their code again instead of "…", and the agent's words under "Agent said" read as plain text: no markdown bold, backticks, headings, list markers, code fences, or link syntax. Paths, slashes, and an `*` used as an operator stay as written.

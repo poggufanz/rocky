@@ -5,6 +5,7 @@ import {
   MAX_ANCHOR_HASH_BYTES,
   captureFileAnchors,
   evaluateRationaleStanding,
+  extractPredicateSignature,
   findExclusiveQuantifier,
   foldRationaleLifecycle,
   hasWholeWord,
@@ -38,7 +39,7 @@ export const DEDUP_JACCARD_THRESHOLD = 0.75;
 export const DEFAULT_CAP_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_IN_WINDOW = 15;
 
-export interface ProposalQuoteInput { path: string; text: string }
+export interface ProposalQuoteInput { path: string; text: string; digest?: string; lineStart?: number }
 export interface ProposalInput {
   claim: string;
   files: readonly string[];
@@ -53,7 +54,7 @@ export interface RuleGateRejectDiagnostics {
   existingId?: string;
   fileIndex?: number;
   quoteIndex?: number;
-  quoteIssue?: "path_not_in_files" | "invalid_text" | "bounds";
+  quoteIssue?: "path_not_in_files" | "invalid_text" | "bounds" | "ambiguous";
   claimBytes?: number;
   quoteBytes?: number;
   unknownSymbol?: string;
@@ -590,7 +591,7 @@ function findCollapsedNeedle(collapsed: string, needle: string): number {
  * `42\t`) when an exact match misses, always hashing the matched file bytes
  * rather than caller text.
  */
-function locateQuote(content: string, quote: string): { lineStart: number; lineEnd: number; matchedText: string } | undefined {
+function locateQuote(content: string, quote: string): { lineStart: number; lineEnd: number; matchedText: string } | "ambiguous" | undefined {
   let needle = quote.replace(/\s+/gu, " ").trim();
   if (needle.length === 0) return undefined;
   let collapsed = "";
@@ -616,6 +617,7 @@ function locateQuote(content: string, quote: string): { lineStart: number; lineE
     }
   }
   if (at === -1) return undefined;
+  if (findCollapsedNeedle(collapsed.slice(at + 1), needle) !== -1) return "ambiguous";
   const start = origin[at]!;
   const end = origin[at + needle.length - 1]!;
   const lineOf = (index: number): number => content.slice(0, index).split("\n").length;
@@ -664,7 +666,11 @@ function checkShape(
         quoteIssue: "bounds",
       });
     }
-    quotes.push({ path, text: quote.text });
+    if ((quote.digest !== undefined && (typeof quote.digest !== "string" || !/^[0-9a-f]{32}$/.test(quote.digest))) ||
+        (quote.lineStart !== undefined && (!Number.isSafeInteger(quote.lineStart) || quote.lineStart < 1))) {
+      return reject("invalid_quotes", "invalid quote hints", {quoteIndex:qi+1});
+    }
+    quotes.push({ path, text: quote.text, digest:quote.digest });
   }
   return { files, quotes };
 }
@@ -747,6 +753,12 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     const quote = quotes[qi]!;
     const span = locateQuote(contents.get(quote.path)!, quote.text);
     if (span === undefined) return reject("quote_not_found", `quote #${qi + 1} not found verbatim in ${quote.path}`, { quoteIndex: qi + 1 });
+    if (span === "ambiguous") {
+      return reject("quote_not_found", `quote #${qi + 1} appears more than once in ${quote.path}`, { quoteIndex: qi + 1, quoteIssue: "ambiguous" });
+    }
+    if (quote.digest !== undefined && quote.digest !== explainContentHash(span.matchedText)) {
+      return reject("quote_not_found","snippet digest mismatch",{quoteIndex:qi+1});
+    }
     if (quoteContainsSecret(span.matchedText)) return reject("secret_in_quote", `quote #${qi + 1} contains a secret`, { quoteIndex: qi + 1 });
     const witnessTokens = extractWitnessTokens(span.matchedText, exportedByFile.get(quote.path));
     if (witnessTokens.some((token) => token.includes("[redacted"))) {
@@ -758,7 +770,15 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
         specificityTarget: "quote",
       });
     }
-    citations.push({ path: quote.path, lineStart: span.lineStart, lineEnd: span.lineEnd, snippetHash: explainContentHash(span.matchedText), witnessTokens });
+    const predicate = extractPredicateSignature(span.matchedText);
+    citations.push({
+      path: quote.path,
+      lineStart: span.lineStart,
+      lineEnd: span.lineEnd,
+      snippetHash: explainContentHash(span.matchedText),
+      witnessTokens,
+      ...(predicate === undefined ? {} : { predicate }),
+    });
   }
 
   // G4: the claim must name something the cited code actually contains,
