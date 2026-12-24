@@ -808,7 +808,7 @@ export function projectRepoIndex(
       id: projectedId,
       tier: entry.tier,
       anchorStatus: entry.anchorStatus,
-      attribution: rationaleAttribution(entry.tier, entry.anchorStatus, entry.anchoredPropose === true),
+      attribution: rationaleAttribution(entry.tier, entry.anchorStatus, entry.anchoredPropose === true, entry.lifecycle),
       files: projectRelativePathArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
       summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
       ...(entry.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),

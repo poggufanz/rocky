@@ -387,6 +387,8 @@ function parseStatsArgs(args: unknown, exposure: Exposure): StatsQuery {
 }
 
 const OVERVIEW_MAX_TEXT_BYTES = 4_096;
+/** Used only when the owner rules do not fit in the usual size: eight of them at full summary length. */
+const OWNER_OVERVIEW_MAX_TEXT_BYTES = 6_144;
 
 type ParsedKnowledgeArgs =
   | { mode: "overview" }
@@ -523,7 +525,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "search_knowledge", title: "Search project knowledge",
-      description: "Pass {} for active repo rules, or query (Example: 'npm permission denied') for failures/fixes/changes; fetch_record(id) only if truncated. 'fresh'=disk; stale hidden (hiddenStale). If hiddenStale>0 with no active hits, trust current code on disk and stop calling MCP. .rocky/invariants.md ranks first.",
+      description: "Pass {} for active repo rules (owner rules first; ownerRulesHidden counts the rest), or query (Example: 'npm permission denied') for failures/fixes/changes; fetch_record(id) only if truncated. 'fresh'=disk; stale hidden (hiddenStale). If hiddenStale>0 with no active hits, trust current code on disk and stop calling MCP. In {}, .rocky/invariants.md ranks first among rules with files.",
       inputSchema: schema({
         query: { type: "string", minLength: 0, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
@@ -1756,9 +1758,32 @@ function hasOperationalCode(error: unknown): boolean {
   }
 }
 
-/** Third-party MemoryQueries are an untrusted read boundary. */
+/**
+ * Caps the overview, then says how many owner rules it leaves out. The size cap can drop some of
+ * them after the index was built, so the count is taken from the reply itself. When owner rules
+ * and the size cap together push out any entry, the larger cap applies.
+ */
+function cappedOverview(payload: Record<string, unknown>, ownerRules: number, ownerRulesListed: number): ToolCallResult {
+  const total = (payload.repoIndex as unknown[]).length;
+  const capAt = (maxTextBytes: number): { result: ToolCallResult; shown: number } => {
+    let hidden = ownerRules - ownerRulesListed;
+    for (;;) {
+      const notice = hidden === 0 ? {} : { ownerRulesHidden: `+${hidden} aturan owner tersembunyi` };
+      const result = cappedResult({ ...payload, ...notice }, false, ["repoIndex"], maxTextBytes);
+      const shown = (result.structuredContent as { repoIndex: unknown[] }).repoIndex.length;
+      const actual = ownerRules - Math.min(shown, ownerRulesListed);
+      if (actual === hidden) return { result, shown };
+      // The notice takes space too, so it can push out one more rule. The count only grows.
+      hidden = actual;
+    }
+  };
+  const usual = capAt(OVERVIEW_MAX_TEXT_BYTES);
+  return ownerRulesListed === 0 || usual.shown === total ? usual.result : capAt(OWNER_OVERVIEW_MAX_TEXT_BYTES).result;
+}
+
 interface SafeMemoryReadState { failed: boolean }
 
+/** Third-party MemoryQueries are an untrusted read boundary. */
 function safeReadMemory<T>(operation: () => T, fallback: T, canonical = false, state?: SafeMemoryReadState): T {
   try {
     return operation();
@@ -2708,8 +2733,8 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
                 ...memoryCoveragePayload(coverage),
               };
               const result = safeProjection(
-                () => cappedResult(enriched, false, ["repoIndex"], OVERVIEW_MAX_TEXT_BYTES),
-                cappedResult(fallbackPayload, false, ["repoIndex"]),
+                () => cappedOverview(enriched, overview.ownerRules, overview.ownerRulesListed),
+                cappedOverview(fallbackPayload, overview.ownerRules, overview.ownerRulesListed),
               );
               safeProjection(() => {
                 const entries = (result.structuredContent as { repoIndex?: unknown[] } | undefined)?.repoIndex;

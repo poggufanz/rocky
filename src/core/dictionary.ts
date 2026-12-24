@@ -6,14 +6,19 @@ import type { MemoryRecord, NoteRecord, RationaleRecord, TripleRecord } from "./
 import { matchConcepts } from "./concepts.js";
 import { CS_CONCEPT_IDS } from "./cs-explain.js";
 import {
+  canReplace,
   compareRationaleStandings,
-  createProposedReplacementChecker,
+  createProposedReplacementFinder,
+  isActiveReplacement,
   evaluateRationaleStanding,
   foldRationaleLifecycle,
   isTestFilePath,
+  rationaleStandingPath,
+  standingWithReplacement,
   tierRank,
   type AnchorStatus,
   type CachedFileRead,
+  type LifecycleState,
   type RationaleStanding,
   type RationaleTier,
 } from "./anchor-status.js";
@@ -81,7 +86,12 @@ export function triplesForFile(records: readonly MemoryRecord[], path: string, l
   return whyFile(records, path, limit);
 }
 
-export interface FileRationaleEntry { record: RationaleRecord; standing: RationaleStanding }
+export interface FileRationaleEntry {
+  record: RationaleRecord;
+  standing: RationaleStanding;
+  /** Shown for a file it does not name, in place of an old note that did. */
+  standsIn?: true;
+}
 export interface FileRationalesResult { entries: FileRationaleEntry[]; hiddenStale: number; hiddenStaleIds?: string[] }
 export interface ProposalTriageResult {
   pending: FileRationaleEntry[];
@@ -103,6 +113,8 @@ export interface RepoInvariantIndexEntry {
   exclusiveWarning?: true;
   /** Internal only (never serialized to wire JSON): true for code-cited `propose` records. */
   anchoredPropose?: boolean;
+  /** Internal only (never serialized to wire JSON): lets `includeAll` label retired and superseded notes. */
+  lifecycle?: LifecycleState;
 }
 export interface DiscoveryResult {
   related: RelatedRationaleEntry[];
@@ -112,6 +124,10 @@ export interface DiscoveryResult {
 }
 export interface RepoOverviewResult {
   repoIndex: RepoInvariantIndexEntry[];
+  /** Active reasons a person recorded without naming a file. They come first in `repoIndex`. */
+  ownerRules: number;
+  /** How many of them `repoIndex` holds. */
+  ownerRulesListed: number;
   hiddenStale: number;
   hiddenStaleIds: string[];
   activeRules: number;
@@ -127,6 +143,8 @@ export interface RepoOverviewResult {
 
 const DEFAULT_RELATED_LIMIT = 3;
 const DEFAULT_REPO_INDEX_LIMIT = 10;
+/** Overview slots held for reasons a person recorded without naming a file. */
+const OWNER_RULE_SLOTS = 8;
 const MAX_REPO_INDEX_SUMMARY_CHARS = 440;
 const MAX_INCOMING_SCAN_FILES = 32;
 const MAX_DISCOVERY_EVALS = 64;
@@ -156,9 +174,10 @@ function compactSummary(text: string): string {
  * Identity is exact: both spellings resolve through `canonicalPath` against
  * their own cwd (the record's for a stored file, `cwd` for the queried path),
  * the same rule the gate and the pre-push nudge use. No suffix, no basename, so
- * this can only under-match, never hand a reason to a file it did not name.
+ * this can only under-match, never hand a reason to a file it did not name. The
+ * one exception: a replacement also speaks for the files its old note named.
  *
- * Hidden reasons (stale anchors, retired, promoted) are dropped unless
+ * Hidden reasons (stale anchors, retired, replaced, promoted) are dropped unless
  * `includeAll`; `hiddenStale` counts the stale ones so the caller can say so.
  * Anchors resolve against the record's own cwd, where they were captured.
  */
@@ -180,37 +199,51 @@ export function rationalesForFileWithStanding(
   // Tier 0: the repository's own `.rocky/invariants.md`, read live, never stored.
   const repo = loadRepoInvariants(cwd);
   const repoRel = repo === undefined ? undefined : repoRelativePath(repo.root, cwd, path);
-  if (repo !== undefined && repoRel !== undefined) {
-    for (const note of repo.notes) {
-      if (note.guardedBy.some((pattern) => matchesGlob(pattern, repoRel))) {
-        entries.push(invariantRationale(note, repo.root, repoRel, fileCache, now));
-      }
-    }
+  const guarding = repoRel === undefined
+    ? []
+    : (repo?.notes ?? []).filter((note) => note.guardedBy.some((pattern) => matchesGlob(pattern, repoRel)));
+  if (repo !== undefined) {
+    for (const note of guarding) entries.push(invariantRationale(note, repo.root, repoRel, fileCache, now));
   }
   // A teammate who pulled the invariant file lacks the local promote record: show the invariant once.
   const promotedIds = promotedInvariantIds(repo?.notes);
-  const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, cwd, now, fileCache);
-  for (const record of records) {
-    if (record.kind !== "rationale") continue;
-    if (record.source !== "human" && record.source !== "notify" && record.source !== "propose") continue;
-    if (!Array.isArray(record.files) || !isOperationalMemoryRecord(record, now)) continue;
-    if (!record.files.some((file) => canonicalPath(file, { cwd: record.cwd }) === target)) continue;
-    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+  // A promoted replacement answers for this file only through an invariant that guards it.
+  const activeReplacementOf = createProposedReplacementFinder(
+    records, lifecycle, cwd, now, fileCache, promotedInvariantIds(guarding),
+  );
+  const matching = records.filter((record): record is RationaleRecord =>
+    record.kind === "rationale"
+    && (record.source === "human" || record.source === "notify" || record.source === "propose")
+    && Array.isArray(record.files)
+    && isOperationalMemoryRecord(record, now)
+    && record.files.some((file) => canonicalPath(file, { cwd: record.cwd }) === target));
+  const matchingIds = new Set(matching.map((record) => record.id));
+  const namedCount = matching.length;
+  // The loop also visits the replacements it appends, so a chain leads to its end.
+  for (const [index, record] of matching.entries()) {
+    const replacement = activeReplacementOf(record);
+    const standing = standingWithReplacement(
+      record, evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache), replacement,
+    );
     if (promotedIds.has(record.id)) {
       if (options?.includeAll === true) entries.push({ record, standing: { ...standing, hidden: true } });
       continue;
+    }
+    if (replacement !== undefined && standing.lifecycle.supersededBy === replacement.id && !matchingIds.has(replacement.id)) {
+      matchingIds.add(replacement.id);
+      matching.push(replacement);
     }
     if (
       standing.status === "stale"
       && !standing.lifecycle.retired
       && !standing.lifecycle.promoted
-      && !hasActiveReplacement(record)
+      && replacement === undefined
     ) {
       hiddenStale += 1;
       hiddenStaleIds.push(record.id);
     }
     if (standing.hidden && options?.includeAll !== true) continue;
-    entries.push({ record, standing });
+    entries.push({ record, standing, ...(index >= namedCount ? { standsIn: true as const } : {}) });
   }
   entries.sort((a, b) => compareRationaleStandings(a.standing, b.standing)
     || b.record.ts - a.record.ts
@@ -338,19 +371,22 @@ export function discoverRelatedAndRepoInvariants(
     }
   }
 
-  const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, cwd, now, fileCache);
+  const activeReplacementOf = createProposedReplacementFinder(records, lifecycle, cwd, now, fileCache, promotedIds);
   const hiddenStaleIdSet = new Set<string>();
   let evalCount = 0;
   for (const record of candidates) {
     if (evalCount >= MAX_DISCOVERY_EVALS) break;
     evalCount += 1;
-    const standing = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
+    const replacement = activeReplacementOf(record);
+    const standing = standingWithReplacement(
+      record, evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache), replacement,
+    );
     if (standing.hidden && options?.includeAll !== true) {
       if (
         standing.status === "stale"
         && !standing.lifecycle.retired
         && !standing.lifecycle.promoted
-        && !hasActiveReplacement(record)
+        && replacement === undefined
         && classifyRecord(record) !== undefined
       ) {
         hiddenStaleIdSet.add(record.id);
@@ -390,6 +426,7 @@ export function discoverRelatedAndRepoInvariants(
       ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
       ...(standing.exclusiveWarning && standing.tier === "candidate" ? { exclusiveWarning: true as const } : {}),
       ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),
+      lifecycle: standing.lifecycle,
     }));
 
   const hiddenStaleIds = [...hiddenStaleIdSet];
@@ -421,6 +458,8 @@ export function discoverRepoOverview(
 
   const seenIds = new Set<string>();
   const candidates: RationaleRecord[] = [];
+  // Newest first, like the walk that fills it.
+  const replacementsByTarget = new Map<string, RationaleRecord[]>();
   let repoFailures = 0;
   let repoTriples = 0;
   let unscopedRationales = 0;
@@ -441,11 +480,18 @@ export function discoverRepoOverview(
       continue;
     }
     if (isLifecycleRationaleSource(record.source)) continue;
+    if (record.source === "propose" && record.proposedSupersedes !== undefined) {
+      const list = replacementsByTarget.get(record.proposedSupersedes) ?? [];
+      list.push(record);
+      replacementsByTarget.set(record.proposedSupersedes, list);
+    }
     if (promotedIds.has(record.id)) continue;
     if ((record.source !== "human" && record.source !== "propose") || !Array.isArray(record.files) || record.files.length === 0) {
       const lc = lifecycle.get(record.id);
       if (record.excerpt.trim().length > 0 && !lc?.retired && !lc?.promoted && lc?.supersededBy === undefined) {
         unscopedRationales += 1;
+        // The owner's own words need no file to be a rule here.
+        if (record.source === "human") candidates.push(record);
       }
       continue;
     }
@@ -462,64 +508,48 @@ export function discoverRepoOverview(
   }
 
   // Share one standing cache and one MAX_DISCOVERY_EVALS budget across both
-  // primary candidate evaluation and active-replacement checks.
+  // primary candidate evaluation and active-replacement checks. A note that
+  // points at no file reads none, so it does not use up the budget.
   const standingCache = new Map<string, RationaleStanding>();
-  let evaluatedCandidates = 0;
+  let evaluations = 0;
   const evalStanding = (record: RationaleRecord): RationaleStanding | undefined => {
     const cached = standingCache.get(record.id);
     if (cached !== undefined) return cached;
-    if (evaluatedCandidates >= MAX_DISCOVERY_EVALS) return undefined;
-    evaluatedCandidates += 1;
+    if (rationaleStandingPath(record) !== undefined) {
+      if (evaluations >= MAX_DISCOVERY_EVALS) return undefined;
+      evaluations += 1;
+    }
     const computed = evaluateRationaleStanding(record, lifecycle, record.cwd || cwd, fileCache);
     standingCache.set(record.id, computed);
     return computed;
   };
 
-  const staleCandidates: RationaleRecord[] = [];
-  const activeSupersedesTargets = new Set<string>();
-  const replacementsByTarget = new Map<string, RationaleRecord[]>();
-  for (const record of candidates) {
-    if (record.source === "propose" && record.proposedSupersedes !== undefined) {
-      const list = replacementsByTarget.get(record.proposedSupersedes) ?? [];
-      list.push(record);
-      replacementsByTarget.set(record.proposedSupersedes, list);
-    }
-  }
+  const activeReplacementOf = (record: RationaleRecord): RationaleRecord | undefined =>
+    replacementsByTarget.get(record.id)?.find((replacement) => {
+      const standing = canReplace(replacement, record) ? evalStanding(replacement) : undefined;
+      return standing !== undefined && isActiveReplacement(replacement.id, standing, promotedIds);
+    });
 
+  const hiddenStaleIds: string[] = [];
+  let skippedCandidates = 0;
   for (const record of candidates) {
-    const standing = evalStanding(record);
-    if (standing === undefined) break;
-    if (standing.hidden) {
-      if (
-        standing.status === "stale"
-        && !standing.lifecycle.retired
-        && !standing.lifecycle.promoted
-      ) {
-        staleCandidates.push(record);
-      }
+    const evaluated = evalStanding(record);
+    if (evaluated === undefined) {
+      skippedCandidates += 1;
       continue;
     }
-    if (record.source === "propose" && record.proposedSupersedes !== undefined) {
-      activeSupersedesTargets.add(record.proposedSupersedes);
+    const replacement = activeReplacementOf(record);
+    const standing = standingWithReplacement(record, evaluated, replacement);
+    if (!standing.hidden) {
+      repoPool.push({ record, standing });
+    } else if (
+      standing.status === "stale"
+      && !standing.lifecycle.retired
+      && !standing.lifecycle.promoted
+      && replacement === undefined
+    ) {
+      hiddenStaleIds.push(record.id);
     }
-    repoPool.push({ record, standing });
-  }
-
-  const hiddenStaleIdSet = new Set<string>();
-  for (const stale of staleCandidates) {
-    if (activeSupersedesTargets.has(stale.id)) continue;
-    const replacements = replacementsByTarget.get(stale.id);
-    let covered = false;
-    if (replacements !== undefined) {
-      for (const rep of replacements) {
-        const repStanding = evalStanding(rep);
-        if (repStanding !== undefined && !repStanding.hidden) {
-          covered = true;
-          break;
-        }
-      }
-    }
-    if (!covered) hiddenStaleIdSet.add(stale.id);
   }
 
   repoPool.sort((a, b) =>
@@ -527,8 +557,16 @@ export function discoverRepoOverview(
     || b.record.ts - a.record.ts
     || a.record.id.localeCompare(b.record.id));
 
+  // The owner's reasons without a file come first, because no file lookup would ever show them.
+  // Reasons that name a file take the slots left, best first.
+  const namesFile = (entry: { record: RationaleRecord; allFiles?: string[] }): boolean =>
+    (entry.allFiles ?? entry.record.files ?? []).length > 0;
+  const named = repoPool.filter(namesFile);
+  const ownerRules = repoPool.filter((entry) => !namesFile(entry));
+  const listedOwnerRules = ownerRules.slice(0, Math.min(repoIndexLimit, Math.max(OWNER_RULE_SLOTS, repoIndexLimit - named.length)));
+
   let summaryTruncated = false;
-  const repoIndex: RepoInvariantIndexEntry[] = repoPool
+  const repoIndex: RepoInvariantIndexEntry[] = [...listedOwnerRules, ...named]
     .slice(0, repoIndexLimit)
     .map(({ record, standing, allFiles }) => {
       const single = record.excerpt.replace(/\s+/gu, " ").trim();
@@ -545,17 +583,18 @@ export function discoverRepoOverview(
       };
     });
 
-  const hiddenStaleIds = [...hiddenStaleIdSet];
   const totalCandidates = candidates.length;
-  const candidatesTruncated = totalCandidates > standingCache.size;
+  const candidatesTruncated = skippedCandidates > 0;
   const activeRules = repoPool.length;
   const rulesTruncated = activeRules > repoIndex.length || candidatesTruncated || summaryTruncated;
   return {
     repoIndex,
+    ownerRules: ownerRules.length,
+    ownerRulesListed: listedOwnerRules.length,
     hiddenStale: hiddenStaleIds.length,
     hiddenStaleIds,
     activeRules,
-    evaluatedCandidates: standingCache.size,
+    evaluatedCandidates: totalCandidates - skippedCandidates,
     totalCandidates,
     candidatesTruncated,
     rulesTruncated,
