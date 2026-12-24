@@ -69,6 +69,10 @@ Memory search checks cited code when it reads a reason. It follows a cited file 
 
 `propose_rule` accepts one to three rules in one call.
 
+`propose_rule` checks each rule of a batch on its own, so one refused rule no longer blocks the others. A claim with an exclusive word such as `only` or `never` and no quote from a test file is now recorded with a warning instead of refused. `rocky why --propose` and `rocky why --proposals` show that warning too. A reason whose quoted test is still intact no longer carries it.
+
+`search_knowledge` with an empty query and no other argument returns the repository overview, and `fetch_record` can read every recorded reason listed there.
+
 On Windows, the desk's Done list shows a project's change cards again. It had compared the card's stored path (lowercase) with git's spelling of the project path, so no card matched.
 
 In the desk's change card detail, diff lines show their code again instead of "…", and the agent's words under "Agent said" read as plain text: no markdown bold, backticks, headings, list markers, code fences, or link syntax. Paths, slashes, and an `*` used as an operator stay as written.

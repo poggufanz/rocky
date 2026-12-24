@@ -560,7 +560,7 @@ export function evaluateRationaleStanding(
     lifecycle: life,
     witnessMatched,
     witnessTotal,
-    exclusiveWarning,
+    exclusiveWarning: exclusiveWarning && !testAnchored,
     ...(conditionChanged ? { evidence: { status: "invalidated" as const, ...(invalidatedPath === undefined ? {} : { path: invalidatedPath }) } } : {}),
   };
 }

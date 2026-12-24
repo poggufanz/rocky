@@ -29,16 +29,24 @@ function fixture(t:TestContext) {
   const rows=()=>existsSync(memory)?readFileSync(memory,"utf8").trim().split("\n").map(x=>JSON.parse(x)):[];
   return {cwd,env,home,rule,submit,rows};
 }
-test("a bad digest, ambiguous span or bad final rule never writes part of a request",t=>{
+test("a bad digest or ambiguous span is rejected while mixed batches evaluate per item",t=>{
   const {cwd,rule,submit,rows}=fixture(t);
   const a=rule("readyForPickup"),b=rule("batchOrders"),q=b.quotes[0]!;
   assert.equal(submit({...b,quotes:[{...q,digest:"0".repeat(32)}]}).recorded,false);
-  assert.equal(submit({rules:[a,{...b,files:["../invalid.js"]}]}).recorded,false);
+  const mixed=submit({rules:[a,{...b,files:["../invalid.js"]}]});
+  assert.equal(Array.isArray(mixed.results),true);
+  assert.equal(mixed.results.length,2);
+  assert.equal(mixed.results[0].index,0);
+  assert.equal(mixed.results[0].recorded,true);
+  assert.equal(mixed.results[1].index,1);
+  assert.equal(mixed.results[1].recorded,false);
+  assert.equal(mixed.results[1].reason,"invalid_files");
   writeFileSync(join(cwd,q.path),q.text+"\n"+q.text);
   const repeated=submit(b);
   assert.equal(repeated.recorded,false);
   assert.match(repeated.detail,/more than once/);
-  assert.deepEqual(rows(),[]);
+  assert.equal(rows().length,1);
+  assert.equal(rows()[0].id,mixed.results[0].id);
 });
 test("the advertised schema has no top-level union and lists both call shapes",()=>{
   const tools=createToolRegistry({memory:createMemoryQueries(),recallWithAi:disabledRecallWithAi,exposure:"sanitized",writeToolsEnabled:true,proposeRuleEnabled:true,
@@ -47,7 +55,23 @@ test("the advertised schema has no top-level union and lists both call shapes",(
   for(const key of ["oneOf","anyOf","allOf"])assert.equal(key in input,false);
   assert.deepEqual(Object.keys(input.properties as object).sort(),["claim","files","quotes","rules","supersedes"]);
 });
-test("batch reserves actual session budget and reports duplicates without extra rows",async t=>{
+test("a batch checks every rule before it writes the first one",t=>{
+  const {rule,submit,rows,home}=fixture(t);
+  const a=rule("readyForPickup"),b=rule("batchOrders");
+  const memory=join(home,"memory.jsonl"),seen:boolean[]=[];
+  // The gate reads `claim` when it checks a rule; the store must still be empty then.
+  const parse=JSON.parse;
+  t.mock.method(JSON,"parse",(text:string,reviver?:Parameters<typeof JSON.parse>[1])=>{
+    const value=parse(text,reviver);
+    if (value?.rules?.length===2) Object.defineProperty(value.rules[1],"claim",{enumerable:true,get:()=>{
+      seen.push(existsSync(memory)&&readFileSync(memory,"utf8").includes("readyForPickup"));return b.claim;}});
+    return value;
+  });
+  assert.equal(submit({rules:[a,b]}).results.every((x:{recorded:boolean})=>x.recorded),true);
+  assert.equal(seen.length>0&&!seen.includes(true),true);
+  assert.equal(rows().length,2);
+});
+test("batch reserves actual session budget and reports per-item duplicates without extra rows",async t=>{
   const {cwd,env,rule,rows}=fixture(t);
   const tools=createToolRegistry({memory:createMemoryQueries(),recallWithAi:disabledRecallWithAi,exposure:"sanitized",writeToolsEnabled:true,proposeRuleEnabled:true,
     proposeRuleBroker:createProposeRuleBroker({execPath:process.execPath,entry,cwd,env,timeoutMs:10000})});
@@ -56,7 +80,11 @@ test("batch reserves actual session budget and reports duplicates without extra 
   const [yes,no]=await Promise.all([send(inputs),send(inputs)]);
   assert.equal((yes.results as unknown[]).length,3);
   assert.equal(no.reason,"rate_limited");
-  assert.equal((await send(inputs.slice(0,2))).reason,"duplicate");
+  const dup=await send(inputs.slice(0,2));
+  const dupResults=dup.results as Array<{index:number;recorded:boolean;reason:string;existingId?:string}>;
+  assert.equal(Array.isArray(dupResults),true);
+  assert.equal(dupResults.length,2);
+  assert.deepEqual(dupResults.map(r=>[r.index,r.recorded,r.reason]),[[0,false,"duplicate"],[1,false,"duplicate"]]);
   assert.equal(rows().length,3);
   for(const record of rows())assert.equal(record.citations[0].lineStart,3);
 });

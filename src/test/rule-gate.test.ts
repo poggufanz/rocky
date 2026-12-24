@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
+import { formatSafeDeclineDetail } from "../commands/propose-rule.js";
 import { computeFileAnchor, evaluateRationaleStanding } from "../core/anchor-status.js";
 import type { MemoryRecord, RationaleRecord } from "../core/memory-read.js";
 import { DEFAULT_MAX_IN_WINDOW, extractClaimSymbols, extractWitnessTokens, validateRuleProposal, type ProposalInput } from "../core/rule-gate.js";
@@ -201,11 +202,17 @@ describe("rule gate (M3-A)", () => {
       const files = ["src/cache.ts", "src/test/cache.test.ts"];
       const slop = validateRuleProposal(proposal({ claim: "Always validate user input carefully in cache.ts before processing data." }), ctx);
       assert.equal(rejectCode(slop), "low_specificity");
+      // An uncited filename paired with an identifier not exported by any cited file still fails G4.
       const uncited = validateRuleProposal(proposal({
-        claim: "Keep cache.test.ts covering shouldRemind before processing user data.",
+        claim: "Keep cache.test.ts covering helperCheck before processing user data.",
         files,
       }), ctx);
       assert.equal(rejectCode(uncited), "low_specificity");
+      // Explicitly naming a valid exported symbol from a cited file passes G4 without repeating the basename or quote-local variable.
+      const exportedFromCited = validateRuleProposal(proposal({
+        claim: "shouldRemind keeps eviction checks quiet for small caches without rewriting the marker.",
+      }), ctx);
+      assert.equal(exportedFromCited.ok, true, JSON.stringify(exportedFromCited));
       for (const name of ["cacheHelper.ts", "cache_helper.ts"]) {
         writeFileSync(join(dir, "src", name), CACHE_SRC, "utf8");
         const pathOnly = validateRuleProposal(proposal({
@@ -220,7 +227,7 @@ describe("rule gate (M3-A)", () => {
     });
   });
 
-  it("G4: accepts an unquoted mention of a string-literal witness", () => {
+  it("G4: accepts an unquoted mention of a string-literal witness and marks unanchored exclusive claims with exclusiveWarning", () => {
     withRepo((dir) => {
       const quote = "if (mode === \"strict-mode\") return true;";
       writeFileSync(join(dir, "src", "mode.ts"), `export function isStrict(mode: string) {\n  ${quote}\n}\n`, "utf8");
@@ -229,15 +236,19 @@ describe("rule gate (M3-A)", () => {
         files: ["src/mode.ts"],
         quotes: [{ path: "src/mode.ts", text: quote }],
       }), { cwd: dir, records: [], now: NOW });
-      // Passes G4 and stops at G7: the claim is exclusive and no test file is quoted.
-      assert.equal(rejectCode(result), "unanchored_exclusive");
+      // Passes G4 and records at candidate tier with exclusiveWarning: true (no hard rejection).
+      assert.equal(result.ok, true, JSON.stringify(result));
+      if (result.ok) assert.equal(result.exclusiveWarning, true);
       const plain = validateRuleProposal(proposal({
         claim: "Checks run when mode equals strict-mode so lenient parsing is skipped there.",
         files: ["src/mode.ts"],
         quotes: [{ path: "src/mode.ts", text: quote }],
       }), { cwd: dir, records: [], now: NOW });
       assert.equal(plain.ok, true, JSON.stringify(plain));
-      assert.deepEqual(plain.ok && plain.citations[0]!.witnessTokens, ["strict-mode"]);
+      if (plain.ok) {
+        assert.equal(plain.exclusiveWarning, undefined);
+        assert.deepEqual(plain.citations[0]!.witnessTokens, ["strict-mode"]);
+      }
     });
   });
 
@@ -291,10 +302,15 @@ describe("rule gate (M3-A)", () => {
     });
   });
 
-  it("G7: an exclusive claim needs a test-file quote", () => {
+  it("G7: an exclusive claim without a test-file quote records with exclusiveWarning while a test-file quote clears it", () => {
     withRepo((dir) => {
       const ctx = { cwd: dir, records: [], now: NOW };
-      assert.equal(rejectCode(validateRuleProposal(proposal({ claim: CLAIM }), ctx)), "unanchored_exclusive");
+      const candidateExclusive = validateRuleProposal(proposal({ claim: CLAIM }), ctx);
+      assert.equal(candidateExclusive.ok, true, JSON.stringify(candidateExclusive));
+      if (candidateExclusive.ok) {
+        assert.equal(candidateExclusive.exclusiveWarning, true);
+        assert.equal(candidateExclusive.citations.length, 1);
+      }
       const result = validateRuleProposal(proposal({
         claim: CLAIM,
         files: ["src/cache.ts", "src/test/cache.test.ts"],
@@ -305,6 +321,7 @@ describe("rule gate (M3-A)", () => {
       }), ctx);
       assert.equal(result.ok, true, JSON.stringify(result));
       if (!result.ok) return;
+      assert.equal(result.exclusiveWarning, undefined);
       assert.equal(result.citations.length, 2);
       assert.equal(result.anchors.length, 2);
       assert.deepEqual(result.citations[1]!.witnessTokens, ["assert.equal", "shouldRemind", "21", "10"]);
@@ -370,12 +387,19 @@ describe("rule gate (M3-A)", () => {
     assert.deepEqual(syms, ["redactEnvironment", "isSensitiveEnvKey"]);
   });
 
-  it("extractWitnessTokens drops brittle local-variable std method chains while keeping exported contract symbols first", () => {
+  it("extractWitnessTokens drops brittle local-variable std method chains while keeping specific bases and exported contract symbols first", () => {
     const tokens = extractWitnessTokens("if (controlCharacters.test(url) || safeSchemes.has(s.trim())) return LocalCache.set(x);");
     assert.equal(tokens.includes("controlCharacters.test"), false);
     assert.equal(tokens.includes("safeSchemes.has"), false);
     assert.equal(tokens.includes("s.trim"), false);
+    assert.equal(tokens.includes("s"), false);
+    assert.equal(tokens.includes("controlCharacters"), true);
+    assert.equal(tokens.includes("safeSchemes"), true);
     assert.equal(tokens.includes("LocalCache.set"), true);
+
+    assert.deepEqual(extractWitnessTokens("const ord = scopeOrdinals.get(k) ?? 0;"), ["scopeOrdinals"]);
+    assert.deepEqual(extractWitnessTokens("const out = names.filter(Boolean);"), []);
+    assert.deepEqual(extractWitnessTokens("const out = names.filter(Boolean);", new Set(["names"])), ["names"]);
 
     const ordered = extractWitnessTokens(
       "const tmp = localHelper(isSafeUrl(rawInput));",
@@ -597,10 +621,9 @@ describe("rule gate (M3-A)", () => {
       }
 
       const exclusive = validateRuleProposal(proposal({ claim: CLAIM }), ctx);
-      assert.equal(exclusive.ok, false);
-      if (!exclusive.ok) {
-        assert.equal(exclusive.code, "unanchored_exclusive");
-        assert.equal(exclusive.matchedQuantifier, "only");
+      assert.equal(exclusive.ok, true);
+      if (exclusive.ok) {
+        assert.equal(exclusive.exclusiveWarning, true);
       }
 
       const slopClaim = validateRuleProposal(proposal({ claim: "Always validate user input carefully before processing data" }), ctx);
@@ -608,6 +631,25 @@ describe("rule gate (M3-A)", () => {
       if (!slopClaim.ok) {
         assert.equal(slopClaim.code, "low_specificity");
         assert.equal(slopClaim.specificityTarget, "claim");
+        assert.ok(Array.isArray(slopClaim.suggestedSymbols) && slopClaim.suggestedSymbols.includes("shouldRemind"));
+      }
+
+      // Secret-like exported symbol names must never be suggested in low_specificity hints.
+      writeFileSync(
+        join(dir, "src", "auth.ts"),
+        "export const apiKeyHeader = 'x-key';\nexport function verifySession(maxRetries: number) { return maxRetries > 0; }\n",
+        "utf8",
+      );
+      const authSlop = validateRuleProposal(proposal({
+        claim: "Always validate user input carefully before processing auth requests.",
+        files: ["src/auth.ts"],
+        quotes: [{ path: "src/auth.ts", text: "export function verifySession(maxRetries: number) { return maxRetries > 0; }" }],
+      }), ctx);
+      assert.equal(authSlop.ok, false);
+      if (!authSlop.ok) {
+        assert.equal(authSlop.code, "low_specificity");
+        assert.equal(authSlop.suggestedSymbols?.some((s) => /apiKey/iu.test(s)), false);
+        assert.ok(authSlop.suggestedSymbols?.includes("verifySession"));
       }
 
       writeFileSync(join(dir, "src", "plain.ts"), "  return value + other;\n", "utf8");
@@ -844,6 +886,190 @@ describe("rule gate (M3-A)", () => {
       const second = validateRuleProposal(largeProposal, { cwd: dir, records: [stored], now: NOW });
       assert.equal(rejectCode(second), "duplicate");
       assert.equal(!second.ok && second.existingId, "rat-large");
+    });
+  });
+
+  it("G3: a quote that drops or invents a `*` is refused, in code and in comments", () => {
+    withRepo((dir) => {
+      const lines = [
+        "export const Note = () => <p>Don't retry</p>;",
+        "const GLOB = 'src/*';",
+        "export const orderTotal = unitPrice",
+        "  * retryCount;",
+        "/**",
+        " * Every stage must source ENVELOPE_VERSION",
+        " * and TAG_PREFIX from the contract file.",
+        " * It reads baseCount chargeCard in order.",
+        " */",
+        "export const ENVELOPE_VERSION = 1;",
+      ];
+      writeFileSync(join(dir, "src", "contract.ts"), lines.join("\n"), "utf8");
+      const code = (text: string): string | undefined => rejectCode(validateRuleProposal({
+        claim: "Stages must source ENVELOPE_VERSION and orderTotal from src/contract.ts.",
+        files: ["src/contract.ts"], quotes: [{ path: "src/contract.ts", text }],
+      }, { cwd: dir, records: [], now: NOW }));
+      assert.equal(code("export const orderTotal = unitPrice retryCount;"), "quote_not_found");
+      assert.equal(code("It reads baseCount\n * chargeCard in order."), "quote_not_found");
+      assert.equal(code("must source ENVELOPE_VERSION and TAG_PREFIX from the contract file."), "quote_not_found");
+      assert.equal(code("must source ENVELOPE_VERSION\n * and TAG_PREFIX from the contract file."), undefined);
+    });
+  });
+
+  it("G4: a common word does not become specific because a cited file exports it", () => {
+    withRepo((dir) => {
+      const text = "export function run(orderCount: number) { return orderCount > 3; }";
+      writeFileSync(join(dir, "src", "run.ts"), text, "utf8");
+      const code = (claim: string): string | undefined => rejectCode(validateRuleProposal({
+        claim, files: ["src/run.ts"], quotes: [{ path: "src/run.ts", text: "return orderCount > 3;" }],
+      }, { cwd: dir, records: [], now: NOW }));
+      assert.equal(code("Always run the tests and get a review before you merge any data change."), "low_specificity");
+      assert.equal(code("Call run() before a merge so that large batches are always checked first."), undefined);
+      assert.equal(code("Call `run` before a merge so that large batches are always checked first."), undefined);
+    });
+  });
+
+  it("G4: generic advice stays refused when the quote declares the exported word itself", () => {
+    withRepo((dir) => {
+      const declaration = "export function run(orderCount: number) {";
+      const files: Record<string, string> = {
+        "src/run.ts": `${declaration}\n  return orderCount > 3;\n}\n`,
+        "src/route.ts": "export async function POST(req: Request) {\n  return saveOrder(await req.json());\n}\n",
+        "src/names.ts": "export const names = [\"a\"];\nexport const short = names.filter((n) => n.length < 3);\n",
+      };
+      for (const [path, content] of Object.entries(files)) writeFileSync(join(dir, path), content, "utf8");
+      const code = (claim: string, path: string, text: string): string | undefined => rejectCode(validateRuleProposal(
+        { claim, files: [path], quotes: [{ path, text }] }, { cwd: dir, records: [], now: NOW },
+      ));
+      for (const claim of [
+        "Always run the tests and get a review before you merge any data change.",
+        "Always run the tests in run.ts and get a review before you merge a change.",
+        "Check the test run(s) and get a review before you merge any data change.",
+      ]) assert.equal(code(claim, "src/run.ts", declaration), "low_specificity", claim);
+      assert.equal(
+        code("Please validate the body of each POST request before you save any data.", "src/route.ts", "return saveOrder(await req.json());"),
+        "low_specificity",
+      );
+      assert.equal(
+        code("Pick good names for things so that other people can read the code later.", "src/names.ts", "names.filter((n) => n.length < 3)"),
+        "low_specificity",
+      );
+      assert.equal(code("Call run() before a merge so that large batches are checked first.", "src/run.ts", declaration), undefined);
+      assert.equal(code("Call `run` before a merge so that large batches are checked first.", "src/run.ts", declaration), undefined);
+      assert.equal(code("The `POST` handler saves the order without checking the request body.", "src/route.ts", "return saveOrder(await req.json());"), undefined);
+    });
+  });
+
+  it("G4: a hint shows a plain exported word in the form the gate accepts", () => {
+    withRepo((dir) => {
+      writeFileSync(join(dir, "src", "run.ts"), "export function run(orderCount: number) {\n  return orderCount > 3;\n}\n", "utf8");
+      const result = validateRuleProposal({
+        claim: "Get a review from another person before you merge any data change.",
+        files: ["src/run.ts"], quotes: [{ path: "src/run.ts", text: "export function run(orderCount: number) {" }],
+      }, { cwd: dir, records: [], now: NOW });
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.ok(result.suggestedSymbols?.includes("`run`"), JSON.stringify(result.suggestedSymbols));
+        assert.ok(result.suggestedSymbols?.includes("orderCount"));
+        assert.match(formatSafeDeclineDetail(result), /`run`/u);
+      }
+    });
+  });
+
+  it("G4: every hint is accepted when the claim follows it", () => {
+    withRepo((dir) => {
+      const cases = [
+        ["src/config.ts", "config.retries = attempts.count;", "export const orderTotal = 1;\nconfig.retries = attempts.count;\n"],
+        ["src/icon.ts", "load('assets/icons/wolf.svg');", "export function icon() {\n  load('assets/icons/wolf.svg');\n}\n"],
+        ["src/run.ts", "export function run(orderCount: number) {", "export function run(orderCount: number) {\n  return 1;\n}\n"],
+      ] as const;
+      let followed = 0;
+      for (const [path, text, content] of cases) {
+        writeFileSync(join(dir, path), content, "utf8");
+        const check = (claim: string) => validateRuleProposal({ claim, files: [path], quotes: [{ path, text }] }, { cwd: dir, records: [], now: NOW });
+        const vague = check("Get a review from another person before you merge any data change.");
+        assert.equal(vague.ok, false);
+        for (const hint of vague.ok ? [] : vague.suggestedSymbols ?? []) {
+          followed += 1;
+          const again = check(`Keep ${hint} the way it is, because the other callers depend on it.`);
+          assert.equal(again.ok, true, `${hint}: ${JSON.stringify(again)}`);
+        }
+      }
+      assert.ok(followed >= 3);
+    });
+  });
+
+  it("G4: a kind before or after a plain exported word marks it as code", () => {
+    withRepo((dir) => {
+      const text = "export function normalize(raw: string) {";
+      writeFileSync(join(dir, "src", "text.ts"), `${text}\n  return raw;\n}\n`, "utf8");
+      const code = (claim: string): string | undefined => rejectCode(validateRuleProposal(
+        { claim, files: ["src/text.ts"], quotes: [{ path: "src/text.ts", text }] }, { cwd: dir, records: [], now: NOW },
+      ));
+      assert.equal(code("The function normalize strips spaces before the value is stored."), undefined);
+      assert.equal(code("The normalize function strips spaces before the value is stored."), undefined);
+      assert.equal(code("Please normalize all the data carefully before you store any value."), "low_specificity");
+      writeFileSync(join(dir, "src", "words.ts"), "export const name = 1;\nexport const call = 2;\nexport const value = 3;\n", "utf8");
+      const words = (claim: string): string | undefined => rejectCode(validateRuleProposal(
+        { claim, files: ["src/words.ts"], quotes: [{ path: "src/words.ts", text: "export const name = 1;" }] }, { cwd: dir, records: [], now: NOW },
+      ));
+      assert.equal(words("Give every function name a clear meaning before you ask for a review."), "low_specificity");
+      assert.equal(words("Check the result of each function call before you store anything."), "low_specificity");
+      assert.equal(words("Keep `name` stable, because the other callers depend on this one."), undefined);
+    });
+  });
+
+  it("G4: prioritizes rule quote witnessTokens in low_specificity hints and flags plain line-comment quotes", () => {
+    withRepo((dir) => {
+      const serializerSrc = [
+        "export function canonicalJson(v: unknown) { return JSON.stringify(v); }",
+        "export function redactAttributes(v: unknown) { return v; }",
+        "export function computeFrameDigest(v: string) { return v; }",
+        "export function serializeAuditFrame(frameDigest: string) {",
+        "  // keep this check simple and clear across calls",
+        "  const ord = scopeOrdinals.get(frameDigest) ?? 0;",
+        "  return `${frameDigest}:${ord}`;",
+        "}",
+        "",
+      ].join("\n");
+      writeFileSync(join(dir, "src", "serializer.ts"), serializerSrc, "utf8");
+      const ctx = { cwd: dir, records: [], now: NOW };
+
+      // 1) Quote using local std method chain `scopeOrdinals.get(frameDigest)` now extracts `scopeOrdinals` and `frameDigest`!
+      const chainOk = validateRuleProposal({
+        claim: "serializeAuditFrame tracks per-frame offsets using scopeOrdinals and frameDigest.",
+        files: ["src/serializer.ts"],
+        quotes: [{ path: "src/serializer.ts", text: "const ord = scopeOrdinals.get(frameDigest) ?? 0;" }],
+      }, ctx);
+      assert.equal(chainOk.ok, true, JSON.stringify(chainOk));
+      if (chainOk.ok) {
+        assert.deepEqual(chainOk.citations[0]!.witnessTokens, ["scopeOrdinals", "frameDigest"]);
+      }
+
+      // 2) Claim low_specificity hints put quote's own witnessTokens BEFORE earlier file exports.
+      const claimLow = validateRuleProposal({
+        claim: "Always validate audit payloads carefully before returning output.",
+        files: ["src/serializer.ts"],
+        quotes: [{ path: "src/serializer.ts", text: "const ord = scopeOrdinals.get(frameDigest) ?? 0;" }],
+      }, ctx);
+      assert.equal(claimLow.ok, false);
+      if (!claimLow.ok) {
+        assert.equal(claimLow.code, "low_specificity");
+        assert.equal(claimLow.specificityTarget, "claim");
+        assert.deepEqual(claimLow.suggestedSymbols, ["scopeOrdinals", "frameDigest", "canonicalJson"]);
+      }
+
+      // 3) Plain line comment quote with no specific identifiers sets quoteCommentOnly: true.
+      const commentQuote = validateRuleProposal({
+        claim: "serializeAuditFrame keeps frameDigest checks consistent across callers.",
+        files: ["src/serializer.ts"],
+        quotes: [{ path: "src/serializer.ts", text: "// keep this check simple and clear across calls" }],
+      }, ctx);
+      assert.equal(commentQuote.ok, false);
+      if (!commentQuote.ok) {
+        assert.equal(commentQuote.code, "low_specificity");
+        assert.equal(commentQuote.specificityTarget, "quote");
+        assert.equal(commentQuote.quoteCommentOnly, true);
+      }
     });
   });
 });

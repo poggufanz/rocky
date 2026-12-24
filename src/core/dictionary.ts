@@ -100,6 +100,7 @@ export interface RepoInvariantIndexEntry {
   files: string[];
   summary: string;
   invariantId?: string;
+  exclusiveWarning?: true;
   /** Internal only (never serialized to wire JSON): true for code-cited `propose` records. */
   anchoredPropose?: boolean;
 }
@@ -387,6 +388,7 @@ export function discoverRelatedAndRepoInvariants(
       files: record.files ?? [],
       summary: compactSummary(record.excerpt),
       ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+      ...(standing.exclusiveWarning && standing.tier === "candidate" ? { exclusiveWarning: true as const } : {}),
       ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),
     }));
 
@@ -538,6 +540,7 @@ export function discoverRepoOverview(
         files: allFiles ?? record.files ?? [],
         summary: compactSummary(record.excerpt),
         ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
+        ...(standing.exclusiveWarning && standing.tier === "candidate" ? { exclusiveWarning: true as const } : {}),
         ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),
       };
     });

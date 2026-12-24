@@ -27,8 +27,17 @@ export interface ProposeRuleBrokerRequest {
 }
 
 export type ProposeRuleBrokerResult =
-  | { recorded: true; id: string; files: string[]; citations: number; tier?: "test-anchored" | "candidate"; testAnchored?: boolean }
-  | { recorded: false; reason: string; detail?: string; existingId?: string };
+  | {
+      index?: number;
+      recorded: true;
+      id: string;
+      files: string[];
+      citations: number;
+      tier?: "test-anchored" | "candidate";
+      testAnchored?: boolean;
+      exclusiveWarning?: boolean;
+    }
+  | { index?: number; recorded: false; reason: string; detail?: string; existingId?: string };
 
 export interface ProposeRuleBroker {
   proposeBatch?(rules: ProposeRuleBrokerRequest[], signal: AbortSignal): Promise<ProposeRuleBrokerResult[] | ProposeRuleBrokerResult>;
@@ -87,41 +96,50 @@ function parseReply(stdout: Buffer): ExpectationReply {
   return BROKER_FAILED;
 }
 
-function parseProposeReply(stdout: Buffer): ProposeRuleBrokerResult {
-  const value = parseObject(stdout);
-  if (value === undefined) return PROPOSE_FAILED;
-  const { recorded, id, files, citations, tier, testAnchored, reason, detail, existingId } = value;
+function parseProposeReplyObject(value: Record<string, unknown> | undefined): ProposeRuleBrokerResult | undefined {
+  if (value === undefined) return undefined;
+  const { index, recorded, id, files, citations, tier, testAnchored, exclusiveWarning, reason, detail, existingId } = value;
+  const validIndex = index === undefined || (Number.isSafeInteger(index) && (index as number) >= 0 && (index as number) < 3);
+  if (!validIndex) return undefined;
   const validTier = tier === undefined || tier === "test-anchored" || tier === "candidate";
   const validTestAnchored = testAnchored === undefined || typeof testAnchored === "boolean";
+  const validExclusiveWarning = exclusiveWarning === undefined || typeof exclusiveWarning === "boolean";
   if (recorded === true && typeof id === "string" && id.length > 0 && reason === undefined && detail === undefined && existingId === undefined
     && Array.isArray(files) && files.length <= MAX_PROPOSE_FILES && files.every((file) => typeof file === "string")
     && Number.isSafeInteger(citations) && (citations as number) >= 0
-    && validTier && validTestAnchored) {
+    && validTier && validTestAnchored && validExclusiveWarning) {
     return {
+      ...(index === undefined ? {} : { index: index as number }),
       recorded: true,
       id,
       files: [...files] as string[],
       citations: citations as number,
       ...(tier === undefined ? {} : { tier }),
       ...(testAnchored === undefined ? {} : { testAnchored }),
+      ...(exclusiveWarning === true ? { exclusiveWarning: true } : {}),
     };
   }
   const validDetail = detail === undefined || (
     typeof detail === "string" && detail.length > 0 && detail.length <= MAX_PROPOSE_DETAIL_CHARS
     && !/[\u0000-\u001f\u007f-\u009f]/u.test(detail)
   );
-  if (recorded === false && id === undefined && tier === undefined && testAnchored === undefined
+  if (recorded === false && id === undefined && tier === undefined && testAnchored === undefined && exclusiveWarning === undefined
     && typeof reason === "string" && PROPOSE_DECLINE_REASONS.has(reason)
     && validDetail
     && (existingId === undefined || (typeof existingId === "string" && existingId.length > 0))) {
     return {
+      ...(index === undefined ? {} : { index: index as number }),
       recorded: false,
       reason,
       ...(typeof detail === "string" ? { detail } : {}),
       ...(existingId === undefined ? {} : { existingId }),
     };
   }
-  return PROPOSE_FAILED;
+  return undefined;
+}
+
+function parseProposeReply(stdout: Buffer): ProposeRuleBrokerResult {
+  return parseProposeReplyObject(parseObject(stdout)) ?? PROPOSE_FAILED;
 }
 
 // One cap for every write tool in this process: brokers share it, so a second tool adds no extra children.
@@ -203,11 +221,24 @@ export function createProposeRuleBroker(opts: ExpectationBrokerOptions): Propose
       if (!outcome.ok) return outcome.timedOut ? PROPOSE_TIMEOUT : PROPOSE_FAILED;
       const response = parseObject(outcome.stdout);
       if (!Array.isArray(response?.results)) return parseProposeReply(outcome.stdout);
-      const results = response.results.map(item=>parseProposeReply(Buffer.from(JSON.stringify(item))));
+      const parsedItems: ProposeRuleBrokerResult[] = [];
+      for (const item of response.results) {
+        const obj = typeof item === "object" && item !== null && !Array.isArray(item)
+          ? item as Record<string, unknown>
+          : undefined;
+        const parsed = parseProposeReplyObject(obj);
+        if (parsed === undefined) return PROPOSE_FAILED;
+        parsedItems.push(parsed);
+      }
       const partial = response.reason==="partial_io" && response.recorded===false;
-      if (!results.length || (partial ? results.length>=rules.length : results.length!==rules.length) ||
-          results.some(x=>!x.recorded) || new Set(results.map(x=>x.recorded && x.id)).size!==results.length) return PROPOSE_FAILED;
-      return results;
+      if (!parsedItems.length || (partial ? parsedItems.length>=rules.length : parsedItems.length!==rules.length)) {
+        return PROPOSE_FAILED;
+      }
+      const recordedIds = parsedItems
+        .filter((x): x is Extract<ProposeRuleBrokerResult, { recorded: true }> => x.recorded)
+        .map((x) => x.id);
+      if (new Set(recordedIds).size !== recordedIds.length) return PROPOSE_FAILED;
+      return parsedItems;
     },
     async propose(payload, signal) {
       const outcome = await run("propose-rule", payload, signal);

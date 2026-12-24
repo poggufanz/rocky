@@ -182,15 +182,27 @@ test("hook reports gate rejections with their code, actionable detail, and the d
   assert.match(String(lowQuote.detail), /quote #1/u);
   assert.equal(String(lowQuote.detail).includes("plain.ts"), false);
   assert.match(String(slop.detail), /claim must name/u);
+  assert.match(String(slop.detail), /e\.g\. .*shouldRemind/u);
+  assert.equal(String(slop.detail).includes("src/cache.ts"), false);
 
-  // Matched exclusive quantifier word for unanchored_exclusive.
+  // Calibrated G7: exclusive claim without a test quote records as candidate with exclusiveWarning: true.
   const exclusive = hook({
     ...payload,
     claim: "Callers invoke shouldRemind only when evaluating cacheMaxEntries eviction thresholds.",
   });
-  assert.equal(exclusive.reason, "unanchored_exclusive");
-  assert.match(String(exclusive.detail), /"only"/u);
-  assert.equal(String(exclusive.detail).includes("src/cache.ts"), false);
+  assert.equal(exclusive.recorded, true);
+  assert.equal(exclusive.tier, "candidate");
+  assert.equal(exclusive.testAnchored, false);
+  assert.equal(exclusive.exclusiveWarning, true);
+
+  // formatSafeDeclineDetail still formats unanchored_exclusive safely if ever constructed directly.
+  const exclusiveDetail = formatSafeDeclineDetail({
+    ok: false,
+    code: "unanchored_exclusive",
+    reason: "an exclusive claim needs a quote from a test file",
+    matchedQuantifier: "only",
+  });
+  assert.match(exclusiveDetail, /"only"/u);
 
   // Secret-shaped or path-shaped unknownSymbol must never be echoed into detail.
   const secretToken = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
@@ -271,6 +283,117 @@ test("hook returns tier=test-anchored and testAnchored=true when a test file is 
   assert.equal(reply.recorded, true);
   assert.equal(reply.tier, "test-anchored");
   assert.equal(reply.testAnchored, true);
+  assert.equal(reply.exclusiveWarning, undefined);
+});
+
+test("hook evaluates batch rules per item, recording valid items while reporting per-index declines, intra-batch dedup, and rate limits", (t) => {
+  const { repo, rationales, hook } = fixture(t);
+  writeFileSync(
+    join(repo, "src", "other.ts"),
+    "export function computeDigest(seedValue: number): number {\n  return seedValue * 31;\n}\n",
+    "utf8",
+  );
+  const validItem0 = {
+    claim: "shouldRemind keeps eviction checks quiet when cache size stays below threshold.",
+    files: ["src/cache.ts"],
+    quotes: [{ path: "src/cache.ts", text: QUOTE }],
+  };
+  const invalidItem1 = {
+    claim: SLOP,
+    files: ["src/cache.ts"],
+    quotes: [{ path: "src/cache.ts", text: QUOTE }],
+  };
+  const validItem2 = {
+    claim: "computeDigest multiplies seedValue by 31 for deterministic bucket hashing.",
+    files: ["src/other.ts"],
+    quotes: [{ path: "src/other.ts", text: "return seedValue * 31;" }],
+  };
+  const mixed = hook({ rules: [validItem0, invalidItem1, validItem2] });
+  const results = mixed.results as Array<Record<string, unknown>>;
+  assert.ok(Array.isArray(results) && results.length === 3);
+  assert.equal(results[0]!.index, 0);
+  assert.equal(results[0]!.recorded, true);
+  assert.equal(results[0]!.tier, "candidate");
+  assert.equal(results[1]!.index, 1);
+  assert.equal(results[1]!.recorded, false);
+  assert.equal(results[1]!.reason, "low_specificity");
+  assert.match(String(results[1]!.detail), /e\.g\./u);
+  assert.equal(results[2]!.index, 2);
+  assert.equal(results[2]!.recorded, true);
+  assert.equal(rationales().length, 2);
+
+  // Intra-batch deduplication & quote_not_found rejection without aborting valid siblings.
+  writeFileSync(
+    join(repo, "src", "third.ts"),
+    "export const MAX_RETRY_ATTEMPTS = 7;\nexport function retryLimit() { return MAX_RETRY_ATTEMPTS; }\n",
+    "utf8",
+  );
+  const batchDup = hook({
+    rules: [
+      {
+        claim: "retryLimit returns MAX_RETRY_ATTEMPTS so retry loops stay bounded.",
+        files: ["src/third.ts"],
+        quotes: [{ path: "src/third.ts", text: "export const MAX_RETRY_ATTEMPTS = 7;" }],
+      },
+      {
+        claim: "retryLimit returns MAX_RETRY_ATTEMPTS so retry loops stay bounded.",
+        files: ["src/third.ts"],
+        quotes: [{ path: "src/third.ts", text: "export const MAX_RETRY_ATTEMPTS = 7;" }],
+      },
+      {
+        claim: "retryLimit enforces MAX_RETRY_ATTEMPTS across retries in third.ts.",
+        files: ["src/third.ts"],
+        quotes: [{ path: "src/third.ts", text: "not verbatim in third.ts file at all" }],
+      },
+    ],
+  });
+  const dupResults = batchDup.results as Array<Record<string, unknown>>;
+  assert.equal(dupResults.length, 3);
+  assert.equal(dupResults[0]!.recorded, true);
+  assert.equal(dupResults[1]!.index, 1);
+  assert.equal(dupResults[1]!.recorded, false);
+  assert.equal(dupResults[1]!.reason, "duplicate");
+  assert.equal(dupResults[1]!.existingId, dupResults[0]!.id);
+  assert.equal(dupResults[2]!.index, 2);
+  assert.equal(dupResults[2]!.recorded, false);
+  assert.equal(dupResults[2]!.reason, "quote_not_found");
+  assert.equal(rationales().length, 3);
+
+  // Intra-batch rate limit: fill up to 14 records, then submit a 2-item batch -> item 0 succeeds (15th), item 1 is rate_limited.
+  for (let i = 0; i < 11; i += 1) {
+    const mod = `src/cap_${i}.ts`;
+    writeFileSync(join(repo, mod), `export const CAP_CONST_${i} = ${100 + i};\n`, "utf8");
+    const r = hook({
+      claim: `CAP_CONST_${i} defines the fixed ceiling for synthetic bucket ${i} validation.`,
+      files: [mod],
+      quotes: [{ path: mod, text: `export const CAP_CONST_${i} = ${100 + i};` }],
+    });
+    assert.equal(r.recorded, true, JSON.stringify(r));
+  }
+  assert.equal(rationales().length, 14);
+  writeFileSync(join(repo, "src", "cap_14.ts"), "export const CAP_CONST_14 = 114;\n", "utf8");
+  writeFileSync(join(repo, "src", "cap_15.ts"), "export const CAP_CONST_15 = 115;\n", "utf8");
+  const cappedBatch = hook({
+    rules: [
+      {
+        claim: "CAP_CONST_14 defines the 15th allowed proposal in the 24-hour window.",
+        files: ["src/cap_14.ts"],
+        quotes: [{ path: "src/cap_14.ts", text: "export const CAP_CONST_14 = 114;" }],
+      },
+      {
+        claim: "CAP_CONST_15 exceeds the 15-proposal per-repo rate cap within the batch.",
+        files: ["src/cap_15.ts"],
+        quotes: [{ path: "src/cap_15.ts", text: "export const CAP_CONST_15 = 115;" }],
+      },
+    ],
+  });
+  const capResults = cappedBatch.results as Array<Record<string, unknown>>;
+  assert.equal(capResults.length, 2);
+  assert.equal(capResults[0]!.recorded, true);
+  assert.equal(capResults[1]!.index, 1);
+  assert.equal(capResults[1]!.recorded, false);
+  assert.equal(capResults[1]!.reason, "rate_limited");
+  assert.equal(rationales().length, 15);
 });
 
 test("hook never throws on invalid JSON, a non-object, or oversized stdin", (t) => {
@@ -296,6 +419,22 @@ test("why --propose records a proposal and splits --quote on the first colon", (
   assert.equal(record?.citations?.[0]?.path, "src/cache.ts");
   assert.equal(record?.citations?.[0]?.lineStart, 4);
   for (const line of spoken) assert.deepEqual(validateOutputLine(line), [], line);
+});
+
+test("why --propose and --proposals say when an exclusive claim has no test quote", (t) => {
+  const { rationales, cli } = fixture(t);
+  const claim = "shouldRemind must only compare the size with cacheMaxEntries and nothing else.";
+  const { code, spoken } = cli(["--propose", claim, "--files", "src/cache.ts", "--quote", `src/cache.ts:${QUOTE}`]);
+  assert.equal(code, 0, spoken.join("\n"));
+  assert.equal(rationales().length, 1);
+  assert.ok(spoken.some((line) => line.includes("exclusive restriction")), spoken.join("\n"));
+  const listed = cli(["--proposals"]);
+  assert.ok(listed.spoken.some((line) => line.includes("exclusive restriction")), listed.spoken.join("\n"));
+  const stdout: string[] = [];
+  why(["--proposals", "--json"], { say: () => {}, out: () => {}, stdout: (line) => stdout.push(line) });
+  const json = JSON.parse(stdout[0]!) as { pending: Array<{ exclusiveWarning?: boolean }> };
+  assert.equal(json.pending[0]?.exclusiveWarning, true);
+  for (const line of [...spoken, ...listed.spoken]) assert.deepEqual(validateOutputLine(line), [], line);
 });
 
 test("why --propose keeps --supersedes as a proposed link only", (t) => {
@@ -689,4 +828,41 @@ test("CLI proposals json and human lifecycle commands work when agent session en
   const afterParsed = JSON.parse(after.stdout.trim()) as { pending: unknown[]; stale: unknown[] };
   assert.deepEqual(afterParsed.pending, []);
   assert.deepEqual(afterParsed.stale, []);
+});
+
+test("hook formats actionable plain-comment low_specificity detail and prioritizes quote witnesses in claim hints", (t) => {
+  const { repo, hook } = fixture(t);
+  writeFileSync(
+    join(repo, "src", "serializer.ts"),
+    [
+      "export function canonicalJson(v: unknown) { return JSON.stringify(v); }",
+      "export function redactAttributes(v: unknown) { return v; }",
+      "export function computeFrameDigest(v: string) { return v; }",
+      "export function serializeAuditFrame(frameDigest: string) {",
+      "  // keep this check simple and clear across calls",
+      "  return frameDigest.slice(0, 12);",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const commentDecline = hook({
+    claim: "serializeAuditFrame keeps frameDigest handling consistent across callers.",
+    files: ["src/serializer.ts"],
+    quotes: [{ path: "src/serializer.ts", text: "// keep this check simple and clear across calls" }],
+  });
+  assert.equal(commentDecline.recorded, false);
+  assert.equal(commentDecline.reason, "low_specificity");
+  assert.match(String(commentDecline.detail), /quote #1 is a plain comment; cite a code line/u);
+  assert.equal(String(commentDecline.detail).includes("serializer.ts"), false);
+
+  const claimDecline = hook({
+    claim: SLOP,
+    files: ["src/serializer.ts"],
+    quotes: [{ path: "src/serializer.ts", text: "return frameDigest.slice(0, 12);" }],
+  });
+  assert.equal(claimDecline.recorded, false);
+  assert.equal(claimDecline.reason, "low_specificity");
+  assert.match(String(claimDecline.detail), /e\.g\. frameDigest,/u);
 });

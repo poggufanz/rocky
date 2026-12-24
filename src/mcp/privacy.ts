@@ -759,6 +759,7 @@ export interface ProjectedRepoIndexEntry {
   attribution: RationaleAttribution;
   files: string[];
   summary: string;
+  exclusiveWarning?: true;
   invariantId?: string;
 }
 
@@ -810,6 +811,7 @@ export function projectRepoIndex(
       attribution: rationaleAttribution(entry.tier, entry.anchorStatus, entry.anchoredPropose === true),
       files: projectRelativePathArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
       summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
+      ...(entry.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
       ...(entry.invariantId === undefined ? {} : { invariantId: projectOpaqueId(entry.invariantId, `${at}.invariantId`, truncation, exposure === "sanitized") }),
     });
   }
