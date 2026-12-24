@@ -1484,7 +1484,7 @@ fn open_onboarding_resets_scroll_offset_after_reopen() {
     ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
 )]
 fn onboarding_rendered_buttons_dispatch_distinct_outcomes_on_click() {
-    use crate::onboarding_view::{OnboardingStep, PlanFailure, Stage, TourTab};
+    use crate::onboarding_view::{OnboardingStep, PlanFailure, Stage};
     use crate::requests::{Outcome, RequestKind};
     use gpui::{
         AnyWindowHandle, AppContext, Bounds, ClickEvent, Modifiers, MouseButton, MouseClickEvent,
@@ -1777,16 +1777,16 @@ fn onboarding_rendered_buttons_dispatch_distinct_outcomes_on_click() {
         },
     );
 
-    // 7. Tour tab clicks freely switch tabs without linear locking.
+    // 7. Guided Tour Next button advances the tour step locally without daemon writes.
     run_fresh_click(
         move |desk| {
             desk.onboarding
                 .open_reopen(OnboardingStep::Tour, 1, View::Agents);
             desk.onboarding.on_plan(&[], &[], true, None, &[]);
         },
-        "onboarding-focus:tour-tab-syntax",
+        "onboarding-focus:tour-next",
         |desk, sent| {
-            assert_eq!(desk.onboarding.tour_tab, TourTab::LiveSyntaxNotes);
+            assert_eq!(desk.onboarding.tour.step, 1);
             assert_eq!(desk.ctl.view, View::Onboarding);
             assert!(sent.is_empty());
         },

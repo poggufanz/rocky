@@ -19,8 +19,6 @@ const ENTER_RUN_MS: u32 = 170;
 const ENTER_STEP_MS: u32 = 20;
 const ENTER_OFFSET_PX: f32 = 6.0;
 const POPOVER_RUN_MS: u64 = 120;
-#[allow(dead_code)]
-pub(crate) const POPOVER_EXIT_MS: u64 = 90;
 const POPOVER_OFFSET_PX: f32 = -4.0;
 pub(crate) const TOOLTIP_ENTER_MS: u64 = 160;
 pub(crate) const TOOLTIP_EXIT_MS: u64 = 100;
@@ -28,8 +26,6 @@ pub(crate) const TOOLTIP_ENTER_TRAVEL_PX: f32 = 3.0;
 pub(crate) const TOOLTIP_EXIT_TRAVEL_PX: f32 = 3.0;
 const RAIL_INDICATOR_RUN_MS: u64 = 140;
 const MODAL_RUN_MS: u64 = 170;
-#[allow(dead_code)]
-pub(crate) const MODAL_EXIT_MS: u64 = 120;
 const EVIDENCE_FADE_RUN_MS: u64 = 140;
 const EVIDENCE_MIN_OPACITY: f32 = 0.6;
 const SLIDE_RIGHT_RUN_MS: u64 = 180;
@@ -129,13 +125,13 @@ pub(crate) fn ease_enter(t: f32) -> f32 {
 }
 
 /// Design-spec exit curve: cubic-bezier(0.4, 0.0, 1.0, 1.0).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn ease_exit(t: f32) -> f32 {
     cubic_bezier(0.4, 0.0, 1.0, 1.0, t)
 }
 
 /// Design-spec move/indicator curve: cubic-bezier(0.2, 0.0, 0.0, 1.0).
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn ease_move(t: f32) -> f32 {
     cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
 }
